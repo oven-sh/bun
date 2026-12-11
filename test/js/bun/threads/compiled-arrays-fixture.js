@@ -57,6 +57,17 @@ function checkItem(item) {
   check(item === undefined || (item instanceof Item && item.text === "item " + item.id), "a broken item");
 }
 
+let garbage;
+
+function stepAround(list, size, mostTurns, box) {
+  let turns = 0;
+  for (let i = 0; turns < mostTurns && !box.isMoved; turns++) {
+    list[i] += 1;
+    if (++i === size) i = 0;
+  }
+  return turns;
+}
+
 const cases = {
   fill() {
     const count = 20_000 * SCALE;
@@ -224,6 +235,152 @@ const cases = {
       read,
       read,
     );
+  },
+
+  pushDoubles() {
+    const count = 1_000_000 * SCALE;
+    const list = [];
+    onEachThread(id => {
+      for (let i = id; i < count; i += THREADS) list.push(i + 0.5);
+    });
+    checkEachOnce(list.map(Math.floor), count);
+  },
+
+  // Each list is its maker's until the other thread converts it.
+  storeDoublesWhileConverting() {
+    const box = { list: [0.5] };
+    whileWriting(
+      () => {
+        for (let round = 0; round < 3_000 * SCALE; round++) {
+          const list = [0.5, 0.5];
+          list.push(0.5);
+          box.list = list;
+          for (let i = 0; i < 100; i++) {
+            list.push(i + 0.25);
+            list[1] = i + 0.75;
+            check(list[1] === i + 0.75 && list.at(-1) === i + 0.25, "lost a number");
+          }
+        }
+      },
+      () => (box.list[0] = "text"),
+    );
+  },
+
+  callbacksWhileChanging() {
+    const box = { list: [7] };
+    const isValid = value => value === 7 || value === 7.5 || value === "7";
+    // Like any other read, that of an element which has just been there may find none.
+    const checkValue = value => (check(value === undefined || isValid(value), "read " + value), true);
+    const read = () => {
+      const list = box.list;
+      list.forEach(checkValue);
+      check(list.every(checkValue) && !list.some(value => !checkValue(value)), "a wrong answer");
+      for (const value of list.map(value => value)) checkValue(value);
+      for (const value of list.filter(value => value)) checkValue(value);
+      for (const value of list.flatMap(value => value)) checkValue(value);
+      for (const value of [list, list].flat()) checkValue(value);
+      for (const value of list.slice(1)) checkValue(value);
+      checkValue(list.findLast(value => !checkValue(value)));
+      checkValue(list.reduceRight((_, value) => checkValue(value) && value, 7));
+      const [first, second] = list;
+      checkValue(first) && checkValue(second) && checkValue(list.at(-1));
+    };
+    const change = () => {
+      for (let round = 0; round < 1_500 * SCALE; round++) {
+        const list = (box.list = []);
+        for (const value of [7, 7.5, "7"]) {
+          for (let i = 0; i < 70; i++) list.push(value);
+          list.sort((a, b) => a - b).splice(3, 5);
+          if (round % 4 === 0) list.shift();
+          list.length = 5;
+        }
+      }
+    };
+    for (const threads of [2, 4, 8]) whileWriting(change, ...Array.from({ length: threads - 1 }, () => read));
+  },
+
+  // The lists are short enough for the stubs.
+  moveElements() {
+    const count = 4_000 * SCALE;
+    for (let round = 0; round < 10; round++) {
+      const list = [];
+      const taken = onEachThread(id => {
+        const mine = [];
+        for (let i = id; i < count; i += THREADS) {
+          const value = round % 2 ? i : new Item(i);
+          if (i % 3) list.unshift(value);
+          else list.splice(1, 0, value);
+          list.reverse();
+          const other = i % 5 < 2 ? list.shift() : list.splice(0, 1)[0];
+          mine.push(round % 2 ? other : other.id);
+        }
+        return mine;
+      });
+      checkEachOnce(taken.flat(), count);
+    }
+  },
+
+  searchWhileMoving() {
+    const kept = new Item(0);
+    const newList = () => [kept, "kept", 1, 2, 3, 4, 5, 6];
+    const box = { list: newList() };
+    whileWriting(
+      () => {
+        for (let round = 0; round < 2_000 * SCALE; round++) {
+          const list = (box.list = newList());
+          for (let i = 0; i < 20; i++) {
+            check(list.includes(kept) && list.indexOf("kept") >= 0, "missed what is always there");
+            check(list.concat(list).filter(value => value === kept).length === 2, "copied half a change");
+          }
+        }
+      },
+      () => box.list.reverse(),
+    );
+  },
+
+  // The loop holds the list by the tag of its thread, which the other thread or the collector takes off.
+  loopOverOwnList() {
+    const size = 3_000;
+    for (let round = 0; round < 40 * SCALE; round++) {
+      const box = { list: undefined, isMoved: false };
+      together(
+        () => {
+          const list = [];
+          for (let i = 0; i < size; i++) list.push(0.5);
+          Atomics.store(box, "list", list);
+          let turns = stepAround(list, size, 1e9, box);
+          for (let i = 0; i < size; i++) turns -= list[i] - 0.5;
+          check(turns === 0, "lost a store");
+        },
+        () => {
+          let list;
+          while (!(list = Atomics.load(box, "list")) || list[0] < 3);
+          if (round % 4 === 3) for (let i = 0; i < 1_000; i++) garbage = new Array(10_000).fill(i);
+          for (let i = 0; i < 2 * size; i++) list.push(1.5);
+          box.isMoved = true;
+        },
+      );
+    }
+  },
+
+  // So many loops run between two changes that they hold the list without a fence.
+  shortLoopsWhileGrowing() {
+    const size = 64;
+    for (let round = 0; round < 15 * SCALE; round++) {
+      const list = Array.from({ length: size }, () => 0.5);
+      const box = { list, isMoved: false };
+      let passes = 0;
+      whileWriting(
+        () => {
+          while (list[0] < 20_000);
+          for (let i = 0; i < 4 * size; i++) list.push(1.5);
+        },
+        () => {
+          for (let i = 0; i < 100; i++, passes++) stepAround(list, size, size, box);
+        },
+      );
+      for (let i = 0; i < size; i++) check(list[i] === passes + 0.5, "lost a store");
+    }
   },
 
   collections() {

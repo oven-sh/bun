@@ -4438,6 +4438,7 @@ function renderHeaderInto(
   } else if (key === "keep-alive") bit = HeaderBits.keep_alive;
   else if (key === "transfer-encoding") bit = HeaderBits.transfer_encoding;
   else if (key === "content-length") bit = HeaderBits.content_length;
+  else if (key === "trailer") bit = HeaderBits.trailer;
   pushRenderedHeader(flat, res, key, name, value);
   return bit;
 }
@@ -4450,7 +4451,12 @@ function transferEncodingAmong(res: $Node.ServerResponse, entries: unknown[] | n
 }
 
 // `isItself`: `res` is the response of `exchange`, and no proxy or heir of it.
-function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | undefined, isItself: boolean): unknown[] {
+function renderNativeHeaders(
+  res: $Node.ServerResponse,
+  exchange: Exchange | undefined,
+  isItself: boolean,
+  fromEnd: boolean,
+): unknown[] {
   let autoHeaders = 0;
   let keepAliveSecs = 0;
   let bits = isItself ? exchange!.headerBits : HeaderBits.spilled;
@@ -4513,7 +4519,11 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
     } else if (!chunkedByDefault) {
       closeDelimited = true;
       res._last = true;
-    } else if (res._removedTE) {
+    } else if (
+      res._removedTE &&
+      // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+      (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || (bits & HeaderBits.trailer) !== 0)
+    ) {
       closeDelimited = true;
       res._last = true;
     } else if (
@@ -5656,7 +5666,7 @@ ServerResponse.prototype.end = function (
   let isQueued = false;
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
-    const renderedHeaders = renderNativeHeaders(this, exchange, true) as string[];
+    const renderedHeaders = renderNativeHeaders(this, exchange, true, true) as string[];
     const statusCode =
       (exchange.flags & ExchangeFlags.may_have_taken_head) !== 0 ||
       !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(this, ServerResponse))
@@ -6134,7 +6144,7 @@ function writeToHandle(
 ): number {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
   const isOfExchange = exchange !== undefined && exchange.response === res;
-  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
+  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange, false) as string[];
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   const autoHeaders = renderedAutoHeaders;
@@ -6584,7 +6594,12 @@ function writeHeadToHandle(
   exchange: Exchange | undefined,
   handle: $Node.NodeHTTPResponse,
 ): void {
-  const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
+  const renderedHeaders = renderNativeHeaders(
+    res,
+    exchange,
+    exchange !== undefined && exchange.response === res,
+    false,
+  );
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   handle.writeHead(statusCode, statusMessage, renderedHeaders as string[], renderedAutoHeaders, renderedKeepAliveSecs);
@@ -6663,6 +6678,7 @@ function endInFullBehindHead(
       res,
       exchange,
       exchange !== undefined && exchange.response === res,
+      true,
     ) as string[];
     // It throws before it sends anything.
     let contentLength = handle.writeHeadAndEnd(

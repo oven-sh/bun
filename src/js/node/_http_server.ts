@@ -3118,7 +3118,7 @@ const kMaxNativeKeepAliveSecs = 0x7fffffff;
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
 
-function renderNativeHeaders(res) {
+function renderNativeHeaders(res, fromEnd) {
   // Computed in locals and published to the module out-params only at
   // return: String(value) below can run user toString() code that
   // re-enters this function, and |= on the shared slots would merge the
@@ -3218,7 +3218,11 @@ function renderNativeHeaders(res) {
         // Node's _storeHeader sets _last when useChunkedEncodingByDefault is false: no framing header, the body runs until the connection closes.
         closeDelimited = true;
         res._last = true;
-      } else if (res._removedTE) {
+      } else if (
+        res._removedTE &&
+        // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+        (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || headersMap?.["trailer"] !== undefined)
+      ) {
         closeDelimited = true;
         res._last = true;
       } else if (res._removedContLen || res[kFramingFrozenChunked]) {
@@ -3764,7 +3768,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
     {
-      const renderedHeaders = renderNativeHeaders(this);
+      const renderedHeaders = renderNativeHeaders(this, true);
       let contentLength;
       try {
         // It throws before it sends anything.
@@ -4072,7 +4076,7 @@ ServerResponse.prototype._send = function (data, encoding, callback, _byteLength
 // The first write takes the head with it, in one native call that throws before it sends anything.
 function writeToHandle(res, handle, chunk, encoding, strict) {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
-  const renderedHeaders = renderNativeHeaders(res);
+  const renderedHeaders = renderNativeHeaders(res, false);
   let result;
   try {
     result = handle.writeHeadAndWrite(
@@ -4236,7 +4240,7 @@ ServerResponse.prototype.flushHeaders = function () {
   if (handle.flags & NodeHTTPResponseFlags.closed_or_completed) return;
   let renderedHeaders;
   try {
-    renderedHeaders = renderNativeHeaders(this);
+    renderedHeaders = renderNativeHeaders(this, false);
     handle.writeHead(
       this[kSnapshotStatusCode] ?? this.statusCode,
       this[kSnapshotStatusMessage] ?? this.statusMessage,

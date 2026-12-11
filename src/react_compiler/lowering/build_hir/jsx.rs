@@ -13,7 +13,7 @@ use crate::hir::{
 use bun_ast::expr::Data as ExprData;
 use bun_ast::{E, Expr, G, Loc, Ref};
 
-use super::expr::lower_expression;
+use super::expr::{arena_utf8_from_utf16, lower_expression};
 use super::helpers::{
     lower_expression_to_temporary, lower_identifier, lower_object_property_key,
     lower_value_to_temporary,
@@ -21,9 +21,12 @@ use super::helpers::{
 use crate::lowering::hir_builder::{HirBuilder, convert_loc};
 use crate::program::JsxImportKind;
 
-fn estring_to_store_str(s: &E::EString) -> StoreStr {
-    if s.is_utf16 {
-        super::helpers::arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
+fn estring_to_store_str(
+    s: &E::EString,
+    loc: Option<SourceLocation>,
+) -> Result<StoreStr, CompilerError> {
+    Ok(if s.is_utf16 {
+        arena_utf8_from_utf16(s.slice16(), loc)?
     } else if s.next.is_some() {
         // `<a {...{ ["b" + "c"]: d }} />`: the parser inlines the spread, and joins the key into a rope.
         let mut buf: HirVec<u8> = AstAlloc::vec_with_capacity(s.len());
@@ -35,7 +38,7 @@ fn estring_to_store_str(s: &E::EString) -> StoreStr {
         StoreStr::new(buf.leak())
     } else {
         StoreStr::new(s.slice8())
-    }
+    })
 }
 
 fn lower_jsx_element_name(builder: &mut HirBuilder, tag: &Expr) -> Result<JsxTag, CompilerError> {
@@ -51,7 +54,7 @@ fn lower_jsx_element_name(builder: &mut HirBuilder, tag: &Expr) -> Result<JsxTag
             Ok(JsxTag::Place(temp))
         }
         ExprData::EString(s) => {
-            let name = estring_to_store_str(&s);
+            let name = estring_to_store_str(&s, loc)?;
             let bytes = name.slice();
             if let Some(idx) = bun_core::strings::index_of_char_usize(bytes, b':') {
                 let namespace = &bytes[..idx];
@@ -301,8 +304,8 @@ pub(super) fn lower_jsx_call(
                 props.extend(lower_prop_as_spread(builder, prop, key_expr)?);
                 continue;
             };
-            let _key_loc = convert_loc(key_expr.loc);
-            let name = estring_to_store_str(key_str);
+            let key_loc = convert_loc(key_expr.loc);
+            let name = estring_to_store_str(key_str, key_loc)?;
             let Some(value_expr) = prop.value.as_ref() else {
                 continue;
             };
@@ -359,8 +362,8 @@ pub(super) fn lower_jsx_call(
                         props.extend(lower_prop_as_spread(builder, prop, key_expr)?);
                         continue;
                     };
-                    let _key_loc = convert_loc(key_expr.loc);
-                    let name = estring_to_store_str(key_str);
+                    let key_loc = convert_loc(key_expr.loc);
+                    let name = estring_to_store_str(key_str, key_loc)?;
                     let Some(value_expr) = prop.value.as_ref() else {
                         continue;
                     };

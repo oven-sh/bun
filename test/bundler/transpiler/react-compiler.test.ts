@@ -4820,6 +4820,51 @@ describe("bundler", () => {
     },
   });
 
+  // A name is UTF-8 in the compiler, which has no form for half of a surrogate pair: the key became U+FFFD.
+  itBundled("react-compiler/KeyWithAnUnpairedSurrogate", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function Literal({ n }) {
+          return <b out={{ "\\ud83d": n, "\\ud83d\\ude00": n }} />;
+        }
+        function Computed({ n }) {
+          return <b out={{ ["\\ud83d"]: n }} />;
+        }
+        function Method({ n }) {
+          return <b out={{ "\\ud83d"() { return n; } }} />;
+        }
+        function Pattern({ it }) {
+          const { "\\ud83d": n } = it;
+          return <b out={{ n }} />;
+        }
+        function Spread({ n }) {
+          return <b {...{ "\\ud83d": n }} />;
+        }
+        for (const Component of [Literal, Computed, Method, Pattern, Spread]) {
+          const { out, ...props } = Component({ n: 1, it: { "\\ud83d": 1 } }).props;
+          console.log(Component.name, JSON.stringify(Object.keys(out ?? props)), out?.n);
+        }
+      `,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+      "/node_modules/react/index.js": `exports.createElement = (type, props) => ({ type, props });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = exports.jsxs = (type, props) => ({ type, props });`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => ({ type, props });`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: {
+      stdout: String.raw`
+        Literal ["\ud83d","😀"] undefined
+        Computed ["\ud83d"] undefined
+        Method ["\ud83d"] undefined
+        Pattern ["n"] 1
+        Spread ["\ud83d"] undefined
+      `,
+    },
+  });
+
   // The parser inlines a spread object literal into the props.
   itBundled("react-compiler/JsxSpreadWithAComputedKey", {
     files: {

@@ -7,7 +7,7 @@ use bun_ast::{self as ast, Expr, G, OpCode, OptionalChain, Ref};
 
 use crate::lowering::hir_builder::{HirBuilder, convert_loc};
 
-use super::expr::lower_reorderable_expression;
+use super::expr::{arena_utf8_from_utf16, lower_reorderable_expression};
 use super::lower_expression;
 
 #[inline]
@@ -1156,7 +1156,7 @@ pub(super) fn lower_object_property_key(
         // A rope, as in `{ ["a" + "b"]: x }`, is lowered like any other computed key.
         Data::EString(s) if s.next.is_none() => {
             let name = if s.is_utf16 {
-                arena_str(&bun_core::strings::to_utf8_alloc(s.slice16()))
+                arena_utf8_from_utf16(s.slice16(), convert_loc(key.loc))?
             } else {
                 StoreStr::new(s.slice8())
             };

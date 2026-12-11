@@ -41,6 +41,10 @@
  * right after `bun -e` and before the rest. Not on Windows, where the app's
  * pty, shell and unix-socket features do not apply.
  *
+ * A program compiled ahead of time has no use for the parser and the JITs, and
+ * runs on a runtime that nothing else enters. On linux the programs in aot/ go
+ * first, from the smallest up, then the app compiled that way (`arrangeBlocks`).
+ *
  * `--hints=<file>[,<file>]` puts names from symbol lists ahead of everything
  * traced here: an application that traces itself knows its own hot set better
  * than any stand-in. The lists may come from another build of bun, so names
@@ -68,6 +72,7 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   closeSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -105,6 +110,16 @@ const MIN_FUNCTIONS = 4000;
  */
 const WORKLOAD_TIMEOUT_MS = 120_000;
 
+const EVAL_BLOCK = "bun -e";
+const OTHER_BLOCK = "other workloads";
+
+/**
+ * A trimmable link regroups the order file by feature, but not across a comment
+ * (scripts/build/trim/linker-elf.ts). These blocks end with one. Each costs a
+ * trimmed executable up to 100 KB that can no longer be cut out.
+ */
+const SEPARATE_BLOCKS = ["aot start", "aot work", "aot threads", "aot server"];
+
 /** Typed into cli-fixture.js. `quit` is what makes it exit. */
 const CLI_INPUT = "world\none\ntwo\nquit\n";
 
@@ -120,6 +135,8 @@ interface Workload {
   /** Run on a pseudo-terminal rather than pipes (see ptyrun.c). */
   tty?: boolean;
   env?: Record<string, string>;
+  /** The block of the order file that takes what it enters first. Defaults to `OTHER_BLOCK`. */
+  block?: string;
 }
 
 /** Many small workloads, run several at a time and reported as one line. */
@@ -766,31 +783,42 @@ export function sameCode(profile: string, exe: string): boolean {
   }
 }
 
-/**
- * Appends to `order` every name at `addresses` that is not in it yet. Returns
- * how many names that added, and how many addresses had no name at all.
- */
+/** Appends to `order` every name at `addresses` that is not in it yet. */
 export function appendNames(
   order: string[],
   seen: Set<string>,
   symbols: Map<number, string[]>,
   addresses: Iterable<number>,
-): { added: number; unresolved: number } {
-  const before = order.length;
-  let unresolved = 0;
+): void {
   for (const address of addresses) {
-    const names = symbols.get(address);
-    if (!names) {
-      unresolved++;
-      continue;
-    }
-    for (const name of names) {
+    for (const name of symbols.get(address) ?? []) {
       if (seen.has(name)) continue;
       seen.add(name);
       order.push(name);
     }
   }
-  return { added: order.length - before, unresolved };
+}
+
+/**
+ * Gives each function to the first block that entered it. Inside a block, what
+ * the blocks named in `keptDense` entered too goes first and in their order, so
+ * that their runs keep only the front of it resident.
+ */
+export function arrangeBlocks(entered: Map<string, Set<number>>, keptDense: string[]): Map<string, number[]> {
+  const placed = new Set<number>();
+  const blocks = new Map<string, number[]>();
+  for (const [name, addresses] of entered) {
+    const block: number[] = [];
+    for (const sharer of [...keptDense, name]) {
+      for (const address of entered.get(sharer) ?? []) {
+        if (placed.has(address) || !addresses.has(address)) continue;
+        placed.add(address);
+        block.push(address);
+      }
+    }
+    blocks.set(name, block);
+  }
+  return blocks;
 }
 
 /** One name per line; `#` starts a comment, as in the order file itself. */
@@ -825,9 +853,10 @@ export function readFeatures(path: string): { names: string[]; required: string[
  * with the binary under trace, and returns a workload per feature, in the
  * order app/features.txt gives. Each is a run of that executable on a terminal
  * with one feature selected, so what the order file takes from a run is that
- * feature's code and whatever earlier runs had not already entered.
+ * feature's code and whatever earlier runs had not already entered. `aot` is the
+ * same app compiled ahead of time.
  */
-function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
+function appWorkloads(bunProfile: string, scratch: string): { bytecode: WorkloadGroup; aot(): WorkloadGroup } {
   const source = join(here, "app");
   const tree = join(scratch, "app");
   const data = join(scratch, "app-data");
@@ -872,69 +901,77 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
 
   const features = readFeatures(join(source, "features.txt"));
   const env = { ORDERFILE_APP_DATA: data, TMPDIR: temp, TERM: "xterm-256color" };
-  const name = (feature: string) => `app ${feature}`;
+  const group = (group: string, exe: string, block: string, names: string[]): WorkloadGroup => {
+    const name = (feature: string) => `${group} ${feature}`;
+    return {
+      group,
+      required: ["startup", ...features.required].map(name),
+      workloads: ["startup", ...names].map(feature => ({
+        name: name(feature),
+        block,
+        exe,
+        args: [],
+        // Not wherever the generator was started: a bunfig.toml or package.json there would be read on every start.
+        cwd: temp,
+        tty: true,
+        // The terminal features read keys; everything else ignores its stdin.
+        ...(feature.startsWith("tui_") ? { input: "hello\r" } : {}),
+        env: { ...env, ORDERFILE_FEATURES: feature },
+      })),
+    };
+  };
+  // It requires files by a path that is relative to the bundle, and `--aot` makes no bundle.
+  const aotNames = features.names.filter(name => name !== "gap_embedded_cjs");
   return {
-    group: "app",
-    required: ["startup", ...features.required].map(name),
-    workloads: ["startup", ...features.names].map(feature => ({
-      name: name(feature),
-      exe,
-      args: [],
-      // Not wherever the generator was started: a bunfig.toml or package.json there would be read on every start.
-      cwd: temp,
-      tty: true,
-      // The terminal features read keys; everything else ignores its stdin.
-      ...(feature.startsWith("tui_") ? { input: "hello\r" } : {}),
-      env: { ...env, ORDERFILE_FEATURES: feature },
-    })),
+    bytecode: group("app", exe, OTHER_BLOCK, features.names),
+    aot: () => group("aot app", compileAheadOfTime(bunProfile, tree, join("src", "main.js")), "aot app", aotNames),
   };
 }
 
-/** Compiles `main`, which can import aot-fixture.js as `./fixture.js`, ahead of time in the new directory `cwd`. */
-function compileAheadOfTime(bunProfile: string, cwd: string, main: string): string {
-  const exe = join(cwd, "orderfile-aot");
-  mkdirSync(cwd);
-  copyFileSync(join(here, "aot-fixture.js"), join(cwd, "fixture.js"));
-  writeFileSync(join(cwd, "main.js"), main);
-  const build = runCommand([bunProfile, "build", "--compile", "--aot", "main.js", "--outfile", exe], {
+/** Returns the executable. It may fail `sameCode`: a trimmable bun's tools are cut out, and the rest keeps its addresses. */
+function compileAheadOfTime(bunProfile: string, cwd: string, entryPoint: string): string {
+  const exe = join(cwd, `orderfile-aot-${basename(entryPoint, ".js")}`);
+  const build = runCommand([bunProfile, "build", "--compile", "--aot", entryPoint, "--outfile", exe], {
     cwd,
-    label: "bun build --compile --aot",
+    label: `bun build --compile --aot ${entryPoint}`,
     timeout: WORKLOAD_TIMEOUT_MS,
   });
-  if (build.status !== 0) {
-    throw new Error(`could not compile ${basename(cwd)}-fixture.js\n${build.stdout}${build.stderr}`);
-  }
-  if (!sameCode(bunProfile, exe)) {
-    throw new Error(`--aot did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
-  }
+  if (build.status !== 0) throw new Error(`could not compile ${entryPoint}\n${build.stdout}${build.stderr}`);
   return exe;
 }
 
-/** Compiles aot-fixture.js ahead of time, and returns a run that only starts and one that allocates enough to be collected. */
+/** Compiles the programs in aot/. Each is an executable of its own: what a program may reach decides how it starts. */
 export function aotWorkloads(bunProfile: string, scratch: string): Workload[] {
   const cwd = join(scratch, "aot");
-  // A program of one module skips most of module evaluation.
-  const exe = compileAheadOfTime(bunProfile, cwd, `import "./fixture.js";\nprocess.exit(0);\n`);
-  return [
-    { name: "aot startup", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "0" } },
-    { name: "aot program", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "100000" } },
-  ];
-}
-
-/** The same for threads-fixture.js. */
-export function threadsWorkloads(bunProfile: string, scratch: string): Workload[] {
-  const cwd = join(scratch, "threads");
-  const exe = compileAheadOfTime(bunProfile, cwd, readFileSync(join(here, "threads-fixture.js"), "utf8"));
-  return [
-    { name: "threads startup", exe, args: [], cwd, env: { ORDERFILE_JOBS: "0" } },
-    { name: "threads program", exe, args: [], cwd, env: { ORDERFILE_JOBS: "200" } },
-  ];
+  cpSync(join(here, "aot"), cwd, { recursive: true });
+  for (const [name, count] of Object.entries({ small: 1000, large: 100_000 })) {
+    const lines = Array.from({ length: count }, (_, id) => `${id} Item-${(id * 7919) % count}`);
+    writeFileSync(join(cwd, `${name}.txt`), lines.join("\n"));
+  }
+  const blocks = {
+    "aot start": ["hello"],
+    "aot work": ["script", "program"],
+    "aot threads": ["threads"],
+    "aot server": ["server"],
+    "aot idioms": ["program idioms", "threads idioms"],
+  };
+  const executables: Record<string, string> = {};
+  return Object.entries(blocks).flatMap(([block, commands]) =>
+    commands.flatMap(command => {
+      const [program, ...args] = command.split(" ") as [string, ...string[]];
+      const exe = (executables[program] ??= compileAheadOfTime(bunProfile, cwd, `${program}.js`));
+      const workload = { name: `aot ${command}`, block, exe, args, cwd, env: { ORDERFILE_AOT_DATA: cwd } };
+      // With one core the collector has another scheduler and no helpers.
+      const env = { ...workload.env, WTF_numberOfProcessorCores: "1" };
+      return [workload, { ...workload, name: `${workload.name}, 1 core`, env }];
+    }),
+  );
 }
 
 /** The longest of a group's runs takes ~15 s under trace (the app's idle feature waits 11.5 s). */
 const GROUP_WORKLOAD_TIMEOUT_MS = 60_000;
 
-/** For a whole group (~30 s on a developer's machine). CI kills the trace-order step at 15 minutes without a word (.buildkite/ci.ts). */
+/** For all groups together (~30 s each on a developer's machine). CI kills the trace-order step at 15 minutes without a word (.buildkite/ci.ts). */
 const GROUP_TIMEOUT_MS = 8 * 60_000;
 
 /** More failures than this share of a group means the group is broken, not that a feature had a bad day. */
@@ -1079,8 +1116,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     );
 
     // ── Representative workloads ──────────────────────────────────────────────
-    // Order matters: earlier workloads get the densest placement, so the plain
-    // runtime startup path comes first.
+    // Order matters: earlier workloads get the densest placement.
     const fixtures = join(scratch, "fixtures");
     mkdirSync(join(fixtures, "tests"), { recursive: true });
     writeFileSync(
@@ -1136,11 +1172,13 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     const installEnv = { BUN_INSTALL_CACHE_DIR: join(scratch, "install-cache") };
 
     await checkpoint(interrupted);
+    const apps = windows ? undefined : appWorkloads(bunProfile, scratch);
+    await checkpoint(interrupted);
     const steps: (Workload | WorkloadGroup)[] = [
-      { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : aotWorkloads(bunProfile, scratch)),
-      ...(process.platform === "linux" ? threadsWorkloads(bunProfile, scratch) : []),
-      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
+      // On macOS the tracer knows one run of code, and an executable without the tools has many.
+      ...(process.platform === "linux" ? [...aotWorkloads(bunProfile, scratch), apps!.aot()] : []),
+      { name: "bun -e", args: ["-e", "console.log(1)"], block: EVAL_BLOCK },
+      ...(apps ? [apps.bytecode] : []),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },
@@ -1176,7 +1214,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     }
     const hinted = order.length;
 
-    // ── Trace each workload, emit every name not yet seen ─────────────────────
+    // ── Trace each workload ───────────────────────────────────────────────────
     let launches = 0;
     const tracedAddresses = new Set<number>();
     /** What one workload runs as, its environment, and where its trace goes. */
@@ -1199,21 +1237,31 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       return { cmd, options, out };
     };
     let traces = 0;
-    const emit = (addresses: number[]) => {
+    const entered = new Map<string, Set<number>>();
+    const record = ({ block = OTHER_BLOCK }: Workload, addresses: number[]) => {
       traces++;
-      for (const address of addresses) tracedAddresses.add(address);
-      return appendNames(order, seen, symbols, addresses);
+      const before = tracedAddresses.size;
+      if (!entered.has(block)) entered.set(block, new Set());
+      for (const address of addresses) {
+        tracedAddresses.add(address);
+        entered.get(block)!.add(address);
+      }
+      return {
+        added: tracedAddresses.size - before,
+        unresolved: addresses.filter(address => !symbols.has(address)).length,
+      };
     };
 
+    const deadline = Date.now() + GROUP_TIMEOUT_MS;
     for (const step of steps) {
       await checkpoint(interrupted);
       if (!("workloads" in step)) {
         const { cmd, options, out } = launch(step);
         const r = runCommand(cmd, { ...options, timeout: WORKLOAD_TIMEOUT_MS });
         if (r.status !== 0) throw new Error(`workload "${step.name}" exited ${r.status}\n${r.stderr}`);
-        const { added, unresolved } = emit(readTrace(out, step.name));
+        const { added, unresolved } = record(step, readTrace(out, step.name));
         const note = unresolved ? ` (${unresolved} unresolved)` : "";
-        log(`  ${step.name.padEnd(21)} +${added} functions${note}`);
+        log(`  ${step.name.padEnd(26)} +${added} functions${note}`);
         continue;
       }
 
@@ -1234,7 +1282,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           concurrency: GROUP_CONCURRENCY,
           required: new Set(step.required),
           maxFailures: Math.floor(names.length * MAX_GROUP_FAILURES),
-          timeoutMs: GROUP_TIMEOUT_MS,
+          timeoutMs: Math.max(0, deadline - Date.now()),
           interrupted,
         },
       );
@@ -1242,16 +1290,16 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       let added = 0;
       let unresolved = 0;
       let resolved = 0;
-      for (const trace of results) {
+      for (const [i, trace] of results.entries()) {
         if (!trace) continue;
-        const result = emit(trace);
+        const result = record(step.workloads[i]!, trace);
         added += result.added;
         unresolved += result.unresolved;
         resolved += trace.length - result.unresolved;
       }
       const ran = `${names.length - failures.length} of ${names.length} runs`;
       const note = unresolved ? ` (${unresolved} unresolved)` : "";
-      log(`  ${`${step.group} (${ran})`.padEnd(21)} +${added} functions${note}`);
+      log(`  ${`${step.group} (${ran})`.padEnd(26)} +${added} functions${note}`);
       if (failures.length) {
         console.warn(
           `warning: what only these ${step.group} workloads enter is missing from the order file: ` +
@@ -1259,8 +1307,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
         );
         for (const failure of failures) console.warn(failure.message);
       }
-      // sameCode compared the group's executable with the profile byte for byte;
-      // what only shows at run time (a load address the tracer got wrong) shows here.
+      // What sameCode cannot see (a load address the tracer got wrong) shows here.
       if (unresolved > resolved) {
         throw new Error(`the ${step.group} workloads' traces do not match ${basename(bunProfile)}'s symbols`);
       }
@@ -1274,15 +1321,21 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       );
     }
 
+    for (const [name, addresses] of arrangeBlocks(entered, [EVAL_BLOCK, OTHER_BLOCK])) {
+      appendNames(order, seen, symbols, addresses);
+      // Hints would make the first block too large to keep separate.
+      if (!hinted && SEPARATE_BLOCKS.includes(name)) order.push(`# end of ${name}`);
+    }
+
     const header = [
       `# ${tracer.linker}: functions bun executes while starting up,`,
       "# in first-entry order, so they land together at the front of .text.",
       "# Generated by scripts/orderfile/generate.ts — not committed.",
-      `# ${order.length} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
+      `# ${seen.size} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
     ];
     await checkpoint(interrupted);
     writeFileSync(outPath, header.join("\n") + "\n" + order.join("\n") + "\n");
-    return { count: order.length, outPath };
+    return { count: seen.size, outPath };
   });
 }
 

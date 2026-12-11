@@ -71,9 +71,24 @@ const program = `
       for (let i = 0; i < 5e5; i++) map.set((i * 7919) % 5e4, tree(3));
       return count(map.get(0));
     },
+    weakChain() {
+      const links = new WeakMap();
+      const first = {};
+      for (let i = 0, key = first; i < 24; i++) links.set(key, (key = { trees: forest(8) }));
+      Bun.gc(true);
+      console.error("MEASURE");
+      for (let i = 0; i < 1200; i++) recent[0] = tree(14);
+      return links.has(first);
+    },
   };
   globalThis.result = cases[process.argv[2]]();
 `;
+
+const oneCore = {
+  BUN_JSC_numberOfGCMarkers: "1",
+  BUN_JSC_useStochasticMutatorScheduler: "0",
+  BUN_JSC_gcIncrementScale: "1",
+};
 
 describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compiled program", () => {
   let dir: ReturnType<typeof tempDir>;
@@ -137,14 +152,31 @@ describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compi
   });
 
   test.each(["0", "1"])("finishes marking although a large Map keeps changing (pacer: %s)", async pacer => {
-    // The scheduler of a machine with few cores.
-    const collections = await collectionsOf("largeMap", {
-      BUN_JSC_numberOfGCMarkers: "1",
-      BUN_JSC_useStochasticMutatorScheduler: "0",
-      BUN_JSC_gcIncrementScale: "1",
-      BUN_JSC_useCollectionPacer: pacer,
-    });
+    const collections = await collectionsOf("largeMap", { ...oneCore, BUN_JSC_useCollectionPacer: pacer });
     const rounds = collections.map(log => log.split("i#").length - 1);
     expectAtMost("the longest collection", Math.max(...rounds), 16, "rounds of constraints");
+  });
+
+  test("does not pause longer with each link of a chain of WeakMap entries", async () => {
+    const collections = await collectionsOf("weakChain", {
+      ...oneCore,
+      BUN_JSC_useGenerationalGC: "0",
+      BUN_JSC_gcMaxHeapSize: String(100 << 20),
+    });
+    const longestPauses = collections
+      .filter(log => log.includes("END]"))
+      .map(log => Math.max(...Array.from(log.matchAll(/ p=([\d.]+)ms/g), match => Number(match[1]))));
+    expectAtMost("the longest pause of the quietest collection", Math.min(...longestPauses), 8, "ms");
+  });
+
+  test("finishes marking although the large Map that a helper visits keeps changing", async () => {
+    const collections = await collectionsOf("largeMap", {
+      BUN_JSC_numberOfGCMarkers: "4",
+      BUN_JSC_useStochasticMutatorScheduler: "0",
+      BUN_JSC_useCollectionPacer: "0",
+      BUN_JSC_gcMaxHeapSize: String(16 << 20),
+    });
+    const rounds = collections.map(log => log.split("i#").length - 1);
+    expectAtMost("the longest collection", Math.max(...rounds), 12, "rounds of constraints");
   });
 });

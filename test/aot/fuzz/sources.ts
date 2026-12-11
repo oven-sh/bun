@@ -766,6 +766,7 @@ const generated =
 // constructors make an object, which functions can be reached), other programs in the same build hide it: of the faults that the last two
 // once found alone, fifty programs to a build showed a sixth and two thirds.
 const standAlone = new Set([
+  "names-that-are-numbers-and-objects",
   "workers-terminated-midway",
   "unseen-code-mutates-arguments",
   "number-arrays-through-map-filter",
@@ -1037,6 +1038,7 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
   ])
     sources[name] = generated(name, generateOf(name));
   for (const name of [
+    "names-that-are-numbers-and-objects",
     "out-of-memory-recovery",
     "single-reference-objects",
     "uncaught-errors",

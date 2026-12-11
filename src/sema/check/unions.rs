@@ -15,7 +15,8 @@ type Flat = smallvec::SmallVec<[TypeId; 16]>;
 struct MembersByFlags {
     /// `includes` in `addTypeToIntersection`.
     includes: u32,
-    /// The first member that has one of the `tf::UNIT` flags.
+    /// The first member that has one of the `tf::UNIT` flags, or the enum member that took the place of that plain
+    /// literal.
     unit: Option<TypeId>,
 }
 
@@ -32,12 +33,24 @@ impl MembersByFlags {
         }
     }
 
-    /// Adds the members of `other`.
-    fn add(&mut self, other: MembersByFlags) {
-        // No value has two different unit types. Setting the `object` flag next to the unit flags signals that to
-        // `has_disjoint_domains`.
-        if other.unit.is_some() && other.unit != self.unit && self.includes & tf::UNIT != 0 {
-            self.includes |= tf::NON_PRIMITIVE;
+    /// Adds the members of `other`, with what `addTypeToIntersection` adds to `includes` for them. That is the same in
+    /// any order of the members.
+    fn add(&mut self, other: MembersByFlags, c: &Checker<'_, '_>) {
+        if let Some(added) = other.unit
+            && other.unit != self.unit
+            && self.includes & tf::UNIT != 0
+        {
+            let has_enum_member = (self.includes | other.includes) & tf::ENUM_LITERAL != 0;
+            match self.unit.filter(|_| has_enum_member) {
+                // An enum member is a subtype of the plain literal with the same value, so it alone is left of the two.
+                Some(unit) if c.matching_non_enum_literal(added) == Some(unit) => {
+                    self.unit = other.unit;
+                }
+                Some(unit) if c.matching_non_enum_literal(unit) == Some(added) => {}
+                // No value has two other unit types. Setting the `object` flag next to the unit flags signals that to
+                // `has_disjoint_domains`.
+                _ => self.includes |= tf::NON_PRIMITIVE,
+            }
         }
         self.includes |= other.includes;
         self.unit = self.unit.or(other.unit);
@@ -1985,71 +1998,120 @@ impl<'p, 's> Checker<'p, 's> {
         self.intersection_ex(types, true, None)
     }
 
+    /// `getMatchingNonEnumLiteral`: the plain literal type with the value of an enum member. tsgo finds a number literal
+    /// type in a map by its value, where `NaN` finds nothing and `-0` finds `0`.
+    fn matching_non_enum_literal(&self, ty: TypeId) -> Option<TypeId> {
+        match *self.data(ty) {
+            TypeData::EnumLit {
+                value: EnumValue::String(value),
+                ..
+            } => Some(self.string_literal(value, false)),
+            TypeData::EnumLit {
+                value: EnumValue::Number(bits),
+                ..
+            } => {
+                let value = f64::from_bits(bits);
+                (!value.is_nan()).then(|| self.number_literal(value, false))
+            }
+            _ => None,
+        }
+    }
+
     /// `addTypesToIntersection`, `addTypeToIntersection`. Preserves the order, which matters for overloads, and only
-    /// removes duplicates. Returns `found` plus what the types add.
+    /// removes duplicates. Returns `includes` plus what the types add.
     fn add_types_to_intersection<const IS_LONG: bool>(
         &mut self,
         set: &mut Flat,
         members: &mut FxHashSet<TypeId>,
-        mut found: MembersByFlags,
+        mut includes: u32,
         types: &[TypeId],
-    ) -> MembersByFlags {
+    ) -> u32 {
         for &ty in types {
             let ty = self.regular(ty);
             if let TypeData::Intersection(inner) = self.data(ty) {
                 cold_path();
-                found = if IS_LONG {
-                    self.add_types_to_intersection::<true>(set, members, found, inner)
+                includes = if IS_LONG {
+                    self.add_types_to_intersection::<true>(set, members, includes, inner)
                 } else if inner.len() > set.inline_size() {
                     members.clear();
                     members.extend(set.iter().copied());
-                    self.add_types_to_intersection::<true>(set, members, found, inner)
+                    self.add_types_to_intersection::<true>(set, members, includes, inner)
                 } else {
-                    self.add_types_to_intersection::<false>(set, members, found, inner)
+                    self.add_types_to_intersection::<false>(set, members, includes, inner)
                 };
                 continue;
             }
             // Only the first of the types that count as `{}` is added.
             if self.is_empty_anonymous_object_type(ty) {
                 cold_path();
-                if found.includes & tf::INCLUDES_EMPTY_OBJECT == 0 {
-                    found.includes |= tf::INCLUDES_EMPTY_OBJECT;
+                if includes & tf::INCLUDES_EMPTY_OBJECT == 0 {
+                    includes |= tf::INCLUDES_EMPTY_OBJECT;
                     set.push(ty);
                 }
                 continue;
             }
             let flags = self.flags(ty);
-            let one = MembersByFlags::of(ty, flags);
             if flags & (tf::ANY | tf::UNKNOWN) != 0 {
                 cold_path();
                 if ty == TypeId::UNRESOLVED {
-                    found.includes |= tf::INCLUDES_UNRESOLVED;
+                    includes |= tf::INCLUDES_UNRESOLVED;
                 }
                 if self.is_error_type(ty) {
-                    found.includes |= tf::INCLUDES_ERROR;
+                    includes |= tf::INCLUDES_ERROR;
                 }
                 if ty == TypeId::WILDCARD {
-                    found.includes |= tf::INCLUDES_WILDCARD;
+                    includes |= tf::INCLUDES_WILDCARD;
                 }
             } else if self.p.files.options.strict_null_checks || flags & tf::NULLABLE == 0 {
-                let member = one.unit.unwrap_or(ty);
-                if member != ty {
-                    cold_path();
-                    found.includes |= tf::INCLUDES_MISSING_TYPE;
-                }
+                // The missing type is the member `undefined`.
+                let member = match ty {
+                    TypeId::MISSING => {
+                        cold_path();
+                        includes |= tf::INCLUDES_MISSING_TYPE;
+                        TypeId::UNDEFINED
+                    }
+                    _ => ty,
+                };
                 let is_new = match IS_LONG {
                     true => members.insert(member),
                     false => !set.contains(&member),
                 };
                 if is_new {
+                    if flags & tf::UNIT != 0 && includes & tf::UNIT != 0 {
+                        cold_path();
+                        // An enum member is a subtype of the plain literal with the same value: it takes the place of
+                        // that literal, and the literal isn't added next to it.
+                        if flags & tf::ENUM_LITERAL != 0 {
+                            if let Some(literal) = self.matching_non_enum_literal(member)
+                                && let Some(at) = set.iter().position(|&it| it == literal)
+                            {
+                                set[at] = member;
+                                if IS_LONG {
+                                    members.remove(&literal);
+                                }
+                                includes |= flags & tf::INCLUDES_MASK;
+                                continue;
+                            }
+                        } else if flags & (tf::STRING_LITERAL | tf::NUMBER_LITERAL) != 0
+                            && includes & tf::ENUM_LITERAL != 0
+                            && (set.iter())
+                                .any(|&it| self.matching_non_enum_literal(it) == Some(member))
+                        {
+                            if IS_LONG {
+                                members.remove(&member);
+                            }
+                            continue;
+                        }
+                        // No value has two other unit types. Setting the `object` flag next to the unit flags signals
+                        // that to `has_disjoint_domains`.
+                        includes |= tf::NON_PRIMITIVE;
+                    }
                     set.push(member);
                 }
-                found.add(one);
-                continue;
             }
-            found.includes |= one.includes;
+            includes |= flags & tf::INCLUDES_MASK;
         }
-        found
+        includes
     }
 
     /// `getIntersectionTypeEx`, with an alias.
@@ -2124,12 +2186,11 @@ impl<'p, 's> Checker<'p, 's> {
         alias: Option<(Sym, &[TypeId])>,
     ) -> TypeId {
         let mut set = Flat::with_capacity(types.len());
-        let (mut members, found) = (FxHashSet::default(), MembersByFlags::default());
-        let found = match types.len() > set.inline_size() {
-            true => self.add_types_to_intersection::<true>(&mut set, &mut members, found, types),
-            false => self.add_types_to_intersection::<false>(&mut set, &mut members, found, types),
+        let mut members = FxHashSet::default();
+        let includes = match types.len() > set.inline_size() {
+            true => self.add_types_to_intersection::<true>(&mut set, &mut members, 0, types),
+            false => self.add_types_to_intersection::<false>(&mut set, &mut members, 0, types),
         };
-        let includes = found.includes;
         if includes & tf::NEVER != 0 {
             return if set.contains(&TypeId::SILENT_NEVER) {
                 TypeId::SILENT_NEVER
@@ -2289,8 +2350,9 @@ impl<'p, 's> Checker<'p, 's> {
             || overlaps_another_domain(tf::VOID_LIKE)
     }
 
-    /// Returns `None` if `add_types_to_intersection` does more with `ty` than read flags: it replaces a fresh literal
-    /// type, asks an object type that can count as `{}` for its members, or meets `any`, `unknown` or `never`.
+    /// Returns `None` if `add_types_to_intersection` does more with `ty` than read flags and compare unit types: it
+    /// replaces a fresh literal type, asks an object type that can count as `{}` for its members, or meets `any`,
+    /// `unknown` or `never`.
     fn members_by_flags(&self, ty: TypeId) -> Option<MembersByFlags> {
         if !self.has_no_fresh_literal(ty) {
             return None;
@@ -2310,7 +2372,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !is_read_by_flags {
                 return None;
             }
-            found.add(MembersByFlags::of(member, flags));
+            found.add(MembersByFlags::of(member, flags), self);
         }
         Some(found)
     }
@@ -2444,7 +2506,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let start = starts.get(j).copied().unwrap_or(0);
                 let one = by_flags.get(start + chosen).copied().flatten();
                 combined = combined.zip(one).map(|(mut all, one)| {
-                    all.add(one);
+                    all.add(one, self);
                     all
                 });
             }
@@ -2597,9 +2659,14 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
-    /// `eachUnionContains`: every union has `t` or what matches it.
+    /// `eachUnionContains`: every union has `t` or what matches it. The plain literal with the value of an enum member
+    /// matches that member too.
     fn each_union_contains(&self, unions: &[TypeId], t: TypeId) -> bool {
-        (unions.iter()).all(|&union| self.union_contains_type(union, t))
+        unions.iter().all(|&union| {
+            self.union_contains_type(union, t)
+                || (self.matching_non_enum_literal(t))
+                    .is_some_and(|literal| self.contains_type(self.parts(union), literal))
+        })
     }
 
     /// `unionContainsType` with `matchSymbol`. A union that has `string` contains `"a"`, and `undefined` and the missing

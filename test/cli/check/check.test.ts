@@ -6036,9 +6036,9 @@ export {};
       });
       const { stdout } = await check(dir, ["--noErrorTruncation", "--exactOptionalPropertyTypes"]);
       expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(12,7): error TS2322: Type '["a"] | [1] | [unique symbol] | [Color.Red] | ["a" & { y: 2; }] | ["b" & { y: 2; }] | [1 & { y: 2; }] | [2n & { y: 2; }] | [true & { y: 2; }] | [unique symbol & { y: 2; }] | [Color.Red & { y: 2; }] | [{ x: 1; } & "c"] | [{ x: 1; } & 1] | [{ x: 1; } & 3n] | [{ x: 1; } & false] | [{ x: 1; } & unique symbol] | [{ x: 1; } & Color.Red] | [{ x: 1; } & Color.Green] | [{ x: 1; } & { y: 2; }] | [{ x: 1; } & \`a\${string}\`]' is not assignable to type 'never'.
+        "a.ts(12,7): error TS2322: Type '["a"] | [1] | [unique symbol] | [Color.Red] | [Color.Green] | ["a" & { y: 2; }] | ["b" & { y: 2; }] | [1 & { y: 2; }] | [2n & { y: 2; }] | [true & { y: 2; }] | [unique symbol & { y: 2; }] | [Color.Red & { y: 2; }] | [{ x: 1; } & "c"] | [{ x: 1; } & 1] | [{ x: 1; } & 3n] | [{ x: 1; } & false] | [{ x: 1; } & unique symbol] | [{ x: 1; } & Color.Red] | [{ x: 1; } & Color.Green] | [{ x: 1; } & { y: 2; }] | [{ x: 1; } & \`a\${string}\`]' is not assignable to type 'never'.
           Type '["a"]' is not assignable to type 'never'.
-        a.ts(13,7): error TS2322: Type '["a"] | [1] | [unique symbol] | [Color.Red] | ["c" & { x: 1; }] | [1 & { x: 1; }] | [3n & { x: 1; }] | [false & { x: 1; }] | [unique symbol & { x: 1; }] | [Color.Red & { x: 1; }] | [Color.Green & { x: 1; }] | [{ y: 2; } & "a"] | [{ y: 2; } & "b"] | [{ y: 2; } & 1] | [{ y: 2; } & 2n] | [{ y: 2; } & true] | [{ y: 2; } & unique symbol] | [{ y: 2; } & Color.Red] | [{ y: 2; } & { x: 1; }] | [\`a\${string}\` & { x: 1; }]' is not assignable to type 'never'.
+        a.ts(13,7): error TS2322: Type '["a"] | [1] | [unique symbol] | [Color.Red] | [Color.Green] | ["c" & { x: 1; }] | [1 & { x: 1; }] | [3n & { x: 1; }] | [false & { x: 1; }] | [unique symbol & { x: 1; }] | [Color.Red & { x: 1; }] | [Color.Green & { x: 1; }] | [{ y: 2; } & "a"] | [{ y: 2; } & "b"] | [{ y: 2; } & 1] | [{ y: 2; } & 2n] | [{ y: 2; } & true] | [{ y: 2; } & unique symbol] | [{ y: 2; } & Color.Red] | [{ y: 2; } & { x: 1; }] | [\`a\${string}\` & { x: 1; }]' is not assignable to type 'never'.
           Type '["a"]' is not assignable to type 'never'.
         a.ts(14,7): error TS2322: Type '[undefined] | ["c"] | [1] | [3n] | [false] | [unique symbol] | [Color.Red] | [Color.Green] | [{ y: 2; }] | [\`a\${string}\`] | ["b" & { y: 2; }]' is not assignable to type 'never'.
           Type '[undefined]' is not assignable to type 'never'.
@@ -6059,6 +6059,38 @@ export {};
         a.ts(31,9): error TS2322: Type '[undefined] | ["a"] | ["a" & { y: 2; }] | [{ x: 1; } & "c"] | [{ x: 1; } & 1] | [{ x: 1; } & 3n] | [{ x: 1; } & false] | [{ x: 1; } & unique symbol] | [{ x: 1; } & Color.Red] | [{ x: 1; } & Color.Green] | [{ x: 1; } & { y: 2; }] | [{ x: 1; } & \`a\${string}\`]' is not assignable to type 'never'.
           Type '[undefined]' is not assignable to type 'never'.
         a.ts(33,9): error TS2322: Type 'undefined' is not assignable to type 'never'."
+      `);
+    });
+
+    // The enum member takes the position of the literal. Members of two enums with one value have no value in common.
+    test("reduces an enum member and the literal with its value to the enum member in an intersection", async () => {
+      // `bun check` looks up the members of an intersection of more than 16 types in a set.
+      const many = Array.from({ length: 17 }, (_, i) => `P${i}`);
+      using dir = project({
+        "a.ts": `
+enum E { A = "a", One = 1 }
+enum Other { A = "a" }
+function f<T, ${many.join(", ")}>() {
+  const replaced: never = null! as ["a" & T & E.A, 1 & T & E.One & 1];
+  const notAdded: never = null! as [E.A & T & "a", E.One & 1 & T];
+  const twoEnums: never = null! as ["a" & E.A & Other.A, E.A & "a" & Other.A, E.A & Other.A & "a"];
+  const otherValue: never = null! as [E.A & "b", "1" & E.One];
+  const long: never = null! as [P0 & "a" & ${many.join(" & ")} & E.A & "a" & E.A, E.One & ${many.join(" & ")} & 1 & E.One];
+  const product: never = null! as [((E.A & T) | (E.One & T)) & (("a" & P0) | ("b" & P0) | (1 & P0))];
+  const common: never = null! as [E & ("a" | 2), (1 | 2) & E, (E | Other) & ("a" | "b") & ("a" | 1)];
+}
+export {};
+`,
+      });
+      const { stdout } = await check(dir, ["--noErrorTruncation"]);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(5,9): error TS2322: Type '[E.A & T, E.One & T]' is not assignable to type 'never'.
+        a.ts(6,9): error TS2322: Type '[E.A & T, E.One & T]' is not assignable to type 'never'.
+        a.ts(7,9): error TS2322: Type '[never, never, never]' is not assignable to type 'never'.
+        a.ts(8,9): error TS2322: Type '[never, never]' is not assignable to type 'never'.
+        a.ts(9,9): error TS2322: Type '[P0 & E.A & P1 & P2 & P3 & P4 & P5 & P6 & P7 & P8 & P9 & P10 & P11 & P12 & P13 & P14 & P15 & P16, E.One & P0 & P1 & P2 & P3 & P4 & P5 & P6 & P7 & P8 & P9 & P10 & P11 & P12 & P13 & P14 & P15 & P16]' is not assignable to type 'never'.
+        a.ts(10,9): error TS2322: Type '[(E.A & T & P0) | (E.One & T & P0)]' is not assignable to type 'never'.
+        a.ts(11,9): error TS2322: Type '[E.A, E.One, E.A | Other]' is not assignable to type 'never'."
       `);
     });
 

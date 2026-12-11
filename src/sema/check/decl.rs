@@ -4873,7 +4873,7 @@ impl<'p, 's> Checker<'p, 's> {
             let declared = self.declared_type(sym);
             let mapper = self.mapper_from(&params, &args);
             return match alias {
-                Some(alias) => self.instantiate_with_alias(declared, mapper, alias),
+                Some(alias) => self.type_alias_instantiation_with_alias(declared, mapper, alias),
                 None => self.type_alias_instantiation(declared, mapper),
             };
         }

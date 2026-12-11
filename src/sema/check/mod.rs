@@ -215,7 +215,8 @@ macro_rules! buffered_fields {
             base_constructor_types mapped_types_with_errors declared_types shapes
             distributed_intersections sig_params
             sig_type_params resolved_return_types call_signatures construct_signatures candidate_orders members
-            resolved_type_arguments instantiations key_properties composed outer_type_params declared_type_params
+            resolved_type_arguments instantiations alias_instantiations key_properties composed outer_type_params
+            declared_type_params
             identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
             awaited_types mapped_prop_types reverse_mapped_cache reverse_mapped_prop_types optional_properties
             intersected_props
@@ -583,6 +584,13 @@ pub struct Program<'s> {
         &'s Session,
     >,
     instantiations: ByKey<(TypeId, MapperId), TypeId, buffered!(instantiations), &'s Session>,
+    /// `links.instantiations` of a type alias, for the keys with an alias.
+    alias_instantiations: ByKey<
+        instantiate::AliasInstantiationKey,
+        TypeId,
+        buffered!(alias_instantiations),
+        &'s Session,
+    >,
     /// `UnionType.keyPropertyName`, `constituentMap`
     key_properties: ByIdIndirect<
         TypeId,
@@ -929,6 +937,7 @@ impl<'s> Program<'s> {
             members: ByIdIndirect::new_in(session),
             resolved_type_arguments: ByIdIndirect::new_in(session),
             instantiations: ByKey::new_in(session),
+            alias_instantiations: ByKey::new_in(session),
             key_properties: ByIdIndirect::new_in(session),
             composed: ByKey::new_in(session),
             outer_type_params: ByNodeIndirect::new_in(&scopes, session),
@@ -977,9 +986,10 @@ impl<'s> Program<'s> {
         program
     }
 
-    /// Frees what the program owns on the regular heap: the diagnostics, and the keys or values of
-    /// two tables with few entries. Everything else is in the session's arenas and is freed with
-    /// them, so a program that's itself allocated in an arena doesn't need `Drop`.
+    /// Frees what the program owns on the regular heap: the diagnostics, the keys or values of
+    /// two tables with few entries, and the alias type arguments in the keys of `alias_instantiations`.
+    /// Everything else is in the session's arenas and is freed with them, so a program that's itself
+    /// allocated in an arena doesn't need `Drop`.
     pub fn release(&mut self) {
         let session = self.session;
         let no_nodes = Bases::none_in(&session);
@@ -1007,6 +1017,7 @@ impl<'s> Program<'s> {
         self.diagnostics_of_re_resolved_calls = ByNodeIndirect::new_in(&no_nodes, session);
         self.key_properties = ByIdIndirect::new_in(session);
         self.distributed_intersections = ByKey::new_in(session);
+        self.alias_instantiations = ByKey::new_in(session);
         self.release_prototype_links();
     }
 
@@ -6789,7 +6800,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `excessively_deep` for `tailCount == 1000` in `getConditionalType`. Every call counts from 0, so the result is
     /// the same at any depth, and the queries in progress store theirs. The next request finds the error type in
-    /// `root.instantiations` and reports nothing.
+    /// `root.instantiations`, or in `links.instantiations` if it has an alias, and reports nothing.
     pub(super) fn too_many_tail_calls(&mut self) -> TypeId {
         if !self.is_limit_in_tsgo() {
             self.note_gave_up();

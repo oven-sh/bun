@@ -209,7 +209,7 @@ describe.concurrent("nothing else is shared", () => {
       const lists = Array.from({ length: 2 }, (_, i) => new Array(2).fill(i));
       log.push(new Thread(() => lists[1][1]).join());
       try {
-        new Function("f", "new T(f).join()".replace(/T/, "$&hread"))(() => log.push("started"));
+        new Function("f", "new " + (process.argv[2] ?? "T") + "hread(f).join()")(() => log.push("started"));
       } catch (error) {
         log.push(error.name);
       }
@@ -449,20 +449,20 @@ describe.concurrent("it is found to be shared", () => {
     "a thread that evaluated text starts": `
       const log = [];
       new Lock();
-      new Function("f", "new Thread(f).join()".trim())(() =>
+      new Function("f", process.argv[2] ?? "new Thread(f).join()")(() =>
         log.push(1)); // shared
       console.log(log.length === 1); // shared`,
     "a thread that is started under a computed name": `
       const log = [];
       new Lock();
-      new globalThis["T".replace(/T/, "$&hread")](() =>
+      new globalThis[(process.argv[2] ?? "T") + "hread"](() =>
         log.push(1) // shared
       ).join();
       console.log(log.length === 1); // shared`,
     "a thread that evaluated text starts with the constructor that it is given": `
       const log = [];
       new Thread(() => {}).join();
-      new Function("T", "f", "new T(f).join()".trim())(Thread, () =>
+      new Function("T", "f", process.argv[2] ?? "new T(f).join()")(Thread, () =>
         log.push(1)); // shared
       console.log(log.length === 1); // shared`,
     "a function of threads that evaluated text starts with other arguments": `
@@ -470,7 +470,7 @@ describe.concurrent("it is found to be shared", () => {
       const work = list =>
         list.push(1); // shared
       new Thread(work, []).join();
-      new Function("f", "list", "new T(f, list).join()".replace(/T/, "$&hread"))(work, log);
+      new Function("f", "list", "new " + (process.argv[2] ?? "T") + "hread(f, list).join()")(work, log);
       console.log(log.length === 1); // shared`,
     "a method that a thread gives to its own regular expression": `
       const log = [];

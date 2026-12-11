@@ -207,6 +207,7 @@ impl Thread {
         let _guard = self.lock.lock();
         let pages = shard.current_pages().chain(shard.listed_pages());
         pages.for_each(|page| dispose(shard.remove(page)));
+        shard.were_any_listed.set(false);
         let (previous, next) = (shard.previous_of_thread.get(), shard.next_of_thread.get());
         previous
             .map_or(&self.shards, |it| &it.next_of_thread)

@@ -289,15 +289,18 @@ struct Part {
 fn parts(index: usize, count: usize) -> impl Iterator<Item = Part> {
     let mut offset = 0;
     core::iter::from_fn(move || {
+        if offset >= count {
+            return None;
+        }
         let (group, bit) = ((index + offset) / 64, (index + offset) % 64);
         let length = (count - offset).min(64 - bit);
         let part = Part {
             group,
-            mask: bits::below(length) << bit,
+            mask: (u64::MAX >> (64 - length)) << bit,
             offset,
         };
         offset += length;
-        (length != 0).then_some(part)
+        Some(part)
     })
 }
 
@@ -616,6 +619,15 @@ impl Arena {
     /// Makes slices that the caller took ready for use, or puts them back.
     #[inline]
     fn prepare(&self, index: usize, slices: usize) -> Option<Claim> {
+        match slices {
+            // For a slab. The constant does away with the loops.
+            1 => self.prepare_inlined(index, 1),
+            _ => self.prepare_inlined(index, slices),
+        }
+    }
+
+    #[inline(always)]
+    fn prepare_inlined(&self, index: usize, slices: usize) -> Option<Claim> {
         let is_committed = parts(index, slices).all(|part| self.uncommitted(part) == 0);
         if !is_committed && !self.commit(index, slices) {
             self.put_back(index, slices);
@@ -656,6 +668,15 @@ impl Arena {
 
     #[inline]
     fn release(&self, span: Span, contents: Contents) {
+        match span.slices {
+            // As in `prepare`.
+            1 => self.release_inlined(Span { slices: 1, ..span }, contents),
+            _ => self.release_inlined(span, contents),
+        }
+    }
+
+    #[inline(always)]
+    fn release_inlined(&self, span: Span, contents: Contents) {
         let index = self.index_of(span.start);
         let mut clean = 0;
         for part in parts(index, span.slices) {
@@ -1209,6 +1230,18 @@ mod tests {
 
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn the_parts_of_a_range_have_each_of_its_slices_once() {
+        for (index, count) in (0..130).flat_map(|index| (0..200).map(move |it| (index, it))) {
+            let mut slices = Vec::new();
+            for part in parts(index, count) {
+                assert!(part.mask != 0 && part.offset == slices.len());
+                slices.extend(bits::ones(part.mask).map(|bit| part.group * 64 + bit));
+            }
+            assert!(slices.into_iter().eq(index..index + count));
+        }
+    }
 
     #[test]
     fn a_search_skips_no_run_that_fits() {

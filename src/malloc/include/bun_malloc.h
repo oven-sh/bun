@@ -46,6 +46,7 @@ void mi_option_set_default(mi_option_t option, long value);
 
 #endif
 
+void mi_free_or_else(void* block, void (*free_other)(void*)) BUN_MALLOC_NOEXCEPT;
 void mi_on_thread_idle(void) BUN_MALLOC_NOEXCEPT;
 bool mi_on_thread_idle_start(void) BUN_MALLOC_NOEXCEPT;
 void mi_on_thread_idle_end(void) BUN_MALLOC_NOEXCEPT;

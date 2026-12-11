@@ -42,10 +42,7 @@ NEVER_INLINE void freeSystemBlock(void* block)
 
 ALWAYS_INLINE void freeBlock(void* block)
 {
-    if (mi_is_in_heap_region(block)) [[likely]]
-        mi_free(block);
-    else if (block)
-        freeSystemBlock(block);
+    mi_free_or_else(block, freeSystemBlock);
 }
 
 NEVER_INLINE void* moveSystemBlock(void* block, size_t newSize)

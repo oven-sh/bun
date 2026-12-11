@@ -5,8 +5,8 @@ use core::sync::atomic::Ordering::SeqCst;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::arena::{self, Contents, Span};
-use crate::cell::{Link, Plain};
-use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, RUN_CLASSES, SLAB_CLASSES, SLABS};
+use crate::cell::{Link, NewCacheLine, Plain};
+use crate::class::{self, CLASSES, HUGE, RUN_CLASSES, SLAB_CLASSES, SLABS};
 use crate::heap::{Heap, MAIN};
 use crate::list::{List, Ring};
 use crate::meta::{Pool, PoolLinks, Pooled, Record};
@@ -32,17 +32,13 @@ impl Block {
 
 #[repr(C)]
 pub(crate) struct Shard {
-    cursors: [Cursor; PADDED_CLASSES],
-    pub(crate) thread: Link<Thread>,
-    pub(crate) heap: Link<Heap>,
-    pub(crate) next_of_heap: Link<Shard>,
-    pub(crate) next_of_thread: Link<Shard>,
-    pub(crate) previous_of_thread: Link<Shard>,
-    links: PoolLinks<Shard>,
+    cursors: [Cursor; CLASSES],
     /// The classes whose next refill is a sampled block.
     pub(crate) sample_due: AtomicU64,
     /// The classes that have a current page.
     active: AtomicU64,
+    /// Since it was attached. Spares a small heap from looking at the rings.
+    pub(crate) were_any_listed: AtomicBool,
     /// The current page was on a list of this shard.
     is_reusing: [AtomicBool; CLASSES],
     /// Since the thread last saw a free in a page that is not current.
@@ -56,6 +52,14 @@ pub(crate) struct Shard {
     growth: AtomicUsize,
     pub(crate) pages_created: [AtomicU32; HUGE + 1],
     pub(crate) large_bytes_allocated: [AtomicU64; RUN_CLASSES + 1],
+    /// The rest is read by a heap's other threads, and is all that an unused heap touches: keep it next to `Heap::lock`.
+    _new_line: NewCacheLine,
+    pub(crate) thread: Link<Thread>,
+    pub(crate) heap: Link<Heap>,
+    pub(crate) next_of_heap: Link<Shard>,
+    pub(crate) next_of_thread: Link<Shard>,
+    pub(crate) previous_of_thread: Link<Shard>,
+    links: PoolLinks<Shard>,
 }
 
 impl Record for Shard {}
@@ -83,14 +87,19 @@ impl Shard {
         &self.rings[(list.0 - List::FULL.0) as usize]
     }
 
+    fn rings_with_pages(&self) -> impl DoubleEndedIterator<Item = &Ring> {
+        let count = List::IN_SHARD * usize::from(self.were_any_listed.get());
+        self.rings[..count].iter().filter(|ring| ring.len() > 0)
+    }
+
     /// Without the current ones. The caller may move the page that it was just given.
     pub(crate) fn listed_pages(&self) -> impl Iterator<Item = &'static Page> {
-        self.rings.iter().flat_map(Ring::iter)
+        self.rings_with_pages().flat_map(Ring::iter)
     }
 
     /// Like `listed_pages`, but goes on where the last one was given up.
     pub(crate) fn pages_to_sweep(&self) -> impl Iterator<Item = &'static Page> {
-        let rings = self.rings.iter().rev();
+        let rings = self.rings_with_pages().rev();
         rings.flat_map(|ring| (0..ring.len()).map_while(|_| ring.rotate()))
     }
 
@@ -133,7 +142,7 @@ impl Shard {
     pub(crate) fn switch_page(
         &self,
         class: usize,
-        mut lists: impl Iterator<Item = List> + Clone,
+        lists: impl Iterator<Item = List> + Clone,
         fits: impl Fn(&'static Page) -> bool + Copy,
     ) -> Option<&'static Page> {
         if let Some(page) = self.take_current(class) {
@@ -153,7 +162,7 @@ impl Shard {
         self.is_reusing[class].set(own.is_some());
         let page = match own {
             Some(page) => self.remove(page),
-            None => self.adopt(lists.find_map(|it| orphans::hold_first(self.heap(), it, fits))?),
+            None => self.adopt(orphans::hold_first(self.heap(), lists, fits)?),
         };
         Some(self.make_current(page, class))
     }
@@ -310,6 +319,7 @@ impl Shard {
         page.is_swept.set(false);
         if list != page.list() {
             self.unlink(page);
+            self.were_any_listed.set(true);
             self.ring(list).push(page);
             page.set_list(list);
         }

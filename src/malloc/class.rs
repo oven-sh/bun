@@ -13,8 +13,6 @@ pub(crate) const SLAB_CLASSES: usize = 39;
 pub(crate) const RUN_CLASSES: usize = 3;
 /// The classes with a cursor. A set of them is a `u64`.
 pub(crate) const CLASSES: usize = SLAB_CLASSES + RUN_CLASSES;
-/// The length of an array that the fast path indexes, with a mask in place of a bounds check.
-pub(crate) const PADDED_CLASSES: usize = 64;
 /// The class of a page that is one block.
 pub(crate) const HUGE: usize = CLASSES;
 const _: () = assert!(CLASSES < 64);
@@ -39,13 +37,13 @@ impl Slab {
     }
 
     #[inline(always)]
-    pub(crate) fn block_at(self, offset: usize) -> usize {
+    pub(crate) const fn block_at(self, offset: usize) -> usize {
         (offset * self.reciprocal as usize) >> 32
     }
 
     /// Includes a bit for the space behind the last block, which is never set.
     #[inline(always)]
-    pub(crate) fn words(self) -> usize {
+    pub(crate) const fn words(self) -> usize {
         self.block_at(SLICE - 1) / 64 + 1
     }
 }
@@ -84,15 +82,32 @@ pub(crate) static SLABS: [Slab; SLAB_CLASSES] = {
     slabs
 };
 
-/// Times the size of a cursor, which saves the fast path a shift.
-static CLASS_OF_WORDS: [u16; MAX_SLAB_BLOCK / 8 + 1] = {
-    let mut table = [0; MAX_SLAB_BLOCK / 8 + 1];
+macro_rules! slab_classes {
+    ($($name:ident)*) => {
+        enum SlabClass { $($name,)* }
+
+        /// A class times the size of a cursor, which saves the fast path a shift. The enum's range saves a bounds check.
+        #[derive(Clone, Copy)]
+        #[repr(u16)]
+        enum ScaledClass { $($name = SlabClass::$name as u16 * 64,)* }
+
+        const SCALED_CLASSES: [ScaledClass; SLAB_CLASSES] = [$(ScaledClass::$name,)*];
+    };
+}
+
+slab_classes! {
+    C0 C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11 C12 C13 C14 C15 C16 C17 C18 C19
+    C20 C21 C22 C23 C24 C25 C26 C27 C28 C29 C30 C31 C32 C33 C34 C35 C36 C37 C38
+}
+
+static CLASS_OF_WORDS: [ScaledClass; MAX_SLAB_BLOCK / 8 + 1] = {
+    let mut table = [ScaledClass::C0; _];
     let (mut words, mut class) = (0, 0);
     while words < table.len() {
         if words * 8 > SLABS[class].size() {
             class += 1;
         }
-        table[words] = class as u16 * 64;
+        table[words] = SCALED_CLASSES[class];
         words += 1;
     }
     table
@@ -100,7 +115,7 @@ static CLASS_OF_WORDS: [u16; MAX_SLAB_BLOCK / 8 + 1] = {
 
 #[inline(always)]
 pub(crate) fn slab_class(size: usize) -> Option<usize> {
-    (size <= MAX_SLAB_BLOCK).then(|| CLASS_OF_WORDS[(size + 7) >> 3] as usize / 64 % PADDED_CLASSES)
+    (size <= MAX_SLAB_BLOCK).then(|| CLASS_OF_WORDS[(size + 7) >> 3] as usize / 64)
 }
 
 /// A page of this run class has up to 64 units of `1 << unit_shift` bytes.

@@ -4436,7 +4436,7 @@ impl VirtualMachine {
         }
         // A key of `bun_resolve_builtins::vitest_with_chai`, which compiled code names to load the module again.
         if specifier.starts_with(bun_ast::import_record::VITEST_WITH_CHAI)
-            && self.transpiler.get().options.rewrite_jest_for_tests
+            && ModuleLoader::alias_cfg().rewrite_jest_for_tests
         {
             ret.path = specifier;
             return Ok(());

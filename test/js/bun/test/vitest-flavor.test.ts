@@ -3325,15 +3325,136 @@ describe.concurrent("exports", () => {
     });
   });
 
-  test(`import("vitest") has "assert" with --coverage, which leaves the call as it is written`, async () => {
+  // Each row is a module, what the test reads off its namespace, and what that is. --coverage turns dead code
+  // elimination off, and the runs of test/aot replay this file under --aot: every row is the same in each.
+  test.each([[[]], [["--coverage"]]])(`each way to read "assert" off "vitest", with the flags %j`, async flags => {
+    const rows: [file: string, source: string, read: string, found: string][] = [
+      [
+        "namespace.js",
+        `import * as all from "vitest"; export const found = typeof all.assert;`,
+        "it.found",
+        "function",
+      ],
+      [
+        "with-default.js",
+        `import whole, * as all from "vitest"; export const found = typeof all.should + " " + typeof whole.should;`,
+        "it.found",
+        "function undefined",
+      ],
+      ["default.js", `import whole from "vitest"; export const found = typeof whole.assert;`, "it.found", "undefined"],
+      ["star.js", `export * from "vitest";`, "typeof it.assert", "function"],
+      ["star-as.js", `export * as all from "vitest";`, "typeof it.all.assert", "function"],
+      ["named.js", `export { assert as again, test } from "vitest";`, "typeof it.again", "function"],
+      ["renamed.js", `export { test as assert } from "vitest";`, "typeof it.assert.skip", "function"],
+      ["import.js", `export const found = typeof (await import("vitest")).assert;`, "it.found", "function"],
+      ["template.js", "export const found = typeof (await import(`vitest`)).should;", "it.found", "function"],
+      ["joined.js", `export const found = typeof (await import("vi" + "test")).assert;`, "it.found", "function"],
+      [
+        "choice.js",
+        `const read = async first => typeof (await import(first ? "vitest" : "node:fs")).assert;
+         export const found = (await read(true)) + " " + (await read(false));`,
+        "it.found",
+        "function undefined",
+      ],
+      ["options.js", `export const found = typeof (await import("vitest", {})).assert;`, "it.found", "undefined"],
+      [
+        "computed.js",
+        `export const found = typeof (await import(["vi", "test"].join(""))).assert;`,
+        "it.found",
+        "undefined",
+      ],
+      ["required.cjs", `exports.found = typeof require("vitest").assert;`, "it.found", "undefined"],
+      [
+        "namespace.ts",
+        `import * as all from "vitest"; import type * as types from "vitest"; export const found: string = typeof all.assert;`,
+        "it.found",
+        "function",
+      ],
+      ["typed.ts", `export { type assert, test } from "vitest";`, "typeof it.assert", "undefined"],
+    ];
+    const reads = rows.map(
+      ([file, , read]) => `console.log("${file}", await import("./${file}").then(it => ${read}));`,
+    );
     const { log, exitCode } = await runTests(
       {
         ...chai,
-        "a.test.js": `test("test", async () => console.log((await import("vitest")).assert()));`,
+        ...Object.fromEntries(rows.map(([file, source]) => [file, source])),
+        // Without an import of its own, the file takes its globals from "bun:test": xit is one of Bun's only.
+        "a.test.js": `test("test", async () => {\n${reads.join("\n")}\nconsole.log(typeof xit);\n});`,
       },
-      ["--coverage"],
+      flags,
     );
-    expect({ log: log.slice(0, 1), exitCode }).toEqual({ log: ["the project's assert"], exitCode: 0 });
+    expect({ log: log.slice(0, rows.length + 1), exitCode }).toEqual({
+      log: [...rows.map(([file, , , found]) => `${file} ${found}`), "function"],
+      exitCode: 0,
+    });
+  });
+
+  test(`a file that only has import("vitest") takes its globals from "vitest", with --coverage too`, async () => {
+    const files = {
+      ...chai,
+      "a.test.js": `test("test", async () => console.log(typeof (await import("vitest")).assert, typeof xit));`,
+    };
+    const [plain, covered] = await Promise.all([runTests(files), runTests(files, ["--coverage"])]);
+    expect({ plain: plain.log.slice(0, 1), covered: covered.log.slice(0, 1) }).toEqual({
+      plain: ["function undefined"],
+      covered: ["function undefined"],
+    });
+  });
+
+  test(`"assert" is there with --disallow-code-generation-from-strings=strict`, async () => {
+    const { log, exitCode } = await runTests(
+      {
+        ...chai,
+        ...wrap,
+        "a.test.js": `
+          import * as all from "vitest";
+          import { assert, test } from "wrap";
+          test("test", async () => console.log(all.assert(), assert === all.assert, (await import("vitest")).assert === assert));
+        `,
+      },
+      ["--disallow-code-generation-from-strings=strict"],
+    );
+    expect({ log, exitCode }).toEqual({ log: ["the project's assert true true"], exitCode: 0 });
+  });
+
+  test(`the chai of the importing file comes before the chai next to vitest`, async () => {
+    const store = "node_modules/.pnpm/vitest@1.0.0/node_modules";
+    const packageOfChai = chai["node_modules/chai/package.json"];
+    const chaiOf = (owner: string) => `export const assert = () => "${owner}'s assert"; export const should = assert;`;
+    using dir = tempDir("vitest-flavor-two-chais", {
+      [`${store}/vitest/package.json`]: `{ "name": "vitest", "exports": { "./package.json": "./package.json" } }`,
+      [`${store}/chai/package.json`]: packageOfChai,
+      [`${store}/chai/index.js`]: chaiOf("vitest"),
+      "node_modules/chai/package.json": packageOfChai,
+      "node_modules/chai/index.js": chaiOf("the project"),
+      ...wrap,
+      "node_modules/nested/package.json": `{ "name": "nested", "type": "module", "main": "index.js" }`,
+      "node_modules/nested/index.js": `export * from "vitest";`,
+      "node_modules/nested/node_modules/chai/package.json": packageOfChai,
+      "node_modules/nested/node_modules/chai/index.js": chaiOf("the package"),
+      "a.test.js": `
+        import { assert, test } from "vitest";
+        import * as all from "vitest";
+        import { assert as ofPackage } from "wrap";
+        import { assert as ofNested } from "nested";
+        test("test", () => console.log([assert(), all.assert(), ofPackage(), ofNested()].join(", ")));
+      `,
+    });
+    symlinkSync(join(String(dir), store, "vitest"), join(String(dir), "node_modules", "vitest"), "junction");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("(pass) test");
+    expect(stdout).toContain(
+      "the project's assert, the project's assert, the project's assert, the package's assert\n",
+    );
+    expect(exitCode).toBe(0);
   });
 
   test(`without chai, a file fails only if it takes "assert" or "should"`, async () => {
@@ -3410,6 +3531,83 @@ describe.concurrent("exports", () => {
       later: ["mocked mocked true true the project's assert"],
       exitCodes: [0, 0],
     });
+  });
+
+  test(`a mock of "chai" replaces "assert" and "should" through every way to import "vitest"`, async () => {
+    const files = {
+      ...chai,
+      ...wrap,
+      "direct.js": `import { assert } from "vitest"; export { assert };`,
+      "named.js": `export { assert, should } from "vitest";`,
+    };
+    const mocked = `mock.module("chai", () => ({ assert: "mocked assert", should: "mocked should" }));`;
+    const printed = `console.log([all.assert, ofPackage.assert, named.assert, direct.assert, all.should, ofPackage.should, named.should].join(", "));`;
+    const [before, later] = await Promise.all([
+      runTests({
+        ...files,
+        "a.test.js": `
+          import { mock, test } from "bun:test";
+          ${mocked}
+          test("before the modules load", async () => {
+            const [all, ofPackage, named, direct] = [await import("vitest"), await import("wrap"), await import("./named.js"), await import("./direct.js")];
+            ${printed}
+          });
+        `,
+      }),
+      runTests({
+        ...files,
+        "a.test.js": `
+          import { mock, test } from "bun:test";
+          import * as all from "vitest";
+          import * as ofPackage from "wrap";
+          import * as named from "./named.js";
+          import * as direct from "./direct.js";
+          test("after the modules loaded", () => {
+            ${mocked}
+            ${printed}
+          });
+        `,
+      }),
+    ]);
+    const replaced =
+      "mocked assert, mocked assert, mocked assert, mocked assert, mocked should, mocked should, mocked should";
+    expect({ before: before.log, later: later.log, exitCodes: [before.exitCode, later.exitCode] }).toEqual({
+      before: [replaced],
+      later: [replaced],
+      exitCodes: [0, 0],
+    });
+  });
+
+  test(`a file that exports all of "vitest" has a transpiler cache entry of its own under bun test`, async () => {
+    using cache = tempDir("vitest-flavor-chai-cache", {});
+    using dir = tempDir("vitest-flavor-chai-cached", {
+      ...chai,
+      "node_modules/vitest/package.json": `{ "name": "vitest", "type": "module", "main": "index.js" }`,
+      "node_modules/vitest/index.js": `export const assert = () => "the package's assert";`,
+      // The transpiler cache skips small files.
+      "names.js": `export * from "vitest";\n// ` + Buffer.alloc(8192, "-").toString(),
+      "a.test.js": `import { assert, test } from "./names.js"; test("test", () => console.log(assert()));`,
+      "main.js": `import { assert } from "./names.js"; console.log(assert());`,
+    });
+    const printed: string[] = [];
+    for (const args of [["test"], ["main.js"], ["test"], ["main.js"]]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: { ...bunEnv, BUN_RUNTIME_TRANSPILER_CACHE_PATH: String(cache) },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      printed.push(stdout.split("\n").filter(line => line && !line.startsWith("bun test ")) + ` (${exitCode})`);
+    }
+    expect(readdirSync(String(cache))).not.toBeEmpty();
+    expect(printed).toEqual([
+      "the project's assert (0)",
+      "the package's assert (0)",
+      "the project's assert (0)",
+      "the package's assert (0)",
+    ]);
   });
 
   test(`after vi.resetModules(), "vitest" has the "assert" of the same chai`, async () => {

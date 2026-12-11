@@ -1820,7 +1820,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         //
         // TODO: make this more like esbuild by emitting warnings that explain
         // why this import was not analyzed. (see esbuild 'unsupported-dynamic-import')
-        if p.expr_can_be_removed_if_unused(&e_.options) {
+        //
+        // `bun test --coverage` turns dead code elimination off. The import still gets its import record there: a test
+        // module is found by its record, and so is an `import("vitest")` that reads `assert`.
+        if p.expr_can_be_removed_if_unused(&e_.options)
+            || (p.options.features.inject_jest_globals
+                && p.expr_can_be_removed_if_unused_without_dce_check(&e_.options))
+        {
             let state = TransposeState {
                 is_await_target: matches!(
                     p.await_target,
@@ -1846,15 +1852,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         p.should_fold_typescript_constant_expressions =
             prev_should_fold_typescript_constant_expressions;
-        // `bun test --coverage` turns dead code elimination off, so this import has no import record to mark with
-        // `READS_CHAI_OF_VITEST`. The module loader resolves the name that is printed.
-        if p.options.features.inject_jest_globals
-            && let Data::EString(name) = e_.expr.data
-            && name.eql_comptime(b"vitest")
-        {
-            let with_chai = E::String::init(bun_ast::import_record::VITEST_WITH_CHAI);
-            e_.expr = p.new_expr(with_chai, e_.expr.loc);
-        }
     }
     fn e_call(p: &mut Self, e: &mut Expr, used_as: UsedAs) {
         let expr = *e;

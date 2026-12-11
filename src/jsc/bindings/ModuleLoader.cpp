@@ -1223,9 +1223,8 @@ static JSC::JSSourceCode* sourceCodeOfVitestWithChai(JSC::VM& vm, const BunStrin
     if (text.isDead())
         return nullptr;
     String moduleKey = key->toWTFString();
-    // Only static code can run beside compiled code. This is the runner's own.
-    auto provenance = vm.hasCompiledCode() && !Bun::isCodeGenerationFromStringsStrictByFlags() ? JSC::SourceProvenance::Static : JSC::SourceProvenance::GeneratedAtRuntime;
-    Ref provider = JSC::StringSourceProvider::create(WTF::move(text).transferToWTFString(), Zig::toSourceOrigin(moduleKey, true), moduleKey, JSC::SourceTaintedOrigin::Untainted, WTF::TextPosition(), JSC::SourceProviderSourceType::Module, provenance);
+    // The text is Bun's own around a quoted path, so `--disallow-code-generation-from-strings=strict` lets it run.
+    Ref provider = JSC::StringSourceProvider::create(WTF::move(text).transferToWTFString(), Zig::toSourceOrigin(moduleKey, true), moduleKey, JSC::SourceTaintedOrigin::Untainted, WTF::TextPosition(), JSC::SourceProviderSourceType::Module, JSC::SourceProvenance::Static);
     return JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)));
 }
 

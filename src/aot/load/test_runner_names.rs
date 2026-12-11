@@ -573,9 +573,11 @@ impl NamesOfChai {
             .filter(|&statement| self.is_read_by_statement(request, statement))
             .collect();
         for (call, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
+            // With an options argument, the module would be another one for each set of attributes.
             if let ExprKind::ImportCall { args } = node.kind
                 && !decisions.is_dead_expr(call)
-                && let Some(name) = hir.ids(args).next()
+                && let mut args = hir.ids(args)
+                && let (Some(name), None) = (args.next(), args.next())
             {
                 let names = &mut found.names_of_import_calls;
                 self.add_names_read_by_transpiler(hir, decisions, name, names);

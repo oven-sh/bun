@@ -191,6 +191,7 @@ const withK11 = fill(parsed(), ["k11"]);
 class Published {
   static newest = null;
   constructor(delay) {
+    if (delay < 0) return;
     Published.newest = this;
     for (let i = 0; i < delay; i++) hide(i);
     this.first = delay;
@@ -202,13 +203,14 @@ class Published {
   }
 }
 
-// The reader learns of the change by a plain read, with no poll in between.
+// The reader learns of the change by a plain read, with no poll in between. A search of this takes time and has none.
+const longText = "a".repeat(1 << 20);
 function seesChangeOfPrototype(makeHeir, change, use) {
   meet(
     () => {
       const prototype = parsed();
       const pair = hide({ prototype, heir: makeHeir(prototype), isChanged: false });
-      for (let i = 0; i < 1000; i++) use(pair);
+      for (let i = 0; i < 1000; i++) use(pair, longText.length);
       return pair;
     },
     use,
@@ -299,7 +301,7 @@ const cases = {
     const getter = { get: () => "k11", configurable: true };
     const other = { get: () => "other" };
     meet(
-      round => Object.defineProperty(Object.setPrototypeOf(anyKind(round & 2), withK11), "k11", getter),
+      () => Object.defineProperty(Object.setPrototypeOf(parsed(), withK11), "k11", getter),
       (object, turns) => check(turns & 7 ? object.k11 : get(object, "k11"), "k11"),
       (object, round) => {
         if (round & 4) return Object.defineProperty(object, "k11", { value: "k11" });
@@ -310,26 +312,32 @@ const cases = {
   },
 
   fieldIsDeletedWhileRead() {
-    const record = { comes: "text", stays: 1 };
+    const record = { comes: hide("text"), stays: 1 };
     race(
       () => {
         delete record.comes;
         record.comes = "text";
       },
       () => {
-        for (let i = 0; i < 100; i++) check(hide(record.comes) ?? "text", "text");
+        for (let i = 0; i < 100; i++) {
+          const value = hide(record.comes);
+          if (value !== undefined) check(value, "text");
+        }
       },
     );
   },
 
   fieldIsFrozenWhileStored() {
     const table = { counter: null, last: 0 };
+    function count(counter, box) {
+      for (let i = 1; !box.isDone; i++) counter.count = i;
+    }
     race(
       (round, box) => {
         const counter = { count: hide(0) };
         table.counter = counter;
         try {
-          for (let i = 1; !box.isDone; i++) counter.count = i;
+          count(counter, box);
         } catch {}
         while (table.counter && !box.isDone);
         if (!table.counter) check(counter.count, table.last);
@@ -344,17 +352,24 @@ const cases = {
   },
 
   publishedObjectGetsFieldsInOrder() {
+    const countKeys = hide(object => {
+      let count = 0;
+      for (const key in object) count++;
+      return count;
+    });
+    const withoutFields = new Published(-1);
     race(
-      round => new Published(round & 63),
+      (round, box) => {
+        new Published(1000);
+        while (Published.newest && !box.isDone);
+      },
       () => {
+        check(countKeys(withoutFields), 0);
         const object = Published.newest;
         if (!object) return;
-        for (let i = 0; i < 8; i++) {
-          const hasThird = object.third !== undefined;
-          let count = 0;
-          for (const key in object) count++;
-          if (hasThird) check(count >= 2, true);
-        }
+        while (object.third === undefined);
+        check(countKeys(object) >= 2, true);
+        Published.newest = null;
       },
     );
   },
@@ -381,7 +396,7 @@ const cases = {
     meet(
       round => ((delay = 1 + (round % 61)), hide(() => round)),
       (closure, turns) => void (turns === delay && (closure.own = "own")),
-      closure => (closure.foreign = "foreign"),
+      closure => put(closure, "foreign", "foreign"),
       (closure, turns) => {
         check(typeof closure(), "number");
         check(closure.foreign, "foreign");
@@ -409,7 +424,8 @@ const cases = {
     seesChangeOfPrototype(
       prototype => Object.create(prototype),
       prototype => put(prototype, key, 1),
-      pair => {
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
         const { isChanged, heir } = pair;
         const value = heir[key];
         if (isChanged) check(value, 1);
@@ -421,7 +437,8 @@ const cases = {
     seesChangeOfPrototype(
       prototype => Object.create(prototype),
       prototype => put(prototype, "y2", 1),
-      pair => {
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
         const { isChanged, heir } = pair;
         const value = heir.y2;
         if (isChanged) check(value, 1);
@@ -433,8 +450,9 @@ const cases = {
     seesChangeOfPrototype(
       () => null,
       prototype => Object.defineProperty(prototype, "y2", { set() {} }),
-      pair => {
+      (pair, start) => {
         const heir = hide(Object.create(pair.prototype));
+        if (longText.includes("b", start)) return;
         const { isChanged } = pair;
         heir.y2 = 1;
         if (isChanged) check(isOwn(heir, "y2"), false);

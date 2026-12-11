@@ -215,6 +215,24 @@ pub(super) struct InstantiationExpressionInError {
     is_reached_again: bool,
 }
 
+/// True if the query that was at `position` on `Checker::stack` with the serial number `serial` is still there.
+fn is_in_progress_still(frames: &[QueryFrame], (position, serial): (usize, u64)) -> bool {
+    (frames.get(position)).is_some_and(|frame| frame.serial == serial)
+}
+
+/// What a visit of an instantiation expression has stored in `instantiationExpressionTypes` while earlier visits of
+/// the expression were in progress.
+pub(super) struct InstantiatedByNestedVisit {
+    node: InstantiationExpression,
+    /// The type of its operand.
+    operand: TypeId,
+    result: TypeId,
+    /// What the visit reported while it computed `result`.
+    reported: Vec<Reported>,
+    /// The position on `Checker::stack` of the outermost of the earlier visits, and its `QueryFrame::serial`.
+    outermost: (usize, u64),
+}
+
 impl<'p, 's> Checker<'p, 's> {
     /// `isContextSensitive`. For `JsxAttributes`, see `is_jsx_attributes_context_sensitive`.
     #[inline]
@@ -2777,6 +2795,10 @@ impl<'p, 's> Checker<'p, 's> {
             self.close_cycle_above(stack_height);
             return result;
         }
+        if let Some(result) = self.instantiated_by_nested_visit(node, ty) {
+            return result;
+        }
+        let reported_from = self.reported.len();
         // `hasSomeApplicableSignature`, `nonApplicableType`
         let mut found = (false, None);
         let result = self.instantiated_type(ty, node, &mut found);
@@ -2803,7 +2825,68 @@ impl<'p, 's> Checker<'p, 's> {
                 self.add_diagnostic(error);
             }
         }
+        self.keep_for_visits_in_progress(node, ty, result, reported_from);
         result
+    }
+
+    /// The entry of `instantiationExpressionTypes` for `node` and the type `operand` of its operand, if a visit of `node`
+    /// has stored it since a visit that's still in progress began. `getInstantiationExpressionType` returns it, so that
+    /// visit doesn't check the type arguments again: one that was accepted while the variances of its type were being
+    /// measured stays accepted. The visit reports what the evaluation reported, like one that evaluates.
+    fn instantiated_by_nested_visit(
+        &mut self,
+        node: InstantiationExpression,
+        operand: TypeId,
+    ) -> Option<TypeId> {
+        let frames = &self.frames;
+        let stored = (self.instantiated_by_nested_visits.iter()).find(|it| {
+            (it.node, it.operand) == (node, operand) && is_in_progress_still(frames, it.outermost)
+        })?;
+        let (result, reported) = (stored.result, stored.reported.clone());
+        self.note_state_was_read();
+        for diagnostic in reported {
+            self.add_diagnostic(diagnostic);
+        }
+        Some(result)
+    }
+
+    /// `instantiationExpressionTypes[key] = result`, where a visit of `node` has evaluated it with an operand of type
+    /// `operand`. The entry replaces the one that a visit inside this one has stored. It's kept for the visits of `node`
+    /// that began before this one and are in progress, unless the result isn't final: then they evaluate as well.
+    /// `reported_from` is the length of `reported` when the evaluation began.
+    fn keep_for_visits_in_progress(
+        &mut self,
+        node: InstantiationExpression,
+        operand: TypeId,
+        result: TypeId,
+        reported_from: usize,
+    ) {
+        let frames = &self.frames;
+        self.instantiated_by_nested_visits.retain(|it| {
+            (it.node, it.operand) != (node, operand) && is_in_progress_still(frames, it.outermost)
+        });
+        let q = match node {
+            InstantiationExpression::Expr(file, e) => Query::Expr(file, e),
+            InstantiationExpression::TypeNode(file, node) => Query::TypeNode(file, node),
+        };
+        let mut visits = self.positions_in_progress(q);
+        let (Some(innermost), Some(outermost)) = (visits.next(), visits.last()) else {
+            return;
+        };
+        if self.frames[innermost].marks.tainted() {
+            return;
+        }
+        let reported = self.reported.get(reported_from..).unwrap_or_default();
+        self.instantiated_by_nested_visits
+            .push(InstantiatedByNestedVisit {
+                node,
+                operand,
+                result,
+                reported: reported.to_vec(),
+                outermost: (outermost, self.frames[outermost].serial),
+            });
+        // The checker has come back around to the outermost visit, which may get what this one has stored.
+        self.close_ring_from(outermost);
     }
 
     /// From `SkipTrivia(text, typeArguments.Pos())` to `typeArguments.End()`, for

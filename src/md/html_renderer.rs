@@ -371,29 +371,16 @@ impl<'src> HtmlRenderer<'src> {
                 }
             }
             TextType::Html => {
-                if self.tag_filter {
+                // Inside an image this is the value of `alt`, which a raw `"` would end.
+                if in_image {
+                    self.write_html_escaped(content);
+                } else if self.tag_filter {
                     self.write_html_with_tag_filter(content);
                 } else {
                     self.write(content);
                 }
             }
             TextType::Entity => self.write_entity(content),
-            TextType::Code => {
-                // In code spans, newlines become spaces
-                let mut start: usize = 0;
-                for (j, &byte) in content.iter().enumerate() {
-                    if byte == b'\n' {
-                        if j > start {
-                            self.write_html_escaped(&content[start..j]);
-                        }
-                        self.write(b" ");
-                        start = j + 1;
-                    }
-                }
-                if start < content.len() {
-                    self.write_html_escaped(&content[start..]);
-                }
-            }
             _ => self.write_html_escaped(content),
         }
     }

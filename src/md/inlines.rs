@@ -1,8 +1,8 @@
-use crate::autolinks::{find_permissive_autolink, is_emph_boundary_resolved};
+use crate::autolinks::{find_permissive_autolink, is_emph_boundary_resolved, split_pair_in};
 use crate::compat;
 use crate::helpers;
 use crate::links::{BracketMatches, LabelLeave};
-use crate::parser::{self, MARK_DELIMITER, MARK_EXTENSION, MARK_HIDES, Parser};
+use crate::parser::{self, MARK_DELIMITER, MARK_EXTENSION, MARK_HIDES, MARK_LINE_END, Parser};
 use crate::types::{OFF, SpanStart, SpanType, TextType, VerbatimLine};
 
 /// Emphasis delimiter entry for CommonMark emphasis algorithm.
@@ -466,7 +466,7 @@ impl Parser<'_> {
                             let code_beg =
                                 base + beg + ticks + (whole.len() - code_content.len()) / 2;
                             self.at(code_beg, code_beg + code_content.len());
-                            self.emit_text(TextType::Code, code_content)?;
+                            self.emit_code_text(code_content)?;
                             self.at(base + end - ticks, base + end);
                             self.leave_span(SpanType::Code)?;
                         }
@@ -507,10 +507,18 @@ impl Parser<'_> {
                     }
 
                     if delim_cursor < resolved.len() && resolved[delim_cursor].pos == i {
-                        flush_text!(i);
-
                         let d = &resolved[delim_cursor];
                         let run_end = d.pos + d.count;
+
+                        // An unpaired run stays in the pending text: an e-mail autolink scans back over `_` and must
+                        // not start before `text_start`.
+                        if d.open_count + d.close_count == 0 {
+                            delim_cursor += 1;
+                            i = run_end;
+                            continue;
+                        }
+                        flush_text!(i);
+
                         // Where the next marker of the run is.
                         let mut marker = base + i;
 
@@ -640,7 +648,14 @@ impl Parser<'_> {
                             }
                         }
                     }
+                    while let Some(a) = al
+                        && let Some(end) = split_pair_in(a, &resolved)
+                    {
+                        // Where the content ends, a link may end.
+                        al = find_permissive_autolink(&content[..end], i, true);
+                    }
                     if let Some(a) = al {
+                        debug_assert!(a.beg >= text_start);
                         flush_text!(a.beg);
 
                         // Determine URL prefix and render through the renderer
@@ -743,7 +758,39 @@ impl Parser<'_> {
         text_type: TextType,
         content: &[u8],
     ) -> crate::types::JsResult<()> {
+        // `emit_code_text` hands on the text of a code span.
+        debug_assert!(text_type != TextType::Code);
         self.renderer.text(text_type, content)
+    }
+
+    /// Hands on the text of a code span: a line ending in it is a space (CommonMark 6.1), or `\n` for who wants the source.
+    fn emit_code_text(&mut self, written: &[u8]) -> crate::types::JsResult<()> {
+        if self.marks_seen & MARK_LINE_END != 0
+            && !self.track
+            && let Some(first) = bun_core::strings::index_of_char_usize(written, b'\n')
+        {
+            return self.emit_code_text_with_spaces(written, first);
+        }
+        self.renderer.text(TextType::Code, written)
+    }
+
+    #[cold]
+    fn emit_code_text_with_spaces(
+        &mut self,
+        written: &[u8],
+        first: usize,
+    ) -> crate::types::JsResult<()> {
+        self.code_text.clear();
+        if self.code_text.try_reserve(written.len()).is_err() {
+            return Err(parser::Error::OutOfMemory);
+        }
+        self.code_text.extend_from_slice(written);
+        let mut line_end = Some(first);
+        while let Some(at) = line_end {
+            self.code_text[at] = b' ';
+            line_end = bun_core::strings::index_of_char_pos(&self.code_text, b'\n', at + 1);
+        }
+        self.renderer.text(TextType::Code, &self.code_text)
     }
 
     /// Fills `marks` for `content`.

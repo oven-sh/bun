@@ -620,6 +620,46 @@ const cases = {
   },
 
   // The compiler knows the layouts here.
+  smallWeakMapIsRehashedInPlace() {
+    // A key moves when the one that took its place first has gone.
+    const keys = Array.from({ length: 251 }, () => ({}));
+    const box = { map: new WeakMap([[keys[0], 0]]), newest: 0, isDone: 0 };
+    const readers = [key => box.map.get(key), hidden(new Proxy(WeakMap.prototype.get, {})).bind(box.map)].map(
+      get =>
+        new Thread(() => {
+          while (!Atomics.load(box, "isDone")) {
+            const i = Atomics.load(box, "newest");
+            const found = get(keys[i % 251]);
+            if (found !== i && Atomics.load(box, "newest") < i + 6) same(found, i);
+          }
+        }),
+    );
+    for (let i = 1; i < 500_000 * scale; i++) {
+      box.map.set(keys[i % 251], i);
+      Atomics.store(box, "newest", i);
+      box.map.delete(keys[(i + 245) % 251]);
+    }
+    Atomics.store(box, "isDone", 1);
+    for (const reader of readers) reader.join();
+  },
+  namedPropertiesOfArrayAreOverwritten() {
+    const arrays = lockstep(
+      () => Object.assign([0], hidden({ arrived: 0, "-1": 0 })),
+      array => {
+        meet(array);
+        for (let k = 1; k <= 200; k++) {
+          if (k & 1) array[-1] = k;
+          else Reflect.set(array, -1, k);
+          same(array[-1], k);
+        }
+      },
+      array => {
+        meet(array);
+        for (let k = 2; k < 40; k++) array.push((array[-k] = k));
+      },
+    );
+    for (const array of arrays) same(array[-1] + array[-39] + array.length, 278);
+  },
   sourcesOfCopiesInLineChange() {
     const box = { whole: { u: 0, v: "v", w: "w" }, losing: { p: 0, q: "q", r: "r" }, isDone: 0 };
     const reader = new Thread(() => {

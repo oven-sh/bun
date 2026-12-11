@@ -3445,6 +3445,8 @@ export interface CalledFromCppField {
   static?: boolean;
   /** The Rust function. Defaults to its name in snake_case. */
   rustName?: string;
+  /** Defaults to the class's. */
+  threads?: MemberThreads;
 }
 
 /** A member function of the generated C++ class that is defined in hand-written C++. */

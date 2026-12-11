@@ -52,7 +52,7 @@ const userTiming = {
     ...withThis,
     threads: "any",
   },
-};
+} as const;
 
 export const PerformanceMarkOptions = b.dictionary({ detail: b.any, startTime: time.optional }, { webIDL: true });
 const markOptions = PerformanceMarkOptions.nullable.default({});

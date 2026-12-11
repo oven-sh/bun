@@ -221,6 +221,9 @@ impl Checker<'_, '_> {
     /// `c.checkTypeAssignableToAndOptionallyElaborate(c.checkExpressionCached(initializer), t, node, initializer, nil, nil)`
     fn check_initializer(&mut self, file: FileId, initializer: ExprId, t: TypeId, node: FileSpan) {
         let source = self.type_of_expr(file, initializer);
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, t) {
+            self.note_signatures_resolved(file, source);
+        }
         let expr = Some((file, initializer));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,
@@ -293,6 +296,9 @@ impl Checker<'_, '_> {
             }
             _ => source,
         };
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, target) {
+            self.note_signatures_resolved(file, source);
+        }
         let at = (file, hir[decl.pat].pos, self.end_of_pat(file, decl.pat));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,

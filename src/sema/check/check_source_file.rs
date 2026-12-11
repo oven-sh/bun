@@ -74,6 +74,7 @@ impl<'s> Checker<'_, 's> {
 
         self.order_dependent.clear();
         self.unions_awaited.clear();
+        self.clones_created.get_mut().clear();
         self.nodes_deferred_in_earlier_files.clear();
         self.has_uncommitted_measurement_cycle = false;
         self.variances_awaiting_commit.get_mut().clear();
@@ -2029,6 +2030,54 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
+    /// `note_signatures_resolved` for the arguments of `call`, which the walk has just checked. If the signature that
+    /// `resolveCall` chose has type parameters, it infers from every argument, which resolves the signatures of the
+    /// argument's type (`instantiateTypeWithSingleGenericCallSignature`). Otherwise it only compares the argument with
+    /// the parameter's type.
+    fn note_signatures_resolved_by_arguments(&mut self, file: FileId, call: ExprId) {
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c)) = hir[call].kind
+        else {
+            return;
+        };
+        // The signature whose parameters the arguments are only compared with, once an argument asks for it.
+        let mut compared = None;
+        for (index, argument) in hir.ids(hir[c].args).enumerate() {
+            // The arguments after it have no known position.
+            if matches!(hir[argument].kind, ExprKind::Spread(_)) {
+                compared = Some(None);
+                continue;
+            }
+            // FOR SPEED: few arguments are functions of an instantiated type.
+            let Some(ty) = (self.cached_type_of_expr(file, argument))
+                .filter(|&ty| self.has_function_type_of_instantiation(ty))
+            else {
+                continue;
+            };
+            let signature = *compared.get_or_insert_with(|| self.signature_without_inference(file, call));
+            let is_compared_by_signatures = signature.is_none_or(|signature| {
+                let parameters = self.sig_params(signature);
+                let parameter = self.param_type_at(&parameters, index);
+                self.compares_signatures_with(ty, parameter.unwrap_or(TypeId::ANY))
+            });
+            if is_compared_by_signatures {
+                self.note_signatures_resolved(file, ty);
+            }
+        }
+    }
+
+    /// The signature that `resolveCall` chose for `call`, if it's a call of a signature that is declared without type
+    /// parameters.
+    fn signature_without_inference(&self, file: FileId, call: ExprId) -> Option<SigId> {
+        if !matches!(self.hir(file)[call].kind, ExprKind::Call(_)) {
+            return None;
+        }
+        let signature = self.cached_resolved_signature(file, call)?.sig?;
+        let (of, function, _) = self.sig_decl(signature)?;
+        let type_parameters = self.trees_of_any_file(of).hir[function].type_params;
+        type_parameters.is_empty().then_some(signature)
+    }
+
     /// Returns what is accessed if `e` is among `Program::accesses_of_any_in_cycles`, otherwise `e`. Checks the indexes in
     /// between.
     #[cold]
@@ -2082,6 +2131,14 @@ impl<'s> Checker<'_, 's> {
                 let is_resolved_before =
                     self.is_rechecking() && self.cached_resolved_signature(file, e).is_some();
                 self.check_operand_of_call(file, callee, is_resolved_before);
+                let orders_clones = self.orders_clones_as_created();
+                // `resolveCall` resolves the signatures of the callee's type.
+                if orders_clones
+                    && callee.is_some()
+                    && let Some(callee_type) = self.cached_type_of_expr(file, callee)
+                {
+                    self.note_signatures_resolved(file, callee_type);
+                }
                 if callee.is_none() || !matches!(hir[callee].kind, ExprKind::Super) {
                     self.check_type_nodes(file, hir.list_at(hir[c].type_args));
                 }
@@ -2107,6 +2164,9 @@ impl<'s> Checker<'_, 's> {
                 } else {
                     for x in hir.ids(hir[c].args) {
                         self.check_operand_of_call(file, x, is_resolved_before);
+                    }
+                    if orders_clones {
+                        self.note_signatures_resolved_by_arguments(file, e);
                     }
                 }
                 self.serialization_level = serialization_level;

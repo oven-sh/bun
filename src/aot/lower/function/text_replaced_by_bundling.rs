@@ -640,28 +640,44 @@ impl Finder<'_, '_> {
                 printed = [b"(", &printed[..], b")"].concat();
             } else if printed.starts_with(b"-") && in_front == Some(b'-') {
                 printed.insert(0, b' ');
-            } else if printed.iter().all(u8::is_ascii_digit) && self.byte_at(end) == Some(b'.') {
-                printed.push(b' ');
+            } else if printed.iter().all(u8::is_ascii_digit) {
+                let asserted = self.skip_type_assertions_around(expression);
+                if self.byte_at(self.hir[asserted].end) == Some(b'.') {
+                    printed.push(b' ');
+                }
             }
             self.keep_apart_from_keyword(start);
             self.replace(start, end, printed.into_boxed_slice());
         }
     }
 
+    /// `x` is all that stays of `x!`.
+    fn skip_type_assertions_around(&self, mut expression: ExprId) -> ExprId {
+        let hir = self.hir;
+        while !is_parenthesized(hir, expression)
+            && let Parent::Expr(parent) = self.bound.parent_of_expr(expression)
+            && hir.type_assertion_operand(parent) == Some(expression)
+        {
+            expression = parent;
+        }
+        expression
+    }
+
     fn needs_parentheses(&self, expression: ExprId, printed: &[u8]) -> bool {
         let hir = self.hir;
-        if is_parenthesized(hir, expression) {
+        let asserted = self.skip_type_assertions_around(expression);
+        if is_parenthesized(hir, asserted) {
             return false;
         }
-        let parent = match self.bound.parent_of_expr(expression) {
+        let parent = match self.bound.parent_of_expr(asserted) {
             Parent::Expr(parent) => hir[parent].kind,
             _ => ExprKind::Missing,
         };
         match printed.first() {
             Some(b'{') => self.defined_at_heads.contains(&expression),
             Some(b'-') => match parent {
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj == expression,
-                ExprKind::Binary { op, left, .. } => op == BinOp::Pow && left == expression,
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj == asserted,
+                ExprKind::Binary { op, left, .. } => op == BinOp::Pow && left == asserted,
                 _ => false,
             },
             _ => false,

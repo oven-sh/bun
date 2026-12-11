@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
@@ -8,38 +8,44 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
-let dir: ReturnType<typeof tempDir>;
-let executable: string;
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("%s", (_, flags) => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
 
-beforeAll(async () => {
-  dir = tempDir("threads-compiled-objects", {});
-  executable = join(String(dir), isWindows ? "program.exe" : "program");
-  const fixture = join(import.meta.dir, "compiled-objects-fixture.ts");
-  expect(await run(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
-}, 120_000);
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-objects", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-objects-fixture.ts");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
 
-afterAll(() => dir[Symbol.dispose]());
+  afterAll(() => dir[Symbol.dispose]());
 
-test.each([
-  "optionalFields",
-  "oneFieldIsCreatedOnce",
-  "lateFields",
-  "computedKeys",
-  "dictionary",
-  "deleteOutOfSight",
-  "deleteInSight",
-  "nullishInTypedField",
-  "otherTypeInField",
-  "placeIsReused",
-  "listsOfProperties",
-  "freeze",
-  "prototypeCycle",
-  "privateNames",
-  "propertiesOfClosures",
-  "methodsOfLiteralsHaveOneIdentity",
-  "atomics",
-  "atomicsKeepPlainStores",
-  "restrict",
-])("%s", async name => {
-  expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  test.each([
+    "optionalFields",
+    "oneFieldIsCreatedOnce",
+    "lateFields",
+    "computedKeys",
+    "dictionary",
+    "deleteOutOfSight",
+    "deleteInSight",
+    "nullishInTypedField",
+    "otherTypeInField",
+    "placeIsReused",
+    "firstCallOfGetter",
+    "listsOfProperties",
+    "freeze",
+    "prototypeCycle",
+    "privateNames",
+    "propertiesOfClosures",
+    "methodsOfLiteralsHaveOneIdentity",
+    "atomics",
+    "atomicsKeepPlainStores",
+    "restrict",
+  ])("%s", async name => {
+    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+  });
 });

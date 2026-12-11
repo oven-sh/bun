@@ -5978,8 +5978,8 @@ impl<'p, 's> Checker<'p, 's> {
         reentered_through_members: bool,
     ) {
         // `resolveMappedTypeMembers` resolves the constraint `keyof R` first, and
-        // `resolveReverseMappedTypeMembers` resolves the type of every property of `R`'s source.
-        // tsgo finds a cycle through one of those there, with no mapped symbol in progress.
+        // `resolveReverseMappedTypeMembers` resolves the type of every public property of `R`'s
+        // source. tsgo finds a cycle through one of those there, with no mapped symbol in progress.
         if reentered_through_members
             && (self.types().object_flags(mapped)).contains(ObjectFlags::HAS_REVERSE_MAPPED)
         {

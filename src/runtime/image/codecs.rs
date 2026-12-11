@@ -445,10 +445,10 @@ impl Default for EncodeOptions {
     }
 }
 
-/// Whether an ICC profile's header says that it describes something other than RGB, such as the gray or the CMYK of the
-/// source, which decoded to RGB.
+/// Whether an ICC profile has a header, and that is of gray, CMYK or anything else that is not RGB (ICC.1:2022, 7.2).
 fn is_for_other_than_rgb(icc_profile: &[u8]) -> bool {
-    icc_profile.get(36..40) == Some(b"acsp") && icc_profile.get(16..20) != Some(b"RGB ")
+    let (color_space, signature) = (icc_profile.get(16..20), icc_profile.get(36..40));
+    signature == Some(b"acsp") && color_space != Some(b"RGB ")
 }
 
 /// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG

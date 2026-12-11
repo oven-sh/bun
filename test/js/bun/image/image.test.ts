@@ -829,11 +829,9 @@ describe("Bun.Image", () => {
         ].map(it => it && Buffer.from(it));
       }
 
-      test("does not get into the output", async () => {
-        for (const colorSpace of ["GRAY", "CMYK", "Lab "]) {
-          const src = pngWithIccp(cornersPng, profileFor(colorSpace));
-          expect(await profilesOf(src)).toEqual([null, null, null, null, null]);
-        }
+      test.each(["GRAY", "CMYK", "Lab "])("%s does not get into the output", async colorSpace => {
+        const src = pngWithIccp(cornersPng, profileFor(colorSpace));
+        expect(await profilesOf(src)).toEqual([null, null, null, null, null]);
       });
 
       test("is told from one that is", async () => {

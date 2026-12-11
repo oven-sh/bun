@@ -1331,8 +1331,10 @@ impl<'p, 's> Checker<'p, 's> {
             let shape = meanwhile(self);
             self.resolving_members_again = None;
             let built = self.provisional_shape(shape);
+            // A request that TypeScript makes later doesn't set `ObjectFlagsMembersResolved` now.
             if let TypeData::Ref { target, .. } = *self.data(key)
                 && let Some(at) = (self.base_types_so_far.iter()).rposition(|it| it.0 == target)
+                && !self.is_under_eager_request_without_result()
             {
                 self.members_resolved_before_base_types
                     .push((key, built.resolved, at));
@@ -1401,6 +1403,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let built = self.cache_shape_provisionally(Query::Shape(key), shape, open);
                 if let TypeData::Ref { target, .. } = *self.data(key)
                     && let Some(at) = (self.base_types_so_far.iter()).rposition(|it| it.0 == target)
+                    && !self.is_under_eager_request_without_result()
                 {
                     self.members_resolved_before_base_types
                         .push((key, built.resolved, at));
@@ -5747,7 +5750,8 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.sig_type_params(sig).is_empty() {
             return false;
         }
-        let params = self.sig_params(sig);
+        // `getTypeOfParameter` resolves the type of a rest parameter, so a cycle through it is found here.
+        let params = self.sig_params_for_comparison(sig);
         let [param] = &params[..] else { return false };
         param.rest && (self.is_any(param.ty) || self.array_element(param.ty) == Some(TypeId::ANY))
     }

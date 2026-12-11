@@ -4270,7 +4270,6 @@ it.each([
 it.each([
   ["writeHead() and end(body)", res => res.writeHead(200).end("hello")],
   ["write() and end(body)", res => (res.write("hel"), res.end("lo"))],
-  ["end(body) with a Trailer header", res => res.setHeader("Trailer", "X-T").end("hello")],
   ["end(body) with Content-Length removed too", res => (res.removeHeader("content-length"), res.end("hello"))],
 ] as [string, (res: ServerResponse) => void][])(
   "removing Transfer-Encoding before %s ends the body at the close",

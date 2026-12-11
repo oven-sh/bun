@@ -252,6 +252,23 @@ test/bundler/bun-build-api.test.ts: Bun.build > ignores a corrupted or truncated
 test/bundler/bun-build-api.test.ts: tsconfig option > onEnd is not affected by Object.prototype.onEndCallbacks = "text"
 test/bundler/bun-build-api.test.ts: tsconfig option > onEnd is not affected by Object.prototype.onEndCallbacks = 5
 test/bundler/bun-build-api.test.ts: tsconfig option > onEnd is not affected by Object.prototype.onEndCallbacks = []
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent directly, on a terminal: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent directly: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent from its handler: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent directly, on a terminal: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent directly: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent from its handler: the recording is there
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGWINCH: the recording goes on
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > a build for Windows calls the code what a build for this platform calls it
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > a module whose bytecode the run did not use is not listed as not run
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > every function JavaScriptCore runs has a name
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > the functions of a CommonJS chunk that is not strict code have names
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > the modules of a Bun.ModuleGraph are recorded, once
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > a payload record that does not check out
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > cross target
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > every internal module's functions have names
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > host target
+test/bundler/bun-build-compile-bytecode-order.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > with a recorded run > (unnamed)
 test/bundler/bun-build-compile-sourcemap.test.ts: Bun.build compile with sourcemap > compile with multiple source files
 test/bundler/bun-build-compile-sourcemap.test.ts: Bun.build compile with sourcemap > compile with sourcemap: external should work
 test/bundler/bun-build-compile-sourcemap.test.ts: Bun.build compile with sourcemap > compile with sourcemap: external writes .map file to disk
@@ -269,23 +286,6 @@ test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode
 test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode for bun-linux-x64-musl
 test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode for bun-windows-aarch64
 test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode for bun-windows-x64
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent directly, on a terminal: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent directly: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGINT > sent from its handler: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent directly, on a terminal: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent directly: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGTERM > sent from its handler: the recording is there
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > a process that sends itself a fatal signal still writes the order file > SIGWINCH: the recording goes on
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > a build for Windows calls the code what a build for this platform calls it
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > a module whose bytecode the run did not use is not listed as not run
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > every function JavaScriptCore runs has a name
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > the functions of a CommonJS chunk that is not strict code have names
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > in a program > the modules of a Bun.ModuleGraph are recorded, once
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > a payload record that does not check out
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > cross target
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > every internal module's functions have names
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > internal modules in an ordered build > host target
-test/bundler/bun-build-compile.test.ts: Bun.build compile > --compile --bytecode laid out by an order file > with a recorded run > (unnamed)
 test/bundler/bun-build-compile.test.ts: Bun.build compile > a chunk whose bytecode cannot be generated keeps the embedded files
 test/bundler/bun-build-compile.test.ts: Bun.build compile > bytecode from a compiled executable is not copied into private memory
 test/bundler/bun-build-compile.test.ts: Bun.build compile > the download goes to the cache that `bun install` uses

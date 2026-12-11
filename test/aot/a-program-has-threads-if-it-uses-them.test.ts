@@ -153,6 +153,20 @@ test.skipIf(isHardened)("a thread of a Worker that runs none of the compiled pro
   expect(await outputOf({ "main.js": main }, { flags: ["--compile-exec-argv=--useJSThreads"] })).toBe("3");
 });
 
+test.concurrent("the build works out the patterns that a thread makes", () =>
+  slot(async () => {
+    const files = {
+      "main.js": `
+        const matches = word => new RegExp("^" + word + "+$").test("aaa");
+        const run = words => words.map(word => matches(word));
+        console.log(new Thread(() => run(["a", "b"])).join());`,
+    };
+    using dir = tempDir("aot-has-threads", files);
+    const { stderr, exitCode } = await compile(String(dir), files);
+    expect({ warnings: stderr.match(/(?<=^warn: )TS\d+/gm) ?? [], exitCode }).toEqual({ warnings: [], exitCode: 0 });
+  }),
+);
+
 describe("types", () => {
   const uses = `
     export const counter = { n: 0 };

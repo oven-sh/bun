@@ -44,6 +44,20 @@ function examinesStack(n: Node) {
   return !isStored && !(p.callee?.object?.name === "console" && p.callee.property.name !== "log");
 }
 
+/** The variable of a `for...in` around it. */
+function isEnumerated(key: Node) {
+  for (let p = key?.v && key.parent; p; p = p.parent)
+    if (p.type === "ForInStatement" && (p.left.declarations?.[0].id ?? p.left).v === key.v) return true;
+  return false;
+}
+
+function sentClasses({ inference: { objects, snapshot } }: Plan, table: string) {
+  return (
+    objects.get(snapshot.properties(snapshot.prelude(table)).get(HIDDEN + "values")!.value)?.elements.type.cls ?? []
+  );
+}
+export const exposesHash = (plan: Plan) => sentClasses(plan, "exposed").some(c => c.fields.has(HIDDEN + "algorithm"));
+
 /** What the two tiers together would get wrong without stopping. */
 function unfaithful(plan: Plan): [Instr, string][] {
   const { inference } = plan;
@@ -53,9 +67,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
     Reflect.ownKeys(o as object).some(key => !(key in library.get(o)) && key !== "random" && key !== "now");
   const isExtended = library.keys().some(o => (o !== realm || inference.snapshot.units.size) && added(o));
   const { snapshot } = inference;
-  const classesIn = (table: string) =>
-    inference.objects.get(snapshot.properties(snapshot.prelude(table)).get(HIDDEN + "values")!.value)?.elements.type
-      .cls ?? [];
+  const classesIn = (table: string) => sentClasses(plan, table);
   const exposes = classesIn("exposed").some(c => c.kind !== "typed" && !inference.inherits(c, realm.Error.prototype));
   // The engine makes its own object for one of these, from the internal slots alone.
   const rebuilt = [realm.Date, realm.Promise, realm.RegExp, realm.DataView, realm.ArrayBuffer].map(C => C.prototype);
@@ -77,12 +89,26 @@ function unfaithful(plan: Plan): [Instr, string][] {
     );
   });
   const iterators = ["Steps", "AsyncGenerator"].map(name => snapshot.prelude(name).prototype);
+  const environment = snapshot.prelude("ENVIRONMENT");
+  const changesEnvironment =
+    /\bassign\(process\.env,|\bloadEnvFile\b/.test(snapshot.source) ||
+    plan.owner
+      .entries()
+      .some(
+        ([i, { fn }]) =>
+          !fn.prelude &&
+          (i.op === "set" || i.op === "delete") &&
+          i.args[0].type.cls.some(c => c.proto === environment) &&
+          !i.args[0].type.cls.some(c => c.host),
+      );
   const everywhere =
     (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
     (/\btransfer: \[/.test(snapshot.source) && "transfers a buffer") ||
     (/\bBun\.deep/.test(snapshot.source) && /\.#/.test(snapshot.source) && "compares objects with private fields") ||
     (/"bun:test"/.test(snapshot.source) && "uses the test runner") ||
     (exposes && /"(node:)?vm"/.test(snapshot.source) && "makes other realms") ||
+    (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||
+    (changesEnvironment && "changes process.env") ||
     (isExtended && "adds to built-in objects") ||
     (snapshot.standIns
       .values()
@@ -175,6 +201,23 @@ function unfaithful(plan: Plan): [Instr, string][] {
       out.push([i, "changing a prototype at run time"]);
     if (!fn.prelude && /,definePropert(y|ies)$/.test(callee) && i.args[2]?.type.only === realm.process)
       out.push([i, "changing a built-in object at run time"]);
+    // This one is right, but the engine always starts, and each use of the object is a trip there.
+    if (
+      i.op === "gset" &&
+      i.x.v.postponed &&
+      rootOf(i.node.right)?.type === "NewExpression" &&
+      operand.some(c => c.host)
+    )
+      out.push([i, "a dependency that keeps an object of the engine"]);
+    if (changesEnvironment && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
+      out.push([i, "a date, in a program that changes process.env"]);
+    if (
+      /^node:(events|stream).*,setMaxListeners$/.test(callee) &&
+      snapshot.stubs.has(i.args[0].type.only) &&
+      !callee.includes("prototype") &&
+      i.args.length < 4
+    )
+      out.push([i, "changing the default limit of listeners"]);
     if (i.op === "freeze" && operand.length && operand.every(c => snapshot.builtins.has(c.singleton)))
       out.push([i, "changing a built-in object at run time"]);
     if (!fn.prelude && i.op === "get" && i.args[1].x === "prototype" && operand.some(c => c.code?.fn.node.generator))
@@ -416,6 +459,7 @@ export function moveToEngine(plan: Plan): [Instr, string][] {
       !plan.owner.get(i)!.fn.prelude &&
       i.arms.some(arm => arm.inherits) &&
       !(i.args[1].type.bits & NUMBER) &&
+      !isEnumerated(i.node.property) &&
       i.args[0].type.cls.every(c =>
         c.indexed || plan.inference.isOpaque(c)
           ? isNever(c.computed.type)
@@ -462,5 +506,5 @@ export function engineSource(plan: Plan): string | undefined {
   );
   const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(join(import.meta.dir, "../runtime", f), "utf8"));
   const units = [...snapshot.units.values()].map(unit => unit.text);
-  return `const __module = name => process.getBuiltinModule(name);\n(() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}]);\nexport {};\n`;
+  return `const __later = f => f();\nconst __module = name => process.getBuiltinModule(name);\n(() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}]);\nexport {};\n`;
 }

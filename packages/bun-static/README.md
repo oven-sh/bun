@@ -23,7 +23,7 @@ Static code runs on a stack of its own. The engine starts the first time that it
 
 | What cannot be static                                                                                                                           | Where it runs                                                        |
 | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| An operation: a host API, a built-in that `runtime/` lacks, BigInt arithmetic, the calendar                                                     | That call, in the engine                                             |
+| An operation: a host API, a built-in that `runtime/` lacks, BigInt arithmetic                                                                   | That call, in the engine                                             |
 | Syntax, or something done to an object that the program makes at run time                                                                       | That function or top-level statement, in AOT. The build prints which |
 | What the two tiers cannot share, such as a changed built-in, direct `eval`, a worker, `AsyncLocalStorage`, `WeakRef` or examining `error.stack` | The whole program, in AOT. The build prints why                      |
 | One of the aborts under [Limits](#limits)                                                                                                       | **Nowhere: exit code 70**                                            |
@@ -36,16 +36,20 @@ An object of the engine is a handle in static code (`runtime/host.js`). A static
 (`runtime/engine.js`), behind a cell of its own if it is an array (`BunStaticTierArray.h`). A typed array shares its bytes. Whatever may reach the engine is inferred to be changed in any way,
 **which slows it down even on runs that never start the engine**, and can exhaust inference. Printing only counts as reading.
 
+A trip to the engine costs about half a microsecond, so **a loop that makes one on every turn can be tens of times slower than AOT**.
+`runtime/node.js` has static versions of the common parts of `Buffer`, `node:path`, `EventEmitter` and `createHash` for that reason.
+
 Where the tiers meet:
 
-- The engine gets a copy of a date or a pattern, so its changes to the time or to `lastIndex` are lost. Each tier has its own `process.env` and `process.argv`.
+- The engine gets a copy of a date or a pattern, so its changes to the time or to `lastIndex` are lost. Each tier has its own `process.argv`, and static code does not see what the engine stores in `process.env`.
 - So are properties that the engine adds to those, to a promise or to a buffer, and its detaching of a static buffer.
 - Native code may not take a wrapper for the map or error that it stands for, and may print it as `{}`. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
 - A built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
+- Printing lists the symbol keys of a static object last.
 - A promise takes more ticks to settle across the border, and static frames are in no stack trace.
-- A cycle through both heaps is never freed, and neither is a static key of a `WeakMap` that moved code makes. A wrapper is freed only after the current turn of the event loop.
+- A cycle through both heaps is never freed, and neither is a static key of a `WeakMap` that moved code makes.
 
 ## Design
 
@@ -90,15 +94,16 @@ Four more things are moved out of run time:
 
 `--signatures <file>` gives types and ownership to code that stays unmodified. [`bench/signatures`](bench/signatures) has examples.
 
-| Rule                        | Meaning                                                              | If it is false                                        |
-| --------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------- |
-| `<expression>: <type>`      | Every read or call of this form has the type. `_` matches anything   | The program aborts there                              |
-| `generic <function>...`     | One copy for each call site                                          | It cannot be                                          |
-| `weak <type>.<name>`        | The field, or a closure's captured variable, does not own its target | Reading a freed target aborts                         |
-| `acyclic`                   | What owns forms no cycle, so the collector is left out               | **It leaks**, as `Rc` does. `--check` names the cycle |
-| `build Date.now`            | Initialization may read the clock during the build                   | **Not checked:** it sees the time of the build        |
-| `in <path or *> [function]` | Limits the expression and `generic` rules that follow                |                                                       |
-| `type <Name> = <type>`      | An alias                                                             |                                                       |
+| Rule                        | Meaning                                                                | If it is false                                        |
+| --------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------- |
+| `<expression>: <type>`      | Every read or call of this form has the type. `_` matches anything     | The program aborts there                              |
+| `generic <function>...`     | One copy for each call site                                            | It cannot be                                          |
+| `weak <type>.<name>`        | The field, or a closure's captured variable, does not own its target   | Reading a freed target aborts                         |
+| `acyclic`                   | What owns forms no cycle, so the collector is left out                 | **It leaks**, as `Rc` does. `--check` names the cycle |
+| `sparse`                    | `length` may pass 2^29. Arrays of unknown length get slower and larger | It cannot be                                          |
+| `build Date.now`            | Initialization may read the clock during the build                     | **Not checked:** it sees the time of the build        |
+| `in <path or *> [function]` | Limits the expression and `generic` rules that follow                  |                                                       |
+| `type <Name> = <type>`      | An alias                                                               |                                                       |
 
 A type is a primitive, `object`, `plain`, `array`, `typed`, `function`, a class name, `{key,key}` for literals with
 those keys, or `@function` for the arrays, closures and empty objects made in it, combined with `!`, `&` and `|`.
@@ -129,7 +134,16 @@ On x64, four of the 32 are slower than AOT, lodash by 1.8x. json, crypto and nav
 
 Of 860 programs of `test/aot/parallel` that import a module or need more than `--strict` had, measured before the bridge was developed on them,
 396 are right, 412 go to AOT whole, **8 abort and 39 give another result**. Five do not build in two minutes.
-That was at `1ce14266b`. With fixes made for those same programs, 399 are right, 419 go to AOT whole, 5 run out of memory and 37 differ.
+That was at `1ce14266b`. With fixes made for those same programs, 400 are right, 423 go to AOT whole, 4 abort and 33 differ.
+
+**On packages that it was not tuned on, the tier saves memory but no CPU.** These are the 59 of `test/libraries.ts odd`, with no
+signatures or `--assume-env`, on x64 without LTO. Each repeats one small call, and the time includes making its input. None gave a wrong result.
+
+| How it runs       | Packages | CPU   | Peak MB  |
+| ----------------- | -------- | ----- | -------- |
+| Static throughout | 33       | 0.96x | 42 → 4.9 |
+| Starts the engine | 4        | 2.3x  | 46 → 40  |
+| In AOT whole      | 22       |       |          |
 
 ## Results with signatures
 
@@ -241,8 +255,8 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Refused by `--strict`:** Bun, Node and Web APIs other than those in `HOST` of `runtime/library.js`. `eval`, `Proxy`, `BigInt`,
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
-  where most classes then go to the engine.
-- **Aborts when reached:** an array of more than 2^29 elements, and a full heap. The engine extending a static class, changing the
+  where most classes then go to the engine. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
+- **Aborts when reached:** a full heap, a buffer above 512 MB whose size is no constant, and most built-ins on an array longer than 2^29, or passing one to the engine. Indexing by a computed number or string and listing the keys work. `length` and `new Array(n)` need the `sparse` rule. The engine extending a static class, changing the
   prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
 - **Throws a `TypeError` where Bun does not:** setting a prototype through the computed key `"__proto__"`, and keeping a built-in
   method that a computed key has found to call it later, unless it is one of `Object.prototype`.
@@ -261,9 +275,11 @@ Known bugs:
 - `test/test262.ts` lists the tests that give a wrong answer.
 - The static tier resolves the `development` export condition, and AOT does not.
 - The static tier ignores `tsconfig.json` for an entry that imports no file, and AOT does not.
-- A typed array keeps a store under a string such as `"0.5"`. The descriptor of a run-time function's `prototype` has no value.
+- The descriptor of a run-time function's `prototype` has no value.
 - In the engine, `Reflect.set` of a name with a static array as only the receiver is lost.
-- Sparse arrays are stored densely, so `a[1700000000] = x` aborts.
+- An array is stored densely up to index 2^29, so `a[400000000] = x` can fill the heap.
+- Local time comes from the system's zone files where they exist, which may be of another age than the engine's.
+- Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
 - `o[key] += await x` converts an object `key` twice.
 - The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
 - Needless refusals: copying into `process.env`.
@@ -276,6 +292,7 @@ bun test/fuzz.ts 0 500 graph   # or weak, keys, strings, numbers, patterns
 bun test/packages.ts <directory>
 bun test/inputs.ts <directory> odd
 bun test/corpus.ts results.json odd
+bun test/corpus.ts results.json $(bun test/libraries.ts <directory> odd)
 TEST262=<WebKit>/JSTests/test262 bun test/test262.ts results.json 0
 JETSTREAM=<WebKit>/PerformanceTests/JetStream2 bun bench/run.ts --bun <release bun>
 ```

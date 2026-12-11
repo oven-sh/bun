@@ -3,7 +3,7 @@
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const root = join(import.meta.dir, "../../../test/aot/parallel");
 const [output, ...selection] = process.argv.slice(2);
@@ -21,7 +21,7 @@ async function run(...cmd: string[]) {
 }
 
 async function verdict(file: string, exe: string): Promise<[string, string?]> {
-  const path = join(root, file);
+  const path = resolve(root, file);
   const build = await run(process.execPath, join(import.meta.dir, "../cli.ts"), path, "-o", exe, "--check");
   if (build.stderr.startsWith("note:"))
     return ["whole program in AOT", build.stderr.split("\n").slice(1, 3).join("\n")];

@@ -50,7 +50,7 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
   X(f64_max, none) X(f64_N, none) X(round_half_up, none) X(wrap_int32, none) X(num_clamp, none) X(clamp_byte, none) X(str_matches, reads) \
-  X(str_compare, reads) X(str_find, reads) X(str_plain_end, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) X(in_wide_set, reads) \
+  X(str_compare, reads) X(str_find, reads) X(str_plain_end, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) X(in_wide_set, reads) \
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(page_changed, writes) X(free_cell, writes) \
   X(collect_cycles, writes) X(defer_free, writes) X(free_deferred, writes) X(retire, writes) X(weak_release, writes) \
@@ -66,6 +66,7 @@ constexpr u64 SEGMENT = 1 << 16, HEADER_OFFSET = 4096;
   X(refuses_change, writes) X(get_attributes, writes) X(set_attributes, writes) X(close_object, writes) X(assume_unset, writes) X(sys_argc, writes) \
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
   X(sys_random, writes) \
+  X(bytes_fill, writes) X(bytes_compare, reads) X(bytes_hash, writes) X(bytes_text, writes) X(bytes_move, writes) X(bytes_write, writes) X(str_utf8, writes) X(sys_is_terminal, writes) X(sys_directory, writes) X(sys_zone_offset, writes) \
   X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
   X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 

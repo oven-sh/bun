@@ -71,6 +71,11 @@ INLINE u32 image_lookup(R set, Key key) {
 // What is not an integer is out of bounds as an index.
 #define NO_INDEX ((u64)INT64_MIN)
 OUTLINE u64 name_index(V name) {
+  if (V_is_ref(name) && TAG(V_P(name)) == STRING_TAG && LEN(V_P(name))) {
+    u16 first = str_code(V_P(name), 0);
+    if (first > '9') return NO_INDEX;
+    if (LEN(V_P(name)) == 1 && first >= '0') return first - '0';
+  }
   Key key = key_of(name);
   if (key & 1) return (i32)key >> 1;
   P s = R_P(key);
@@ -196,6 +201,33 @@ OUTLINE void stray_set(TableRef* ref, V name, V value) {
   value == HOLE ? table_delete(ref, key) : table_set(ref, key, 0, value);
   key_release(key);
 }
+// A typed array has no property whose name spells a number.
+static B spells_number(P s) {
+  if (TAG(s) != STRING_TAG || !LEN(s) || str_code(s, 0) > 'N') return false;
+  f64 value = parse_number(s, true);
+  P spelling = !value && signbit(value) ? str_ascii("-0") : str_number(value);
+  B same = LEN(s) == LEN(spelling) && str_matches(s, spelling, 0);
+  str_release(spelling);
+  return same;
+}
+
+// Sparse arrays
+static void far_set(TableRef* ref, u32* far, u64 index, V value) {
+  P name = str_integer(index);
+  *far = std::max<u32>(*far, index + 1);
+  stray_set(ref, P_V(name), value);
+  str_release(name);
+}
+static void far_resize(TableRef* ref, u32* far, u64 length) {
+  WTF::Vector<Key> removed;
+  if (length < *far) EACH_ENTRY(e, TABLE(ref)) {
+    u64 index = e->key & 1 ? (i32)e->key >> 1 : name_index(e->key);
+    if (index >= length && index < 0xffffffff) removed.append(e->key);
+  }
+  *far = length > MAX_LENGTH ? length : 0;
+  for (Key key : removed) table_delete(ref, key);
+}
+
 OUTLINE V inherited_get(R members, V name) {
   Key key = key_of(name);
   V member = image_lookup(members, key);

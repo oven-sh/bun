@@ -8,6 +8,8 @@
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSCInlines.h>
+#include <openssl/md5.h>
+#include <openssl/sha.h>
 #include <unicode/uchar.h>
 #include <wtf/FastFloat.h>
 #include <wtf/StackPointer.h>
@@ -206,6 +208,16 @@ JSC_DEFINE_HOST_FUNCTION(setKnownLength, (JSC::JSGlobalObject*, JSC::CallFrame* 
     return JSC::JSValue::encode(callFrame->argument(1));
 }
 
+// A WeakRef keeps its target until the turn ends, which a loop of the static program can put off for good.
+static JSC_DECLARE_HOST_FUNCTION(collect);
+JSC_DEFINE_HOST_FUNCTION(collect, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    auto& vm = JSC::getVM(globalObject);
+    vm.finalizeSynchronousJSExecution();
+    vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+    return JSC::JSValue::encode(JSC::jsNumber(vm.heap.size()));
+}
+
 // Only the first caller gets it, which is the generated entry point.
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* globalObject)
 {
@@ -213,7 +225,7 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
         return nullptr;
     auto& vm = globalObject->vm();
     auto* binding = JSC::constructEmptyObject(globalObject);
-    for (auto [name, function] : { std::pair { "exchange"_s, &exchange }, { "newArray"_s, &newArray }, { "setKnownLength"_s, &setKnownLength } })
+    for (auto [name, function] : { std::pair { "exchange"_s, &exchange }, { "collect"_s, &collect }, { "newArray"_s, &newArray }, { "setKnownLength"_s, &setKnownLength } })
         binding->putDirect(vm, JSC::Identifier::fromString(vm, name), JSC::JSFunction::create(vm, globalObject, 2, name, function, JSC::ImplementationVisibility::Private));
     return binding;
 }

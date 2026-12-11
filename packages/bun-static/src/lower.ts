@@ -554,6 +554,7 @@ export class Lowering {
       if (v.captured || !v.refs.some(r => r.node.start >= this.snapshot.rest[0]?.start)) continue;
       this.move(this.reg(v), this.const(this.snapshot.global(v, this.snapshot.env).value));
     }
+    for (const f of this.snapshot.postponed.keys()) this.call(this.const(f), this.const(undefined), this.args([]));
     for (const s of this.snapshot.rest) this.statement(s);
   }
   parameters({ regs, spread }: Args) {

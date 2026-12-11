@@ -93,6 +93,8 @@ export class Class {
   attributed = false;
   /** An element may be stored under a key that is no index, such as -1, 0.5 or undefined. */
   strays = false;
+  /** Its length may pass MAX_LENGTH. The elements from there on are strays, and that length is stored apart. */
+  sparse = false;
   /** What a typed array has under undefined, null and the booleans, which is not converted. */
   unconverted = new Slot();
   deletes = false;
@@ -230,10 +232,11 @@ export const changesProtocol = (key: Key) =>
     ? key !== Symbol.toStringTag
     : /^(constructor|undefined|null|true|false|NaN|Infinity|[-\d].*)$/.test(key);
 /** Whether such a key may name a property in the side table of an array. A typed array ignores the numbers. */
+export const mayBeFar = (key: Type) => !!(key.bits & (T.DOUBLE | T.STR) || key.hi > T.MAX_LENGTH);
 export const mayStray = (c: Class, key: Type) =>
   !!(c.kind === "typed"
     ? key.bits & ~T.NUMBER
-    : key.bits & ~(T.INT | T.NEGZERO) || key.lo < 0 || key.hi >= 2 ** 32 - 1);
+    : key.bits & ~(T.INT | T.NEGZERO) || key.lo < 0 || key.hi >= 2 ** 32 - 1 || (c.sparse && mayBeFar(key)));
 export const filledHoles = (t: Type) => (t.bits & T.HOLE ? join(filter(t, ~T.HOLE, true), UNDEFINED) : t);
 const commonPrefix = (a: Key[], b: Key[]) => a.slice(0, a.findIndex((k, n) => k !== b[n]) >>> 0);
 
@@ -901,6 +904,7 @@ export class Inference {
   #inBounds(array: Instr, index: Instr, c?: Class) {
     if (!T.within(index.type, T.INT) || index.type.lo < 0 || c?.shrinks) return false;
     if ((!c || array.type.cls.length === 1) && index.type.hi < array.type.only?.length) return true;
+    if (c && (this.#read(c.facts), c.sparse) && this.seesSparse(this.#instr)) return false;
     for (let v = index; v.op === "pi"; v = v.args[0]) {
       if (v.x.test !== (v.x.holds ? "lt" : "ge")) continue;
       const limit = base(v.x.other);
@@ -936,7 +940,9 @@ export class Inference {
           ? T.primitive(c.tuple.length)
           : c?.kind === "typed" && type.only
             ? T.primitive(type.only.length)
-            : T.LENGTH;
+            : c && (this.#read(c.facts), c.sparse) && this.seesSparse(i)
+              ? T.int(0, 2 ** 32 - 1)
+              : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
         const slot = key === undefined ? undefined : c?.tuple?.[key as any];
@@ -993,11 +999,23 @@ export class Inference {
       this.#instr.op !== "delete" &&
       !T.within(this.#instr.args.at(-1)!.type, T.STRING)
     )
-      this.#fail("storing something other than a string in process.env", arm);
+      this.#instr.op === "set" && !this.#instr.x
+        ? this.#refuse(arm, "storeText")
+        : this.#fail("storing something other than a string in process.env", arm);
     else if (this.#isProtocol(c, key)) this.#fail("changing a built-in object at run time", arm);
     else if (c.indexed && arm.how === "named" && changesProtocol(key!))
       this.#fail("an array with a prototype or protocol of its own", arm);
     return arm.how !== "trap" && arm.how !== "host";
+  }
+  /** Whether a read of `length` may give more than MAX_LENGTH. Built-ins walk up to it, and only know the dense part. */
+  seesSparse({ instance: { fn } }: Instr) {
+    return this.snapshot.signatures.sparse && (!fn.prelude || hasDirective(fn, "use inherited"));
+  }
+  #makeSparse(c: Class, key?: Type) {
+    // Without the rule, only where it costs nothing.
+    if (!this.snapshot.signatures.sparse && !(key && mayStray(c, key))) return;
+    this.#learn(c, "strays", true);
+    this.#learn(c, "sparse", true);
   }
   #set(i: Instr): Type {
     const [object, index] = i.args;
@@ -1015,12 +1033,15 @@ export class Inference {
         if (constantOf(value)?.value > T.LENGTH.hi && constantOf(value)!.value < 2 ** 32)
           return void this.#fail("a sparse array", arm);
         if (!T.within(value, T.INT) || value.lo < 0 || value.hi >= 2 ** 32) return this.#refuse(arm, "storeLength");
+        if (mayBeFar(value)) this.#makeSparse(c);
         this.#changeElements(c, constantOf(value)?.value === 0 ? NEVER : make(T.HOLE), true);
       } else if (arm.how === "element") {
         arm.safe = this.#inBounds(object, index, c);
         if (c.kind === "typed" && value.cls.length) return this.#refuse(arm, "storeNumber");
         if (c.kind === "array" && +(key as string) >= T.LENGTH.hi && +(key as string) < 2 ** 32 - 1)
           return void this.#fail("a sparse array", arm);
+        if (c.kind === "array" && !arm.safe && mayBeFar(index.type) && !i.instance.fn.prelude)
+          this.#makeSparse(c, index.type);
         if (mayStray(c, index.type)) {
           this.#learn(c, "strays", true);
           if (c.kind === "typed") this.#write(c.unconverted, value);

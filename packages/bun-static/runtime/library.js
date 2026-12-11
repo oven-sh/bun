@@ -118,7 +118,12 @@ implement(TypedArray.prototype, {
   subarray(start, end) {
     const from = relative(start, this.length, 0);
     const count = $max(relative(end, this.length, this.length) - from, 0);
-    return attach(new this.constructor(0), this.buffer, this.byteOffset + from * this.$$size, count);
+    return attach(
+      this instanceof Buffer ? $typed("Buffer", 0) : new this.constructor(0),
+      this.buffer,
+      this.byteOffset + from * this.$$size,
+      count,
+    );
   },
   map(f, self) {
     const out = this instanceof Buffer ? $typed("Buffer", this.length) : new this.constructor(this.length);
@@ -319,16 +324,19 @@ function describe(o, name) {
   };
 }
 function ownNames(o) {
+  "use dense";
   if (!$is(o, "object")) return typeof o === "string" ? [...keysOf(o, false), "length"] : keysOf(o, false);
   if ($is(o, "shared")) return ask("listing the properties of a built-in", o.$$path).split("\n").slice(1);
   if ($is(o, "closure") && $is(o, "constructor")) return $unsupported(".prototype of a run-time function", o);
   const out = [];
   if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
+  const names = [];
+  $keys(names, o, 2);
+  while ($is(o, "array") && names.length && isElementKey(names[0]) && +names[0] < 2 ** 32 - 1)
+    $push(out, $shift(names));
   if (o instanceof RegExp) $push(out, "lastIndex");
   if (($is(o, "indexed") && !$is(o, "typed")) || $is(o, "closure")) $push(out, "length");
   if ($is(o, "closure")) $push(out, "name");
-  const names = [];
-  $keys(names, o, 2);
   return append(out, names);
 }
 function ownSymbols(o) {
@@ -680,6 +688,8 @@ Object.assign(globalThis, {
   self: globalThis,
   queueMicrotask: job => void $push(jobs, job),
 });
+globalThis.__later = f => __postpone(f);
+__native(__later, f => f());
 globalThis.__annotations = { region: body => $region(body), noHeap: body => $noHeap(body) };
 const READ_ERRORS = [
   ["EPERM", -1, "operation not permitted"],
@@ -701,18 +711,17 @@ const HOST = {
       if (source instanceof ArrayBuffer) return viewOfBuffer($typed("Buffer", 0), source, rest[0], rest[1]);
       if ($is(source, "host")) return forward(Buffer.from, Buffer, source, ...rest);
       source = primitiveIn(source) ?? source;
-      const items =
-        typeof source === "string"
-          ? ask("encoding text", source, textOnly(rest[0]) || "utf8", "latin1")
-          : objectOnly(source).type === "Buffer"
-            ? source.data
-            : source;
+      if (typeof source === "string") {
+        const binary = toBinary(source, textOnly(rest[0]) || "utf8");
+        return filledWith($typed("Buffer", binary.length), binary);
+      }
+      const items = objectOnly(source).type === "Buffer" ? source.data : source;
       if (items.length === undefined)
         return throwTypeError(
           "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object.",
         );
       const out = $typed("Buffer", $max(indexOf(items.length), 0));
-      for (let i = 0; i < out.length; i++) out[i] = typeof items === "string" ? items.charCodeAt(i) : +items[i];
+      for (let i = 0; i < out.length; i++) out[i] = +items[i];
       return out;
     },
   },
@@ -720,10 +729,13 @@ const HOST = {
     toString: function toString(encoding, start, end) {
       if (!$is(this, "typed"))
         return $is(this, "host") ? textOnly(forward(toString, this, encoding, start, end)) : badReceiver(undefined);
-      let text = "";
-      for (let i = clamp(start, this.length), n = clamp(end ?? this.length, this.length); i < n; i++)
-        text += $c_str_unit(this[i] & 255);
-      return ask("encoding text", text, "latin1", `${encoding ?? "utf8"}`);
+      const from = clamp(start, this.length);
+      return textOfBytes(
+        this,
+        from,
+        $max(from, clamp(end === undefined ? this.length : end, this.length)),
+        `${encoding ?? "utf8"}`,
+      );
     },
     [Symbol.toStringTag]: "Uint8Array",
     indexOf: bufferSearch(found => +found),
@@ -759,6 +771,9 @@ const HOST = {
       return (argv = list);
     },
     stdout: __host({
+      get isTTY() {
+        return $c_sys_is_terminal(1) || undefined;
+      },
       write(text, ...rest) {
         if (typeof text === "string" && !rest.length && !engineLeads) return ($c_sys_write(1, text), true);
         return __mixed ? !!forward(process.stdout.write, process.stdout, text, ...rest) : $c_sys_trap("writing bytes");

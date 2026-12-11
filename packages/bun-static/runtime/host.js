@@ -31,6 +31,7 @@ function sendPrimitive(x) {
   if (typeof x === "number") ($c_host_number(Tag.NUMBER), $c_host_number(x));
   else if (typeof x === "string") ($c_host_number(Tag.STRING), $c_host_text(x));
   else if (typeof x === "bigint") ($c_host_number(Tag.BIGINT), $c_host_text(x.$$value));
+  else if ($is(x, "object")) ($c_host_number(Tag.SOME_OBJECT), $c_host_number(+$is(x, "array")));
   else $c_host_number(x === undefined ? Tag.UNDEFINED : x === null ? Tag.NULL : x ? Tag.TRUE : Tag.FALSE);
 }
 /** The answer as text. */
@@ -49,7 +50,7 @@ function answer() {
   const text = $c_host_take_text();
   if (!error) return text;
   const code = $c_host_take_text();
-  if (code) throw withCode(new TypeError(text), code);
+  if (code) throw withCode(error === "RangeError" ? new RangeError(text) : new TypeError(text), code);
   throw error === "RangeError"
     ? new RangeError(text)
     : error === "SyntaxError"
@@ -486,7 +487,81 @@ function inspect(subject, request, name, a, b) {
   return readShown(request, o, keyOnly(name));
 }
 
-// A date is a number. The engine does the calendar.
+// A date is a number. The engine does what these functions answer NaN to, and most of the text.
+
+const DAY = 86400000;
+const DATE_FIELDS = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"];
+const zoneOffset = time => (__mentions.timeZone ? NaN : $c_sys_zone_offset(time));
+const quotient = (a, b) => (a / b) | 0;
+function dateField(time, field) {
+  "use shared";
+  if (!(time >= 0 && time < 2e14)) return NaN;
+  const days = quotient(time, DAY);
+  const ms = (time - days * DAY) | 0;
+  if (field > 2)
+    return field === 3
+      ? quotient(ms, 3600000)
+      : field === 4
+        ? quotient(ms, 60000) % 60
+        : field === 5
+          ? quotient(ms, 1000) % 60
+          : field === 6
+            ? ms % 1000
+            : (days + 4) % 7;
+  // https://howardhinnant.github.io/date_algorithms.html#civil_from_days
+  const inEra = (days + 719468) % 146097;
+  const year = quotient(inEra - quotient(inEra, 1460) + quotient(inEra, 36524) - quotient(inEra, 146096), 365);
+  const inYear = inEra - (365 * year + (year >> 2) - quotient(year, 100));
+  const sinceMarch = quotient(5 * inYear + 2, 153);
+  return field === 2
+    ? inYear - quotient(153 * sinceMarch + 2, 5) + 1
+    : field
+      ? (sinceMarch + 2) % 12
+      : year + 400 * quotient(days + 719468, 146097) + +(sinceMarch > 9);
+}
+function timeFrom(fields, isLocal) {
+  const [given, month = 0, day = 1, hours = 0, minutes = 0, seconds = 0, ms = 0] = fields;
+  const months = given * 12 + month - 2;
+  if (!fields.every(n => n === (n | 0)) || !(given > 99 && months > 0 && months < 1e5)) return NaN;
+  const year = quotient(months, 12);
+  const days =
+    365 * year +
+    (year >> 2) -
+    quotient(year, 100) +
+    quotient(year, 400) +
+    quotient(153 * (months % 12) + 2, 5) +
+    day -
+    719469;
+  const clock = ((hours * 60 + minutes) * 60 + seconds) * 1000 + ms;
+  const time = Math.abs(days) < 1e7 && Math.abs(clock) < 1e14 ? days * DAY + clock : NaN;
+  if (!isLocal) return time;
+  const offset = zoneOffset(time - DAY);
+  return offset === zoneOffset(time + DAY) ? time - offset : NaN;
+}
+const orAsk = (found, what, ...args) => (found === found ? found : +ask(what, ...args));
+function parseDate(text) {
+  "use shared";
+  const match =
+    !__mentions.lastMatch &&
+    /^(\d{4})-(\d\d)-(\d\d)(?:T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d{3}))?Z)?$/.exec(text);
+  const time = match
+    ? timeFrom(
+        match.slice(1).map((n, i) => +(n ?? 0) - +(i === 1)),
+        false,
+      )
+    : NaN;
+  return orAsk(match && dateField(time, 1) === match[2] - 1 ? time : NaN, "making a date", "parse", text);
+}
+function textOfDate(time, isISO) {
+  "use shared";
+  const two = n => (n < 10 ? `0${n}` : `${n}`);
+  const [year, month, day] = [dateField(time, 0), dateField(time, 1), two(dateField(time, 2))];
+  const clock = `${two(dateField(time, 3))}:${two(dateField(time, 4))}:${two(dateField(time, 5))}`;
+  if (isISO) return `${year}-${two(month + 1)}-${day}T${clock}.${`${dateField(time, 6)}`.padStart(3, "0")}Z`;
+  return `${"SunMonTueWedThuFriSat".substr(3 * dateField(time, 7), 3)}, ${day} ${"JanFebMarAprMayJunJulAugSepOctNovDec".substr(3 * month, 3)} ${year} ${clock} GMT`;
+}
+const clipTime = time => (Math.abs(time) <= 8.64e15 ? Math.trunc(time) + 0 : NaN);
+const timeOfFields = (how, fields) => orAsk(timeFrom(fields, how === "new"), "making a date", how, ...fields);
 
 function Date(...args) {
   $runtimeOnly();
@@ -499,14 +574,18 @@ function Date(...args) {
       ? first.$$time
       : toPrimitive(first, $is(first, "host") ? "number" : "default");
   this.$$time =
-    args.length < 2 && Number.isInteger(x) && Math.abs(x) <= 8.64e15
-      ? +x + 0
-      : +ask("making a date", "new", x, ...tail(args, 1).map(n => +n));
+    args.length > 1
+      ? timeOfFields("new", [+x, ...tail(args, 1).map(n => +n)])
+      : typeof x === "string"
+        ? parseDate(x)
+        : clipTime(+x);
 }
 const timeOf = date => date?.$$time ?? throwTypeError("Type error");
 const hidden = value => ({ value, writable: true, configurable: true });
 for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(name => name !== "constructor")) {
   const kind = /^(getTime|valueOf)$/.test(name) ? "time" : /^(toJSON|toLocale|get|set|to)/.exec(name)[0];
+  const field = DATE_FIELDS.indexOf(name.replace(/^[gs]et(UTC)?/, ""));
+  const [isField, isLocal, isPlainText] = [field >= 0, !name.includes("UTC"), /^to(ISO|UTC|GMT)/.test(name)];
   const { [name]: method } = {
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
@@ -514,6 +593,19 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
       const time = timeOf(this);
       if (kind === "time") return time;
       if (name === "toTemporalInstant" || (kind === "toLocale" && args.length)) return showTo(method, this, ...args);
+      if (isPlainText && dateField(time, 7) >= 0) return textOfDate(time, name === "toISOString");
+      if (name === "setTime") return (this.$$time = clipTime(+args[0]));
+      if (name === "getTimezoneOffset") return orAsk(0 - zoneOffset(time) / 60000, "this method of a date", time, name);
+      if (isField) {
+        const shifted = isLocal ? time + zoneOffset(time) : time;
+        if (kind === "get")
+          return time === time ? orAsk(dateField(shifted, field), "this method of a date", time, name) : NaN;
+        const given = args.slice(0, (field < 3 ? 3 : 7) - field).map(n => +n);
+        const fields = [0, 1, 2, 3, 4, 5, 6].map(n =>
+          n >= field && n - field < given.length ? +given[n - field] : n === field ? NaN : dateField(shifted, n),
+        );
+        return (this.$$time = orAsk(timeFrom(fields, isLocal), "this method of a date", time, name, ...given));
+      }
       if (kind === "set") return (this.$$time = +ask("this method of a date", time, name, ...args.map(n => +n)));
       return kind === "get" ? +ask("this method of a date", time, name) : ask("this method of a date", time, name);
     },
@@ -530,8 +622,13 @@ Object.defineProperty(
 globalThis.Date = Object.defineProperties(Date, {
   length: { value: 7 },
   now: hidden(now),
-  parse: hidden(text => +ask("making a date", "parse", `${text}`)),
-  UTC: hidden((...args) => +ask("making a date", "UTC", ...args.map(n => +n))),
+  parse: hidden(text => parseDate(`${text}`)),
+  UTC: hidden((...args) =>
+    timeOfFields(
+      "UTC",
+      args.map(n => +n),
+    ),
+  ),
 });
 
 async function collectAsync(items, f, self) {

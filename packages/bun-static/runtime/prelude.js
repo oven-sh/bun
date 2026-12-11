@@ -3,7 +3,7 @@
 // `$name(...)` is an operation of the compiler, `$c_name(...)` a function of runtime.h, and `.$$name` an internal slot.
 // "use shared": one specialization per class of receiver. "use factory": `new` is a plain call. "use call": no `new`.
 // "use generic": one per call site, however many classes arrive. "use inherited": its computed keys may name built-in members.
-// "use rare": never inlined.
+// "use rare": never inlined. "use dense": the length of a sparse array is that of its dense part.
 // A method of a collection whose first parameter is named `f` checks that it is callable.
 
 /** What `this` of a built-in has to be: a constructor's instance, or a kind of types.ts. */
@@ -138,6 +138,9 @@ function deleteFromPrimitive(_, key) {
 }
 function storeLength(value) {
   this.length = arrayLength(+value, "Invalid array length");
+}
+function storeText(value, key) {
+  this[key] = `${value}`;
 }
 function storeNumber(value, key) {
   this[key] = +value;
@@ -513,8 +516,9 @@ const TypedArray = Object.getPrototypeOf(Int8Array);
 for (const proto of [Array.prototype, TypedArray.prototype]) {
   implement(proto, {
     at(index) {
+      const { length } = this;
       const n = indexOf(index);
-      const i = n < 0 ? n + this.length : n;
+      const i = n < 0 ? n + length : n;
       if (i >= 0) return this[i];
     },
     forEach(f, self) {
@@ -561,7 +565,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
         !$is(item, "shared") &&
         $holdsReferences(this)
       )
-        return $c_array_find(this, item);
+        return this.length ? $c_array_find(this, item) : -1;
       for (let i = relative(from, this.length, 0); i < this.length; i++)
         if ($at(this, i) === item && $present(this, i)) return i;
       return -1;
@@ -729,6 +733,7 @@ for (const Typed of [
 }
 implement(TypedArray.prototype, {
   set(source, offset) {
+    if ($is(source, "host")) return void showTo(TypedArray.prototype.set, this, source, offset);
     const at = indexOf(offset);
     if (at < 0 || at + source.length > this.length)
       throw new RangeError("Range consisting of offset and length are out of bounds");
@@ -739,7 +744,8 @@ implement(TypedArray.prototype, {
   },
   slice(start, end) {
     const from = relative(start, this.length, 0);
-    const out = new this.constructor($max(relative(end, this.length, this.length) - from, 0));
+    const count = $max(relative(end, this.length, this.length) - from, 0);
+    const out = this instanceof Buffer ? $typed("Buffer", count) : new this.constructor(count);
     for (let i = 0; i < out.length; i++) out[i] = $at(this, from + i);
     return out;
   },
@@ -953,6 +959,7 @@ function internalSlots(o, isMap, isSet, isRegExp) {
 // Objects and functions
 
 function keysOf(o, inherited) {
+  "use dense";
   if ($is(o, "remote")) return arrayFrom(engine(inherited ? "enumerate" : "keys", o), key => `${key}`);
   const out = [];
   if (typeof o === "string") for (let i = 0; i < o.length; i++) $push(out, `${i}`);
@@ -1010,7 +1017,11 @@ implement(Object, {
       : descriptors !== undefined
         ? defineProperties($create(proto), descriptors)
         : $create(proto),
-  freeze: o => ($is(o, "object") && $freeze(o, READ_ONLY | PERMANENT), o),
+  freeze(o) {
+    if ($is(o, "typed") && o.length)
+      throwTypeError("Attempting to store non-configurable property on a typed array at index: 0");
+    return ($is(o, "object") && $freeze(o, READ_ONLY | PERMANENT), o);
+  },
   getPrototypeOf: o => (o == null ? objectOnly(o) : prototypeOf(o)),
   hasOwn: (o, key) => hasOwn(o, key),
   is: (a, b) => sameValueZero(a, b) && (typeof a !== "number" || typeof b !== "number" || a !== 0 || 1 / a === 1 / b),
@@ -1238,6 +1249,16 @@ implement(Math, {
 
 const textOf = x => (x == null ? throwTypeError("undefined or null is not a string") : `${x}`);
 const notRegExp = x => (x instanceof RegExp ? throwTypeError("Argument cannot be a RegExp") : `${x}`);
+function inLocale(name, change) {
+  const original = String.prototype[name];
+  return function (locale) {
+    const s = textOf(this);
+    if (locale === undefined) return change(s);
+    return __mixed && $is(locale, "object")
+      ? textOnly(showTo(original, s, locale))
+      : ask("this method of a primitive", s, name, locale);
+  };
+}
 const clamp = (x, length) => $min($max(indexOf(x), 0), length);
 const isSpace = c => (c < 128 ? c === 32 || (c >= 9 && c <= 13) : +$c_str_unit(c) === 0);
 function trimmed(s, start, end) {
@@ -1364,6 +1385,8 @@ implement(String.prototype, {
   toLowerCase() {
     return changeCase(textOf(this), 0);
   },
+  toLocaleUpperCase: inLocale("toLocaleUpperCase", s => s.toUpperCase()),
+  toLocaleLowerCase: inLocale("toLocaleLowerCase", s => s.toLowerCase()),
   toUpperCase() {
     return changeCase(textOf(this), 1);
   },
@@ -1488,9 +1511,17 @@ class JSONReader {
       this.expect(this.eat(125));
       return object;
     }
-    if (this.word("true")) return true;
-    if (this.word("false")) return false;
-    if (this.word("null")) return null;
+    if (first > 48 && first <= 57) {
+      const { text } = this;
+      let [end, value] = [this.at, 0];
+      for (let c; end < this.at + 9 && (c = text.charCodeAt(end)) >= 48 && c <= 57; end++)
+        value = (value * 10 + c - 48) | 0;
+      const next = text.charCodeAt(end);
+      if (next === 44 || next === 93 || next === 125) return ((this.at = end), value);
+    }
+    if (first === 116 && this.word("true")) return true;
+    if (first === 102 && this.word("false")) return false;
+    if (first === 110 && this.word("null")) return null;
     const start = this.at;
     this.word("-");
     if (!this.word("0")) this.digits();
@@ -1507,6 +1538,7 @@ implement(JSON, {
     if (replacer && typeof replacer !== "function") $unsupported("a list as a JSON replacer");
     const value = jsonValue(replacer && { "": input }, input, "", replacer);
     if (isOmitted(value)) return;
+
     const gap =
       typeof space === "number" ? " ".repeat(clamp(space, 10)) : typeof space === "string" ? space.slice(0, 10) : "";
     const start = $c_text_begin();
@@ -1756,13 +1788,11 @@ function iterateAsync(source) {
   if (method != null) return objectOnly($call(method, source));
   const iterator = source[Symbol.iterator]();
   const { next } = iterator;
-  const step = (method, closes, sent) => {
+  const step = (method, closes, ...sent) => {
     try {
-      if (!closes && method == null) return toPromise({ value: sent, done: true });
+      if (!closes && method == null) return toPromise({ value: sent[0], done: true });
       if (method == null) closeIfPossible(iterator);
-      const { done, value } = iteratorResult(
-        sent === undefined ? $call(method, iterator) : $call(method, iterator, sent),
-      );
+      const { done, value } = iteratorResult($call(method, iterator, ...sent));
       return toPromise(value).then(
         value => ({ value, done: !!done }),
         error => {
@@ -1777,9 +1807,9 @@ function iterateAsync(source) {
     }
   };
   return {
-    next: x => step(next, true, x),
-    return: x => step(iterator.return, false, x),
-    throw: x => step(iterator.throw, true, x),
+    next: (...x) => step(next, true, ...x),
+    return: (...x) => step(iterator.return, false, ...x),
+    throw: (...x) => step(iterator.throw, true, ...x),
   };
 }
 

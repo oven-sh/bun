@@ -1,6 +1,7 @@
 // Runs the top-level statements that come before the program's first contact with the outside world.
 // What they leave behind is the constant heap that the rest is compiled against.
 
+import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
 import { parse } from "acorn";
 import { readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
@@ -9,7 +10,18 @@ import { types } from "node:util";
 import vm from "node:vm";
 import type { Unit } from "./engine";
 import { EARLY_CLOCK, rulesOf, Signatures } from "./signatures";
-import { children, functions, HIDDEN, isClass, isFunction, resolve, type Fn, type Node, type Var } from "./scope";
+import {
+  boundNames,
+  children,
+  functions,
+  HIDDEN,
+  isClass,
+  isFunction,
+  resolve,
+  type Fn,
+  type Node,
+  type Var,
+} from "./scope";
 
 /** A direct `eval` in the scope where a function was created. */
 export type Env = (code: string, value?: unknown) => any;
@@ -47,19 +59,41 @@ const SPELLINGS = {
   defining: /definePropert|__define[GS]etter__/,
   closing: /preventExtensions|\.seal\b/,
   uncaught: /uncaughtException/i,
+  emitterOptions: /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|"warning"/,
+  timeZone: /\bTZ\b|setTimeZone/,
   groups: /\bconsole\.group/,
 };
 /** The closure that made an object. It is only stored if something asks for `.constructor`. */
 export const MAKER = HIDDEN + "maker";
 export const isHidden = (key: Key) => typeof key === "string" && key.startsWith(HIDDEN);
 
+/** Data of the host that is the same in every process. */
+const CONSTANTS = /^node:(buffer\.k\w+Length|http\.METHODS|zlib\.Z_(?!MAX_CHUNK)\w+)$/;
 const ENV = "(__code,__value)=>eval(__code)";
 const BUILD_TIME_LIMIT_MS = 5000;
+const MAX_POSTPONED = 40;
 
 const registerAll = (declared: Node[]) =>
   declared.map(f => (f.id.v.value === f ? `__fn(${f.id.name},${f.fn.id},${ENV});` : "")).join("");
 
 function instrument(n: Node, source: string): string {
+  const text = instrumentParts(n, source);
+  if (n.ordinal !== undefined && n.parent.block === n)
+    return `{__enter(${n.ordinal});try${text}finally{__leave(${n.ordinal})}}`;
+  if (n.ordinal !== undefined) return `__enter(${n.ordinal});${text}\n;__leave(${n.ordinal});`;
+  const target =
+    n.type === "AssignmentExpression"
+      ? n.left
+      : n.type === "UpdateExpression"
+        ? n.argument
+        : /^For(In|Of)/.test(n.parent.type) && n.parent.right === n && n.parent.left;
+  const isRead = n.v?.postponed && !n.written && n.v.refs.some((r: Var["refs"][0]) => r.node === n);
+  const used = [...(target ? boundNames(target) : []), ...(isRead ? [n] : [])].filter(id => id.v?.postponed);
+  return used.length
+    ? `${n.parent.shorthand ? `${n.name}:` : ""}(${used.map(id => `__use(${id.v.id})`)},${text})`
+    : text;
+}
+function instrumentParts(n: Node, source: string): string {
   // A private method cannot be reached without an instance, so it becomes a member of the prototype.
   if (n.isMethod) {
     const key = `Symbol.for(${JSON.stringify(n.slot)})`;
@@ -97,6 +131,13 @@ function load(source: string, prelude: boolean) {
   const awaits = (n: Node): boolean =>
     n.type === "AwaitExpression" || n.await || (!isFunction(n) && children(n).some(awaits));
   program.async = awaits(program);
+  const tracked: Node[] = [];
+  const track = (n: Node) => {
+    if ((isModuleLevel(n) && !n.directive) || n.parent?.block === n) n.ordinal = tracked.push(n) - 1;
+    if (n.callee?.name === "__later") for (const v of resultsOf(n.arguments[0])) v.postponed = true;
+    children(n).forEach(track);
+  };
+  if (!prelude) track(program);
   const texts = new Map<Node, string>();
   for (const s of program.body) {
     const text = instrument(s, source);
@@ -109,7 +150,7 @@ function load(source: string, prelude: boolean) {
       ;__at(${run.length});return;${rest.map((s: Node) => texts.get(s)).join("\n;")}
     }catch(e){__threw(e)}})()`;
   };
-  return { main, script, statements: program.body as Node[] };
+  return { main, script, tracked, statements: program.body as Node[] };
 }
 
 /** Whether evaluating a declaration earlier than written can only remove a TDZ error. */
@@ -165,6 +206,11 @@ export class Snapshot {
   standIns = new Set<unknown>();
   prototypes = new Set<unknown>();
   #globals = new Map<Var, Global[]>();
+  /** The functions that the program starts with, and what each could see when it was due. */
+  postponed = new Map<unknown, unknown[] | undefined>();
+  #pending = new Set<Var>();
+  /** The module-level statements and `try` blocks that were running when the outside world was touched, from the outermost. */
+  #running: number[] = [];
   #buildTime?: number;
   #nextGlobal = 0;
   #privateFields: Function[] = [];
@@ -180,20 +226,40 @@ export class Snapshot {
     signatures = "",
     /** Whether there is an engine to fall back to. */
     public mixed = false,
+    /** A static hash is no stream, so one that the engine may get has to be made there. */
+    public sharesHashes = false,
   ) {
-    const text = ["prelude.js", "library.js", "regexp.js", "protocol.js", "host.js"].map(f =>
+    const text = ["prelude.js", "library.js", "regexp.js", "protocol.js", "host.js", "node.js"].map(f =>
       readFileSync(join(import.meta.dir, "../runtime", f), "utf8"),
     );
     const preludeSource = text.join("\n").replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true);
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));
-    const program = load(source, false);
+    let program = load(source, false);
     if (rulesOf(signatures).includes(EARLY_CLOCK)) this.#buildTime = Date.now();
     const run = (statements: Node[], timeout?: number) =>
       this.#run(intrinsics, prelude.script(prelude.statements), program.script(statements), timeout);
 
     // A statement that stops halfway has already changed the heap, so the prefix runs again in a new realm.
-    const count = run(program.statements, BUILD_TIME_LIMIT_MS);
+    let count = run(program.statements, BUILD_TIME_LIMIT_MS);
+    const first = { source, program, count };
+    const rejected = new Set<string>();
+    for (let attempt = 0, running = this.#running; attempt < MAX_POSTPONED; attempt++) {
+      const next = postpone(
+        source,
+        running.map(n => program.tracked[n]),
+        rejected,
+      );
+      if (!next) break;
+      const before = program;
+      program = load(next.source, false);
+      this.source = next.source;
+      const reached = run(program.statements, BUILD_TIME_LIMIT_MS);
+      if (this.#keepsOrder()) [source, count, running] = [next.source, reached, this.#running];
+      else (rejected.add(next.statement), (program = before));
+    }
+    if (count === first.count) ({ source, program } = first);
+    this.source = source;
     this.done = program.statements.slice(0, count);
     this.rest = [];
     for (const s of program.statements.slice(count)) (isInert(s, this.done) ? this.done : this.rest).push(s);
@@ -214,6 +280,12 @@ export class Snapshot {
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
   }
 
+  #keepsOrder() {
+    return this.postponed.entries().every(([f, before]) => {
+      const now = inputsOf(this, f, this.#pending);
+      return before && now?.length === before.length && now.every((x, n) => Object.is(x, before[n]));
+    });
+  }
   #run(intrinsics: Set<string>, prelude: string, program: string, timeout?: number): number {
     const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
     const realm = (this.realm = vm.runInContext("globalThis", context));
@@ -246,7 +318,12 @@ export class Snapshot {
     let reached = 0;
     let stopped = false;
     let thrown: unknown;
+    const running: number[] = [];
+    this.#running = [];
+    this.postponed.clear();
+    this.#pending.clear();
     const outside = () => {
+      if (!stopped) this.#running = [...running];
       stopped = true;
       throw new Error("unsupported: looking into a host API");
     };
@@ -270,13 +347,15 @@ export class Snapshot {
     const standIns = new Map<unknown, object>();
     // Has the names of a host object's members, so that feature tests work, but none of its data.
     const mirror = (real: any, path: string, into?: object): object => {
-      const ours = Object.getOwnPropertyDescriptors(overrides[path] ?? {});
+      if (typeof overrides[path] === "function") into = overrides[path];
+      const ours = Object.getOwnPropertyDescriptors((into !== overrides[path] && overrides[path]) || {});
       delete overrides[path];
       if (standIns.has(real)) return Object.defineProperties(standIns.get(real)!, ours);
       const unsupported = (name: string) => {
         // Making one of these has no effect, so the engine can do it when the object is first used.
         const defer = (args: unknown[]) => {
-          const o = realm.__host(Object.create(stub.prototype));
+          const method = name === "TextEncoder" ? "encode" : "decode";
+          const o = realm.__host(Object.create(stub.prototype, { [method]: { value: stub.prototype[method] } }));
           paths.set(o, [name, ["new", args, paths.size]]);
           this.standIns.add(o);
           return o;
@@ -317,9 +396,14 @@ export class Snapshot {
             real === Bun || real === process
               ? { value: undefined, enumerable: true }
               : Object.getOwnPropertyDescriptor(o, key)!;
-          if (path === "node:util") value = real[key];
+          if (path === "node:util" || (real === process && /^(nextTick|hrtime|on)$/.test(String(key))))
+            value = real[key];
+          if (CONSTANTS.test(name)) {
+            out[key] = realm.JSON.parse(JSON.stringify(real[key]));
+            continue;
+          }
           const member =
-            typeof value === "function" || value === types
+            typeof value === "function" || value === types || name === "node:path.posix"
               ? { value: mirror(value, name), writable: true }
               : { get: unsupported(name), set: unsupported(name) };
           Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
@@ -342,6 +426,7 @@ export class Snapshot {
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
       __mixed: this.mixed,
+      __sharesHashes: this.sharesHashes,
       __mentions: Object.fromEntries(
         Object.entries(SPELLINGS).map(([what, pattern]) => [what, pattern.test(this.source)]),
       ),
@@ -363,6 +448,13 @@ export class Snapshot {
             ])
           : outside(),
       __outside: outside,
+      __enter: (n: number) => (stopped ? outside() : running.push(n)),
+      __leave: (n: number) => (running.length = running.lastIndexOf(n)),
+      __use: (id: number) => this.#pending.values().some(v => v.id === id) && outside(),
+      __postpone: (f: unknown) => {
+        for (const v of resultsOf(closures.get(f).fn.node)) this.#pending.add(v);
+        this.postponed.set(f, inputsOf(this, f, this.#pending));
+      },
       __never: () => ((stopped = true), new Promise(() => {})),
       __methods: methods,
       __env: (env: Env) => (this.env = env),
@@ -411,6 +503,9 @@ export class Snapshot {
     ];
     const own = Object.getOwnPropertyNames(realm).filter(name => name in globalThis && !impure.includes(name));
     locate(...own.map((name): [unknown, string[]] => [realm[name], [name]]));
+    // Other modules lead to these, and would not find their overrides.
+    for (const name of ["events", "assert"])
+      if (new RegExp(`"(node:)?${name}"`).test(this.source)) realm.__module(name);
     this.missingGlobals = new Set(["require", "module", "exports", "__dirname", "__filename"]);
     for (const name of [...absent, ...impure, ...this.missingGlobals]) {
       const get = (real = (globalThis as any)[name]) =>

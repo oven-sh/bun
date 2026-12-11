@@ -158,8 +158,85 @@ static P symbol_at(P example, u64 n) {
   return !o || TAG(o) == TAG(example) ? o : (P)1;
 }
 
+// Buffers. These clamp their ranges, and take the length of any typed array for its number of bytes, which is no more.
+
+static P bytes_text(P bytes, u64 from, u64 to, B utf8) {
+  to = std::min<u64>(to, LEN(bytes));
+  if (from >= to) return EMPTY;
+  return utf8 ? str_decode((u8*)DATA(bytes) + from, to - from) : str_latin1(DATA(bytes) + from, to - from);
+}
+static i64 bytes_move(P target, u64 at, P source, u64 from, u64 to) {
+  to = std::min<u64>(to, LEN(source));
+  if (from >= to || at >= LEN(target)) return 0;
+  u64 count = std::min(to - from, LEN(target) - at);
+  memmove(DATA(target) + at, DATA(source) + from, count);
+  return count;
+}
+static void bytes_fill(P bytes, u64 from, u64 to, u64 value) {
+  to = std::min<u64>(to, LEN(bytes));
+  if (from < to) memset(DATA(bytes) + from, value, to - from);
+}
+static i64 bytes_compare(P a, P b) {
+  i64 order = (LEN(a) && LEN(b) ? memcmp(DATA(a), DATA(b), i64_min(LEN(a), LEN(b))) : 0) ?: (i64)LEN(a) - LEN(b);
+  return (order > 0) - (order < 0);
+}
+static i64 bytes_write(P target, u64 at, P s) {
+  if (!IS_WIDE(s)) return bytes_move(target, at, s, 0, LEN(s));
+  u64 count = 0;
+  for (; count < LEN(s) && at < LEN(target); count++) DATA(target)[at++] = str_code(s, count);
+  return count;
+}
+// Step 0 starts a hash, 1 adds the bytes, and 2 writes the digest over them.
+static void bytes_hash(P context, u64 size, u64 step, P bytes) {
+  auto run = [&]<typename Context>(int (*start)(Context*), auto add, auto finish) {
+    Context c;
+    RELEASE_ASSERT(LEN(context) >= sizeof c && (step != 2 || LEN(bytes) == size));
+    memcpy(&c, DATA(context), sizeof c);
+    step == 0 ? start(&c) : step == 1 ? add(&c, DATA(bytes), LEN(bytes)) : finish((u8*)DATA(bytes), &c);
+    memcpy(DATA(context), &c, sizeof c);
+  };
+  if (size == 16) run(MD5_Init, MD5_Update, MD5_Final);
+  if (size == 20) run(SHA1_Init, SHA1_Update, SHA1_Final);
+  if (size == 32) run(SHA256_Init, SHA256_Update, SHA256_Final);
+  if (size == 64) run(SHA512_Init, SHA512_Update, SHA512_Final);
+}
+static P str_utf8(P s) {
+  u8 all = IS_WIDE(s) ? 128 : 0;
+  for (u64 n = 0; n < LEN(s); n++) all |= DATA(s)[n];
+  if (all < 128) return retain(s), s;
+  u64 length;
+  char* bytes = str_encode(s, &length);
+  P binary = str_latin1(bytes, length);
+  dealloc(bytes);
+  return binary;
+}
+
 // The process
 
+static B sys_is_terminal(i64 fd) { return isatty(fd); }
+static P sys_directory(void) {
+  char path[PATH_MAX];
+  return getcwd(path, sizeof path) ? str_decode((u8*)path, strlen(path)) : 0;
+}
+// In milliseconds. NaN where libc and the engine, which has tables of its own, are not known to agree.
+static f64 sys_zone_offset(f64 time) {
+  static const B agrees = [] {
+    const char* zone = getenv("TZ");
+    char path[PATH_MAX] = {};
+    tzset();
+    // The engine goes by the link's name, and a container may have another zone mounted over its UTC file.
+    if (!zone) return readlink("/etc/localtime", path, sizeof path - 1) > 0 ? !strstr(path, "UTC") || !strcmp(tzname[0], "UTC") : errno == ENOENT;
+    snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", zone);
+    return !strcmp(zone, "UTC") || (isASCIIUpper(*zone) && strchr(zone, '/') && !strchr(zone, '.') && !getenv("TZDIR") && !access(path, R_OK));
+  }();
+  if (!agrees || !(time >= 0 && time < 2e12)) return NAN;
+  static struct { time_t second; f64 offset; } recent[7];
+  time_t second = time / 1000;
+  auto& entry = recent[second % 7];
+  struct tm local;
+  if (entry.second != second + 1) entry = { second + 1, localtime_r(&second, &local) && !(local.tm_gmtoff % 60) ? local.tm_gmtoff * 1000.0 : NAN };
+  return entry.offset;
+}
 static i64 sys_argc(void) { return argumentCount; }
 static P sys_arg(i64 n) { return str_decode((u8*)arguments[n], strlen(arguments[n])); }
 static P sys_environment(i64 n) { return environ[n] ? str_decode((u8*)environ[n], strlen(environ[n])) : 0; }

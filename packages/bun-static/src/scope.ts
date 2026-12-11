@@ -15,6 +15,8 @@ export interface Var {
   ready: number;
   /** Something may see the variable before `ready`. */
   early: boolean;
+  /** A statement of postpone.ts sets it. */
+  postponed?: boolean;
   /** The function that initializes it, if one does. */
   value?: Node;
 }
@@ -57,7 +59,7 @@ export function children(n: Node): Node[] {
   return out;
 }
 
-function boundNames(p: Node): Node[] {
+export function boundNames(p: Node): Node[] {
   switch (p?.type) {
     case "Identifier":
       return [p];

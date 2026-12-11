@@ -4,7 +4,7 @@ import { isBuiltin } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { ENTRIES, Emitter } from "./emit";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
-import { engineSource, moveToEngine } from "./engine";
+import { engineSource, exposesHash, moveToEngine } from "./engine";
 import { Inference } from "./infer";
 import { Ownership } from "./ownership";
 import { Plan } from "./plan";
@@ -76,8 +76,8 @@ async function flatten(entry: string): Promise<string> {
 }
 
 async function compileImage(entry: string, signatures: string, options: CompileOptions) {
-  const source = await flatten(resolve(entry));
-  const snapshot = new Snapshot(source, options.assumeEnv, signatures, !options.strict);
+  const flat = await flatten(resolve(entry));
+  let snapshot = new Snapshot(flat, options.assumeEnv, signatures, !options.strict);
   let plan: Plan;
   let unsupported: [Instr, string][];
   // Code behind an error is not reached until that error is gone.
@@ -86,9 +86,14 @@ async function compileImage(entry: string, signatures: string, options: CompileO
       without: options.without ?? [],
       doubtsAcyclic: options.check || options.noCollector,
     });
+    if (!snapshot.sharesHashes && exposesHash(plan)) {
+      snapshot = new Snapshot(flat, options.assumeEnv, signatures, true, true);
+      continue;
+    }
     unsupported = options.strict ? plan.errors : moveToEngine(plan);
     if (moved === snapshot.units.size) break;
   }
+  const { source } = snapshot;
   const ownership = new Ownership(plan);
 
   const errors: [Instr, string][] = brokenNoHeapContracts(ownership);

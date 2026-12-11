@@ -196,6 +196,14 @@ PURE i64 str_find(P s, P part, i64 from) {
   from = i64_min(i64_max(from, 0), LEN(s));
   if (!LEN(part)) return from;
   if (!IS_WIDE(s) && !IS_WIDE(part)) {
+    // A call of libc costs more than a short search.
+    for (int round = 0; round < 4; round++) {
+      auto hits = __builtin_bit_cast(unsigned __int128, CHUNK(DATA(s) + from) == (u8)*DATA(part));
+      from += hits ? __builtin_ctzg(hits) >> 3 : 16;
+      if (from + LEN(part) > LEN(s)) return -1;
+      if (hits && (LEN(part) == 1 || str_matches(s, part, from))) return from;
+      from += !!hits;
+    }
     P found = LEN(part) == 1 ? (P)memchr(DATA(s) + from, *DATA(part), LEN(s) - from) : (P)memmem(DATA(s) + from, LEN(s) - from, DATA(part), LEN(part));
     return found ? found - DATA(s) : -1;
   }
@@ -372,13 +380,9 @@ static P str_number(f64 value) {
 }
 static P num_fixed(f64 value, u64 digits) {
   if (!(fabs(value) < 1e21) || digits > 100) return str_number(value);
-  // printf rounds an exact tie to even, JavaScript away from zero.
-  B tie = fmod(ldexp(fabs(value), digits + 1), 2) == 1;
-  char out[128];
-  if (tie) fesetround(value < 0 ? FE_DOWNWARD : FE_UPWARD);
-  int length = sprintf(out, "%.*f", (int)digits, value ? value : 0);
-  fesetround(FE_TONEAREST);
-  return str_latin1(out, length);
+  WTF::NumberToStringBuffer buffer;
+  auto fixed = WTF::numberToFixedWidthString(value, digits, buffer);
+  return str_latin1(fixed.data(), fixed.size());
 }
 static P num_exponential(f64 value, u64 digits) {
   if (!isfinite(value) || digits > 100) return str_number(value);

@@ -2,7 +2,7 @@
 // It starts when the static program first needs it. host.js describes the messages.
 
 function bridge(roots, units) {
-  const { exchange, newArray, setKnownLength } = process.binding("static_tier");
+  const { exchange, collect, newArray, setKnownLength } = process.binding("static_tier");
   const firstArray = newArray(new Proxy([], {}));
   const hostObjects = new Map();
   const hostIds = new Map();
@@ -70,6 +70,8 @@ function bridge(roots, units) {
     switch (tag) {
       case Tag.BIGINT:
         return BigInt(x);
+      case Tag.SOME_OBJECT:
+        return x ? [] : {};
       case Tag.HOST:
         return hostObjects.get(x);
       case Tag.SHARED:
@@ -147,8 +149,16 @@ function bridge(roots, units) {
     if (deferred) unsubscribed.push(deferred);
     if (id < 0) return (shown.set(id, o), o);
     wrappers.set(id, new WeakRef(o));
-    collected.register(o, id);
+    allowance -= WRAPPER_BYTES + (kind === "buffer" ? o.byteLength : 0);
+    collected.register(o, id, wrappers.get(id));
     return o;
+  }
+  const [WRAPPER_BYTES, LEAST_ALLOWANCE] = [512, 32 << 20];
+  let allowance = LEAST_ALLOWANCE;
+  function releaseWrappers() {
+    allowance = LEAST_ALLOWANCE + collect();
+    for (const [id, reference] of wrappers)
+      if (!reference.deref()) (wrappers.delete(id), collected.unregister(reference), request(Op.RELEASE, id));
   }
   const unsubscribed = [];
   function follow(deferred) {
@@ -470,9 +480,24 @@ function bridge(roots, units) {
     "&": (a, b) => a & b, "|": (a, b) => a | b, "^": (a, b) => a ^ b, "<<": (a, b) => a << b, ">>": (a, b) => a >> b, ">>>": (a, b) => a >>> b,
     lt: (a, b) => a < b, le: (a, b) => a <= b, gt: (a, b) => a > b, ge: (a, b) => a >= b, leq: (a, b) => a == b, min: Math.min, max: Math.max,
   };
+  const MODULES = {
+    Buffer: () => Buffer,
+    emitter: () => new (require("node:events"))(),
+    hash: () => require("node:crypto").createHash("md5"),
+    "node:os": () => require("node:os"),
+    "node:path": () => require("node:path"),
+    "node:process": () => process,
+    "node:util": util,
+  };
   const QUESTIONS = {
     "arithmetic on a BigInt": (op, a, b, unary) => OPERATORS[op](a, unary ? BigInt(b) : b),
     "encoding text": (text, from, to) => Buffer.from(text, from).toString(to),
+    "this input to a host API": (module, name, ...args) => MODULES[module]()[name](...args),
+    "this access to a Buffer": (length, name, ...args) => Buffer.allocUnsafe(length)[name](...args),
+    "joining buffers": (at, x) =>
+      (at < 0 ? Buffer.concat([Buffer.alloc(0)], x) : Buffer.concat([...Array(at).fill(Buffer.alloc(0)), x])).length,
+    "the bytes of a view": (id, at, view = hostObjects.get(id)) =>
+      Buffer.from(view.buffer, view.byteOffset, view.byteLength).toString("latin1", at, at + 65536),
     "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : Date[how](...args)),
     "this method of a date": (time, name, ...args) => new Date(time)[name](...args),
     "converting to a BigInt": BigInt,
@@ -567,6 +592,7 @@ function bridge(roots, units) {
       try {
         while (at < items.length) values.push(decode(next));
         for (let deferred; (deferred = unsubscribed.shift());) follow(deferred);
+        if (allowance < 0 && !question) releaseWrappers();
         if (name === "return") return values[0];
         if (name === "throw") throw values[0];
         reply = question ? ["", `${question(...values)}`] : message(Op.RETURN, [OPERATIONS[name](...values)]);

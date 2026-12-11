@@ -15,6 +15,8 @@ const Tag = {
   SHARED: 11,
   /** As HOST, and enough bytes have come since the last one that it is time to let go of unused objects. */
   HOST_LARGE: 12,
+  /** An object that only an error message is going to mention, and whether it is an array. */
+  SOME_OBJECT: 13,
 };
 /** What the engine says to the static program. */
 const Op = {

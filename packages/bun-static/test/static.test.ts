@@ -263,7 +263,6 @@ suite("library", () => {
   // prettier-ignore
   test.each([
     ["a base constructor that returns an object", "let one; class A { constructor() { if (one) return one; one = this; } } class B extends A {}", "console.log(new B() === new B());"],
-    ["storing something other than a string in process.env", "", "process.env.X = n;"],
     ["Object.create with this prototype", "", "console.log(Object.create(new RegExp('a' + n)).lastIndex);"],
     ["restricting a prototype", "", "const p = {}; p['ba'.slice(n - 1)] = 1; Object.freeze(p); Object.create(p).a = 2;"],
     ["a property that may hide an inherited accessor", "class A { set x(v) {} }", "const a = Object.defineProperty(new A(), 'x', { value: n, writable: true }); a.x = 7; console.log(a.x);"],
@@ -575,6 +574,14 @@ suite("tiers", () => {
     ["require in moved code", 1, `import { argv } from 'node:process'; function f() { ${MOVED} return require('node:path').basename('/a/b' + argv.length); } log(f());`],
     ["a generator that resumes itself", 0, "function* g() { try { it.next(); } catch (e) { log(e.message); } yield n; throw 1; } const it = g(); log(it.next().value); try { it.next(); } catch {} log(it.next().done, it.return(n).value); const h = (function* () { for (const m of ['return', 'throw']) try { h[m](); } catch (e) { log(e.name); } })(); log(h.next().done, h.next().done);"],
     ["instanceof a bound function", 0, "class A {} const B = A.bind(null, n); log(new A() instanceof B, {} instanceof B.bind());"],
+    ["numeric names on a typed array", 0, "const u = new Uint8Array(1); for (const k of '0.5,-0,NaN,1e3,x'.split(',', 3 * n)) u[k] = 7, log(u[k], k in u); u.undefined = 3; log(u[[0][n]]); try { Object.freeze(u); } catch (e) { log(e.message); }"],
+    ["a number in process.env", 0, "process.env.MADE_UP = n; log(typeof process.env.MADE_UP, process.env.MADE_UP);"],
+    ["an error of the engine as an event", 0, "import fs from 'node:fs'; import EventEmitter from 'node:events'; try { try { fs.statSync('/nope' + n); } catch (e) { new EventEmitter().emit('error', e); } } catch (e) { log(e.code); }"],
+    ["lists of locales", 0, "log('i'.repeat(n).toLocaleUpperCase(Intl.getCanonicalLocales(['tr', 'en'])), 'i'.toLocaleUpperCase([new Intl.Locale('tr')]), JSON.stringify(String.fromCharCode(0xd800 + n)));"],
+    ["an array keyed by timestamps", 0, "const a = []; for (const t of '1700000000,5,900000000'.split(',', 2 * n)) a[+t] = t; const o = { a }; for (const k in o.a) log(k, o.a[k]);"],
+    ["a hash that the engine gets", 0, "import { createHash } from 'node:crypto'; log(createHash('md5').update('a' + n).copy().digest('hex'));"],
+    ["a static Buffer as a typed array", 0, "import { gzipSync } from 'node:zlib'; const b = new Buffer.alloc(40 * n, 7); b.set(gzipSync('a'), 1); log(Uint8Array.prototype.subarray.call(b, 1, 3), Uint8Array.prototype.slice.call(b, 0, 2));"],
+    ["the timing of events.once", 0, "import E, { once } from 'node:events'; const e = new E(); let state = n; (async () => (await once(e, 'x'), log(state)))(); e.emit('x'); for (let i = 0; i < 9; i++) await state++;"],
     ["dates", 0, "const d = new Date(Date.UTC(2000, n)); d.setUTCDate(40); log(JSON.stringify([d]), d - 1, d, d instanceof Date);"],
     ["printing", 0, `class P { constructor(x) { this.x = x; } get twice() {} add() {} } const o = { p: new P(n), m: new Map([[1, [n]]]), s: new Set([n]), r: /a/g, t: new Uint8Array(n) }; o.o = o; log(o); log("%d!", n);`],
     ["shared bytes", 0, "const a = new Uint8Array(8); new TextEncoder().encodeInto('h' + n, a.subarray(1)); new DataView(a.buffer).setFloat16(4, n); log(a.join(), new TextDecoder().decode(a.slice(1, 3)));"],
@@ -626,6 +633,73 @@ suite("tiers", () => {
   });
 
   test.each([
+    "const a = ['x'], t = 850000000 * n; a[t] = 'late' + n; a[t / 2] = 'early'; a[`${t + 1}`] = 'text'; a.name = 1; log(a.length, a[t], a[t - 1], t in a, Object.entries(a).join()); delete a[t + 1]; for (const k in a) log(k, a[k]); a.length = t; log(a.length, a[t], Object.keys(a).join()); a.length = n; a.push(1); log(a.join(), a[t / 2], new Array(t * 2).length);",
+    "const a = [11]; a[850000000 * n] = 22; for (let i = 0; i < 4; i++) if (i < a.length) log(a[i]); const j = (n * 5000) & 0xffff; if (j < a.length) a[j] = 3.5; log(Object.getOwnPropertyNames(a).join());",
+  ])("with the sparse rule: %#", async body => {
+    using files = tempDir("bun-static-sparse", { "rules.sig": "sparse" });
+    const { exe, stderr } = await executable(
+      body.replace(/\blog\b/g, "console.log"),
+      "--check",
+      `--signatures=${files}/rules.sig`,
+    );
+    expect(stderr).toBe("");
+    expect(await run(exe)).toEqual(await run(bunExe(), `${exe}.js`));
+    await Bun.file(exe).delete();
+  });
+
+  test.each([
+    [
+      "more buffers in one turn than the heap holds",
+      "let at; for (let i = 0; i < 50; i++) at = Buffer.alloc(n << 25).indexOf(0); console.log(at + n);",
+      [],
+    ],
+    [
+      "an encoder of the build needs no engine",
+      `import { echo } from ${JSON.stringify(join(import.meta.dir, "hosts/echo.js"))}; console.log(echo("" + n));`,
+      [STATIC],
+    ],
+  ])("%s", async (_, source, [stats]) => {
+    const { exe } = await executable(source);
+    expect(await traced(exe)).toEqual({
+      stdout: "2\n",
+      stderr: stats ?? expect.stringContaining("starting the engine"),
+      exitCode: 0,
+    });
+    await Bun.file(exe).delete();
+  });
+
+  const fixture = (name: string) => JSON.stringify(join(import.meta.dir, "hosts", name));
+  test.each(["buffer", "date", "events", "path"])("random input to a host API: %s", async name => {
+    const { exe, stderr } = await executable(`import ${fixture(`${name}.js`)};`, "--check");
+    expect(stderr).toBe("");
+    const zone = ["env", "TZ=America/New_York"];
+    expect(await run(...zone, exe)).toEqual(await run(...zone, bunExe(), `${exe}.js`));
+    await Bun.file(exe).delete();
+  });
+
+  // prettier-ignore
+  test.each([
+    ["classes stay static", "const count = process.argv.length; let mode = 'quiet'; if (process.env.PATH) mode = 'loud'; const settings = { mode }; class A { static made = 0; say() { return count + settings.mode + ++A.made; } } module.exports = () => new A().say();", "--strict"],
+    ["an object that changes later", "const list = [1]; const before = process.argv.length + list.length; list.push(2); module.exports = () => before;", "--check"],
+    ["a function as an object", "function api() {} const c = Object.assign(api, { debug: !!process.env.PATH }); const seen = api.debug; module.exports = () => `${seen} ${c === api}`;", "--check"],
+    ["a global that changes later", "const debug = process.env.MADE_UP || globalThis.LATER; globalThis.LATER = true; module.exports = () => debug;", "--check"],
+    ["a later store through a pattern", "let mode = 'quiet'; if (process.env.PATH) mode = 'loud'; [mode] = ['quiet']; module.exports = () => mode;", "--check"],
+    ["a built-in that is replaced later", "const id = Math.random(); Math.random = () => 7; module.exports = () => id < 1;", "--check"],
+    ["a failure that is caught", "function load() { try { return require('./inner.cjs'); } catch { return () => 'fallback'; } } module.exports = load();", "--check"],
+  ])("a dependency that reads the host while it initializes: %s", async (_, source, flag) => {
+    using files = tempDir("bun-static-dependency", {
+      "dependency.cjs": source,
+      "inner.cjs": "const text = require('fs').readFileSync('/nonexistent', 'utf8'); module.exports = () => text;",
+    });
+    const { exe } = await executable(`import f from ${JSON.stringify(join(String(files), "dependency.cjs"))}; console.log(f());`, flag);
+    expect(await run(exe)).toEqual({ stdout: (await run(bunExe(), `${exe}.js`)).stdout, stderr: "", exitCode: 0 });
+    await Bun.file(exe).delete();
+  });
+
+  test.each([
+    "process.env.MADE_UP = `${n}`; console.log(Bun.env.MADE_UP);",
+    "process.env.TZ = 'Etc/GMT-' + n; console.log(new Date(0).getHours());",
+    "import E, { setMaxListeners } from 'node:events'; setMaxListeners(n); console.log(new E().getMaxListeners());",
     "Array.prototype.x = n; console.log([].x);",
     "console.log(new Error().stack.includes(' at ') * n);",
     "const e = new Error(); e.stack = e.stack.split('\\n')[1].trim(); console.log(n);",

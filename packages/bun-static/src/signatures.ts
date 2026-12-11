@@ -43,6 +43,7 @@ export class Signatures {
   generic = new Set<Fn>();
   weak: (Expectation & { key: string })[] = [];
   acyclic = false;
+  sparse = false;
   #aliases = new Map([["unreached", UNREACHED]]);
   #names = new Set<string>();
 
@@ -71,6 +72,7 @@ export class Signatures {
       let m;
       try {
         if (line === "acyclic") this.acyclic = true;
+        else if (line === "sparse") this.sparse = true;
         else if ((m = /^type (\w+) = (.+)$/.exec(line))) this.#aliases.set(m[1], this.#kind(m[2]));
         else if ((m = /^weak (.+)\.([\w$]+)$/.exec(line))) this.weak.push({ kind: this.#kind(m[1]), key: m[2], rule });
         else if ((m = /^in (\S+)(?: (\S+))?$/.exec(line))) {

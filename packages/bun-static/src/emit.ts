@@ -104,7 +104,17 @@ import { RUNTIME } from "./runtime";
 import { types } from "node:util";
 import { HIDDEN } from "./scope";
 import { Image, STRING_TAG } from "./image";
-import { ANY_NAME, keyOf, mayStray, type Arm, type Class, type Field, type Instance, type Step } from "./infer";
+import {
+  ANY_NAME,
+  keyOf,
+  mayBeFar,
+  mayStray,
+  type Arm,
+  type Class,
+  type Field,
+  type Instance,
+  type Step,
+} from "./infer";
 import { Integers } from "./integers";
 import { compilePatterns } from "./patterns";
 import { NATIVES } from "./natives";
@@ -183,6 +193,7 @@ const fails = (b: Block) =>
 const isSmall = (x: Node) => (x.op === "SExt32" ? YES : eq(signed(low(x)), x));
 const IS_SMALL_KEY = below(add(INDEX, 2 ** 30), 2 ** 31);
 const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
+const IS_FAR = gt(INDEX, T.MAX_LENGTH);
 const IS_STRAY = not(below(INDEX, 2 ** 32 - 1));
 /** As in object.h. */
 const PROTO_SETTER = 32;
@@ -352,7 +363,14 @@ export class Emitter {
             : seq(this.#checkChange(arm, narrowed), body(arm, narrowed));
       if (arm.key !== undefined) {
         const key = this.#value(i.args[1]);
-        const isName = () => unlikely(and(isReference(as(key, "V")), eq(this.#index(key), NO_INDEX)));
+        const isName = () =>
+          unlikely(
+            and(
+              isReference(as(key, "V")),
+              eq(this.#index(key), NO_INDEX),
+              arm.type.cls[0]?.kind === "typed" ? not(native("spells_number", as(key, "V"))) : YES,
+            ),
+          );
         keyed.push([
           arm.key === ANY_NAME
             ? isName()
@@ -394,7 +412,10 @@ export class Emitter {
     else if (arm.field) exists = c.has(arm.field.key) ? YES : this.#isPresent(this.#loadField(object, arm.field));
     const removes =
       arm.how === "length" && i.op === "set"
-        ? seq(set(INDEX, this.#index(this.#value(i.args[2]))), inBounds(object))
+        ? seq(
+            set(INDEX, this.#index(this.#value(i.args[2]))),
+            c.sparse ? or(inBounds(object), below(INDEX, load(this.#farLength(object, c)))) : inBounds(object),
+          )
         : +/^(delete|pop|shift|truncate)$/.test(i.op);
     if (!key ? i.op !== "push" && i.op !== "put" : arm.how === "length") exists = YES;
     const refuses = and(
@@ -608,6 +629,22 @@ export class Emitter {
   #keyAndHint(f: Field): [number, number] {
     return [this.image.key(f.key), this.#keyNumber(f.key) & 4095];
   }
+  /** Zero while the array is dense. */
+  #farLength(array: Value, c: Class) {
+    return place("R", array.code, this.plan.layout(c).far, "far");
+  }
+  #length(array: Value, c?: Class): Code {
+    const dense = this.#made(lengthOf(array.code), "i64");
+    if (!c?.sparse || hasDirective(this.#instance.fn, "use dense")) return dense;
+    const far = load(this.#farLength(array, c));
+    return when(
+      likely(eq(far, 0)),
+      dense,
+      this.plan.inference.seesSparse(this.#instr)
+        ? this.#made(far, "i64")
+        : this.#trap("the length of an array of more than 2^29 elements, in a built-in or without the `sparse` rule"),
+    );
+  }
   #attributes(object: Value, c: Class) {
     return place("R", object.code, this.plan.layout(c).attributes, "attributes");
   }
@@ -757,6 +794,7 @@ export class Emitter {
       c.indexed && [LENGTH, DATA, EXTRA].map(word => store(word(p), 0)),
       plan.weaklyHeld.has(c) && store(place("u32", p, 4, "weak count"), 0),
       c.attributed && store(this.#attributes(o, c), 0),
+      c.sparse && store(this.#farLength(o, c), 0),
       layout.table > 0 && store(this.#table(o, c), 0),
       plan
         .inlineFields(c)
@@ -1155,7 +1193,7 @@ export class Emitter {
                   native("inherited_get", this.#inheritedMembers(plan.inference.builtinAbove(arm.type)), as(b, "V")),
                 )
               : absent();
-          if (arm.how === "length") return this.#made(lengthOf(o.code), "i64");
+          if (arm.how === "length") return this.#length(o, cls);
           if (arm.how === "computed")
             return found(native("reflect_get", o.code, as(b, "V"), i.op === "ownValue" ? 1 : arm.inherits ? 0 : 2));
           if (this.#integers?.hits.has(i)) {
@@ -1182,13 +1220,32 @@ export class Emitter {
           if (arm.field) return !(i.x === "declare" && cls.has(keyOf(i.args[1])!)) && this.#storeField(o, arm.field, c);
           if (arm.how === "computed")
             return this.#unlessRefused(native("reflect_set", o.code, as(b, "V"), as(c, "V"), +!!i.x));
-          if (arm.how === "length")
-            return [index(c), this.#truncate(o, cls), this.#padWithHoles(o, cls), this.#release(c)];
+          const far = () => [addressOf(this.#table(o, cls)), addressOf(this.#farLength(o, cls)), INDEX];
+          if (arm.how === "length") {
+            const resize = [this.#truncate(o, cls), this.#padWithHoles(o, cls)];
+            if (!cls.sparse) return [index(c), resize, this.#release(c)];
+            return [
+              index(c),
+              when(unlikely(or(IS_FAR, ne(load(this.#farLength(o, cls)), 0))), native("far_resize", ...far())),
+              when(not(IS_FAR), resize),
+              this.#release(c),
+            ];
+          }
           const typed = cls.kind === "typed";
           let outside: Code = typed ? this.#release(c) : [this.#padWithHoles(o, cls), this.#push(o, cls, c)];
+          if (cls.sparse && mayBeFar(b.type))
+            outside = when(unlikely(IS_FAR), native("far_set", ...far(), as(c, "V")), outside);
           if (cls.strays && mayStray(cls, b.type))
             outside = when(
-              unlikely(typed ? and(not(this.#isKind(b, "number")), below(sub(INDEX, NO_INDEX), 8)) : IS_STRAY),
+              unlikely(
+                typed
+                  ? and(
+                      not(this.#isKind(b, "number")),
+                      not(and(this.#isKind(b, "string"), native("spells_number", as(b, "V")))),
+                      below(sub(INDEX, NO_INDEX), 8),
+                    )
+                  : IS_STRAY,
+              ),
               when(
                 IS_SMALL_KEY,
                 native("table_set", addressOf(this.#table(o, cls)), INDEX_AS_KEY, 0, as(c, "V")),

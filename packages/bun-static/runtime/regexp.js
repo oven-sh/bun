@@ -374,13 +374,15 @@ function knownPattern(source, flags) {
 const recentPatterns = new Map();
 function recentPattern(source, flags) {
   "use shared";
-  const key = `${flags.length}${flags}${source}`;
-  const recent = recentPatterns.get(key);
+  // The source is often the same string each time, and then keeps its hash.
+  const known = recentPatterns.get(source) ?? [];
+  const recent = known.find(entry => entry.flags === flags)?.pattern;
   if (recent) return recent;
   if (recentPatterns.size === 64) recentPatterns.clear();
   const pattern = new Pattern(source, flags);
   if (__mixed && pattern.error) ask("checking a pattern", source, flags);
-  recentPatterns.set(key, pattern);
+  $push(known, { flags, pattern });
+  recentPatterns.set(source, known);
   return pattern;
 }
 const patternFor = (source, flags) => $fold(knownPattern, source, flags) ?? recentPattern(source, flags);

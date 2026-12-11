@@ -118,7 +118,7 @@ export class Plan {
   errors: [Instr, string][] = [];
   owner = new Map<Instr, Instance>();
   #lateStores = new Map<Slot, Instr>();
-  #layouts = new Map<Class, { size: number; table: number; attributes: number }>();
+  #layouts = new Map<Class, { size: number; table: number; attributes: number; far: number }>();
 
   constructor(
     public inference: Inference,
@@ -431,6 +431,7 @@ export class Plan {
     let layout = this.#layouts.get(c);
     if (layout) return layout;
     let size = this.values.has(c) ? 0 : c.indexed ? 16 : this.weaklyHeld.has(c) ? 8 : 4;
+    const far = c.sparse ? (size += 4) - 4 : 0;
     const attributes = c.attributed ? (size += 4) - 4 : 0;
     const table =
       this.isDictionary(c) || c.strays || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;
@@ -438,7 +439,7 @@ export class Plan {
       f.offset = size;
       size += this.sizeOf(this.fieldRep(f));
     }
-    this.#layouts.set(c, (layout = { size: Math.max((size + 3) & ~3, 4), table, attributes }));
+    this.#layouts.set(c, (layout = { size: Math.max((size + 3) & ~3, 4), table, attributes, far }));
     return layout;
   }
 }

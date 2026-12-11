@@ -23617,6 +23617,37 @@ export {};
       expect(exitCode).toBe(1);
     });
 
+    // `reparseJSDocSignature` names such a parameter `_0`, but its name in the source is empty. The expected output is
+    // tsc's.
+    test("says '(Missing)' for a JSDoc parameter without a name and without a type", async () => {
+      using dir = project({
+        "a.js": `/**
+ * @callback Call
+ * @param - the first
+ * @param {@link Call} second
+ * @param third
+ */
+/**
+ * @overload
+ * @param - the only one
+ * @returns {void}
+ */
+export function overloaded() {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--allowJs", "--checkJs"]);
+      expect(stdout.split("\n")).toEqual([
+        `a.js(3,4): error TS7006: Parameter '(Missing)' implicitly has an 'any' type.`,
+        `a.js(3,11): error TS1003: Identifier expected.`,
+        `a.js(4,4): error TS7006: Parameter '(Missing)' implicitly has an 'any' type.`,
+        `a.js(4,11): error TS1003: Identifier expected.`,
+        `a.js(5,4): error TS7006: Parameter 'third' implicitly has an 'any' type.`,
+        `a.js(9,4): error TS7006: Parameter '(Missing)' implicitly has an 'any' type.`,
+        `a.js(9,11): error TS1003: Identifier expected.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     test("the checks of an interface are those of its first clone if two re-exports clone the second one", async () => {
       using dir = project({
         "expect.ts": `export interface Base { a(): void }

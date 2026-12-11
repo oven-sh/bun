@@ -2333,10 +2333,12 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let start = hir[pat].pos;
+        // `reparseJSDocSignature` names the parameter of a tag without a name `_0`, at the empty
+        // range of the missing name.
         let is_missing = matches!(
             hir[pat].kind,
             PatKind::Missing | PatKind::Ident(known::empty)
-        );
+        ) || hir[pat].end == start;
         let (name_end, name) = match hir[pat].kind {
             _ if is_missing => (start, Arg::Bytes(b"(Missing)")),
             // `DeclarationNameToString`: the name as written. The default library's text isn't

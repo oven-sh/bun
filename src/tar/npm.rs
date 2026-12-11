@@ -7,6 +7,7 @@ use crate::header::{
     USTAR_MAGIC, is_octal,
 };
 use crate::num::{parse_decimal, parse_field};
+use crate::zstd;
 use bun_core::{slice_to_nul, strings};
 use core::ops::Range;
 
@@ -17,7 +18,6 @@ pub(crate) const INFLATED_AT_ONCE: usize = 16 * 1024;
 
 /// npm takes a block for a zero block whatever is in its checksum field, short of a number.
 const EMPTY_SUM: i64 = 8 * b' ' as i64;
-const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 const OCTAL_DIGITS: &[u8] = b"01234567";
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 /// With a NUL here the prefix is over, and two times follow.
@@ -44,7 +44,7 @@ pub(crate) fn ends_at_nul(text: &[u8]) -> bool {
 
 /// By what npm tells that a package is compressed.
 pub(crate) fn looks_compressed(first: &Block) -> bool {
-    gzip::starts_with_id(first) || first.starts_with(&ZSTD_MAGIC)
+    gzip::starts_with_id(first) || first.starts_with(&zstd::MAGIC)
 }
 
 /// npm may skip a file that an extension header gives such a link target.

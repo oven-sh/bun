@@ -10,6 +10,8 @@ export const ReadTarOptions = b.dictionary({
   /** What differs on these systems is an option of the reader, so every system can test it. */
   windows: b.bool.default(false),
   macos: b.bool.default(false),
+  /** Read zstd layers as `Bun.Archive` does. Not with `stream`, which detects nothing. */
+  zstd: b.bool.default(false),
   /** Read like `bun install` reads a download: nothing is detected but gzip, by its first two bytes. */
   stream: b.bool.default(false),
   /** With `stream`, how much of the input arrives at a time. 0 is all of it. */

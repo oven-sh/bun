@@ -180,6 +180,14 @@ impl ZstdStream {
         Self(encoder)
     }
 
+    /// With a checksum of the contents behind the last block. In a zip archive, the entry has one.
+    pub fn with_checksum(mut self) -> Self {
+        const ZSTD_C_CHECKSUM_FLAG: u32 = 201;
+        // It only refuses this in the middle of a frame.
+        let _ = self.0.set_parameter(ZSTD_C_CHECKSUM_FLAG, 1);
+        self
+    }
+
     fn step(
         &mut self,
         mut input: &[u8],

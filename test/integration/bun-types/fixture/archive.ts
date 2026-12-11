@@ -13,6 +13,9 @@ new Bun.Archive(files);
 new Bun.Archive(files, {});
 new Bun.Archive(files, { compress: "gzip", level: 9 });
 new Bun.Archive(files, { format: "tar", compress: "gzip" });
+new Bun.Archive(files, { compress: "zstd" });
+new Bun.Archive(files, { format: "tar", compress: "zstd", level: 19 });
+new Bun.Archive(Bun.file("in.tar"), { compress: "zstd" });
 new Bun.Archive(files, { format: "zip" });
 new Bun.Archive(files, { format: "zip", level: 9 });
 new Bun.Archive(files, { format: "zip", compress: "deflate" });
@@ -27,7 +30,7 @@ new Bun.Archive(files, { format: "zip", compress: "gzip" });
 // @ts-expect-error
 new Bun.Archive(files, { format: "tar", compress: "store" });
 // @ts-expect-error
-new Bun.Archive(files, { compress: "zstd" });
+new Bun.Archive(files, { compress: "brotli" });
 // @ts-expect-error
 new Bun.Archive({ "run.sh": { mode: 0o755 } });
 // @ts-expect-error
@@ -66,6 +69,8 @@ new Bun.Archive(files, { name: "a", compress: "gzip" } as NamedOptions);
 expectType(Bun.Archive.write("out.zip", files, { format: "zip" })).is<Promise<void>>();
 Bun.Archive.write("out.zip", files, { compress: "zstd", level: 19 });
 Bun.Archive.write("out.zip", files, { compress: "gzip" });
+Bun.Archive.write("out.tar.zst", files, { compress: "zstd", level: 3 });
+Bun.Archive.write("out.tar.zst", new Bun.Archive(files), { format: "tar", compress: "zstd" });
 // @ts-expect-error
 Bun.Archive.write("out.zip", files, { format: "zip", compress: "gzip" });
 // @ts-expect-error

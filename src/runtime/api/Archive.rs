@@ -1,4 +1,4 @@
-//! `Bun.Archive` — tar, tar.gz and zip: pack + extract.
+//! `Bun.Archive` — tar, tar.gz, tar.zst and zip: pack + extract.
 
 use core::cell::LazyCell;
 use core::ops::Range;
@@ -15,7 +15,7 @@ use crate::webcore::blob::{
 use crate::webcore::s3::credentials_jsc::copy_options;
 use crate::webcore::{Blob, BlobExt as _, EncodingLabel, TextDecoder};
 use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View};
-use bun_archive::pack::{self, NewFile, Origin, Recipe};
+use bun_archive::pack::{self, NewFile, Origin, Recipe, TarCompression};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
 use bun_core::{self, Utf8Bytes, ZStr, strings};
@@ -67,7 +67,7 @@ enum Contents {
         data: Located,
         known: Known,
         /// Applied on the way out.
-        gzip: Option<Level>,
+        compression: Option<TarCompression>,
         reading: Reading,
         /// There is nothing left in a pipe for the next one.
         is_drained: Arc<AtomicBool>,
@@ -86,7 +86,7 @@ impl Clone for Contents {
             Self::Packed {
                 data,
                 known,
-                gzip,
+                compression,
                 reading,
                 is_drained,
             } => Self::Packed {
@@ -95,7 +95,7 @@ impl Clone for Contents {
                     on_disk: data.on_disk.clone(),
                 },
                 known: *known,
-                gzip: *gzip,
+                compression: *compression,
                 reading: reading.clone(),
                 is_drained: Arc::clone(is_drained),
             },
@@ -202,7 +202,7 @@ impl Archive {
             Contents::Packed {
                 data,
                 known: Known::Nothing | Known::Certain(_),
-                gzip: None,
+                compression: None,
                 ..
             } if !data.needs_to_read_file() => Some(&data.blob),
             _ => None,
@@ -282,7 +282,7 @@ fn measure(contents: &Contents) -> (Option<usize>, Option<usize>) {
 }
 
 fn count_files_in_tar(data: &[u8]) -> usize {
-    let Ok(mut reader) = bun_archive::open_memory(data, tar::Dialect::General) else {
+    let Ok(mut reader) = bun_archive::open_archive(data) else {
         return 0;
     };
     let mut count = 0;
@@ -317,10 +317,10 @@ fn detect(input: View<'_>) -> Fallible<Format> {
     }
     let first = input.read_up_to(skipped, TAR_BLOCK_LEN as u64, &mut buffer)?;
     let starts_like_zip = first.starts_with(b"PK\x03\x04");
-    let unrecognized = match bun_archive::open_memory(first, tar::Dialect::General) {
-        Err(error @ tar::Error::UnrecognizedFormat) if !tar::gzip::starts_like_header(first) => {
-            error
-        }
+    // A layer can hold anything, and there is too little of it here to tell.
+    let has_layer = tar::gzip::starts_like_header(first) || tar::zstd::starts_like_frame(first);
+    let unrecognized = match bun_archive::open_archive(first) {
+        Err(error @ tar::Error::UnrecognizedFormat) if !has_layer => error,
         _ if starts_like_zip => return Err(Failure::TarOrZip),
         _ => return Ok(Format::Tar),
     };
@@ -558,12 +558,20 @@ impl Options {
         Ok(level.and_then(Level::new).unwrap_or(Level::DEFAULT))
     }
 
-    fn gzip(&self, global: &JSGlobalObject) -> JsResult<Option<Level>> {
+    fn zstd_level(&self, global: &JSGlobalObject) -> JsResult<i32> {
+        const MAX_ZSTD_LEVEL: i32 = 22;
+        let level = self.level(global, MAX_ZSTD_LEVEL)?;
+        Ok(level.unwrap_or(bun_zstd::DEFAULT_LEVEL))
+    }
+
+    /// What goes around a tarball.
+    fn tar(&self, global: &JSGlobalObject) -> JsResult<Option<TarCompression>> {
         match self.compress {
             None => Ok(None),
-            Some(Method::Gzip) => self.deflate_level(global).map(Some),
+            Some(Method::Gzip) => Ok(Some(TarCompression::Gzip(self.deflate_level(global)?))),
+            Some(Method::Zstd) => Ok(Some(TarCompression::Zstd(self.zstd_level(global)? as u8))),
             Some(_) => Err(global.throw_invalid_arguments(format_args!(
-                "Archive: compress option must be \"gzip\", unless format is \"zip\""
+                "Archive: compress option must be \"gzip\" or \"zstd\", unless format is \"zip\""
             ))),
         }
     }
@@ -571,7 +579,6 @@ impl Options {
     /// Without `compress`, the method stays as in `before`.
     #[optimize(size)]
     fn zip(&self, global: &JSGlobalObject, before: Compression) -> JsResult<Compression> {
-        const MAX_ZSTD_LEVEL: i32 = 22;
         match (self.compress, before) {
             (None, _) if self.level.is_none() => Ok(before),
             (Some(Method::Store), _) | (None, Compression::Store) => Ok(Compression::Store),
@@ -579,8 +586,7 @@ impl Options {
                 self.deflate_level(global).map(Compression::Deflate)
             }
             (Some(Method::Zstd), _) | (None, Compression::Zstd(_)) => {
-                let level = self.level(global, MAX_ZSTD_LEVEL)?;
-                Ok(Compression::Zstd(level.unwrap_or(bun_zstd::DEFAULT_LEVEL)))
+                self.zstd_level(global).map(Compression::Zstd)
             }
             (Some(Method::Gzip | Method::Other), _) => {
                 Err(global.throw_invalid_arguments(format_args!(
@@ -592,18 +598,18 @@ impl Options {
 
     /// For bytes that are an archive already.
     #[optimize(size)]
-    fn gzip_around(
+    fn tar_around(
         &self,
         global: &JSGlobalObject,
         known: Known,
-        before: Option<Level>,
-    ) -> JsResult<Option<Level>> {
+        before: Option<TarCompression>,
+    ) -> JsResult<Option<TarCompression>> {
         if known.format() == Some(Format::Zip) && (self.compress.is_some() || before.is_some()) {
             return Err(global.throw_invalid_arguments(format_args!(
                 "Archive: compress option does not apply to an existing zip archive"
             )));
         }
-        Ok(self.gzip(global)?.or(before))
+        Ok(self.tar(global)?.or(before))
     }
 }
 
@@ -633,11 +639,16 @@ fn dos_time_to_ms_in(time_zone: u32, time: DosTime) -> i64 {
 }
 
 impl Contents {
-    fn packed(data: Blob, known: Known, gzip: Option<Level>, reading: Reading) -> Self {
+    fn packed(
+        data: Blob,
+        known: Known,
+        compression: Option<TarCompression>,
+        reading: Reading,
+    ) -> Self {
         Self::Packed {
             data: Located::new(data),
             known,
-            gzip,
+            compression,
             reading,
             is_drained: Arc::default(),
         }
@@ -674,15 +685,25 @@ impl Contents {
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
                 .or_else(|| expects_format.then(|| blob_of(Vec::new(), global)))
         {
-            let gzip = options.gzip_around(global, known, None)?;
-            return Ok(Self::packed(data, known, gzip, options.reading.clone()));
+            let compression = options.tar_around(global, known, None)?;
+            return Ok(Self::packed(
+                data,
+                known,
+                compression,
+                options.reading.clone(),
+            ));
         }
 
         // For ArrayBuffer/TypedArray, copy the data
         if let Some(array_buffer) = data.as_array_buffer(global) {
-            let gzip = options.gzip_around(global, known, None)?;
+            let compression = options.tar_around(global, known, None)?;
             let data = blob_of(try_to_vec(array_buffer.slice())?, global);
-            return Ok(Self::packed(data, known, gzip, options.reading.clone()));
+            return Ok(Self::packed(
+                data,
+                known,
+                compression,
+                options.reading.clone(),
+            ));
         }
 
         options.reading.refuse(global)?;
@@ -693,7 +714,7 @@ impl Contents {
                 dos_time: ms_to_dos_time,
             }),
             Some(Format::Tar) | None => Recipe::Tar {
-                gzip: options.gzip(global)?,
+                compression: options.tar(global)?,
             },
         };
         // What is in a `Map`, a `Response` or a `Promise` is not in its properties.
@@ -853,10 +874,10 @@ impl Contents {
         }
 
         Ok(match (tarball, recipe) {
-            (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
+            (Some(tarball), Recipe::Tar { compression }) => Self::packed(
                 blob_of(tarball.writer.finish(true).map_err(fail)?, global),
                 Known::Certain(Format::Tar),
-                gzip,
+                compression,
                 Reading::default(),
             ),
             _ => Self::Loose {
@@ -888,14 +909,18 @@ impl Contents {
         }
         let mut contents = self.clone();
         match &mut contents {
-            Self::Packed { known, gzip, .. } => {
+            Self::Packed {
+                known, compression, ..
+            } => {
                 if let (Known::Nothing, Some(format)) = (*known, options.format) {
                     *known = Known::Claimed(format);
                 }
-                *gzip = options.gzip_around(global, *known, *gzip)?;
+                *compression = options.tar_around(global, *known, *compression)?;
             }
             Self::Loose { recipe, .. } => match recipe {
-                Recipe::Tar { gzip } => *gzip = options.gzip(global)?.or(*gzip),
+                Recipe::Tar { compression } => {
+                    *compression = options.tar(global)?.or(*compression);
+                }
                 Recipe::Zip(zip) => zip.compression = options.zip(global, zip.compression)?,
             },
         }
@@ -1374,7 +1399,7 @@ impl Opened {
             Known::Claimed(Format::Tar) => {
                 let mut buffer = Vec::new();
                 let start = input.read_up_to(0, START_LEN, &mut buffer)?;
-                match bun_archive::open_memory(start, tar::Dialect::General) {
+                match bun_archive::open_archive(start) {
                     Err(error) if start.len() as u64 == input.size() => Err(error.into()),
                     Err(error @ tar::Error::UnrecognizedFormat) => Err(error.into()),
                     _ => Ok(()),
@@ -1410,6 +1435,12 @@ impl Opened {
             }
         });
         match extracted {
+            // Nothing is wrong with these, and there is something to do about them.
+            Err(Failure::Tar(
+                tar::Error::ZstdWindowTooLarge
+                | tar::Error::InnerZstdWindowTooLarge
+                | tar::Error::ZstdLayerTooLarge { .. },
+            )) => extracted.map(Outcome::Extracted),
             Err(Failure::Tar(_)) => Ok(Outcome::NotExtracted),
             extracted => extracted.map(Outcome::Extracted),
         }
@@ -1446,7 +1477,7 @@ fn with_filter<T>(
 }
 
 fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec<FileEntry>> {
-    let mut reader = bun_archive::open_memory(data, tar::Dialect::General)?;
+    let mut reader = bun_archive::open_archive(data)?;
     let mut entries = Vec::new();
     while let Some(entry) = reader.next_entry()? {
         if entry.kind() != bun_sys::FileKind::File {
@@ -1742,7 +1773,7 @@ impl Task {
             Contents::Loose { files, recipe } => (files, *recipe),
         };
         let (recipe, format) = match recipe {
-            Recipe::Tar { .. } => (Recipe::Tar { gzip: None }, Format::Tar),
+            Recipe::Tar { .. } => (Recipe::Tar { compression: None }, Format::Tar),
             Recipe::Zip(settings) => {
                 let compression = Compression::Store;
                 let settings = zip::Settings {
@@ -1793,20 +1824,28 @@ impl Task {
     }
 
     fn make(&self) -> Fallible<Outcome> {
-        let (data, known, level) = match &self.contents {
+        let (data, known, compression) = match &self.contents {
             Contents::Loose { files, recipe } => {
                 return pack::to_vec(Arc::clone(files), *recipe).map(Outcome::Bytes);
             }
             Contents::Packed {
-                data, known, gzip, ..
-            } => (data, *known, *gzip),
+                data,
+                known,
+                compression,
+                ..
+            } => (data, *known, *compression),
         };
         let Some(opened) = Opened::new(data, known)? else {
             return Ok(Outcome::NotReadYet);
         };
         opened.check_claim()?;
-        match level {
-            Some(level) => gzip(opened.all(&mut Vec::new())?, level).map(Outcome::Bytes),
+        match compression {
+            Some(TarCompression::Gzip(level)) => {
+                gzip(opened.all(&mut Vec::new())?, level).map(Outcome::Bytes)
+            }
+            Some(TarCompression::Zstd(level)) => {
+                pack::wrap_to_vec(&opened.input, level).map(Outcome::Bytes)
+            }
             None if data.needs_to_read_file() => opened.into_vec().map(Outcome::Bytes),
             None => Ok(Outcome::Ready),
         }
@@ -1838,13 +1877,22 @@ impl Task {
             Contents::Packed {
                 data,
                 known,
-                gzip: None,
+                compression: None,
                 ..
             } if data.needs_to_read_file()
                 && let Some(opened) = Opened::new(data, *known)? =>
             {
                 opened.check_claim()?;
                 file.stream(&|draft| opened.input.copy_to(draft))?
+            }
+            Contents::Packed {
+                data,
+                known,
+                compression: Some(TarCompression::Zstd(level)),
+                ..
+            } if let Some(opened) = Opened::new(data, *known)? => {
+                opened.check_claim()?;
+                file.stream(&|draft| pack::wrap_to_file(&opened.input, *level, draft))?
             }
             Contents::Packed { .. } => None,
         };
@@ -1869,7 +1917,7 @@ impl Task {
         if let Contents::Packed {
             data,
             known,
-            gzip: None,
+            compression: None,
             ..
         } = &self.contents
             && let Some(source) = &data.on_disk
@@ -2312,6 +2360,7 @@ pub(crate) mod testing {
                 tar::Charset::Ascii
             },
             mac_metadata: options.macos,
+            zstd: options.zstd,
         };
         let opened = if options.stream {
             tar::Decoder::new(reader_options, data.starts_with(&[0x1f, 0x8b])).map(Source::Pieces)

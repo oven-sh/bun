@@ -11024,15 +11024,14 @@ declare module "bun" {
   type ArchiveInput = Record<string, BlobPart | ArchiveEntryInit> | Blob | ArrayBufferView | ArrayBufferLike;
 
   /**
-   * Compression format for a tar archive.
-   * Only `"gzip"` is supported.
+   * Compression format for a tar archive: `"gzip"` for a `.tar.gz` and `"zstd"` (Zstandard) for a `.tar.zst`.
    */
-  type ArchiveCompression = "gzip";
+  type ArchiveCompression = "gzip" | "zstd";
 
   /**
    * Options for creating an Archive instance. For a zip archive, see {@link ZipArchiveOptions}.
    *
-   * By default, archives are not compressed. Use `{ compress: "gzip" }` to enable compression.
+   * By default, archives are not compressed. Use `{ compress: "gzip" }` or `{ compress: "zstd" }` to enable compression.
    *
    * @example
    * ```ts
@@ -11044,6 +11043,9 @@ declare module "bun" {
    *
    * // Specify compression level
    * new Bun.Archive(data, { compress: "gzip", level: 9 });
+   *
+   * // Enable Zstandard with default level (3)
+   * new Bun.Archive(data, { compress: "zstd" });
    * ```
    */
   interface ArchiveOptions {
@@ -11058,15 +11060,16 @@ declare module "bun" {
     /**
      * Compression algorithm to apply to the archive as a whole.
      * If not specified, no compression is applied.
+     *
+     * With `"zstd"`, the archive is one Zstandard frame with a checksum.
      */
     compress?: ArchiveCompression;
     /**
-     * Compression level (1-12). For a tarball, it only applies when `compress` is set.
-     * - 1: Fastest compression, lowest ratio
-     * - 6: Default balance of speed and ratio
-     * - 12: Best compression ratio, slowest
-     *
-     * @default 6
+     * Compression level. The lowest is fastest, and the highest gives the best ratio.
+     * For a tarball, it only applies when `compress` is set.
+     * - `"gzip"`: 1-12, and 6 by default
+     * - `"zstd"`: 1-22, and 3 by default. Levels 20 to 22 use the 8 MiB window of level 19,
+     *   so they gain little over it.
      */
     level?: number;
   }
@@ -11220,7 +11223,7 @@ declare module "bun" {
   }
 
   /**
-   * Create and extract tar, tar.gz and zip archives.
+   * Create and extract tar, tar.gz, tar.zst and zip archives.
    *
    * `Bun.Archive` builds an archive from in-memory data or files on disk, or wraps an existing
    * archive so you can extract it to disk or memory.
@@ -11300,15 +11303,20 @@ declare module "bun" {
     /**
      * Create an `Archive` instance from input data.
      *
-     * By default, the archive is an uncompressed tarball. Use `{ compress: "gzip" }` to compress it,
-     * or `{ format: "zip" }` for a zip archive.
+     * By default, the archive is an uncompressed tarball. Use `{ compress: "gzip" }` or `{ compress: "zstd" }`
+     * to compress it, or `{ format: "zip" }` for a zip archive.
      *
      * @param data - The input data for the archive:
      *   - **Object**: Creates a new archive with the object's keys as file paths and values as file contents.
      *     Strings and buffers are copied right away. A {@link Bun.file} is read each time a method is called.
-     *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz or zip). `files()` and `extract()`
+     *   - **Blob/TypedArray/ArrayBuffer**: Wraps existing archive data (tar, tar.gz, tar.zst or zip). `files()` and `extract()`
      *     reject when the entries they select from a zip archive, or the inner layers of a tarball that was gzipped
      *     more than once, decompress to more than 1,032 times its size. Up to 64 MiB are always read.
+     *     The same limit holds for the tarball inside a `.tar.zst`, whatever `files()` and `extract()` select from it,
+     *     because Zstandard can make 32,768 times the size of its input. `Bun.zstdDecompressSync()` has no such limit.
+     *     A Zstandard frame that needs a window of more than 128 MiB (`zstd --long=28` and above) is rejected,
+     *     as by `Bun.zstdDecompressSync()`. `zstdDecompressSync()` of `node:zlib` reads it with a higher
+     *     `ZSTD_d_windowLogMax`.
      * @param options - Archive options, including format and compression settings
      *
      * @example
@@ -11353,6 +11361,9 @@ declare module "bun" {
      * If `data` is an object of files and `path` ends with `.zip`, in upper or lower case, `format` defaults to `"zip"`,
      * unless `compress` is `"gzip"`. An `Archive` and existing archive data keep their format.
      *
+     * `compress: "zstd"` applies to both formats, and `path` decides in the same way: a zip archive with
+     * Zstandard entries for `.zip`, and a `.tar.zst` for any other path or with `format: "tar"`.
+     *
      * A new zip archive, or a new tarball with {@link Bun.file} entries, streams to a temporary file next to `path`
      * without being held in memory. Bun does not touch `path` until the archive is complete.
      *
@@ -11375,6 +11386,12 @@ declare module "bun" {
      * **Write gzipped tarball:**
      * ```ts
      * await Bun.Archive.write("output.tar.gz", files, { compress: "gzip" });
+     * ```
+     *
+     * @example
+     * **Write Zstandard tarball:**
+     * ```ts
+     * await Bun.Archive.write("output.tar.zst", files, { compress: "zstd" });
      * ```
      *
      * @example

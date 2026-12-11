@@ -3,7 +3,7 @@ title: Archive
 description: Create and extract tar and zip archives with Bun's fast native implementation
 ---
 
-`Bun.Archive` is Bun's native API for tar, tar.gz and zip archives. It creates archives from in-memory data or files on disk, extracts archives to disk, and reads archive contents without extraction.
+`Bun.Archive` is Bun's native API for tar, tar.gz, tar.zst and zip archives. It creates archives from in-memory data or files on disk, extracts archives to disk, and reads archive contents without extraction.
 
 ## Quickstart
 
@@ -30,7 +30,7 @@ await Bun.write("bundle.zip", archive);
 **Extract an archive:**
 
 ```ts
-// Bun detects the format: tar, tar.gz or zip
+// Bun detects the format: tar, tar.gz, tar.zst or zip
 const archive = new Bun.Archive(Bun.file("package.zip"));
 const entryCount = await archive.extract("./output");
 console.log(`Extracted ${entryCount} entries`);
@@ -115,6 +115,10 @@ await Bun.write("output.tar", archive);
 const compressed = new Bun.Archive({ "src/index.ts": "console.log('Hello');" }, { compress: "gzip" });
 await Bun.write("output.tar.gz", compressed);
 
+// Write Zstandard-compressed tar
+const zstd = new Bun.Archive({ "src/index.ts": "console.log('Hello');" }, { compress: "zstd" });
+await Bun.write("output.tar.zst", zstd);
+
 // Write zip
 const zip = new Bun.Archive({ "video.mp4": Bun.file("video.mp4") }, { format: "zip" });
 await Bun.write("output.zip", zip);
@@ -128,7 +132,12 @@ const files = { "hello.txt": "Hello, World!" };
 await Bun.Archive.write("output.tar", files); // tar
 await Bun.Archive.write("output.zip", files); // zip
 await Bun.Archive.write("output.jar", files, { format: "zip" }); // zip
+await Bun.Archive.write("output.tar.zst", files, { compress: "zstd" }); // tar.zst
+await Bun.Archive.write("output.zip", files, { compress: "zstd" }); // zip with Zstandard entries
+await Bun.Archive.write("output.zip", files, { format: "tar", compress: "zstd" }); // tar.zst
 ```
+
+`compress: "zstd"` applies to both formats, so the path decides between them in the same way.
 
 Bun looks at no other extension. A `Bun.Archive` and existing archive data keep their format, so `Bun.write("output.zip", new Bun.Archive(files))` writes a tarball.
 
@@ -157,7 +166,7 @@ const gzippedBlob = await gzipped.blob();
 
 ### From Existing Archive Data
 
-Create an archive from existing tar, tar.gz or zip data. Bun detects the format from the contents:
+Create an archive from existing tar, tar.gz, tar.zst or zip data. Bun detects the format from the contents:
 
 ```ts
 // From bytes
@@ -399,21 +408,26 @@ See [Bun.Glob](/runtime/glob) for the full glob syntax including escaping and ad
 
 ## Compression
 
-Bun.Archive creates uncompressed tar archives by default. Use `{ compress: "gzip" }` to enable gzip compression:
+Bun.Archive creates uncompressed tar archives by default. Use `{ compress: "gzip" }` to enable gzip compression, or `{ compress: "zstd" }` for Zstandard:
 
 ```ts
 // Default: uncompressed tar
 const archive = new Bun.Archive({ "hello.txt": "Hello, World!" });
 
-// Reading: automatically detects gzip
+// Reading: automatically detects gzip and Zstandard
 const gzippedTarball = await Bun.file("archive.tar.gz").bytes();
 const readArchive = new Bun.Archive(gzippedTarball);
+const readZstd = new Bun.Archive(Bun.file("archive.tar.zst"));
 
 // Enable gzip compression
 const compressed = new Bun.Archive({ "hello.txt": "Hello, World!" }, { compress: "gzip" });
 
 // Gzip with custom level (1-12)
 const maxCompression = new Bun.Archive({ "hello.txt": "Hello, World!" }, { compress: "gzip", level: 12 });
+
+// Zstandard at level 3, or with custom level (1-22)
+const zstd = new Bun.Archive({ "hello.txt": "Hello, World!" }, { compress: "zstd" });
+const smallest = new Bun.Archive({ "hello.txt": "Hello, World!" }, { compress: "zstd", level: 19 });
 ```
 
 The `options` argument accepts:
@@ -421,9 +435,42 @@ The `options` argument accepts:
 - No options or `undefined` - Uncompressed tar (default)
 - `{ compress: "gzip" }` - Enable gzip compression at level 6
 - `{ compress: "gzip", level: number }` - Gzip with custom level 1-12 (1 = fastest, 12 = smallest)
+- `{ compress: "zstd" }` - Enable Zstandard compression at level 3
+- `{ compress: "zstd", level: number }` - Zstandard with custom level 1-22 (1 = fastest, 22 = smallest)
 - `{ format: "zip" }` - Zip, see [Zip Archives](#zip-archives)
 
-Bun also reads an archive that was gzipped more than once. `files()` and `extract()` reject once the inner gzip layers decompress to more than 1,032 times the size of the archive as it was given. A single layer never goes past that ratio. Bun always reads up to 64 MiB from the inner layers.
+Bun also reads an archive that was gzipped more than once. `files()` and `extract()` reject once the inner gzip layers decompress to more than 1,032 times the size of the archive as it was given. A single gzip layer never goes past that ratio. Bun always reads up to 64 MiB from the inner layers.
+
+### Zstandard
+
+A `.tar.zst` that Bun writes is one Zstandard frame around the tarball, with a checksum of the tarball at its end. `zstd -d`, `tar --zstd` and other Zstandard tools read it.
+
+- Bun compresses on one thread and looks back at most 8 MiB, at any level. Levels 20 to 22 therefore gain little over level 19.
+- Bun detects a Zstandard layer by the first four bytes of a frame (`28 B5 2F FD`). Skippable frames in the first 512 bytes can come before it, as `pzstd` writes them.
+- Bun reads frames that follow each other as one stream. `files()` rejects when a checksum does not match, and when something other than a frame follows the last frame.
+- Bun reads Zstandard and gzip layers inside each other, in any order. The limit for the inner layers is the same for both.
+- If you set `compress` for existing archive data, Bun compresses the data as it is. It does not decompress a `.tar.gz` to make a `.tar.zst`.
+
+Bun rejects a frame that needs a window of more than 128 MiB, which `zstd --long=28` and above can create. `files()` and `extract()` reject with a message that names the window. `Bun.zstdDecompressSync()` has the same limit. To read such an archive, decompress it with `node:zlib` and a higher limit first:
+
+```ts
+import { createReadStream, createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { constants, createZstdDecompress } from "node:zlib";
+
+const params = { [constants.ZSTD_d_windowLogMax]: 31 };
+await pipeline(createReadStream("cache.tzst"), createZstdDecompress({ params }), createWriteStream("cache.tar"));
+const archive = new Bun.Archive(Bun.file("cache.tar"));
+```
+
+A Zstandard layer inside another layer can ask for a window of 8 MiB at most. Because `compress` wraps existing data as it is, do not set it for a `.tar.zst` from `zstd --ultra -20` and above, or from `zstd --long`: Bun does not read the result back if a frame inside asks for more.
+
+Zstandard can make 32,768 times the size of its input, where gzip makes 1,032 times at most. Bun holds a Zstandard layer to what gzip can make. `files()` and `extract()` reject once the tarball inside a `.tar.zst` is longer than 1,032 times the archive as it was given, and longer than 64 MiB. The message names the limit. This counts the whole tarball, whatever a glob selects, because a tarball has no list of its entries. Bun also writes such an archive without an error, for example from one large file of zeros. To read it, decompress it first, which has no such limit:
+
+```ts
+const tarball = Bun.zstdDecompressSync(await Bun.file("zeros.tar.zst").bytes());
+const archive = new Bun.Archive(tarball);
+```
 
 ## Zip Archives
 
@@ -646,8 +693,8 @@ interface ArchiveOptions {
   /** Format of a new archive, or the only format to accept for existing data. */
   format?: "tar";
   /** Uncompressed by default. */
-  compress?: "gzip";
-  /** 1-12 (default 6). */
+  compress?: "gzip" | "zstd";
+  /** 1-12 for "gzip" (default 6), 1-22 for "zstd" (default 3). */
   level?: number;
 }
 

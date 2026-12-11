@@ -5546,11 +5546,18 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 for p in props.iter() {
                     let prop = &hir[p];
                     let value = self.binding_name_text(file, prop.value);
-                    parts.push(if prop.is_rest {
-                        cat!(b"...", value)
-                    } else if prop.value.is_some() && hir[prop.value].pos == prop.pos {
-                        value
-                    } else {
+                    // After `...` a property name is an error (2566), and it's printed. In
+                    // `...{ a }` the name is missing, and only its `:` is printed.
+                    let dots: &[u8] = if prop.is_rest { b"..." } else { b"" };
+                    let has_property_name = match prop.is_rest {
+                        true => !matches!(prop.key, PropKey::None),
+                        false => !(prop.value.is_some() && hir[prop.value].pos == prop.pos),
+                    };
+                    let is_name_missing = matches!(prop.key, PropKey::Name(known::empty))
+                        && prop.name_kind == NameKind::Identifier;
+                    parts.push(if has_property_name && is_name_missing {
+                        cat!(dots, b": ", value)
+                    } else if has_property_name {
                         let cloned = match self.is_transformer {
                             true => None,
                             false => self.cloned_property_name_text(file, p),
@@ -5558,7 +5565,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         let name = cloned.unwrap_or_else(|| {
                             self.property_key_text(file, hir.property_name(hir.node(p)))
                         });
-                        cat!(name, b": ", value)
+                        cat!(dots, name, b": ", value)
+                    } else if prop.is_rest {
+                        cat!(dots, value)
+                    } else {
+                        value
                     });
                 }
                 let ends: Vec<u32> = (props.iter())

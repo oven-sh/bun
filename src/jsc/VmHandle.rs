@@ -349,7 +349,7 @@ impl Drop for KeepAliveTicket {
 pub struct VmHandle(Arc<Shared>, Addressee);
 
 /// One of the Threads that share a VM, or else any.
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Addressee(*const Inbox);
 

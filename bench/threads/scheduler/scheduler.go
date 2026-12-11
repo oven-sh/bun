@@ -125,7 +125,24 @@ func main() {
 			}
 			return total
 		})
-	case "ping", "ping-main":
+	case "stages":
+		measure("ms", func() int {
+			all := channels(2, 1)
+			start(2, func(side int) {
+				for i := 0; i < 1000; i++ {
+					if side == 0 {
+						all[0] <- i
+						fib(25)
+						<-all[1]
+					} else {
+						all[1] <- <-all[0]
+						fib(25)
+					}
+				}
+			}).Wait()
+			return 1
+		})
+	case "ping", "ping-main", "ping-child":
 		measure("ns", func() int {
 			all := channels(2*size(1), 0)
 			start(len(all), func(side int) {

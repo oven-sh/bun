@@ -14,7 +14,8 @@
 #include <JavaScriptCore/VMInlines.h>
 #include <JavaScriptCore/WeakMapImplInlines.h>
 
-extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
+extern "C" void Bun__VmHandle__postTaskTo(const BunVmHandleRef*, const void* addressee, WebCore::EventLoopTask*);
+extern "C" const void* Bun__JSThreads__addresseeOfOtherSeat(uint32_t);
 
 namespace Bun {
 
@@ -47,9 +48,43 @@ NEVER_INLINE bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, AS
     return scope.exception();
 }
 
+void markAsOfThisThread(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
+{
+    JSC::VM& vm = globalObject->vm();
+    if (!isSpawnedThread(vm))
+        return;
+    Bun__JSThreads__willUseEventLoop();
+    auto& seats = BindingsOfThread::of(vm).seatsOfCells;
+    if (!seats)
+        seats.set(vm, JSC::JSWeakMap::create(vm, globalObject->weakMapStructure()));
+    uncheckedDowncast<JSC::JSWeakMap>(seats.get())->set(vm, cell, JSC::jsNumber(Bun__JSThreads__currentSeat()));
+}
+
+// For a cell of this VM.
+static const void* otherThreadThatMarked(JSC::JSCell* cell)
+{
+    auto* seats = BindingsOfThread::of(cell->vm()).seatsOfCells.get();
+    JSC::JSValue seat = seats ? uncheckedDowncast<JSC::JSWeakMap>(seats)->get(cell) : JSC::jsUndefined();
+    return seat.isUInt32() ? Bun__JSThreads__addresseeOfOtherSeat(seat.asUInt32()) : nullptr;
+}
+
+bool isOfAnotherThreadEvenOfThisVM(JSC::JSCell* cell)
+{
+    return belongsToAnotherThread(cell) || (isSpawnedThread(cell->vm()) && otherThreadThatMarked(cell));
+}
+
 void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
 {
-    Bun__VmHandle__postTask(WebCore::clientData(cell->owningVM())->vmHandle.get(), new WebCore::EventLoopTask(WTF::move(task)));
+    auto post = [cell](const void* addressee, WTF::Function<void()>&& task) {
+        Bun__VmHandle__postTaskTo(WebCore::clientData(cell->owningVM())->vmHandle.get(), addressee, new WebCore::EventLoopTask(WTF::move(task)));
+    };
+    if (!isSpawnedThread(cell->owningVM()))
+        return post(nullptr, WTF::move(task));
+    post(belongsToAnotherThread(cell) ? nullptr : otherThreadThatMarked(cell), [post, cell = JSC::Strong<JSC::JSCell>(cell->vm(), cell), task = WTF::move(task)]() mutable {
+        if (auto* addressee = otherThreadThatMarked(cell.get()))
+            return post(addressee, WTF::move(task));
+        task();
+    });
 }
 
 void callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::JSObject* callee, JSC::JSValue thisValue, const JSC::ArgList& arguments, JSC::JSPromise* result)

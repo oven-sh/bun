@@ -80,6 +80,7 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
       source.resume();
     }
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
 
   dest.on("drain", ondrain);
 

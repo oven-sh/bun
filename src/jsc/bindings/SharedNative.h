@@ -99,6 +99,9 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
     return JSC::threadsEnabled() && throwIfSpawnedThreadSlow(globalObject, what);
 }
 
+// A heap only tells the VM. Without this, a cell is of every Thread of that VM.
+void markAsOfThisThread(JSC::JSGlobalObject*, JSC::JSCell*);
+bool isOfAnotherThreadEvenOfThisVM(JSC::JSCell*);
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
 
 // Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.

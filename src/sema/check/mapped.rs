@@ -1669,7 +1669,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getConditionalTypeInstantiation`: the conditional type at `node`, with `mapper` for its
     /// outer type parameters. A type created with an alias isn't cached, because
-    /// `getConditionalTypeKey` includes the alias and the key of `conditionals` doesn't.
+    /// `getConditionalTypeKey` includes the alias and the key of `conditionals` doesn't. The only
+    /// caller with one, `type_alias_instantiation_with_alias`, caches it.
     pub(super) fn conditional_type_instantiation(
         &mut self,
         file: FileId,

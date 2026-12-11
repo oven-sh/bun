@@ -90,6 +90,17 @@ impl TypeParametersUnder {
     }
 }
 
+/// `getTypeAliasInstantiationKey` with an alias: the declared type of the symbol, the type arguments as a mapper, and
+/// the alias.
+pub(super) type AliasInstantiationKey = (TypeId, MapperId, (Sym, Box<[TypeId]>));
+
+impl crate::util::Windowed for AliasInstantiationKey {
+    #[inline]
+    fn window(&self) -> crate::util::Window {
+        crate::util::Window::of_mapper(self.1.0)
+    }
+}
+
 /// A direct-mapped cache of results keyed by two numbers, not both 0. It belongs to one checker and
 /// sits in front of a slower lookup. A new entry overwrites whatever occupied its slot.
 #[derive(Default)]
@@ -1487,6 +1498,32 @@ impl<'p, 's> Checker<'p, 's> {
             return known;
         }
         self.instantiate_and_cache(declared, mapper)
+    }
+
+    /// `getTypeAliasInstantiation`, given an alias. `links.instantiations` has the alias in its key, so what reports
+    /// a limit at `currentNode` reports it for the first reference with these type arguments and this alias.
+    pub(super) fn type_alias_instantiation_with_alias(
+        &mut self,
+        declared: TypeId,
+        mapper: MapperId,
+        alias: (Sym, &[TypeId]),
+    ) -> TypeId {
+        let key: AliasInstantiationKey = (declared, mapper, (alias.0, Box::from(alias.1)));
+        let table = &self.p.alias_instantiations;
+        if let Some(known) = table.get(&self.task, &key) {
+            return known;
+        }
+        let hits_before = self.instantiation_limit_hits;
+        let scope = self.begin_scope();
+        let result = self.instantiate_with_alias(declared, mapper, alias);
+        // As in `instantiate_cached`: the next caller of a type that was cut short at the depth limit hits it itself.
+        let hit_the_limit = self.instantiation_limit_hits != hits_before;
+        match self.end_scope_by_counters(scope) {
+            Ok(stored) if !hit_the_limit && self.index_infos_in_instantiation.is_empty() => {
+                table.insert(&self.task, key, result, stored)
+            }
+            _ => result,
+        }
     }
 
     /// `instantiate` for a type that mentions type parameters, isn't one itself and isn't in the

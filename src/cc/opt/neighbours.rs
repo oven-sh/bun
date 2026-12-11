@@ -140,7 +140,7 @@ impl Objects<'_> {
         match d.op {
             NOP | PART | PROOF | ASSUME | PREFETCH => false,
             LOAD | STORE if d.fl & (VOLATILE | IN_ORDER) != 0 => true,
-            CALL if d.fl & PURE == 0 => true,
+            CALL if d.fl & IS_SURE_TO_RETURN == 0 => true,
             INSN if d.x as u32 & P_STAYS != 0 => true,
             LOAD | STORE | COPY | ZERO | INSN | CALL => {
                 places.any(|it| self.may_read(f, v, &it) || self.may_write(f, v, &it))

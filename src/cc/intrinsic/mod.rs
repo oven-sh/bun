@@ -8,6 +8,7 @@ use crate::features::Features;
 use crate::ir::*;
 use crate::lex::{self, *};
 use crate::link::hash;
+use crate::sequence::Argument;
 use crate::stmt::Body;
 use crate::target::Arch;
 use crate::types::*;
@@ -397,7 +398,7 @@ impl Tu {
     }
 
     fn call_of_instruction(&mut self, ty: Ty, pattern: u32, first: u32, moved: u8) -> Res<Ex> {
-        let (f, base, mut slots) = (*self.t(ty), self.args.n(), [0; MOST_PARAMETERS]);
+        let (f, base, turns) = (*self.t(ty), self.args.n(), self.turns.n());
         self.next()?;
         for i in 0..f.n {
             if self.tok.k() == RP {
@@ -405,21 +406,20 @@ impl Tu {
             } else if i != 0 {
                 self.expect(lex::COMMA)?;
             }
+            let start = self.now();
             let e = self.assignment()?;
             let mut n = self.conv(e, self.params[f.first + i].ty)?;
             if moved >> (i + 1) & 1 != 0 && self.nd(n).ty <= I64 {
                 n = self.same_bits(n, self.nd(n).ty + 2);
             }
-            slots[i as usize] = self.hold(n);
+            self.turns.push(self.turn_since(start, Argument::Value));
             self.args.push(n);
         }
         if self.tok.k() == lex::COMMA {
             return self.err("too many arguments");
         }
         self.expect(RP)?;
-        for i in (0..f.n).rev() {
-            self.args[base + i] = self.release(slots[i as usize], self.args[base + i]);
-        }
+        self.order_values(base, turns);
         if first > 1 {
             self.args.slice_mut(base, base + first).rotate_right(1);
         }

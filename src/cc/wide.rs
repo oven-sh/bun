@@ -296,6 +296,21 @@ impl Tu {
         }
         self.stashed(lo, hi, l.ty)
     }
+    #[cold]
+    pub(crate) fn wide_unless_it_overflows(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
+        let (l, r) = (self.to_wide(l, T_I128)?, self.to_wide(r, T_I128)?);
+        let are_known = [l.n, l.aux, r.n, r.aux].iter().all(|&it| self.is_const(it));
+        if are_known || self.is_outside_of_code() {
+            return self.wide_binop(k, l, r, T_I128);
+        }
+        let name = match k {
+            PLUS => "add",
+            MINUS => "sub",
+            _ => "mul",
+        };
+        let text = format!("({{T r;if(__builtin_{name}_overflow(a,b,&r))__builtin_abort();r;}});");
+        self.evaluate(text.as_bytes(), &[(b"T", T_I128)], &[(b"a", l), (b"b", r)])
+    }
     pub(crate) extern "C" fn wide_binop(&mut self, k: u8, l: Ex, r: Ex, ty: Ty) -> Res<Ex> {
         let (l, r) = (self.to_wide(l, ty)?, self.to_wide(r, ty)?);
         let u = self.is_unsigned(ty);

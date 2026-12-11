@@ -231,6 +231,7 @@ pub struct Options {
     pub(crate) is_older_than_c11: bool,
     pub(crate) finite_loops: Option<bool>,
     pub(crate) clears_variables: bool,
+    pub(crate) places_shared_by: Variables,
     pub(crate) is_strict: bool,
     pub(crate) lacks_asm: bool,
     pub(crate) not_built_in: Vec<Vec<u8>>,
@@ -264,6 +265,14 @@ pub struct Options {
     pub(crate) leaves_skipped_bodies_alone: bool,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
+}
+
+#[derive(Copy, Clone, Default, PartialEq)]
+pub(crate) enum Variables {
+    #[default]
+    All,
+    Named,
+    None,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -447,6 +456,8 @@ pub(crate) struct Global {
     pub(crate) declares_bound: bool,
     /// For exceptions of floating point arithmetic.
     pub(crate) has_traps: bool,
+    /// Another one than that at the start, for floating point numbers.
+    pub(crate) sets_environment: bool,
     pub(crate) has_wide_vectors: bool,
     assumed: Vec<(u32, Assumed)>,
     pub(crate) has_assumed_wrongly: bool,
@@ -507,6 +518,11 @@ impl Global {
             }
         }
         self.link.objects.takes_all = false;
+    }
+    pub(crate) fn is_of_program(&self, path: &[u8]) -> bool {
+        let is_in = |dirs: &[Vec<u8>]| dirs.iter().any(|it| path.starts_with(it));
+        (is_in(&self.options.include_dirs) || !is_in(&self.options.system_include_dirs))
+            && !path.starts_with(crate::pp::OWN_HEADERS)
     }
     pub(crate) fn optimizes_ahead(&self) -> bool {
         !self.link.runs_here()
@@ -914,6 +930,7 @@ impl Compiler {
 pub(crate) enum Assumed {
     Features(Features),
     IsMissing,
+    CanBeCalled,
 }
 
 impl Tu {
@@ -928,6 +945,7 @@ impl Tu {
                 Assumed::Features(it) => (self.features_of_body(g))
                     .is_some_and(|real| (real ^ it) & (features::AVX | features::AVX512F) != 0),
                 Assumed::IsMissing => self.g.link.defines(g),
+                Assumed::CanBeCalled => self.has_to_be_inlined(g)?,
             };
             if self.g.has_assumed_wrongly {
                 let l = &mut self.g.link;
@@ -989,6 +1007,13 @@ impl Tu {
         self.g.files.iter().any(|it| it.path.ends_with(header))
             && find(0).and_then(|at| find(at + 1)).is_some()
     }
+    /// Which includes the header.
+    fn is_mentioned_by_program(&self, header: &[u8], names: &[&[u8]]) -> bool {
+        let g = &self.g;
+        let mentions = |text| (names.iter()).any(|it| bun_highway::memmem(text, it).is_some());
+        g.files.iter().any(|it| it.path.ends_with(header))
+            && (g.files.iter()).any(|it| g.is_of_program(&it.path) && mentions(it.text(&g.text)))
+    }
     /// If what nothing uses names what is missing.
     fn drop_exports_but(&mut self, asked_for: &[u32]) {
         if self.g.link.rules.drops_what_is_unused && self.g.options.needs_optimizer_to_link {
@@ -1041,7 +1066,12 @@ impl Tu {
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         self.check_what_has_been_assumed()?;
-        let may_enable_traps = self.is_mentioned_beside(b"fenv.h", b"feenableexcept");
+        let masks: [&[u8]; 4] = [b"FE_NOMASK_ENV", b"__mxcsr", b"__control", b"__fpcr"];
+        let names_masks = self.is_mentioned_by_program(b"fenv.h", &masks);
+        let may_enable_traps = names_masks
+            || self.is_mentioned_beside(b"fenv.h", b"feenableexcept")
+            || (self.g.options.target.follows_microsoft()
+                && self.is_mentioned_by_program(b"", &[b"_controlfp", b"_control87"]));
         self.g.has_traps |= self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
         if may_enable_traps
             || self.g.declares_bound
@@ -1051,7 +1081,8 @@ impl Tu {
             self.take_members_for_what_is_used(self.called_from_outside(), &mut is_read)?;
             self.g.link.place_common();
             let first_unused = self.g.link.syms.n();
-            self.g.has_traps |= self.g.link.global(b"feenableexcept", true) < first_unused;
+            self.g.has_traps |= self.g.link.global(b"feenableexcept", true) < first_unused
+                || (names_masks && self.g.sets_environment);
         }
         let functions = self.g.link.functions_between_bounds();
         self.g.link.gather_sets();

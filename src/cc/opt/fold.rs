@@ -1560,6 +1560,7 @@ impl Func {
             && (is_inside(self, p, m) || self.at(p).op == GADDR)
             && (is_inside(self, q, n) || self.at(q).op == GADDR)
             && (self.at(p).op == SLOT || self.at(q).op == SLOT)
+            && !self.may_share_place(p, q)
         {
             return Some(self.int(I32, (cc == C_NE) as i64));
         }
@@ -1572,6 +1573,19 @@ impl Func {
         }
         (x.op == y.op && matches!(x.op, ADD | XOR | SUB) && x.a == y.a)
             .then(|| self.cmp(cc, x.b, y.b))
+    }
+    /// Neither scope is within the other.
+    fn may_share_place(&self, p: V, q: V) -> bool {
+        let (x, y) = (self.at(p), self.at(q));
+        if (x.op, y.op) != (SLOT, SLOT) {
+            return false;
+        }
+        let scopes = [x.a, y.a].map(|it| self.slots[it as usize].scope);
+        let (outer, mut inner) = (scopes[0].min(scopes[1]), scopes[0].max(scopes[1]));
+        while inner > outer {
+            inner = self.scopes[inner as usize].0;
+        }
+        inner != outer
     }
     fn cmp_of_floats(&mut self, cc: u8, a: V, b: V) -> V {
         if let (Some(x), Some(y)) = (self.number_in(a), self.number_in(b)) {

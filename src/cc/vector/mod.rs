@@ -12,6 +12,7 @@ use crate::expr::*;
 use crate::features::*;
 use crate::ir::*;
 use crate::lex::{self, *};
+use crate::sequence::Argument;
 use crate::target::{Arch, System};
 use crate::types::*;
 use crate::*;
@@ -484,7 +485,7 @@ impl Tu {
 
     /// Excess elements are dropped.
     pub(crate) fn list_of_elements(&mut self, end: u8, mut lanes_left: i64) -> Res<Vec<Ex>> {
-        let (mut elements, mut slots) = (Vec::new(), Vec::new());
+        let (mut elements, base, turns) = (Vec::new(), self.args.n(), self.turns.n());
         while self.tok.k() != end {
             let (mark, has_braces) = (self.mark(), self.eat(LC)?);
             let e = self.assignment()?;
@@ -496,11 +497,9 @@ impl Tu {
             if lanes_left <= 0 {
                 self.rewind(mark);
             } else {
-                slots.push(if e.k == E_RV {
-                    self.hold(e.n)
-                } else {
-                    u32::MAX
-                });
+                self.args.push(e.n);
+                self.turns
+                    .push(self.turn_since(self.now(), Argument::InTurn));
                 elements.push(e);
                 lanes_left -= if self.is_vector(e.ty) {
                     self.t(e.ty).len
@@ -513,9 +512,14 @@ impl Tu {
             }
         }
         self.expect(end)?;
-        for (e, slot) in elements.iter_mut().zip(slots).rev() {
-            e.n = self.release(slot, e.n);
+        self.order_values(base, turns);
+        for (e, &n) in elements
+            .iter_mut()
+            .zip(self.args.slice(base, self.args.n()))
+        {
+            e.n = n;
         }
+        self.args.truncate(base);
         Ok(elements)
     }
 
@@ -672,15 +676,17 @@ impl Tu {
     }
 
     pub(crate) extern "C" fn subscript_of_vector(&mut self, mut e: Ex) -> Res<Ex> {
-        let slot = if e.k == E_VAR {
-            u32::MAX
-        } else {
-            self.hold(e.n)
-        };
+        let end = self.now();
         self.next()?;
         let i = self.expr()?;
-        let i = self.rv(i)?;
-        e.n = self.release(slot, e.n);
+        let mut i = self.rv(i)?;
+        if e.k == E_MEM && !e.is_only_value() {
+            let mut address = rvx(e.n, self.t_voidp);
+            self.order_operands(LB, address, [&mut address, &mut i], end);
+            e.n = address.n;
+        } else if e.k != E_VAR {
+            self.order_operands(LB, e, [&mut e, &mut i], end);
+        }
         self.expect(RB)?;
         if !self.is_int(i.ty) {
             return self.err("the index is no integer");

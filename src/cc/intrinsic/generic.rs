@@ -172,9 +172,9 @@ impl Tu {
         values: &[(&[u8], Ex)],
     ) -> Res<Ex> {
         let body = self.body_with(text);
-        let (depth, syms) = (self.depth, self.syms.n());
+        let (depth, in_static, syms) = (self.depth, self.in_static, self.syms.n());
         let mut outer = self.begin_late(&body)?;
-        (self.depth, self.f.at_statement) = (depth, false);
+        (self.depth, self.in_static) = (depth, in_static);
         for &(name, ty) in types {
             let name = self.intern_str(name);
             self.declare(name, SY_TYPEDEF, ty, 0);

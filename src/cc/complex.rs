@@ -25,7 +25,7 @@ const QUOTIENT: &str = "{T v[4]={a,b,c,d},s=1,r,t,x,y,m=a<0?-a:a,n=b<0?-b:b,p=c<
     if(v[2]==0&&v[3]==0)t=__builtin_signbit(v[2])?-__builtin_inf():__builtin_inf(),x=t*v[0],y=t*v[1];\
     else if(f[0]!=f[1]&&__builtin_isfinite(v[2-i])&&__builtin_isfinite(v[3-i])){\
     for(int k=i;k<i+2;k++)r=__builtin_isinf(v[k]),v[k]=__builtin_signbit(v[k])?-r:r;\
-    t=i?0:__builtin_inf();x=t*(v[0]*v[2]+v[1]*v[3]);y=t*(v[1]*v[2]-v[0]*v[3]);}}z[0]=x;z[1]=y;}";
+    if(m>=H||n>=H)v[0]/=2,v[1]/=2;t=i?0:__builtin_inf();x=t*(v[0]*v[2]+v[1]*v[3]);y=t*(v[1]*v[2]-v[0]*v[3]);}}z[0]=x;z[1]=y;}";
 
 #[derive(Copy, Clone)]
 struct Parts {

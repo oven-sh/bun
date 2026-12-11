@@ -7,6 +7,7 @@ use crate::lex::{self, *};
 use crate::link::{G_DEFINED, G_HOLDS_ADDRESSES, G_WEAK, area_near};
 use crate::pp::{At, names_no_character};
 use crate::program::Assumed;
+use crate::sequence::Argument;
 use crate::stmt::{LastCall, Mark};
 use crate::target::{Arch, Convention, System};
 use crate::types::*;
@@ -41,6 +42,7 @@ pub(crate) const X_BITFIELD: u8 = 64;
 const X_FOLDED: u8 = 128;
 /// In `bfw` of a condition.
 pub(crate) const IS_LONG: u8 = 1;
+pub(crate) const MOST_BYTES_COPIED_BY_CHOICE: i64 = 32;
 
 #[derive(Copy, Clone)]
 #[repr(C, align(8))]
@@ -178,14 +180,6 @@ pub(crate) fn fold_cmp(cc: u8, ty: u8, a: i64, b: i64) -> bool {
 static SWAPPED: [u8; 12] = [
     C_EQ, C_NE, C_GT, C_LE, C_GE, C_LT, C_A, C_BE, C_AE, C_B, C_UNORD, C_ORD,
 ];
-
-/// The function and the arguments of a call that have effects. For each of them a statement is kept free.
-struct Held {
-    slot: u32,
-    count: u32,
-    /// Among `args`.
-    first: u32,
-}
 
 impl Tu {
     // ---- nodes
@@ -1488,6 +1482,10 @@ impl Tu {
                 }
                 let v = self.temp_agg(to);
                 let a = self.laddr(v, 0);
+                if m.is_bf || self.t(m.ty).size < t.size {
+                    let zeros = self.zero(a, t.size);
+                    self.eval(zeros);
+                }
                 let s = self.assign(member_at(a, m.ty & !3, m), e)?;
                 self.discard(s)?;
                 return Ok(Ex {
@@ -1573,15 +1571,12 @@ impl Tu {
     }
     /// For `-ftrapv`.
     #[cold]
-    fn unless_it_overflows(&mut self, op: u8, vt: u8, a: u32, b: u32) -> u32 {
+    pub(crate) fn unless_it_overflows(&mut self, op: u8, vt: u8, a: u32, b: u32) -> u32 {
         if self.is_outside_of_code() || (self.is_const(a) && self.is_const(b)) {
             return self.bin(op, vt, a, b);
         }
         let [a, b] = [a, b].map(|it| if vt == I32 { self.widen(it, false) } else { it });
-        let slot = self.hold(a);
-        let b = self.stash(b);
-        let a = self.release(slot, a);
-        let a = self.stash(a);
+        let (a, b) = (self.stash(a), self.stash(b));
         let r = self.bin(op, I64, a, b);
         let r = self.stash(r);
         let overflows = if vt == I32 {
@@ -1707,6 +1702,9 @@ impl Tu {
             {
                 return self.binop_of_wide_bits(k, [l, r], common);
             }
+            if self.f.features & TRAPS != 0 && ty == T_I128 && matches!(k, PLUS | MINUS | STAR) {
+                return self.wide_unless_it_overflows(k, l, r);
+            }
             return self.wide_binop(k, l, r, ty);
         }
         let (mut a, mut b) = (self.conv(l, ty)?, self.conv(r, ty)?);
@@ -1765,64 +1763,6 @@ impl Tu {
         let res = rvx(self.bin_with(op, vt, x, a, b), ty);
         Ok(self.in_width(res, width))
     }
-    /// What has effects is evaluated ahead of the statements that the rest of the expression may need.
-    #[inline(always)]
-    pub(crate) fn hold(&mut self, n: u32) -> u32 {
-        if self.nd(n).fl & F_SIDE == 0 {
-            return u32::MAX;
-        }
-        self.ir.stmts.add(Stmt {
-            op: S_NOP,
-            x: 0,
-            pad: 0,
-            a: 0,
-            b: 0,
-            c: 0,
-        })
-    }
-    #[inline(always)]
-    pub(crate) fn release(&mut self, slot: u32, n: u32) -> u32 {
-        if slot == u32::MAX {
-            return n;
-        }
-        if slot + 1 == self.ir.stmts.n() {
-            self.ir.stmts.pop();
-            return n;
-        }
-        self.release_slow(slot, n)
-    }
-    #[cold]
-    pub(crate) fn release_slow(&mut self, slot: u32, n: u32) -> u32 {
-        let t = self.temp(self.nd(n).ty);
-        let s = self.set_var(t, n);
-        // The scope of the expression has to start ahead of the slot.
-        let at = self.f.expr_marker;
-        if at > slot {
-            let marker = self.ir.stmts[at];
-            self.ir.stmts.push(marker);
-            let n = self.ir.stmts.n();
-            self.ir.stmts.slice_mut(slot, n).rotate_right(1);
-            self.f.expr_marker = slot;
-            self.ir.stmts[slot + 1] = Stmt {
-                op: S_EVAL,
-                x: 0,
-                pad: self.f.weight as u16,
-                a: s,
-                b: 0,
-                c: 0,
-            };
-        } else {
-            self.ir.stmts[slot] = Stmt {
-                op: S_EVAL,
-                x: 0,
-                pad: self.f.weight as u16,
-                a: s,
-                b: 0,
-                c: 0,
-            };
-        }
-        self.var_node(t)
-    }
     extern "C" fn binary(&mut self, mut l: Ex, min: u8) -> Res<Ex> {
         const MOST_IN_ONE_TREE: u32 = 1024;
         let mut operands = 0;
@@ -1837,14 +1777,15 @@ impl Tu {
                 l = self.logical(l, k == OROR, p)?;
                 continue;
             }
+            let written = l;
             l = self.rv(l)?;
-            let slot = self.hold(l.n);
+            let end = self.now();
             let mut r = self.unary()?;
             if prec(self.tok.k()) > p {
                 r = self.binary(r, p + 1)?;
             }
             r = self.rv(r)?;
-            l.n = self.release(slot, l.n);
+            self.order_operands(k, written, [&mut l, &mut r], end);
             l = self.binop(k, l, r)?;
             operands += 1;
             if operands % MOST_IN_ONE_TREE == 0 && l.k == E_RV && !self.is_outside_of_code() {
@@ -1871,7 +1812,7 @@ impl Tu {
         };
         if l.k == E_RV && self.is_const(l.n) {
             let decided = (self.nd(l.n).imm() != 0) == is_or;
-            let mark = self.mark();
+            let (mark, end) = (self.mark(), self.now());
             let r = self.operand_above(p)?;
             if r.k != E_COND && self.is_vector(r.ty) {
                 return self.logical_with_vector(l, 0, is_or, r);
@@ -1886,7 +1827,8 @@ impl Tu {
             return Ok(if r.k == E_COND {
                 Ex { bfw: 0, ..r }
             } else {
-                rvx(self.conv(r, T_BOOL)?, T_INT)
+                let n = self.conv(r, T_BOOL)?;
+                rvx(self.beside_constant(n, end), T_INT)
             });
         }
         let (out, skip) = (self.label(), self.ir.stmts.n());
@@ -2019,7 +1961,7 @@ impl Tu {
         Ok((a, slot))
     }
     #[inline(never)]
-    extern "C" fn ternary(&mut self, c: Ex) -> Res<Ex> {
+    extern "C" fn ternary(&mut self, c: Ex, has_acted: bool) -> Res<Ex> {
         let mut c = c;
         let mut first = None;
         if c.k != E_COND && self.is_vector(c.ty) {
@@ -2050,7 +1992,10 @@ impl Tu {
                     self.drop_operand(mark, self.is_const(b.n));
                 }
                 let (ty, width) = self.cond_type_and_width(a, b)?;
-                let e = self.cast(if yes { a } else { b }, ty)?;
+                let mut e = self.cast(if yes { a } else { b }, ty)?;
+                if has_acted {
+                    e = self.as_if_chosen(e);
+                }
                 return Ok(self.in_width(e, width));
             }
         }
@@ -2060,6 +2005,7 @@ impl Tu {
         let start = self.ir.stmts.n();
         let (other, end) = (self.label(), self.label());
         self.jump_if(c, false, other)?;
+        let is_first_tested = first.is_some();
         let mut a = first.map_or_else(|| self.arm(|it| it.expr()), Ok)?;
         let mut slot = self.end_of_first_arm(end);
         self.place(other);
@@ -2092,7 +2038,7 @@ impl Tu {
             let s = self.set_parts(parts, b, ty)?;
             self.eval(s);
             result = pair(self.var_node(parts[0]), self.var_node(parts[1]), ty);
-        } else if mt == AGG && self.t(ty).size <= 32 {
+        } else if mt == AGG && self.t(ty).size <= MOST_BYTES_COPIED_BY_CHOICE {
             let (t, size) = (self.temp_agg(ty), self.t(ty).size);
             let to = self.laddr(t, 0);
             first = self.copy(to, a.n, size);
@@ -2118,7 +2064,9 @@ impl Tu {
                 && !self.may_raise_exception(x)
                 && !self.may_raise_exception(y)
             {
+                let acts = self.f.acts;
                 self.drop_code_since(mark);
+                self.f.acts = acts;
                 if !had_scope {
                     self.f.expr_scope = 0;
                 }
@@ -2132,6 +2080,11 @@ impl Tu {
             let n = self.var_node(t);
             self.short_lived(t, had_calls);
             self.f.choice = [t, slot, self.ir.stmts.n() + 1];
+            if is_first_tested {
+                self.choices.clear();
+            } else if self.t(self.f.ret).mt < I32 {
+                self.choices.push(t);
+            }
             result = if mt == AGG {
                 Ex {
                     fl: X_NO_LVALUE,
@@ -2157,13 +2110,14 @@ impl Tu {
     }
     #[inline(always)]
     pub(crate) fn conditional(&mut self) -> Res<Ex> {
+        let acts = self.f.acts;
         let mut e = self.unary()?;
         if prec(self.tok.k()) != 0 {
             e = self.binary(e, 1)?;
         }
         if self.tok.k() == QUEST {
             self.next()?;
-            return self.ternary(e);
+            return self.ternary(e, acts != self.f.acts);
         }
         Ok(e)
     }
@@ -2176,6 +2130,7 @@ impl Tu {
         })
     }
     pub(crate) extern "C" fn assignment(&mut self) -> Res<Ex> {
+        let start = self.now();
         let l = self.conditional()?;
         let k = self.tok.k();
         if k < ASSIGN || k > OREQ {
@@ -2183,14 +2138,19 @@ impl Tu {
         }
         let mut l = self.to_be_modified(l)?;
         self.next()?;
-        let slot = if l.k == E_MEM {
-            self.hold(l.n)
-        } else {
-            u32::MAX
-        };
+        let (end, goal) = (self.now(), self.goal(k, l, start));
+        let goal = core::mem::replace(&mut self.f.goal, goal);
         let r = self.assignment()?;
-        let r = self.rv(r)?;
-        l.n = self.release(slot, l.n);
+        let mut r = self.rv(r)?;
+        self.f.goal = goal;
+        let value = self.nd(r.n);
+        let shows = match l.k {
+            E_MEM => start != self.now() || (self.nd(l.n).fl | value.fl) & F_SIDE != 0,
+            _ => l.k == E_VAR && k != ASSIGN && value.fl & F_SIDE != 0,
+        };
+        if shows && (value.op != CONST || end != self.now()) {
+            self.order_assignment(k, &mut l, &mut r, [start, end]);
+        }
         if k == ASSIGN {
             return self.assign(l, r);
         }
@@ -2293,14 +2253,23 @@ impl Tu {
             ..memx(self.comma(c, again), l.ty)
         })
     }
+    fn with_effects_behind_it(&mut self, e: Ex) -> Ex {
+        match e.k == E_RV && self.nd(e.n).fl & F_SIDE != 0 {
+            true => Ex {
+                n: self.stash(e.n),
+                ..e
+            },
+            false => e,
+        }
+    }
     /// `l op= r`, or with `post` the same that yields the old value.
     pub(crate) extern "C" fn assign_op(&mut self, l: Ex, k: u8, mut r: Ex, post: bool) -> Res<Ex> {
         let ty = l.ty & !3;
         // What `r` does comes first, which an operation of the processor sees to by itself.
         let is_plain = |it: &Type| it.mt <= F64 && it.kind <= KPTR;
         let traps = self.f.features & TRAPS != 0;
-        if r.k == E_RV && self.nd(r.n).fl & F_SIDE != 0 && (traps || !is_plain(self.t(ty))) {
-            r.n = self.stash(r.n);
+        if traps || !is_plain(self.t(ty)) || !is_plain(self.t(r.ty)) || l.ty & Q_VOL != 0 {
+            r = self.with_effects_behind_it(r);
         }
         if l.k == E_VAR && !(post && self.kind(ty) >= KVECTOR) {
             let old = self.rv(l)?;
@@ -2380,6 +2349,7 @@ impl Tu {
             || traps
             || t.kind.max(self.kind(r.ty)) >= KSOFT
         {
+            r = self.with_effects_behind_it(r);
             let a = Ex {
                 n: self.stash(l.n),
                 ..l
@@ -2396,6 +2366,7 @@ impl Tu {
             }
             return Ok(new);
         }
+        r = self.with_effects_behind_it(r);
         let (first, again) = self.twice(l.n);
         let mut old = self.rv(Ex { n: again, ..l })?;
         let mut kept = old;
@@ -2731,6 +2702,9 @@ impl Tu {
         }
         if e.k == E_PAIR {
             let c = rvx(self.iconst(I32, if k == MINUS { 0 } else { -1 }), T_INT);
+            if k == MINUS && e.fl & X_BITFIELD == 0 {
+                return self.binop(MINUS, c, e);
+            }
             let whole = self.wide_binop(if k == MINUS { MINUS } else { CARET }, c, e, e.ty)?;
             return Ok(self.as_wide_as(whole, e));
         }
@@ -3268,11 +3242,11 @@ impl Tu {
                 LB if e.k != E_COND && self.is_vector(e.ty) => e = self.subscript_of_vector(e)?,
                 LB => {
                     e = self.rv(e)?;
-                    let slot = self.hold(e.n);
+                    let end = self.now();
                     self.next()?;
                     let i = self.expr()?;
-                    let i = self.rv(i)?;
-                    e.n = self.release(slot, e.n);
+                    let mut i = self.rv(i)?;
+                    self.order_operands(LB, e, [&mut e, &mut i], end);
                     self.expect(RB)?;
                     e = if self.kind(e.ty) == KPTR {
                         self.ptr_add(e, i, ADD)?
@@ -3314,25 +3288,28 @@ impl Tu {
     }
     /// An address from which each of the `parts` can be read whole, for any number of uses.
     pub(crate) extern "C" fn whole_pieces(&mut self, e: Ex, abi: u8) -> u32 {
+        let (address, copy) = self.whole_pieces_to_be(e, abi);
+        copy.into_iter().for_each(|it| self.eval(it));
+        address
+    }
+    fn at_hand(&mut self, n: u32) -> u32 {
+        if self.is_simple(n) { n } else { self.stash(n) }
+    }
+    /// And what has yet to put them there.
+    fn whole_pieces_to_be(&mut self, e: Ex, abi: u8) -> (u32, Option<u32>) {
         if abi >= ABI_HALVES {
             let (from, room) = (self.stash(e.n), self.room_for_halves());
             let spread = self.laddr(room, 0);
             self.move_halves(abi, (spread, 4), (from, 2));
-            return spread;
+            return (spread, None);
         }
-        let size = self.t(e.ty).size;
+        let (size, from) = (self.t(e.ty).size, self.at_hand(e.n));
         if matches!(size % 8, 0 | 1 | 2 | 4) {
-            return if self.is_simple(e.n) {
-                e.n
-            } else {
-                self.stash(e.n)
-            };
+            return (from, None);
         }
         let v = self.temp_agg(e.ty);
         let a = self.laddr(v, 0);
-        let c = self.copy(a, e.n, size);
-        self.eval(c);
-        a
+        (a, Some(self.copy(a, from, size)))
     }
     #[inline(never)]
     extern "C" fn pass_aggregate(&mut self, mut a: Ex, ty: Ty, places: &mut Places) -> Res {
@@ -3351,7 +3328,8 @@ impl Tu {
                     .extend(&[a.n, A_STACK | at, a.aux, A_STACK | (at + 8)]);
             }
             Passed::InRegisters(abi) => {
-                let addr = self.whole_pieces(a, abi);
+                let (addr, copy) = self.whole_pieces_to_be(a, abi);
+                self.copies_of_arguments.extend(copy.as_slice());
                 for part in parts(abi) {
                     let n = self.piece(addr, part, size);
                     self.args.extend(&[n, places.scalar(part.1)]);
@@ -3372,8 +3350,9 @@ impl Tu {
                     || !self.nd(copy).b.is_multiple_of(16)
                 {
                     copy = self.address_of_temp(a.ty);
-                    let c = self.copy(copy, a.n, size);
-                    self.eval(c);
+                    let from = self.at_hand(a.n);
+                    let c = self.copy(copy, from, size);
+                    self.copies_of_arguments.push(c);
                 }
                 let room = &mut self.ir.vars[self.ir.nodes[copy].a];
                 room.align = room.align.max(16);
@@ -3392,6 +3371,7 @@ impl Tu {
         }
     }
     pub(crate) extern "C" fn call(&mut self, callee: Ex) -> Res<Ex> {
+        let begins_statement = core::mem::take(&mut self.f.at_statement);
         let mut f = self.rv(callee)?;
         let fty = self.t(f.ty).base;
         if self.kind(f.ty) != KPTR || self.kind(fty) != KFUNC {
@@ -3405,13 +3385,15 @@ impl Tu {
         let must_be_left_by = !self.last_parentheses.is_empty() && self.begins_last_call();
         if (self.g.tuning.inline_always != 0 || self.g.has_always_inline)
             && !must_be_left_by
-            && ft.fl == 0
+            && (ft.fl == 0 || (ft.fl == TF_OLD && self.peek()?.k() == RP))
             && !(callee.k == E_MEM && self.idents[callee.aux].special >= crate::builtin::LIBC0)
         {
             if let Some(t) = self.inline_candidate(f)? {
                 if t.f.nparams == ft.n + (self.t(ft.base).mt == AGG) as u32 && self.fits(&t, fty) {
                     return self.inline_call(&t, fty);
                 }
+            } else if self.g.has_always_inline && callee.k == E_MEM {
+                self.note_if_yet_to_be_defined(callee);
             }
         }
         if ft.fl & TF_VARIADIC != 0
@@ -3453,17 +3435,16 @@ impl Tu {
         if self.t(f.ty).fl & TF_BLOCK != 0 {
             target = self.pass_block(target, &mut places);
         }
-        let mut held = Held {
-            slot: self.ir.stmts.n(),
-            count: (self.hold(target) != u32::MAX) as u32,
-            first: self.args.n(),
-        };
+        let (start, mut effects) = (self.now(), self.nd(target).fl & F_SIDE);
+        let goal = core::mem::take(&mut self.f.goal);
+        let bases = [self.args.n(), self.turns.n(), self.copies_of_arguments.n()];
         self.next()?;
         let (mut i, mut dropped) = (0, ft.len);
         while self.tok.k() != RP {
             if ft.fl & TF_VARIADIC != 0 && self.unpack_arguments()? {
                 continue;
             }
+            let begin = self.now();
             let is_dropped = dropped & 1 != 0;
             dropped >>= 1;
             if is_dropped {
@@ -3491,6 +3472,9 @@ impl Tu {
                 (a, pty, mt) = (self.cast(a, pty)?, T_U128, AGG);
             }
             let mut n = 0;
+            if mt > V128 {
+                a = self.large_argument(a, goal);
+            }
             if mt < AGG {
                 n = self.conv(a, pty)?
             } else {
@@ -3507,6 +3491,8 @@ impl Tu {
                     && let Some(e) = self.libc_call_with_complex(callee, a, ret)?
                 {
                     self.args.truncate(base);
+                    self.turns.truncate(bases[1]);
+                    self.f.goal = goal;
                     self.expect(RP)?;
                     return Ok(e);
                 }
@@ -3532,14 +3518,13 @@ impl Tu {
             } else {
                 self.following(convention, |it| it.pass_aggregate(a, pty, &mut places))?;
             }
-            if held.count != 0 && held.slot + held.count != self.ir.stmts.n() {
-                target = self.release_arguments(&mut held, first, target);
-            }
-            if held.count == 0 {
-                (held.slot, held.first) = (self.ir.stmts.n(), first);
-            }
+            let kind = match mt {
+                AGG => Argument::Part,
+                _ => Argument::Value,
+            };
             for at in (first..self.args.n()).step_by(2) {
-                held.count += (self.hold(self.args[at]) != u32::MAX) as u32;
+                effects |= self.nd(self.args[at]).fl & F_SIDE;
+                self.turns.push(self.turn_since(begin, kind));
             }
             i += 1;
             if self.tok.k() != lex::COMMA {
@@ -3550,11 +3535,16 @@ impl Tu {
                 return self.err("expression expected");
             }
         }
-        if held.slot + held.count == self.ir.stmts.n() {
-            self.ir.stmts.truncate(held.slot);
-        } else if held.count != 0 {
-            target = self.release_arguments(&mut held, self.args.n(), target);
+        let mut begins = self.ir.stmts.n();
+        if start != self.now()
+            || effects != 0
+            || self.copies_of_arguments.n() != bases[2]
+            || self.has_effects_on_the_way(goal)
+        {
+            [target, begins] = self.order_call((target, start), bases, goal);
         }
+        self.turns.truncate(bases[1]);
+        self.f.goal = goal;
         if i < ft.n && ft.fl & TF_OLD == 0 {
             return self.err("too few arguments");
         }
@@ -3577,8 +3567,10 @@ impl Tu {
             && rmt != AGG
             && !must_be_left_by
         {
-            if let Some(e) = self.libc_call(callee, base, rmt)? {
+            let is_unused = begins_statement && self.tok.k() == SEMI;
+            if let Some(e) = self.libc_call(callee, base, rmt, is_unused)? {
                 self.args.truncate(base);
+                self.note_value_of_call(e, begins);
                 return Ok(if e.ty == T_VOID { e } else { rvx(e.n, ret) });
             }
         }
@@ -3674,6 +3666,10 @@ impl Tu {
         let returns_alike = convention == self.convention_of_function()
             && ((features ^ self.f.features) & (AVX | AVX512F) == 0
                 || !matches!(self.t(ret).size, 32 | 64));
+        if rmt < I32 && stack_pointer == 0 && returns_alike {
+            self.ir.nodes[e.n].c = self.kind_of_narrow_result(ret);
+        }
+        self.note_value_of_call(e, begins);
         self.f.last_call = LastCall {
             node: call * (stack_pointer == 0 && returns_alike) as u32,
             aligns_stack: stack_pointer != 0,
@@ -3683,31 +3679,6 @@ impl Tu {
             lends_copies: places.lends_copies,
         };
         Ok(e)
-    }
-    /// Returns the function.
-    #[cold]
-    fn release_arguments(&mut self, held: &mut Held, end: u32, mut target: u32) -> u32 {
-        let mut slot = held.slot;
-        let mut release = |it: &mut Tu, n: u32| {
-            if it.nd(n).fl & F_SIDE == 0 {
-                return n;
-            }
-            let n = it.release_slow(slot, n);
-            slot += 1 + (it.f.expr_marker == slot) as u32;
-            n
-        };
-        target = release(self, target);
-        for at in (held.first..end).step_by(2) {
-            let d = *self.nd(self.args[at]);
-            self.args[at] = if d.op == OPAQUE {
-                let address = release(self, d.a);
-                self.mk2(OPAQUE, I64, 0, 0, address, d.b, 0)
-            } else {
-                release(self, self.args[at])
-            };
-        }
-        held.count = 0;
-        target
     }
     /// Other compilers go by the caller, and are saved by inlining where that is wrong.
     #[inline(always)]
@@ -3749,6 +3720,16 @@ impl Tu {
         let l = &self.g.link;
         let body = Some(l.syms[l.aliased(g)].body).filter(|&it| it != 0)?;
         Some(self.features_of(&self.g.bodies[body]))
+    }
+    fn note_if_yet_to_be_defined(&mut self, callee: Ex) {
+        let s = self.syms[self.lookup(callee.aux)];
+        if s.kind == SY_GLOBAL
+            && s.fl & SF_ALWAYS_INLINE != 0
+            && self.g.link.syms[s.v].body == 0
+            && !self.g.link.defines(s.v)
+        {
+            self.assume(s.v, Assumed::CanBeCalled);
+        }
     }
     #[cold]
     fn is_left_to_builtin(&mut self, id: u32) -> bool {
@@ -3839,6 +3820,7 @@ impl Tu {
             target = d.a;
         }
         self.note_call();
+        self.note_action();
         self.mk(
             CALL,
             ty,
@@ -3876,8 +3858,10 @@ impl Tu {
     }
     /// A basic one.
     pub(crate) fn const_with_type(&mut self) -> Res<(i128, Ty)> {
+        let mark = self.mark();
         let e = self.without_strictness(Self::conditional)?;
         let e = self.rv(e)?;
+        self.drop_code_since(mark);
         if !self.is_const(e.n) || (e.k == E_PAIR && !self.is_const(e.aux)) {
             return self.err("constant expression required");
         } else if !self.is_int(e.ty) {

@@ -1059,8 +1059,8 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
               ],
               [
                 `typedef float f8 __attribute__((vector_size(32))); f8 (*call)(f8, void *);
-                static inline __attribute__((always_inline)) f8 g(f8 a, int n) { char room[n]; return call(a, room); }
-                __attribute__((target("avx2"))) void f(f8 *a) { *a = g(*a, 3); }`,
+                static inline __attribute__((always_inline)) f8 g(f8 a) { here: return call(a, &&here); }
+                __attribute__((target("avx2"))) void f(f8 *a) { *a = g(*a); }`,
                 "unsupported: a function that hands on wide vectors for its caller cannot be inlined",
               ],
             ]),
@@ -2772,6 +2772,15 @@ test.skipIf(!isSupported || isDebug || isASAN)("there may be any number of threa
   const names = Array.from({ length: 70_000 }, (_, i) => "v" + i);
   const source = `_Thread_local char ${names.map(name => name + "=1")};
     int main(void) { int all = 0; ${names.map(name => `all += ${name};`).join("")} return all != ${names.length}; }`;
+  expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!isSupported)("jumps to one label share their cleanups", async () => {
+  const each = (_: unknown, i: number) => `int a${i} __attribute__((cleanup(add))) = 1; if (c == ${i}) goto out;`;
+  const source = `static int sum;
+    static void add(int *p) { sum += *p; }
+    static void f(int c) { { ${Array.from({ length: 3000 }, each).join("")} } out:; }
+    int main(void) { f(0); f(99); f(-1); return sum != 1 + 100 + 3000; }`;
   expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
 });
 

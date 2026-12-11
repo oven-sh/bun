@@ -8,11 +8,13 @@ use crate::lex::*;
 use crate::link::*;
 use crate::pack::Pack;
 use crate::pp::{At, S_EXCEPT, S_FINALLY, S_LEAVE, S_TRY};
+use crate::program::Variables;
 use crate::target::Arch;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
 use bun_sort::SortByNumber;
+use std::collections::BTreeSet;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct FnState {
@@ -28,6 +30,12 @@ pub(crate) struct FnState {
     pub(crate) passes_vectors_its_own_way: bool,
     pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
+    /// How often `note_action` has been called.
+    pub(crate) acts: u32,
+    pub(crate) value_of_call: sequence::ValueOfCall,
+    pub(crate) goal: sequence::Goal,
+    /// Of a template: as a callee has left it.
+    pub(crate) hands_on_narrow_result: bool,
     pub(crate) wants_constant: bool,
     pub(crate) last_call: LastCall,
     pub(crate) flags: u32,
@@ -102,6 +110,8 @@ pub(crate) struct Mark {
     expr_scope: u32,
     expr_marker: u32,
     pub(crate) folds: u32,
+    acts: u32,
+    value_of_call: sequence::ValueOfCall,
     changes_by_asm: u32,
     vars: u32,
     bytes_of_objects: i64,
@@ -238,6 +248,8 @@ pub(crate) struct Reading {
     levels_left: u32,
     pragmas: (u32, Vec<[u32; 2]>, [Section; 2], Vec<(usize, u32, Section)>),
     is_type_of_member: bool,
+    qualifiers_in_brackets: u32,
+    choices: Vec<u32>,
     was_expanded: bool,
     counts: (u32, u32, u32, u32, u32, u32, u16),
     bytes: (u8, u8, u8),
@@ -261,6 +273,8 @@ impl Tu {
             expr_scope: self.f.expr_scope,
             expr_marker: self.f.expr_marker,
             folds: self.f.folds,
+            acts: self.f.acts,
+            value_of_call: self.f.value_of_call,
             changes_by_asm: self.asm.changes(),
             vars: self.ir.vars.n(),
             bytes_of_objects: self.f.bytes_of_objects,
@@ -278,7 +292,7 @@ impl Tu {
         self.truncate_statements(m.stmts);
         (self.f.scope, self.f.expr_scope, self.f.expr_marker) =
             (m.scope, m.expr_scope, m.expr_marker);
-        self.f.folds = m.folds;
+        (self.f.folds, self.f.acts, self.f.value_of_call) = (m.folds, m.acts, m.value_of_call);
         self.asm.take_back(m.changes_by_asm);
     }
     pub(crate) fn has_effects_since(&self, m: Mark) -> bool {
@@ -287,7 +301,12 @@ impl Tu {
     }
     fn truncate_statements(&mut self, n: u32) {
         self.ir.stmts.truncate(n);
-        if let Some(last) = self.ir.last_but_for_scopes()
+        self.restore_label_ahead_of(n);
+    }
+    /// The jump that has followed it no longer does.
+    pub(crate) fn restore_label_ahead_of(&mut self, at: u32) {
+        let mut ahead = self.ir.stmts.slice_mut(0, at).iter_mut();
+        if let Some(last) = ahead.rfind(|it| it.op != S_SCOPE)
             && (last.op, last.x) == (S_NOP, WAS_LABEL)
         {
             (last.op, last.x) = (S_LABEL, 0);
@@ -475,6 +494,7 @@ impl Tu {
         Ok(())
     }
     fn unwind_between(&mut self, depth: u32, from: u32) -> Res {
+        self.check_sizes()?;
         for i in (depth..from).rev() {
             let u = self.unwind[i];
             if let Some([function, argument]) = u.types {
@@ -501,14 +521,14 @@ impl Tu {
         let frame = self.mk(FRAMEADDR, I64, 0x10, how, 0, 0, 0);
         self.args.extend(&[frame, A_GPR | 1]);
     }
-    fn variable_with_stack_pointer(&mut self) -> u32 {
+    pub(crate) fn variable_with_stack_pointer(&mut self) -> u32 {
         let v = self.new_var(I64, 8, 8);
         let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);
         let n = self.set_var(v, n);
         self.eval(n);
         v
     }
-    fn restore_stack_pointer(&mut self, v: u32) -> u32 {
+    pub(crate) fn restore_stack_pointer(&mut self, v: u32) -> u32 {
         let v = self.var_node(v);
         self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, v, 0, 0)
     }
@@ -547,9 +567,10 @@ impl Tu {
                 types = Some([self.ptr_to(d.ty), address.ty]);
             }
             self.gaddr(g, 0)
-        } else if self.name(name) == b"__builtin_free" {
-            let g = self.g.link.global(b"free", true);
-            self.gaddr(g, 0)
+        } else if self.name(name).starts_with(b"__builtin_")
+            && let Some(function) = self.library_function(name)
+        {
+            function.n
         } else {
             return self.err("cleanup takes a function");
         };
@@ -575,34 +596,38 @@ impl Tu {
     #[cold]
     fn leave_block(&mut self, depth: u32) -> Res {
         self.unwind_to(depth)?;
-        let mut skip = 0;
+        let mut leaving = Vec::new();
         for i in 0..self.gotos.n() {
             let [entry, from, at] = self.gotos[i];
             if at <= depth || at > self.unwind.n() || from == 0 {
-                continue;
-            }
-            if self.labels[entry].depth != u32::MAX {
+            } else if self.labels[entry].depth != u32::MAX {
                 self.ir.alias[from] = self.labels[entry].label;
                 self.gotos[i][1] = 0;
-                continue;
-            }
-            if skip == 0 {
-                skip = self.label();
-                self.jmp(skip);
-            }
-            self.place(from);
-            self.unwind_between(depth, at)?;
-            let to = if depth > self.f.unwind_base {
-                self.label()
             } else {
-                self.labels[entry].label
-            };
-            self.jmp(to);
-            self.gotos[i] = [
-                entry,
-                if depth > self.f.unwind_base { to } else { 0 },
-                depth,
-            ];
+                leaving.push([entry, !at, i]);
+            }
+        }
+        leaving.sort_by_number(|it| (it[0] as u64) << 32 | it[1] as u64);
+        let skip = if leaving.is_empty() { 0 } else { self.label() };
+        if skip != 0 {
+            self.jmp(skip);
+        }
+        // Those with the same goal share what is left to do.
+        for same in leaving.chunk_by(|a, b| a[0] == b[0]) {
+            let until = same[1..].iter().map(|it| !it[1]).chain([depth]);
+            for (&[_, at, i], until) in same.iter().zip(until) {
+                let from = core::mem::take(&mut self.gotos[i][1]);
+                self.place(from);
+                self.unwind_between(until, !at)?;
+            }
+            let [entry, _, i] = same[0];
+            if depth > self.f.unwind_base {
+                let to = self.label();
+                self.jmp(to);
+                self.gotos[i] = [entry, to, depth];
+            } else {
+                self.jmp(self.labels[entry].label);
+            }
         }
         self.place(skip);
         self.unwind.truncate(depth);
@@ -636,7 +661,12 @@ impl Tu {
                     self.open_scope(false);
                     scoped = true;
                 }
-                if k == LB || k == K_ATTRIBUTE {
+                if k == LB && value {
+                    let at = self.attributes_of_statement()?;
+                    if at.fl & A_MUSTTAIL != 0 || self.begins_declaration()? {
+                        self.item_with(&at)?;
+                    }
+                } else if k == LB || k == K_ATTRIBUTE {
                     self.labelled()?;
                 } else {
                     self.local_declaration(&Attr::default())?;
@@ -768,12 +798,16 @@ impl Tu {
             return self.err("statements outside of a function");
         }
         self.expr_scope();
+        if self.builtins_being_read == 0 {
+            self.note_action();
+        }
         let (scope, marker, calls) = (self.f.expr_scope, self.f.expr_marker, self.f.expr_calls);
         (self.f.expr_scope, self.f.short) = (0, 0);
         self.f.expr_calls = false;
         self.f.nested += 1;
-        let vars = self.ir.vars.n();
+        let (vars, goal) = (self.ir.vars.n(), core::mem::take(&mut self.f.goal));
         let e = self.block(true)?;
+        (self.f.goal, self.f.value_of_call) = (goal, Default::default());
         let mut ty = e.map_or(T_VOID, |it| it.ty);
         while let t @ Type {
             kind: KPTR | KARRAY | KVLA | KFUNC,
@@ -1025,6 +1059,8 @@ impl Tu {
         let (mut a, mut more, mut handed_on) = (0, [0; 3], 0);
         let is_value = t.mt < AGG && self.f.ret_ptr == 0;
         if self.tok.k() != SEMI {
+            let start = self.ir.stmts.n();
+            self.choices.clear();
             let e = self.expr()?;
             self.pass_vectors_as_with(self.f.features);
             let last = self.f.last_call;
@@ -1038,7 +1074,10 @@ impl Tu {
             } else if is_value && handed_on != 0 && !self.f.template {
                 a = handed_on;
             } else if is_value {
-                a = self.conv(e, ret)?;
+                a = match t.mt < I32 && self.is_int(ret) {
+                    true => self.narrow_result(e, start)?,
+                    false => self.conv(e, ret)?,
+                };
                 if t.kind >= KVECTOR && !self.f.template {
                     let mt = self.following(convention, |it| it.type_in_calls(ret));
                     a = self.same_bits(a, mt);
@@ -1131,6 +1170,66 @@ impl Tu {
         self.ir.stmts[at].c = handed_on;
         self.end_expr();
         self.expect(SEMI)
+    }
+    pub(crate) fn kind_of_narrow_result(&self, ty: Ty) -> u32 {
+        match self.kind(ty) {
+            KBOOL => OF_RESULT_THAT_IS_BOOL,
+            _ => OF_RESULT,
+        }
+    }
+    /// The call, if that leaves it as it is to be returned.
+    fn handed_on_by(&mut self, n: u32) -> Option<u32> {
+        let (d, ret) = (*self.nd(n), self.f.ret);
+        let is_alike = (d.op, d.x, d.c) == (EXT, self.t(ret).mt, self.kind_of_narrow_result(ret));
+        self.f.hands_on_narrow_result |= is_alike;
+        is_alike.then_some(d.a)
+    }
+    /// Each way to it converts its own value, so that calls can be the last thing to do. It has been read from the statement `start` on.
+    #[inline(never)]
+    fn narrow_result(&mut self, e: Ex, start: u32) -> Res<u32> {
+        let ret = self.f.ret;
+        if e.k == E_COND
+            && self.kind(ret) == KBOOL
+            && let Some(call) = self.handed_on_by(e.n)
+        {
+            let (t, end) = (self.temp(I32), self.label());
+            let s = self.set_var(t, call);
+            self.eval(s);
+            for (label, value) in [(e.aux, 1), (e.ty, 0)].into_iter().filter(|it| it.0 != 0) {
+                self.jmp(end);
+                self.place(label);
+                let value = self.iconst(I32, value);
+                let s = self.set_var(t, value);
+                self.eval(s);
+            }
+            self.place(end);
+            return Ok(self.var_node(t));
+        }
+        let is_choice = |tu: &Tu, d: &Node| {
+            (d.op, d.ty) == (VAR, I32) && tu.choices.binary_search(&d.a).is_ok()
+        };
+        if e.k != E_RV || !self.is_int(e.ty) {
+            return self.conv(e, ret);
+        } else if !is_choice(self, self.nd(e.n)) {
+            return self.handed_on_by(e.n).map_or_else(|| self.conv(e, ret), Ok);
+        }
+        let mut returned = BTreeSet::from([self.nd(e.n).a]);
+        for i in (start..self.ir.stmts.n()).rev() {
+            let s = self.ir.stmts[i];
+            let d = *self.nd(s.a * (s.op == S_EVAL) as u32);
+            if d.op != SETVAR || !returned.contains(&d.a) {
+                continue;
+            } else if is_choice(self, self.nd(d.b)) {
+                returned.insert(self.nd(d.b).a);
+                continue;
+            }
+            let value = match self.handed_on_by(d.b) {
+                Some(call) => call,
+                None => self.conv(rvx(d.b, T_INT), ret)?,
+            };
+            self.ir.stmts[i].a = self.set_var(d.a, value);
+        }
+        Ok(e.n)
     }
     /// What is returned has been read.
     #[cold]
@@ -1342,7 +1441,10 @@ impl Tu {
         if l.depth == u32::MAX {
             self.labels[e].array = l.array.min(self.ir.vars.n());
         } else if l.array != 0 {
-            let mut all = self.unwind.all().iter();
+            let mut all = self
+                .unwind
+                .slice(self.f.unwind_base, self.unwind.n())
+                .iter();
             if !all.any(|it| (it.func, it.what) == (0, l.array)) {
                 return self.err(JUMPS_TO_ARRAY);
             }
@@ -1379,14 +1481,19 @@ impl Tu {
     }
     fn labelled(&mut self) -> Res {
         let at = self.attributes_of_statement()?;
+        self.item_with(&at)
+    }
+    fn begins_declaration(&mut self) -> Res<bool> {
         while self.eat(K_EXTENSION)? {}
-        if self.tok.k() == RC {
+        Ok(self.starts_type(self.tok) && !(self.tok.k() == IDENT && self.peek()?.k() == COLON))
+    }
+    fn item_with(&mut self, at: &Attr) -> Res {
+        if self.begins_declaration()? {
+            return self.local_declaration(at);
+        } else if self.tok.k() == RC {
             return Ok(());
         }
-        if self.starts_type(self.tok) && !(self.tok.k() == IDENT && self.peek()?.k() == COLON) {
-            return self.local_declaration(&at);
-        }
-        self.statement_with(&at)
+        self.statement_with(at)
     }
     fn choice_or_loop(&mut self) -> Res {
         match self.tok.k() {
@@ -1591,7 +1698,8 @@ impl Tu {
                     && matches!(
                         self.name(self.tok.v()),
                         b"memcpy" | b"memmove" | b"__builtin_memcpy" | b"__builtin_memmove"
-                    );
+                    )
+                    && self.peek()?.k() == LP;
                 let e = self.expr()?;
                 self.f.at_statement = false;
                 self.discard(e)?;
@@ -1860,6 +1968,20 @@ impl Tu {
         }
         if self.asm.changes() != changes_by_asm && !self.f.template {
             self.forget_unreachable_asm(changes_by_asm);
+        }
+        if self.g.options.places_shared_by != Variables::All {
+            let named = self.named.slice(self.named_base, self.named.n());
+            for (it, v) in self.ir.vars.all_mut().iter_mut().zip(0..).skip(1) {
+                if (it.fl & V_ADDR != 0 || it.mt == AGG)
+                    && (self.g.options.places_shared_by == Variables::None
+                        || named.binary_search(&v).is_err())
+                {
+                    it.scope = scope0;
+                }
+            }
+        }
+        if self.f.flags & (FN_TWICE | FN_TOO_DEEP) == FN_TWICE {
+            self.keep_places_for_calls_that_return_twice(scope0);
         }
         self.user_labels.clear();
         if self.f.flags & FN_LABELADDR != 0 {
@@ -2169,9 +2291,7 @@ impl Tu {
             self.g.bodies[body].hash_of_variables = self.hash_of_variables();
         }
         if !self.lacks_register_for_tail_calls() {
-            let (l, is_all_read) = (&mut self.g.link, self.g.lazy);
-            let mut is_own = |g| l.defines(g) || (!is_all_read && l.may_yet_define(g));
-            self.ir.find_tail_calls(&fir, &mut is_own);
+            self.find_tail_calls(&fir);
         }
         if self.g.tuning.counts && fir.may_be_continued_with_other_answers() {
             self.keep_all_variables(&fir);
@@ -2314,6 +2434,8 @@ impl Tu {
                 take(&mut self.sections_pushed),
             ),
             is_type_of_member: take(&mut self.is_type_of_member),
+            qualifiers_in_brackets: take(&mut self.qualifiers_in_brackets),
+            choices: take(&mut self.choices),
             was_expanded: replace(&mut self.was_expanded, b.was_expanded),
             counts: (
                 replace(&mut self.named_base, self.named.n()),
@@ -2351,6 +2473,7 @@ impl Tu {
             self.sections_pushed,
         ) = outer.pragmas;
         self.is_type_of_member = outer.is_type_of_member;
+        (self.qualifiers_in_brackets, self.choices) = (outer.qualifiers_in_brackets, outer.choices);
         self.was_expanded = outer.was_expanded;
         self.named.truncate(self.named_base);
         self.once.truncate(self.once_hidden[1]);

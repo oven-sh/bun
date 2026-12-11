@@ -38,6 +38,15 @@ pub(crate) fn frames_of(scopes: impl Iterator<Item = (u32, Begins)>) -> Vec<Fram
     all
 }
 
+#[derive(PartialEq)]
+pub(crate) enum Callee {
+    Own,
+    MayKeepArguments,
+    ReturnsFirstArgument,
+    ForgetsArguments,
+}
+type Describe<'a> = &'a mut dyn FnMut(&Ir, &Node) -> Callee;
+
 #[derive(Copy, Clone, Default)]
 struct Way {
     /// The variable into which a node points.
@@ -48,7 +57,7 @@ struct Way {
 
 impl Ir {
     /// By node. Operands lie ahead of what is done with them.
-    fn ways_to_variables(&self, frames: &[Frames]) -> Vec<Way> {
+    fn ways_to_variables(&self, frames: &[Frames], callee: Describe<'_>) -> Vec<Way> {
         let mut ways = vec![Way::default(); self.nodes.len()];
         for (n, d) in self.nodes.all().iter().enumerate() {
             let target = |n: u32| ways[n as usize].target;
@@ -62,6 +71,11 @@ impl Ir {
                 CALL if self.extra[d.b + 3] == ABI_MEM as u32 => {
                     (0, 2 - (d.x & CALL_DIRECT != 0) as u32)
                 }
+                CALL if d.x & CALL_DIRECT != 0 && d.c != 0 => match callee(self, d) {
+                    Callee::ReturnsFirstArgument => (target(self.extra[d.b + 4]), !0),
+                    Callee::ForgetsArguments => (0, !0),
+                    _ => (0, 0),
+                },
                 _ => (0, 0),
             };
             let (mut exposes, mut number) = (0, 0);
@@ -173,7 +187,7 @@ impl Ir {
         found
     }
     /// Not of libraries: after a crash in there, the frame tells who has called what.
-    pub(crate) fn find_tail_calls(&mut self, f: &FnIr, is_own: &mut dyn FnMut(u32) -> bool) {
+    pub(crate) fn find_tail_calls(&mut self, f: &FnIr, callee: Describe<'_>) {
         const OBSTACLES: u32 = FN_VARARG
             | FN_TWICE
             | FN_ALLOCA
@@ -190,11 +204,12 @@ impl Ir {
         let (mut found, room) = (self.last_calls(), f.incoming.min(MOST_WORTH_MOVING));
         found.retain(|&[_, call]| {
             let d = &self.nodes[call];
-            self.extra[d.b] <= room && (d.x & CALL_DIRECT == 0 || is_own(d.a))
+            self.extra[d.b] <= room && (d.x & CALL_DIRECT == 0 || callee(self, d) == Callee::Own)
         });
         if !found.is_empty() && self.vars.all().iter().any(|it| it.fl & V_ADDR != 0) {
             let frames = frames_of(self.scopes.all().iter().map(|it| (it.parent, it.begins)));
-            let (ways, mut scope, mut next) = (self.ways_to_variables(&frames), f.scope0, 0);
+            let ways = self.ways_to_variables(&frames, callee);
+            let (mut scope, mut next) = (f.scope0, 0);
             let exposed = self.exposed_behind(&ways, f);
             found.reverse();
             found.retain(|&[at, call]| {

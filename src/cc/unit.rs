@@ -5,7 +5,7 @@ use crate::program::{Diagnostic, Global, Res};
 use crate::target::{Convention, System};
 use crate::types::*;
 use crate::util::*;
-use crate::{asm, builtin, decl, features, init, sroa, stmt, vector};
+use crate::{asm, builtin, decl, features, init, sequence, sroa, stmt, vector};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SY_TYPEDEF: u8 = 1;
@@ -181,6 +181,14 @@ pub(crate) struct Tu {
     pub(crate) alignments: BTreeMap<[u32; 2], u32>,
     /// That are being read, so far: the body, the symbol for the linker and the alignment.
     pub(crate) alignments_in_bodies: Vec<[u32; 3]>,
+    /// Of the arguments of calls that are being read.
+    pub(crate) turns: UVec<sequence::Turn>,
+    pub(crate) copies_of_arguments: UVec<u32>,
+    /// To another one in the same unit.
+    pub(crate) definitions_that_yield: BTreeSet<u32>,
+    /// The variables for the values of `?:`, in a function that returns less than an `int`.
+    pub(crate) choices: Vec<u32>,
+    pub(crate) initialized: UVec<init::Piece>,
 
     pub(crate) ir: Ir,
     pub(crate) f: stmt::FnState,
@@ -342,6 +350,11 @@ impl Tu {
             depth: 0,
             alignments: BTreeMap::new(),
             alignments_in_bodies: Vec::new(),
+            turns: UVec::new(16),
+            copies_of_arguments: UVec::new(4),
+            definitions_that_yield: BTreeSet::new(),
+            choices: Vec::new(),
+            initialized: UVec::new(16),
             labels_behind_cleanups: Vec::new(),
             tentative: Vec::new(),
             qualifiers_in_brackets: 0,

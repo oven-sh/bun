@@ -134,19 +134,28 @@ pub(super) fn traits_of(name: &[u8], target: Target) -> Option<Traits> {
     Some(it)
 }
 
-impl Func {
-    /// Another library may have a function of the same name.
-    pub(super) fn check_types_of_call(&mut self, call: V, world: &World<'_>) {
-        let shape = world.traits_of(self.at(call)).shape;
-        let mut rest = shape >> 4;
-        let mut fits = shape & 15 == self.ty(call) as u32 && self.at(call).x & CALL_MULTI == 0;
-        for &[it, place, _] in self.arguments(call) {
-            if rest != AND_SO_ON {
-                fits &= rest & 15 == self.ty(it) as u32 && place < A_COPY;
-                rest >>= 4;
-            }
+/// Another library may have a function of the same name. The arguments come with their places.
+pub(super) fn has_shape(
+    shape: u32,
+    [result, manner]: [u8; 2],
+    arguments: &mut dyn Iterator<Item = (u8, u32)>,
+) -> bool {
+    let mut rest = shape >> 4;
+    let mut fits = shape & 15 == result as u32 && manner & CALL_MULTI == 0;
+    for (ty, place) in arguments {
+        if rest != AND_SO_ON {
+            fits &= rest & 15 == ty as u32 && place < A_COPY;
+            rest >>= 4;
         }
-        if shape != 0 && !(fits && matches!(rest, 0 | AND_SO_ON)) {
+    }
+    shape == 0 || (fits && matches!(rest, 0 | AND_SO_ON))
+}
+
+impl Func {
+    pub(super) fn check_types_of_call(&mut self, call: V, world: &World<'_>) {
+        let d = self.at(call);
+        let mut arguments = (self.arguments(call).iter()).map(|it| (self.ty(it[0]), it[1]));
+        if !has_shape(world.traits_of(d).shape, [d.ty, d.x], &mut arguments) {
             self.insts[call].fl |= HAS_OTHER_TYPES;
         }
     }

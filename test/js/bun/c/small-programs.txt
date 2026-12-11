@@ -5586,3 +5586,909 @@ int printf(const char *, ...);
 const int k; int f(void) { return k; } const int k = 3; static int g = k;
 extern const int j; static const int *p = &j; int h(void) { return *p; } const int j = 4; int i(void) { return j; }
 int main(void) { int t = 0; for (int n = 0; n < 100; n++) t += f() + h() + i(); printf("%d %d\n", t, g); }
+//// all: a compound assignment reads behind the call on its right
+//// 12 12 12 12
+#include <stdio.h>
+volatile int v = 1;
+double d = 1;
+int i = 1;
+struct __attribute__((packed)) { unsigned long long c : 1, m : 64; } s = {0, 1};
+__attribute__((noinline)) int f(void) { v = 10; return 2; }
+__attribute__((noinline)) long double g(void) { d = 10; return 2; }
+__attribute__((noinline)) _Float16 h(void) { i = 10; return 2; }
+__attribute__((noinline)) int k(void) { s.m = 10; return 2; }
+int main(void) {
+  v += f();
+  d += g();
+  i += h();
+  s.m += k();
+  printf("%d %g %d %d\n", v, d, i, (int)s.m);
+  return 0;
+}
+//// all: a compound assignment reads behind an inlined call on its right
+//// 16
+#include <stdio.h>
+int g = 3;
+static inline int inc(void) { return ++g; }
+int main(void) { void *volatile here = &&l; l: g *= inc(); printf("%d\n", g); return 0; }
+//// all: a compound assignment finds its target once
+//// 20 30
+#include <stdio.h>
+int a = 2, b = 3;
+__attribute__((noinline)) int f(int **pp) { if (pp) *pp = &b; return 10; }
+__attribute__((noinline)) void run(void) {
+  int *p = &a, **pp = 0;
+  for (int i = 0; i < 2; i++) { *p *= f(pp); pp = &p; }
+}
+int main(void) { run(); printf("%d %d\n", a, b); }
+//// all: inlined calls do not interleave
+//// 5
+#include <stdio.h>
+static inline int next(int *p) { return ++*p; }
+int main(void) {
+  void *volatile here = &&l; l:; // anything that keeps the optimizer away: asm goto, a call that returns _Complex long double, -O0 with always_inline
+  int x = 1;
+  printf("%d\n", next(&x) + next(&x));
+  return 0;
+}
+//// all: inlined calls that ask for constants do not interleave
+//// 5 n
+#include <stdio.h>
+static inline __attribute__((always_inline)) int next(int *p, int by) { return *p += __builtin_constant_p(by) ? by : 1; }
+int main(void) {
+  int x = 1;
+  printf("%d %s\n", next(&x, 1) + next(&x, 1), "n");
+  return 0;
+}
+//// glibc: inlined calls do not interleave where nothing is optimized
+//// 5 1
+#include <stdio.h>
+#include <complex.h>
+static inline int next(int *p) { return ++*p; }
+int main(int c, char **v) {
+  int x = 1;
+  printf("%d %Lg\n", next(&x) + next(&x), creall(csqrtl(c)));
+  return 0;
+}
+//// all: the arguments come ahead of the body of an inlined function
+//// 012
+#include <setjmp.h>
+#include <stdio.h>
+static jmp_buf out; int g;
+__attribute__((noinline)) int check(int d) { if (!d) longjmp(out, 1); return 1; }
+__attribute__((noinline)) int next(void) { return ++g; }
+static inline __attribute__((always_inline)) int in(int a, int d, int ok) { return a / d + ok; }
+static inline __attribute__((always_inline)) int asks(int a, int d, int ok, int k) { return a / d + ok + __builtin_constant_p(k); }
+static inline __attribute__((always_inline)) int alone(int d, int ok) { return 7 % d + ok; }
+__attribute__((noinline)) int f(int d) { return in(next(), d, check(d)); }
+__attribute__((noinline)) int h(int d) { return asks(next(), d, check(d), 1) + *"n"; }
+__attribute__((noinline)) int k(int d) { return alone(d, check(d)); }
+int main(int c, char **v) {
+  int (*all[])(int) = {f, h, k};
+  for (volatile int i = 0; i < 3; i++) if (!setjmp(out)) all[i](c - 1); else printf("%d", i);
+  puts("");
+}
+//// posix: ffs and clrsb take signed numbers
+//// 2 62 2 30
+#include <stdio.h>
+__attribute__((noinline)) int f(double a) { return __builtin_ffsll(a); }
+__attribute__((noinline)) int g(double a) { return __builtin_clrsbl(a); }
+__attribute__((noinline)) int h(double a) { return __builtin_ffs(a); }
+__attribute__((noinline)) int k(double a) { return __builtin_clrsb(a); }
+int main(void) { printf("%d %d %d %d\n", f(-2), g(-2), h(-2), k(-2)); return 0; }
+//// all: always_inline without a prototype, with an array of variable length and further down
+//// 111
+#include <stdio.h>
+#define AI static inline __attribute__((always_inline))
+AI void *a() { return __builtin_return_address(0); }                        // no prototype
+AI void *b(int n) { char v[n]; v[0] = 0; return __builtin_return_address(0); } // has an array of variable length
+AI void *c(void);                                                           // defined further down
+__attribute__((noinline)) int f(void) { void *r = __builtin_return_address(0); return (a() == r) * 100 + (b(3) == r) * 10 + (c() == r); }
+AI void *c(void) { return __builtin_return_address(0); }
+int main(void) { printf("%03d\n", f()); }
+//// all: declarations that declare no object end their expressions
+//// 3
+#include <stdio.h>
+__attribute__((noinline)) void use(volatile int *p) { p[0]++; }
+__attribute__((noinline)) int f(int n) {
+  int *p;
+  { int x = n; use(&x); _Static_assert(({ 1; }), ""); }   // or: typeof(int[n]);  struct T { char (*row)[n]; };
+  p = (int[]){1, 2, 3, 4};
+  { volatile int t[8] = {9, 9, 9, 9, 9, 9, 9, 9}; use(t); }
+  return p[2];
+}
+int main(int n, char **v) { printf("%d\n", f(n)); return 0; }
+//// all: the second argument of __builtin_expect is evaluated on all ways
+//// 0 1
+#include <stdio.h>
+int g;
+__attribute__((noinline)) int f(void) { return ++g; }
+int main(int c, char **v) { long r = __builtin_expect(c > 5 && c < 9, 1 + f()); printf("%ld %d\n", r, g); return 0; }
+//// glibc: generic functions in initializers of static variables of functions
+//// 0.841471 0.841471 1.41421 1.41421 2
+#include <stdio.h>
+#include <tgmath.h>
+static double a = sin(1.0);
+int main(void) {
+  static double d = sin(1.0), e = sqrt(2.0), g = pow(2.0, 0.5);
+  static long double l = floor(2.5L);
+  printf("%g %g %g %g %Lg\n", a, d, e, g, l);
+}
+//// all: memcpy behind a comma has a value
+//// 1 2 2
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+  int a, b = 1, c, d = 2; int *p;
+  memcpy(&a, &b, 4), p = memcpy(&c, &d, 4);
+  printf("%d %d %d\n", a, c, *p);
+}
+//// posix: the size of what memcpy returns
+//// 8
+#include <stdio.h>
+#include <string.h>
+int main(int c, char **v) { int a, b = 1, e, d = 2; memcpy(&a, &b, 4), c = sizeof memcpy(&e, &d, 4); printf("%d\n", c); }
+//// posix: a large complex number divided by an infinity
+//// 0 0
+#include <stdio.h>
+#include <float.h>
+#include <math.h>
+volatile double m = DBL_MAX, i = INFINITY;
+int main(void) { _Complex double z = __builtin_complex(m, m) / __builtin_complex(i, i); printf("%g %g\n", __real__ z, __imag__ z); return 0; }
+//// glibc: more functions in initializers
+//// 2 -3 3 1 2 2 1 0 72 0 -1 1 1 1 2.22045e-16 -5.96046e-08 5 -4
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+static long long n[] = {lround(1.5), llroundf(-2.5f), ilogb(8), imaxabs(-1), strspn("abc", "ab"), strcspn("abc", "c"), (isdigit)('1'), (isascii)(200), (toascii)(200), bcmp("a", "a", 1)};
+static double d[] = {remainder(5, 3), remainder(-7, 2), remainder(5, 2), remainder(1, 4), nextafter(1, 2) - 1, nextafterf(1, 0) - 1, fmaf(1, 2, 3), logb(0.1)};
+int main(void) {
+  for (int i = 0; i < sizeof n / sizeof *n; i++) printf("%lld ", n[i]);
+  for (int i = 0; i < sizeof d / sizeof *d; i++) printf("%g ", d[i]);
+  puts("");
+}
+//// all: attributes ahead of the value of a statement expression
+//// 1
+#include <stdio.h>
+int main(int n, char **v) {
+  int r = ({ [[]] n; });
+  printf("%d\n", r);
+  return 0;
+}
+//// all: attributes ahead of a label in a statement expression
+//// 1
+#include <stdio.h>
+int main(int n, char **v) {
+  int r = ({ [[maybe_unused]] a: n; });
+  printf("%d\n", r);
+  return 0;
+}
+//// all: attributes behind a label in a statement expression
+//// 1
+#include <stdio.h>
+int main(int n, char **v) {
+  int r = ({ a: [[]] n; });
+  printf("%d\n", r);
+  return 0;
+}
+//// linux: a built-in function of the library cleans up
+//// a|1
+#include <stdio.h>
+int main(int n, char **v) {
+  int r = n; { char s[] __attribute__((cleanup(__builtin_puts))) = "a"; }
+  printf("%d\n", r);
+  return 0;
+}
+//// linux: nand on a pointer
+//// 1
+#include <stdio.h>
+int main(int n, char **v) {
+  int *p = 0, r = __atomic_fetch_nand(&p, 1, 5) == 0;
+  printf("%d\n", r);
+  return 0;
+}
+//// linux: a cast to a union clears the rest
+//// 5 5
+#include <stdio.h>
+union U { int i; long l[2]; };
+__attribute__((noinline)) void dirty(void) { volatile long a[32]; for (int i = 0; i < 32; i++) a[i] = -1; }
+__attribute__((noinline)) long f(int x) { union U u = (union U)x; return u.l[0] + u.l[1]; }
+__attribute__((noinline)) long g(int x) { union U u = {x}; return u.l[0] + u.l[1]; }
+int main(void) { dirty(); printf("%ld ", f(5)); dirty(); printf("%ld\n", g(5)); }
+//// linux: alloca and arrays of variable length in inlined functions, jumps past cleanups
+//// 4855000 5005000000 1xy 21y 21xy 321xy 321y 3z21exy 3z21xy 3z21exy
+#include <stdio.h>
+#include <string.h>
+#include <alloca.h>
+#define AI static inline __attribute__((always_inline))
+AI char *dup(const char *s) { size_t n = strlen(s) + 1; char *p = alloca(n); return memcpy(p, s, n); }
+__attribute__((noinline)) void dirty(void) { volatile char a[512]; for (int i = 0; i < 512; i++) a[i] = 'x'; }
+AI int sum(int n) { int v[n], s = 0; for (int i = 0; i < n; i++) v[i] = i; if (n & 1) return v[n - 1]; for (int i = 0; i < n; i++) s += v[i]; return s; }
+__attribute__((noinline)) long f(const char *a, const char *b) { char *p = dup(a), *q = dup(b); dirty(); return p[0] * 1000 + q[1]; }
+__attribute__((noinline)) long g(void) { long t = 0; for (int i = 0; i < 20000; i++) t += sum(1000 + (i & 1)); return t; }
+static void cl(int *p) { printf("%d", *p); }
+void h(int c) { { int a __attribute__((cleanup(cl))) = 1; if (c == 0) goto x; int b __attribute__((cleanup(cl))) = 2; if (c == 1) goto y; if (c == 2) goto x; { int d __attribute__((cleanup(cl))) = 3; if (c == 3) goto x; if (c == 4) goto y; if (c == 5) goto z; } z: printf("z"); if (c == 6) goto x; } printf("e"); x: printf("x"); y: printf("y "); }
+int main(void) { long t = 0; for (int i = 0; i < 50; i++) t += f("ab", "cd"); printf("%ld %ld ", t, g()); for (int i = 0; i < 8; i++) h(i); puts(""); }
+//// all: no jump to a function on the strength of what its optimized form returns
+//// 991 9
+#include <stdio.h>
+#include <string.h>
+struct padded { char c; int i; };
+int calls;
+__attribute__((noinline)) void dirty(void) { volatile char b[512]; for (int i = 0; i < 512; i++) b[i] = 0x55; }
+__attribute__((noinline)) long note(void) {
+    struct padded p[8];
+    long r;
+    p[0].c = 0; p[0].i = 0;
+    calls++;
+    memcpy(&r, p, sizeof r);      /* the padding has unspecified bytes */
+    return r;
+}
+__attribute__((noinline)) long f(int x) {
+    if (x > 990) { note(); return 0; }
+    return 1;
+}
+int main(void) {
+    long s = 0;
+    for (int i = 0; i < 1000; i++) { dirty(); s += f(i); }
+    printf("%ld %d\n", s, calls);
+    return 0;
+}
+//// all: what a function writes that is not optimized yet
+//// consistent
+#include <stdio.h>
+#include <string.h>
+struct padded { char c; int i; };
+int changes;
+__attribute__((noinline)) void dirty(int k) { volatile char b[512]; for (int i = 0; i < 512; i++) b[i] = i + k; }
+__attribute__((noinline)) void note(int *out, int v) {
+    struct padded a[4], b[4];
+    a[0].c = b[0].c = 1; a[0].i = b[0].i = v;
+    if (memcmp(a, b, sizeof *a)) changes++;     /* the padding may differ */
+    *out = v;
+}
+__attribute__((noinline)) int f(int x) {
+    int out = 0, before = changes;
+    if (x > 990) note(&out, x);
+    return changes - before;
+}
+int main(void) {
+    int seen = 0;
+    for (int i = 0; i < 1000; i++) { dirty(i); seen += f(i); }
+    printf("%s\n", seen == changes ? "consistent" : "lost");
+    return 0;
+}
+//// all: whether a function returns that is not optimized yet
+//// 0
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+struct padded { char c; int i; };
+static jmp_buf out;
+_Noreturn void leave(void) { longjmp(out, 1); }
+__attribute__((noinline)) void dirty(int k) { volatile char b[512]; for (int i = 0; i < 512; i++) b[i] = i + k; }
+__attribute__((noinline)) void check(int v) {
+  struct padded a[4], b[4];
+  a[0].c = b[0].c = 1; a[0].i = b[0].i = v;
+  if (!memcmp(a, b, sizeof *a)) leave();
+}
+__attribute__((noinline)) int f(int x) {
+  if (x % 50 == 49) { check(x); return 2; }
+  return 1;
+}
+int main(void) {
+  static int s;
+  if (!setjmp(out)) { for (int i = 0; i < 200; i++) { dirty(i); s += f(i); } s -= 204; } else s = 0;
+  printf("%d\n", s);
+}
+//// posix: a recursion that does not end is not left out
+//// 333
+#include <signal.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static void leave(int s) { _exit(3); }
+__attribute__((noinline)) static int deeper(unsigned n) { return n == 1 ? 0 : deeper(n + 2) + deeper(n + 4); }
+__attribute__((noinline)) static int pong(unsigned n);
+__attribute__((noinline)) static int ping(unsigned n) { return n == 1 ? 0 : pong(n + 2) + pong(n + 4); }
+__attribute__((noinline)) static int pong(unsigned n) { return n == 1 ? 0 : ping(n + 2) * ping(n + 4); }
+__attribute__((noinline)) static int around(unsigned n) { return ping(n) + 1; }
+#define IN_CHILD(call) \
+  if (fork() == 0) { \
+    static char stack[65536]; \
+    sigaltstack(&(stack_t){.ss_sp = stack, .ss_size = sizeof stack}, 0); \
+    struct sigaction action = {.sa_handler = leave, .sa_flags = SA_ONSTACK}; \
+    sigaction(SIGSEGV, &action, 0), sigaction(SIGBUS, &action, 0); \
+    call; \
+    _exit(4); \
+  } else { int status; wait(&status); printf("%d", status >> 8); }
+int main(void) { fflush(0); IN_CHILD(deeper(0)) fflush(0); IN_CHILD(ping(0)) fflush(0); IN_CHILD(around(0)) puts(""); }
+//// glibc x64: traps that the program enables by hand
+//// 3
+#include <stdio.h>
+#include <fenv.h>
+/* what programs write where the C library has none, as on macOS */
+static int feenableexcept(unsigned excepts) {
+    fenv_t e;
+    fegetenv(&e);
+    e.__mxcsr &= ~(excepts << 7);
+    return fesetenv(&e);
+}
+__attribute__((noinline)) double sum(double x, double y, int n) {
+    double s = 0;
+    for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+    return s;
+}
+int main(void) {
+    for (int i = 0; i < 300; i++) sum(1, 2, 3);
+    feenableexcept(FE_DIVBYZERO);
+    volatile double s = sum(1, 0, 3);
+    fesetenv(FE_DFL_ENV);
+    printf("%g\n", s);
+    return 0;
+}
+//// glibc x64: traps that an environment enables
+//// 3
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <fenv.h>
+__attribute__((noinline)) double sum(double x, double y, int n) {
+    double s = 0;
+    for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+    return s;
+}
+int main(void) {
+    for (int i = 0; i < 300; i++) sum(1, 2, 3);
+    fesetenv(FE_NOMASK_ENV);
+    volatile double s = sum(1, 0, 3);
+    fesetenv(FE_DFL_ENV);
+    printf("%g\n", s);
+    return 0;
+}
+//// linux: a call of what may be missing stays behind its test
+//// 10
+#include <stdio.h>
+extern int *__error(void) __attribute__((weak));            /* macOS, the BSDs */
+extern int *__errno_location(void) __attribute__((weak));   /* Linux */
+__attribute__((noinline)) int f(int n, int *a) {
+    int s = 0;
+    for (int i = 0; i < n; i++) s += a[i] + (__error ? *__error() : *__errno_location());
+    return s;
+}
+int main(void) { int a[4] = {1, 2, 3, 4}; *__errno_location() = 0; printf("%d\n", f(4, a)); return 0; }
+//// all: the last operand of a condition is the last call
+//// 1
+#include <stdio.h>
+#include <stdbool.h>
+__attribute__((noinline)) bool odd(unsigned n);
+__attribute__((noinline)) bool even(unsigned n) { return n == 0 || odd(n - 1); }
+__attribute__((noinline)) bool odd(unsigned n) { return n != 0 && even(n - 1); }
+int main(void) { printf("%d\n", even(3000000)); return 0; }
+//// all: narrow results are handed on
+//// 15
+#include <stdio.h>
+#include <stdbool.h>
+typedef bool step(unsigned n);
+extern step *volatile next;
+bool a(unsigned n) { return n == 0 || next(n - 1); }
+step *volatile next = a;
+typedef signed char stepc(unsigned n);
+extern stepc *volatile nextc;
+signed char c(unsigned n) { return n ? nextc(n - 1) : 5; }
+stepc *volatile nextc = c;
+int main(void) { printf("%d\n", a(3000000) * 10 + c(3000000)); return 0; }
+//// all: narrow results of choices
+//// 0 1 200 0 0 -299 -3 1 -3 253 0 0 -2 -3 1 5 200 0 0 -2 -3 1 -56 200 0 0 -3 -56 1 -44 200 1 0 -3 -3 0 1 200 1 1 -3 -56
+#include <stdbool.h>
+#include <stdio.h>
+#define APART __attribute__((noinline))
+APART bool yes(void) { return true; }
+APART bool no(void) { return false; }
+APART signed char minus(void) { return -3; }
+APART unsigned char large(void) { return 200; }
+APART int wide(void) { return 0x1200; }
+APART short half(void) { return -300; }
+APART bool a(int c) { return c == 1 ? yes() : c == 2 ? wide() : c == 3 ? large() : c == 4 ? 256 : no(); }
+APART signed char b(int c) { return c == 1 ? minus() : c == 2 ? wide() + 5 : c == 3 ? large() : c == 4 ? half() : yes(); }
+APART unsigned char d(int c) { return (c == 1 ? minus() : 0) ?: large(); }
+APART bool e(int c) { return (c > 3 || no()) && (c == 5 || yes()); }
+APART bool f(int c) { return c > 3 && (c == 4 ? no() : yes()); }
+APART short g(int c) { int t = c ? minus() : half(); return c > 2 ? t : t + 1; }
+static inline unsigned char pick(int c) { return c & 1 ? large() : minus(); }
+APART signed char h(int c) { return c > 2 ? pick(c) : minus(); }
+int main(void) {
+  for (int turn = 0; turn < 30; turn++)
+    for (int c = 0; c < 6; c++) {
+      int all[] = {a(c), b(c), d(c), e(c), f(c), g(c), h(c)};
+      for (int i = 0; i < 7 && turn == 29; i++) printf("%d ", all[i]);
+    }
+  puts("");
+}
+//// all: a buffer that the library has seen is no obstacle to a jump
+//// 5165097
+#include <stdio.h>
+#include <string.h>
+static const char *words[] = {"alpha", "beta", "gamma", "delta"};
+static long total;
+__attribute__((noinline)) void state_b(long n);
+__attribute__((noinline)) void state_a(long n) {
+    char line[65536];
+    size_t length = strlen(words[n & 3]);
+    memcpy(line, words[n & 3], length + 1);
+    total += line[n % length];
+    if (n) state_b(n - 1);
+}
+__attribute__((noinline)) void state_b(long n) { if (n) state_a(n - 1); }
+int main(void) { state_a(100000); printf("%ld\n", total); return 0; }
+//// all: a buffer that comes back from the library is
+//// 97099
+#include <stdio.h>
+#include <string.h>
+static const char *last;
+__attribute__((noinline)) int look(int n) { volatile char b[256]; for (int i = 0; i < 256; i++) b[i] = n; return *last; }
+__attribute__((noinline)) int f(const char *s) { char line[64]; last = strcpy(line, s); return look(0); }
+__attribute__((noinline)) int g(const char *s) { char line[64]; strcpy(line, s); last = strchr(line, 'b') + 1; return look(0); }
+int main(int c, char **v) { int s = 0; for (int i = 0; i < 40; i++) s = f(c ? "abc" : "") * 1000 + g(c ? "abc" : "b"); printf("%d\n", s); }
+//// linux: variables of blocks that have ended may have the same address
+//// f ok 1|g ok 1
+#include <stdio.h>
+#include <stdint.h>
+__attribute__((noinline)) void use(int *p) { __asm__ volatile("" :: "r"(p) : "memory"); }
+__attribute__((noinline)) long f(void) { uintptr_t u, w;
+  { int x[8] = {1}; use(x); u = (uintptr_t)x; }
+  { int y[8] = {2}; use(y); w = (uintptr_t)y; }
+  return u != w ? 1000 / (long)(u - w) : 0; }
+static inline uintptr_t where(void) { int x[8] = {1}; use(x); return (uintptr_t)x; }
+static inline uintptr_t where2(void) { int x[8] = {2}; use(x); return (uintptr_t)x; }
+__attribute__((noinline)) long g(void) { uintptr_t u = where(), w = where2(); return u != w ? 1000 / (long)(u - w) : 0; }
+int main(void) { long r = 0; for (int i = 0; i < 40; i++) r = f(); printf("f ok %d\n", r != 12345); fflush(stdout); for (int i = 0; i < 40; i++) r = g(); printf("g ok %d\n", r != 12345); return 0; }
+//// posix: the arguments of an inlined function keep their order
+//// -2 -2
+#include <stdio.h>
+int stack[2], sp;
+__attribute__((noinline)) int pop(void) { return stack[--sp]; }
+static inline __attribute__((always_inline)) int minus(int a, int b) { return b - a; }
+__attribute__((noinline)) int f(void) { stack[0] = 1; stack[1] = 3; sp = 2; return minus(pop(), pop()); }
+int main(void) { int was = f(), r; for (int i = 0; i < 1000000; i++) r = f(); printf("%d %d\n", was, r); return 0; }
+//// linux: an increment is complete ahead of a call
+//// 4 5
+#include <stdio.h>
+_Float16 h = 2;
+__attribute__((noinline)) int set(void) { h = 5; return 1; }
+int main(void) { int r = ++h + set(); printf("%d %d\n", r, (int)h); return 0; }
+//// linux: an inlined function reads the frame pointer of its caller
+//// 1 1
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+AI void **fp(void) { void **p;
+#ifdef __x86_64__
+ __asm__ volatile("mov %%rbp, %0" : "=r"(p));
+#else
+ __asm__ volatile("mov %0, x29" : "=r"(p));
+#endif
+ return p; }
+N int inner(void) { void **f = fp(); return f[1] == __builtin_return_address(0); }
+N int own(void) { void **p;
+#ifdef __x86_64__
+ __asm__ volatile("mov %%rbp, %0" : "=r"(p));
+#else
+ __asm__ volatile("mov %0, x29" : "=r"(p));
+#endif
+ return p[1] == __builtin_return_address(0); }
+int main(void) { int a, b; for (int i = 0; i < 40; i++) a = inner(), b = own(); printf("%d %d\n", a, b); return 0; }
+//// linux: an inlined function leaves a value in a register
+//// 1
+#include <stdio.h>
+#define AI static inline __attribute__((always_inline))
+#ifdef __x86_64__
+AI void set(long x) { __asm__ volatile("mov %0, %%r15" :: "r"(x) : "r15"); }
+AI long get(void) { long x; __asm__ volatile("mov %%r15, %0" : "=r"(x)); return x; }
+#else
+AI void set(long x) { __asm__ volatile("mov x28, %0" :: "r"(x) : "x28"); }
+AI long get(void) { long x; __asm__ volatile("mov %0, x28" : "=r"(x)); return x; }
+#endif
+__attribute__((noinline)) long f(long x) { set(x); return get(); }
+int main(void) { printf("%d\n", f(5) == 5); return 0; }
+//// linux: an inlined function calls the system for what returns twice
+//// 3
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
+#include <sched.h>
+#include <signal.h>
+#define AI static inline __attribute__((always_inline))
+AI long raw2(long n, long a, long b) {
+#ifdef __x86_64__
+ long r; __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b) : "rcx", "r11", "memory"); return r;
+#else
+ register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b; __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory"); return x0;
+#endif
+}
+__attribute__((noinline)) void use(void) { volatile char b[256]; for (int i = 0; i < 256; i++) b[i] = 0; }
+int main(void) { long pid = raw2(SYS_clone, CLONE_VM | CLONE_VFORK | SIGCHLD, 0); if (pid == 0) { use(); raw2(SYS_exit, 3, 0); } int st; waitpid(pid, &st, 0); printf("%d\n", WEXITSTATUS(st)); return 0; }
+//// linux: an inlined function sets the stack pointer of its caller
+//// 1
+#include <stdio.h>
+static char stack[65536] __attribute__((aligned(16)));
+#define WITHIN static inline __attribute__((always_inline))
+#ifdef __x86_64__
+WITHIN void *get(void) { void *p; __asm__ volatile("mov %%rsp, %0" : "=r"(p)); return p; }
+WITHIN void set(void *p) { __asm__ volatile("mov %0, %%rsp" ::"r"(p) : "memory"); }
+#else
+WITHIN void *get(void) { void *p; __asm__ volatile("mov %0, sp" : "=r"(p)); return p; }
+WITHIN void set(void *p) { __asm__ volatile("mov sp, %0" ::"r"(p) : "memory"); }
+#endif
+static void *former; static int is_there;
+__attribute__((noinline)) void look(void) { char c; is_there = &c > stack && &c < stack + sizeof stack; }
+__attribute__((noinline)) void f(void) { former = get(); set(stack + sizeof stack - 256); look(); set(former); }
+int main(void) { f(); printf("%d\n", is_there); }
+//// all: a definition follows an inline one that is weak
+//// 321 9
+#include <stdio.h>
+int w(int) __attribute__((weak)), x(int) __attribute__((weak));
+extern inline __attribute__((gnu_inline)) int w(int a) { return -1; }
+extern inline __attribute__((gnu_inline)) int x(int a) { return -1; }
+extern inline __attribute__((gnu_inline)) int y(int a) { return -1; }
+int (*volatile early)(int) = y;
+__attribute__((noinline)) static int before(int a) { return w(a) + x(a) * 10 + early(a) * 100; }
+int w(int a) { return a; }
+__attribute__((weak, used)) int x(int a) { return a + 1; }
+__attribute__((weak)) int y(int a) { return a + 2; }
+int main(void) { printf("%d %d\n", before(1), w(2) + x(2) + y(2)); }
+//// all: defaults that are overridden are not evaluated
+//// 9 a 1 2 b 8 3 a 4 4
+#include <stdio.h>
+#define OPTIONS(...) ((struct options){.size = next(), .name = "a", .count = next(), __VA_ARGS__})
+struct options { int size; const char *name; int count; };
+static int made;
+__attribute__((noinline)) int next(void) { return ++made; }
+int main(void) {
+  struct options a = OPTIONS(.size = 9), b = OPTIONS(.count = 8, .name = "b"), c = OPTIONS();
+  printf("%d %s %d %d %s %d %d %s %d %d\n", a.size, a.name, a.count, b.size, b.name, b.count, c.size, c.name, c.count, made);
+}
+//// linux: abs and numbers of 128 bits trap when they overflow
+//// 111111
+#pragma GCC optimize("trapv")
+#include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
+#include <signal.h>
+#include <unistd.h>
+static void leave(int s) { _exit(1); }
+#include <sys/wait.h>
+volatile int i = INT_MIN; volatile long l = LONG_MIN; volatile __int128 w = ~((unsigned __int128)1 << 127), r;
+#define T(x) do { fflush(0); if (!fork()) { signal(SIGABRT, leave), signal(SIGILL, leave), signal(SIGTRAP, leave); x; _exit(0); } int st; wait(&st); printf("%d", st >> 8); } while (0)
+int main(void) { T(i = abs(i)); T(l = labs(l)); T(r = w + 1); T(r = w * 2); T(r = -(-w - 1)); T(w++); puts(""); return 0; }
+//// linux: what has been put aside ahead of setjmp is still there
+//// -11 93 -11 7
+#include <stdio.h>
+#include <setjmp.h>
+jmp_buf env; int base = 100; long g1 = 11, g2 = 22;
+__attribute__((noinline)) long id(long x){ return x; }
+__attribute__((noinline)) void thrower(void){ longjmp(env, 7); }
+__attribute__((noinline)) int k(void){ volatile int done = 0; int r = base - setjmp(env); if (!done) { done = 1; long a = g1 - id(g2); printf("%ld ", a); thrower(); } return r; }
+int results[4], depth;
+__attribute__((noinline)) int m(void){ results[depth] = setjmp(env); if (!results[depth]) { long a = g1 - id(g2); printf("%ld ", a); thrower(); } return results[0]; }
+int main(){ printf("%d ", k()); fflush(0); printf("%d\n", m()); }
+//// linux: what has been put aside ahead of __builtin_setjmp is still there
+//// -11 1
+#include <stdio.h>
+struct C { int pad; int r; } c0, *gp = &c0;
+void *buf[5]; long g1 = 11, g2 = 22;
+__attribute__((noinline)) long id(long x){ return x; }
+__attribute__((noinline)) void thrower(void){ __builtin_longjmp(buf, 1); }
+__attribute__((noinline)) int f(void){ gp->r = __builtin_setjmp(buf); if (gp->r == 0) { long a = g1 - id(g2); printf("%ld ", a); thrower(); } return gp->r; }
+int main(){ printf("%d\n", f()); }
+//// linux: what has been put aside ahead of vfork is still there
+//// 1
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/wait.h>
+struct P { int pad; int pid; };
+struct J { struct P *p; };
+long g1 = 11, g2 = 22;
+__attribute__((noinline)) long id(long x){ return x; }
+__attribute__((noinline)) int f(struct J *j){
+  j->p->pid = vfork();
+  if (getpid() != g2) {
+    _exit(g1 - id(11));
+  }
+  return j->p->pid;
+}
+int main(){ struct P p = {0,0}; struct J j = {&p}; g2 = getpid(); int pid = f(&j); int st; printf("%d\n", waitpid(pid, &st, 0) == pid && pid > 0); }
+//// linux: va_arg on both sides of an assignment
+//// 7 a b
+#include <stdio.h>
+#include <stdarg.h>
+#define N __attribute__((noinline))
+const char *opts[4];
+N void set(int n, ...){ va_list ap; va_start(ap, n); while (n--) opts[va_arg(ap, int)] = va_arg(ap, const char *); va_end(ap); }
+N void put(int n, ...){ va_list ap; va_start(ap, n); *va_arg(ap, long *) = va_arg(ap, long); va_end(ap); }
+int main(){ long x = 0; put(1, &x, 7L); set(2, 1, "a", 2, "b"); printf("%ld %s %s\n", x, opts[1], opts[2]); }
+//// posix: alloca of an inlined function among arguments on the stack
+//// 7893 7893 1 2 3 4 5 6 7 8 9 x|1 2 3 4 5 6 7 1
+#include <stdio.h>
+#include <alloca.h>
+#include <string.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+N long many(long a, long b, long c, long d, long e, long f, long g, long h, long i, long j, char *p) { p[0] = 1; return g * 1000 + h * 100 + i * 10 + j; }
+AI long in(int n) { return many(1, 2, 3, 4, 5, 6, 7, 8, 9, 3, alloca(n)); }
+AI void in2(int n, const char *s) { printf("%d %d %d %d %d %d %d %d %d %s|", 1, 2, 3, 4, 5, 6, 7, 8, 9, strcpy(alloca(n), s)); }
+AI void in3(int n, char *out) { snprintf(out, 64, "%d %d %d %d %d %d %d %d", 1, 2, 3, 4, 5, 6, 7, alloca(n) != 0); }
+N long f(int n) { return in(n); }
+N long g(int n) { return many(1, 2, 3, 4, 5, 6, 7, 8, 9, 3, alloca(n)); }
+N void h(int n) { char o[64]; in2(n, "x"); in3(n, o); puts(o); }
+int main(int c, char **v){ printf("%ld %ld ", f(c * 100), g(c * 100)); h(c * 100); }
+//// all: effects on a variable whose address is taken further down
+//// 411 816 201 18 12
+#include <stdio.h>
+#define N __attribute__((noinline))
+int *gp;
+N int f(void){ *gp += 10; return 3; }
+N int t2(int n){ int x = 5, r = 0; for (int i = 0; i < 2; i++) { if (i) r = (x = 1) + (n ? f() : 0); gp = &x; } return r * 100 + x; }
+N int t3(int n){ int x = 5, r = 0; for (int i = 0; i < 2; i++) { if (i) r = x++ + (n ? f() : 0); gp = &x; } return r * 100 + x; }
+N int rd(void){ return *gp; }
+N int t5(int n){ int x = 5, r = 0; for (int i = 0; i < 2; i++) { if (i) r = (x = 1) + rd(); gp = &x; } return r * 100 + x; }
+N int t6(int n){ int x = 5, r = 0; for (int i = 0; i < 2; i++) { if (i) x += f(); gp = &x; } return r * 100 + x; }
+N int t7(int n){ int x = 5, r = 0; for (int i = 0; i < 2; i++) { if (i) x -= n ? f() : 0; gp = &x; } return r * 100 + x; }
+int main(int c, char **v){ printf("%d %d %d %d %d\n", t2(c), t3(c), t5(c), t6(c), t7(c)); }
+//// all: effects come ahead of a jump out of the other operand
+//// 3 101 804 2
+#include <stdio.h>
+__attribute__((noinline)) int f(int c){ int x = 0; int r = (x = 1) + ({ if (c) goto out; 2; }); return r; out: return x + 100; }
+__attribute__((noinline)) int g(int n, int *a){ int i = 0, total = 0, guard = 0;
+  while (i < n) { if (++guard > 20) return -1; total += a[i++] * ({ if (guard == 2) continue; 1; }); }
+  return total * 100 + guard; }
+__attribute__((noinline)) int h(int n, int *a){ int i = 0, total = 0, guard = 0;
+  while (i < n) { if (++guard > 20) return -1; int v = a[i++] - ({ if (guard == 2) break; 1; }); total += v; }
+  return total * 100 + i; }
+int main(){ int a[4] = {1,2,3,4}; printf("%d %d %d %d\n", f(0), f(1), g(4,a), h(4,a)); }
+//// linux: a structure is copied behind the target of the result
+//// 15 15 604 1
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+struct odd { char c[7]; } od; int slot;
+N int *fp(void){ od.c[0] += 10; return &slot; }
+N int to(struct odd a){ return a.c[0]; }
+AI int ao(struct odd a){ return a.c[0]; }
+N int t1(void){ od.c[0] = 5; *fp() = to(od); return slot; }
+N int t2(void){ od.c[0] = 5; *fp() = ao(od); return slot; }
+N int loop(int n, int *a){ int i = 0, guard = 0, s = 0; while (i < n) { if (++guard > 20) return -1; s += i++ + ({ if (guard & 1) continue; 1; }); } return s * 100 + guard; }
+#define TRY(x) ({ int r_ = (x); if (r_ < 0) goto fail; r_; })
+N int bad(int x){ return -x; }
+N int tr(int x){ int stage = 0, v = (stage = 1) * 0 + TRY(bad(x)); return v; fail: return stage; }
+int main(int c, char **v){ int a[4] = {0}; printf("%d %d %d %d\n", t1(), t2(), loop(4, a), tr(c)); }
+//// all: half precision from a choice between calls
+//// 3 4 3 4 3 4 3 0 200 -56
+#include <stdio.h>
+#define N __attribute__((noinline))
+N unsigned short us(int x){ return x; }
+N short ss(int x){ return x; }
+N _Float16 hf(int x){ return x; }
+N _Float16 f(int c){ return c ? us(3) : us(4); }
+N _Float16 g(int c){ return c ? ss(3) : ss(4); }
+N unsigned short k(int c){ return c ? (int)hf(3) : us(4); }
+N unsigned short m(int c){ return c ? hf(3) : hf(4); }
+N _Bool b(int c){ return c && hf(0); }
+enum __attribute__((packed)) E { A, B = 200 };
+N enum E en(int x){ return x; }
+N unsigned char uc(int c){ return c ? en(200) : en(0); }
+N signed char sc(int c){ return c ? en(200) : en(0); }
+int main(int c, char **v){ printf("%g %g %g %g %d %d %d %d %d %d\n", (double)f(1), (double)f(0), (double)g(1), (double)g(0), k(1), k(0), m(1), b(1), uc(1), sc(1)); }
+//// all: half precision from a choice between large numbers
+//// inf inf 3.000000 -4.000000
+#include <stdio.h>
+__attribute__((noinline)) unsigned u(unsigned x){ return x; }
+__attribute__((noinline)) _Float16 f(int c, unsigned a, unsigned b){ return c ? u(a) : u(b); }
+__attribute__((noinline)) _Float16 g(int c, int a, int b){ return c ? (int)u(a) : (int)u(b); }
+int main(){ printf("%f %f %f %f\n", (double)f(1, 0x80000000u, 1), (double)f(0, 1, 0xfffffff0u), (double)g(1, 3, 4), (double)g(0,3,-4)); }
+//// all: an inlined function leaves what its caller allocates in an argument
+//// 7
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+N void fill(char *p) { p[0] = 7; }
+N void dirty(void) { volatile char a[512]; for (int i = 0; i < 512; i++) a[i] = 'x'; }
+AI void inl(char *p) { fill(p); fill(__builtin_alloca(8)); }
+N int f(int n) { char *q; inl(q = __builtin_alloca(n)); dirty(); return q[0]; }
+int main(int c, char **v) { printf("%d\n", f(c * 64)); }
+//// linux: global register variables beside calls
+//// 21115 21115 181115 181115 33115 33115 181118 181118 41415 11115 71107 21116 451145 121112 -8888 33115
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+#ifdef __x86_64__
+register long R asm("r15");
+register long *P asm("r14");
+#else
+register long R asm("x28");
+register long *P asm("x27");
+#endif
+long A[4], Z[4];
+N long f(void){ R += 10; P = Z; return 3; }
+AI long ai(void){ R += 10; P = Z; return 3; }
+#define T(n, e) N long t_##n(void){ R = 5; P = A; A[0] = A[1] = Z[0] = Z[1] = 1; long r = (e); return r * 10000 + A[0] * 1000 + Z[0] * 100 + R; }
+T(1, R - f()) T(2, R - ai()) T(3, R + f()) T(4, R + ai()) T(7, *P = f()) T(8, *P = ai()) T(9, R += f()) T(10, R += ai())
+T(11, P[0] += f()) T(12, P[f() - 3]) T(13, R = R * 2 - f()) T(14, R++ - f()) T(15, R *= f()) T(16, R -= ai()) T(17, (R = 2) - f()) T(18, *P++ = f())
+int main(){ long (*all[])(void) = {t_1,t_2,t_3,t_4,t_7,t_8,t_9,t_10,t_11,t_12,t_13,t_14,t_15,t_16,t_17,t_18}; long out[18];
+ for (int i = 0; i < 16; i++) out[i] = all[i]();
+ for (int i = 0; i < 16; i++) printf("%ld ", out[i]); puts(""); }
+//// linux: assignments to global register variables beside calls
+//// 402 412 402 402 1206 807
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+#ifdef __x86_64__
+register long R asm("r15");
+#else
+register long R asm("x28");
+#endif
+volatile int c = 1;
+N long f(void){ return R; }
+AI long ai(void){ long r = R; R += 10; return r; }
+#define T(n, e) N long t_##n(void){ R = 5; long r = (e); return r * 100 + R; }
+T(1, (R = 2) + (c ? f() : 0)) T(2, (R = 2) + ai()) T(3, (R = 2) + ({ f(); })) T(5, (R = 2) + f()) T(6, ++R + (c ? f() : 0)) T(7, (R += 2) + (c && f() == 7))
+int main(){ long (*all[])(void) = {t_1,t_2,t_3,t_5,t_6,t_7}; long out[18];
+ for (int i = 0; i < 6; i++) out[i] = all[i]();
+ for (int i = 0; i < 6; i++) printf("%ld ", out[i]); puts(""); }
+//// linux: what an inlined call comes to does not change the order of an assignment
+//// inl 52 out 52 choice 31 cleanup 41
+#include <stdio.h>
+struct S { int a, b; };
+struct S s = {1, 2};
+int slot;
+__attribute__((noinline)) int *f(void){ s.a = 50; return &slot; }
+static inline __attribute__((always_inline)) int inl(struct S v) { return v.a + v.b; }
+__attribute__((noinline)) static int out(struct S v) { return v.a + v.b; }
+static inline __attribute__((always_inline)) int zero(void) { return 0; }
+int log_[8], n;
+__attribute__((noinline)) int *t(void){ log_[n++] = 1; return &slot; }
+__attribute__((noinline)) int g(void){ log_[n++] = 2; return 7; }
+__attribute__((noinline)) int h(void){ log_[n++] = 3; return 8; }
+static void c(int *p){ log_[n++] = 4; }
+static inline __attribute__((always_inline)) int five(void){ return 5; }
+__attribute__((noinline)) void t1(void){ s.a = 1; *f() = inl(s); printf("inl %d ", slot); }
+__attribute__((noinline)) void t2(void){ s.a = 1; *f() = out(s); printf("out %d ", slot); }
+__attribute__((noinline)) void t3(void){ n = 0; *t() = zero() ? g() : h(); printf("choice %d%d ", log_[0], log_[1]); }
+__attribute__((noinline)) void t4(void){ n = 0; *t() = ({ int q __attribute__((cleanup(c))) = 1; five(); }); printf("cleanup %d%d\n", log_[0], log_[1]); }
+int main(){ t1(); t2(); t3(); t4(); }
+//// linux: a structure for an inlined function is read behind the target of the result
+//// inl 53
+#include <stdio.h>
+struct S { int a, b; };
+struct S s = {1, 2};
+int slot, gg = 1;
+__attribute__((noinline)) int *ff(void){ s.a = 50; gg = 1000; return &slot; }
+static inline __attribute__((always_inline)) int inl(struct S v, int w) { return v.a + v.b + w; }
+__attribute__((noinline)) void t1(void){ s.a = 1; *ff() = inl(s, gg); printf("inl %d ", slot); }
+int main(){ t1(); puts(""); }
+//// all: the address of a large argument is found ahead of the target of the result
+//// 1 1
+#include <stdio.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+struct L { long a[9]; } hs[4] = {{{0}}, {{1}}, {{2}}, {{3}}}; int i, slot;
+N int *fp(void){ i = 2; return &slot; }
+N int w(struct L x){ return x.a[0]; }
+AI int aw(struct L x){ return x.a[0]; }
+N int t1(void){ i = 1; *fp() = w(hs[i]); return slot; }
+N int t2(void){ i = 1; *fp() = aw(hs[i]); return slot; }
+int main(){ printf("%d %d\n", t1(), t2()); }
+//// all: what may or may not take a call is read in its turn
+//// 503 2 503
+#include <stdio.h>
+#include <math.h>
+#define N __attribute__((noinline))
+typedef int v8 __attribute__((vector_size(32)));
+double d; v8 g8; _Float16 h;
+N int f(void){ d += 10; g8 += 10; h += 10; return 3; }
+N int two(int a, int b){ return a * 100 + b; }
+int main(){ d = 5; int a = two(fma(d, 1, 0), f()); g8 = (v8){5}; int b = (g8 - f())[0]; h = 5; int c = two(h, f()); printf("%d %d %d\n", a, b, c); }
+//// linux: alloca by another name
+//// 102
+#include <stdio.h>
+#include <alloca.h>
+#include <string.h>
+#define STACK_ALLOC alloca
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+N void dirty(void) { volatile char a[512]; for (int i = 0; i < 512; i++) a[i] = 'x'; }
+AI char *dup(const char *s) { size_t n = strlen(s) + 1; char *p = STACK_ALLOC(n); return memcpy(p, s, n); }
+N int t4(int n) { char *p = dup("ef"); dirty(); return p[1]; }
+int main(int c, char **v){ printf("%d\n", t4(c)); }
+//// linux: alloca by way of a macro of the system
+//// 102
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+__attribute__((noinline)) void dirty(void) { volatile char a[512]; for (int i = 0; i < 512; i++) a[i] = 'x'; }
+static inline __attribute__((always_inline)) char *copy(const char *s) { return strdupa(s); }
+__attribute__((noinline)) int f(const char *s) { char *p = copy(s); dirty(); return p[1]; }
+int main(void) { printf("%d\n", f("ef")); }
+//// linux: alternatives that are dropped do not count for the order of an assignment
+//// 3 3 3 3 3 0
+#include <stdio.h>
+#define N __attribute__((noinline))
+int A[4], i;
+N int f(int x){ i = 1; return 3; }
+N int g(long x){ i = 1; return 3; }
+#define PICK(x) _Generic((x), int: f(x), long: g(x))
+N int t1(void){ i = 0; A[0] = A[1] = 0; A[i] = PICK(1); return A[0]; }
+N int t2(void){ i = 0; A[0] = A[1] = 0; A[i] = PICK(1L); return A[0]; }
+N int t3(void){ i = 0; A[0] = A[1] = 0; A[i] = __builtin_choose_expr(1, f(1), g(1)); return A[0]; }
+N int t4(void){ i = 0; A[0] = A[1] = 0; A[i] = sizeof(long) == 8 ? f(1) : g(1); return A[0]; }
+N int t5(void){ i = 0; A[0] = A[1] = 0; A[i] = sizeof(long) == 4 ? f(1) : g(1); return A[0]; }
+struct B { int bits : 7; } b[2], *bp;
+N int h(void){ bp = &b[1]; return 3; }
+N int t6(void){ bp = b; b[0].bits = b[1].bits = 0; bp->bits = h(); return b[0].bits; }
+int main(){ printf("%d %d %d %d %d %d\n", t1(), t2(), t3(), t4(), t5(), t6()); }
+//// linux: the arguments come ahead of what is done in place of a call
+//// 2 1 1 1
+#include <stdio.h>
+#include <string.h>
+#define N __attribute__((noinline))
+int A[4], cnt, *cp = &cnt;
+N int t2(void){ cnt = 1; memcpy(A + cnt++, &cnt, 4); return A[1]; }
+N int t10(void){ cnt = 1; A[1] = 0; void *p[4] = {0}; p[cnt & 3] = memcpy(&cnt, A + 1, 4); return p[1] != 0; }
+N int t11(void){ cnt = 1; A[1] = 0; void *p[4] = {0}; p[cnt & 3] = memset(&cnt, 0, 4); return p[1] != 0; }
+N int t12(void){ cnt = 1; A[1] = 0; void *p[4] = {0}; p[cnt & 3] = memset(&cnt, 0, *cp * 4); return p[1] != 0; }
+int main(void){ printf("%d %d %d %d\n", t2(), t10(), t11(), t12()); }
+//// all: a narrow result is handed on through an inlined function
+//// 1
+#include <stdio.h>
+#include <stdbool.h>
+#define N __attribute__((noinline))
+#define AI static inline __attribute__((always_inline))
+typedef bool step(unsigned n);
+extern step *volatile next;
+AI bool go(unsigned n) { return next(n - 1); }
+bool a(unsigned n) { if (n == 0) return 1; return go(n); }
+step *volatile next = a;
+int main(void) { printf("%d\n", a(3000000)); return 0; }
+//// all: a narrow result is handed on through a condition in an inlined function
+//// 1
+#include <stdio.h>
+#include <stdbool.h>
+typedef bool step(unsigned n);
+extern step *volatile next;
+static inline __attribute__((always_inline)) bool go(unsigned n) { return n == 0 || next(n - 1); }
+bool a(unsigned n) { return go(n); }
+step *volatile next = a;
+int main(void) { printf("%d\n", a(3000000)); return 0; }
+//// all: a part that is overridden leaves the order by place
+//// 21198
+#include <stdio.h>
+#define N __attribute__((noinline))
+int calls;
+N int f(int k){ calls = calls * 10 + k; return k; }
+N int t19(int n){ calls = 0; struct { char s[4]; int n; } x = {.n = f(1), .s = "abc", .s[1] = f(2)}; return calls * 1000 + x.s[0] + x.s[1] + x.s[2]; }
+int main(void){ printf("%d\n", t19(1)); }
+//// linux x64: wide vectors are handed on beside an array of variable length
+//// 2 16
+#include <stdio.h>
+typedef float f8 __attribute__((vector_size(32)));
+__attribute__((target("avx2"), noinline)) static f8 twice(f8 a, char *room) { room[0] = 1; return a + a; }
+f8 (*volatile call)(f8, char *) = twice;
+static inline __attribute__((always_inline)) f8 g(f8 a, int n) { char room[n]; return call(a, room); }
+__attribute__((target("avx2"), noinline)) void f(f8 *a, int n) { *a = g(*a, n); }
+int main(int c, char **v) {
+  f8 a = {1, 2, 3, 4, 5, 6, 7, 8};
+  if (__builtin_cpu_supports("avx2")) f(&a, c * 3); else a += a;
+  printf("%g %g\n", a[0], a[7]);
+}
+//// linux: an element of a wide vector whose index takes a call
+//// 31 5 31
+#include <stdio.h>
+typedef int v16 __attribute__((vector_size(64)));
+v16 g;
+__attribute__((noinline)) int at(void) { g[1] += 10; return 1; }
+int main(void) { v16 l = {0}; g[at()] += 1; l[at()] = 5; int r = g[at()]; printf("%d %d %d\n", g[1], l[1], r); }

@@ -104,15 +104,13 @@ impl Func {
         let (it, first) = (world.traits_of(d), self.general_arguments(call).next());
         let returns_first = matches!(it.is, MEMCPY | MEMMOVE | MEMSET | STRCPY)
             || (self.extra[d.b + 3] == ABI_MEM as u32 && !self.is_arm64);
-        let is_known = |v: V, (known, ty): (Known, u8)| {
-            known.lo == known.hi && self.constant(v) == Some(known.lo) && self.ty(v) == ty
+        let is_known = |v: V, known: Known| {
+            known.lo == known.hi && self.constant(v) == Some(known.lo) && self.ty(v) == d.ty
         };
         match *values {
             _ if self.are_results_of(call, values) => true,
             [only] if returns_first && first == Some((0, only)) => true,
-            [only] => it
-                .result
-                .is_some_and(|it| it.1 == d.ty && is_known(only, it)),
+            [only] => world.result_of(d).is_some_and(|it| is_known(only, it)),
             _ => false,
         }
     }

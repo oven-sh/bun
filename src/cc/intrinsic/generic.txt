@@ -254,14 +254,14 @@ pvvvv __atomic_compare_exchange_n(a,b,c,0,d,e)
  __c11_atomic_compare_exchange_strong __c11_atomic_compare_exchange_weak
 
 pc. ({union{U x;T y;}o={*(U*)a},n={0};U s;while(n.y=@,(s=__sync_val_compare_and_swap((U*)a,o.x,n.x))!=o.x)o.x=s;o.y;})
- __bun_cc_fetch_update __atomic_fetch_add:o.y+b __atomic_fetch_sub:o.y-b __atomic_fetch_and:o.y&b __atomic_fetch_or:o.y|b __atomic_fetch_xor:o.y^b __atomic_fetch_nand:~(o.y&b)
+ __bun_cc_fetch_update __atomic_fetch_add:o.y+b __atomic_fetch_sub:o.y-b __atomic_fetch_and:o.y&b __atomic_fetch_or:o.y|b __atomic_fetch_xor:o.y^b __atomic_fetch_nand:(T)~(o.x&(U)b)
  __atomic_fetch_max:o.y>b?o.y:b __atomic_fetch_min:o.y<b?o.y:b __sync_fetch_and_add:o.y+b __sync_fetch_and_sub:o.y-b __sync_fetch_and_and:o.y&b __sync_fetch_and_or:o.y|b
- __sync_fetch_and_xor:o.y^b __sync_fetch_and_nand:~(o.y&b) __sync_fetch_and_max:o.y>b?o.y:b __sync_fetch_and_min:o.y<b?o.y:b __sync_fetch_and_umax:o.y>b?o.y:b
+ __sync_fetch_and_xor:o.y^b __sync_fetch_and_nand:(T)~(o.x&(U)b) __sync_fetch_and_max:o.y>b?o.y:b __sync_fetch_and_min:o.y<b?o.y:b __sync_fetch_and_umax:o.y>b?o.y:b
  __sync_fetch_and_umin:o.y<b?o.y:b __atomic_exchange_n:b __sync_lock_test_and_set:b __sync_swap:b
 pc. ({union{U x;T y;}o={*(U*)a},n={0};U s;while(n.y=@,(s=__sync_val_compare_and_swap((U*)a,o.x,n.x))!=o.x)o.x=s;n.y;})
- __bun_cc_update_fetch __atomic_add_fetch:o.y+b __atomic_sub_fetch:o.y-b __atomic_and_fetch:o.y&b __atomic_or_fetch:o.y|b __atomic_xor_fetch:o.y^b __atomic_nand_fetch:~(o.y&b)
+ __bun_cc_update_fetch __atomic_add_fetch:o.y+b __atomic_sub_fetch:o.y-b __atomic_and_fetch:o.y&b __atomic_or_fetch:o.y|b __atomic_xor_fetch:o.y^b __atomic_nand_fetch:(T)~(o.x&(U)b)
  __atomic_max_fetch:o.y>b?o.y:b __atomic_min_fetch:o.y<b?o.y:b __sync_add_and_fetch:o.y+b __sync_sub_and_fetch:o.y-b __sync_and_and_fetch:o.y&b __sync_or_and_fetch:o.y|b
- __sync_xor_and_fetch:o.y^b __sync_nand_and_fetch:~(o.y&b)
+ __sync_xor_and_fetch:o.y^b __sync_nand_and_fetch:(T)~(o.x&(U)b)
 pv ({struct{T y;}o={__atomic_load_n(a,5)};T n;while(n=@,!__atomic_compare_exchange((T*)a,&o.y,&n,0,5,5));o.y;})
  S__bun_cc_fetch_update
 pv ({struct{T y;}o={__atomic_load_n(a,5)};T n;while(n=@,!__atomic_compare_exchange((T*)a,&o.y,&n,0,5,5));n;})

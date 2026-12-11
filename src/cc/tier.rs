@@ -4,6 +4,7 @@ use crate::link::*;
 use crate::object::Kind;
 use crate::opt::{self, Input, Outcome, Output, Prologue, Wish};
 use crate::program::Tuning;
+use crate::tail_calls::Callee;
 use crate::util::UVec;
 use crate::*;
 use core::ops::Range;
@@ -142,9 +143,16 @@ pub(crate) struct State {
     has_optimized: bool,
     depths: Depths,
     kept: opt::Kept,
+    /// Ahead of their first call, since work has last been taken.
+    optimized_out_of_turn: Vec<u32>,
 }
 
 impl State {
+    fn lend_what_is_kept(&mut self) -> opt::Kept {
+        self.optimized_out_of_turn.clear();
+        let stand_in = self.kept.stand_in();
+        core::mem::replace(&mut self.kept, stand_in)
+    }
     pub(crate) fn has_work(&self) -> bool {
         self.taken != self.entries.len()
     }
@@ -538,6 +546,18 @@ impl Tu {
         calls.for_each(|d| d.x &= !CALL_TAIL);
         Some((vars[2], shared))
     }
+    pub(crate) fn find_tail_calls(&mut self, f: &FnIr) {
+        let (l, traits) = (&mut self.g.link, &mut self.g.tier.kept.traits);
+        let (options, is_all_read) = (&self.g.options, self.g.lazy);
+        self.ir.find_tail_calls(f, &mut |ir, call| {
+            let g = call.a;
+            if l.defines(g) || (!is_all_read && l.may_yet_define(g)) {
+                return Callee::Own;
+            }
+            traits.look_up(g, l.name(g), l.target, options.trusts_name(l.name(g)));
+            traits.foreign_callee(ir, call)
+        });
+    }
     /// Settles how the code gets at what has a name.
     fn aim_references(&mut self, n: u32, caller: u32) {
         let (d, l) = (&mut self.ir.nodes[n], &mut self.g.link);
@@ -672,6 +692,15 @@ impl Tu {
         let mut to_gather = core::mem::take(&mut self.g.link.sets.to_gather);
         let held_back: BTreeSet<u32> = to_gather.iter().map(|it| it[2]).collect();
         let mut held = BTreeMap::new();
+        // The last steps of the optimizer may call them.
+        for g in self.library().into_iter().filter(|&it| it != 0) {
+            let l = &mut self.g.link;
+            let copies = l.inline_definitions.iter().filter(|it| it.of == g);
+            for it in Vec::from_iter(copies.map(|it| it.copy).chain([g])) {
+                l.syms[it].fl |= G_POINTED_TO;
+                l.consider(it);
+            }
+        }
         loop {
             let l = &mut self.g.link;
             let has_more = next < l.wanted.n() || !l.considered.is_empty();
@@ -827,6 +856,7 @@ impl Tu {
             let start = l.base + l.place_code(job, &code) as u64;
             l.syms[g].addr = start;
             l.syms[g].fl |= G_DEFINED | G_OPTIMIZED;
+            self.g.tier.optimized_out_of_turn.push(g);
             let file = self.g.bodies[l.syms[g].body].file;
             self.g.generated.push((start, g, file));
         }
@@ -854,14 +884,16 @@ impl Tu {
         Ok((!jobs.is_empty()).then(|| Work {
             jobs,
             link: self.g.link.snapshot(),
-            kept: core::mem::take(&mut self.g.tier.kept),
+            kept: self.g.tier.lend_what_is_kept(),
             library,
             outcomes: Vec::new(),
         }))
     }
     pub(crate) fn hand_in(&mut self, work: Work) -> Res {
         let (l, tier, mut done) = (&mut self.g.link, &mut self.g.tier, Vec::new());
-        (tier.kept, tier.handed_in) = (work.kept, tier.taken);
+        let stand_in = core::mem::replace(&mut tier.kept, work.kept);
+        (tier.kept).take_over_from(&stand_in, &tier.optimized_out_of_turn);
+        tier.handed_in = tier.taken;
         for (job, outcome) in work.jobs.into_iter().zip(work.outcomes) {
             let Outcome::Code(code) = outcome else {
                 continue;

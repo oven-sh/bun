@@ -530,7 +530,8 @@ impl Loads<'_> {
                     }
                     CALL => {
                         let traits = self.objects.world.traits_of(&d);
-                        (is_sure || traits.fl & IS_HARMLESS != 0)
+                        let is_there = !self.objects.world.link.may_be_null(d.callee());
+                        (is_sure || (traits.fl & IS_HARMLESS != 0 && is_there))
                             && (traits.reads_nothing() || writes.is_empty())
                     }
                     // What is made of it knows what the guard has told.

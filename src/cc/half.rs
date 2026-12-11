@@ -40,6 +40,8 @@ impl Tu {
                 T_FLOAT,
             );
         }
+        // No different from the call.
+        self.note_action();
         n = self.same_bits(n, F32);
         let description = match self.g.options.target.arch {
             Arch::X64 => "=r vcvtph2ps %1,%0",
@@ -64,6 +66,7 @@ impl Tu {
             let bits = half_from_double(value, is_brain);
             return Ok(self.iconst(I32, bits as i64));
         } else if let Some(description) = description {
+            self.note_action();
             let n = self.insn(F32, description, &[n]);
             return Ok(self.lane(n, U16, 0));
         }

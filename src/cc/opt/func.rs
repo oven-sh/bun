@@ -49,6 +49,8 @@ pub(super) const ROUNDING_ON_X64: [u8; 7] = [0, 9, 10, 11, 4, 12, 8];
 pub(super) const TAIL: u8 = 1;
 /// It is not worth inlining.
 pub(super) const KEPT: u8 = 2;
+/// It goes with `PURE`.
+pub(super) const IS_SURE_TO_RETURN: u8 = 4;
 pub(super) const PURE: u8 = 8;
 /// To nothing else that exists points what it returns.
 pub(super) const FRESH: u8 = 16;
@@ -343,6 +345,8 @@ pub(super) struct Func {
     pub(super) vars: Vec<u8>,
     /// In their order.
     pub(super) known_of_vars: Vec<(u32, Known)>,
+    /// For what is read without having been set.
+    pub(super) has_made_up_values: bool,
     pub(super) has_proofs: bool,
     pub(super) proven_on_entry: u64,
     /// Since the last epoch.

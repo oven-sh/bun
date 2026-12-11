@@ -9,6 +9,7 @@ use crate::target::{Arch, Convention, System};
 use crate::types::*;
 use crate::util::*;
 use crate::*;
+use core::cmp::Ordering;
 
 macro_rules! builtins { ($($($n:ident)? $s:literal),* $(,)?) => {
     $($(const $n: u32 = index_of(BUILTINS, $s) as u32;)?)*
@@ -77,6 +78,10 @@ const L_ALLOCA_OF_MICROSOFT: u8 = 158;
 const L_EXCEPTION_INFO: u8 = 159;
 const L_EXCEPTION_CODE: u8 = 160;
 const L_ABNORMAL_TERMINATION: u8 = 161;
+// Whoever defines them.
+const L_ENABLES_TRAPS: u8 = 162;
+const L_SETS_ENVIRONMENT: u8 = 163;
+const L_SETS_CONTROL_WORD: u8 = 164;
 pub(crate) static LIBC: &[(&str, u8)] = &[
     ("memcpy", L_MEMCPY),
     ("mempcpy", L_MEMPCPY),
@@ -86,6 +91,7 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("abs", L_ABS),
     ("labs", L_ABS),
     ("llabs", L_ABS),
+    ("imaxabs", L_ABS),
     ("fabs", L_FABS),
     ("fabsf", L_FABS),
     ("fabsl", L_FABS),
@@ -138,10 +144,20 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("_exception_code", L_EXCEPTION_CODE),
     ("_abnormal_termination", L_ABNORMAL_TERMINATION),
     ("feclearexcept", L_LOOKS_AT_EXCEPTIONS),
-    ("feenableexcept", L_LOOKS_AT_EXCEPTIONS),
+    ("feenableexcept", L_ENABLES_TRAPS),
+    ("fesetenv", L_SETS_ENVIRONMENT),
+    ("feupdateenv", L_SETS_ENVIRONMENT),
+    ("fesetmode", L_SETS_ENVIRONMENT),
+    ("_controlfp", L_SETS_CONTROL_WORD),
+    ("_controlfp_s", L_SETS_CONTROL_WORD),
+    ("_control87", L_SETS_CONTROL_WORD),
+    ("__control87_2", L_SETS_CONTROL_WORD),
     ("feholdexcept", L_LOOKS_AT_EXCEPTIONS),
     ("_clearfp", L_LOOKS_AT_EXCEPTIONS),
 ];
+fn exponent_of(x: f64) -> Option<f64> {
+    (x.is_normal()).then(|| (x.to_bits() >> 52 & 2047) as f64 - 1023.0)
+}
 pub(crate) fn returns_twice(name: &[u8]) -> bool {
     let bare = name.strip_prefix(b"_").unwrap_or(name);
     matches!(
@@ -565,18 +581,53 @@ impl Tu {
         };
         Ok(self.compatible(e.ty, result).then_some(e))
     }
+    #[cold]
+    fn note_whether_traps_are_enabled(&mut self, id: u32, base: u32) {
+        const MASKS: i64 = 0x8001f;
+        let args = self.args.slice(base, self.args.n()).as_chunks::<2>().0;
+        let number = |i: usize| {
+            let n = args.get(i)?[0];
+            self.is_const(n).then(|| self.nd(n).imm())
+        };
+        match self.idents[id].special {
+            L_ENABLES_TRAPS => (self.g.has_traps, self.f.flags) = (true, self.f.flags | FN_STRICT),
+            L_SETS_ENVIRONMENT => self.g.sets_environment |= number(0) != Some(-1),
+            _ => {
+                let at = (self.name(id) == b"_controlfp_s") as usize;
+                let (new, changed) = (number(at).unwrap_or(0), number(at + 1).unwrap_or(-1));
+                self.g.has_traps |= changed & !new & MASKS != 0;
+            }
+        }
+    }
     /// A call that is better done in place.
     #[inline(never)]
-    pub(crate) fn libc_call(&mut self, callee: Ex, base: u32, result: u8) -> Res<Option<Ex>> {
-        if self.is_like_any_function(callee) {
+    pub(crate) fn libc_call(
+        &mut self,
+        callee: Ex,
+        base: u32,
+        result: u8,
+        is_unused: bool,
+    ) -> Res<Option<Ex>> {
+        let (id, n) = (callee.aux, (self.args.n() - base) / 2);
+        let k = self.idents[id].special;
+        if (L_ENABLES_TRAPS..=L_SETS_CONTROL_WORD).contains(&k) {
+            self.note_whether_traps_are_enabled(callee.aux, base);
+            return Ok(None);
+        } else if self.is_like_any_function(callee) {
             return Ok(None);
         }
-        let (id, n) = (callee.aux, (self.args.n() - base) / 2);
+        // Another reading of the function may leave it a call.
+        if matches!(
+            k,
+            L_MEMCPY | L_MEMMOVE | L_MEMSET | L_FLOOR..=L_COPYSIGN | L_LRINT | L_LROUND
+        ) {
+            self.note_action();
+        }
         let arg = |s: &Self, i: u32| s.args[base + i * 2];
-        Ok(match (self.idents[id].special, n) {
-            (k @ (L_MEMCPY | L_MEMMOVE | L_MEMSET), 3) if self.is_const(arg(self, 2)) => {
+        Ok(match (k, n) {
+            (L_MEMCPY | L_MEMMOVE | L_MEMSET, 3) if self.is_const(arg(self, 2)) => {
                 let size = self.nd(arg(self, 2)).imm();
-                let (d, s) = (arg(self, 0), arg(self, 1));
+                let (mut d, s) = (arg(self, 0), arg(self, 1));
                 if !(0..=64).contains(&size)
                     || (k == L_MEMMOVE && !matches!(size, 1 | 2 | 4 | 8 | 16))
                     || (k == L_MEMSET && !self.is_const(s))
@@ -585,10 +636,13 @@ impl Tu {
                 {
                     return Ok(None);
                 }
-                if k != L_MEMSET && self.tok.k() == SEMI && self.f.at_statement {
+                if k != L_MEMSET && is_unused {
                     if let Some(n) = self.move_variable(d, s, size) {
                         return Ok(Some(rvx(n, T_VOID)));
                     }
+                }
+                if self.nd(d).fl & F_SIDE != 0 {
+                    d = self.stash(d);
                 }
                 let (first, again) = self.twice(d);
                 let c = if k == L_MEMSET {
@@ -625,16 +679,23 @@ impl Tu {
             }
             (L_ABS, 1) if self.nd(arg(self, 0)).ty <= I64 => {
                 let vt = self.nd(arg(self, 0)).ty;
-                let (first, again) = self.twice(arg(self, 0));
-                let z = self.iconst(vt, 0);
-                let (c, neg) = (self.cmp(C_LT, again, z), self.bin(SUB, vt, z, again));
+                let (mut n, traps) = (arg(self, 0), self.f.features & features::TRAPS != 0);
+                if traps {
+                    n = self.stash(n);
+                }
+                let ((first, again), z) = (self.twice(n), self.iconst(vt, 0));
+                let neg = match traps {
+                    true => self.unless_it_overflows(SUB, vt, z, again),
+                    false => self.bin(SUB, vt, z, again),
+                };
+                let c = self.cmp(C_LT, again, z);
                 let r = self.select(c, neg, again);
                 Some(rvx(
                     self.comma(first, r),
                     if vt == I32 { T_INT } else { self.t_ptrdiff },
                 ))
             }
-            (k @ (L_FABS | L_SQRT), 1)
+            (L_FABS | L_SQRT, 1)
                 if self.nd(arg(self, 0)).ty >= F32
                     && (k == L_FABS
                         || (self.may_leave_errno()
@@ -650,7 +711,7 @@ impl Tu {
                 };
                 Some(rvx(r, T_FLOAT + (vt - F32) as u32 * 4))
             }
-            (k @ (L_SQRT | L_FLOOR..=L_COPYSIGN), 1..=3) => {
+            (L_SQRT | L_FLOOR..=L_COPYSIGN, 1..=3) => {
                 let args = [0, 1, 2].map(|i| arg(self, i.min(n - 1)));
                 let vt = F64 - self.name(id).ends_with(b"f") as u8;
                 (result == vt && args.iter().all(|&it| self.nd(it).ty == vt))
@@ -658,7 +719,7 @@ impl Tu {
                     .flatten()
                     .map(|it| rvx(it, T_FLOAT + (vt - F32) as u32 * 4))
             }
-            (k @ (L_LRINT | L_LROUND), 1) => {
+            (L_LRINT | L_LROUND, 1) => {
                 let vt = F64 - self.name(id).ends_with(b"f") as u8;
                 let how = if k == L_LRINT { L_RINT } else { L_ROUND };
                 let ty = if self.name(id).starts_with(b"ll") {
@@ -673,7 +734,7 @@ impl Tu {
                     .flatten()
                     .map(|it| rvx(self.convert(F2I, result, it), ty))
             }
-            (k @ (L_RETURN_ADDRESS | L_PLACE_OF_RETURN_ADDRESS), 0) => {
+            (L_RETURN_ADDRESS | L_PLACE_OF_RETURN_ADDRESS, 0) => {
                 self.f.flags |= FN_FRAME;
                 let frame = self.mk(FRAMEADDR, I64, 0x10, 0, 0, 0, 0);
                 let mut n = self.add_off(frame, 8);
@@ -682,7 +743,7 @@ impl Tu {
                 }
                 Some(rvx(n, self.t_voidp))
             }
-            (k @ L_EXCEPTION_INFO..=L_ABNORMAL_TERMINATION, 0) => {
+            (L_EXCEPTION_INFO..=L_ABNORMAL_TERMINATION, 0) => {
                 let [information, code, is_abnormal] = self.f.of_exception;
                 // Not from an array: for ARM64, LLVM 23.1.1 drops the store of its first element.
                 let (v, ty) = match k {
@@ -757,11 +818,29 @@ impl Tu {
                 let (a, b, most) = (text(a)?, text(b)?, number(count)? as usize);
                 Some(a[..a.len().min(most)].cmp(&b[..b.len().min(most)]))
             }
-            (b"memcmp", &[a, b, count]) => Some(memory(a, count)?.cmp(&memory(b, count)?)),
+            (b"memcmp" | b"bcmp", &[a, b, count]) => {
+                Some(memory(a, count)?.cmp(&memory(b, count)?))
+            }
             _ => None,
         };
         if let Some(order) = order {
             return Some(self.iconst(I32, order as i64));
+        }
+        let span = |a: u32, b: u32, is_meant: bool| {
+            let (a, set) = (text(a)?, text(b)?);
+            let is_in_set = |c: u8| bun_highway::index_of_char(&set, c).is_some();
+            Some(a.iter().take_while(|&&c| is_in_set(c) == is_meant).count() as i64)
+        };
+        let value = match (name, &args[..]) {
+            (b"strspn", &[a, b]) => Some((I64, span(a, b, true)?)),
+            (b"strcspn", &[a, b]) => Some((I64, span(a, b, false)?)),
+            (b"isdigit", &[c]) => Some((I32, (48..58).contains(&number(c)?) as i64)),
+            (b"isascii", &[c]) => Some((I32, (0..128).contains(&number(c)?) as i64)),
+            (b"toascii", &[c]) => Some((I32, number(c)? & 127)),
+            _ => None,
+        };
+        if let Some((ty, value)) = value {
+            return Some(self.iconst(ty, value));
         }
         let found = match (name, &args[..]) {
             (b"strchr" | b"index", &[a, c]) => {
@@ -864,6 +943,22 @@ impl Tu {
     pub(crate) fn takes_quad(&self, function: &Type) -> bool {
         function.n != 0 && self.is_quad(self.params[function.first].ty) && !self.is_strict()
     }
+    fn whole_number_from_function(&mut self, name: &[u8], base: u32, mt: u8) -> Option<u32> {
+        let &[n, _] = self.args.slice(base, self.args.n()) else {
+            return None;
+        };
+        let x = (self.nd(n).op == FCONST && mt <= I64).then(|| self.fval(n))?;
+        let value = match name.strip_suffix(b"f").unwrap_or(name) {
+            b"iround" | b"lround" | b"llround" => x.round(),
+            b"irint" | b"lrint" | b"llrint" => x.round_ties_even(),
+            b"ilogb" => exponent_of(x)?,
+            _ => return None,
+        };
+        let limit = if mt == I64 { 63f64 } else { 31f64 }.exp2();
+        (-limit..limit)
+            .contains(&value)
+            .then(|| self.iconst(mt, value as i64))
+    }
     /// For where nothing can be called.
     #[cold]
     pub(crate) fn value_of_function(&mut self, callee: Ex, base: u32, mt: u8) -> Option<u32> {
@@ -872,6 +967,7 @@ impl Tu {
         } else if !matches!(mt, F32 | F64) {
             let name = self.name(callee.aux).to_vec();
             return (self.value_of_function_of_long_double(&name, base, mt))
+                .or_else(|| self.whole_number_from_function(&name, base, mt))
                 .or_else(|| self.value_of_function_of_text(&name, base));
         }
         let number = |&[n, _]: &[u32; 2]| match self.nd(n).op {
@@ -896,7 +992,7 @@ impl Tu {
             (b"cos", [x]) => x.cos(),
             (b"cosh", [x]) => x.cosh(),
             (b"exp", [x]) => x.exp(),
-            (b"exp10", &[x]) => 10f64.powf(x),
+            (b"exp10" | b"pow10", &[x]) => 10f64.powf(x),
             (b"exp2", [x]) => x.exp2(),
             (b"expm1", [x]) => x.exp_m1(),
             (b"log", [x]) => x.ln(),
@@ -923,6 +1019,21 @@ impl Tu {
             }
             (b"pow", &[x, y]) => x.powf(y),
             (b"fma", &[x, y, z]) if mt == F64 => x.mul_add(y, z),
+            (b"fma", &[x, y, z]) => (x as f32).mul_add(y as f32, z as f32) as f64,
+            (b"logb", &[x]) => exponent_of(x)?,
+            (b"nextafter", &[x, y]) => match (mt, x.partial_cmp(&y)?) {
+                (_, Ordering::Equal) => y,
+                (F64, Ordering::Less) => x.next_up(),
+                (F64, _) => x.next_down(),
+                (_, Ordering::Less) => (x as f32).next_up() as f64,
+                _ => (x as f32).next_down() as f64,
+            },
+            (b"remainder" | b"drem", &[x, y]) => {
+                let (y, rest) = (y.abs(), x.abs() % (2.0 * y.abs()));
+                let (is_odd, rest) = (rest >= y, if rest >= y { rest - y } else { rest });
+                let is_beyond = rest > y - rest || (rest == y - rest && is_odd);
+                x.signum() * if is_beyond { rest - y } else { rest }
+            }
             _ => return None,
         };
         let fits = value.is_finite() && (mt == F64 || (value as f32).is_finite());
@@ -1355,6 +1466,7 @@ impl Tu {
         let ty = self.without_atomic(self.t(p.ty).base);
         let mt = self.t(ty).mt;
         let v = self.conv(v, ty)?;
+        self.note_action();
         Ok(rvx(
             self.mk2(
                 ATOMIC,
@@ -1370,6 +1482,7 @@ impl Tu {
     }
     extern "C" fn cas(&mut self, p: Ex, expected: u32, desired: u32) -> u32 {
         let mt = self.t(self.t(p.ty).base).mt;
+        self.note_action();
         let old = self.mk(
             CMPXCHG,
             vt_of(mt),
@@ -1484,9 +1597,7 @@ impl Tu {
             EXPECT | EXPECT_WITH => {
                 let mut e = self.assignment()?;
                 self.expect(lex::COMMA)?;
-                if !matches!(self.tok.k(), SMALL | NUM) && e.k == E_COND {
-                    e = self.rv(e)?;
-                }
+                let end = self.now();
                 let c = self.arg()?;
                 let hint = if !self.is_const(c.n) {
                     0
@@ -1497,6 +1608,9 @@ impl Tu {
                 };
                 self.discard(c)?;
                 self.drop_args()?;
+                if end != self.now() {
+                    e = self.value_as_of(end, e)?;
+                }
                 if e.k == E_COND {
                     let bfw = IS_LONG;
                     return Ok(Ex { fl: hint, bfw, ..e });
@@ -1631,7 +1745,11 @@ impl Tu {
                 };
                 let ty = self.type_name()?;
                 self.pass_vectors_as_with(self.f.features);
-                self.following(convention, |it| it.va_arg(ap, ty))
+                let begins = self.ir.stmts.n();
+                let e = self.following(convention, |it| it.va_arg(ap, ty))?;
+                let e = self.rv(e)?;
+                self.note_value_of_call(e, begins);
+                Ok(e)
             }
             VA_COPY => {
                 let ((d, convention), (s, _)) = (self.list_arg()?, self.list_arg()?);
@@ -1752,7 +1870,7 @@ impl Tu {
                 let (which, long) = ((b - CLZ_) / 3, self.t(ty).mt == I64);
                 let (vt, bits) = if long { (I64, 64) } else { (I32, 32) };
                 let e = self.arg()?;
-                let mut n = self.conv(e, ty)?;
+                let mut n = self.conv(e, ty - (which >= 4) as u32 * 4)?;
                 if self.is_const(n) {
                     let v = self.nd(n).imm();
                     let u = if long { v as u64 } else { v as u32 as u64 };

@@ -448,7 +448,10 @@ impl<'a> Objects<'a> {
             CALL => {
                 let it = self.world.traits_of(d);
                 let may_be_errno = place.size <= 4 || place.size == ANY_SIZE;
-                (it.fl & SETS_ERRNO != 0 && may_be_errno && !f.is_named(place.root))
+                let root = f.at(place.root);
+                let is_errno =
+                    || root.op == GADDR && self.world.link.may_be_named(root.a, b"errno");
+                (it.fl & SETS_ERRNO != 0 && may_be_errno && (!f.is_named(place.root) || is_errno()))
                     || self.is_reached_by_call(f, v, it.writes, it.writes_private, place)
             }
             FENCE => self.is_shared(f, place),

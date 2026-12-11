@@ -4,7 +4,7 @@ use crate::features::{
 };
 use crate::float::Format;
 use crate::library::is_part_of_c_library;
-use crate::program::{Diagnostic, Language, LibraryOfFlags, Options};
+use crate::program::{Diagnostic, Language, LibraryOfFlags, Options, Variables};
 use crate::target::{Convention, Target};
 use crate::util::lossy;
 
@@ -551,6 +551,9 @@ impl Options {
                 self.clears_variables = true;
             }
             b"trivial-auto-var-init=uninitialized" => self.clears_variables = false,
+            b"stack-reuse=all" => self.places_shared_by = Variables::All,
+            b"stack-reuse=named_vars" => self.places_shared_by = Variables::Named,
+            b"stack-reuse=none" => self.places_shared_by = Variables::None,
             b"finite-loops" => self.finite_loops = Some(is_on),
             b"optimize-sibling-calls" => {
                 self.features = self.features & !KEEPS_FRAME | (!is_on as Features * KEEPS_FRAME);

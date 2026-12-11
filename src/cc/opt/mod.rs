@@ -67,7 +67,7 @@ use func::*;
 pub(crate) use library::{IS_THERE_WITH_AVX2, Library, library};
 pub(crate) use program::{Kept, Outcome, compile_all};
 use sweep::Search;
-use traits::{AsWritten, Traits};
+use traits::{AsWritten, Summary, Traits};
 use unroll::Aim;
 
 /// A function as it has been read.
@@ -190,6 +190,15 @@ impl<'a> World<'a> {
             it.keeps &= traits::ELSEWHERE;
         }
         it
+    }
+    /// The baseline looks at all arguments, and leaves what has not been set as it is.
+    fn is_optimized(&self, function: u32) -> bool {
+        !self.link.runs_here() || self.link.syms[function].fl & G_OPTIMIZED != 0
+    }
+    fn result_of(&self, call: &Inst) -> Option<Known> {
+        let (known, ty) = self.traits_of(call).result?;
+        (ty == call.ty && (self.is_optimized(call.a) || !self.link.defines(call.a)))
+            .then_some(known)
     }
     fn private_bit(&self, symbol: u32) -> u64 {
         (self.traits.flags(symbol) & traits::IS_PRIVATE != 0) as u64
@@ -365,15 +374,12 @@ fn settle(f: &mut Func, c: Cfg, world: &World<'_>, is_late: bool) -> Cfg {
     c
 }
 
-/// None if that is left to the baseline.
-fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
-    #[cfg(debug_assertions)]
-    if debug::is_left_out(input.header.func, world) {
-        return None;
-    }
-    const MOST_NESTED_LOOPS: u32 = 64;
-    let f = &mut build::build(input, world)?;
-    let mut c = Cfg::of(f);
+const MOST_NESTED_LOOPS: u32 = 64;
+
+fn begin(input: &Input, world: &World<'_>) -> Option<(Func, Cfg)> {
+    let mut whole = build::build(input, world)?;
+    let f = &mut whole;
+    let c = Cfg::of(f);
     if c.loops.iter().any(|it| it.depth > MOST_NESTED_LOOPS) {
         return None;
     }
@@ -383,7 +389,18 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
     f.keep_in_memory_what_may_not_fit(&c);
     pass!(f, world, "built", ());
     pass!(f, world, "rename", rename::rename(f, &c));
-    let written = match world.link.runs_here() {
+    Some((whole, c))
+}
+
+/// None if that is left to the baseline.
+fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
+    #[cfg(debug_assertions)]
+    if debug::is_left_out(input.header.func, world) {
+        return None;
+    }
+    let (mut f, mut c) = begin(input, world)?;
+    let f = &mut f;
+    let mut written = match world.link.runs_here() {
         true => AsWritten::of(f, &c, world),
         false => AsWritten::default(),
     };
@@ -404,6 +421,11 @@ fn prepare(input: &Input, world: &World<'_>) -> Option<(Func, Cfg, AsWritten)> {
     let c = save_calls(f, c, world, Phase::Early);
     let c = split_slots(f, c, world, Phase::Early);
     cfg::find_cold_blocks(f, &c);
+    if f.has_made_up_values && world.link.runs_here() {
+        let (again, c) = begin(input, world)?;
+        let (again, c) = compact(&again, &c);
+        written.in_full = Some(Summary::of(&again, &c, AsWritten::default(), world));
+    }
     let (f, c) = compact(f, &c);
     Some((f, c, written))
 }

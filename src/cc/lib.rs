@@ -36,6 +36,7 @@ mod program;
 mod quad;
 pub mod relocatable;
 pub mod segments;
+mod sequence;
 mod sroa;
 mod stmt;
 mod tail_calls;

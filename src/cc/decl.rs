@@ -2754,7 +2754,9 @@ impl Tu {
         if !self.g.options.target.is_linux()
             && ty != T_VOID
             && match all.iter().find(|&&it| !self.is_hidden(it)) {
-                Some(&s) if is_fn => self.has_defined_function(s),
+                Some(&s) if is_fn => {
+                    self.has_defined_function(s) || self.syms[s].fl & SF_INLINE_ONLY != 0
+                }
                 Some(_) => placed.is_some_and(|it| it.fl & G_INIT != 0),
                 None => false,
             }
@@ -2899,10 +2901,14 @@ impl Tu {
         let d = self.syms[s];
         let l = &mut self.g.link;
         if l.syms[of].fl & G_PROVISIONAL != 0
-            && let Some(it) = l.provisional.iter().rfind(|it| it.of == of && it.tu == tu)
+            && let Some(at) = (l.provisional.iter()).rposition(|it| it.of == of && it.tu == tu)
         {
-            self.syms[it.sym].ty = d.ty;
-            return it.sym;
+            let former = l.provisional[at].sym;
+            if !self.definitions_that_yield.remove(&former) {
+                self.syms[former].ty = d.ty;
+                return former;
+            }
+            l.provisional.remove(at);
         }
         l.syms[of].fl |= G_PROVISIONAL;
         let fl = d.fl & !SF_WEAK | SF_STATIC | SF_NOINLINE;
@@ -3163,6 +3169,12 @@ impl Tu {
                         } else {
                             self.stand_in_for(sym)
                         };
+                        if stand_in != sym
+                            && self.is_inline_only(sym, s.storage, &at)
+                            && self.is_inline_as_in_gnu89(&at)
+                        {
+                            self.definitions_that_yield.insert(stand_in);
+                        }
                         self.function_definition(stand_in, ty, s.storage, &at)?;
                         if self.g.bodies[self.syms[sym].body].for_calls == 0 {
                             self.note_calls_of(sym);
@@ -3365,6 +3377,7 @@ impl Tu {
     pub(crate) fn local_declaration(&mut self, ahead: &Attr) -> Res {
         let mut s = self.specifiers_behind(ahead)?;
         if self.eat(SEMI)? {
+            self.end_expr();
             return Ok(());
         } else if self.tok.k() == K_STATIC_ASSERT {
             return self.static_assert();

@@ -206,6 +206,16 @@ fn from_asm_on(mut text: &[u8]) -> &[u8] {
     &[]
 }
 
+fn has_alloca(mut text: &[u8]) -> bool {
+    while let Some(at) = bun_highway::memmem(text, b"alloca") {
+        text = &text[at + 6..];
+        if !text.first().is_some_and(u8::is_ascii_alphabetic) {
+            return true;
+        }
+    }
+    false
+}
+
 /// For `extend_with_given`, since a string cannot hold `GIVEN`.
 fn given(kind: char, number: usize) -> String {
     format!("\u{1}{kind}{number}")
@@ -1670,7 +1680,6 @@ impl Tu {
                 .iter()
                 .any(|it| bun_highway::memmem(unseen, *it).is_some());
         let unseen = &g.files[core::mem::replace(&mut g.files_searched, g.files.len())..];
-        let is_in = |dirs: &[Vec<u8>], path: &[u8]| dirs.iter().any(|it| path.starts_with(it));
         let mentions_any = |mut text: &[u8]| {
             const START: &[u8] = b"__builtin_";
             let ends: [&[u8]; 7] = [
@@ -1687,7 +1696,8 @@ impl Tu {
             if g.options.target.follows_microsoft() && of_microsoft.iter().any(mentions) {
                 return true;
             }
-            if !from_asm_on(text).is_empty() || bun_highway::memmem(text, b"section").is_some() {
+            let words: [&[u8]; 3] = [b"section", b"strdupa", b"strndupa"];
+            if !from_asm_on(text).is_empty() || words.iter().any(mentions) || has_alloca(text) {
                 return true;
             }
             while let Some(at) = bun_highway::memmem(text, START) {
@@ -1699,12 +1709,8 @@ impl Tu {
             false
         };
         g.may_need_constants = g.may_need_constants
-            || unseen.iter().any(|it| {
-                (is_in(&g.options.include_dirs, &it.path)
-                    || !is_in(&g.options.system_include_dirs, &it.path))
-                    && !it.path.starts_with(crate::pp::OWN_HEADERS)
-                    && mentions_any(it.text(&g.text))
-            });
+            || (unseen.iter())
+                .any(|it| g.is_of_program(&it.path) && mentions_any(it.text(&g.text)));
         g.may_need_constants
     }
 }

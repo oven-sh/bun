@@ -41,6 +41,9 @@ pub(crate) const F_POST: u8 = 8;
 pub(crate) const ORDERED: u32 = 1;
 /// In `c` of the load of a vector: the address is a multiple of its size.
 pub(crate) const ALIGNED: u32 = 2;
+/// In `c` of `EXT`: it extends what a function returns, which is called like the one that is being read.
+pub(crate) const OF_RESULT: u32 = 1;
+pub(crate) const OF_RESULT_THAT_IS_BOOL: u32 = 2;
 /// In `c` of a comparison of floating point numbers: NaN raises an exception.
 pub(crate) const SIGNALS: u32 = 1;
 /// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.

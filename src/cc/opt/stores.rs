@@ -219,7 +219,7 @@ pub(super) fn keep_in_variables(f: &mut Func, c: &Cfg, world: &World<'_>) -> boo
             .collect();
         let exit_often: f32 = exits.iter().map(|&b| often[b as usize]).sum();
         let goes_on = |d: &Inst| match d.op {
-            CALL => d.fl & PURE != 0,
+            CALL => d.fl & IS_SURE_TO_RETURN != 0,
             LOAD | STORE => d.fl & (VOLATILE | IN_ORDER) == 0,
             INSN => d.x as u32 & P_STAYS == 0,
             _ => true,

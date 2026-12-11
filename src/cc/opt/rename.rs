@@ -151,6 +151,7 @@ pub(super) fn rename(f: &mut Func, c: &Cfg) {
             if d.op == SET {
                 set(&mut values, d.a, f.find(d.b));
             } else if d.op == GET {
+                f.has_made_up_values |= values[d.a as usize] == 0;
                 let value = match values[d.a as usize] {
                     0 => f.zero(d.ty),
                     value => value,
@@ -171,6 +172,7 @@ pub(super) fn rename(f: &mut Func, c: &Cfg) {
                 if phi < first_new {
                     break;
                 }
+                f.has_made_up_values |= values[f.at(phi).c as usize] == 0;
                 f.set_incoming(phi, index, values[f.at(phi).c as usize]);
             }
         }

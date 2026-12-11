@@ -18,7 +18,7 @@ impl Func {
     pub(super) fn is_passed(&self, v: V) -> bool {
         let d = self.at(v);
         match d.op {
-            CALL => d.fl & PURE != 0,
+            CALL => d.fl & IS_SURE_TO_RETURN != 0,
             INSN => d.x as u32 & P_STAYS == 0,
             _ => true,
         }

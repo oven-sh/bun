@@ -44,9 +44,12 @@ impl Tu {
             };
             flags |= (is_set && register == registers.stack_pointer) as u32 * FN_VLA;
         }
+        let link_register = (target.arch == Arch::Arm64) as Set * one(30);
         let of_stack = one(registers.frame_pointer) | one(registers.stack_pointer);
-        flags |= ((named | it.clobbered) & of_stack != 0) as u32 * FN_KEEPS_FRAME;
-        flags | ((named >> VECTOR0 != 0) as u32 * FN_HIDES_VALUES)
+        flags |= ((named | it.clobbered) & of_stack | named & link_register != 0) as u32
+            * FN_KEEPS_FRAME;
+        let hides = named >> VECTOR0 != 0 || (named & !of_stack != 0 && it.is_basic);
+        flags | (hides as u32 * FN_HIDES_VALUES)
     }
 
     fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {

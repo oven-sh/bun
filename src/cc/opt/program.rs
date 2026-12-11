@@ -6,7 +6,7 @@ use super::traits::*;
 use super::{AtWork, Input, Library, Name, Output, Tools, Wish, World, finish, improve, prepare};
 use crate::features::OPAQUE;
 use crate::ir::*;
-use crate::link::{G_FUNC, G_LOCAL, G_OPTIMIZED, G_POINTED_TO, Link};
+use crate::link::{G_FUNC, G_LOCAL, G_POINTED_TO, Link};
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -31,6 +31,17 @@ pub(crate) struct Kept {
 }
 
 impl Kept {
+    /// What makes do while this is being worked with.
+    pub(crate) fn stand_in(&self) -> Kept {
+        Kept {
+            traits: self.traits.only_wrappers(),
+            ..Kept::default()
+        }
+    }
+    /// The code of these has been made knowing no more than the stand-in.
+    pub(crate) fn take_over_from(&mut self, stand_in: &Kept, optimized: &[u32]) {
+        self.traits.take_over_from(&stand_in.traits, optimized);
+    }
     pub(crate) fn has(&self, symbol: u32) -> bool {
         self.number_of
             .get(symbol as usize)
@@ -187,7 +198,7 @@ pub(crate) fn compile_all(
         let (f, c, written) = prepare(inputs[i], &world)?;
         Some(Prepared {
             can_be_inlined: inputs[i].wish != Wish::Never && f.can_be_inlined(&c),
-            summary: Summary::of(&f, &c, &written, &world),
+            summary: Summary::of(&f, &c, written, &world),
             callee: Callee {
                 cost: f.cost(&c),
                 f,
@@ -255,6 +266,7 @@ pub(crate) fn compile_all(
         {
             let never_returns = |g: u32| kept.traits.flags(g) & NEVER_RETURNS != 0;
             if !never_returns(it.callee.f.symbol)
+                && !it.summary.is_as_written
                 && it.summary.callees().any(never_returns)
                 && !it.callee.f.can_return(&kept.traits)
             {
@@ -452,19 +464,15 @@ impl Func {
                 }
                 let it = world.traits_of(&d);
                 let is_pure = it.is_pure() && self.flags & FN_STRICT == 0;
-                self.insts[v].fl |=
-                    (is_pure as u8 * PURE) | ((it.fl & ALLOCATES != 0) as u8 * FRESH);
+                let returns = is_pure && it.fl & MAY_CALL_ITSELF == 0;
+                self.insts[v].fl |= (is_pure as u8 * PURE)
+                    | (returns as u8 * IS_SURE_TO_RETURN)
+                    | ((it.fl & ALLOCATES != 0) as u8 * FRESH);
                 has_changed |= self.uses[v] == 0 && self.is_removable(v);
-                // The baseline looks at all arguments, and leaves what has not been set as it is.
-                let l = world.link;
-                let is_optimized = !l.runs_here() || l.syms[d.a].fl & G_OPTIMIZED != 0;
-                if let Some((known, ty)) = it.result
-                    && ty == d.ty
-                    && (is_optimized || !l.defines(d.a))
-                {
+                if let Some(known) = world.result_of(&d) {
                     self.narrow(v, known);
                 }
-                if it.ignores != 0 && is_optimized {
+                if it.ignores != 0 && world.is_optimized(d.a) {
                     let matters =
                         |a: &[u32; 3]| a[1] >= A_STACK || it.ignores & bit_of_register(a[1]) == 0;
                     let kept: Vec<[u32; 3]> =

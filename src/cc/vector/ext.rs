@@ -71,7 +71,7 @@ impl Tu {
         self.binop(if is_or { BAR } else { AMP }, l, r)
     }
 
-    /// The statement that was to skip the vector, if there is any, keeps the scalar instead.
+    /// The scalar is kept in place of skipping the vector.
     #[cold]
     pub(crate) fn logical_with_vector(
         &mut self,
@@ -83,7 +83,8 @@ impl Tu {
         if l.k == E_COND {
             return self.err_about("scalar required, not", r.ty);
         } else if !self.is_const(l.n) {
-            l.n = self.release_slow(skip, l.n);
+            self.ir.stmts[skip].op = S_NOP;
+            l.n = self.evaluate_at(skip, l.n);
         }
         let (l, r) = (self.holds_in_lanes(l)?, self.holds_in_lanes(r)?);
         self.binop(if is_or { BAR } else { AMP }, l, r)

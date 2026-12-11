@@ -2,6 +2,7 @@ use crate::expr::*;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::G_DEFINED;
+use crate::sequence::{Argument, Use};
 use crate::types::*;
 use crate::*;
 use std::sync::Arc;
@@ -16,15 +17,19 @@ pub(crate) struct Template {
     shape: Vec<(u8, bool, i64)>,
     /// In how it passes vectors on.
     goes_by_caller: bool,
+    hands_on_narrow_result: bool,
 }
 const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
 const WRITTEN: u8 = 4;
 const WRITTEN_AGAIN: u8 = 8;
-const BESIDE_READ: u8 = 16; // of memory, which may come first
+const BESIDE_READ: u8 = 16; // of memory or a division, which may come first
 const MOST_TEMPLATES_BEING_READ: u32 = 64;
 const OBSTACLES: u32 =
     FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
+const HAS_TO: u32 = FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL | FN_ALLOCA;
+/// Of a function with `always_inline`, be it at the price of optimizing the caller.
+const HAS_TO_IF_TOLD: u32 = FN_ADDS_TO_SET | FN_HIDES_VALUES | FN_KEEPS_FRAME;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
 pub(crate) const B_READ: u8 = 4;
@@ -101,12 +106,13 @@ impl Ir {
     }
 }
 impl Template {
-    fn reads_what_others_write(&self, d: &Node) -> bool {
-        matches!(d.op, LOAD | OPAQUE | INSN) || (d.op == VAR && self.ir.vars[d.a].reg != NOREG)
+    fn shows_if_it_comes_early(&self, d: &Node) -> bool {
+        matches!(d.op, LOAD | OPAQUE | INSN | DIV..=UMOD)
+            || (d.op == VAR && self.ir.vars[d.a].reg != NOREG)
     }
     fn count_reads(&self, n: u32) -> u32 {
         let d = self.ir.nodes[n];
-        let mut count = self.reads_what_others_write(&d) as u32;
+        let mut count = self.shows_if_it_comes_early(&d) as u32;
         each_child!(d, self.ir.extra, |c| count += self.count_reads(c));
         count
     }
@@ -140,7 +146,7 @@ impl Template {
         // Next to assembly there may be no registers left for an expression.
         let early = early.filter(|_| !(d.op == SETVAR && self.ir.vars[d.a].reg != NOREG));
         let early = early.filter(|_| d.op != IS_KNOWN);
-        let early = early.map(|it| it - self.reads_what_others_write(&d) as u32);
+        let early = early.map(|it| it - self.shows_if_it_comes_early(&d) as u32);
         let mut is_first = true;
         each_child!(d, self.ir.extra, |c| {
             let is_first = core::mem::take(&mut is_first);
@@ -176,7 +182,8 @@ impl Tu {
                 flags = first?.map_or(flags, |it| it.f.flags);
             }
             let means_caller = is_always && flags & FN_NO_TIER == 0;
-            if t.f.flags & OBSTACLES != 0 || (t.f.flags & FN_FRAME != 0 && !means_caller) {
+            let obstacles = OBSTACLES & !(is_always as u32 * FN_ALLOCA);
+            if t.f.flags & obstacles != 0 || (t.f.flags & FN_FRAME != 0 && !means_caller) {
                 self.g.bodies[body].state |= B_REFUSED;
                 return Ok(None);
             }
@@ -186,6 +193,14 @@ impl Tu {
         Ok(Some(Arc::clone(
             &self.g.templates[self.g.bodies[body].templates[tier] as usize - 1],
         )))
+    }
+    pub(crate) fn has_to_be_inlined(&mut self, g: u32) -> Res<bool> {
+        let body = self.g.link.syms[g].body;
+        if body == 0 || !self.may_need_constants() {
+            return Ok(false);
+        }
+        let has_to = HAS_TO | HAS_TO_IF_TOLD | FN_ASM;
+        Ok((self.template_of(body)?).is_some_and(|it| it.f.flags & has_to != 0))
     }
     #[cold]
     fn template_for_this_caller(
@@ -203,7 +218,8 @@ impl Tu {
             return Ok(plain);
         } else if !self.g.templates_for_callers.contains_key(&key) {
             let t = self.read_template(body, more)?;
-            let is_fit = t.f.flags & OBSTACLES == 0 && !t.f.flags & (FN_FRAME | FN_NO_TIER) != 0;
+            let is_fit = t.f.flags & OBSTACLES & !FN_ALLOCA == 0
+                && !t.f.flags & (FN_FRAME | FN_NO_TIER) != 0;
             if !is_fit && t.goes_by_caller {
                 return self.err("unsupported: a function that hands on wide vectors for its caller cannot be inlined");
             }
@@ -252,6 +268,7 @@ impl Tu {
         let changes = self.asm.changes();
         let f = self.function_body(b.sym, b.ty, body)?;
         let goes_by_caller = self.f.is_always_inlined && self.f.passes_vectors_its_own_way;
+        let hands_on_narrow_result = self.f.hands_on_narrow_result;
         self.asm.take_back(changes);
         self.end_late(state);
         self.g.link.labels.truncate(labels);
@@ -264,6 +281,7 @@ impl Tu {
             uses: Vec::new(),
             shape: self.shape_of(b.ty).collect(),
             goes_by_caller,
+            hands_on_narrow_result,
         };
         self.g.spare.push(ir);
         let mut uses = vec![0; t.ir.vars.len()];
@@ -361,13 +379,16 @@ impl Tu {
         }
         let first = self.g.bodies[body].templates[0] as usize;
         let flags = (self.g.templates.get(first.wrapping_sub(1))).map_or(0, |it| it.f.flags);
-        const HAS_TO: u32 = FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL;
         const WAITS: u32 = FN_ASM | FN_NEEDS_CONSTANTS;
+        // Assembly may leave something in a register, or call the system for what returns twice.
+        let has_to = match (fl & SF_ALWAYS_INLINE, self.g.tier.is_optimizing) {
+            (0, _) => HAS_TO,
+            (_, true) => HAS_TO | HAS_TO_IF_TOLD,
+            (_, false) => HAS_TO | HAS_TO_IF_TOLD | FN_ASM,
+        };
         let template = template.filter(|t| {
             ((t.f.flags | flags) & WAITS != WAITS || b.tu == self.index)
-                && ((t.f.flags | flags) & HAS_TO != 0
-                    || ((t.f.flags | flags) & FN_ADDS_TO_SET != 0 && fl & SF_ALWAYS_INLINE != 0)
-                    || (t.f.flags & FN_HIDES_VALUES != 0 && fl & SF_ALWAYS_INLINE != 0)
+                && ((t.f.flags | flags) & has_to != 0
                     || t.goes_by_caller
                     || (t.size <= limit
                         && t.f.flags & unwelcome == 0
@@ -432,77 +453,73 @@ impl Tu {
             param += 4;
         }
         self.next()?;
-        let (end_of_params, mut i) = (t.f.params + t.f.nparams * 4, 0);
-        let mut slots = [u32::MAX; 16];
+        let mut arguments = Vec::with_capacity(ft.n as usize);
+        let goal = core::mem::take(&mut self.f.goal);
         while self.tok.k() != RP {
+            let begin = self.now();
             let a = self.assignment()?;
             let a = self.rv(a)?;
-            if i >= ft.n || param >= end_of_params {
+            let i = arguments.len() as u32;
+            if i >= ft.n {
                 return self.err("too many arguments");
             }
             let pty = self.params[ft.first + i].ty;
-            let v = t.ir.extra[param];
-            let (uses, new) = (t.uses[v as usize], v + var0);
-            // The parameters live while the arguments that follow them are evaluated.
-            self.ir.vars[new].scope = outer;
-            if self.t(pty).mt < AGG {
-                let n = self.conv(a, pty)?;
-                let d = *self.nd(n);
-                let fixed = uses & WRITTEN == 0 && self.ir.vars[new].fl & V_VOLATILE == 0;
-                if fixed
-                    && (matches!(d.op, CONST | FCONST | LADDR | GADDR)
-                        || (uses & !BESIDE_READ == ONCE
-                            && (uses == ONCE || d.fl & F_SIDE == 0)
-                            // Other variables count on the calls of their own function only.
-                            && (d.fl & F_CALL == 0 || t.f.var1 - 1 == t.f.nparams)
-                            && i < 16)
-                        || (d.ty > F80 && self.bytes_of_constant(n).is_some()))
-                {
-                    self.subst[map + v] = n;
-                    if i < 16 {
-                        slots[i as usize] = self.hold(n);
-                    }
-                } else if uses == 0 {
-                    self.eval(n);
-                } else {
-                    if fixed
-                        && d.op == VAR
-                        && (self.ir.vars[d.a].reg, d.x) == (NOREG, self.ir.vars[new].mt)
-                    {
-                        self.ir.vars[new].same = d.a;
-                    }
-                    let s = self.set_var(new, n);
-                    self.eval(s);
-                }
-            } else {
-                let a = self.cast(a, pty)?;
-                let to = self.laddr(new, 0);
-                let d = *self.nd(a.n);
-                if a.k == E_MEM && uses & WRITTEN == 0 && d.op == LADDR {
-                    (self.ir.vars[new].same, self.ir.vars[new].off) = (d.a, d.b as i32);
-                }
-                let s = self.assign(memx(to, pty & !3), a)?;
-                self.discard(s)?;
-            }
-            param += 4;
-            i += 1;
+            let a = match self.t(pty).mt > V128 {
+                true => self.large_argument(a, goal),
+                false => a,
+            };
+            let a = match self.t(pty).mt {
+                AGG => self.cast(a, pty)?,
+                _ => rvx(self.conv(a, pty)?, pty),
+            };
+            let kind = match a.k {
+                E_MEM => Argument::InTurn,
+                _ => Argument::Value,
+            };
+            arguments.push((a, self.turn_since(begin, kind), t.ir.extra[param + i * 4]));
             if !self.eat(lex::COMMA)? {
                 break;
             } else if self.tok.k() == RP {
                 return self.err("expression expected");
             }
         }
-        if param != end_of_params {
+        if arguments.len() as u32 != ft.n {
             return self.err("too few arguments");
         }
         self.expect(RP)?;
-        // What has an effect is put off until it is used only if nothing has come in between.
-        for i in (0..i.min(16)).rev() {
-            let v = t.ir.extra[end_of_params - (ft.n - i) * 4];
-            if slots[i as usize] != u32::MAX {
-                self.subst[map + v] = self.release(slots[i as usize], self.subst[map + v]);
+        self.f.goal = goal;
+        let (mut rest, mut effects_are_due) = (Use::default(), false);
+        for (a, turn, _) in arguments.iter_mut().rev() {
+            let waits;
+            (a.n, waits) = self.argument_in_turn(a.n, *turn, &mut rest);
+            effects_are_due |= waits || a.k == E_MEM;
+        }
+        let goal = self.use_of_goal(goal);
+        let are_all_due = goal.meets(rest);
+        let has_effect = |tu: &Tu, a: &Ex| tu.nd(a.n).fl & F_SIDE != 0;
+        let last = arguments.iter().rposition(|it| has_effect(self, &it.0));
+        // GCC leaves to the caller what has been allocated, and Clang does not.
+        let frees = t.f.flags & FN_ALLOCA != 0 && !self.g.options.target.is_linux();
+        let may_wait = last.filter(|_| !effects_are_due && !are_all_due && !frees);
+        for (i, (a, _, v)) in arguments.iter_mut().enumerate() {
+            if has_effect(self, a) && a.k == E_MEM {
+                a.n = self.stash(a.n);
+            } else if has_effect(self, a) {
+                self.pass_to_template(t, *a, [core::mem::take(v), var0, map], may_wait == Some(i))?;
             }
         }
+        for (a, turn, v) in arguments.iter_mut().filter(|it| it.2 != 0 && are_all_due) {
+            if a.k == E_MEM {
+                a.n = self.stash(a.n);
+            } else if !self.is_read_when_called(a.n, *turn) {
+                self.pass_to_template(t, *a, [core::mem::take(v), var0, map], false)?;
+            }
+        }
+        let begins = self.ir.stmts.n();
+        for &(a, _, v) in arguments.iter().filter(|it| it.2 != 0) {
+            self.pass_to_template(t, a, [v, var0, map], true)?;
+        }
+        self.note_action();
         for v in 1..t.f.var1 {
             if self.subst[map + t.ir.vars[v].same] != 0 {
                 self.ir.vars[v + var0].same = 0;
@@ -522,12 +539,18 @@ impl Tu {
             .position(|s| !matches!(s.op, S_NOP | S_SCOPE))
             .unwrap();
 
-        let value = if stmts[real].op == S_RET && rmt != AGG {
+        let stack_pointer = frees.then(|| self.variable_with_stack_pointer());
+        let mut value = if stmts[real].op == S_RET && rmt != AGG && stack_pointer.is_none() {
             self.f.scope = outer;
             for v in var0 + 1..var0 + t.f.var1 {
                 self.ir.vars[v].scope = outer;
             }
-            self.clone_node(&c, stmts[real].a)
+            let value = self.clone_node(&c, stmts[real].a);
+            // Nothing of the caller may come in between what a function does.
+            match self.nd(value) {
+                d if d.fl & F_SIDE != 0 && d.op != CALL && rmt != VOID => self.stash(value),
+                _ => value,
+            }
         } else {
             let vt = vt_of(rmt);
             if rmt < AGG {
@@ -542,6 +565,11 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
+        if let Some(it) = stack_pointer {
+            let back = self.restore_stack_pointer(it);
+            self.eval(back);
+            self.f.flags |= FN_VLA;
+        }
         const PASSED_ON: u32 = FN_LOOPS
             | FN_ASM
             | FN_NO_TIER
@@ -552,21 +580,30 @@ impl Tu {
             | FN_SAVE_ALL
             | FN_KEEPS_FRAME
             | FN_VLA
+            | FN_ALLOCA
             | FN_HIDES_VALUES;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);
         if rmt == AGG {
-            let e = Ex {
+            let mut e = Ex {
                 fl: X_TEMP,
                 ..memx(self.laddr(result, 0), ret)
             };
-            return Ok(if self.is_wide(ret) {
-                self.load_wide(e)
-            } else {
-                e
-            });
+            if self.is_wide(ret) {
+                e = self.load_wide(e);
+            }
+            self.note_value_of_call(e, begins);
+            return Ok(e);
         }
+        if t.hands_on_narrow_result && value != 0 {
+            value = self.ext(rmt, value);
+            let is_alike = ft.fl & TF_AS_ON_WINDOWS == 0 && !self.f.is_as_on_windows;
+            if is_alike && self.nd(value).op == EXT {
+                self.ir.nodes[value].c = self.kind_of_narrow_result(ret);
+            }
+        }
+        self.note_value_of_call(rvx(value, ret), begins);
         if value == 0 && rmt < AGG {
             let vt = vt_of(rmt);
             return Ok(rvx(
@@ -579,6 +616,45 @@ impl Tu {
             ));
         }
         Ok(rvx(value, ret))
+    }
+    /// `v` is the parameter.
+    fn pass_to_template(&mut self, t: &Template, a: Ex, at: [u32; 3], may_wait: bool) -> Res {
+        let [v, var0, map] = at;
+        let (uses, new, n, d) = (t.uses[v as usize], v + var0, a.n, *self.nd(a.n));
+        self.ir.vars[new].scope = self.f.scope;
+        if self.t(a.ty).mt == AGG {
+            let to = self.laddr(new, 0);
+            if a.k == E_MEM && uses & WRITTEN == 0 && d.op == LADDR && may_wait {
+                (self.ir.vars[new].same, self.ir.vars[new].off) = (d.a, d.b as i32);
+            }
+            let s = self.assign(memx(to, a.ty & !3), a)?;
+            return self.discard(s);
+        }
+        let fixed = uses & WRITTEN == 0 && self.ir.vars[new].fl & V_VOLATILE == 0;
+        if fixed
+            && (matches!(d.op, CONST | FCONST | LADDR | GADDR)
+                || (uses & !BESIDE_READ == ONCE
+                    && (uses == ONCE || d.fl & F_SIDE == 0)
+                    // Other variables count on the calls of their own function only.
+                    && (d.fl & F_CALL == 0 || t.f.var1 - 1 == t.f.nparams)
+                    && may_wait)
+                || (d.ty > F80 && self.bytes_of_constant(n).is_some()))
+        {
+            self.subst[map + v] = n;
+        } else if uses == 0 {
+            self.eval(n);
+        } else {
+            if fixed
+                && may_wait
+                && d.op == VAR
+                && (self.ir.vars[d.a].reg, d.x) == (NOREG, self.ir.vars[new].mt)
+            {
+                self.ir.vars[new].same = d.a;
+            }
+            let s = self.set_var(new, n);
+            self.eval(s);
+        }
+        Ok(())
     }
     fn clone_stmts(&mut self, c: &Cloner, scope0: u32, result: u32) {
         let (t, weight, end) = (c.t, self.f.weight, self.label());
@@ -831,6 +907,7 @@ impl Tu {
                         self.f.flags |= FN_ASKS_WHAT_IS_KNOWN;
                         self.whether_known(a)
                     }
+                    ALLOCA => self.alloca(a),
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),
                     TRUNC => self.trunc(a),

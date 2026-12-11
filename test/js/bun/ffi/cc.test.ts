@@ -1161,6 +1161,21 @@ describe("flags", () => {
     expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
   });
 
+  it.each([
+    ["-fstack-reuse=none", 0],
+    ["-fstack-reuse=named_vars", 1],
+    ["-fstack-reuse=none -fstack-reuse=all", 1],
+  ])("%s", (flags, expected) => {
+    const source = `
+      static int *volatile seen[2];
+      int f(void) {
+        { int a[4]; seen[0] = a; }
+        { int b[4]; seen[1] = b; }
+        return seen[0] == seen[1];
+      }`;
+    expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
   it.skipIf(isWindows || isArm64).each([
     ["-mno-red-zone", 1],
     ["-mno-red-zone -mred-zone", 0],
@@ -2081,6 +2096,14 @@ describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () 
       `int versioned(void), old(void); asm(".symver old, versioned@V1"); int f(void) { return versioned() * 10 + old(); }`,
       isMusl ? {} : { "c so": 21 },
     ],
+    namesake: [
+      `static const char *kept; void keep(const char *) asm("round");
+       void keep(const char *it) { kept = it; } int peek(void) { return *kept; }`,
+      `void round(const char *); int peek(void);
+       int look(int n) { volatile char room[256]; for (int i = 0; i < 256; i++) room[i] = n; return peek(); }
+       int f(void) { char line[64] = "abc"; round(line); return look(0); }`,
+      { "c so": 97 },
+    ],
   };
   let files: ReturnType<typeof tempDir>, dir: string;
   const run = async (...cmd: string[]) => {
@@ -2117,6 +2140,7 @@ describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () 
       run(compiler!, "-O1", "-w", "-fPIC", "-fcommon", "-fno-builtin", "-c", ...all.map(name => `made/${name}.c`)),
       shared("both"),
       shared("global"),
+      shared("namesake"),
       ...["versions", "former"].map(name => shared(name, "-Wl,--version-script=versions.map")),
     ]);
     await Promise.all(all.map(name => run(archiver!, "rcs", `lib${name}.a`, name + ".o")));

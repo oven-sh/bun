@@ -49,7 +49,7 @@ impl Func {
             LOAD => d.fl & (VOLATILE | IN_ORDER) == 0,
             ADD..=BITCAST => self.flags & FN_STRICT == 0,
             INSN => d.x as u32 & (P_WRITES | P_STAYS) == 0,
-            CALL => d.fl & PURE != 0,
+            CALL => d.fl & IS_SURE_TO_RETURN != 0,
             PARAM | PART | ALLOCA | SPSAVE | ASSUME | NOP => true,
             _ => false,
         }

@@ -135,19 +135,19 @@ impl Builder<'_> {
             return self.get(var);
         }
         let (d, address) = (self.ir.vars[var], self.address_of(var, 0));
-        self.load(d.mt, address, (d.fl & V_VOLATILE != 0) as u8 * VOLATILE)
+        self.load(d.mt, address, self.manner_of_access(&d))
     }
     fn write(&mut self, var: u32, value: V) {
         if self.is_value(var) {
             return self.set(var, value);
         }
         let (d, address) = (self.ir.vars[var], self.address_of(var, 0));
-        self.store(
-            d.mt,
-            address,
-            value,
-            (d.fl & V_VOLATILE != 0) as u8 * VOLATILE,
-        );
+        self.store(d.mt, address, value, self.manner_of_access(&d));
+    }
+    fn manner_of_access(&self, d: &Var) -> u8 {
+        let volatile = (d.fl & V_VOLATILE != 0) as u8 * VOLATILE;
+        let is_shared = d.fl & V_ADDR != 0 && self.is_barrier(volatile);
+        volatile | (is_shared as u8 * IN_ORDER)
     }
     /// What has come in a register of either kind.
     fn write_bits(&mut self, var: u32, value: V) {
@@ -164,14 +164,22 @@ impl Builder<'_> {
         ty > I64 && self.f.flags & FN_STRICT != 0
     }
     /// As with `/volatile:ms`.
-    fn order_of(&self, access: Node, volatile: u8) -> u8 {
-        let is_barrier = volatile != 0 && self.f.target.follows_microsoft() && !self.f.is_arm64;
-        (access.c == ORDERED || is_barrier) as u8 * IN_ORDER
+    fn is_barrier(&self, volatile: u8) -> bool {
+        volatile != 0 && self.f.target.follows_microsoft() && !self.f.is_arm64
     }
-    /// One that has an effect comes ahead of one that has none, as in the baseline.
+    fn order_of(&self, access: Node, volatile: u8) -> u8 {
+        (access.c == ORDERED || self.is_barrier(volatile)) as u8 * IN_ORDER
+    }
+    /// What calls comes first, as in the baseline, and then what has an effect.
+    fn turn_of(&self, n: u32) -> u8 {
+        match self.ir.nodes[n].fl & (F_CALL | F_SIDE) {
+            0 => 2,
+            F_SIDE => 1,
+            _ => 0,
+        }
+    }
     fn operands(&mut self, d: Node) -> (V, V) {
-        let has_effect = |n| self.input.ir.nodes[n].fl & F_SIDE != 0;
-        if has_effect(d.b) && !has_effect(d.a) {
+        if self.turn_of(d.b) < self.turn_of(d.a) {
             let b = self.value(d.b);
             return (self.value(d.a), b);
         }
@@ -241,12 +249,18 @@ impl Builder<'_> {
             self.value(d.a)
         };
         let mut words = vec![extra[d.b], extra[d.b + 1], self.scope, extra[d.b + 3] & 255];
-        for &[n, place] in extra.slice(d.b + 4, d.b + 4 + d.c * 2).as_chunks().0 {
-            let argument = self.ir.nodes[n];
-            words.extend(match place >= A_COPY {
-                true => [self.value(argument.a), place, self.ir.nodes[argument.b].b],
-                false => [self.value(n), place, 0],
-            });
+        words.resize(4 + d.c as usize * 3, 0);
+        let arguments = extra.slice(d.b + 4, d.b + 4 + d.c * 2).as_chunks().0;
+        for turn in 0..3 {
+            for (&[n, place], to) in arguments.iter().zip(words[4..].as_chunks_mut().0) {
+                let argument = self.ir.nodes[n];
+                if self.turn_of(n) == turn {
+                    *to = match place >= A_COPY {
+                        true => [self.value(argument.a), place, self.ir.nodes[argument.b].b],
+                        false => [self.value(n), place, 0],
+                    };
+                }
+            }
         }
         let at = self.f.extra.n();
         self.f.extra.extend(&words);
@@ -381,7 +395,7 @@ impl Builder<'_> {
                 self.load(d.x, address, volatile | in_order | aligned)
             }
             STORE => {
-                let (address, value) = (self.value(d.a), self.value(d.b));
+                let (address, value) = self.operands(d);
                 self.note_use_of(needed_for_type(d.x), self.ir.nodes[d.a].op == LADDR);
                 self.store(d.x, address, value, volatile | self.order_of(d, volatile));
                 value
@@ -397,7 +411,7 @@ impl Builder<'_> {
                 old
             }
             RMW => {
-                let (address, operand) = (self.value(d.a), self.value(d.b));
+                let (address, operand) = self.operands(d);
                 let old = self.load(d.x, address, 0);
                 let new = self.arithmetic(d.c as u8, d.ty, (d.c >> 8) as u8, old, operand);
                 self.store(d.x, address, new, 0);

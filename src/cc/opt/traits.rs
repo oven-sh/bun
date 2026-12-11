@@ -2,8 +2,10 @@
 use super::alias::Objects;
 use super::cfg::Cfg;
 use super::func::*;
+use super::library::has_shape;
 use super::{Input, World};
 use crate::ir::*;
+use crate::tail_calls::Callee;
 use crate::target::{Convention, Target};
 
 /// Beside the bits for the arguments in general registers: all that can be reached without them.
@@ -32,6 +34,8 @@ pub(super) const IS_NEVER_WRITTEN: u16 = 512;
 const HAS_BEEN_LOOKED_UP: u16 = 1024;
 /// It belongs to the C library.
 pub(super) const IS_DESCRIBED: u16 = 2048;
+/// Or call what does, so that it may never come to an end.
+pub(super) const MAY_CALL_ITSELF: u16 = 4096;
 
 /// It may call all whose address has got around.
 const AS_STRANGERS: u64 = 1 << 63;
@@ -98,6 +102,8 @@ pub(crate) struct Table {
     all: Vec<Traits>,
     /// What code that is not known may read and write of what is private.
     by_strangers: Option<[u64; 2]>,
+    /// See `find_wrappers`.
+    wrappers: Vec<u32>,
 }
 
 impl Table {
@@ -151,10 +157,45 @@ impl Table {
                     && ((it.header.flags & FN_STRICT != 0 && has_assembly(it))
                         || it.ir.symbols_named().any(|g| self.makes_strict(g)))
                 {
-                    self.at_mut(it.header.func).fl |= LOOKS_AT_FLOATING_POINT_STATE;
+                    self.note_wrapper(it.header.func);
                     has_more = true;
                 }
             }
+        }
+    }
+    fn note_wrapper(&mut self, symbol: u32) {
+        self.at_mut(symbol).fl |= LOOKS_AT_FLOATING_POINT_STATE;
+        self.wrappers.push(symbol);
+    }
+    pub(super) fn only_wrappers(&self) -> Table {
+        let mut few = Table::default();
+        self.wrappers.iter().for_each(|&it| few.note_wrapper(it));
+        few
+    }
+    pub(super) fn take_over_from(&mut self, other: &Table, optimized: &[u32]) {
+        for &it in &other.wrappers {
+            if !self.makes_strict(it) {
+                self.note_wrapper(it);
+            }
+        }
+        for &g in optimized {
+            let (it, known) = (self.at_mut(g), other.at(g));
+            (it.ignores, it.result) = (known.ignores, known.result);
+        }
+    }
+    pub(crate) fn foreign_callee(&self, ir: &Ir, call: &Node) -> Callee {
+        let arguments = ir.extra.slice(call.b + 4, call.b + 4 + call.c * 2);
+        let mut arguments =
+            (arguments.as_chunks().0.iter()).map(|&[it, place]| (ir.nodes[it].ty, place));
+        match self.at(call.a) {
+            it if it.fl & IS_DESCRIBED == 0
+                || it.keeps != ELSEWHERE
+                || !has_shape(it.shape, [call.ty, call.x], &mut arguments) =>
+            {
+                Callee::MayKeepArguments
+            }
+            it if it.fl & RETURNS_FIRST != 0 => Callee::ReturnsFirstArgument,
+            _ => Callee::ForgetsArguments,
         }
     }
 }
@@ -212,6 +253,8 @@ pub(super) struct Summary {
     written: Vec<u32>,
     /// It returns what these return, or null, and nothing else gets to see that.
     hands_on: Option<Vec<u32>>,
+    /// The function may do what has been left out.
+    pub(super) is_as_written: bool,
 }
 
 /// What the baseline does, which computes in vain as well.
@@ -220,6 +263,8 @@ pub(super) struct AsWritten {
     reads: u8,
     /// Of what does not belong to the C library.
     calls: Option<usize>,
+    /// If it may find other values than the optimizer has made up.
+    pub(super) in_full: Option<Summary>,
 }
 
 impl AsWritten {
@@ -260,12 +305,17 @@ impl AsWritten {
             }
         }
         let calls = Some(calls);
-        AsWritten { reads, calls }
+        let in_full = None;
+        AsWritten {
+            reads,
+            calls,
+            in_full,
+        }
     }
 }
 
 impl Summary {
-    pub(super) fn of(f: &Func, c: &Cfg, written: &AsWritten, world: &World<'_>) -> Summary {
+    pub(super) fn of(f: &Func, c: &Cfg, written: AsWritten, world: &World<'_>) -> Summary {
         let trusting = world.trusting();
         let objects = Objects::of(f, c, &trusting);
         let mut it = Summary {
@@ -276,6 +326,7 @@ impl Summary {
             read: Vec::new(),
             written: Vec::new(),
             hands_on: Some(Vec::new()),
+            is_as_written: false,
         };
         let source = |v: V| {
             let root = objects.root(f, v);
@@ -409,7 +460,16 @@ impl Summary {
         if f.features & crate::features::OPAQUE != 0 {
             (it.own, it.hands_on) = (Traits::UNKNOWN, None);
         }
-        it
+        let Some(mut whole) = written.in_full else {
+            return it;
+        };
+        (whole.own.ignores, whole.own.result) = (it.own.ignores, it.own.result);
+        whole.own.reads |= it.own.reads;
+        whole.sites.extend(it.sites);
+        whole.named.extend(it.named);
+        whole.escaped.extend(it.escaped);
+        whole.is_as_written = true;
+        whole
     }
     pub(super) fn callees(&self) -> impl Iterator<Item = u32> {
         self.sites.iter().map(|it| it.callee)
@@ -445,9 +505,10 @@ impl Table {
             *self.at_mut(g) = it;
         }
         self.by_strangers = is_called_by_strangers.map(|_| [0; 2]).or(self.by_strangers);
+        let callees_first = self.find_recursion(all);
         let mut has_changed = true;
         while core::mem::take(&mut has_changed) {
-            for &(g, summary) in all {
+            for &(g, summary) in callees_first.iter().map(|&i| &all[i as usize]) {
                 let before = self.all[g as usize];
                 let mut it = before;
                 for site in &summary.sites {
@@ -465,7 +526,7 @@ impl Table {
                     it.keeps |= through(callee.keeps);
                     it.reads_private |= callee.reads_private;
                     it.writes_private |= callee.writes_private;
-                    it.fl |= callee.fl & (ACTS | SETS_ERRNO);
+                    it.fl |= callee.fl & (ACTS | SETS_ERRNO | MAY_CALL_ITSELF);
                     it.fl |= (callee.fl & (NEVER_RETURNS | ALLOCATES) != 0) as u16 * ACTS;
                 }
                 let allocates = |&callee: &u32| self.flags(callee) & ALLOCATES != 0;
@@ -483,5 +544,37 @@ impl Table {
                 self.all[g as usize] = it;
             }
         }
+    }
+    /// Marks one of each circle at least. Returns their numbers, callees ahead of callers as far as that goes.
+    fn find_recursion(&mut self, all: &[(u32, &Summary)]) -> Vec<u32> {
+        const IS_OPEN: u32 = NONE - 1;
+        let mut number_of = vec![NONE; self.all.len()];
+        for (&(g, _), i) in all.iter().zip(0..) {
+            number_of[g as usize] = i;
+        }
+        let (mut order, mut open) = (Vec::with_capacity(all.len()), Vec::new());
+        for &(first, _) in all {
+            let mut next = first;
+            loop {
+                match number_of.get_mut(next as usize) {
+                    Some(&mut IS_OPEN) => self.all[next as usize].fl |= MAY_CALL_ITSELF,
+                    Some(&mut NONE) | None => {}
+                    Some(number) => {
+                        let i = core::mem::replace(number, IS_OPEN);
+                        open.push((i, all[i as usize].1.callees()));
+                    }
+                }
+                let Some((i, callees)) = open.last_mut() else {
+                    break;
+                };
+                next = callees.next().unwrap_or(NONE);
+                if next == NONE {
+                    number_of[all[*i as usize].0 as usize] = NONE;
+                    order.push(*i);
+                    open.pop();
+                }
+            }
+        }
+        order
     }
 }

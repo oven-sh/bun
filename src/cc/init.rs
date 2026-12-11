@@ -58,6 +58,19 @@ struct Dest {
     /// The member that counts, by the place and the level of a union.
     chosen: BTreeMap<(i64, u32), i64>,
 }
+/// What an initializer in the frame writes, in bits.
+#[derive(Copy, Clone)]
+pub(crate) struct Piece {
+    first: i64,
+    end: i64,
+    statements: Statements,
+}
+#[derive(Copy, Clone)]
+enum Statements {
+    /// From where those of the one before end.
+    UpTo(u32),
+    Clears(u32),
+}
 impl Dest {
     fn has_been_at(&self, off: i64) -> bool {
         off * 8 < self.high
@@ -284,6 +297,7 @@ impl Tu {
                 let c = self.copy(to, e.n, n);
                 self.eval(c);
                 d.covered += n;
+                self.end_piece(off * 8, t.size.max(n) * 8);
             }
             return Ok(self.t(e.ty).len);
         }
@@ -295,7 +309,9 @@ impl Tu {
             }
             d.covered += t.size;
             d.constants += (e.k == E_RV && self.is_const(e.n)) as u32;
-            return self.init_in_frame(d, ty, off, m, e).map(|()| 0);
+            self.init_in_frame(d, ty, off, m, e)?;
+            self.end_piece(off * 8, t.size * 8);
+            return Ok(0);
         }
         let p = d.at + off as u32;
         if t.mt < AGG {
@@ -328,6 +344,58 @@ impl Tu {
         }
         Ok(())
     }
+    fn end_piece(&mut self, first: i64, bits: i64) {
+        self.initialized.push(Piece {
+            first,
+            end: first + bits,
+            statements: Statements::UpTo(self.ir.stmts.n()),
+        });
+    }
+    /// GCC and Clang go by the place, and do not evaluate what is overridden. The object has been cleared ahead of `start`.
+    #[cold]
+    fn put_pieces_in_order(&mut self, pieces: u32, start: u32) {
+        // With a piece goes what overrides parts of it.
+        let (mut left, mut from) = (BTreeMap::<i64, (i64, Vec<Span<u32>>)>::new(), start);
+        for it in self.initialized.slice(pieces, self.initialized.n()) {
+            let mut around = it.first;
+            while let Some((&first, &(end, _))) = left.range(..it.end).next_back()
+                && end > it.first
+            {
+                if first >= it.first && end <= it.end {
+                    left.remove(&first);
+                    continue;
+                } else if first > it.first || end < it.end {
+                    return;
+                }
+                around = first;
+                break;
+            }
+            match it.statements {
+                _ if it.first == it.end => return,
+                Statements::UpTo(to) => {
+                    let all = left.entry(around).or_insert_with(|| (it.end, Vec::new()));
+                    all.1.push(core::mem::replace(&mut from, to)..to);
+                }
+                _ if left.contains_key(&around) => return,
+                _ => {}
+            }
+        }
+        for i in pieces..self.initialized.n() {
+            match self.initialized[i].statements {
+                Statements::UpTo(to) => self.restore_label_ahead_of(to),
+                Statements::Clears(at) => self.ir.stmts[at].op = S_NOP,
+            }
+        }
+        let more = self.begin_scope_of_expression_ahead_of(start);
+        let (end, parts) = (self.ir.stmts.n(), left.into_values().flat_map(|it| it.1));
+        let mut all = Vec::new();
+        for it in parts.chain(core::iter::once(from..end - more)) {
+            all.extend_from_slice(self.ir.stmts.slice(it.start + more, it.end + more));
+        }
+        self.ir.stmts.truncate(start + more);
+        self.ir.stmts.extend(&all);
+        self.forget_places_of_statements();
+    }
     fn init_bits(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member, e: Ex) -> Res {
         self.check_room(d, off, bytes_of_unit(m.unit) as i64)?;
         let first = off * 8 + m.bfo as i64;
@@ -335,7 +403,9 @@ impl Tu {
         d.high = d.high.max(first + m.bfw as i64);
         if d.at == 0 {
             let e = self.rv(e)?;
-            return self.init_in_frame(d, ty, off, m, e);
+            self.init_in_frame(d, ty, off, m, e)?;
+            self.end_piece(first, m.bfw as i64);
+            return Ok(());
         }
         let e = self.cast(e, ty)?;
         let halves = [e.n, if e.k == E_PAIR { e.aux } else { e.n }];
@@ -492,6 +562,11 @@ impl Tu {
         if d.at == 0 {
             let a = self.add_off(d.base, off);
             let z = self.zero(a, size);
+            self.initialized.push(Piece {
+                first: off * 8,
+                end: (off + size) * 8,
+                statements: Statements::Clears(self.ir.stmts.n()),
+            });
             self.eval(z);
         } else {
             (self.g.link).clear(d.at + off as u32, size as usize, &mut d.notes);
@@ -736,6 +811,9 @@ impl Tu {
         const MOST_IN_A_ROW: i64 = 8;
         let size = self.t(ty).size.max(0);
         d.revisits = true;
+        if d.at == 0 {
+            self.end_piece(0, 0);
+        }
         if size == 0 {
             return Ok(());
         } else if !m.is_bf {
@@ -927,6 +1005,14 @@ impl Tu {
             ty
         })
     }
+    fn values_have_effects_since(&self, node: u32) -> bool {
+        let mut since = self.ir.nodes.slice(node, self.ir.nodes.n()).iter();
+        since.any(|it| match it.op {
+            STORE => self.nd(it.a).op != LADDR || self.nd(it.b).fl & F_SIDE != 0,
+            COPY | ZERO => self.nd(it.a).op != LADDR,
+            _ => it.fl & F_SIDE != 0,
+        })
+    }
     pub(crate) extern "C" fn local_init(&mut self, l: Ex) -> Res<Ty> {
         let t = *self.t(l.ty);
         if l.k == E_VAR && t.kind == KVECTOR {
@@ -955,6 +1041,8 @@ impl Tu {
         }
         let slot = self.stmt(S_NOP, 0, 0, 0);
         let marker = self.f.expr_marker;
+        let (pieces, nodes, changes) =
+            (self.initialized.n(), self.ir.nodes.n(), self.asm.changes());
         let mut d = Dest {
             at: 0,
             base: l.n,
@@ -970,6 +1058,10 @@ impl Tu {
         };
         let len = self.initializer(&mut d, l.ty, 0, NO_MEMBER)?;
         debug_assert!(marker <= slot || self.f.expr_marker > slot);
+        if d.revisits && changes == self.asm.changes() && self.values_have_effects_since(nodes) {
+            self.put_pieces_in_order(pieces, slot + 1);
+        }
+        self.initialized.truncate(pieces);
         let mut ty = l.ty;
         let base = *self.nd(l.n);
         if t.size < 0 {

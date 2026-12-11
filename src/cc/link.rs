@@ -763,6 +763,10 @@ impl Link {
     pub(crate) fn name(&self, g: u32) -> &[u8] {
         &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
     }
+    /// A snapshot has no names.
+    pub(crate) fn may_be_named(&self, g: u32, name: &[u8]) -> bool {
+        self.syms[g].hash == hash(name)
+    }
     pub(crate) fn named_code(&self) -> impl Iterator<Item = u32> {
         (1..self.syms.n()).filter(|&g| {
             let (s, name) = (&self.syms[g], self.name(g));

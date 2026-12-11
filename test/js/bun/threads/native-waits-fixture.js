@@ -1,6 +1,8 @@
 import { CString, JSCallback, dlopen, read } from "bun:ffi";
 import { Database, constants } from "bun:sqlite";
 import assert from "node:assert";
+import fs from "node:fs";
+import { release } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 
 function barrier(count) {
@@ -42,6 +44,35 @@ const library = () =>
 const callback = run => new JSCallback(run, { args: ["ptr"], returns: "i32" });
 
 const cases = {
+  async "fs: short calls on local files keep the carrier"() {
+    const isExpected = process.platform === "linux" && process.env.BUN_JSC_jsThreadCarriers === "1";
+    const path = `${isExpected ? "/dev/shm/" : ""}${crypto.randomUUID()}`;
+    const [fd, bytes, state] = [fs.openSync(path, "w+"), Buffer.alloc(4), { turns: 0, isDone: false }];
+    const calls = [
+      () => assert.strictEqual(fs.writeSync(fd, "text", 0), 4),
+      () => assert.strictEqual(fs.readSync(fd, bytes, 0, 4, 0) && String(bytes), "text"),
+    ];
+    // For RESOLVE_CACHED.
+    if (release().localeCompare("5.12", "en", { numeric: true }) >= 0)
+      calls.push(() => assert.strictEqual(fs.readFileSync(path, "utf8"), "text"));
+    const keepsCarrier = call => {
+      const { turns } = state;
+      for (let i = 0; i < 20; i++) call();
+      return state.turns === turns || !isExpected;
+    };
+    const turn = async () => {
+      for (; !state.isDone; state.turns++) await new Promise(setImmediate);
+    };
+    const use = () => {
+      // It can be preempted.
+      for (const call of calls) assert.ok(Array(20).fill(call).some(keepsCarrier));
+      assert.throws(() => fs.readFileSync(`${path}.no`), { code: "ENOENT" });
+      assert.throws(() => fs.readFileSync("."), { code: "EISDIR" });
+      state.isDone = true;
+    };
+    await together(turn, use).finally(() => (fs.closeSync(fd), fs.unlinkSync(path)));
+  },
+
   async "SQLite: the busy handler waits for the transaction of another Thread"() {
     for (const open of waysToOpen) {
       const path = createDatabase();

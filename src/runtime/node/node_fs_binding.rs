@@ -11,6 +11,7 @@ use crate::node::fs::{
     self, AsyncCpTask, AsyncReaddirRecursiveTask, Flavor, FsArgument, FsReturn, NodeFS,
     NodeFSDispatch, NodeFSFunctionEnum, Op, args, async_, move_waiting_descriptors, ret,
 };
+use crate::node::types::PathOrFileDescriptor;
 
 // The (`args::*`, `ret::*`, `NodeFS::<method>`, `async_::*`) quadruples are
 // spelled out once in `node_fs.rs` (the `NodeFS::dispatch` table +
@@ -65,11 +66,19 @@ fn parse_and_dispatch<R: FsReturn, A: FsArgument, const THREADS: bool>(
     move_waiting_descriptors();
     let result = if !THREADS {
         dispatch_here(vm, |node_fs| dispatch(node_fs, &args))
-    } else if may_wait_for_peer && js_threads::shares_vm() {
-        // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
-        unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default(), &args)) }
     } else {
-        js_threads::blocking(|| dispatch_here(vm, |node_fs| dispatch(node_fs, &args)))
+        let mut opened = None;
+        if may_wait_for_peer && js_threads::shares_vm() && !is_brief(vm, &mut args, &mut opened) {
+            // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
+            unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default(), &args)) }
+        } else {
+            let result =
+                js_threads::blocking(|| dispatch_here(vm, |node_fs| dispatch(node_fs, &args)));
+            result.map_err(|err| match &opened {
+                Some((_, PathOrFileDescriptor::Path(path))) => err.with_path(path.slice()),
+                _ => err,
+            })
+        }
     };
     match result {
         Err(err) => Err(global.throw_value(err.to_js(global))),
@@ -88,6 +97,81 @@ fn dispatch_here<R>(vm: &'static VirtualMachine, dispatch: impl FnOnce(&mut Node
         node_fs.vm = Some(vm);
         dispatch(node_fs)
     })
+}
+
+/// A file, and the argument that its descriptor has replaced.
+type Opened = Option<(bun_sys::File, PathOrFileDescriptor<'static>)>;
+
+#[cfg(not(target_os = "linux"))]
+fn is_brief(_: &'static VirtualMachine, _: &mut dyn core::any::Any, _: &mut Opened) -> bool {
+    false
+}
+
+/// Whether the other Threads of the VM can wait for the call, which then cannot be waiting for them.
+#[cfg(target_os = "linux")]
+fn is_brief(
+    vm: &'static VirtualMachine,
+    args: &mut dyn core::any::Any,
+    opened: &mut Opened,
+) -> bool {
+    use crate::node::types::PathLikeExt as _;
+    use bun_sys::local_file::{self, Mount};
+
+    /// `None` for the whole file.
+    fn is_short_and_local(fd: bun_sys::Fd, length: Option<u64>) -> bool {
+        const MAX_LENGTH: u64 = 1 << 20;
+        #[thread_local]
+        static RECENT: core::cell::Cell<[Option<(Mount, bool)>; 8]> =
+            core::cell::Cell::new([None; 8]);
+
+        let Some((mount, size)) = local_file::mount_and_size_if_regular(fd) else {
+            return false;
+        };
+        if length.unwrap_or(size) > MAX_LENGTH {
+            return false;
+        }
+        let mut recent = RECENT.get();
+        if let Some((_, is_local)) = recent.iter().flatten().find(|it| it.0 == mount) {
+            return *is_local;
+        }
+        // SAFETY: it only makes a system call.
+        let is_local =
+            unsafe { js_threads::blocking_elsewhere(|| local_file::is_on_local_file_system(fd)) };
+        recent.rotate_right(1);
+        recent[0] = Some((mount, is_local));
+        RECENT.set(recent);
+        is_local
+    }
+
+    if let Some(read) = args.downcast_ref::<args::Read>() {
+        return is_short_and_local(read.fd, Some(read.length));
+    }
+    if let Some(write) = args.downcast_ref::<args::Write<'static>>() {
+        let length = write.length.min(write.buffer.slice().len() as u64);
+        return is_short_and_local(write.fd, Some(length));
+    }
+    let Some(read) = args.downcast_mut::<args::ReadFile<'static>>() else {
+        return false;
+    };
+    let path = match &read.path {
+        PathOrFileDescriptor::Fd(fd) => return is_short_and_local(*fd, None),
+        PathOrFileDescriptor::Path(path) => path,
+    };
+    if read.flag.as_int() != bun_sys::O::RDONLY
+        || bun_standalone_graph::is_bun_standalone_file_path(path.slice())
+    {
+        return false;
+    }
+    *opened = dispatch_here(vm, |node_fs| {
+        local_file::find_in_cache(path.slice_z(&mut node_fs.sync_error_buf))
+    })
+    .filter(|found| is_short_and_local(found.fd(), None))
+    .and_then(|found| local_file::reopen_for_reading(&found))
+    .map(|file| {
+        let path = core::mem::replace(&mut read.path, PathOrFileDescriptor::Fd(file.fd()));
+        (file, path)
+    });
+    opened.is_some()
 }
 
 fn lends_buffer(arguments: &[JSValue]) -> bool {

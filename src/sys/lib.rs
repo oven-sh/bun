@@ -824,6 +824,8 @@ impl AsFd for &Dir {
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux_syscall;
+#[cfg(target_os = "linux")]
+pub mod local_file;
 
 #[inline]
 pub fn is_regular_file(mode: Mode) -> bool {

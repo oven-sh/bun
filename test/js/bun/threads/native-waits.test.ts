@@ -19,6 +19,7 @@ async function run(cmd: string[], env = {}) {
 }
 
 const cases = [
+  "fs: short calls on local files keep the carrier",
   "SQLite: the busy handler waits for the transaction of another Thread",
   "SQLite: the other Threads run during a query",
   "SQLite: long queries on a shared cache",

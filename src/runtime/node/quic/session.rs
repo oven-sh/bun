@@ -971,7 +971,12 @@ impl QuicSession {
                 // streams (RFC 9000 s10.2.1). Raw QUIC only.
                 if remote && self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
                     stream.suppress_announce();
-                    if self.close_after_streams.get() && self.deferred_close.get().is_some() {
+                    let close_waits = if let Some((_, code, _)) = self.pending_graceful.get() {
+                        *code == 0 && self.has_opened_stream()
+                    } else {
+                        self.close_after_streams.get() && self.deferred_close.get().is_some()
+                    };
+                    if close_waits {
                         // No CONNECTION_CLOSE yet, and raw QUIC has no GOAWAY that stops new streams.
                         stream.refuse();
                     } else {

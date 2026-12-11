@@ -465,7 +465,10 @@ impl QuicStream {
         // Node's internal error code for raw QUIC.
         const CODE: u64 = 1;
         if let Some(s) = self.ls() {
-            s.reset(CODE);
+            // RFC 9000 §19.4: the peer must treat a reset of its own unidirectional stream as a connection error.
+            if !self.is_receive_only() {
+                s.reset(CODE);
+            }
             s.stop_sending(CODE);
             s.close();
         }

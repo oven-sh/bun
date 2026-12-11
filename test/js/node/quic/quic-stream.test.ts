@@ -3164,7 +3164,10 @@ describe("a session's streams", () => {
     expect(client.destroyed).toBe(true);
   });
 
-  test("opened by the peer after session.close() are reset", async () => {
+  test.each([
+    ["bidirectional", "createBidirectionalStream"],
+    ["unidirectional", "createUnidirectionalStream"],
+  ] as const)("that the peer opens after session.close() are refused (%s)", async (_, open) => {
     const arrived = Promise.withResolvers<any>();
     await using session = await pair(stream => arrived.resolve(stream), raw, raw);
     const { client } = session;
@@ -3172,13 +3175,12 @@ describe("a session's streams", () => {
     first.closed.catch(() => {});
     const serverStream = await arrived.promise;
     const closed = serverStream.session.close();
-    const second = await client.createBidirectionalStream({ body: "second" });
-    expect(
-      await second.closed.then(
-        () => "finished",
-        (err: any) => err.code,
-      ),
-    ).toBe("ERR_QUIC_APPLICATION_ERROR");
+    const second: any = await client[open]();
+    const stopped = Promise.withResolvers<any>();
+    second.onstopsending = stopped.resolve;
+    second.closed.catch(() => {});
+    second.writer.writeSync("second");
+    expect(await stopped.promise).toMatchObject({ code: "ERR_QUIC_APPLICATION_ERROR", errorCode: 1n });
     serverStream.setBody("response");
     expect(await readAll(first)).toBe("response");
     await closed;

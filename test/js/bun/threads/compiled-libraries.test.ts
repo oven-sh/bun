@@ -75,6 +75,22 @@ test.concurrent.each([
      }`,
   ],
   [
+    "a value of another type in a shared field of a declared type",
+    `class Box { value: unknown[] | null = null; }
+     const G = globalThis as any;
+     G.rings = [];
+     G.lies = JSON.parse('[1, 0.5, "text", {}]');
+     function work() {
+       const ring: any[] = new Array(64).fill(null);
+       G.rings.push(ring);
+       for (let i = 0; i < 2000; i++) {
+         ring[i & 63] = new Box();
+         ring[i & 63].value = G.lies[i & 3];
+         if (ring[i & 63].value !== G.lies[i & 3]) throw new Error("wrong value");
+       }
+     }`,
+  ],
+  [
     "a change to an own object whose like are only read by other threads",
     `class Point { x?: number = 1; y: number = 2; }
      const origin = new Point();

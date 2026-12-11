@@ -292,7 +292,7 @@ test.skipIf(!isASAN || isWindows)(
 test.skipIf(!isLinux)(
   "worker.terminate() kills a live Bun.$ subprocess",
   async () => {
-    // The interpreter teardown SIGKILLs the child the same way Cmd::deinit
+    // The interpreter teardown SIGKILLs the child the same way SubprocExec::drop
     // does for a live child. Nothing reaps it afterwards (the watcher was
     // detached), so "killed" shows as zombie or gone, read from /proc.
     using dir = tempDir("shell-worker-terminate-kill", {
@@ -342,4 +342,37 @@ test.skipIf(!isLinux)(
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "killed\n", stderr: "", exitCode: 0 });
   },
   60_000,
+);
+
+test.concurrent.skipIf(!isWindows).each(["cat > part && echo > marker", "cat | (cat > part && echo > marker)"])(
+  "terminating a worker is not the end of the input of %s",
+  async line => {
+    using dir = tempDir("shell-worker-terminate-input", {
+      "main.js": `
+        const { Worker, isMainThread } = require("worker_threads");
+        const fs = require("fs");
+        if (isMainThread) {
+          const worker = new Worker(__filename);
+          (async () => {
+            while (!fs.statSync("part", { throwIfNoEntry: false })?.size) await Bun.sleep(1);
+            await worker.terminate();
+            console.log(fs.existsSync("marker"));
+          })();
+        } else {
+          Bun.$\`${line}\`.quiet().then(() => {});
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stderr: "inherit",
+    });
+    proc.stdin.write("first half\n");
+    proc.stdin.flush();
+    expect(await proc.stdout.text()).toBe("false\n");
+    expect(await proc.exited).toBe(0);
+  },
 );

@@ -175,6 +175,10 @@ public:
         WTF::HashMap<String, unsigned> filesWithRestoredOriginal = {};
         // Files that were mocked while an earlier module was under the original's key, with the test file that mocked them. When it ends, `bun test` gives that module the key back.
         WTF::HashMap<String, unsigned> filesWithEarlierOriginal = {};
+        // Files that a preload ran and a test mocked over the mock of the preload's hook, with the last test file that did.
+        WTF::HashMap<String, unsigned> filesMockedOverHook = {};
+        // The ones of them that the hook mocked again in the same test file.
+        WTF::HashMap<String, unsigned> filesMockedAgainByHook = {};
 
         struct Matches {
             JSC::JSString* path { nullptr };
@@ -209,6 +213,8 @@ public:
             loadedByImportActual.clear();
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
+            filesMockedOverHook.clear();
+            filesMockedAgainByHook.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();
             compiledMocksOverPatches.clear();

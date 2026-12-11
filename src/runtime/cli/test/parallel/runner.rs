@@ -372,6 +372,10 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.option(
+        "--dns-result-order",
+        Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
+    );
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
@@ -421,7 +425,7 @@ fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> &'stat
 /// through, async dispose, etc.) gets to run, and on macOS — where there's no
 /// PDEATHSIG — coordinator death surfaces as channel close. Same `Channel`
 /// abstraction as the coordinator side: usockets over the socketpair on POSIX,
-/// `uv.Pipe` over the inherited duplex named-pipe on Windows.
+/// the inherited duplex pipe on Windows.
 #[derive(Default)]
 pub(crate) struct CoordinatorLink {
     channel: Channel,
@@ -540,7 +544,7 @@ fn run_files(
     vm: &VirtualMachine,
     link: &'static CoordinatorLink,
 ) -> u32 {
-    let end = bun_sys::File::from_fd(Fd::from_uv(3));
+    let end = bun_sys::File::from_fd(Fd::from_crt(3));
     if !Channel::adopt(ExtSlot::from(&link.channel), vm, end) {
         bun_core::pretty_errorln!("<red>error<r>: test worker failed to adopt IPC fd");
         Global::exit(1);
@@ -598,6 +602,7 @@ fn run_files(
                 .bun_test_root
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
         } else {
             Global::mimalloc_cleanup(false);
         }

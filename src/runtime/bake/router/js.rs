@@ -31,7 +31,7 @@ impl JSFrameworkRouter {
         let options = options.to_js();
         if !options.is_object() {
             return Err(global.throw_invalid_arguments(format_args!(
-                "FrameworkRouter needs an object as it's first argument",
+                "FrameworkRouter needs an object as its first argument",
             )));
         }
 
@@ -123,12 +123,11 @@ impl JSFrameworkRouter {
                     let params_obj =
                         JSValue::create_empty_object(global, params_out.params.len() as usize);
                     for param in params_out.params.slice() {
-                        // key/value borrow from `path`/pattern, both live here (RawSlice invariant)
                         // A file named `[0].tsx` produces a param name that's an array index.
                         params_obj.put_may_be_index(
                             global,
-                            &bun_core::StringView::borrow_utf8(param.key.slice()),
-                            bun_string_jsc::create_utf8_for_js(global, param.value.slice())?,
+                            &bun_core::StringView::borrow_utf8(param.key),
+                            bun_string_jsc::create_utf8_for_js(global, param.value)?,
                         )?;
                     }
                     params_obj
@@ -150,7 +149,11 @@ impl JSFrameworkRouter {
     fn route_to_json(&self, global: &JSGlobalObject, route_index: RouteIndex) -> JsResult<JSValue> {
         let route = self.router.route_ptr(route_index);
         let obj = JSValue::create_empty_object(global, 4);
-        obj.put(global, b"part", Self::part_to_js(global, &route.part)?);
+        obj.put(
+            global,
+            b"part",
+            Self::part_to_js(global, &self.router.part_of(route))?,
+        );
         obj.put(
             global,
             b"page",
@@ -189,7 +192,11 @@ impl JSFrameworkRouter {
     ) -> JsResult<JSValue> {
         let route = self.router.route_ptr(route_index);
         let obj = JSValue::create_empty_object(global, 4);
-        obj.put(global, b"part", Self::part_to_js(global, &route.part)?);
+        obj.put(
+            global,
+            b"part",
+            Self::part_to_js(global, &self.router.part_of(route))?,
+        );
         obj.put(
             global,
             b"page",

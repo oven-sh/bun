@@ -3,7 +3,45 @@
 use super::alias::NewAlias;
 use super::links::FixedMapper;
 use super::*;
+use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
+
+/// A set of function types with their mappers, at one bit each. The functions are numbered in the order in which they're
+/// added, so the methods of one type share a few words.
+#[derive(Default)]
+pub(super) struct SkippedInstantiations {
+    numbers: crate::util::FxHashMap<TypeId, u32>,
+    words: crate::util::FxHashMap<(MapperId, u32), u64>,
+    /// The entry of `words` that was read last. It may lack the bits that were added since.
+    last_read: Option<((MapperId, u32), u64)>,
+}
+
+impl SkippedInstantiations {
+    fn insert(&mut self, function: TypeId, mapper: MapperId) {
+        let next = self.numbers.len() as u32;
+        let number = *self.numbers.entry(function).or_insert(next);
+        *self.words.entry((mapper, number / 64)).or_default() |= 1 << (number % 64);
+    }
+
+    #[inline]
+    fn contains(&mut self, function: TypeId, mapper: MapperId) -> bool {
+        let Some(&number) = self.numbers.get(&function) else {
+            return false;
+        };
+        let (key, bit) = ((mapper, number / 64), 1 << (number % 64));
+        let has_bit = |(of, word): (_, u64)| of == key && word & bit != 0;
+        self.last_read.is_some_and(has_bit) || {
+            self.last_read = self.words.get(&key).map(|&word| (key, word));
+            self.last_read.is_some_and(has_bit)
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.numbers.clear();
+        self.words.clear();
+        self.last_read = None;
+    }
+}
 
 /// `Checker::type_parameters_in` of each type asked about and of each type under one. A type never changes, and refers only
 /// to types created before it.
@@ -374,9 +412,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut pairs = stored.to_vec();
         // Clones of one declaration, and the `this` types of nested classes, share a key.
-        pairs.sort_by(|x, y| {
-            (declaration(x.0).cmp(&declaration(y.0))).then_with(|| self.content_order(x.0, y.0))
-        });
+        pairs.sort_short_by_number(|it| declaration(it.0));
+        for same in pairs.chunk_by_mut(|x, y| declaration(x.0) == declaration(y.0)) {
+            same.shared_sort_by(|x, y| self.content_order(x.0, y.0));
+        }
         pairs.into()
     }
 
@@ -931,7 +970,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.flags(ty) & tf::TYPE_PARAMETER != 0 {
             under.mentioned.push(ty);
         } else if let TypeData::Synth(shape) = self.data(ty) {
-            for &sig in shape.call.iter().chain(&shape.construct) {
+            for &sig in shape.call().iter().chain(shape.construct()) {
                 if let SigData::Synth(SynthSig { type_params, .. }) = self.types().sig(sig) {
                     type_params.iter().for_each(|&it| under.note_own(it));
                 }
@@ -952,7 +991,7 @@ impl<'p, 's> Checker<'p, 's> {
                     mentioned.push(part);
                 }
             } else if let TypeData::Synth(shape) = self.data(part) {
-                for &sig in shape.call.iter().chain(&shape.construct) {
+                for &sig in shape.call().iter().chain(shape.construct()) {
                     if let SigData::Synth(SynthSig { type_params, .. }) = self.types().sig(sig) {
                         for &it in type_params.iter() {
                             if !own.contains(&it) {
@@ -967,8 +1006,8 @@ impl<'p, 's> Checker<'p, 's> {
         let pool = &self.type_parameters_in.pool;
         assert_eq!(mentioned, pool[range.0 as usize..range.1 as usize]);
         let mut kept = pool[range.1 as usize..range.2 as usize].to_vec();
-        own.sort_unstable_by_key(|it| it.0);
-        kept.sort_unstable_by_key(|it| it.0);
+        own.sort_by_number(|it| it.0);
+        kept.sort_by_number(|it| it.0);
         assert_eq!(own, kept);
     }
 
@@ -1153,23 +1192,80 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `type_of_instantiated_symbol` for a caller that has no use for a function type: counts the instantiation and
+    /// creates nothing. Returns false, and does nothing, unless `declared` is a function type whose instantiation only
+    /// looks up type parameters, and so neither resolves another type nor fails at a limit.
+    pub(super) fn skip_instantiation_of_function(
+        &mut self,
+        declared: TypeId,
+        mapper: MapperId,
+    ) -> bool {
+        let TypeData::Fns { mapper: own, .. } = *self.data(declared) else {
+            return false;
+        };
+        if self.skipped_instantiations.contains(declared, mapper) {
+            return true;
+        }
+        if mapper == MapperId::IDENTITY
+            || self.instantiation_depth >= 100
+            || self.instantiation_count >= 5_000_000
+            || self.stored_alias(declared).is_some()
+            || (self.types().mapping(own).iter()).any(|(param, value)| param != value)
+        {
+            return false;
+        }
+        self.skipped_instantiations.insert(declared, mapper);
+        let was_created = (self.recent_instantiations.get_tagged(declared.0, mapper.0)).is_some()
+            || (self.index_infos_in_instantiation.last()).is_some_and(|innermost| {
+                innermost.instantiations.contains_key(&(declared, mapper))
+            });
+        if !was_created {
+            self.instantiation_count += 1;
+            self.instantiations_computed += 1;
+        }
+        true
+    }
+
     /// `getTypeOfInstantiatedSymbol`. `links.resolvedType` caches the result, so only the first
     /// request for a symbol's type reaches `instantiateType`, adds to `instantiationCount` and can
     /// fail at a limit. There's no symbol here, so a cached result is treated as a symbol whose
     /// type is already resolved.
     pub(super) fn type_of_instantiated_symbol(
         &mut self,
+        name: Atom,
         declared: TypeId,
         mapper: MapperId,
     ) -> TypeId {
+        let key = (name, declared, mapper);
+        if self.instantiation_limit_hits != 0
+            && let Some(&known) = self.property_types_up_to_a_limit.get(&key)
+        {
+            self.instantiation_limit_hits += 1;
+            return known;
+        }
         if self.index_infos_in_instantiation.is_empty()
             && let Some((known, _)) = self.recent_instantiations.get_tagged(declared.0, mapper.0)
         {
             return TypeId(known);
         }
+        if self.skipped_instantiations.contains(declared, mapper) {
+            // tsgo has resolved this symbol's type, so neither limit applies.
+            let count = std::mem::take(&mut self.instantiation_count);
+            let depth = std::mem::take(&mut self.instantiation_depth);
+            let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
+            (self.instantiation_count, self.instantiation_depth) = (count, depth);
+            return ty;
+        }
         let (count, computed) = (self.instantiation_count, self.instantiations_computed);
+        let limits = self.limits;
         let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
-        if self.instantiations_computed == computed && self.instantiation_count < 5_000_000 {
+        if self.instantiation_count >= 5_000_000 {
+            cold_path();
+            // Otherwise the next statement that gets here goes on from here, up to the limit again.
+            if self.limits == limits && ty != TypeId::UNRESOLVED {
+                self.property_types_up_to_a_limit.insert(key, ty);
+            }
+        } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
         }
         ty
@@ -1183,20 +1279,60 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
     ) -> Option<TypeId> {
-        if !self.instantiated_symbol_links.contains_key(&sym) {
-            return None;
+        let mapper = self.compose(prop.mapper, outer);
+        if let Some(links) = self.instantiated_symbol_links.get(&sym)
+            && let Some(link) = links.iter().find(|link| link.0 == mapper)
+        {
+            return Some(link.1);
+        }
+        (self.p.instantiated_symbol_types).get(&self.task, &(sym, mapper))
+    }
+
+    /// True if `resolveObjectTypeMembers` calls `instantiateSymbol` for `sym`. It doesn't if every type argument is the type
+    /// parameter itself, as in `this.p`.
+    fn is_member_instantiated(&mut self, sym: Sym, mapper: MapperId) -> bool {
+        let mut mapping = self.types().mapping(mapper).iter();
+        mapping.any(|&(parameter, argument)| parameter != argument)
+            && !self.is_thisless_for_this_mapper(sym)
+    }
+
+    /// True if `link_of_instantiated_symbol` may find something.
+    #[inline]
+    pub(super) fn has_links_of_instantiated_symbols(&self) -> bool {
+        !self.instantiated_symbol_links.is_empty()
+            || (self.p.has_instantiated_symbol_types).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `getTypeOfVariableOrParameterOrProperty` assigns `links.resolvedType` only if it's nil, but returns its own result.
+    /// `getTypeOfInstantiatedSymbol` assigns that result, here `target_type`, to the instantiated symbol.
+    #[cold]
+    #[inline(never)]
+    fn keep_type_of_instantiated_symbol(
+        &mut self,
+        prop: &Prop,
+        sym: Sym,
+        outer: MapperId,
+        target_type: TypeId,
+        work: u64,
+    ) {
+        let Some(stored) = self.stored_in_cycle_since(work + 1) else {
+            return;
+        };
+        if prop.flags.contains(PropFlags::THISLESS) {
+            return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        let links = self.instantiated_symbol_links.get(&sym)?;
-        links
-            .iter()
-            .find(|link| link.0 == mapper)
-            .map(|link| link.1)
+        if !self.is_member_instantiated(sym, mapper) {
+            return;
+        }
+        let ty = self.instantiate(target_type, mapper);
+        (self.p.has_instantiated_symbol_types).store(true, std::sync::atomic::Ordering::Relaxed);
+        (self.p.instantiated_symbol_types).rewrite(&self.task, (sym, mapper), ty, stored);
     }
 
     /// The assignment in `getTypeOfInstantiatedSymbol`, after a `getTypeOfSymbol(links.target)`
-    /// that made a query. When `pushTypeResolution` fails, `getTypeOfAccessors` returns `errorType`
-    /// without assigning it.
+    /// that made a query. `self.work` was `work` before. When `pushTypeResolution` fails,
+    /// `getTypeOfAccessors` returns `errorType` without assigning it.
     #[inline(never)]
     pub(super) fn assign_resolved_type_of_instantiated_symbol(
         &mut self,
@@ -1204,10 +1340,15 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
         target_type: TypeId,
+        work: u64,
     ) {
-        let is_unassigned = self.found_cycle
-            && self.is_resolving(Query::Symbol(sym))
-            && self.p.symbol_types.get(&self.task, &sym).is_none();
+        let assigned = self.p.symbol_types.get(&self.task, &sym);
+        if assigned.is_some_and(|assigned| assigned != target_type) {
+            self.keep_type_of_instantiated_symbol(prop, sym, outer, target_type, work);
+            return;
+        }
+        let is_unassigned =
+            self.found_cycle && self.is_resolving(Query::Symbol(sym)) && assigned.is_none();
         if !is_unassigned && !self.instantiated_symbol_links.contains_key(&sym) {
             return;
         }
@@ -1215,7 +1356,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        if mapper == MapperId::IDENTITY || self.is_thisless_for_this_mapper(sym) {
+        if !self.is_member_instantiated(sym, mapper) {
             return;
         }
         // If `sym`'s type is assigned, the link is just its instantiation, so drop whatever a
@@ -1280,15 +1421,15 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if self.instantiation_limit_hits != 0
-            && let Some(&(under, known, is_tainted)) =
+            && let Some(&(under, known, tainted_under)) =
                 self.instantiations_up_to_a_limit.get(&(ty, mapper))
             && (under == 0 || under == serial)
+            && tainted_under.is_none_or(|outermost| outermost == self.serial_of_outermost())
         {
             // A cache hit records the same marks as recomputing it would.
             self.instantiation_limit_hits += 1;
-            if is_tainted {
-                self.note_limit();
-                self.mark_tainted_from(0);
+            if tainted_under.is_some() {
+                self.mark_tainted_by_limit();
             }
             return known;
         }
@@ -1379,8 +1520,9 @@ impl<'p, 's> Checker<'p, 's> {
                 // Otherwise `cache[key] = result`, which `popActiveMapper` clears.
                 if self.cycles == cycles_before && hit_the_limit && (is_stored || serial != 0) {
                     let under = if is_stored { 0 } else { serial };
+                    let tainted_under = is_tainted.then(|| self.serial_of_outermost());
                     self.instantiations_up_to_a_limit
-                        .insert((ty, mapper), (under, result, is_tainted));
+                        .insert((ty, mapper), (under, result, tainted_under));
                 }
                 result
             }
@@ -1552,12 +1694,13 @@ impl<'p, 's> Checker<'p, 's> {
                 // else they mention. If it maps them to what they're already mapped to, the type is
                 // its own instantiation. See `Shape::mapper`.
                 let (mut shape, mut mapper, mut target) = (shape, mapper, None);
-                if shape.instantiation_expression.is_some() || shape.mapper != MapperId::IDENTITY {
+                if shape.instantiation_expression().is_some() || shape.mapper != MapperId::IDENTITY
+                {
                     let new_mapper = self.map_mapper(shape.mapper, mapper);
                     if new_mapper == shape.mapper {
                         return ty;
                     }
-                    let created = shape.instantiation_target.unwrap_or(ty);
+                    let created = shape.instantiation_target().unwrap_or(ty);
                     if let TypeData::Synth(as_created) = self.data(created) {
                         if new_mapper == as_created.mapper {
                             return created;
@@ -1586,25 +1729,29 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     new.props.push(p);
                 }
-                for i in &shape.index {
+                for i in shape.index() {
                     new.index.push(IndexInfo {
                         key: self.instantiate(i.key, mapper),
                         value: self.instantiate(i.value, mapper),
                         ..*i
                     });
                 }
-                new.call.reserve_exact(shape.call.len());
-                new.call
-                    .extend(shape.call.iter().map(|&s| self.instantiate_sig(s, mapper)));
-                new.construct.reserve_exact(shape.construct.len());
+                new.call.reserve_exact(shape.call().len());
+                new.call.extend(
+                    shape
+                        .call()
+                        .iter()
+                        .map(|&s| self.instantiate_sig(s, mapper)),
+                );
+                new.construct.reserve_exact(shape.construct().len());
                 (new.construct).extend(
                     shape
-                        .construct
+                        .construct()
                         .iter()
                         .map(|&s| self.instantiate_sig(s, mapper)),
                 );
                 new.symbol_declared_at = shape.symbol_declared_at;
-                new.symbol = shape.symbol;
+                new.symbol = shape.symbol();
                 new.spread_rank = shape.spread_rank;
                 new.created_from = shape.created_from.map(|(left, right)| {
                     (
@@ -1613,15 +1760,16 @@ impl<'p, 's> Checker<'p, 's> {
                     )
                 });
                 // `instantiateAnonymousType`
-                new.instantiation_expression = shape.instantiation_expression;
+                new.instantiation_expression = shape.instantiation_expression();
                 new.instantiation_target = target;
                 new.is_js_literal = shape.is_js_literal;
-                new.is_object_rest_type = shape.is_object_rest_type;
+                new.is_object_rest_type = shape.is_object_rest_type();
                 new.mapper = self.map_mapper(shape.mapper, mapper);
                 let stored = self.end_scope_by_counters(scope);
-                if let Some(arguments) = shape.single_signature_arguments {
+                if let Some(arguments) = shape.single_signature_arguments() {
                     // `new` has no arguments, so it never equals `shape`.
-                    let is_unchanged = new.call == shape.call && new.construct == shape.construct;
+                    let is_unchanged =
+                        *new.call == *shape.call() && *new.construct == *shape.construct();
                     let instantiated = if is_unchanged { ty } else { self.synth(new) };
                     return self.single_signature_instantiation(
                         ty,
@@ -1667,8 +1815,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.keyof(t)
             }
             &TypeData::Substitution { base, constraint } => {
-                // A declared type has no mapper in tsgo. Here it has one of identity pairs.
-                if self.types().mapping(mapper).iter().all(|p| p.0 == p.1) {
+                // A declared type has no mapper in tsgo. Here it has one of identity pairs, and the members of an
+                // interface without a `thisType` have one for `this`.
+                let mut pairs = self.types().mapping(mapper).iter();
+                if pairs.all(|&(source, target)| {
+                    source == target
+                        || matches!(*self.data(source), TypeData::ThisParam(owner) if !self.has_this_type(owner))
+                }) {
                     return ty;
                 }
                 let base = self.instantiate(base, mapper);
@@ -1866,7 +2019,7 @@ impl<'p, 's> Checker<'p, 's> {
         let arguments = self.tuple(&arguments, &flags, false);
         self.synth(Shape {
             single_signature_arguments: Some(arguments),
-            ..(**shape).clone_in(self.arena)
+            ..shape.to_shape(self.arena)
         })
     }
 
@@ -2062,7 +2215,7 @@ impl<'p, 's> Checker<'p, 's> {
         own: MapperId,
         second: MapperId,
     ) -> MapperId {
-        let type_params = self.hir(file)[func].type_params;
+        let type_params = self.trees_of_any_file(file).hir[func].type_params;
         let types = self.types();
         let stored = types.mapping(own);
         let mut pairs: smallvec::SmallVec<[(TypeId, TypeId); 8]> = smallvec::SmallVec::new();
@@ -2082,13 +2235,20 @@ impl<'p, 's> Checker<'p, 's> {
                         self.instantiation_count += 1;
                     }
                     new = types.map(second, value).unwrap_or(value);
+                    if new != value && self.is_this_of_thisless_interface(value) {
+                        new = value;
+                    }
                 }
                 pairs.push((param, new));
             }
         } else {
             for &(param, value) in self.mapping_in_declaration_order(own).iter() {
                 if !self.is_declared_among(param, file, type_params) {
-                    pairs.push((param, self.instantiate(value, second)));
+                    let new = match self.is_this_of_thisless_interface(value) {
+                        true => value,
+                        false => self.instantiate(value, second),
+                    };
+                    pairs.push((param, new));
                 }
             }
         }
@@ -2140,6 +2300,12 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.types().mapper_of(&pairs)
+    }
+
+    /// True if `ty` stands for the `this` type of an interface that has none. `resolveClassOrInterfaceMembers` doesn't
+    /// instantiate the signatures of such an interface, so their type parameters aren't cloned.
+    fn is_this_of_thisless_interface(&mut self, ty: TypeId) -> bool {
+        matches!(*self.data(ty), TypeData::ThisParam(owner) if !self.has_this_type(owner))
     }
 
     /// `sig_mapper` for a construct signature of `class`, whose type parameters are the class's.
@@ -2196,7 +2362,7 @@ impl<'p, 's> Checker<'p, 's> {
         func: FnId,
         mapper: MapperId,
     ) -> Option<(MapperId, MapperId)> {
-        let own = self.hir(file)[func].type_params;
+        let own = self.trees_of_any_file(file).hir[func].type_params;
         if own.is_empty() {
             return None;
         }

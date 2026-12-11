@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
@@ -69,7 +70,7 @@ impl Rule for NoMultiStr {
 
     // Checks the strings that aren't expressions: keys, module specifiers, literal types.
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        cx.state.sort_unstable();
+        cx.state.sort_numbers();
         for token in cx.file().tokens() {
             if token.kind() == TokenKind::String
                 && strings::contains_js_line_break(token.text())

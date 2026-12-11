@@ -82,8 +82,6 @@ const changesIn = (results: Results) =>
   called(results).flatMap(({ name, changes }) => changes.map(change => `${name}: ${change}`));
 
 function defineTests() {
-  if (quiet.length === 0) return void test.skip("this build of Bun has no ahead-of-time compiler", () => {});
-
   let results: Results;
   beforeAll(async () => {
     results = await run({ filter });

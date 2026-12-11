@@ -12,6 +12,7 @@ use crate::hir::{
     VarKind, find_transpiled_mark, is_marked_as_commonjs, rare,
 };
 use crate::import_sites::{ImportScan, is_runtime_import};
+use bun_sort::SortByNumber;
 
 #[derive(Default)]
 struct VariableUses {
@@ -226,7 +227,7 @@ fn find_scopes_that_declare(
             }
         }
     }
-    scopes.sort_by_key(|it| it.start);
+    scopes.sort_by_number(|it| it.start);
     for &(symbol, _) in redeclared {
         if !declared_at_top.contains(&symbol)
             && let Some(first) = scopes.iter_mut().find(|it| it.symbol == symbol)

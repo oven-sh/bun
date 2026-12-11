@@ -812,23 +812,8 @@ pub(crate) extern "C" fn Bun__parseIpAddress(
     1
 }
 
-/// Replaces the octets at the start of `buffer` with their NUL-terminated text, and returns its length.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__formatIpAddress(buffer: &mut [u8; 64], is_ipv6: bool) -> usize {
-    let octets: [u8; 16] = core::array::from_fn(|i| buffer[i]);
-    let [a, b, c, d, ..] = octets;
-    let text = IpText::new(if is_ipv6 {
-        octets.into()
-    } else {
-        [a, b, c, d].into()
-    });
-    buffer[..text.len()].copy_from_slice(&text);
-    buffer[text.len()] = 0;
-    text.len()
-}
-
 /// A `%zone` is an interface name (`en0`) everywhere but Windows, where it is already the index.
-fn scope_index(zone: &[u8]) -> u32 {
+pub(crate) fn scope_index(zone: &[u8]) -> u32 {
     #[cfg(not(windows))]
     {
         let mut buf = [0u8; 64];
@@ -850,16 +835,6 @@ fn scope_index(zone: &[u8]) -> u32 {
     idx
 }
 
-#[cfg(windows)]
-pub(crate) mod inet {
-    #![allow(non_camel_case_types)]
-    use bun_sys::windows::ws2_32 as ws2;
-    pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
-    pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
-    pub(crate) use ws2::{AF_INET, AF_INET6};
-}
-
-#[cfg(not(windows))]
 pub(crate) mod inet {
     #![allow(non_camel_case_types)]
     // Make sure this is in line with IN6ADDR_ANY_INIT in `netinet/in.h` on all platforms.

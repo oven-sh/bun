@@ -7,17 +7,7 @@ type Members = {
 };
 
 export const membersChangingNothing: Readonly<Record<string, Members>> = {
-  "%DNSResolver%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPSServer%": {
-    methods: {},
-    getters: {},
-    accessors: {},
-  },
-  "%DebugHTTPServer%": {
+  "%ChannelWrap%": {
     methods: {},
     getters: {},
     accessors: {},

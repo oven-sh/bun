@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3df5d2644db4a035b3d4fdc2597dd4def4a570466397f5de1010dd7ad4427d60.
+// Written against that file with the SHA-256 63e54d9471f76ebf36398bcca65446692bb7c7ac6fe099d9afdd652ca26ca4ee.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1278,11 +1278,11 @@ class Worker extends EventEmitter {
     if (message !== "") {
       error = new Error(message, { cause: event });
     }
-    // Reshape the native 'ModuleNotFound ... (entry point)' error into node's
+    // Reshape the native 'Could not find the entry point "..."' error into node's
     // "Cannot find module '<path>'" (MODULE_NOT_FOUND).
     const errorMessage = error?.message;
-    if (typeof errorMessage === "string" && errorMessage.includes("(entry point)")) {
-      const m = /ModuleNotFound resolving "(.+?)"/.exec(errorMessage);
+    if (typeof errorMessage === "string") {
+      const m = /Could not find the entry point "(.+?)"/.exec(errorMessage);
       if (m) {
         error = new Error(`Cannot find module '${m[1]}'`, { cause: error });
         (error as any).code = "MODULE_NOT_FOUND";

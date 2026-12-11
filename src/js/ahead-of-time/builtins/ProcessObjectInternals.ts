@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a0e2a825e8f33b8bbbf8e99ec88171c15fc49cb62a07e8d2329131b02b690eb1.
+// Written against that file with the SHA-256 a0ca4ed32292bf4cd2a40fef6a821268228ec9c3f22cd6b046f31120f990d0a0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -40,7 +40,7 @@ interface StdioWriteStream extends $Node.Writable {
   fd: number;
   _type: "tty" | "fs";
   _isStdio: boolean;
-  _handle?: { fd: number; setBlocking(blocking: boolean): number };
+  _handle?: { fd: number; setBlocking(blocking: boolean): number; ref(): void; unref(): void; hasRef(): boolean };
   /** `tty.WriteStream` only. */
   _refreshSize(): void;
   destroySoon: $Node.Writable["destroy"];
@@ -117,7 +117,16 @@ export function getStdioWriteStream(
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
-    stream._handle = { fd, setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking) };
+    let hasRef = true;
+    stream._handle = {
+      fd,
+      setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
+      // Dummies, so that code written for Node does not throw: they only keep the flag that hasRef() returns, and nothing else
+      // reads it. An idle stream never holds the event loop, and a pending write always does.
+      ref: () => void (hasRef = true),
+      unref: () => void (hasRef = false),
+      hasRef: () => hasRef,
+    };
   }
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.
@@ -155,9 +164,9 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
     $debug("ref();", reader ? "already has reader" : "getting reader");
+    // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
     source.updateRef(forceUnref ? false : true);
-    source?.setFlowing?.(true);
 
     if (needsInternalReadRefresh) {
       needsInternalReadRefresh = false;
@@ -165,18 +174,21 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     }
   }
 
-  function disown() {
+  function disown(wasHeldByAnotherReader = !reader && native.locked) {
     $debug("unref();");
-    source?.setFlowing?.(false);
 
+    // A reader of Bun.stdin.stream() that came after pause() keeps the source.
+    if (reader || wasHeldByAnotherReader || !native.locked) source?.setFlowing?.(false);
+    if (wasHeldByAnotherReader) source?.updateRef?.(false);
     if (reader) {
       // releaseLock() rejects any in-flight internalRead() with a TypeError; that
       // rejection is handled there by observing that `reader` was cleared here.
       reader.releaseLock();
       reader = undefined;
       $debug("released reader");
+      // A paused source keeps nothing alive; its ref is for the next reader of Bun.stdin.stream().
+      source?.updateRef?.(!forceUnref);
     }
-    source?.updateRef?.(false);
   }
 
   const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
@@ -321,11 +333,12 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
+    const wasHeldByAnotherReader = !reader && native.locked;
     process.nextTick(() => {
       // Only disown if the stream is still paused (not resumed in the meantime)
       if (!stream.readableFlowing) {
         stream._readableState.reading = false;
-        disown();
+        disown(wasHeldByAnotherReader);
       }
     });
   });

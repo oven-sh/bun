@@ -83,7 +83,8 @@ export const bytes = (options: BytesOptions) => new BytesType(options);
 export const blob = new RefType(
   "Bun::Bindgen::IDLBlobRef",
   "globalThis.Blob",
-  "bun_jsc::webcore_types::Blob",
+  "bun_ptr::RefPtr<bun_jsc::webcore_types::RefCountedBlob>",
+  "from_raw",
   "Bindgen/IDLConvertBlob.h",
   [{ cpp: "Bun::Bindgen::Generated::JSBlob" }],
   null,

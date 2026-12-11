@@ -1,10 +1,11 @@
-// Bun's own tests of its transpiler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
-import { afterAll, expect } from "bun:test";
+// Bun's own tests of its transpiler and its bundler, run as compiled code. transpiler-parity-<n>.test.ts each ask a few of the files listed here.
+import { expect } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { basename, join } from "path";
 import { slot } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
+import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
 type CompileMode = "test file" | "child processes" | "bundles";
@@ -26,6 +27,7 @@ const files: { path: string; mode: CompileMode }[] = [
   { path: "test/js/bun/resolve/require-esm-transitive-tla.test.ts", mode: "child processes" },
   { path: "test/bundler/bundler_jsx.test.ts", mode: "bundles" },
   { path: "test/bundler/esbuild/ts.test.ts", mode: "bundles" },
+  { path: "test/bundler/bundler_dynamic_import_dce.test.ts", mode: "bundles" },
 ];
 
 const skipped: Record<string, string> = {
@@ -51,6 +53,12 @@ const untypedParameters = "TS7006: the parameters of the decorator have no types
 const blockFunctions = "block-level function declarations in CommonJS > known differences from node";
 const argumentsStaysALet =
   "`bun run` keeps a block function named `arguments` in its block, also where the name is a var";
+const dynamicImport = "bundler > dynamic_import_dce/";
+const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
+const storeThrows = "as under `bun run`, a store to the object of a module throws, and in a bundle it doesn't";
+const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
+const requiredAgain =
+  "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
 
 // path -> test name as `bun test` prints it -> why it fails.
 // A type error stops the build.
@@ -109,6 +117,24 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > ts/EnumTreeShaking/namespace-before.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumTreeShaking/namespace-after.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumRulesFrom_TypeScript_5_0/not-supported.ts": "TS2304: nothing declares capture",
+  },
+  "test/bundler/bundler_dynamic_import_dce.test.ts": {
+    [`${dynamicImport}GatedRequireBuildTimeTrue`]: "TS2304: nothing declares FEATURE_ON",
+    [`${dynamicImport}MethodCallThisIsNarrowedNamespace`]:
+      "as under `bun run`, `this` has every export, and in a bundle it doesn't",
+    [`${dynamicImport}NoSplitThenableImportee`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esm`]: callsThen,
+    [`${dynamicImport}ElideThenExport_esmMinify`]: callsThen,
+    [`${dynamicImport}InlineAwaitDotAssignBails`]: storeThrows,
+    [`${dynamicImport}InlineConstNsAssignBails`]: storeThrows,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esm`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitThroughCycleIsCopy_esmMinify`]: deadZone,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esm`]: requiredAgain,
+    [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esmMinify`]: requiredAgain,
+    [`${dynamicImport}RspackContextDynamicImportThis`]:
+      "it writes a module into the output folder after the build, and an executable has none",
+    [`${dynamicImport}ExternalReExportDestructureIsSnapshot_esm`]:
+      "its external package lies beside the bundle, where an executable doesn't look",
   },
 };
 
@@ -181,11 +207,13 @@ function commandFor(
   }
 }
 
-async function run(paths: string[], mode: CompileMode) {
+async function run(paths: string[], mode: CompileMode, part?: RegExp) {
   const log = join(String(directory), basename(paths[0]) + ".log");
   writeFileSync(log, "");
+  const { cmd, env } = commandFor(paths, mode, log);
   await using proc = Bun.spawn({
-    ...commandFor(paths, mode, log),
+    cmd: part ? [...cmd, `--test-name-pattern=${part.source}`] : cmd,
+    env,
     cwd: repoRoot,
     stdin: "ignore",
     stdout: "pipe",
@@ -222,7 +250,7 @@ async function run(paths: string[], mode: CompileMode) {
   };
 }
 
-async function check(path: string, mode: CompileMode, running: ReturnType<typeof run>) {
+async function check(path: string, mode: CompileMode, running: ReturnType<typeof run>, part?: RegExp) {
   const { signal, files, compiledRuns, ...ran } = await running;
   const { lines, passed, ...file } = files.get(path)!;
   const failed = file.failed.filter(name => !judgedByAClock.has(name));
@@ -233,7 +261,9 @@ async function check(path: string, mode: CompileMode, running: ReturnType<typeof
       ? 0
       : ran.exitCode;
   const tail = lines.slice(-60).join("\n");
-  const expected = Object.keys(expectedFailures[path] ?? {}).sort();
+  const expected = Object.keys(expectedFailures[path] ?? {})
+    .filter(name => part?.test(name) ?? true)
+    .sort();
   const groups = Object.keys(expectedFailuresOfGroups[path] ?? {});
   expect(
     {
@@ -265,8 +295,8 @@ async function check(path: string, mode: CompileMode, running: ReturnType<typeof
     ).toBe(true);
 }
 
-/** Asks the files named, each of which stands in `files`. */
-export function parity(paths: string[]) {
+/** Asks the files named, each of which stands in `files`. With `part`, only their tests whose names match it. */
+export function parity(paths: string[], part?: RegExp) {
   describe.concurrent("compile/aot/transpiler-parity", () => {
     beforeAll(async () => {
       directory = tempDir("transpiler-parity", { "wrapper.ts": wrapperSource, "use-wrapper.ts": preloadSource });
@@ -287,8 +317,10 @@ export function parity(paths: string[]) {
     let oneRun: ReturnType<typeof run> | undefined;
     for (const { path, mode } of asked) {
       const running = () =>
-        mode === "test file" ? (oneRun ??= slot(() => run(compiledThemselves, mode))) : slot(() => run([path], mode));
-      test(path, () => check(path, mode, running()), queueTimeout);
+        mode === "test file"
+          ? (oneRun ??= slot(() => run(compiledThemselves, mode, part)))
+          : slot(() => run([path], mode, part));
+      test(path, () => check(path, mode, running(), part), queueTimeout);
     }
   });
 }

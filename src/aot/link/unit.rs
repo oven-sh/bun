@@ -10,8 +10,8 @@ use crate::ir::{
 };
 use crate::load::ProgramFile;
 use crate::lower::{
-    CheckerTypeId, FamilyFacts, Fragment, ModuleFragment, NameOfHeir, ObjectTypeKey, SaidTypes,
-    SharedTables, TableLengths,
+    AppendedText, CheckerTypeId, FamilyFacts, Fragment, ModuleFragment, NameOfHeir, ObjectTypeKey,
+    SaidTypes, SharedTables, TableLengths,
 };
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
@@ -47,6 +47,7 @@ pub struct LinkUnit {
     pub(super) written_keys: Vec<PropertyKeyId>,
     pub(super) read_keys: Vec<PropertyKeyId>,
     pub(super) keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    pub(super) keys_written_by_parsers: Vec<PropertyKeyId>,
     pub(super) variable_definitions: Vec<(VariableId, Variable)>,
     pub(super) records: UnitRecords,
     pub(super) supertype_edges: Vec<(LayoutId, LayoutId)>,
@@ -108,6 +109,11 @@ impl LinkUnit {
         Some((self.file, types))
     }
 
+    pub fn take_appended_texts(&mut self) -> Option<(ProgramFile, Vec<AppendedText>)> {
+        let texts = core::mem::take(&mut self.module.appended_texts);
+        (!texts.is_empty()).then_some((self.file, texts))
+    }
+
     pub fn note_commit(&self, said_types: &SaidTypes) {
         self.shared.note_commit(self.lengths);
         let (file, is_checked) = (self.file.file, self.is_checked);
@@ -153,6 +159,7 @@ impl LinkUnit {
             written_keys: trimmed(fragment.written_keys),
             read_keys: trimmed(fragment.read_keys),
             keys_laid_by_descriptors: trimmed(fragment.keys_laid_by_descriptors),
+            keys_written_by_parsers: trimmed(fragment.keys_written_by_parsers),
             variable_definitions: trimmed(fragment.variables),
             records: UnitRecords {
                 eval_scopes: fragment.eval_scopes,

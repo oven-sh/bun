@@ -36,10 +36,10 @@ export const hasGuardedPages =
     process.execPath,
   ]).exitCode === 0;
 
-declare("a hardened build", () => (isHardened ? undefined : "this Bun was not built with --hardened=on"));
-declare("a locked environment", () =>
+declare("hardened build", () => (isHardened ? undefined : "this Bun was not built with --hardened=on"));
+declare("locked environment", () =>
   locksEnvironment ? undefined : "this Bun was not built with --hardened=on, or with --lock-environment=off",
 );
-declare("guarded pages", () =>
+declare("guard pages", () =>
   hasGuardedPages ? undefined : "this Bun was not built with --hardened=on, or with --guarded-pages=off",
 );

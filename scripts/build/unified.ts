@@ -35,12 +35,12 @@
  * fine-grained incremental during heavy single-file iteration.
  */
 
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { assert } from "./error.ts";
 import { fileOverrides } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
+import type { Graph } from "./graph.ts";
 import { slash } from "./shell.ts";
 
 /**
@@ -122,11 +122,8 @@ const noUnify: readonly string[] = [
   // `fs.constants`, breaking Node.js parity and test/js/node/fs/fs.test.ts.
   "src/jsc/bindings/ProcessBindingConstants.cpp",
 
-  // Defines extern "C" replacements for platform symbols (strncasecmp,
-  // fstat64, environ, ...). On Windows an earlier sibling can leak
-  // `#define strncasecmp _strnicmp`, turning the definition here into a
-  // duplicate of the CRT's _strnicmp. Independent of the flags-override
-  // exclusion, which is linux-lto-only.
+  // Defines extern "C" replacements for platform symbols (environ, the glibc
+  // __wrap_* set) and #undefs CRT macros, which would leak into siblings.
   "src/jsc/bindings/workaround-missing-symbols.cpp",
 
   // Platform cert loaders include OS crypto headers (<wincrypt.h>,
@@ -165,12 +162,19 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/highway_webp_encoder.cpp",
   // The highway TU for the checksums of gzip and zlib — same reason.
   "src/jsc/bindings/highway_checksums.cpp",
-  // The highway TU of the Brotli encoder — same reason.
+  // The highway TUs of the Brotli encoder — same reason.
   "src/jsc/bindings/highway_brotli.cpp",
+  // The highway TU of the DEFLATE compressor — same reason.
+  "src/jsc/bindings/highway_deflate.cpp",
+  "src/jsc/bindings/highway_brotli_quick.cpp",
   // The highway TU of src/zlib — same reason.
   "src/jsc/bindings/highway_zlib.cpp",
-  // The highway TU of the zstd encoder — same reason.
+  // The highway TUs of the zstd encoder — same reason.
   "src/jsc/bindings/highway_zstd.cpp",
+  "src/jsc/bindings/highway_zstd_ladder.cpp",
+  "src/jsc/bindings/highway_zstd_stages.cpp",
+  // The highway TU of the DEFLATE decoders — same reason.
+  "src/jsc/bindings/highway_inflate.cpp",
   // Declares its own minimal CGRect/kCFStringEncodingUTF8/kCFNumberDoubleType
   // so it doesn't pull a CoreGraphics load command; bundled with files that
   // include the real CF headers those names become ambiguous.
@@ -234,9 +238,8 @@ export interface UnifiedSplit {
  * .cpp files should NOT be passed here — those are already large single TUs
  * and are added to the compile list separately in bun.ts.
  */
-export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
+export function generateUnifiedSources(graph: Graph, cfg: Config, cxxSources: readonly string[]): UnifiedSplit {
   const outDir = resolve(cfg.buildDir, "unified");
-  mkdirSync(outDir, { recursive: true });
   const bundleSize = bundleSizeFor(cfg);
 
   // Files with active per-file flag overrides (flags.ts) can't share a TU
@@ -306,18 +309,17 @@ export function generateUnifiedSources(cfg: Config, cxxSources: readonly string[
       // across worktrees. slash(): clang accepts forward slashes everywhere;
       // native backslashes in `#include "C:\..."` are escape sequences.
       const body = chunk.map(f => `#include "${slash(relative(outDir, f))}"`).join("\n") + "\n";
-      writeIfChanged(out, body);
-      unified.push(out);
+      unified.push(graph.file(out, body));
       bundled.push(...chunk);
     }
   }
 
   // Prune stale bundles from previous configures (e.g. a directory shrank
-  // from 3 bundles to 1). They're not in the ninja graph so they wouldn't be
+  // from 3 bundles to 1). They're not in the graph so they wouldn't be
   // built, but leaving them confuses grep/clangd indexing.
   const live = new Set(unified.map(p => basename(p)));
-  for (const f of readdirSync(outDir)) {
-    if (f.endsWith(".cpp") && !live.has(f)) rmSync(resolve(outDir, f));
+  for (const f of existsSync(outDir) ? readdirSync(outDir) : []) {
+    if (f.endsWith(".cpp") && !live.has(f)) graph.remove(resolve(outDir, f));
   }
 
   return { unified, standalone, bundled };

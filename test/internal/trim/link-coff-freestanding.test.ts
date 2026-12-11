@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -35,7 +35,6 @@ import {
   output,
   plainLink,
   pointerRelocationType,
-  readPe,
   recordRelocationTypes,
   rustc,
   stateBytes,
@@ -47,6 +46,7 @@ import {
   type LinkOptions,
   type Machine,
 } from "./link-coff-support.ts";
+import { readPe } from "./pe-file.ts";
 import {
   buildGuardCrate,
   builtinUsing,
@@ -79,7 +79,8 @@ import {
   writeLinkInputs,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-coff-freestanding.test.ts";
 const machines: Machine[] = ["x64", "arm64"];
@@ -503,13 +504,13 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
       __attribute__((noinline)) int retained(int x) { return ${name}(x); }
       int main(int argc, char **argv) { return argc > 5 ? GUARDED(Extra, entered, argc) & 63 : retained(argc); }`;
     const objects = ["feature_code", "entry", "removable_shapes", "kept_shapes", "embedder", "main"];
-    const shapeSources = {
-      ...smallSources,
+    const shapesAndMain = {
       "entry.c": entryCalling("removable"),
       "removable_shapes.c": switching("removable", 700, "sink_of_removable = 21;"),
       "kept_shapes.c": switching("kept", 900),
       "main.c": mainCalling("kept"),
     };
+    const shapeSources = { ...smallSources, ...shapesAndMain };
     const compiledWith = (flags: string[]) =>
       Object.fromEntries(objects.map(name => [name, [...flags, ...framesInLeaves]]));
     const inputKinds: [string, LinkOptions][] = [
@@ -540,6 +541,21 @@ describe.concurrent.each(machines)("a trimmable link with lld-link and no librar
           expect(Math.max(...removable)).toBeLessThan(Math.min(...kept));
         }
       });
+    });
+
+    testLink("leave no entry behind in the table of functions, which gives up its pages", async () => {
+      using dir = tempDir("trim-coff-freestanding", { ...freestandingSources(1200), ...shapesAndMain });
+      const { executable, trimmedExecutable, summary, soundness } = await linked(
+        String(dir),
+        optionsWith({ objects, compileFlags: compiledWith(["-O1"]) }),
+      );
+      const { before, after } = soundness.functionEntries;
+      expect(before).toBeGreaterThan(1200);
+      expect(after).toBeGreaterThan(0);
+      expect(after).toBeLessThan(10);
+      const { sections } = readPe(trimmedExecutable);
+      expect(sections[sections.findIndex(({ name }) => name === ".pdata") + 1]!.name).toBe(".trimmed");
+      expect(statSync(executable).size - statSync(trimmedExecutable).size).toBe(summary.fileBytesSaved);
     });
 
     testLink("keep a record that a function of the feature shares with a function that stays", async () => {

@@ -118,7 +118,7 @@ pub(crate) fn take_appended_dependencies(this: &mut Lockfile, pkg: &mut Package,
     let buffers = &mut this.buffers;
     let bytes = buffers.string_bytes.as_slice();
     let mut appended = buffers.dependencies.split_off(off);
-    index_sort::sort_vec_by(&mut appended, |a, b| Dependency::cmp(bytes, a, b));
+    index_sort::sort_slice_by(&mut appended, |a, b| Dependency::cmp(bytes, a, b));
     let (off, len) = (off as u32, appended.len() as u32);
     buffers.dependencies.append(&mut appended);
     pkg.dependencies = ExternalSlice::new(off, len);
@@ -141,8 +141,9 @@ pub(crate) fn parse_manifest_bin(
 pub fn detect_and_load_other_lockfile(
     this: &mut Lockfile,
     dir: Fd,
+    dir_path: &[u8],
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> LoadResult {
     // check for npm-shrinkwrap.json, package-lock.json, yarn.lock, etc...
     // if it exists, do an in-memory migration
@@ -156,27 +157,25 @@ pub fn detect_and_load_other_lockfile(
         ("yarn.lock", zstr!("yarn.lock")),
         ("pnpm-lock.yaml", zstr!("pnpm-lock.yaml")),
     ] {
-        let Ok(file) = File::openat(dir, name_z, O::RDONLY, 0) else {
+        let Ok(data) = File::openat(dir, name_z, O::RDONLY, 0).and_then(|file| file.read_to_end())
+        else {
             continue;
         };
-        let Ok(data) = file.read_to_end() else {
-            continue;
-        };
-        found.push((name, name_z, file, data));
+        found.push((name, name_z, data));
     }
 
-    for (i, &(name, name_z, ref file, ref data)) in found.iter().enumerate() {
+    for (i, &(name, name_z, ref data)) in found.iter().enumerate() {
         // The name of the lockfile to try if this one cannot be migrated.
         let next = found.get(i + 1).map(|next| next.0);
-        let mut path_buf = bun_paths::path_buffer_pool::get();
         let migrate_result = match name {
             "yarn.lock" => yarn::migrate_yarn_lockfile(this, manager, log, data),
             "pnpm-lock.yaml" => migrate_pnpm_lockfile(this, manager, log, data),
             _ => {
-                let Ok(path) = bun_sys::get_fd_path(file.handle(), &mut path_buf) else {
+                let path = bun_paths::Path::resolve(&[dir_path, name.as_bytes()]);
+                let Ok(path) = path.check_len() else {
                     continue;
                 };
-                migrate_npm_lockfile(this, manager, log, data, path, dir, name, next)
+                migrate_npm_lockfile(this, manager, log, data, &path, dir, name, next)
             }
         };
         let err = match finish_migration(migrate_result, this, manager, log, &timer, name_z) {
@@ -204,7 +203,7 @@ pub fn detect_and_load_other_lockfile(
 fn migrate_pnpm_lockfile(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
 ) -> Result<LoadResult, Error> {
     match pnpm::migrate_pnpm_lockfile(this, manager, log, data) {
@@ -250,7 +249,7 @@ fn finish_migration(
     migrate_result: Result<LoadResult, Error>,
     lockfile: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     timer: &std::time::Instant,
     lockfile_name: &'static ZStr,
 ) -> Result<LoadResultOk, LoadResultErr> {
@@ -283,7 +282,7 @@ fn finish_migration(
     Ok(ok)
 }
 
-fn print_errors_and_reset(manager: &PackageManager, log: &mut bun_ast::Log) {
+fn print_errors_and_reset(manager: &PackageManager, log: &bun_ast::Log) {
     if !manager.options.log_level.is_silent() && log.has_errors() {
         let _ = log.print(Output::error_writer());
         Output::flush();
@@ -295,7 +294,7 @@ fn print_errors_and_reset(manager: &PackageManager, log: &mut bun_ast::Log) {
 pub(crate) fn parse_root_overrides(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     json: bun_ast::Expr,
     workspace_names: &WorkspaceMap,
@@ -391,7 +390,7 @@ fn pnpm_lockfile_version(data: &[u8]) -> &[u8] {
 
 fn report_migrated(
     manager: &PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     timer: &std::time::Instant,
     lockfile_name: &ZStr,
 ) {
@@ -399,7 +398,7 @@ fn report_migrated(
         log.reset();
         return;
     }
-    if log.warnings > 0 && !log.has_errors() {
+    if log.warnings.get() > 0 && !log.has_errors() {
         Output::flush();
         let _ = log.print(Output::error_writer());
         log.reset();
@@ -413,7 +412,7 @@ fn report_migrated(
 fn migrate_npm_lockfile(
     this: &mut Lockfile,
     manager: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     data: &[u8],
     abs_path: &[u8],
     dir: Fd,

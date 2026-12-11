@@ -59,7 +59,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn define_private_method(&mut self, head: ClassHead, is_standard: bool, member: MemberId) {
         let hir = self.file.hir;
         let node = hir[member];
-        let PropKey::Private(name) = hir.runtime_member_key(member) else {
+        let PropKey::Private(_) = hir.runtime_member_key(member) else {
             return;
         };
         let is_method = matches!(
@@ -69,6 +69,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !is_method || (is_standard && has_decorators(hir, node.modifiers)) {
             return;
         }
+        let Some(name) = self.file.bound.private_name_of_member(member) else {
+            return;
+        };
         let key = layouts::private_key(self.file, head.layout, name);
         self.set_position(node.name_pos);
         let closure = self.lower_method(node.func, PropertyName::Constant(key), head.value);
@@ -94,7 +97,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 values.unconverted_keys.extend(unconverted);
                 Some(name)
             }
-            PropKey::Private(name) => {
+            PropKey::Private(_) => {
+                let name = self.file.bound.private_name_of_member(member)?;
                 let key = layouts::private_key(self.file, head.layout, name);
                 Some(PropertyName::Constant(key))
             }

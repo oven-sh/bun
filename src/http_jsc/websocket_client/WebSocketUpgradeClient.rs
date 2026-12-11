@@ -49,27 +49,17 @@ use super::websocket_proxy::WebSocketProxy;
 use super::websocket_proxy_tunnel::WebSocketProxyTunnel;
 use crate::websocket_client::{ErrorCode, WebSocketClient};
 
-// LAYERING: SSLConfig was MOVE_DOWN'd from bun_runtime::api::server_config →
-// bun_http::ssl_config (data + as_usockets/for_client_verification). The
-// JSC-dependent `from_js` constructor stays in bun_runtime; the C-ABI
-// `Bun__WebSocket__parseSSLConfig` export therefore lives in
-// bun_runtime::socket::SSLConfig and bridges to this lower-tier type via
-// `into_http()`.
 use bun_http::ssl_config::SSLConfig;
 
 bun_core::define_scoped_log!(log, WebSocketUpgradeClient, visible);
 bun_core::declare_scope!(alloc, hidden);
 
-/// Opening-handshake timeout in seconds, normalised for uSockets' timer
-/// wheel (short-timeout counter wraps at 240 ticks; `set_timeout` routes
-/// larger values onto the minute-granularity long timer). 0 disables.
+/// Opening-handshake timeout in seconds. 0 disables.
 #[inline]
 fn handshake_timeout_seconds() -> core::ffi::c_uint {
-    bun_http::normalize_idle_timeout_seconds(
-        bun_core::env_var::BUN_CONFIG_WS_HANDSHAKE_TIMEOUT
-            .get()
-            .unwrap_or(120),
-    )
+    bun_core::env_var::BUN_CONFIG_WS_HANDSHAKE_TIMEOUT
+        .get()
+        .map_or(120, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX))
 }
 
 /// Max raw size of a response head. `--max-http-header-size` only counts header names, values and
@@ -186,8 +176,6 @@ pub struct HTTPClient<const SSL: bool> {
     // the suffix length so we don't hold a self-referential slice.
     to_send_len: Cell<usize>,
     response_parser: JsCell<ResponseParser>,
-    /// Unconsumed bytes, starting with a complete response head or with its body.
-    body: JsCell<Vec<u8>>,
     /// Created by the `ws` module, which runs its own handshake timer, validates the 101 itself and
     /// reads the body of a non-upgrade response.
     ws_mode: bool,
@@ -434,7 +422,6 @@ where
             input_body_buf: JsCell::new(input_body_buf),
             to_send_len: Cell::new(0),
             response_parser: JsCell::new(ResponseParser::default()),
-            body: JsCell::new(Vec::new()),
             ws_mode: websocket.is_ws_mode(),
             response_body: Cell::new(None),
             hostname: JsCell::new(ZBox::default()),
@@ -780,12 +767,7 @@ where
     /// connection if the head is malformed or too large. All interim responses together may be as
     /// large as one head, or a server could keep the client parsing them forever. The result
     /// depends only on the bytes received so far, not on how they were split across reads.
-    ///
-    /// `on_head` gets a copy and the head goes to `body`: a `handshake` listener can spin the event
-    /// loop, and the next read then appends after it.
     fn with_response_head(&self, data: &[u8], on_head: impl FnOnce(&Response, &[u8])) {
-        let mut received = self.body.take();
-        received.extend_from_slice(data);
         let cap = max_response_head_len();
         let options = HeadOptions {
             max_len: u32::try_from(cap).unwrap_or(u32::MAX),
@@ -793,14 +775,8 @@ where
             max_interim_len: cap,
             spare_capacity: 0,
         };
-        match self
-            .response_parser
-            .with_mut(|p| p.feed(&received, options))
-        {
-            Ok(Some((response, rest))) => {
-                self.body.set([&response.headers.buf, rest].concat());
-                on_head(&response, rest);
-            }
+        match self.response_parser.with_mut(|p| p.feed(data, options)) {
+            Ok(Some((response, rest))) => on_head(&response, rest),
             Ok(None) => {}
             Err(bun_http1::Error::HeadTooLong) => {
                 self.terminate(ErrorCode::ResponseHeadersTooLarge);
@@ -864,12 +840,11 @@ where
         if should_read_body {
             self.response_body
                 .set(Some(ResponseBody::from_response(response)));
-            self.body.set(rest.to_vec());
             // Emit 'unexpected-response' and any body bytes that arrived with the head before
             // draining microtasks, like node:http, whose parser finishes its current chunk.
             let _scope = vm.enter_event_loop_scope();
             ws.did_receive_handshake_response(response, false, &[]);
-            return self.handle_response_body(&[]);
+            return self.handle_response_body(rest);
         }
         let verdict = {
             // Don't drain microtasks between 'upgrade' and 'open'. `did_connect` drains them
@@ -889,7 +864,6 @@ where
                 // An 'upgrade' listener threw, so nothing validated the response. Like npm ws, stay
                 // CONNECTING until the user closes the WebSocket, and drop whatever else arrives.
                 self.response_body.set(Some(ResponseBody::UntilClose));
-                self.body.set(Vec::new());
                 drop(vm.enter_event_loop_scope());
                 return;
             };
@@ -910,8 +884,7 @@ where
         let (Some(mut body), Some(ws)) = (self.response_body.get(), self.cpp_websocket()) else {
             return;
         };
-        let mut chunk = self.body.take();
-        chunk.extend_from_slice(data);
+        let mut chunk = data.to_vec();
         let ended = body.decode(&mut chunk);
         self.response_body.set(Some(body));
         // `ws` has no timeout for the body, so use ours as an idle timeout between chunks.
@@ -977,9 +950,6 @@ where
         // Proxy tunnel established
         log!("Proxy tunnel established");
 
-        // Clear the body buffer for WebSocket handshake
-        self.body.with_mut(|b| b.clear());
-
         // Proxy state must exist if we're in proxy_handshake state.
         let Some(target_https) = self.proxy.get().as_ref().map(|p| p.is_target_https()) else {
             self.terminate(ErrorCode::ProxyTunnelFailed);
@@ -1042,30 +1012,28 @@ where
             return;
         };
 
-        // Use ssl_config if available, otherwise use defaults
-        let ssl_options: SSLConfig = match self.ssl_config.get().as_deref() {
-            Some(config) => config.clone(),
-            None => {
-                let mut c = SSLConfig::default();
-                c.reject_unauthorized = 0; // We verify manually
-                c.request_cert = 1;
-                let vm = bun_jsc::virtual_machine::VirtualMachine::get();
-                if let Some(ciphers) = vm.tls_default_ciphers() {
-                    c.set_default_ciphers(ciphers);
-                }
-                c
-            }
+        // The handshake completes whatever the chain is: `CppWebSocket::accepts_tls_peer` judges it.
+        let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+        let mut err = uws::create_bun_socket_error_t::none;
+        let ctx = match self.ssl_config.get().as_deref() {
+            Some(config) => vm.ssl_ctx_cache_get_or_create(
+                &config.as_usockets_for_client_verification(),
+                &mut err,
+            ),
+            None => vm.ssl_ctx_cache_get_or_create(
+                &vm.tls_config(Default::default(), false)
+                    .as_usockets_for_client_verification(),
+                &mut err,
+            ),
         };
 
         // Start TLS handshake
-        if tunnel
-            .start(&ssl_options, reject_unauthorized, initial_data)
-            .is_err()
-        {
+        let Some(ctx) = ctx else {
             drop(tunnel);
             self.terminate(ErrorCode::ProxyTunnelFailed);
             return;
-        }
+        };
+        tunnel.start(ctx, reject_unauthorized, initial_data);
 
         // Re-check proxy state: `start` dispatches SSLWrapper callbacks that
         // can fail the client and take `proxy`.
@@ -1325,21 +1293,7 @@ where
                 // socket data to the tunnel after we switch to .done.
                 let (ws, _cpp_ref) = self.outgoing_websocket.replace(None).unwrap();
 
-                // Switch to forwarding before entering C++. did_connect_with_tunnel
-                // dispatches `open`, and an open handler that spins the event loop
-                // (expect().resolves, a debugger pause) delivers socket data to
-                // handle_data while this frame is on the stack; with the state
-                // still `Reading` and `outgoing_websocket` taken, handle_data
-                // would fail the client and close the socket. In `Done` it hands
-                // the bytes to the tunnel, whose SSL engine is still inside the
-                // pass that decrypted the 101 and so queues them until that pass
-                // resumes, by which point C++ has attached the connected WebSocket.
-                // Same order as the non-tunnel arm below, which detaches the socket
-                // before did_connect.
                 self.state.set(State::Done);
-                // This struct stays alive for the whole connection and `Done` never reads `body`,
-                // so free it now.
-                self.body.set(Vec::new());
                 // The connected client holds its own.
                 self.poll_ref.unref(VirtualMachineRef::get().loop_ctx());
 
@@ -1399,7 +1353,6 @@ where
     pub(crate) fn memory_cost(&self) -> usize {
         let mut cost: usize = core::mem::size_of::<Self>();
         cost += self.response_parser.get().memory_cost();
-        cost += self.body.get().capacity();
         cost += self.to_send_len.get();
         cost
     }
@@ -1512,7 +1465,6 @@ impl<const SSL: bool> HTTPClient<SSL> {
         self.subprotocols.with_mut(|s| s.clear_and_free());
         self.clear_input();
         self.response_parser.set(ResponseParser::default());
-        self.body.set(Vec::new());
 
         if !self.hostname.get().is_empty() {
             self.hostname.set(ZBox::default());
@@ -1533,17 +1485,15 @@ impl<const SSL: bool> Drop for HTTPClient<SSL> {
     }
 }
 
-/// On Windows, only WSA codes (>= 10000) are real socket errors, and WSAENOTCONN comes from
-/// uSockets' recv() probe, not from the actual failure. Both return `None`.
 fn socket_errno_name(errno: c_int) -> Option<&'static str> {
-    if errno == 0 || (cfg!(windows) && (errno < 10000 || errno == 10057)) {
-        return None;
-    }
-    bun_errno::SystemErrno::init(i64::from(errno)).map(Into::into)
+    uws::SocketGroup::errno(errno).map(Into::into)
 }
 
-/// Errno name after `socket(2)` / `connect(2)` failed synchronously.
+/// Errno name after `socket(2)` / `connect(2)` failed synchronously. Winsock doesn't set `errno`.
 fn last_connect_error_code() -> BunString {
+    if cfg!(windows) {
+        return BunString::EMPTY;
+    }
     socket_errno_name(bun_core::ffi::errno()).map_or(BunString::EMPTY, BunString::static_)
 }
 
@@ -1730,7 +1680,7 @@ fn identity_name<'a>(
 
 // LAYERING: `Bun__WebSocket__parseSSLConfig` / `Bun__WebSocket__freeSSLConfig`
 // live in `bun_runtime::socket::ssl_config` (src/runtime/socket/SSLConfig.rs).
-// `SSLConfig::from_js` walks Blob/JSCArrayBuffer/node_fs values (tier-6) and
+// `ParsedTls::from_js` walks Blob/JSCArrayBuffer/node_fs values (tier-6) and
 // `bun_runtime → bun_http_jsc`, so the C-ABI export is hosted upstream where
 // `from_js` is defined. The result is bridged to `bun_http::ssl_config::SSLConfig`
 // (the type `connect()` consumes) via `into_http()` before boxing. C++ links by

@@ -3,6 +3,7 @@ use super::runtime_reach::{
     Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
+use super::summary::find_origin_and_package;
 use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
@@ -13,16 +14,19 @@ use crate::ir::generated::FunctionRole;
 use crate::ir::{InParallel, extend_from_boxes, run_serially};
 use crate::link::{KeyContext, LinkUnit};
 use crate::load::data_modules::parse_json;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::runtime_types;
 use crate::load::sources::{may_replace_evaluators, parsed_source};
-use crate::load::{PerProject, ProjectId, Sources};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources};
 use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
-use crate::modules::{Library, LinkedProject, ModuleGraph, ModuleKind};
-use crate::report;
+use crate::modules::{
+    ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph, ModuleKind, ModuleRef,
+};
+use crate::report::{self, Links, ModuleOrigin, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
 use bun_ast::runtime::ReactCompilerMode;
 use bun_core::current_work;
@@ -37,14 +41,19 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::util::SharedSort;
 use bun_sema_driver::{
     self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
     RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
+    run_on_threads_while,
 };
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::num::NonZeroUsize;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Above this, the checker's types are freed once, halfway through the files. Nine in ten of them are read by no later file.
@@ -116,6 +125,12 @@ struct ProjectToLower<'a, 'b, 's> {
     threads: NonZeroUsize,
     counts_instructions: bool,
     instructions_of_lowering: AtomicU64,
+    outlines: Option<&'a OutlinesOfFiles<'a>>,
+}
+
+struct OutlinesOfFiles<'a> {
+    packages: InstalledPackages<'a>,
+    by_file: FxHashMap<FileId, OnceLock<Option<Outline>>>,
 }
 
 impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
@@ -140,6 +155,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             threads,
             counts_instructions,
             instructions_of_lowering: AtomicU64::new(0),
+            outlines: None,
         }
     }
 
@@ -199,9 +215,69 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             ranges.lock().extend(unchecked);
         }
         let path = self.loaded.loaded.files().module(file).file_name();
-        current_work::working_on(current_work::Step::Lower, path, || {
+        let lowered = current_work::working_on(current_work::Step::Lower, path, || {
             self.lower_or_refuse(checker, file, parts)
-        })
+        });
+        self.make_outline_unless_made(file);
+        lowered
+    }
+
+    /// The trees of a file can go once its visit has ended, so the visit waits for the thread that is making the outline.
+    fn make_outline_unless_made(&self, file: FileId) {
+        let Some(OutlinesOfFiles { packages, by_file }) = self.outlines else {
+            return;
+        };
+        by_file[&file].get_or_init(|| {
+            let files = self.loaded.loaded.files();
+            let path = files.module(file).file_name();
+            current_work::working_on(current_work::Step::Lower, path, || {
+                (self.loaded.sources.is_data(file) || is_well_formed(files, file))
+                    .then(|| self.outline_of(file, packages))
+            })
+        });
+    }
+
+    /// Such a file keeps one thread busy while the others have nothing to do.
+    fn large_files_to_outline(&self) -> Vec<FileId> {
+        const BYTES_OF_LARGE_FILE: usize = 256 << 10;
+        let files = self.loaded.loaded.files();
+        let to_outline = self.outlines.map(|_| &self.decided.files_to_lower);
+        let mut large: Vec<FileId> = (to_outline.into_iter().flatten().copied())
+            .filter(|&file| files.hir(file).text.len() >= BYTES_OF_LARGE_FILE)
+            .collect();
+        large.shared_sort_unstable_by_key(|&file| Reverse(files.hir(file).text.len()));
+        large
+    }
+
+    fn outline_of(&self, file: FileId, packages: &InstalledPackages<'_>) -> Outline {
+        if self.loaded.sources.is_data(file) {
+            return Outline::of_data();
+        }
+        let project = self.keys.project;
+        let program_file = ProgramFile { project, file };
+        let (origin, _) = find_origin_and_package(self.loaded.view(), packages, program_file);
+        let (files, graph) = (self.loaded.loaded.files(), self.keys.graph);
+        let variable = |binding| match binding {
+            ImportBinding::Variable(variable) => Some(variable),
+            _ => None,
+        };
+        let is_every_export_read = graph.is_every_export_asked_for(ModuleRef::File(file));
+        let exports = graph.exports(file).iter();
+        let read_from_object = exports.filter_map(|export| match export.binding {
+            ExportBinding::Variable(variable) => {
+                (is_every_export_read || export.is_read_from_object).then_some(variable)
+            }
+            _ => None,
+        });
+        let links = Links {
+            file,
+            is_in_program: origin == ModuleOrigin::Program,
+            inner_modules: graph.inner_modules(file),
+            export_behind_import: &|symbol| variable(graph.import_binding(file, symbol)),
+            export_behind_member: &|member| variable(graph.member_binding(file, member)?),
+            exports_read_from_object: &read_from_object.collect::<Vec<_>>(),
+        };
+        Outline::of(files.hir(file), files.bound(file), &links)
     }
 
     fn lower_or_refuse(
@@ -422,7 +498,7 @@ impl Build<'_> {
             .copied()
             .filter(|&file| !reached.is_file_reached(file));
         self.unreached_runtime_files = unreached.collect();
-        self.unreached_runtime_files.sort_unstable();
+        self.unreached_runtime_files.sort_numbers();
         files_to_lower.retain(|&file| reached.is_file_reached(file));
 
         self.clock.start(Stage::Lower);
@@ -430,7 +506,20 @@ impl Build<'_> {
             application: bound.projects.application.left_out.functions.clone(),
             runtime: reached.left_out_functions.clone(),
         };
-        let checked = self.lower_projects(loaded, bound, &decided, left_out);
+        let outlines = self.explains_causes().then(|| {
+            let host = loaded.project(ProjectId::Application).host;
+            let files = decided.application.files_to_lower.iter();
+            OutlinesOfFiles {
+                packages: InstalledPackages::new(host, &self.options.load.project_root),
+                by_file: files.map(|&file| (file, OnceLock::new())).collect(),
+            }
+        });
+        let checked = self.lower_projects(loaded, bound, &decided, left_out, outlines.as_ref());
+        for (file, outline) in outlines.into_iter().flat_map(|it| it.by_file) {
+            let project = ProjectId::Application;
+            let outline = outline.into_inner().flatten();
+            (self.outlines).extend(outline.map(|it| (ProgramFile { project, file }, it)));
+        }
         LoweredApplication { decided, checked }
     }
 
@@ -493,6 +582,7 @@ impl Build<'_> {
         bound: &BoundBuild,
         decided: &PerProject<DecidedProject>,
         left_out: PerProject<FxHashSet<FunctionRef>>,
+        outlines: Option<&OutlinesOfFiles<'_>>,
     ) -> PerProject<CheckedProgram<Option<LoweredUnit>>> {
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         library.let_no_more_trees_go();
@@ -511,15 +601,18 @@ impl Build<'_> {
             &decided.application.roles,
             left_out.application,
             |inputs| {
-                let of_application = ProjectToLower::new(
-                    loaded,
-                    bound,
-                    decided,
-                    application,
-                    inputs,
-                    threads,
-                    counts_instructions,
-                );
+                let of_application = ProjectToLower {
+                    outlines,
+                    ..ProjectToLower::new(
+                        loaded,
+                        bound,
+                        decided,
+                        application,
+                        inputs,
+                        threads,
+                        counts_instructions,
+                    )
+                };
                 self.with_inputs_for_reached_code(
                     loaded,
                     bound,
@@ -541,11 +634,22 @@ impl Build<'_> {
                                 let application = of_application.lower();
                                 (of_runtime.lower(), application)
                             }
-                            false => run_on_one_thread_while(
-                                self.caches,
-                                || of_runtime.lower(),
-                                || of_application.lower(),
-                            ),
+                            false => {
+                                let large_files = of_application.large_files_to_outline();
+                                run_on_threads_while(
+                                    self.caches,
+                                    self.threads.get().div_ceil(4),
+                                    large_files.len(),
+                                    &|it| of_application.make_outline_unless_made(large_files[it]),
+                                    || {
+                                        run_on_one_thread_while(
+                                            self.caches,
+                                            || of_runtime.lower(),
+                                            || of_application.lower(),
+                                        )
+                                    },
+                                )
+                            }
                         };
                         if counts_instructions && instructions_of_all_threads().is_some() {
                             bun_core::print_errorln!(
@@ -574,7 +678,9 @@ impl Build<'_> {
     ) {
         let roles = &decided.get(project).roles;
         let view = loaded.project(project).view();
-        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
+        let host = loaded.project(project).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
+        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete, &packages);
         let in_parallel = self.parallel_runner();
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
@@ -595,7 +701,6 @@ impl Build<'_> {
         let files = loaded.project(project).loaded.files();
         let brings_declarations = files.brings_declarations();
         let type_errors_warn = self.options.aot.type_errors_warn;
-        let host = loaded.project(project).host;
         let held_in_memory = &self.options.load.in_memory_files;
         let read_texts_of_build = || {
             let held = held_in_memory.iter();
@@ -649,7 +754,7 @@ impl Build<'_> {
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
                 || file.is_some_and(|file| files.hir(file).is_script_for_project)
         });
-        self.report_check_diagnostics(found, &checked.incomplete);
+        self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
 
         let mut lowered_units = Vec::with_capacity(checked.lowered.len());
@@ -734,7 +839,7 @@ impl Build<'_> {
         if paths.is_empty() {
             return;
         }
-        paths.sort();
+        paths.shared_sort();
         paths.dedup();
         let has_no_extension = |path: &&Vec<u8>| bun_paths::extension(path).is_empty();
         let script_kinds: Vec<(Vec<u8>, driver::ScriptKind)> = (paths.iter())
@@ -824,7 +929,7 @@ impl Build<'_> {
                 (errors.map(place_of).collect(), unasked)
             });
         for spans in spans.values_mut() {
-            spans.sort_unstable();
+            spans.sort_numbers();
             let mut furthest = 0;
             for (_, end) in spans {
                 furthest = furthest.max(*end);
@@ -861,7 +966,7 @@ impl Build<'_> {
         let own_modules = (views.list_own_modules)();
         let mut others: Vec<Vec<u8>> = own_modules.keys().cloned().collect();
         others.retain(|path| paths.binary_search(path).is_err());
-        others.sort();
+        others.shared_sort();
         if !others.is_empty() {
             let provided = driver::host::Provided {
                 already_read: read_texts_of_build(),
@@ -894,7 +999,7 @@ impl Build<'_> {
         }
         let candidates = reported_by_project.iter().map(|it| it.path.clone());
         let mut candidates: Vec<Vec<u8>> = candidates.collect();
-        candidates.sort();
+        candidates.shared_sort();
         candidates.dedup();
         let mut already_read = read_texts_of_build();
         already_read.extend(runtime_types::read_all());
@@ -933,6 +1038,7 @@ impl Build<'_> {
         &mut self,
         mut diagnostics: Vec<BuildDiagnostic>,
         incomplete: &[Incomplete],
+        packages: &InstalledPackages<'_>,
     ) {
         if self.options.aot.type_errors_warn {
             for reported in &mut diagnostics {
@@ -958,7 +1064,7 @@ impl Build<'_> {
                 diagnostics = own;
                 let file_count = self
                     .diagnostics
-                    .add_dependency_type_errors(&of_dependencies);
+                    .add_dependency_type_errors(&of_dependencies, packages);
                 let id = StatisticId::DependencyFilesNotVerified;
                 self.statistics.count(id, file_count as u64);
             }
@@ -1092,7 +1198,7 @@ impl Build<'_> {
         };
         let compiled = files.compiled_files().iter().copied();
         let mut files_of_dependencies: Vec<FileId> = compiled.filter(is_in_dependency).collect();
-        files_of_dependencies.sort_unstable();
+        files_of_dependencies.sort_numbers();
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
             && (loaded.can_load_code_at_run_time
@@ -1207,7 +1313,7 @@ fn find_first_reported_early_errors(roles: &RoleDecision) -> Vec<(FileId, u32)> 
     let mut first: Vec<(FileId, u32)> = early
         .filter_map(|(at, it)| Some((it.diagnostic.file?, at)))
         .collect();
-    first.sort_unstable();
+    first.sort_numbers();
     first.dedup_by_key(|entry| entry.0);
     first
 }
@@ -1222,7 +1328,7 @@ fn find_files_nested_too_deeply(files: &Files<'_>, roles: &RoleDecision) -> Vec<
     let mut found: Vec<FileId> = compiled
         .filter(|&file| paths.contains(files.module(file).file_name()))
         .collect();
-    found.sort_unstable();
+    found.sort_numbers();
     found
 }
 

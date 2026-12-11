@@ -120,6 +120,21 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    pub(in crate::lower) fn passes_namespace_to(&self, access: ExprId) -> bool {
+        match self.inputs.modules.member_binding(self.file, access) {
+            Some(ImportBinding::Variable(called)) => self.inputs.modules.is_given_namespace(called),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub(in crate::lower) fn is_awaited_import(&self, expression: ExprId) -> bool {
+        matches!(
+            self.hir[self.skip_type_syntax(expression)].kind,
+            ExprKind::Await(_)
+        )
+    }
+
     pub(in crate::lower) fn find_destructured_module(&self, source: ExprId) -> Option<ModuleRef> {
         let source = self.skip_type_syntax(source);
         let modules = self.inputs.modules;
@@ -340,7 +355,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             root = self.file.skip_type_syntax(object);
             first_key = Some(key);
         }
-        if let ExprKind::Call(_) = hir[root].kind {
+        if let ExprKind::Call(_) | ExprKind::Await(_) = hir[root].kind {
             self.lower_expression_for_effect(root);
             return None;
         }
@@ -934,7 +949,7 @@ fn emit_member_read(
             if symbol.file == lowering.file.file {
                 lowering.get_binding(Binding::Symbol(symbol.id), name)
             } else {
-                let name = lowering.file.intern_atom(name);
+                let name = lowering.file.intern_name_of_variable(symbol, name);
                 lowering.emit_exported_variable_read(symbol, name, None)
             }
         }

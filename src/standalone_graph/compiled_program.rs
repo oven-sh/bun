@@ -1601,13 +1601,6 @@ impl StandaloneModuleGraph {
         found.is_some_and(|found| !found.is_asset)
     }
 
-    pub(crate) fn has_no_file_contents(&self, file: &File) -> bool {
-        // Every read of an embedded file asks, and only an empty file needs its record.
-        let is_empty = file.contents.as_bytes().is_empty();
-        let found = is_empty.then(|| self.find_file_record(file.name)).flatten();
-        found.is_some_and(|found| found.size_without_bytes.is_some())
-    }
-
     pub(crate) fn find_file_record(&self, key: &[u8]) -> Option<FoundForFileSystemAlone> {
         let found = self.find_for_file_system_alone(key);
         found.or_else(|| self.find_record_above_root(key))
@@ -1761,14 +1754,9 @@ impl StandaloneModuleGraph {
 
     /// Fills in what only files on disk have: device, inode, link count, owner, blocks, and the times as of the build.
     pub(crate) fn fill_stat_for_file_system_alone(&self, key: &[u8], stat: &mut Stat) {
-        let without_bytes = self.find_record_above_root(key);
-        let without_bytes = without_bytes.filter(|it| it.size_without_bytes.is_some());
-        let Some(found) = self.find_for_file_system_alone(key).or(without_bytes) else {
+        let Some(found) = self.find_for_file_system_alone(key) else {
             return;
         };
-        if let Some(size) = found.size_without_bytes {
-            stat.st_size = size as _;
-        }
         let (seconds, nanoseconds) = (
             found.modified_at.div_euclid(1000),
             found.modified_at.rem_euclid(1000) * 1_000_000,
@@ -1783,29 +1771,18 @@ impl StandaloneModuleGraph {
         stat.st_blocks = ((stat.st_size as u64).div_ceil(512)) as _;
         #[cfg(not(windows))]
         {
-            // SAFETY: they take nothing and cannot fail.
-            (stat.st_uid, stat.st_gid) = unsafe { (libc::getuid(), libc::getgid()) };
-            stat.st_atime = seconds as _;
-            stat.st_atime_nsec = nanoseconds as _;
-            stat.st_mtime = seconds as _;
-            stat.st_mtime_nsec = nanoseconds as _;
-            stat.st_ctime = seconds as _;
-            stat.st_ctime_nsec = nanoseconds as _;
+            (stat.st_uid, stat.st_gid) = (bun_sys::c::getuid(), bun_sys::c::getgid());
         }
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        stat.st_atime = seconds as _;
+        stat.st_atime_nsec = nanoseconds as _;
+        stat.st_mtime = seconds as _;
+        stat.st_mtime_nsec = nanoseconds as _;
+        stat.st_ctime = seconds as _;
+        stat.st_ctime_nsec = nanoseconds as _;
+        #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
         {
             stat.st_birthtime = seconds as _;
             stat.st_birthtime_nsec = nanoseconds as _;
-        }
-        #[cfg(windows)]
-        for time in [
-            &mut stat.atim,
-            &mut stat.mtim,
-            &mut stat.ctim,
-            &mut stat.birthtim,
-        ] {
-            time.sec = seconds as _;
-            time.nsec = nanoseconds as _;
         }
     }
 
@@ -3045,7 +3022,6 @@ pub(crate) mod tests {
             modified_at,
             is_folder,
             is_asset: path.ends_with(b".toml"),
-            size_without_bytes: path.ends_with(b".json").then_some(4_020_736),
         };
         let files = encode_files_for_file_system_alone(vec![
             laid(b"data/b.json", 1_700_000_000_123, false),
@@ -3066,7 +3042,6 @@ pub(crate) mod tests {
                 modified_at,
                 is_folder,
                 is_asset,
-                size_without_bytes: (number == 3).then_some(4_020_736),
             })
         };
         let find = |path: &[u8]| program.find_for_file_system_alone(path);

@@ -30618,6 +30618,43 @@ y;
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript 7.1.1 keeps nothing of decorators that no class follows. The missing identifier behind them can be the
+    // parameter of an arrow function, so the `=>` is no error.
+    test("an arrow function can follow decorators that no class follows", async () => {
+      using dir = project({
+        "a.ts": `declare const dec: any;
+export const a = [@dec => 1, @dec(2) => 3];
+export const b = @dec
+  => 4;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,23): error TS1109: Expression expected.
+        a.ts(2,37): error TS1109: Expression expected.
+        a.ts(3,22): error TS1109: Expression expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // `b.ts` has a syntax error, which would be reported if the file were in the program.
+    test("an import in decorators that no class follows loads no file", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ compilerOptions: JSON.parse(tsconfig).compilerOptions, files: ["a.ts"] }),
+        "a.ts": `declare const dec: any;
+export const a = @dec(import("./b")) 1;
+`,
+        "b.ts": `export const b = ;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,37): error TS1109: Expression expected.
+        a.ts(2,38): error TS1005: ',' expected."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // tsc decodes a byte that isn't UTF-8 as U+FFFD, and tells it from a U+FFFD in the text by its length of 1.
     test("a U+FFFD in a character class is a character, and a byte that isn't UTF-8 is not", async () => {
       const fffd = "\uFFFD";

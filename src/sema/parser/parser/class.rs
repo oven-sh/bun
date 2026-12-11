@@ -123,9 +123,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     pub(crate) fn decorated_expression(&mut self) -> ExprId {
         let start = self.pos();
         let base = self.s.modifiers.len();
-        let flags = self.modifiers(ModifiersOf::Declaration);
+        let flags = match self.recovers() {
+            true => match self.modifiers_or_missing_identifier(base) {
+                Ok(flags) => flags,
+                Err(missing) => return missing,
+            },
+            false => self.modifiers(ModifiersOf::Declaration),
+        };
         if self.token() != T::Class {
-            return self.missing_declaration_expression(start, base);
+            self.fail();
+            return ExprId::NONE;
         }
         let keyword = self.pos();
         let class = self.class((start, keyword), base, flags & Flags::ABSTRACT);
@@ -135,15 +142,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_expr(ExprKind::Class(class), keyword)
     }
 
-    /// The end of `parseDecoratedExpression` when the token isn't `class`: creates a `MissingDeclaration` at the `@` at
-    /// `start`, with the modifiers on the stack from `base` on.
-    #[cold]
+    /// The modifiers of `parseDecoratedExpression`, with recovery. They're on the stack from `base` on. `Err`: no
+    /// `class` follows them. Then the tree has nothing of them, only a missing identifier behind them
+    /// (`createMissingIdentifier`). Kept out of line so that the checkpoint isn't on the stack while the class is
+    /// parsed.
     #[inline(never)]
-    #[track_caller]
-    fn missing_declaration_expression(&mut self, start: u32, base: usize) -> ExprId {
-        if !self.recovers() {
-            self.fail();
-            return ExprId::NONE;
+    fn modifiers_or_missing_identifier(&mut self, base: usize) -> Result<Flags, ExprId> {
+        let before = self.checkpoint();
+        let flags = self.modifiers(ModifiersOf::Declaration);
+        if self.token() == T::Class {
+            return Ok(flags);
         }
         let end = self.full_start();
         let at = match self.is_for_oxc() {
@@ -151,8 +159,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             false => (end, Diagnostic::NO_LENGTH),
         };
         self.error(1109, at, &[]);
-        self.note_stray_decorators(base, end);
-        self.add_expr(ExprKind::Missing, start, start)
+        self.s.modifiers.truncate(base);
+        self.discard_syntax(&before);
+        Err(self.add_expr(ExprKind::Missing, end, end))
     }
 
     /// `parseTypeArguments`, at the `<`, for an `extends` element that isn't the base class. The tree has nowhere to

@@ -14,6 +14,7 @@ const fixtures = Object.entries({
     "threads take turns at one generator",
     "a generator loses its prototype while it is stepped",
     "a store follows its continuation",
+    "a store ends with a job in which another thread made the first one",
   ],
   "compiled-text-fixture.js": [
     "a rope is read while another thread resolves it",

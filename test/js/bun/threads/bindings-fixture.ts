@@ -349,10 +349,11 @@ const cases: Record<string, () => unknown> = {
         source: "addon.c",
         symbols: {
           make_counter: { args: ["napi_env"], returns: "napi_value" },
+          make_external: { args: ["napi_env"], returns: "napi_value" },
           watch: { args: ["napi_env", "napi_value"], returns: "napi_value" },
         },
       });
-    const { make_counter, watch } = compile().symbols as any;
+    const { make_counter, make_external, watch } = compile().symbols as any;
     const counter = make_counter();
     refusedElsewhere(compile, make_counter, counter);
 
@@ -363,6 +364,15 @@ const cases: Record<string, () => unknown> = {
     assert.equal(counter(), 0);
     objects.fill(0);
     while (counter() < objects.length) {
+      Bun.gc(true);
+      await new Promise(setImmediate);
+    }
+
+    // The last reference to the contents goes on another thread.
+    const externals: ArrayBuffer[] = Array.from({ length: 4 * objects.length }, () => make_external());
+    new Thread(() => externals.forEach(it => it.transfer(0))).join();
+    externals.length = 0;
+    while (counter() < 4 * objects.length) {
       Bun.gc(true);
       await new Promise(setImmediate);
     }

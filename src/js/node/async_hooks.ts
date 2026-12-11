@@ -119,8 +119,9 @@ function set(frame: Frame | undefined) {
   $assert(assertValidFrame(frame));
   $debug("set", debugFormatContextValue(frame));
   if (IS_COMPILED_AHEAD_OF_TIME && !isTrackingEnabled && frame !== undefined) {
-    isTrackingEnabled = true;
+    // In this order: another thread that sees the variable goes on at once.
     setAsyncHooksEnabled(true);
+    isTrackingEnabled = true;
   }
   return $putInternalField($asyncContext, 0, frame);
 }

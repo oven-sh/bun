@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e0123be9fa3f9a8d0e113681a6c29560d8b9f09c36260d45c0febd8be41e9909.
+// Written against that file with the SHA-256 a6d692d324ddd949316a69578e82a68310274670599cb0ef5558f75dffff3d4b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1355,7 +1355,8 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
     }
 
     const otherTLS = options.tls;
-    if ($isObject(otherTLS)) {
+    // A listener made from it takes no PSK.
+    if ($isObject(otherTLS) && !tls?.[kPsk]) {
       tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 

@@ -2312,12 +2312,25 @@ describe.concurrent("pskCallback", () => {
   test("listen({ tls }) takes no PSK", async () => {
     let calls = 0;
     const pskCallback = () => (calls++, keys.alice);
-    using served = await serve({ pskCallback }, { tls: { ...validCert, ciphers: "ALL", pskCallback } });
+    using served = await serve({ pskCallback: undefined }, { tls: { ...validCert, ciphers: "ALL", pskCallback } });
     expect(await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false })).toBe(
       "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE",
     );
     expect(await served.get({ ca: validCert.cert, agent: false })).toBe("nobody");
     expect(calls).toBe(0);
+  });
+
+  const refused = "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE";
+  test.each<[string, https.ServerOptions, https.ServerOptions, string]>([
+    ["a certificate", {}, { ...validCert, ciphers: "ALL", pskCallback: () => keys.bob }, refused],
+    ["the options of the server", validCert, { ...validCert, ...suites, pskCallback: () => keys.bob }, refused],
+    ["requestCert", { ...validCert, ciphers: "ALL" }, { ...validCert, requestCert: true }, "nobody"],
+  ])("a server that has a callback ignores listen({ tls }) with %s", async (_, options, tls, keyless) => {
+    using served = await serve(options, { tls });
+    expect([
+      await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false }),
+      await served.get({ ca: validCert.cert, agent: false }),
+    ]).toEqual(["alice", keyless]);
   });
 
   describe.concurrent("https.Agent", () => {

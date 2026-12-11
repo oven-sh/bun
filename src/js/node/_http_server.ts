@@ -906,7 +906,8 @@ Server.prototype.listen = function () {
     }
 
     const otherTLS = options.tls;
-    if ($isObject(otherTLS)) {
+    // A listener made from it takes no PSK.
+    if ($isObject(otherTLS) && !tls?.[kPsk]) {
       tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 

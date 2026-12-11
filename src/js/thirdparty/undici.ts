@@ -332,6 +332,13 @@ class EnvHttpProxyAgent extends DispatcherBase {
   constructor() {
     super();
   }
+
+  // `fetch` ignores `dispatcher`, so no interceptor runs. Only this class has `compose()`:
+  // packages that see `interceptors.decompress` call it here, and packages that probe
+  // `typeof agent.compose` on an `Agent` or a `RetryAgent` must keep their path for Bun.
+  compose() {
+    return this;
+  }
 }
 
 class RetryAgent extends Dispatcher {
@@ -356,10 +363,16 @@ function createRedirectInterceptor() {
   return new RedirectHandler();
 }
 
+function decompressInterceptor(_dispatch: unknown): never {
+  notImplemented();
+}
+
 const interceptors = {
   redirect: () => {},
   retry: () => {},
   dump: () => {},
+  // Bun's `fetch` decodes the body. No built-in dispatcher has a `dispatch` for this to wrap.
+  decompress: () => decompressInterceptor,
 };
 
 // https://github.com/nodejs/undici/blob/v6.21.3/lib/core/errors.js

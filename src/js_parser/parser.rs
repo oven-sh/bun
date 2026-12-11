@@ -631,7 +631,11 @@ impl ChaiImports {
     }
 
     /// Whether the statement of `import_record_index` had names moved to "chai", and TypeScript uses none of them.
-    pub(crate) fn are_unused_names_of(&self, import_record_index: u32, ts_use_counts: &[u32]) -> bool {
+    pub(crate) fn are_unused_names_of(
+        &self,
+        import_record_index: u32,
+        ts_use_counts: &[u32],
+    ) -> bool {
         let mut names = self
             .0
             .iter()

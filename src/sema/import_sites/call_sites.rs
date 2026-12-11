@@ -476,7 +476,13 @@ fn is_export_of_test_runner(
             .or_else(|| find_required_export(hir, bound, symbol))
     });
     let is_test_runner = |specifier: Atom| {
-        [known::bun_test, known::jest_globals, known::vitest].contains(&specifier)
+        let names = [
+            known::bun_test,
+            known::jest_globals,
+            known::vitest,
+            known::vitest_with_chai,
+        ];
+        names.contains(&specifier)
     };
     if matches!(imported, Some((specifier, Some(export)))
         if is_test_runner(specifier) && holders.contains(&export))

@@ -1509,6 +1509,8 @@ pub(super) fn find_specifier_of_site(
         module_of_bun,
         files.analysis(file).import_sites[site].specifier,
     ) {
+        // The transpiler prints this name as it is, also where it resolves to "bun:test/vitest".
+        (_, ImportSpecifier::Constant(known::vitest_with_chai)) => Some(known::vitest_with_chai),
         (Some(module), _) => Some(atoms.intern(table::specifier_of(module))),
         (None, ImportSpecifier::Constant(specifier)) => Some(specifier),
         _ => None,

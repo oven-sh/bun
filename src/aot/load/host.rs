@@ -5,12 +5,13 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bstr::BStr;
+use bun_ast::import_record::VITEST_WITH_CHAI;
 use bun_ast::{Loader, Loc, Log};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace};
 use bun_paths::fs::PathName;
 use bun_paths::path_buffer_pool;
-use bun_resolve_builtins::Alias;
+use bun_resolve_builtins::{Alias, vitest_with_chai};
 use bun_sema::atom::Interner;
 use bun_sema::bind::Bound;
 use bun_sema::fold::Decisions;
@@ -669,10 +670,19 @@ impl<'a> LoadHost<'a> {
         directory: &[u8],
         name: &[u8],
     ) -> Option<Vec<u8>> {
+        self.find_file_that_load_finds(directory, name, CodeImportKind::Require)
+    }
+
+    fn find_file_that_load_finds(
+        &self,
+        directory: &[u8],
+        name: &[u8],
+        kind: CodeImportKind,
+    ) -> Option<Vec<u8>> {
         let search = FileSearch {
             directory,
             specifier: name,
-            kind: CodeImportKind::Require,
+            kind,
             prefers_module_field: self.input.options.code.prefers_module_field,
         };
         match self.find_code_file(&search) {
@@ -950,6 +960,26 @@ impl<'a> LoadHost<'a> {
             }
         }
         loader_by_name(path)
+    }
+
+    /// What [`VITEST_WITH_CHAI`] names for the importer: "bun:test/vitest" with the `assert` and `should` of the chai
+    /// that a named import of the two finds from there, or "bun:test/vitest" where it finds no chai. Every importer
+    /// with the same chai gets the same module.
+    fn resolve_vitest_with_chai(&self, request: &CodeRequest<'_>) -> HostResolution {
+        let chai =
+            self.find_file_that_load_finds(request.directory, b"chai", CodeImportKind::Import);
+        let Some(chai) = chai else {
+            let vitest = self.runtime_resolution(b"bun:test/vitest");
+            return vitest.unwrap_or(HostResolution::Unclaimed);
+        };
+        // The key and the text that the loader of `bun test` gives a file that it transpiles.
+        let chai = to_native(&chai);
+        let module = EntryText {
+            name: vitest_with_chai::key(chai),
+            contents: vitest_with_chai::source(chai),
+            loader: Loader::Js,
+        };
+        HostResolution::Path(self.plugins.add_entry_text(&module, None))
     }
 
     fn runtime_resolution(&self, specifier: &[u8]) -> Option<HostResolution> {
@@ -1262,6 +1292,10 @@ impl CodeHost for LoadHost<'_> {
         let mut entry_texts = self.input.options.load.entry_texts.iter();
         if !is_import && let Some(text) = entry_texts.find(|it| it.name == request.specifier) {
             return HostResolution::Path(self.plugins.add_entry_text(text, None));
+        }
+        if is_import && self.input.options.load.runs_tests && request.specifier == VITEST_WITH_CHAI
+        {
+            return self.resolve_vitest_with_chai(request);
         }
         if is_import && let Some(resolution) = self.runtime_resolution(request.specifier) {
             if builtin_uses::is_module_with_source(&resolution) {

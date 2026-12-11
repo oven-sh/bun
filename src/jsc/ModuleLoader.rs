@@ -268,40 +268,18 @@ pub fn builtin_alias_index(str: &[u8]) -> i32 {
         .map_or(-1, i32::from)
 }
 
-/// The module key that [`bun_ast::import_record::VITEST_WITH_CHAI`] resolves to for an importing file whose chai is the
-/// file at the absolute path `chai`. The path is percent-encoded: a key that contains `/node_modules/` is a file of a
-/// package to the module mocks, and the `&actual` that they add to a key must end the path.
-pub fn vitest_with_chai_key(chai: &[u8]) -> bun_core::String {
-    let name = bun_ast::import_record::VITEST_WITH_CHAI;
-    let mut key = Vec::with_capacity(name.len() + 1 + chai.len());
-    key.extend_from_slice(name);
-    key.push(b'?');
-    bun_core::strings::percent_encode_uri_component(chai, &mut key);
-    bun_core::String::clone_latin1(&key)
-}
-
-/// C++ entry point: the source text of the module at `key` when [`vitest_with_chai_key`] made it, or else a dead string.
-/// The module is "bun:test/vitest" and the `assert` and `should` of the chai that the key names.
+/// C++ entry point: the source text of the module at `key` when it is a key of `bun_resolve_builtins::vitest_with_chai`,
+/// or else a dead string.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__sourceOfVitestWithChai(key: &bun_core::String) -> bun_core::String {
+    use bun_resolve_builtins::vitest_with_chai;
     if !key.starts_with_ascii(bun_ast::import_record::VITEST_WITH_CHAI) {
         return bun_core::String::DEAD;
     }
-    let key = key.to_utf8();
-    let Some(chai) = key.slice()[bun_ast::import_record::VITEST_WITH_CHAI.len()..]
-        .strip_prefix(b"?")
-        .and_then(|path| path.split(|&byte| byte == b'&').next())
-    else {
-        return bun_core::String::DEAD;
-    };
-    let chai = bun_url::PercentEncoding::decode_lenient_alloc(chai);
-    let mut text = Vec::new();
-    text.extend_from_slice(
-        b"export * from \"bun:test/vitest\";export { default } from \"bun:test/vitest\";export { assert, should } from ",
-    );
-    bun_core::printer::json_stringify(&chai, &mut text);
-    text.push(b';');
-    bun_core::String::clone_utf8(&text)
+    match vitest_with_chai::chai_of_key(key.to_utf8().slice()) {
+        Some(chai) => bun_core::String::clone_utf8(&vitest_with_chai::source(&chai)),
+        None => bun_core::String::DEAD,
+    }
 }
 
 /// C++ entry point: picks the loader when a plugin returns contents without one, from the import's `type` attribute or

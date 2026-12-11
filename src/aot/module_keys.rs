@@ -329,6 +329,63 @@ pub fn name_of_text(loader: Loader, text: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bun_resolve_builtins::vitest_with_chai;
+
+    #[test]
+    fn the_key_of_vitest_with_chai_names_chai_and_no_folder_of_packages() {
+        let chai = b"/p/node_modules/chai/a b&c?d%.js";
+        let made = vitest_with_chai::key(chai);
+        assert_eq!(
+            made,
+            b"bun:test/vitest-with-chai?%2Fp%2Fnode_modules%2Fchai%2Fa%20b%26c%3Fd%25.js"
+        );
+        assert_eq!(
+            vitest_with_chai::chai_of_key(&made).as_deref(),
+            Some(&chai[..])
+        );
+        let of_mock = [&made[..], b"&actual&spy"].concat();
+        assert_eq!(
+            vitest_with_chai::chai_of_key(&of_mock).as_deref(),
+            Some(&chai[..])
+        );
+        let windows = b"C:\\p\\node_modules\\chai\\index.js";
+        assert_eq!(
+            vitest_with_chai::key(windows),
+            b"bun:test/vitest-with-chai?C%3A%5Cp%5Cnode_modules%5Cchai%5Cindex.js"
+        );
+        assert_eq!(
+            vitest_with_chai::chai_of_key(&vitest_with_chai::key(windows)).as_deref(),
+            Some(&windows[..])
+        );
+    }
+
+    #[test]
+    fn another_key_names_no_chai_of_vitest() {
+        assert_eq!(vitest_with_chai::chai_of_key(b"bun:test/vitest"), None);
+        assert_eq!(
+            vitest_with_chai::chai_of_key(b"bun:test/vitest-with-chai"),
+            None
+        );
+        assert_eq!(
+            vitest_with_chai::chai_of_key(b"bun:test/vitest-with-chai?%2"),
+            None
+        );
+        assert_eq!(
+            vitest_with_chai::chai_of_key(b"bun:test/vitest-with-chai?%zz"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_text_of_vitest_with_chai_quotes_the_path_of_chai() {
+        assert_eq!(
+            vitest_with_chai::source(b"/p/chai/\"index\".js"),
+            b"export * from \"bun:test/vitest\";export { default } from \"bun:test/vitest\";export { assert, should } from \"/p/chai/\\\"index\\\".js\";"
+        );
+        assert!(
+            vitest_with_chai::source(b"C:\\p\\chai.js").ends_with(b" from \"C:\\\\p\\\\chai.js\";")
+        );
+    }
 
     fn places(path: &[u8], type_attribute: &[u8]) -> Option<(Vec<u8>, bool)> {
         let places = places_of_form(path, type_attribute, b"")?;

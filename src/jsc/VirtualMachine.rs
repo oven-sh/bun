@@ -4637,7 +4637,8 @@ impl VirtualMachine {
         use bun_resolver::{GlobalCache, ResultUnion};
         let source = source.to_utf8();
         let source = normalize_source(source.slice());
-        let source_dir = if source == MAIN_FILE_NAME || bun_js_parser::Macro::is_macro_path(source) {
+        let source_dir = if source == MAIN_FILE_NAME || bun_js_parser::Macro::is_macro_path(source)
+        {
             self.top_level_dir()
         } else {
             bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
@@ -4653,7 +4654,9 @@ impl VirtualMachine {
             _ => self.resolve_chai_next_to_vitest(b"chai", source_dir, kind),
         };
         match chai.as_ref().and_then(|found| found.path_const()) {
-            Some(path) => ModuleLoader::vitest_with_chai_key(path.text),
+            Some(path) => bun_core::String::clone_latin1(
+                &bun_resolve_builtins::vitest_with_chai::key(path.text),
+            ),
             None => bun_core::String::static_(b"bun:test/vitest"),
         }
     }

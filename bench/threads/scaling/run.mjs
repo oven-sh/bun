@@ -1,6 +1,7 @@
 // bun run.mjs [--mode=compiled|interpreted] [--threads=1,2,4,8,16] [--runs=5] [workload...]
 //
-// Prints the median wall-clock milliseconds of a fixed amount of work. "none" is that work in a program without threads.
+// Prints the median wall-clock milliseconds of a fixed amount of work, and the peak RSS of that run.
+// "none" is that work in a program without threads.
 // Threads turn off the JIT, so the interpreted "none" has it off too. Compiled programs get ten times the work.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,7 +17,8 @@ const { values, positionals } = parseArgs({
     runs: { type: "string", default: "5" },
   },
 });
-const all = ["compute", "trees", "strings", "map", "cache", "locked-cache", "handoff"];
+const allocation = ["trees", "temporaries", "survivors", "closures", "exchange"];
+const all = ["compute", ...allocation, "strings", "map", "cache", "locked-cache", "handoff"];
 const directory = mkdtempSync(join(tmpdir(), "bench-threads-"));
 
 function prepare(name, mode, hasThreads) {
@@ -38,11 +40,12 @@ try {
       let expected;
       const median = (run, count) => {
         const times = Array.from({ length: Number(values.runs) }, () => {
-          const { ms, checksum } = JSON.parse(run(count));
+          const { ms, checksum, rss } = JSON.parse(run(count));
           if (checksum !== (expected ??= checksum)) throw new Error(`${name}: ${checksum} is not ${expected}`);
-          return Math.round(ms);
+          return { ms, rss };
         });
-        return times.sort((a, b) => a - b)[times.length >> 1];
+        const { ms, rss } = times.sort((a, b) => a.ms - b.ms)[times.length >> 1];
+        return `${Math.round(ms)} (${Math.round(rss)} MB)`;
       };
       table[name] = { none: median(prepare(name, mode, false), "1") };
       const run = prepare(name, mode, true);

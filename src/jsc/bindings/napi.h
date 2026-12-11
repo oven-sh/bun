@@ -30,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+extern "C" bool Bun__thisThreadHasVM();
 extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
@@ -431,7 +432,8 @@ public:
     }
 
     // Any thread can drop the last reference to a string or a buffer.
-    bool isOnOtherThread() const { return JSC::threadsEnabled() && !m_vm.apiLock().currentThreadIsHoldingLock(); }
+    // A thread that conducts a collection keeps its lock, but has no VM meanwhile.
+    bool isOnOtherThread() const { return JSC::threadsEnabled() && (!m_vm.apiLock().currentThreadIsHoldingLock() || !Bun__thisThreadHasVM()); }
 
     bool inGC() const
     {

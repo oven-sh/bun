@@ -6,6 +6,13 @@ import { names } from "./web-classes-fixture.js";
 const fixture = join(import.meta.dir, "web-classes-fixture.js");
 const passed = { stdout: "done\n", stderr: "", exitCode: 0 };
 
+const preempted = {
+  BUN_JSC_jsThreadCarriers: "1",
+  BUN_JSC_jsThreadSpareCarriers: "0",
+  BUN_JSC_jsThreadTimeSlice: "50",
+  BUN_JSC_jsThreadsPreemptAtPolls: "1000",
+};
+
 async function run(cmd: string[], env: Record<string, string> = {}) {
   using dir = tempDir("threads-web-classes", {});
   await using proc = Bun.spawn({
@@ -49,6 +56,10 @@ describe("bun compile", () => {
 
   test.concurrent.each(names)("%s", async name => {
     expect(await run([executable, name])).toEqual(passed);
+  });
+
+  test.concurrent.each(names)("%s, preempted on one VM", async name => {
+    expect(await run([executable, name], preempted)).toEqual(passed);
   });
 
   test.concurrent(

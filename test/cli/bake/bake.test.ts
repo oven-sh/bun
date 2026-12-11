@@ -1503,6 +1503,149 @@ test.concurrent("bun bake leaves the server-only imports of a .jsx page out of i
   expect(bundle).not.toContain("server-only-secret");
 });
 
+test.concurrent.skipIf(isWindows)(
+  "bun bake renders .tsx pages that are symlinks or in a symlinked folder",
+  async () => {
+    const source = (name: string) => `
+    import { secret } from "./secret.ts";
+    export const getServerSideProps = async () => ({ props: { name: secret + " ${name}" } });
+    export default ({ name }) => <h1>{name}</h1>;
+  `;
+    using dir = tempDir("bake-command-tsx-symlinks", {
+      "shared/secret.ts": `export const secret = "server-only-secret";`,
+      "shared/page.tsx": source("page"),
+      "shared/layout.tsx": `export default ({ children }) => <main>{children}</main>;`,
+      "shared/docs/install.tsx": source("install"),
+      "shared/docs/secret.ts": `export const secret = "server-only-secret";`,
+      "app/pages/index.tsx": `export default () => <h1>index</h1>;`,
+    });
+    linkReact(String(dir));
+    symlinkSync("../../shared/page.tsx", join(String(dir), "app/pages/linked.tsx"));
+    symlinkSync("../../shared/layout.tsx", join(String(dir), "app/pages/_layout.tsx"));
+    symlinkSync("../../shared/docs", join(String(dir), "app/pages/docs"));
+
+    await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+    const url = await getServerUrl(proc);
+
+    expect(await (await fetch(url)).text()).toContain("<main><h1>index</h1></main>");
+    for (const [path, name] of [
+      ["/linked", "page"],
+      ["/docs/install", "install"],
+    ]) {
+      const html = await (await fetch(new URL(path, url))).text();
+      expect(html).toContain(`<main><h1>server-only-secret ${name}</h1></main>`);
+      // The browser copy of the page has no getServerSideProps, as that of any other page.
+      const src = html.match(/<script type="module" src="([^"]+)"/)![1];
+      expect(await (await fetch(new URL(src, url))).text()).not.toContain("server-only-secret");
+    }
+  },
+);
+
+test.concurrent.skipIf(isWindows)("bun bake sends new code to every page that is the edited file", async () => {
+  const source = (name: string) => `export default () => <h1>{"${name}"}</h1>;`;
+  using dir = tempDir("bake-command-tsx-symlink-edit", { "app/pages/a.tsx": source("first") });
+  linkReact(String(dir));
+  symlinkSync("a.tsx", join(String(dir), "app/pages/b.tsx"));
+  symlinkSync("a.tsx", join(String(dir), "app/pages/c.tsx"));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  const bundle = async (path: string) => {
+    const html = await (await fetch(new URL(path, url))).text();
+    const src = html.match(/<script type="module" src="([^"]+)"/)![1];
+    return await (await fetch(new URL(src, url))).text();
+  };
+  for (const path of ["/a", "/b", "/c"]) expect(await bundle(path)).toContain(`"first"`);
+
+  await save(join(String(dir), "app/pages/a.tsx"), source("other"));
+  while (!(await (await fetch(new URL("/a", url))).text()).includes("<h1>other</h1>"));
+  for (const path of ["/a", "/b", "/c"]) expect(await bundle(path)).toContain(`"other"`);
+});
+
+test.concurrent.each([
+  {
+    name: "a function",
+    star: `() => new Response("star")`,
+    other: "200 star",
+    post: "200 star",
+  },
+  {
+    name: "a function for one method",
+    star: `{ GET: () => new Response("star") }`,
+    other: "200 star",
+    post: "200 fetch",
+  },
+  {
+    name: "a response",
+    star: `new Response("star")`,
+    other: "200 star",
+    post: "200 star",
+  },
+  {
+    name: "a missing file",
+    star: `new Response(Bun.file("missing.txt"))`,
+    other: "200 fetch",
+    post: "200 fetch",
+  },
+  {
+    name: "a folder",
+    star: `{ dir: "public" }`,
+    other: "200 file",
+    post: "200 file",
+  },
+])("bun bake runs a /* route of app/server.ts that is $name after the pages", async ({ star, other, post }) => {
+  using dir = tempDir("bake-command-star-route", {
+    "public/deep/other.txt": "file",
+    "app/pages/index.ts": `export default "page";`,
+    "app/pages/[id].ts": `export default "id page";`,
+    "render/server.ts": `export function render(request, meta) { return new Response(meta.pageModule.default); }`,
+    "bake.config.ts": `export default { plugins: [{ name: "fw", framework: { fileSystemRouterTypes: [{ root: "app/pages", style: "nextjs-pages", serverEntryPoint: "./render/server.ts", extensions: [".ts"] }] } }] };`,
+    "app/server.ts": `export default { routes: { "/api": () => new Response("api"), "/*": ${star} }, fetch: () => new Response("fetch") };`,
+  });
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  expect(await get(url, "/")).toBe("200 page");
+  expect(await get(url, "/about")).toBe("200 id page");
+  expect(await get(url, "/api")).toBe("200 api");
+  // `[id]` matches one segment, so a path with two has no page.
+  expect(await get(url, "/deep/other.txt")).toBe(other);
+  const res = await fetch(new URL("/deep/other.txt", url), { method: "POST" });
+  expect(`${res.status} ${await res.text()}`).toBe(post);
+});
+
+test.concurrent("bun bake serves a /* page of app/server.ts after the pages of a framework", async () => {
+  using dir = tempDir("bake-command-star-html", {
+    "app/pages/index.ts": `export default "page";`,
+    "app/spa.html": `<!doctype html><html><body><h1>spa</h1></body></html>`,
+    "render/server.ts": `export function render(request, meta) { return new Response(meta.pageModule.default); }`,
+    "bake.config.ts": `export default { plugins: [{ name: "fw", framework: { fileSystemRouterTypes: [{ root: "app/pages", style: "nextjs-pages", serverEntryPoint: "./render/server.ts", extensions: [".ts"] }] } }] };`,
+    "app/server.ts": `import spa from "./spa.html"; export default { routes: { "/*": spa } };`,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  expect(await get(url, "/")).toBe("200 page");
+  expect(await get(url, "/any/path")).toContain("<h1>spa</h1>");
+});
+
+test.concurrent("the serverEntryPoint of a framework is resolved for the server", async () => {
+  using dir = tempDir("bake-command-server-entry", {
+    "app/pages/index.ts": `export default "page";`,
+    "node_modules/fw/package.json": JSON.stringify({
+      name: "fw",
+      exports: { "./server": { browser: "./browser.js", default: "./server.js" } },
+    }),
+    "node_modules/fw/browser.js": `export const render = () => new Response("browser");`,
+    "node_modules/fw/server.js": `export const render = () => new Response("server");`,
+    "bake.config.ts": `export default { plugins: [{ name: "fw", framework: { fileSystemRouterTypes: [{ root: "app/pages", style: "nextjs-pages", serverEntryPoint: "fw/server", extensions: [".ts"] }] } }] };`,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  expect(await get(await getServerUrl(proc), "/")).toBe("200 server");
+});
+
 test.concurrent("bun bake reports a page that a route of app/server.ts hides", async () => {
   using dir = tempDir("bake-command-hidden-page", {
     "app/pages/index.ts": `export default () => "page-index";`,

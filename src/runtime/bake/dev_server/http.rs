@@ -307,6 +307,15 @@ fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult
         };
     }
 
+    let server = dev.server.expect("infallible: server bound");
+    match server.on_star_route(req, resp) {
+        crate::server::StarRoute::Answered => return Ok(()),
+        crate::server::StarRoute::Html(html) => {
+            return Ok(dev.respond_for_html_bundle(&html, req, resp)?);
+        }
+        crate::server::StarRoute::None => {}
+    }
+
     if !dev
         .server
         .as_ref()

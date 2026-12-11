@@ -248,8 +248,8 @@ impl Entry {
         self.cache().kind
     }
 
-    /// See [`Entry::kind`].
-    pub(crate) fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
+    /// The path of what this symlink leads to, or "". See [`Entry::kind`].
+    pub fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
         if self.need_stat.load(Ordering::Acquire) {
             let _guard = self.mutex.lock_guard();
             // Relaxed: every write happens under `mutex`, which we hold.

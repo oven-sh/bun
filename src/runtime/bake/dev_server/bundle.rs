@@ -164,7 +164,7 @@ impl DevServer {
 }
 
 #[repr(transparent)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) struct RouteIndexAndRecurseFlag(pub u32);
 
 impl RouteIndexAndRecurseFlag {

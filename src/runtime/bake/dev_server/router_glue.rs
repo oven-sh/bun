@@ -115,7 +115,7 @@ impl router::InsertionHandler for Graphs {
             bake::Graph::Server,
             incremental_graph::RouteKind::Route,
         )?;
-        self.route_lookup.put(
+        self.add_route_of_file(
             index,
             RouteIndexAndRecurseFlag::new(associated_route, file_kind == router::FileKind::Layout),
         )?;

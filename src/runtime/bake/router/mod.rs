@@ -612,6 +612,13 @@ impl FrameworkRouter {
                         let full_rel_path: &[u8] =
                             &Path::relative(&self.root, abs_path).into_portable();
 
+                        // The bundler knows a file by its real path.
+                        let real_path: &[u8] = match file.symlink(&fs_ref.fs, false) {
+                            b"" if dir_info.abs_real_path.is_empty() => abs_path,
+                            b"" => &Path::from_parts(&[dir_info.abs_real_path, base]),
+                            symlink => symlink,
+                        };
+
                         let mut log = TinyLog::empty();
                         // Not `reset`, which pays `mi_heap_destroy + mi_heap_new` per file.
                         arena_state.reset_retain_with_limit(8 * 1024 * 1024);
@@ -696,7 +703,7 @@ impl FrameworkRouter {
                             parsed.parts,
                             (param_count == 0).then_some(static_total_len),
                             file_kind,
-                            abs_path,
+                            real_path,
                             ctx,
                             &mut out_colliding_file_id,
                         );

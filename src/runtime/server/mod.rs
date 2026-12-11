@@ -151,6 +151,16 @@ pub(crate) enum AnyRoute {
     FrameworkRouter,
 }
 
+/// What [`AnyServer::on_star_route`] did.
+pub(crate) enum StarRoute {
+    /// No "/*" route takes the request.
+    None,
+    /// The route has the request.
+    Answered,
+    /// The route is a page, for the dev server to answer with.
+    Html(bun_ptr::RefPtr<html_bundle::Route>),
+}
+
 impl AnyRoute {
     pub(crate) fn memory_cost(&self) -> usize {
         match self {
@@ -1365,19 +1375,24 @@ impl<const SSL: bool> NewServer<SSL> {
         route: &'r bun_ptr::RefPtr<T>,
         entry: &server_config::StaticRouteEntry,
         path_has_user_head_route: bool,
+        runs_after_pages: bool,
     ) {
         let server = AnyServer::from(std::ptr::from_ref(self));
         let (path, method) = (&entry.path[..], entry.method);
         // `listen()` set it.
         let app = self.app().unwrap();
-        server_config::apply_static_route(
-            server,
-            router.for_app(app),
-            route,
-            path,
-            method,
-            path_has_user_head_route,
-        );
+        if runs_after_pages {
+            server_config::StaticRouteLike::set_server(&**route, server);
+        } else {
+            server_config::apply_static_route(
+                server,
+                router.for_app(app),
+                route,
+                path,
+                method,
+                path_has_user_head_route,
+            );
+        }
         for_each_mux_app!(self, app, router, |mux| {
             server_config::apply_static_route(
                 server,
@@ -1477,6 +1492,11 @@ impl<const SSL: bool> NewServer<SSL> {
             }
         });
 
+        // The dev server has the "/*" handler of the app when it has pages. It calls `on_star_route` for a request that
+        // no page matched.
+        // SAFETY: as for `dev_server` above; the borrow ends here.
+        let pages_have_star_path = dev_server.is_some_and(|dev| unsafe { &*dev }.has_pages());
+
         // --- 3. Register compiled user routes & track "/*" coverage ---
         let mut has_any_method_route_for_star_path = false;
         let mut has_any_ws_route_for_star_path = false;
@@ -1494,9 +1514,17 @@ impl<const SSL: bool> NewServer<SSL> {
             }
 
             // Register HTTP routes
-            user_route.register(app, path, |this, index, method, req, resp| {
-                this.on_user_route_request::<false>(index, method, req.into(), resp.into(), None)
-            });
+            if !(is_star_path && pages_have_star_path) {
+                user_route.register(app, path, |this, index, method, req, resp| {
+                    this.on_user_route_request::<false>(
+                        index,
+                        method,
+                        req.into(),
+                        resp.into(),
+                        None,
+                    )
+                });
+            }
             for_each_mux_app!(self, h1_app, router, |mux| {
                 user_route.register(mux, path, |this, index, method, req, resp| {
                     this.on_user_route_request::<true>(index, method, req.into(), resp.into(), None)
@@ -1559,8 +1587,10 @@ impl<const SSL: bool> NewServer<SSL> {
         };
         for route_path in self.config.get().negative_routes.iter() {
             let p = route_path.as_bytes();
-            route_to_default_handler(Some(Method::HEAD), p);
-            route_to_default_handler(None, p);
+            if !(p == b"/*" && pages_have_star_path) {
+                route_to_default_handler(Some(Method::HEAD), p);
+                route_to_default_handler(None, p);
+            }
             for_each_mux_app!(self, h1_app, router, |mux| {
                 mux.route(Some(Method::HEAD), p, self, Self::on_mux_request);
                 mux.route(None, p, self, Self::on_mux_request);
@@ -1592,18 +1622,43 @@ impl<const SSL: bool> NewServer<SSL> {
                     server_config::RouteMethod::Any => false,
                 });
 
+            let after_pages = pages_have_star_path && &*entry.path == b"/*";
             match &entry.route {
                 AnyRoute::Static(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(
+                        router,
+                        r,
+                        entry,
+                        path_has_user_head_route,
+                        after_pages,
+                    );
                 }
                 AnyRoute::File(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(
+                        router,
+                        r,
+                        entry,
+                        path_has_user_head_route,
+                        after_pages,
+                    );
                 }
                 AnyRoute::Directory(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(
+                        router,
+                        r,
+                        entry,
+                        path_has_user_head_route,
+                        after_pages,
+                    );
                 }
                 AnyRoute::Html(r) => {
-                    self.register_static_route(router, r, entry, path_has_user_head_route);
+                    self.register_static_route(
+                        router,
+                        r,
+                        entry,
+                        path_has_user_head_route,
+                        after_pages,
+                    );
                     if let Some(dev) = dev_server {
                         // SAFETY: `dev` is the live `*mut DevServer` snapshotted
                         // from `self.dev_server` above; no other `&mut` to it
@@ -1710,6 +1765,70 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         route_list_value
+    }
+
+    /// See [`AnyServer::on_star_route`].
+    fn on_star_route(&self, req: &uws_sys::Request, resp: uws::AnyResponse) -> StarRoute {
+        fn run<T: server_config::StaticRouteLike>(
+            route: bun_ptr::RefPtr<T>,
+            is_head: bool,
+            req: &uws_sys::Request,
+            resp: uws::AnyResponse,
+        ) {
+            req.set_yield(false);
+            if is_head {
+                route.on_head_request(req.into(), resp);
+            } else {
+                route.on_request(req.into(), resp);
+            }
+        }
+
+        let method = Method::which(req.method());
+        let is_head = method == Some(Method::HEAD);
+        for any_method in [false, true] {
+            // Of two routes for one method, the app has the one that is registered last: a static one.
+            let static_route = (self.config.get().static_routes.iter()).find(|entry| {
+                &*entry.path == b"/*"
+                    && match &entry.method {
+                        server_config::MethodOptional::Any => any_method,
+                        server_config::MethodOptional::Method(methods) => {
+                            !any_method
+                                && method.is_some_and(|method| {
+                                    methods.contains(method)
+                                        || (is_head && methods.contains(Method::GET))
+                                })
+                        }
+                    }
+                    && !matches!(entry.route, AnyRoute::FrameworkRouter)
+            });
+            let user_route = (self.user_routes.get().iter()).find(|user_route| {
+                user_route.route.path.as_bytes() == b"/*"
+                    && user_route.route.method.specific() == method.filter(|_| !any_method)
+                    && (any_method || method.is_some())
+            });
+            if let Some(user_route) = user_route
+                && (static_route.is_none() || (is_head && !any_method))
+            {
+                let (id, method) = (user_route.id, user_route.route.method.specific());
+                self.on_user_route_request::<false>(id, method, req.into(), resp, None);
+                return StarRoute::Answered;
+            }
+            if let Some(entry) = static_route {
+                match &entry.route {
+                    AnyRoute::Static(r) => run(r.clone(), is_head, req, resp),
+                    AnyRoute::File(r) => run(r.clone(), is_head, req, resp),
+                    AnyRoute::Directory(r) => run(r.clone(), is_head, req, resp),
+                    AnyRoute::Html(r) => return StarRoute::Html(r.clone()),
+                    AnyRoute::FrameworkRouter => return StarRoute::None,
+                }
+                if !req.get_yield() {
+                    return StarRoute::Answered;
+                }
+                // The file of a file route is missing.
+                req.set_yield(false);
+            }
+        }
+        StarRoute::None
     }
 
     fn on_404(&self, _req: &uws_sys::Request, resp: &uws_sys::NewAppResponse<SSL>) {
@@ -2493,6 +2612,16 @@ impl AnyServer {
     #[inline]
     pub(crate) fn config(&self) -> &ServerConfig {
         any_server_dispatch!(self, |s| s.config.get())
+    }
+
+    /// Runs the "/*" route of the `routes` option, if there is one for the method of `req`. As in an app, the one for
+    /// that method comes before the one for any.
+    pub(crate) fn on_star_route(
+        &self,
+        req: &uws_sys::Request,
+        resp: uws::AnyResponse,
+    ) -> StarRoute {
+        any_server_dispatch!(self, |s| s.on_star_route(req, resp))
     }
 
     /// Whether a route of the `routes` option, or a static route, has exactly this path.

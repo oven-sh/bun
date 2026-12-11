@@ -505,6 +505,12 @@ extern "C"
     });
   }
 
+  bool uws_req_get_yield(uws_req_t *res)
+  {
+    uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
+    return uwsReq->getYield();
+  }
+
   void uws_req_set_yield(uws_req_t *res, bool yield)
   {
     uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;

@@ -48,12 +48,6 @@ impl Checker<'_, '_> {
         };
         let name = self.atom_text(value);
         let end = start + self.atoms().bytes(value).len() as u32;
-        // `supportedExtensions`
-        let extensions = if self.p.files.options.allow_js {
-            &b"'.ts', '.tsx', '.d.ts', '.js', '.jsx', '.cts', '.d.cts', '.cjs', '.mts', '.d.mts', '.mjs'"[..]
-        } else {
-            b"'.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'"
-        };
         let args = match code {
             1006 => Vec::new(),
             2688 => vec![name],
@@ -72,7 +66,7 @@ impl Checker<'_, '_> {
             }
             6054 | 6231 => vec![
                 strings::replace_owned(&name, b"\\", b"/"),
-                extensions.to_vec(),
+                crate::program::quoted_supported_extensions(&self.p.files.options),
             ],
             _ => vec![strings::replace_owned(&name, b"\\", b"/")],
         };

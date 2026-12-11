@@ -10722,7 +10722,11 @@ declare module "bun" {
      */
     static closeAll(): void;
 
-    /** The last-navigated URL. Updated when a navigation completes. */
+    /**
+     * The main frame's URL, with its `#fragment`, as of the last navigation.
+     * With the Chrome backend it also follows a change that the page makes in
+     * place (`history.pushState()`, a `#fragment` change).
+     */
     readonly url: string;
     /** The page's `<title>`. Updated when a navigation completes. */
     readonly title: string;
@@ -10730,10 +10734,11 @@ declare module "bun" {
     readonly loading: boolean;
 
     /**
-     * Fired when a navigation completes successfully. The callback runs
-     * before the corresponding `navigate()` promise resolves. A
-     * same-document navigation by the page (`history.pushState()`, a
-     * `#fragment` change) also updates `view.url` and fires it.
+     * Fired when the main frame goes to a document, and for a navigation
+     * inside the document that the view starts. The callback runs before the
+     * corresponding `navigate()` promise resolves. It does not fire for a
+     * navigation inside an `<iframe>`, or for a `history.pushState()`,
+     * `history.replaceState()` or `#fragment` change that the page makes.
      */
     onNavigated: ((url: string, title: string) => void) | null;
     /**
@@ -10745,9 +10750,11 @@ declare module "bun" {
     /**
      * Navigate to a URL. Resolves when the main frame's load completes
      * (WKNavigationDelegate `didFinishNavigation`). A URL that only changes
-     * the `#fragment` of the current page has no load: it resolves once the
-     * new URL is current, unless the browser loads the document again for it
-     * (Chrome does for a frameset page).
+     * the `#fragment` of the current page has no load: it resolves when the
+     * browser has moved to the new URL, or when the current document
+     * finishes loading if it has not yet. If the browser loads the document
+     * again for it (Chrome does for a frameset page), it resolves after that
+     * load.
      *
      * @example
      * ```ts

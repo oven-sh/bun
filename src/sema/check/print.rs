@@ -457,7 +457,14 @@ impl<'p, 's> Checker<'p, 's> {
         enclosing_declaration: Enclosing,
         tracker: &mut dyn SymbolTracker<'p>,
     ) -> Vec<u8> {
-        let type_parameters = self.type_parameters_from_declaration(file, signature_declaration);
+        // `getSymbolOfDeclaration`. A function expression or an arrow function that has no symbol yet
+        // would be the only declaration of its symbol.
+        let symbol = (self.bound(file)).symbol_of_function(self.hir(file), signature_declaration);
+        let type_parameters = if symbol.is_some() {
+            self.type_parameters_to_declare(self.files().sym(file, symbol))
+        } else {
+            self.type_parameters_from_declaration(file, signature_declaration)
+        };
         if type_parameters.is_empty() {
             return Vec::new();
         }
@@ -466,14 +473,24 @@ impl<'p, 's> Checker<'p, 's> {
             Some(enclosing_declaration),
             Some(tracker),
             DECLARATION_EMIT_NODE_BUILDER_FLAGS,
-            |printer| {
-                let mut declarations = Vec::with_capacity(type_parameters.len());
-                for parameter in type_parameters {
-                    declarations.push(printer.type_parameter_declaration(parameter, &[]));
-                }
-                cat!(b"<", declarations.join(&b", "[..]), b">")
-            },
+            |printer| printer.type_parameter_declarations(type_parameters),
         )
+    }
+
+    /// The type parameters that `typeParametersToTypeParameterDeclarations` declares for `symbol`:
+    /// those of a class, an interface or a type alias, or else those of a function.
+    fn type_parameters_to_declare(&mut self, symbol: Sym) -> Vec<TypeId> {
+        let files = self.files();
+        let flags = files.flags(symbol);
+        if flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::TYPE_ALIAS) {
+            return self.local_type_params_of_symbol(symbol).into_vec();
+        }
+        match files.value_declaration(symbol) {
+            Some((file, Decl::Fn(function))) if flags.contains(SymFlags::FUNCTION) => {
+                self.type_parameters_from_declaration(file, function)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// `getTypeParametersFromDeclaration`
@@ -2541,18 +2558,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `typeParametersToTypeParameterDeclarations`, as printed: `<T, U>`, or nothing.
     fn type_parameters_to_type_parameter_declarations(&mut self, symbol: Sym) -> Vec<u8> {
-        let files = self.c.files();
-        let flags = files.flags(symbol);
-        let params: Vec<TypeId> =
-            if flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE | SymFlags::ALIAS) {
-                self.c.local_type_params_of_symbol(symbol).into_vec()
-            } else if flags.contains(SymFlags::FUNCTION)
-                && let Some((file, Decl::Fn(function))) = files.value_declaration(symbol)
-            {
-                self.c.type_parameters_from_declaration(file, function)
-            } else {
-                Vec::new()
-            };
+        let params = self.c.type_parameters_to_declare(symbol);
+        self.type_parameter_declarations(params)
+    }
+
+    /// `typeParameterToDeclaration` of each of `params`: `<T, U>`, or nothing.
+    fn type_parameter_declarations(&mut self, params: Vec<TypeId>) -> Vec<u8> {
         if params.is_empty() {
             return Vec::new();
         }

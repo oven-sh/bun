@@ -281,7 +281,6 @@ impl<'p, 's> Checker<'p, 's> {
         let outer_expression = self
             .expression_without_query
             .replace((CurrentNode::Expr(file, e), self.stack.len()));
-        let outer = (self.node_in_progress).replace((CurrentNode::Expr(file, e), self.stack.len()));
         let instantiated = self.with_inference_context(level, |c, n| {
             let returns_plain_function = n.sig.is_some_and(|sig| {
                 let returned = c.sig_return(sig);
@@ -336,7 +335,6 @@ impl<'p, 's> Checker<'p, 's> {
             })
         });
         self.expression_without_query = outer_expression;
-        self.node_in_progress = outer;
         match instantiated {
             Some(instantiated) => self.type_of_signature(instantiated, construct),
             None => ty,
@@ -6499,6 +6497,12 @@ impl<'p, 's> Checker<'p, 's> {
                 // assertion.
                 let is_expression = expr.is_some() && jsx_expression_around(hir, expr).is_none();
                 let expression_type = if self.is_same_in_every_location(ty) {
+                    // `checkJsxAttribute` asks for the contextual type all the same. The attributes are `currentNode`
+                    // then, so a limit that the type reaches is reported there.
+                    let owner = self.bound(file).prop_owner[p.idx()];
+                    if owner.is_some() && matches!(hir[owner].kind, ExprKind::Jsx(_)) {
+                        self.instantiated_contextual_type(file, prop.value);
+                    }
                     ty
                 } else if is_expression && self.is_const_context(file, expr) {
                     self.regular(ty)

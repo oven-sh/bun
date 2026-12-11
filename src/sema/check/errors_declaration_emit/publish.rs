@@ -800,8 +800,13 @@ fn names_used_in<'a>(
 ) -> impl Iterator<Item = Atom> + 'a {
     let in_types = (hir.names.iter())
         .filter(|it| !it.is_qualified())
-        // `import("a").b`
-        .filter(|it| text.get((it.pos() as usize).wrapping_sub(1)) != Some(&b'.'))
+        .filter(|it| {
+            let before = text.get(..it.pos() as usize).unwrap_or_default();
+            // `import("a").b`
+            !before.ends_with(b".")
+                || before.ends_with(b"...")
+                    && !hir.type_params.iter().any(|param| param.name == it.text)
+        })
         .map(|it| (it.text, it.pos()));
     // `extends A`, `export default a`
     let in_expressions = hir.exprs.iter().filter_map(|it| match it.kind {

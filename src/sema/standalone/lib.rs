@@ -127,4 +127,82 @@ mod tests {
         assert_eq!(from_argument(&inside, b"b.ts"), from_native(b"/c:/a/b.ts"));
         assert_eq!(from_argument(&inside, b"c:/a"), drive);
     }
+
+    #[test]
+    fn a_declaration_file_imports_a_global_that_it_spreads() {
+        use bun_sema_driver::declaration_imports::resolve_imports;
+        bun_core::output::stdio::init();
+        let cases: [(&[u8], &str, bool); 5] = [
+            (b"/a/plain.ts", "export type A = [Tuple];\n", true),
+            (b"/a/spread.ts", "export type A = [...Tuple, 1];\n", true),
+            (
+                b"/a/parameter.ts",
+                "export type A<Tuple extends 1[]> = [...Tuple];\n",
+                false,
+            ),
+            (
+                b"/a/member.ts",
+                "export type A = import(\"./other\").Tuple;\n",
+                false,
+            ),
+            (
+                b"/a/member-spread.ts",
+                "export type A = [...import(\"./other\").Tuple];\n",
+                false,
+            ),
+        ];
+        let mut files: Vec<(Vec<u8>, Vec<u8>)> = (cases.iter())
+            .map(|it| (it.0.to_vec(), it.1.into()))
+            .collect();
+        files.push((b"/a/globals.d.ts".to_vec(), b"type Tuple = [1];\n".to_vec()));
+        files.push((
+            b"/a/other.ts".to_vec(),
+            b"export type Tuple = [2];\n".to_vec(),
+        ));
+        let paths: Vec<Vec<u8>> = files.iter().map(|it| it.0.clone()).collect();
+        let written = bun_threading::Guarded::new(Vec::new());
+        let after_file = |checker: &mut bun_sema::check::Checker<'_, '_>, file| {
+            let path = checker.file_path(file).to_vec();
+            if cases.iter().any(|it| it.0 == path) {
+                let text = checker.emit_declaration_file(file).unwrap();
+                let text = resolve_imports(checker, file, &text, &|_| None).text;
+                written.lock().push((path, text));
+            }
+        };
+        let options = bun_sema_driver::parse_command_line(&[b"--declaration"], b"/a");
+        let request = bun_sema_driver::Request {
+            compiler_options: &options.compiler_options,
+            cwd: b"/a",
+            project: None,
+            listed_projects: None,
+            build: false,
+            errors: &[],
+            paths: &paths,
+            are_entry_points: false,
+            threads: 0,
+            libs: bun_sema_driver::Libs::Bundled(crate::TYPESCRIPT_LIBS),
+            progress: None,
+            order: 1,
+            plan_options: Default::default(),
+            script_kinds: &[],
+            script_kinds_by_extension: &[],
+            conditions: &[],
+            stops_like_tsc: true,
+            uses_typescript_wording: false,
+            after_file: Some(&after_file),
+        };
+        let provided = bun_sema_driver::host::Provided {
+            already_read: files.into_iter().collect(),
+            ..Default::default()
+        };
+        bun_sema_driver::check_provided_then(&request, provided, |report| assert!(report.is_ok()));
+        let written = written.lock();
+        assert_eq!(written.len(), cases.len());
+        for (path, text) in &*written {
+            let (_, source, names_global) = cases.iter().find(|it| it.0 == *path).unwrap();
+            let import = "import { Tuple } from \"\";\n";
+            let expected = format!("{source}{}", if *names_global { import } else { "" });
+            assert_eq!(str::from_utf8(text).unwrap(), expected);
+        }
+    }
 }

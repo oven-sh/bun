@@ -5235,6 +5235,32 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
     ],
   ],
   [
+    "no-unused-vars counts a self-reference as a use when the name is also a type or a namespace",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      ["ts", "interface A { a: 1 }\nclass A { static m() { return new A(); } }", []],
+      ["ts", "class A { static m() { return new A(); } }\nnamespace A {}", []],
+      ["ts", "interface A { a: 1 }\nclass A { m() { return A; } }", []],
+      ["ts", "function f() { f(); }\nnamespace f {}", []],
+      ["ts", "type F = number;\nfunction F() { F(); }", []],
+      ["ts", "const f = () => f();\nnamespace f {}", []],
+      [
+        "ts",
+        "class A { static m() { return new A(); } }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 6+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "function f() { f(); }",
+        [
+          "eslint(no-unused-vars) | Function 'f' is declared but never used. | Consider removing this declaration. | 9+1 'f' is declared here",
+        ],
+      ],
+    ],
+  ],
+  [
     "no-unused-vars doesn't count JSX as a use of React",
     { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
     [

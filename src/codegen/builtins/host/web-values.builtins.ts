@@ -6,6 +6,7 @@ import {
   webSocketHandlerCell,
   webSocketsCell,
 } from "./native-cells.ts";
+import { generatedClass, prototypeOfGeneratedClass, structureOfGeneratedClass } from "./native-code.ts";
 
 type Fields = Readonly<Record<string, b.Field>>;
 type StringOperation = Omit<b.SignatureOptions, "args" | "capability" | "runsOnlyOperandCode" | "implementation">;
@@ -70,7 +71,7 @@ const takingStrings = (required: readonly string[], optional: readonly string[],
 // A sequence of sequences of strings, or a record of strings.
 const pairsOfStrings = [b.runsTransitively("Iterate", "OwnKeys", "OwnValues", "PrototypeChain", "ToPrimitive")];
 
-// The iterator keeps the native headers or parameters alive, and not the object that wraps them.
+// The iterator keeps the object alive for its native part. It never hands it out or reads a property, and no such object lies in a frame.
 const newIterator = (iteratorClass: b.ClassName) =>
   ({
     ...stateRead,
@@ -109,20 +110,17 @@ const pairIteration = (iteratorClass: b.ClassName, forEach: b.FunctionField = fo
     forEach,
   }) satisfies Fields;
 
-// next() tests its receiver against the base class.
 const pairIteratorClass = (
   iterated: b.ClassName,
-  instanceCppClass: b.CppClassRef,
-  prototypeCppExpression: string,
-  structureSlot: string,
+  schema: string,
   usesFeature: b.FeatureName,
   next: Partial<b.FunctionField> = { ...stateChanged, returns: b.ordinaryObjectOf("StringPairIteratorResult").fresh },
 ) =>
   b.class(`%${iterated}Iterator%`, {
     extends: "Iterator",
-    instanceCppClass,
-    prototypeCppExpression,
-    instanceStructureCppExpression: `globalObject->domStructure(WebCore::DOMStructureSlot::${structureSlot})`,
+    instanceCppClass: generatedClass(`${iterated}Iterator`, schema),
+    prototypeCppExpression: prototypeOfGeneratedClass(`${iterated}Iterator`),
+    instanceStructureCppExpression: structureOfGeneratedClass(`${iterated}Iterator`),
     hasConstructor: false,
     stateHeap: "ExternalState",
     lockedMembers: ["prototype"],
@@ -147,14 +145,14 @@ const serialized = {
 
 const newHeaders = b.instance("Headers").fresh;
 
-// blob.cpp toJS(): a Blob of a form is handed out as a File: the very object that was appended, while that object lives, or one that
+// DOMFormData.rs: a Blob of a form is handed out as a File: the very object that was appended, while that object lives, or one that
 // native code makes at the first read and hands out again at the later ones.
 const makesFiles = [...readsState, b.createdIn(b.instance("Blob").fresh, b.nativeCell(filesOfFormsCell))];
 const handsOutFiles = [...makesFiles, b.returnedFrom(filesOfFormsCell)];
 const formRead = { uses: { this: handsOutFiles }, reads: externalState } satisfies Partial<b.SignatureOptions>;
 const valueOfForm = b.union(b.string, b.instance("Blob"));
 
-// JSDOMFormData.cpp: with two arguments a Blob is told from all else, which is converted to a string; with three the second must be a Blob, or it throws.
+// DOMFormData.rs: with two arguments a Blob is told from all else, which is converted to a string; with three the second must be a Blob, or it throws.
 // Its native part is shared with the form. A File that gets no other name is remembered as the object that it is.
 const storesInForm = [
   {
@@ -399,14 +397,7 @@ export default b.declarations(
       },
     ],
   }),
-  b.same("Headers.prototype.@@iterator", "Headers.prototype.entries"),
-  pairIteratorClass(
-    "Headers",
-    b.cppClass("FetchHeadersIteratorBase", "JSFetchHeaders.h"),
-    "fetchHeadersIteratorPrototype(*globalObject)",
-    "FetchHeadersIterator",
-    "Headers",
-  ),
+  pairIteratorClass("Headers", "FetchHeaders", "Headers"),
 
   // A request and a response have headers of their own: a copy of what the constructor was handed, or what came over the wire.
   ["Request", "Response"].flatMap(name =>
@@ -470,18 +461,11 @@ export default b.declarations(
     size: pairCount,
     length: pairCount,
   }),
-  b.same("URLSearchParams.prototype.@@iterator", "URLSearchParams.prototype.entries"),
-  // WebStreamsInspectCustom.cpp installInspectCustom(): a data property that holds a native function, and that a program may store to.
+  // DOMURL.bind.ts: a data property that holds a native function, and that a program may store to.
   ["URL", "URLSearchParams"].flatMap(name =>
     b.method(`${name}.prototype.@@@nodejs.util.inspect.custom`, b.property(b.callable, { resultIsDeclaredOnly: true })),
   ),
-  pairIteratorClass(
-    "URLSearchParams",
-    b.cppClass("URLSearchParamsIteratorBase", "JSURLSearchParams.h"),
-    "urlSearchParamsIteratorPrototype(*globalObject)",
-    "URLSearchParamsIterator",
-    "Url",
-  ),
+  pairIteratorClass("URLSearchParams", "DOMURL", "Url"),
 
   b.tuple("PairOfForm", [b.string, valueOfForm]),
   b.layout("FormDataIteratorResult", {
@@ -503,22 +487,14 @@ export default b.declarations(
     toJSON: { ...formRead, returns: b.instance("Object").unaliased, capability: "heap", implementation: b.hostCall },
     length: { ...pairCount, throws: true },
   }),
-  b.same("FormData.prototype.@@iterator", "FormData.prototype.entries"),
-  pairIteratorClass(
-    "FormData",
-    b.cppClass("DOMFormDataIteratorBase", "JSDOMFormData.h"),
-    "domFormDataIteratorPrototype(*globalObject)",
-    "DOMFormDataIterator",
-    "FormData",
-    {
-      uses: { this: [...changesState, ...handsOutFiles.slice(readsState.length)] },
-      reads: externalState,
-      writes: externalState,
-      returns: b.ordinaryObjectOf("FormDataIteratorResult").fresh,
-    },
-  ),
+  pairIteratorClass("FormData", "FormData", "FormData", {
+    uses: { this: [...changesState, ...handsOutFiles.slice(readsState.length)] },
+    reads: externalState,
+    writes: externalState,
+    returns: b.ordinaryObjectOf("FormDataIteratorResult").fresh,
+  }),
 
-  // JSCookieMap.cpp. The map holds strings and hands out strings: no Cookie comes out of it.
+  // CookieMap.rs. The map holds strings and hands out strings: no Cookie comes out of it.
   b.construction("Bun.CookieMap", [
     {
       args: { init: b.union(b.string, b.null).optional },
@@ -591,14 +567,7 @@ export default b.declarations(
     toJSON: { ...stateRead, returns: b.plainData, capability: "heap", implementation: b.hostCall },
     size: pairCount,
   }),
-  b.same("Bun.CookieMap.prototype.@@iterator", "Bun.CookieMap.prototype.entries"),
-  pairIteratorClass(
-    "CookieMap",
-    b.cppClass("CookieMapIteratorBase", "JSCookieMap.h"),
-    "cookieMapIteratorPrototype(*globalObject)",
-    "CookieMapIterator",
-    "Cookie",
-  ),
+  pairIteratorClass("CookieMap", "Cookie", "Cookie"),
 
   b.construction("%TextDecoder%", [
     {
@@ -646,7 +615,7 @@ export default b.declarations(
   }),
 
   b.class("TextEncoder", {
-    instanceCppClass: b.cppClass("JSTextEncoder"),
+    instanceCppClass: generatedClass("TextEncoder", "TextEncoder"),
     types: [b.viewType("TextEncoder")],
     call: { returns: b.never, capability: "heap", throws: true, implementation: b.hostCall },
     construct: { returns: b.instance("TextEncoder").fresh, capability: "heap", implementation: b.hostCall },

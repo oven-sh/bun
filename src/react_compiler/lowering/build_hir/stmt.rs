@@ -244,6 +244,47 @@ fn catch_param_referenced_in_nested_fn(builder: &HirBuilder, target: Ref, body: 
     found
 }
 
+/// Codegen prints each case as a block, so what a case declares has no binding in the others.
+fn has_local_of_another_case(builder: &HirBuilder, cases: &[ast::Case]) -> bool {
+    let mut declared_in: HashMap<Ref, usize> = HashMap::default();
+    for (i, case) in cases.iter().enumerate() {
+        for stmt in case.body.iter() {
+            match &stmt.data {
+                Data::SLocal(local) => {
+                    for d in local.decls.iter() {
+                        collect_binding_refs(builder.environment(), &d.binding, &mut |r, _| {
+                            declared_in.insert(builder.resolve_ref(r), i);
+                        });
+                    }
+                }
+                Data::SFunction(f) => {
+                    if let Some(name) = f.func.name {
+                        declared_in.insert(builder.resolve_ref(name.ref_), i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if declared_in.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    for (i, case) in cases.iter().enumerate() {
+        if let Some(value) = &case.value {
+            refs_in_expr(builder, value, false, &mut |r, _| {
+                found |= declared_in.contains_key(&builder.resolve_ref(r));
+            });
+        }
+        for stmt in case.body.iter() {
+            refs_in_stmt(builder, stmt, false, &mut |r, _| {
+                found |= (declared_in.get(&builder.resolve_ref(r))).is_some_and(|&at| at != i);
+            });
+        }
+    }
+    found
+}
+
 /// How one statement refers to a binding. `Some(true)`: inside a function in that statement.
 #[derive(Default, Clone, Copy)]
 struct SeenRef {
@@ -1238,6 +1279,17 @@ fn lower_statement(
         }
         Data::SSwitch(switch_stmt) => {
             let loc = convert_loc(stmt_loc);
+            if builder.environment().output_mode != OutputMode::Lint
+                && has_local_of_another_case(builder, &switch_stmt.cases)
+            {
+                builder.record_error(CompilerErrorDetail {
+                    category: ErrorCategory::Todo,
+                    reason: "(BuildHIR::lowerStatement) Handle a local that one case of a switch declares and another reads".to_string(),
+                    description: None,
+                    loc,
+                    suggestions: None,
+                })?;
+            }
             builder.push_scope(switch_stmt.body_loc);
             let continuation_block = builder.reserve(BlockKind::Block);
             let continuation_id = continuation_block.id;
@@ -1270,8 +1322,13 @@ fn lower_statement(
                 let fallthrough_target = fallthrough;
                 let block = builder.try_enter(BlockKind::Block, |builder, _block_id| {
                     builder.switch_scope(label.clone(), continuation_id, |builder| {
-                        for consequent in case.body.iter() {
-                            lower_statement(builder, consequent, None)?;
+                        if builder.environment().output_mode == OutputMode::Lint {
+                            for consequent in case.body.iter() {
+                                lower_statement(builder, consequent, None)?;
+                            }
+                        } else {
+                            // Not in upstream, which leaves out the hoisting.
+                            lower_block_statement(builder, &case.body)?;
                         }
                         Ok(Terminal::Goto {
                             block: fallthrough_target,

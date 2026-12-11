@@ -1,6 +1,6 @@
 // Starts and joins `size` empty tasks, 16 at a time.
 import { size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { startPool } from "./lib/pool.mjs";
+import { startPool } from "#pool";
 import { threadPerItem } from "./lib/threads.mjs";
 
 const task = i => i + 1;

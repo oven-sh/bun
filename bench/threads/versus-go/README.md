@@ -42,6 +42,9 @@ bun run.mjs --corpus=path/to/vscode --bun=path/to/bun --cores=4 parse tasks
   version is the same program on one core.
 - **Workers** are running, and each has its copy of the input, before the clock
   starts. They use shared memory, batches and flat encodings where those help.
+- Only Workers import `lib/pool.mjs`, because that slows some programs even when
+  it is unused. Their speedup includes that cost. In a program that has Workers,
+  `--compile-flag=--conditions=pool` imports it into the other variants too.
 - The serial versions run on one core, and the JavaScript has no threads built
   in. A speedup is over the serial version in the same language, so slower code
   gets a better speedup for the same overhead.

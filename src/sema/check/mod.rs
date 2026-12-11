@@ -1132,6 +1132,7 @@ impl<'s> Program<'s> {
             resolving_aliases_in_reach: Vec::new(),
             declared_index_infos_in_progress: Vec::new(),
             anonymous_members_in_place: Vec::new(),
+            union_members_set_in_the_meantime: Vec::new(),
             index_infos_in_instantiation: Vec::new(),
             references_in_resolution: Vec::new(),
             enum_values_in_progress: Vec::new(),
@@ -3160,6 +3161,9 @@ pub struct Checker<'p, 's> {
     /// `setStructuredTypeMembers`, so `ObjectFlagsMembersResolved` is set. Each entry is the type's
     /// origin, the members assigned so far, and the height of `stack` at that point.
     anonymous_members_in_place: Vec<(Origin, shape::MembersInPlace, usize)>,
+    /// The unions whose members a request has resolved again while `resolveUnionTypeMembers` is resolving them, each with
+    /// the members that request has set. See `union_type_members_in_the_meantime`.
+    union_members_set_in_the_meantime: Vec<(TypeId, &'p shape::Resolved<'p>)>,
     /// The `resolveAnonymousTypeMembers` calls for an instantiated type that are inside
     /// `instantiateIndexInfos`, with `ObjectFlagsMembersResolved` set and no members, and the
     /// `resolveObjectTypeMembers` calls that are, without that flag.

@@ -340,10 +340,18 @@ const emitWithRejectionCapture = function emit(type, ...args) {
 
 EventEmitterPrototype.emit = emitWithoutRejectionCapture;
 
+function keepsKeys(emitter) {
+  return emitter[kShapeMode];
+}
+
 function addListenerAmongThreads(target, type, fn, prepend): void {
-  if (target._events?.newListener !== undefined) target.emit("newListener", type, fn.listener ?? fn);
-  const handlers = require("internal/shared_events").add(target, type, fn, prepend);
-  if (handlers === undefined) return;
+  const { add } = require("internal/shared_events");
+  let handlers = add(target, type, fn, prepend, false);
+  if (handlers === false) {
+    target.emit("newListener", type, fn.listener ?? fn);
+    handlers = add(target, type, fn, prepend, true);
+  }
+  if (!handlers) return;
   const m = _getMaxListeners(target);
   if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
 }
@@ -471,19 +479,14 @@ EventEmitterPrototype.prependOnceListener = function prependOnceListener(type, f
 EventEmitterPrototype.removeListener = function removeListener(type, listener) {
   checkListener(listener);
 
-  const events = this._events;
-  if (events === undefined) return this;
-
   if (USES_THREADS) {
-    const removed = require("internal/shared_events").remove(
-      this,
-      type,
-      listener as $Node.Listener,
-      !!this[kShapeMode],
-    );
-    if (removed !== undefined && events.removeListener !== undefined) this.emit("removeListener", type, removed);
+    const removed = require("internal/shared_events").remove(this, type, listener as $Node.Listener, keepsKeys);
+    if (removed !== undefined) this.emit("removeListener", type, removed);
     return this;
   }
+
+  const events = this._events;
+  if (events === undefined) return this;
 
   const list = events[type];
   if (list === undefined) return this;
@@ -533,14 +536,18 @@ EventEmitterPrototype.removeListener = function removeListener(type, listener) {
 EventEmitterPrototype.off = EventEmitterPrototype.removeListener;
 
 EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
-  const events = this._events;
+  const events = USES_THREADS
+    ? (require("internal/shared_events").removeAllUnheard(this, arguments.length === 0, type) as typeof this._events)
+    : this._events;
   if (events === undefined) return this;
+  if (USES_THREADS && events === null) {
+    this[kShapeMode] = false;
+    return this;
+  }
 
   // Not listening for removeListener, no need to emit
-  if (events.removeListener === undefined) {
-    if (USES_THREADS) {
-      require("internal/shared_events").removeAll(this, arguments.length === 0, type);
-    } else if (arguments.length === 0) {
+  if (!USES_THREADS && events.removeListener === undefined) {
+    if (arguments.length === 0) {
       this._events = Object.create(null);
       this._eventsCount = 0;
     } else if (events[type] !== undefined) {
@@ -559,7 +566,7 @@ EventEmitterPrototype.removeAllListeners = function removeAllListeners(type) {
     }
     this.removeAllListeners("removeListener");
     if (USES_THREADS) {
-      require("internal/shared_events").removeAll(this, true, undefined);
+      require("internal/shared_events").clear(this);
     } else {
       this._events = Object.create(null);
       this._eventsCount = 0;
@@ -943,7 +950,7 @@ Object.defineProperty(getMaxListeners, "name", { value: "getMaxListeners" });
 
 let EventEmitterReferencingAsyncResource;
 function lazyLoadAsyncResource() {
-  if (!EventEmitterReferencingAsyncResource) {
+  if (!AsyncResource || (USES_THREADS && !EventEmitterReferencingAsyncResource)) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter;

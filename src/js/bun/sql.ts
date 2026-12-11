@@ -392,7 +392,7 @@ function leave(scope: Scope, prepared = false) {
   }
   scope.pool.detachConnectionCloseHandler(connection, scope.onConnectionClosed!);
   if (scope.kind === Kind.reservation) {
-    getReservations().unregister(scope);
+    (USES_THREADS ? require("internal/threads").ofThread(newReservations) : reservations!).unregister(scope);
   }
   scope.pool.release(connection, prepared);
 }
@@ -438,7 +438,7 @@ function onConnectionClosed(this: Scope, err: Error) {
   }
   abandon(this, err);
   if (this.kind === Kind.reservation) {
-    getReservations().unregister(this);
+    (USES_THREADS ? require("internal/threads").ofThread(newReservations) : reservations!).unregister(this);
   }
   this.pool.release(connection);
 }
@@ -778,9 +778,6 @@ let reservations: FinalizationRegistry<Scope> | undefined;
 function newReservations() {
   return new FinalizationRegistry(releaseDropped);
 }
-function getReservations(): FinalizationRegistry<Scope> {
-  return USES_THREADS ? require("internal/threads").ofThread(newReservations) : (reservations ??= newReservations());
-}
 
 function releaseDropped(scope: Scope) {
   // Its thread has ended, and closed the connection.
@@ -843,7 +840,10 @@ function onReserveConnected(this: PendingReservation, err: Error | null, pooledC
   const scope = new Scope(this.client, Kind.reservation, null, pooledConnection);
   ownConnection(scope);
   const handle = makeHandle(scope);
-  getReservations().register(handle, scope, scope);
+  (USES_THREADS
+    ? require("internal/threads").ofThread(newReservations)
+    : (reservations ??= new FinalizationRegistry(releaseDropped))
+  ).register(handle, scope, scope);
   this.resolve(handle);
 }
 

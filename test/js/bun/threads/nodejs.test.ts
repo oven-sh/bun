@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir, tls } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -98,6 +98,54 @@ describe("bun --useJSThreads", () => {
       ...silent,
       stdout: "true 0\nbefore\njoined\nbytes\ncallback\nafter\nnot joined\n",
     });
+  });
+
+  test.concurrent("a Proxy of an emitter is asked the same as without threads", async () => {
+    const files = {
+      "main.js": `
+        const traced = name => (...args) => (console.log(name, String(args[1])), Reflect[name](...args));
+        const emitter = new Proxy(new (require("node:events"))(), { get: traced("get"), set: traced("set") });
+        const a = () => {}, b = () => {};
+        for (const heard of [[], ["newListener", "removeListener"]]) {
+          for (const type of heard) emitter.on(type, a);
+          emitter.on("x", a).prependListener("x", b).once("y", a).emit("y");
+          emitter.off("x", a).off("x", a).off("x", b).on("x", a).on("y", a).removeAllListeners("x").removeAllListeners();
+        }`,
+    };
+    const without = await run([bunExe(), "main.js"], files);
+    expect(without).toEqual({ ...silent, stdout: expect.stringContaining("get _events") });
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual(without);
+  });
+
+  // A debug build has one text of each module.
+  test.concurrent.skipIf(isDebug)("without threads a built-in module has none of their code", async () => {
+    const source = `console.log(String(/checkOwner/.test(require("node:stream").Readable.prototype.push)))`;
+    expect(await run([bunExe(), "-e", source])).toEqual({ ...silent, stdout: "false\n" });
+    expect(await run([bunExe(), "--useJSThreads", "-e", source])).toEqual({ ...silent, stdout: "true\n" });
+  });
+
+  test.concurrent.skipIf(isWindows)("queued output waits for the event loop of its only writer", async () => {
+    const source = `
+      const fs = require("node:fs");
+      process.stdout.write(Buffer.alloc(4_000_000, "q"));
+      fs.writeSync(2, "queued");
+      fs.writeSync(1, "<");
+      fs.readSync(0, Buffer.alloc(1));
+      fs.writeSync(1, ">");`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: bunEnv,
+      stdin: "pipe",
+      stderr: "pipe",
+      lazy: true,
+    });
+    expect(Buffer.from((await proc.stderr.getReader().read()).value!).toString()).toBe("queued");
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      stdout += Buffer.from(chunk).toString();
+      if (chunk.includes("<".charCodeAt(0))) proc.stdin.end();
+    }
+    expect([stdout.replace(/q+/g, "q"), stdout.length, await proc.exited]).toEqual(["q<>q", 4_000_002, 0]);
   });
 
   test.concurrent("node:cluster is the main thread's", async () => {

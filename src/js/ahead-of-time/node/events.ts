@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c571946217f2775342ba6ee399e51aff721e489f707dacdf108b067a3b489521.
+// Written against that file with the SHA-256 5bafa74e2ec582c24509e8052a1fab4661a3cfa0dd9cc683a50231c2c366ae0f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -559,17 +559,23 @@ function storeEmitWithRejectionCapture(emitter: $Node.EventEmitter) {
   }
 }
 
+function keepsKeys(emitter: $Node.EventEmitter) {
+  return emitter[kShapeMode];
+}
+
 function addListenerAmongThreads(
   target: $Node.EventEmitter,
   type: $Node.EventName,
   fn: $Node.Listener,
   prepend: boolean,
 ): void {
-  const newListener = target._events?.newListener;
-  if (newListener !== undefined && !canSkipNewListenerEvent(target, newListener, type))
+  const { add } = require("internal/shared_events");
+  let handlers = add(target, type, fn, prepend, false);
+  if (handlers === false) {
     target.emit("newListener", type, fn.listener ?? fn);
-  const handlers = require("internal/shared_events").add(target, type, fn, prepend);
-  if (handlers === undefined) return;
+    handlers = add(target, type, fn, prepend, true);
+  }
+  if (!handlers) return;
   const m = _getMaxListeners(target);
   if (m > 0 && handlers.length > m && !handlers.warned) overflowWarning(target, type, handlers);
 }
@@ -774,14 +780,14 @@ const removeListener = function removeListener(
     return this;
   }
 
-  const events = this._events;
-  if (events === undefined) return this;
-
   if (USES_THREADS) {
-    const removed = require("internal/shared_events").remove(this, type, listener, !!this[kShapeMode]);
-    if (removed !== undefined && events.removeListener !== undefined) this.emit("removeListener", type, removed);
+    const removed = require("internal/shared_events").remove(this, type, listener, keepsKeys);
+    if (removed !== undefined) this.emit("removeListener", type, removed);
     return this;
   }
+
+  const events = this._events;
+  if (events === undefined) return this;
 
   const list = events[type];
   bareListener: {
@@ -839,14 +845,18 @@ EventEmitterPrototype.removeListener = removeListener;
 EventEmitterPrototype.off = removeListener;
 
 const removeAllListeners = function removeAllListeners(this: $Node.EventEmitter, type?: $Node.EventName) {
-  const events = this._events;
+  const events = USES_THREADS
+    ? (require("internal/shared_events").removeAllUnheard(this, arguments.length === 0, type) as typeof this._events)
+    : this._events;
   if (events === undefined) return this;
+  if (USES_THREADS && events === null) {
+    this[kShapeMode] = false;
+    return this;
+  }
 
   // Not listening for removeListener, no need to emit
-  if (events.removeListener === undefined) {
-    if (USES_THREADS) {
-      require("internal/shared_events").removeAll(this, arguments.length === 0, type);
-    } else if (arguments.length === 0) {
+  if (!USES_THREADS && events.removeListener === undefined) {
+    if (arguments.length === 0) {
       this._events = Object.create(null);
       this._eventsCount = 0;
     } else if (events[type!] !== undefined) {
@@ -865,7 +875,7 @@ const removeAllListeners = function removeAllListeners(this: $Node.EventEmitter,
     }
     this.removeAllListeners("removeListener");
     if (USES_THREADS) {
-      require("internal/shared_events").removeAll(this, true, undefined);
+      require("internal/shared_events").clear(this);
     } else {
       this._events = Object.create(null);
       this._eventsCount = 0;
@@ -1325,7 +1335,7 @@ let EventEmitterReferencingAsyncResource:
     ) => ReferencingAsyncResource)
   | undefined;
 function lazyLoadAsyncResource() {
-  if (!EventEmitterReferencingAsyncResource) {
+  if (!AsyncResource || (USES_THREADS && !EventEmitterReferencingAsyncResource)) {
     AsyncResource = require("node:async_hooks").AsyncResource;
     EventEmitterReferencingAsyncResource = class EventEmitterReferencingAsyncResource extends AsyncResource {
       #eventEmitter: EventEmitterAsyncResource;

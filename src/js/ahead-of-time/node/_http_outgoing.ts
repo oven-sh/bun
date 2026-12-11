@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6922ef4fd4edfc21972c423a52a7c89928328418d2d2b5145b96970768208ca3.
+// Written against that file with the SHA-256 6caf2b702303738696ad3275f0ec572cdfea00b991e2c87a70a4d185029a1db5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -121,7 +121,10 @@ function validatedLowercaseHeaderName(name: string) {
   validateHeaderName(name);
   const lowercased = name.toLowerCase();
   if (name.length <= kMaxValidatedHeaderNameLength) {
-    if (validatedHeaderNameCount >= kMaxValidatedHeaderNames) {
+    if (
+      validatedHeaderNameCount === kMaxValidatedHeaderNames ||
+      (USES_THREADS && validatedHeaderNameCount > kMaxValidatedHeaderNames)
+    ) {
       validatedHeaderNames = { __proto__: null } as $Node.Dictionary<string | undefined>;
       validatedHeaderNameCount = 0;
     }

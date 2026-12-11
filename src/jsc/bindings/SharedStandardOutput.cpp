@@ -34,7 +34,26 @@ static void settleQueuedOutput(JSC::VM& vm, int fd)
     }
 }
 
+// Zero, or the number of the error. EAGAIN if there is no room for the bytes behind `written`.
+static int writeWhatFits(int fd, [[maybe_unused]] StandardOutputKind kind, std::span<const char> bytes, size_t& written)
+{
+#if !OS(WINDOWS)
+    if (kind != StandardOutputKind::Synchronous) {
+        while (written < bytes.size()) {
+            auto rest = bytes.subspan(written);
+            ptrdiff_t result = Bun__Process__writeToStdioWithoutWaiting(fd, kind == StandardOutputKind::Socket, rest.data(), rest.size());
+            if (result <= 0)
+                return result ? static_cast<int>(-result) : EAGAIN;
+            written += result;
+        }
+        return 0;
+    }
+#endif
+    return writeToStandardDescriptor(fd, bytes.subspan(std::exchange(written, bytes.size())));
+}
+
 // What waits for a descriptor, and the thread that writes it. It only grows under the console's lock of that descriptor.
+// Like a FileSink it advances when its writer's event loop turns, unless somebody else is waiting behind it.
 class OutputBacklog {
 public:
     static OutputBacklog& of(int fd)
@@ -54,6 +73,10 @@ public:
     void waitUntilEmpty()
     {
         Locker locker { m_lock };
+        if (m_queue.isEmpty())
+            return;
+        m_isAwaitedByOthers = true;
+        m_didChange.notifyAll();
         while (!m_queue.isEmpty())
             m_didChange.wait(m_lock);
     }
@@ -65,23 +88,30 @@ public:
         return m_queue.size() > 1 && m_queue.last().ptr() == &output && output.bytes.tryAppend(bytes);
     }
 
-    void append(int fd, Ref<QueuedOutput>&& output)
+    void append(int fd, StandardOutputKind kind, Ref<QueuedOutput>&& output)
     {
         Locker locker { m_lock };
+        m_isAwaitedByOthers = !m_queue.isEmpty() && (m_isAwaitedByOthers || m_queue.last()->writer != output->writer);
         m_queue.append(WTF::move(output));
         if (!std::exchange(m_hasThread, true))
-            WTF::Thread::create("Standard output"_s, [this, fd] { run(fd); })->detach();
+            WTF::Thread::create("Standard output"_s, [this, fd, kind] { run(fd, kind); })->detach();
         m_didChange.notifyAll();
     }
 
 private:
-    void run(int fd)
+    void run(int fd, StandardOutputKind kind)
     {
         for (;;) {
             Ref output = waitForFirst();
             auto bytes = std::exchange(output->bytes, {});
-            output->error = writeToStandardDescriptor(fd, bytes.subspan(output->written));
-            output->written = bytes.size();
+            while (output->written < bytes.size() && !output->error) {
+#if !OS(WINDOWS)
+                waitUntilWritable(fd);
+#endif
+                waitForTurnOf(*output->writer);
+                if (int error = writeWhatFits(fd, kind, bytes.span(), output->written); error != EAGAIN)
+                    output->error = error;
+            }
             {
                 Locker locker { m_lock };
                 m_queue.removeFirst();
@@ -92,6 +122,21 @@ private:
                 settleQueuedOutput(*JSC::VMGroup::currentVM(), fd);
             }));
         }
+    }
+
+    void waitForTurnOf(const BunVmHandleRef& writer)
+    {
+        Locker locker { m_lock };
+        if (m_isAwaitedByOthers)
+            return;
+        m_hasWriterTurned = false;
+        Bun__VmHandle__postTask(&writer, new WebCore::EventLoopTask([this](WebCore::ScriptExecutionContext&) {
+            Locker locker { m_lock };
+            m_hasWriterTurned = true;
+            m_didChange.notifyAll();
+        }));
+        while (!m_hasWriterTurned && !m_isAwaitedByOthers)
+            m_didChange.wait(m_lock);
     }
 
     Ref<QueuedOutput> waitForFirst()
@@ -106,29 +151,13 @@ private:
     Condition m_didChange;
     Deque<Ref<QueuedOutput>> m_queue;
     bool m_hasThread { false };
+    bool m_hasWriterTurned { false };
+    bool m_isAwaitedByOthers { false };
 };
 
 extern "C" void Bun__SharedStandardOutput__waitForBacklog(bool isStderr)
 {
     OutputBacklog::of(isStderr ? 2 : 1).waitUntilEmpty();
-}
-
-// Zero, or the number of the error. EAGAIN if there is no room for the bytes behind `written`.
-static int writeWhatFits(int fd, [[maybe_unused]] StandardOutputKind kind, std::span<const char> bytes, [[maybe_unused]] size_t& written)
-{
-#if !OS(WINDOWS)
-    if (kind != StandardOutputKind::Synchronous) {
-        while (written < bytes.size()) {
-            auto rest = bytes.subspan(written);
-            ptrdiff_t result = Bun__Process__writeToStdioWithoutWaiting(fd, kind == StandardOutputKind::Socket, rest.data(), rest.size());
-            if (result <= 0)
-                return result ? static_cast<int>(-result) : EAGAIN;
-            written += result;
-        }
-        return 0;
-    }
-#endif
-    return writeToStandardDescriptor(fd, bytes);
 }
 
 JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int fd, StandardOutputKind kind, std::span<const char> data)
@@ -160,7 +189,7 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int 
             queued->bytes = WTF::move(bytes);
             queued->written = written;
             queued->writer = WebCore::clientData(vm)->vmHandle;
-            backlog.append(fd, *queued);
+            backlog.append(fd, kind, *queued);
         }
     }
 

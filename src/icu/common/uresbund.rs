@@ -331,6 +331,18 @@ pub(crate) fn ures_lacks_file(tree: &'static [u8], base_name: &[u8]) -> bool {
     with_truncations(base_name).any(|name| unless_removed(|| ures_open(Some(tree), name)).is_none())
 }
 
+/// Whether one of them, other than root, can be opened.
+pub(crate) fn ures_exists(tree: &'static [u8], base_name: &[u8]) -> bool {
+    with_truncations(base_name)
+        .filter(|name| !name.is_empty())
+        .any(|name| {
+            matches!(
+                unless_removed(|| ures_open_direct(Some(tree), name)),
+                Some(Ok(_))
+            )
+        })
+}
+
 fn name_or_und(name: &[u8]) -> &[u8] {
     if name.is_empty() { b"und" } else { name }
 }

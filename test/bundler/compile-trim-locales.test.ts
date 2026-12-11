@@ -10,6 +10,7 @@ import { unsupported } from "../aot/harness/commands";
 import { run } from "../aot/harness/run";
 import { inTurn, sharedBuilds } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "../aot/harness/without-debug-information";
+import { type DataFiles, dataFiles, hasVersion } from "../js/web/intl/intl-golden/observe";
 
 // Asked of the Bun under test itself, so that a release build, which has no bun:internal-for-testing, runs this file too.
 const canTrim = (() => {
@@ -372,11 +373,23 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
     test("without data, where the default of ICU was removed", async () => {
       const [{ executable }, { executable: noEnglish }] = await Promise.all([withEnglish(), withoutEnglish()]);
       const env = afterSetlocale("quz_PE", inLanguage("sv_SE.UTF-8"));
-      if (!isWindows) {
-        expect(await run([executable, "xx"], folder, env)).toEqual(await runWhole("arguments.ts", ["xx"], english));
-      }
+      expect(await run([executable, "xx"], folder, env)).toEqual(
+        await runWhole("arguments.ts", ["xx"], afterSetlocale("quz_PE", english)),
+      );
       expect(await run([noEnglish, "xx"], folder, env)).toMatchObject({ stderr: wasRemoved, exitCode: 70 });
       expect(await run([noEnglish, "eu"], folder, env)).toEqual(await runWhole("arguments.ts", ["eu"], english));
+    });
+
+    test.skipIf(!hasVersion)("stays where ICU_DATA adds its language", async () => {
+      const { executable } = await withoutEnglish();
+      const files: DataFiles = JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(dataFiles).bytes())).toString());
+      const ICU_DATA = join(folder, "icu-data");
+      const currencies = Buffer.from(files["currency-names"]["icudt79l/curr/tlh.res"], "base64");
+      await Bun.write(join(ICU_DATA, "icudt79l", "curr", "quz.res"), currencies);
+      const env = (host: string) => ({ ...afterSetlocale("quz_PE", inLanguage(host)), ICU_DATA });
+      expect(await run([executable], folder, env("sv_SE.UTF-8"))).toEqual(
+        await runWhole("arguments.ts", [], env("en_US.UTF-8")),
+      );
     });
   });
 });

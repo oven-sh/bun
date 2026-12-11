@@ -65,7 +65,7 @@ WTF::String Bun::GlobalScope::defaultLanguage()
     Ref shared = makeThreadShareable(*language.impl());
     WTF::StringImpl* none = nullptr;
     if (known.compare_exchange_strong(none, shared.ptr()))
-        shared->ref();
+        shared->ref(); // `known` keeps it for good.
     return shared;
 }
 

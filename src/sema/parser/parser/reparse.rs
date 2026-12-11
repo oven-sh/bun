@@ -903,7 +903,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if extends.is_none() || !extends_args.is_empty() || class_name.type_args.is_none() {
             return;
         }
-        // `!IsEntityNameExpression(target.Expression) || HasSamePropertyAccessName(..)`
+        // `!IsEntityNameExpression(target.Expression) || isSameEntityName(..)`
         let mut names = class_name.name.iter().rev();
         let mut is_same = true;
         let mut at = extends;

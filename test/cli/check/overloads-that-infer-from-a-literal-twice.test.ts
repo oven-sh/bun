@@ -72,6 +72,11 @@ const cases: Record<string, [text: string, errors: string[]]> = {
       "(4,7): error TS2322: Type 'void' is not assignable to type '{ a: 1; }'.",
     ],
   ],
+  // The construct signatures of a class have the same type parameters, and each one infers from a new type.
+  "constructors.ts": [
+    `type M<S> = ${M};\ndeclare class C<S> {\n  constructor(x: string);\n  constructor(o: M<S>);\n  constructor(o: M<S>, extra?: number);\n  constructor(o: unknown, extra?: string);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
+    ["(10,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
+  ],
   // Nothing is checked twice here, and tsc reports this one.
   "without-a-mapped-type.ts": [
     `declare function f(x: string): void;\ndeclare function f<S extends { x: unknown }>(o: { x: { q: S["x"]; r: () => S["x"] extends number ? number : never } }): S;\nf({ x: { q: 1, r: () => 1 } });`,

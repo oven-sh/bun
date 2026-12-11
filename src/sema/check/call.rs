@@ -128,9 +128,19 @@ pub(super) struct CallState<'a> {
     pub(super) candidate_for_type_argument_error: Option<SigId>,
 }
 
-/// How many times `chooseOverload` calls `inferTypeArguments` for one candidate: once, and once more without
-/// `CheckModeSkipContextSensitive`. See `Inference::round`.
-const ROUNDS_IN_PASS: u8 = 2;
+/// `Inference::round` for `inferSignatureInstantiationForOverloadFailure`.
+const ROUND_OF_OVERLOAD_FAILURE: u8 = u8::MAX;
+
+/// `Inference::round` for a call of `inferTypeArguments` in `chooseOverload`. In one `resolveCall`, no two calls that
+/// infer for the same type parameters have the same one. `earlier_candidates` counts the candidates before this one
+/// that have its type parameters, which are the other construct signatures of a class. `resolveCall` runs a second
+/// pass if the first one chose nothing, and either pass infers a second time, without
+/// `CheckModeSkipContextSensitive`, for a candidate that is applicable with it.
+fn round_of_inference(earlier_candidates: usize, is_second_pass: bool, is_second_in_pass: bool) -> u8 {
+    let round =
+        earlier_candidates * 4 + usize::from(is_second_pass) * 2 + usize::from(is_second_in_pass);
+    round.min(usize::from(ROUND_OF_OVERLOAD_FAILURE) - 1) as u8
+}
 
 /// The checker state that `push_inference_context` replaces and `pop_inference_context` restores.
 struct OutsideInferenceContext {
@@ -2022,10 +2032,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `resolveCall` runs the subtype pass only for several candidates. What that pass inferred for, this one
         // infers for again: the two skip the same candidates.
-        let first_round = match relation {
-            Relation::Assignable if s.candidates.len() > 1 => ROUNDS_IN_PASS,
-            _ => 0,
-        };
+        let is_second_pass = relation == Relation::Assignable && s.candidates.len() > 1;
+        // The first type parameter of each candidate that something was inferred for.
+        let mut inferred_for: SmallVec<[TypeId; 8]> = SmallVec::new();
         for index in 0..s.candidates.len() {
             let candidate = s.candidates[index];
             let type_params = self.sig_type_params(candidate);
@@ -2038,6 +2047,7 @@ impl<'p, 's> Checker<'p, 's> {
             let has_generic_rest = self.non_array_rest_type(&params).is_some();
             let mut check_candidate = candidate;
             let mut inference_context = None;
+            let mut earlier_candidates = 0;
             if !type_params.is_empty() {
                 if !s.type_args.is_empty() {
                     let Some(filled) =
@@ -2052,7 +2062,10 @@ impl<'p, 's> Checker<'p, 's> {
                     let mut context =
                         Box::new(Inference::for_params(&type_params, Some(candidate)));
                     context.any_default = self.hir(s.file).is_js;
-                    context.round = first_round;
+                    let earlier = inferred_for.iter().filter(|&&param| param == type_params[0]);
+                    earlier_candidates = earlier.count();
+                    inferred_for.push(type_params[0]);
+                    context.round = round_of_inference(earlier_candidates, is_second_pass, false);
                     let check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                     let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
                     if context.skipped_generic_function {
@@ -2081,7 +2094,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !s.arg_check_mode.is_empty() {
                 s.arg_check_mode = CheckMode::empty();
                 if let Some(context) = &mut inference_context {
-                    context.round = first_round + 1;
+                    context.round = round_of_inference(earlier_candidates, is_second_pass, true);
                     let mapper =
                         self.infer_type_arguments(s, candidate, CheckMode::empty(), context);
                     check_candidate = self.signature_instantiation(
@@ -2667,7 +2680,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `inferSignatureInstantiationForOverloadFailure`
         let mut context = Box::new(Inference::for_params(&type_params, Some(candidate)));
         context.any_default = self.hir(s.file).is_js;
-        context.round = 2 * ROUNDS_IN_PASS;
+        context.round = ROUND_OF_OVERLOAD_FAILURE;
         let check_mode = CheckMode::SKIP_CONTEXT_SENSITIVE | CheckMode::SKIP_GENERIC_FUNCTIONS;
         let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
         self.instantiate_sig(candidate, mapper)

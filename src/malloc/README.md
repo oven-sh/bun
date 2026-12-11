@@ -54,8 +54,11 @@ The scavenger's thread purges slices that stay free, within `purge_delay`. A thr
 the free parts of the others (`sweep.rs`). Sweeps skip the orphans that are already swept, and the threads that have not woken
 since their last sweep. So a remote free in such a page always moves or posts it.
 
-On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. On macOS only
-memory that was never used does. Mapping over part of an arena there is no substitute: the old pages stay in their VM object, and
+On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
+the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
+resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
+discarded, and of the rest only the pages that do not read as zeros are cleared. On Windows it is committed anew from 16 MiB on.
+Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
@@ -63,7 +66,8 @@ zeros. The records of heaps and threads are only kept for reuse.
 
 ## Running out of address space
 
-An allocation that fails is tried once more after a collection.
+A block of 4 KiB or more that finds no slice goes in a gap between larger ones. An allocation that still fails is tried once
+more after a collection. Once no arena fits, the first block of 64 KiB to 16 MiB to fail does so 16 MiB early, for threads' stacks.
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
 buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a

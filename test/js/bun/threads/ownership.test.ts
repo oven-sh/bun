@@ -27,10 +27,14 @@ const cases = [
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
+  "VMs are destroyed while their Threads have timers",
 ];
 
 const envOfCase: Record<string, object> = {
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
+  "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
+};
+
 function testCases(command: () => string[]) {
   describe.each([
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],

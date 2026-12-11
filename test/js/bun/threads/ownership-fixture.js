@@ -358,6 +358,14 @@ const cases = {
     Bun.gc(true);
     assert.ok(heapStats().objectTypeCounts.AbortSignal < 100 && !signal.aborted);
   },
+
+  async "VMs are destroyed while their Threads have timers"() {
+    const haveStarted = barrier(4);
+    const turn = () => void setImmediate(turn);
+    for (let i = 0; i < 3; i++) new Thread(() => (setInterval(ignore, 1e6), turn(), haveStarted()));
+    haveStarted();
+    setImmediate(process.exit);
+  },
 };
 
 await cases[process.argv[2]]();

@@ -2044,9 +2044,9 @@ impl<'p, 's> Checker<'p, 's> {
         // `getPropertiesOfType`
         let reduced = self.reduced(context);
         let mut visited: SmallVec<[Members<'p>; 2]> = SmallVec::new();
-        for &part in self.parts(reduced) {
-            let Some(members) = self.members(part) else {
-                break;
+        for &part in self.constituents_naming_properties(reduced) {
+            let Some(members) = self.listed_members_of_constituent(part) else {
+                continue;
             };
             for prop in &members.shape().props {
                 let name = prop.name;
@@ -2077,11 +2077,7 @@ impl<'p, 's> Checker<'p, 's> {
                     items.push((name, TypeId::UNDEFINED));
                 }
             }
-            // `getPropertiesOfUnionOrIntersectionType`: a property that all members have is a
-            // property of the first member without index signatures.
-            if self.structured(members).index_infos().is_empty() {
-                break;
-            }
+            // `getPropertiesOfUnionOrIntersectionType` reads several members only if each has an index signature.
             visited.push(members);
         }
     }

@@ -1387,6 +1387,7 @@ impl<'s> Program<'s> {
             awaiting: Vec::new(),
             last_flow_node: (FileId(u32::MAX), crate::bind::FlowId::NONE, false),
             synthetic_default_import_types: Default::default(),
+            union_representatives: Default::default(),
             types_of_properties_under_keys: Default::default(),
             keys_that_name_no_private_member: Default::default(),
             tracked_names: Default::default(),
@@ -2688,6 +2689,9 @@ pub struct Checker<'p, 's> {
     /// `cachedTypes[CachedTypeKindSyntheticType]`, keyed by a module's type. True if the cached
     /// type has a synthetic `default`.
     synthetic_default_import_types: FxHashMap<TypeId, bool>,
+    /// By a union: the index of the constituent whose property list names the properties of the union, or `u32::MAX`
+    /// if the lists of all constituents do. See `constituents_naming_properties`.
+    union_representatives: FxHashMap<TypeId, u32>,
     /// By a holder and a union of keys that each name a property of it: the declared types of those properties, each
     /// once. An element access that reads under the union narrows each of them by its own flow.
     types_of_properties_under_keys: FxHashMap<(TypeId, TypeId), std::sync::Arc<[TypeId]>>,

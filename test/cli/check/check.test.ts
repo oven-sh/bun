@@ -24718,6 +24718,7 @@ export class C9 { accessor x = \`\${this}\` as const; }
       expect(exitCode).toBe(1);
     });
 
+    // The properties of a union are listed from its member with the fewest, so `D3` and `D4` aren't asked for `x`.
     test("reports TS7022 for a class field initialized with a spread of a union that includes its class", async () => {
       using dir = project({
         "a.ts": `declare function fe(v: {}): 1; declare const c: boolean;
@@ -24737,8 +24738,6 @@ export class D8 { x = { a: g(null! as D8) }; y = 1; }
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(2,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
         a.ts(3,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
-        a.ts(4,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
-        a.ts(5,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
         a.ts(6,26): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
         a.ts(7,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
         a.ts(9,19): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.

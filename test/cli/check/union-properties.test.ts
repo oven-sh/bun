@@ -1005,6 +1005,80 @@ test.concurrent.skipIf(!tsc)("matches tsc for every kind of union member and pro
   expect(ours).toEqual(theirs);
 });
 
+// TypeScript 7.1.1 takes the names of a union's properties from one member: the one with the fewest properties among
+// those without an index signature, and the first of them if several have as few. It reads every member only if each
+// has an index signature. The errors are TypeScript 7.1.1's.
+test.concurrent("lists the properties of a union from its member with the fewest properties", async () => {
+  using dir = tempDir("bun-check-union", {
+    "tsconfig.json": tsconfig,
+    "a.ts": `declare const cond: boolean;
+// A name that one member of an unwidened union of object literals lacks is a property of the union, but only the
+// member that stands for the union can list it.
+(cond ? { aaa: 1, bbb: 2 } : { aaa: 1 }).bbbb;
+(cond ? { aaa: 1 } : { aaa: 1, bbb: 2 }).bbbb;
+(cond ? { aaa: 1, ccc: 3 } : { bbb: 2 }).bbbb;
+(cond ? { aaa: 1, bbb: 2 } : { aaa: 1 })["bbbb"];
+// A member whose apparent type is never has no properties, so it stands for the union.
+function never<T>(x: { aaa: number } | (T extends string ? never : never)) {
+  x.aaaa;
+}
+// With an as clause every key becomes x, and the first key decides whether x is optional or readonly.
+type A1 = { a?: string; b: number; c: boolean };
+type B1 = { b: number; a?: string };
+const fewest: string = null! as { [K in keyof (A1 | B1) as "x"]: (A1 | B1)[K] };
+type B2 = { b: number; a?: string; d: boolean };
+const asFew: string = null! as { [K in keyof (A1 | B2) as "x"]: (A1 | B2)[K] };
+type I3 = { [k: string]: string | number | boolean | undefined; b: number };
+type C3 = { b: number; a?: string; c: boolean; d: boolean };
+const indexed: string = null! as { [K in keyof (I3 | A1 | C3) as "x"]: (I3 | A1 | C3)[K] };
+type I4 = { [k: string]: string | number | undefined; a?: string; b: number };
+type J4 = { [k: string]: string | number | undefined; b: number };
+const allIndexed: string = null! as { [K in keyof (I4 | J4) as "x"]: (I4 | J4)[K] };
+type B5 = { b: number } & { a?: string };
+const intersection: string = null! as { [K in keyof (A1 | B5) as "x"]: (A1 | B5)[K] };
+// String declares valueOf, and the object has it from Object, but the object doesn't list it.
+const fromObject: string = null! as { [K in keyof (string | { length: number; toString(): string }) as "x"]: K };
+// An optional discriminant that the member with the fewest properties doesn't declare isn't missed.
+type V1 = { valueOf?: undefined; f: (x: number) => void; b?: number };
+type V2 = { f: (x: string) => void };
+declare function take(x: V1 | V2): void;
+take({ f: x => {} });
+type W2 = { f: (x: string) => void; b?: number; c?: number };
+type W1 = { valueOf?: undefined; f: (x: number) => void };
+declare function takeFirst(x: W1 | W2): void;
+takeFirst({ f: x => {} });
+export {};
+`,
+  });
+  const root = String(dir);
+  const errors = `
+a.ts(4,42): error TS2339: Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; }'.
+a.ts(5,42): error TS2339: Property 'bbbb' does not exist on type '{ aaa: number; } | { aaa: number; bbb: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; }'.
+a.ts(6,42): error TS2551: Property 'bbbb' does not exist on type '{ aaa: number; ccc: number; } | { bbb: number; }'. Did you mean 'bbb'?
+  Property 'bbbb' does not exist on type '{ aaa: number; ccc: number; }'.
+a.ts(7,1): error TS7053: Element implicitly has an 'any' type because expression of type '"bbbb"' can't be used to index type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+  Property 'bbbb' does not exist on type '{ aaa: number; bbb: number; } | { aaa: number; }'.
+a.ts(10,5): error TS2339: Property 'aaaa' does not exist on type '{ aaa: number; } | (T extends string ? never : never)'.
+  Property 'aaaa' does not exist on type '{ aaa: number; }'.
+a.ts(15,7): error TS2322: Type '{ x: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(17,7): error TS2322: Type '{ x?: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(20,7): error TS2322: Type '{ x?: string | number | boolean | undefined; }' is not assignable to type 'string'.
+a.ts(23,7): error TS2322: Type '{ x?: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(25,7): error TS2322: Type '{ x: string | number | undefined; }' is not assignable to type 'string'.
+a.ts(27,7): error TS2322: Type '{ readonly x: "length" | "toString"; }' is not assignable to type 'string'.
+a.ts(32,11): error TS7006: Parameter 'x' implicitly has an 'any' type.
+a.ts(36,11): error TS2345: Argument of type '{ f: (x: number) => void; }' is not assignable to parameter of type 'W1 | W2'.
+  Type '{ f: (x: number) => void; }' is not assignable to type 'W2'.
+    Types of property 'f' are incompatible.
+      Type '(x: number) => void' is not assignable to type '(x: string) => void'.
+        Types of parameters 'x' and 'x' are incompatible.
+          Type 'string' is not assignable to type 'number'.
+`;
+  expect(await linesOf([bunExe(), "check"], root, root)).toEqual(errors.trim().split("\n"));
+});
+
 // A union keeps its members in a canonical order, whatever it's built from. `bun check` doesn't sort input that's
 // already ordered, like another union's members. It merges that with the rest. Where all the types come from one union
 // that was narrowed, it picks them from that union by position. It also caches the results for lists of types it has

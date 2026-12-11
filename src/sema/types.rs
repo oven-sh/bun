@@ -646,6 +646,12 @@ pub enum TypeData<'s> {
         /// for a constraint, so that two types are identical exactly where they are in tsgo.
         /// `IDENTITY` means it wasn't created for a constraint.
         for_constraint: MapperId,
+        /// `getConditionalType` deferred the type after a tail call (`getTailRecursionRoot`). The type has the root
+        /// and the type arguments that the tail call went to, and `getConditionalTypeInstantiation` stores it for
+        /// the root and the type arguments that it was called with. So it's neither what its own root has for its
+        /// type arguments nor what another call that ends there creates. This is the type that the call would
+        /// have created if it had deferred at once. `None` means there was no tail call.
+        tail_of: Option<TypeId>,
     },
     IndexedAccess {
         obj: TypeId,
@@ -1698,8 +1704,9 @@ bitflags::bitflags! {
         /// `couldContainTypeVariables` holds. Instantiation changes it even though it references no
         /// type parameter, because `getObjectTypeInstantiation` looks it up under its own key, which
         /// has another type. The same goes for a conditional type that stores an alias, because
-        /// `getConditionalTypeInstantiation` looks it up under the key without one, and for a union
-        /// with `Provenance::has_other_instantiation`.
+        /// `getConditionalTypeInstantiation` looks it up under the key without one, for a conditional
+        /// type with `TypeData::Cond::tail_of`, and for a union with
+        /// `Provenance::has_other_instantiation`.
         const HAS_OTHER_INSTANTIATION = 256;
         /// An intersection of object types that are each their own apparent type. That covers every object type except
         /// a mapped type with type variables, which `getResolvedApparentTypeOfMappedType` may replace. They don't all
@@ -4200,8 +4207,15 @@ impl<'p, 's> Types<'p, 's> {
                 }
                 flags
             }
-            TypeData::Cond { mapper, .. } => {
-                (self.mapper_flags(*mapper)).difference(ObjectFlags::PROPAGATING_FLAGS)
+            TypeData::Cond {
+                mapper, tail_of, ..
+            } => {
+                let mut flags =
+                    (self.mapper_flags(*mapper)).difference(ObjectFlags::PROPAGATING_FLAGS);
+                if tail_of.is_some() {
+                    flags |= ObjectFlags::HAS_OTHER_INSTANTIATION;
+                }
+                flags
             }
             TypeData::Synth(shape) => {
                 let is_plain = matches!(
@@ -5472,7 +5486,7 @@ follow_enum!(TypeData<'_> {
     TypeData::Fns { decls, mapper } => (decls, mapper),
     TypeData::Synth(a) => (a),
     TypeData::ReverseMapped { source, mapped, of } => (source, mapped, of),
-    TypeData::Cond { file, node, mapper, distributed_over, for_constraint } => (file, node, mapper, distributed_over, for_constraint),
+    TypeData::Cond { file, node, mapper, distributed_over, for_constraint, tail_of } => (file, node, mapper, distributed_over, for_constraint, tail_of),
     TypeData::IndexedAccess { obj, index, undefined } => (obj, index, undefined),
     TypeData::Keyof(a) => (a),
     TypeData::Substitution { base, constraint } => (base, constraint),
@@ -5825,7 +5839,7 @@ clone_in_enum!(TypeData {
     Fns { decls, mapper },
     Synth(a),
     ReverseMapped { source, mapped, of },
-    Cond { file, node, mapper, distributed_over, for_constraint },
+    Cond { file, node, mapper, distributed_over, for_constraint, tail_of },
     IndexedAccess { obj, index, undefined },
     Keyof(a),
     Substitution { base, constraint },

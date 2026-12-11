@@ -61,6 +61,16 @@ pub(super) struct ConditionalRoot {
     infer_params: SmallVec<[TypeId; 4]>,
 }
 
+/// What `getConditionalType` is called with, apart from `forConstraint`: the root's file and node, the mapper,
+/// `TypeData::Cond::distributed_over` of that mapper, and the alias.
+type ConditionalCall<'a> = (
+    FileId,
+    TypeNodeId,
+    MapperId,
+    MapperId,
+    Option<(Sym, &'a [TypeId])>,
+);
+
 impl<'p, 's> Checker<'p, 's> {
     /// Returns `mapper` with the pair `param` -> `ty` appended.
     fn mapper_with_pair(&self, mapper: MapperId, param: TypeId, ty: TypeId) -> MapperId {
@@ -1874,6 +1884,9 @@ impl<'p, 's> Checker<'p, 's> {
         for_constraint: MapperId,
         mut alias: Option<(Sym, &[TypeId])>,
     ) -> TypeId {
+        let call = (file, node, mapper, distributed_over, alias);
+        // `call`, once a tail call has left its root. See `TypeData::Cond::tail_of`.
+        let mut tail_of = None;
         let (mut file, mut node, mut mapper) = (file, node, mapper);
         let mut extra_types: Vec<TypeId> = Vec::new();
         // `tailCount`
@@ -2015,12 +2028,9 @@ impl<'p, 's> Checker<'p, 's> {
                 || check_tuples && self.has_generic_element(extends_ty)
             {
                 let deferred = self.deferred_conditional_type(
-                    file,
-                    node,
-                    mapper,
-                    distributed_over,
+                    (file, node, mapper, distributed_over, alias),
                     for_constraint,
-                    alias,
+                    tail_of,
                 );
                 self.instantiate_narrowed_check_type(file, node, mapper);
                 break deferred;
@@ -2050,12 +2060,9 @@ impl<'p, 's> Checker<'p, 's> {
             } else {
                 if !extends_is_top && !self.is_assignable_restrictive(check_ty, extends_ty) {
                     let deferred = self.deferred_conditional_type(
-                        file,
-                        node,
-                        mapper,
-                        distributed_over,
+                        (file, node, mapper, distributed_over, alias),
                         for_constraint,
-                        alias,
+                        tail_of,
                     );
                     self.instantiate_narrowed_check_type(file, node, mapper);
                     break deferred;
@@ -2073,6 +2080,7 @@ impl<'p, 's> Checker<'p, 's> {
                     // `newRootMapper` isn't a merged mapper.
                     if is_tail_call {
                         (alias, distributed_over) = (None, MapperId::IDENTITY);
+                        tail_of = Some(call);
                     }
                     // A root other than the branch node itself is reached through a type reference.
                     // The other steps descend into the syntax.
@@ -2132,22 +2140,23 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `newConditionalType` with `alias`. Without one, the type has
-    /// `instantiateTypeAlias(root.alias, mapper)`, which the node determines.
+    /// `instantiateTypeAlias(root.alias, mapper)`, which the node determines. `tail_of` is what
+    /// `getConditionalType` was called with, if a tail call led from there to this root and mapper.
     fn deferred_conditional_type(
         &self,
-        file: FileId,
-        node: TypeNodeId,
-        mapper: MapperId,
-        distributed_over: MapperId,
+        (file, node, mapper, distributed_over, alias): ConditionalCall<'_>,
         for_constraint: MapperId,
-        alias: Option<(Sym, &[TypeId])>,
+        tail_of: Option<ConditionalCall<'_>>,
     ) -> TypeId {
+        let tail_of =
+            tail_of.map(|call| self.deferred_conditional_type(call, for_constraint, None));
         let deferred = self.intern(TypeData::Cond {
             file,
             node,
             mapper,
             distributed_over,
             for_constraint,
+            tail_of,
         });
         match alias {
             Some((alias, type_arguments)) => self.with_alias(deferred, alias, type_arguments),
@@ -2191,9 +2200,10 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return Ok(((root_file, root, root_mapper), false));
         }
-        // `getTailRecursionRoot`. A root without outer type parameters has the identity mapper, which
-        // `map_mapper` returns unchanged. A mapper that changes no type argument yields `declared` again.
-        if root_mapper == own {
+        // `getTailRecursionRoot` takes a root that has outer type parameters, unless `newMapper` is nil, as it is
+        // for a declared type. A tail call that gives the root the type arguments of `declared` still defers a
+        // type of its own.
+        if own == MapperId::IDENTITY || !self.is_instantiating(mapper) {
             return Err(declared);
         }
         if is_distributive

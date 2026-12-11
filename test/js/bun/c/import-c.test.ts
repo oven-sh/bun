@@ -1400,6 +1400,16 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["no such register", 'register long x asm("");', 'there is no register ""'],
     ["no such clobber", 'void f(void) { asm("" : : : "r99"); }', 'there is no register "r99"'],
     ["no such instruction", 'void f(void) { asm("nop\\nfrobnicate"); }', "in `frobnicate`"],
+    [
+      "no such instruction, with an operand",
+      'int g; void f(void) { asm("frobnicate %c0" : : "i"(&g)); }',
+      "in `frobnicate g+0`",
+    ],
+    [
+      "no such instruction, with a literal",
+      'void f(void) { asm("frobnicate %c0" : : "i"("a")); }',
+      "frobnicate literal",
+    ],
     ["no such constraint", 'void f(int x) { asm("nop" : : "~"(x)); }', 'the constraint "~"'],
     ["no such operand", 'void f(int x) { asm("nop %1" : : "r"(x)); }', 'there is no operand "1"'],
     ["no such output", 'void f(int x) { asm("nop" : : "0"(x)); }', "there is no output 0"],

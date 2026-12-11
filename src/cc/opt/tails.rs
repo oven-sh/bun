@@ -216,7 +216,7 @@ impl<'a> Slots<'a> {
         }
         let [a, b] = [d.a, d.b].map(|it| self.root(f, it));
         match d.op {
-            _ if a == b && a != 0 => 0,
+            _ if (a == b && a != 0) || [a, b].map(|it| f.at(it).op) == [SLOT; 2] => 0,
             SUB => self.told_by(f, f.operands(v)),
             // It may be about how far the stack has grown.
             _ if d.x > C_NE => {
@@ -229,6 +229,7 @@ impl<'a> Slots<'a> {
     fn may_tell_depth(&self, f: &Func, v: V) -> bool {
         let (d, is_slot) = (f.at(v), |it: V| f.at(self.root(f, it)).op == SLOT);
         match d.op {
+            SELECT if self.tells[d.a as usize] != 0 => true,
             PHI | SELECT => !f.operands(v).any(is_slot),
             AND => !f.constant(d.b).is_some_and(|it| (0..4096).contains(&it)),
             TRUNC | ZEXT | SEXT => self.may_tell_depth(f, d.a),

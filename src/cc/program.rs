@@ -772,8 +772,8 @@ impl Compiler {
             g.tuning.counts = true;
             g.tuning.optimizes_after = g.options.optimizes_after;
             g.tuning.turns_per_node = if optimizes_meanwhile { 100 } else { 400 };
-            g.link.first_call = g.link.way_into_compiler(context, first_call);
-            g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
+            g.link.first_call = g.link.way_into_compiler(context, first_call, true);
+            g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out, false);
         } else {
             g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
             g.lazy = g.optimizes_ahead();

@@ -170,11 +170,26 @@ pub(crate) fn write_copy_through(l: &mut Link, slot: u32, value: u32, bytes: u32
 }
 /// `ldr x16, context; stp x16, x17, [sp, #-16]!; ldr x16, to; br x16`
 pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
-    let at = l.bump(STUBS, 32, 8);
-    write_code(l, at, &[0x5800_0090, 0xa9bf_47f0, 0x5800_0090, 0xd61f_0200]);
-    l.write(at + 16, &context.to_le_bytes());
-    l.write(at + 24, &to.to_le_bytes());
+    let mut code: Vec<u32> = touch_stack(l).collect();
+    code.extend([0x5800_0090, 0xa9bf_47f0, 0x5800_0090, 0xd61f_0200]);
+    let words = code.len() as u32 * 4;
+    let at = l.bump(STUBS, words as u64 + 16, 8);
+    write_code(l, at, &code);
+    l.write(at + words, &context.to_le_bytes());
+    l.write(at + words + 8, &to.to_le_bytes());
     at
+}
+fn touch_stack(l: &Link) -> impl Iterator<Item = u32> + use<> {
+    l.places_to_touch().iter().flat_map(|&bytes| {
+        let amount = match bytes >> 12 {
+            0 => bytes << 10,
+            pages => 1 << 22 | pages << 10,
+        };
+        [
+            rrr(WIDE | SUB_IMM | amount, X16, SP, 0),
+            rrr(LOADS[I64 as usize], ZR, X16, 0),
+        ]
+    })
 }
 /// In the link of a chain: this is not a call, and the next word has the register that is to get the address.
 const WANTS_ADDRESS: u32 = 1;
@@ -2813,6 +2828,10 @@ impl<'a> Gen<'a> {
             let [at, id] = self.s.cold[i];
             // Points to what has become hot, behind which it goes on.
             self.aim(at, self.here());
+            // Calls are counted ahead of the prologue, where the link register tells the way back.
+            if id != 0 {
+                touch_stack(self.link).for_each(|it| self.ins(it));
+            }
             self.ins(ADR | 4 << 5 | X17 as u32);
             for ins in address_in(X16, self.here(), self.link.counter_ran_out) {
                 self.ins(ins);

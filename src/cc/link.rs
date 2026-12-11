@@ -586,10 +586,18 @@ impl Link {
             Arch::Arm64 => arm64::patch(self, at, target),
         }
     }
-    pub(crate) fn way_into_compiler(&mut self, context: u64, to: u64) -> u32 {
+    pub(crate) fn way_into_compiler(&mut self, context: u64, to: u64, is_first_call: bool) -> u32 {
         match self.target.arch {
-            Arch::X64 => x64::write_way_into_compiler(self, context, to),
+            Arch::X64 => x64::write_way_into_compiler(self, context, to, is_first_call),
             Arch::Arm64 => arm64::write_way_into_compiler(self, context, to),
+        }
+    }
+    /// Distances below the stack pointer. Windows cannot unwind that way, so the stack has to overflow ahead of it.
+    pub(crate) fn places_to_touch(&self) -> &'static [u32] {
+        match self.target.system {
+            System::Windows if cfg!(debug_assertions) => &[8, 4096, 8192, 12288],
+            System::Windows => &[8, 3072],
+            _ => &[],
         }
     }
     pub(crate) fn write_addresses_of_labels(&mut self, place_of: impl Fn(u32) -> u32) {

@@ -7,7 +7,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ops::Range;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -110,6 +110,8 @@ impl Functions {
         unsafe {
             let to = self.table.0.cast::<u32>().add(start);
             to.copy_from_nonoverlapping(words.as_ptr(), words.len());
+            // It takes no lock.
+            fence(Ordering::Release);
             RtlGrowFunctionTable(self.handle, (end / Self::WORDS_OF_EACH) as u32);
         }
         true

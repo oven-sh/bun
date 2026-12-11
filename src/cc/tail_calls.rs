@@ -67,7 +67,7 @@ impl Ir {
                 ADD | SUB if target(d.b) == 0 => (target(d.a), 2),
                 COMMA => (target(d.b), 2),
                 // It may be about how far the stack has grown.
-                CMP if d.x > C_NE && target(d.a) != target(d.b) => (0, 0),
+                CMP if d.x > C_NE && (target(d.a) == 0 || target(d.b) == 0) => (0, 0),
                 LOAD | ZERO | PREFETCH | COPY | CMP | OPAQUE => (0, 2),
                 STORE | RMW => (0, 1),
                 CALL if self.extra[d.b + 3] == ABI_MEM as u32 => {

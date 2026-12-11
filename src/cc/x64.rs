@@ -444,13 +444,32 @@ pub(crate) fn write_copy_through(l: &mut Link, slot: u32, value: u32, bytes: u32
     l.write(at + 14, &[wide, 0x89, 8, 0xc3]);
     at
 }
+/// `test [rsp - bytes], al`
+fn touch_below_stack_pointer(bytes: u32) -> u64 {
+    0x24_8484 | (bytes.wrapping_neg() as u64) << 24
+}
 /// `movabs r11, context; jmp [rip]`
-pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
-    let at = l.bump(STUBS, 24, 16);
-    l.write(at, &[0x49, 0xbb]);
-    l.write(at + 2, &context.to_le_bytes());
-    l.write(at + 10, &[0xff, 0x25, 0, 0, 0, 0]);
-    l.write(at + 16, &to.to_le_bytes());
+pub(crate) fn write_way_into_compiler(
+    l: &mut Link,
+    context: u64,
+    to: u64,
+    is_first_call: bool,
+) -> u32 {
+    let mut code = Vec::new();
+    if is_first_call && !l.places_to_touch().is_empty() {
+        // With the return address on top: pop rax; ...; push rax
+        code.push(0x58);
+        for &it in l.places_to_touch() {
+            code.extend(&touch_below_stack_pointer(it).to_le_bytes()[..7]);
+        }
+        code.push(0x50);
+    }
+    code.extend([0x49, 0xbb]);
+    code.extend(context.to_le_bytes());
+    code.extend([0xff, 0x25, 0, 0, 0, 0]);
+    code.extend(to.to_le_bytes());
+    let at = l.bump(STUBS, code.len() as u64, 16);
+    l.write(at, &code);
     at
 }
 /// Fills in a chain of displacements, each of which holds the place of the next.
@@ -3106,7 +3125,7 @@ impl<'a> Gen<'a> {
             at += 16;
         }
     }
-    fn describe_frame(&mut self, f: &FnIr, start: u32, prologue: Range<u32>) {
+    fn describe_frame(&mut self, f: &FnIr, code: Range<u32>, prologue: Range<u32>) {
         let (labels, alias) = (&self.labels, self.alias);
         let handler = (self.link).handler_for(&self.tries, f.flags & FN_ENTRY_POINT != 0, &|l| {
             labels[resolve(alias, l)] & !PLACED
@@ -3121,7 +3140,7 @@ impl<'a> Gen<'a> {
             })
             .collect();
         let frame = Frame {
-            code: start..self.here(),
+            code,
             prologue,
             saves: &saves,
             handler,
@@ -3598,11 +3617,17 @@ impl<'a> Gen<'a> {
             }
         }
         let counter_ran_out = self.link.counter_ran_out;
-        for i in 0..self.cold.n() {
+        let mut end_of_frame = self.here();
+        for i in (0..self.cold.n()).rev() {
             let [at, id] = self.cold[i];
             // Pushes what has become hot and where to go on.
             self.patch(at, self.here());
             debug_assert!(self.fp == RBP || id == 0);
+            // The last counts calls, ahead of the prologue.
+            end_of_frame = self.here();
+            for &it in self.link.places_to_touch() {
+                self.bytes(touch_below_stack_pointer(it), 7);
+            }
             self.keep_wide_vectors(true);
             self.bytes(0x68 | (id as u64) << 8, 5);
             self.bytes(0x68 | (f.func as u64) << 8, 5);
@@ -3652,7 +3677,7 @@ impl<'a> Gen<'a> {
         self.link
             .write_addresses_of_labels(|l| labels[resolve(alias, l)] & !PLACED);
         if is_described {
-            self.describe_frame(f, start, prologue);
+            self.describe_frame(f, start..end_of_frame, prologue);
         }
         let size = self.here() - start;
         self.link.syms[f.func].size = size;

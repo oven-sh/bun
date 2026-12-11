@@ -1316,6 +1316,28 @@ impl Tu {
         Some(filled)
     }
 
+    /// In place of what starts with `GIVEN`, which is no character.
+    fn with_names(&self, message: &str) -> String {
+        const MARK: &[u8] = "\u{fffd}".as_bytes();
+        let (mut all, mut t) = (Vec::new(), Text(message.as_bytes()));
+        while let Some(at) = bun_highway::memmem(t.0, MARK) {
+            all.extend(t.take(at));
+            let (mark, kind) = (t.take(MARK.len()), t.take(1));
+            let digits = t.take_while(|c| c.is_ascii_digit());
+            match (kind, lossy(digits).parse::<u32>()) {
+                (b"g", Ok(g)) if g < self.g.link.syms.n() => match self.g.link.name(g) {
+                    b"" => all.extend(b"literal"),
+                    name => all.extend(name),
+                },
+                (b"l" | b"x", Ok(_)) => all.extend(b"label"),
+                (b"v", Ok(_)) => all.extend(b"variable"),
+                _ => all.extend([mark, kind, digits].concat()),
+            }
+        }
+        all.extend(t.0);
+        lossy(&all)
+    }
+
     fn add_statement(&mut self, text: &[u8], origin: u32, nodes: &[u32]) -> u32 {
         let (number, filled) = (self.asm.number_in_use.take(), self.fill_holes(text, nodes));
         let (code, mut context) = match &filled {
@@ -1325,6 +1347,7 @@ impl Tu {
                 Context::default(),
             ),
         };
+        let code = code.map_err(|it| self.with_names(&it));
         context.matters |= number.is_some();
         let names_code = code.as_ref().is_ok_and(Assembled::names_code);
         context.is_touched |= context.matters || self.f.flags & FN_NEEDS_CONSTANTS != 0;

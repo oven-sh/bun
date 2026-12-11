@@ -7128,3 +7128,23 @@ static void (*volatile fill)(char *) = fill_;
 #define SKIP(k) if (n == k) { if (n < 0) goto skip##k; _Alignas(1024) char room[8]; fill(room); r += room[0]; skip##k:; }
 static int run(int n) { int r = 0; SKIP(0) SKIP(1) SKIP(2) SKIP(3) SKIP(4) SKIP(5) SKIP(6) SKIP(7) return r; }
 int main(void) { int (*volatile f)(int) = run; int r = f(3); printf("%d\n", r && (uintptr_t)&r - last < 4000); }
+//// all: the lesser of an address and a limit tells how deep the stack is
+//// 1
+#include <stdint.h>
+#include <stdio.h>
+static int least(uintptr_t top, int depth) { char here[64]; uintptr_t a = (uintptr_t)here, b = top - 8000; if (depth == 1000 || (a < b ? a : b) != b) return depth; return least(top, depth + 1); }
+int main(void) { int (*volatile f)(uintptr_t, int) = least; printf("%d\n", f((uintptr_t)&f, 0) < 1000); }
+//// all: the order of two variables of a frame is no obstacle to a jump
+//// 11
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static int bottom(void) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; return 0; }
+static int (*volatile end)(void) = bottom, (*volatile next)(int, int);
+static int passed(int n, int sum) { char a[16], b[16]; a[n & 15] = b[n & 15] = 1; return n ? next(n - 1, sum + (a < b)) : end(); }
+static int tested(int n, int sum) { char a[16], b[16]; a[n & 15] = b[n & 15] = 1; if (a + 3 > b) sum++; return n ? next(n - 1, sum + b[n & 15]) : end(); }
+int main(void) {
+  int (*all[])(int, int) = {passed, tested};
+  for (int i = 0; i < 2; i++) (next = all[i])(300, 0), printf("%d", (uintptr_t)all - last < 3000);
+  puts("");
+}

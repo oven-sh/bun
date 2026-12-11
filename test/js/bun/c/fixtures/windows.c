@@ -109,7 +109,7 @@ NOINLINE static int frames_up_to_outermost(int depth) {
 }
 static DWORD WINAPI walks(void *unused) { outermost = _ReturnAddress(); volatile int result = frames_up_to_outermost(3); return result; }
 static DWORD result_of(LPTHREAD_START_ROUTINE start) {
-  DWORD code; HANDLE thread = CreateThread(NULL, 0, start, NULL, 0, NULL);
+  DWORD code; HANDLE thread = CreateThread(NULL, 1 << 20, start, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
   WaitForSingleObject(thread, INFINITE); GetExitCodeThread(thread, &code); CloseHandle(thread);
   return code;
 }
@@ -211,6 +211,29 @@ static void overflow(void) {
   escapes();
   __try { recurses(0); } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW) { note('s'); } printf("%s %d\n", order, _resetstkoflw()); }
 
+static volatile int turns; static char *volatile lowest;
+#define TURNS(n) static void turns_##n(void) { for (int i = 0; i < turns; i++) sink += n; }
+#define NAME(n) turns_##n,
+#define EIGHT(m, n) m(n##0) m(n##1) m(n##2) m(n##3) m(n##4) m(n##5) m(n##6) m(n##7)
+#define ALL(m) EIGHT(m, 1) EIGHT(m, 2) EIGHT(m, 3) EIGHT(m, 4) EIGHT(m, 5) EIGHT(m, 6)
+ALL(TURNS) static void (*volatile fresh[])(void) = { ALL(NAME) };
+NOINLINE static int descends(void) { char here; lowest = &here; volatile int result = descends(); return result; }
+NOINLINE static void leaving(int left, void (*f)(void), int times) { char here; volatile char *room = _alloca(&here - lowest - left); room[0] = 1; while (times--) f(); room[0] = 2; }
+// Functions are called for the first time, called often, or go round often where the stack ends.
+static DWORD WINAPI at_end_of_stack(void *unused) {
+  int count = 0; SetThreadStackGuarantee(&(ULONG){ 65536 });
+  __try { descends(); } __except (1) {}
+  for (int i = 0; i < 48; i++) {
+    count += _resetstkoflw(); turns = 0;
+    if (i % 3) fresh[i]();
+    turns = i % 3 / 2 * 20000;
+    __try { leaving(2048 - i / 3 * 128, fresh[i], i % 3 == 1 ? 2000 : 1); } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW) {}
+  }
+  count += _resetstkoflw();
+  __try { leaving(-4096, fresh[0], 1); } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW) { count += 100; }
+  return count;
+}
+
 static int started;
 static void __cdecl starts(void) { started = started * 10 + 2; }
 static int __cdecl starts_first(void) { started = started * 10 + 1; return 0; }
@@ -259,7 +282,7 @@ static void last(void) { puts("atexit"); }
 static int before_last(void) { return puts("_onexit"); }
 int main(void) {
   atexit(last); _onexit(before_last);
-  layout(); REPEAT(calls); REPEAT(intrinsics); threads(); stack(); REPEAT(exceptions); overflow(); tells(); library();
+  layout(); REPEAT(calls); REPEAT(intrinsics); threads(); stack(); REPEAT(exceptions); overflow(); printf("%lu\n", result_of(at_end_of_stack)); tells(); library();
   signal(SIGSEGV, ends_well);
   for (int i = 0; i < 100000; i++) started += first_called_on_fiber(i);
   return faults();

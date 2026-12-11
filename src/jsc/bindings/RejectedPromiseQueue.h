@@ -58,10 +58,12 @@ ALWAYS_INLINE void RejectedPromiseQueue::append(JSC::VM& vm, JSC::JSCell* owner,
     if (m_entries.size() == m_entries.capacity()) [[unlikely]]
         makeRoom();
     m_entries.unsafeAppendWithoutCapacityCheck(Entry {});
-    m_entries.last().promise.set(vm, owner, promise);
-    m_entries.last().rejectionOwner.set(vm, owner, rejectionOwner ? JSC::JSValue(rejectionOwner) : JSC::jsNull());
-    m_entries.last().asyncContext.set(vm, owner, asyncContext);
-    m_entries.last().id = ++m_lastId;
+    Entry& entry = m_entries.last();
+    entry.promise.setWithoutWriteBarrier(promise);
+    entry.rejectionOwner.setWithoutWriteBarrier(rejectionOwner ? JSC::JSValue(rejectionOwner) : JSC::jsNull());
+    entry.asyncContext.setWithoutWriteBarrier(asyncContext);
+    entry.id = ++m_lastId;
+    vm.writeBarrier(owner);
 }
 
 ALWAYS_INLINE bool RejectedPromiseQueue::didHandle(JSC::JSCell* owner, JSC::JSPromise* promise)

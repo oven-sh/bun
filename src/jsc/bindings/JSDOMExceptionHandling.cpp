@@ -28,6 +28,7 @@
 #include "JSDOMPromiseDeferred.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
+#include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/ScriptCallStack.h>
@@ -185,7 +186,8 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
         // the raw base string on `error.base`. `extra` carries the base; a
         // null String means the one-arg constructor was used.
         auto& vm = JSC::getVM(lexicalGlobalObject);
-        auto* error = JSC::createTypeError(lexicalGlobalObject, "Invalid URL"_s);
+        // createTypeError() would try to reword it, and a trimmed executable has no createErrorWithV8Message().
+        auto* error = JSC::ErrorInstance::create(vm, lexicalGlobalObject->errorStructure(JSC::ErrorType::TypeError), "Invalid URL"_s, JSValue(), nullptr, JSC::TypeNothing, JSC::ErrorType::TypeError, true);
         Bun::putDirectNamed(vm, error, "code"_s, JSC::jsString(vm, WTF::String("ERR_INVALID_URL"_s)));
         error->putDirect(vm, vm.propertyNames->input, JSC::jsString(vm, message));
         if (!extra.isNull())

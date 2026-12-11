@@ -548,3 +548,29 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
     expect(result).toEqual({ lines: ["close", "close", "ERR_SCRIPT_EXECUTION_TIMEOUT"], stderr: "", exitCode: 0 });
   });
 });
+
+test("the reason of AbortSignal.timeout() has its stack in front of later properties", async () => {
+  const signal = AbortSignal.timeout(1);
+  await new Promise(resolve => (signal.onabort = resolve));
+  signal.reason.a = 1;
+  expect(Reflect.ownKeys(signal.reason)).toEqual(["stack", "a"]);
+});
+
+test("AbortSignal.any() goes through an array as its iterator does", () => {
+  const element = AbortSignal.abort("element");
+  function* iterator() {
+    yield AbortSignal.abort("iterator");
+  }
+  class Derived extends Array {}
+  Object.assign(Derived.prototype, { [Symbol.iterator]: iterator });
+  const grows = Object.defineProperty([] as AbortSignal[], 0, {
+    get: () => (grows.push(element), new AbortController().signal),
+  });
+
+  const arrays = [[element], Object.assign([element], { [Symbol.iterator]: iterator }), Derived.of(element), grows];
+  expect(arrays.map(it => AbortSignal.any(it).reason)).toEqual(["element", "iterator", "iterator", "element"]);
+  expect(() => AbortSignal.any([element, , element] as any)).toThrow("signals[1] is not of type AbortSignal.");
+  expect(() => AbortSignal.any(Object.assign([element], { [Symbol.iterator]: undefined }))).toThrow(
+    "signals cannot be converted to sequence.",
+  );
+});

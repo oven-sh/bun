@@ -133,9 +133,8 @@ class PerformanceNodeTiming {
 Object.setPrototypeOf(PerformanceNodeTiming.prototype, PerformanceEntry.prototype);
 Object.setPrototypeOf(PerformanceNodeTiming, PerformanceEntry);
 
-const { internalEventLoopUtilization } = require("internal/perf/event_loop_utilization");
-
 function eventLoopUtilization(utilization1?, utilization2?) {
+  const { internalEventLoopUtilization } = require("internal/perf/event_loop_utilization");
   return internalEventLoopUtilization(loopTimes(), utilization1, utilization2);
 }
 

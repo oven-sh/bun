@@ -318,7 +318,9 @@ extern "C" JSC::EncodedJSValue Bun__Dirent__toJS(Zig::GlobalObject* globalObject
     auto* structure = globalObject->m_JSDirentClassStructure.get(globalObject);
     auto* object = JSC::JSFinalObject::create(vm, structure);
     JSString* pathValue = nullptr;
-    if (path.get().tag == BunStringTag::WTFStringImpl && previousPath && *previousPath) {
+    if (path.get().tag == BunStringTag::Dead && previousPath) {
+        pathValue = *previousPath;
+    } else if (path.get().tag == BunStringTag::WTFStringImpl && previousPath && *previousPath) {
         // The caller (readdir result toJS loop) already deduplicates the
         // underlying StringImpl per directory, so consecutive entries that
         // share a parent path arrive here with the same `path.impl.wtf`

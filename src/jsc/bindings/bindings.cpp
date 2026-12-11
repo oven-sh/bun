@@ -58,6 +58,7 @@
 #include "JavaScriptCore/JSArrayBuffer.h"
 #include "JavaScriptCore/JSDataView.h"
 #include "JavaScriptCore/JSArrayInlines.h"
+#include "JavaScriptCore/JSBoundFunctionInlines.h"
 #include "JavaScriptCore/JSGlobalObjectInlines.h"
 #include "JavaScriptCore/JSFunction.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
@@ -1257,16 +1258,24 @@ static ALWAYS_INLINE bool isTypeofObject(JSValue value)
     return value.isObject() && !value.isCallable();
 }
 
+// Of two sets of one size. An iterator object costs more than comparing a few keys.
 static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSSet* set1, JSSet* set2)
 {
-    auto collectMissing = [&](JSSet* set, JSSet* other, MarkedArgumentBuffer& missing) {
-        auto& vm = globalObject->vm();
-        auto iterator = JSSetIterator::create(vm, globalObject->setIteratorStructure(), set, IterationKind::Keys);
-        auto otherIterator = JSSetIterator::create(vm, globalObject->setIteratorStructure(), other, IterationKind::Keys);
-        bool isInSameOrder = true;
-        while (JSValue key = iterator->nextWithAdvance(vm)) {
-            if (isInSameOrder && (isInSameOrder = otherIterator->nextWithAdvance(vm) == key))
-                continue;
+    if (!set1->storage() || !set2->storage())
+        return true;
+    VM& vm = globalObject->vm();
+    auto rest1 = JSSet::Helper::transitAndNext(vm, *set1->storage(), 0);
+    auto rest2 = JSSet::Helper::transitAndNext(vm, *set2->storage(), 0);
+    while (rest1.storage && rest1.key == rest2.key) {
+        rest1 = JSSet::Helper::transitAndNext(vm, *rest1.storage, rest1.entry + 1);
+        rest2 = JSSet::Helper::transitAndNext(vm, *rest2.storage, rest2.entry + 1);
+    }
+    if (!rest1.storage)
+        return true;
+
+    auto collectMissing = [&](auto next, JSSet* other, MarkedArgumentBuffer& missing) {
+        for (; next.storage; next = JSSet::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+            JSValue key = next.key;
             bool has = other->has(globalObject, key);
             RETURN_IF_EXCEPTION(scope, false);
             if (has)
@@ -1279,12 +1288,12 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     };
 
     MarkedArgumentBuffer only1;
-    bool mayBeEqual = collectMissing(set1, set2, only1);
+    bool mayBeEqual = collectMissing(rest1, set2, only1);
     RETURN_IF_EXCEPTION(scope, false);
     if (!mayBeEqual || only1.isEmpty())
         return mayBeEqual;
     MarkedArgumentBuffer only2;
-    mayBeEqual = collectMissing(set2, set1, only2);
+    mayBeEqual = collectMissing(rest2, set1, only2);
     RETURN_IF_EXCEPTION(scope, false);
     return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, only1, only2, 1);
 }
@@ -1294,9 +1303,12 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     VM& vm = globalObject->vm();
     MarkedArgumentBuffer only1;
     MarkedArgumentBuffer only2;
-    JSValue key, value;
-    auto iterator1 = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map1, IterationKind::Entries);
-    while (iterator1->nextKeyValue(globalObject, key, value)) {
+    if (!map1->storage())
+        return true;
+    // This follows changes to the map as an iterator object does.
+    for (auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0); next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+        JSValue key = next.key;
+        JSValue value = next.value;
         JSValue other = map2->get(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
         bool has = !other.isUndefined() || map2->has(globalObject, key);
@@ -1317,6 +1329,7 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     if (only1.isEmpty())
         return true;
 
+    JSValue key, value;
     auto iterator2 = JSMapIterator::create(vm, globalObject->mapIteratorStructure(), map2, IterationKind::Entries);
     while (iterator2->nextKeyValue(globalObject, key, value)) {
         bool has = map1->has(globalObject, key);
@@ -1369,11 +1382,28 @@ static NEVER_INLINE bool shareBuiltInTypedArrayTag(JSC::JSGlobalObject* globalOb
     if (typedArray->structureID() != other->structureID() || typedArray->structure()->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag))
         return false;
     VM& vm = globalObject->vm();
-    PropertySlot slot(typedArray, PropertySlot::InternalMethodType::VMInquiry, &vm);
-    if (!typedArray->getPropertySlot(globalObject, vm.propertyNames->toStringTagSymbol, slot) || !slot.isAccessor() || slot.slotBase() == typedArray)
+    JSValue tag;
+    if (hasExtraOwnProperties(typedArray->structure()) && typedArray->getDirect(vm, vm.propertyNames->toStringTagSymbol))
         return false;
-    auto* getter = dynamicDowncast<JSFunction>(slot.getterSetter()->getter());
+    for (JSObject* holder = typedArray; !tag; tag = holder->getDirect(vm, vm.propertyNames->toStringTagSymbol)) {
+        holder = holder->getPrototypeDirect().getObject();
+        if (!holder || holder->structure()->typeInfo().overridesGetOwnPropertySlot() || holder->hasNonReifiedStaticProperties())
+            return false;
+    }
+    auto* getter = tag.isGetterSetter() ? dynamicDowncast<JSFunction>(uncheckedDowncast<GetterSetter>(tag)->getter()) : nullptr;
     return getter && getter->isHostFunction() && getter->nativeFunction() == toTagged(typedArrayViewProtoGetterFuncToStringTag);
+}
+
+static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode&, JSC::JSGlobalObject*, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope&, JSCell* _Nonnull c1, JSCell* _Nonnull c2);
+
+// Two objects of one structure that hold no values, so that they are part of no cycle and have nothing to compare but their contents.
+static ALWAYS_INLINE bool areLeavesWithSameTag(JSC::JSGlobalObject* globalObject, JSObject* first, JSObject* second)
+{
+    auto type = first->type();
+    Structure* structure = first->structure();
+    if (first->structureID() != second->structureID() || !(type == JSDateType || type == RegExpObjectType || type == ArrayBufferType || isTypedArrayType(type)) || hasExtraOwnProperties(structure))
+        return false;
+    return structure->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag) || (isTypedArrayType(type) && shareBuiltInTypedArrayTag(globalObject, first, second));
 }
 
 // node's wellKnownConstructors set (lib/internal/util/comparisons.js), matched for any realm.
@@ -1519,6 +1549,14 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());
 
+    if constexpr (checkPrototypes && skipPrototypeIdentity) {
+        if (areLeavesWithSameTag(globalObject, asObject(v1), asObject(v2))) {
+            auto isEqual = specialObjectsDequalSlow(deepEqualsMode<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>, globalObject, gcBuffer, stack, scope, v1.asCell(), v2.asCell());
+            RETURN_IF_EXCEPTION(scope, false);
+            return isEqual.value_or(true);
+        }
+    }
+
     const size_t length = stack.size();
     const auto originalGCBufferSize = gcBuffer.size();
     if constexpr (checkPrototypes) {
@@ -1613,11 +1651,15 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 }
             }
             bool haveBuiltInTag = isTypedArrayType(c1->type()) && shareBuiltInTypedArrayTag(globalObject, protoCheck1, protoCheck2);
-            RETURN_IF_EXCEPTION(scope, false);
-            JSString* tag1 = haveBuiltInTag ? nullptr : objectPrototypeToString(globalObject, protoCheck1);
-            RETURN_IF_EXCEPTION(scope, false);
-            JSString* tag2 = haveBuiltInTag ? nullptr : objectPrototypeToString(globalObject, protoCheck2);
-            RETURN_IF_EXCEPTION(scope, false);
+            JSValue sharedTag = c1->structureID() == c2->structureID() ? c1->structure()->cachedSpecialProperty(CachedSpecialPropertyKey::ToStringTag) : JSValue();
+            JSString* tag1 = sharedTag ? asString(sharedTag) : nullptr;
+            JSString* tag2 = tag1;
+            if (!sharedTag && !haveBuiltInTag) {
+                tag1 = objectPrototypeToString(globalObject, protoCheck1);
+                RETURN_IF_EXCEPTION(scope, false);
+                tag2 = objectPrototypeToString(globalObject, protoCheck2);
+                RETURN_IF_EXCEPTION(scope, false);
+            }
             if (tag1 != tag2) {
                 bool sameTag = tag1->equal(globalObject, tag2);
                 RETURN_IF_EXCEPTION(scope, false);
@@ -2634,6 +2676,8 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                 return false;
             }
             // node also compares own enumerable properties of Sets.
+            if (!hasExtraOwnProperties(c1->structure()) && !hasExtraOwnProperties(c2->structure()))
+                return true;
             break;
         }
 
@@ -2687,6 +2731,8 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
                 return false;
             }
             // node also compares own enumerable properties of Maps.
+            if (!hasExtraOwnProperties(c1->structure()) && !hasExtraOwnProperties(c2->structure()))
+                return true;
             break;
         }
 
@@ -4194,6 +4240,22 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
 
     JSC::JSValue jsObject = JSValue::decode(object);
     ASSERT_WITH_MESSAGE(jsObject, "Cannot call function with JSValue zero.");
+
+    // The callback of a stream's write. The way below would build two argument lists for its one argument.
+    if (!argumentCount && jsObject.isCell() && jsObject.asCell()->type() == JSFunctionType) {
+        auto* bound = dynamicDowncast<JSBoundFunction>(jsObject.asCell());
+        if (bound && bound->boundArgsLength() == 1 && !bound->isTainted()) {
+            EncodedJSValue argument = 0;
+            bound->forEachBoundArg([&](JSValue value) {
+                argument = JSValue::encode(value);
+                return IterationStatus::Done;
+            });
+            JSObject* target = bound->targetFunction();
+            JSValue result = JSC::profiledCall(globalObject, ProfilingReason::API, target, getCallDataInline(target), bound->boundThis(), ArgList(&argument, 1));
+            RETURN_IF_EXCEPTION(scope, {});
+            return JSValue::encode(result);
+        }
+    }
 
     JSC::JSValue jsThisObject = JSValue::decode(thisObject);
 

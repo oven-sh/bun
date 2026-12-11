@@ -47,20 +47,20 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             return true;
         }
 
-        MarkedArgumentBuffer args;
         if (auto* butterfly = dynamicDowncast<JSCellButterfly>(argumentsValue)) {
             //  If it's a JSCellButterfly, there is more than 1 argument.
+            MarkedArgumentBuffer args;
             unsigned length = butterfly->length();
             args.ensureCapacity(length);
             for (unsigned i = 0; i < length; ++i) {
                 args.append(butterfly->get(i));
             }
-        } else if (!argumentsValue.isUndefined()) {
-            // Otherwise, it's a single argument.
-            args.append(argumentsValue);
+            JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
+        } else {
+            // Otherwise, it's a single argument, or none.
+            EncodedJSValue argument = JSValue::encode(argumentsValue);
+            JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, ArgList { &argument, argumentsValue.isUndefined() ? 0u : 1u });
         }
-
-        JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
     }
 
     bool hadException = false;

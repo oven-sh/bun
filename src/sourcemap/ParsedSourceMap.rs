@@ -18,6 +18,9 @@ pub struct ParsedSourceMap {
     /// Set when this map's mappings are backed by an InternalSourceMap blob
     /// instead of a materialized `Mapping.List`.
     internal: Option<Cow<'static, [u8]>>,
+    /// What was last found in `internal`, by line and column. A lookup there decodes up to 63
+    /// mappings, and stack traces ask for the same few positions over and over.
+    recently_found: bun_core::Mutex<Vec<((i32, i32), Mapping)>>,
 
     /// If this is empty, this implies that the source code is a single file
     /// transpiled on-demand. If there are items, then it means this is a file
@@ -45,6 +48,7 @@ impl Default for ParsedSourceMap {
         Self {
             mappings: mapping::List::default(),
             internal: None,
+            recently_found: Default::default(),
             external_source_names: Vec::new(),
             has_resolved_source_names: false,
             underlying_provider: SourceContentPtr::NONE,
@@ -184,10 +188,21 @@ impl ParsedSourceMap {
     }
 
     pub fn find_mapping(&self, line: Ordinal, column: Ordinal) -> Option<Mapping> {
-        if let Some(ism) = self.internal() {
-            return ism.find(line, column);
+        const MAX_RECENTLY_FOUND: usize = 32;
+        let Some(ism) = self.internal() else {
+            return self.mappings.find(line, column);
+        };
+        let position = (line.zero_based(), column.zero_based());
+        let mut recently_found = self.recently_found.lock();
+        if let Some(found) = recently_found.iter().find(|it| it.0 == position) {
+            return Some(found.1);
         }
-        self.mappings.find(line, column)
+        let mapping = ism.find(line, column)?;
+        if recently_found.len() == MAX_RECENTLY_FOUND {
+            recently_found.clear();
+        }
+        recently_found.push((position, mapping));
+        Some(mapping)
     }
 
     /// Every mapping, in generated order.

@@ -1734,6 +1734,65 @@ describe.concurrent("the console of node", () => {
     },
   );
 
+  // NodeCommandLine.cpp formats some of these by itself.
+  test.each(["", "process.stdout;"])("prints what util.format() answers after %p", async before => {
+    const { stdout, stderr, exitCode } = await node(`${before}
+      const text = length => Buffer.alloc(length, "x").toString();
+      const circular = { a: {} };
+      circular.a.b = circular;
+      const deep = n => (n ? [deep(n - 1)][0] : new Error("deep"));
+      Error.stackTraceLimit = 20;
+      const values = [
+        {}, [], [[]], { a: -0, b: null, c: undefined, d: 1.5e300, e: true, f: "", g: "é" }, { "a-b": 1, $: 2, "": 3, "1a": 4 },
+        ...Array.from({ length: 24 }, (_, i) => [{ a: text(60 + i) }, { a: [{ b: text(50 + i), c: 1 }] }, [text(30), text(25 + i)]]).flat(),
+        { a: { b: { c: 1 } } }, { a: { b: { c: {} } } }, { a: { b: { c: { d: 1 } } } }, circular,
+        [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7], [, 1], Object.assign([1], { a: 1 }), { 0: 1, a: 2 },
+        ["it's"], ["a\\nb"], ["\\\\"], ["\\x7f"], ["\\ud800"], [text(10001)], { ["__proto__"]: 1 }, { [Symbol("a")]: 1 },
+        { get a() { return 1; } }, { a: 1n }, { a() {} }, { __proto__: null }, new (class A {})(), new Proxy({ a: 1 }, {}),
+        { [Symbol.toStringTag]: "A" }, { [Symbol.for("nodejs.util.inspect.custom")]: () => "custom" },
+        Object.defineProperty({}, "a", { value: 1 }),
+        new Error("a"), new Error(), new TypeError("a", { cause: 1 }), new AggregateError([1], "a"), [new Error("a")],
+        new (class A extends Error {})("a"), deep(0), deep(15),
+        ...[{ code: "A", b: { c: [1] } }, { name: "A" }, { message: "b" }, { stack: "Error: b" }].map(it => Object.assign(new RangeError("a"), it)),
+      ];
+      const calls = [
+        ...values.map(value => [value]),
+        ["a", { b: 1 }, "c", 2], ["%s %d %s", "a", -0, null, [1]], ["%s %s", "a"], ["%%%s%", 1, 2], ["%x %", 1], ["%%", 1],
+        ["%d", "1"], ["%s", { a: 1 }], ["%j %i %f %c%O", 1, 1.5, "1.5", "", {}],
+      ];
+      for (const call of calls) console.log(...call);
+      console.error(calls.map(call => require("util").format(...call)).join("\\n"));`);
+    expect(stdout).toBe(stderr);
+    expect(stdout).toStartWith("{}\n[]\n[ [] ]\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    `Error.prepareStackTrace = prepare, new Error("a")`,
+    `delete Error.prepareStackTrace, Error.prepareStackTrace = prepare, new Error("a")`,
+    `Object.setPrototypeOf(require("vm").runInNewContext("Error.prepareStackTrace = prepare, new Error('a')", { prepare }), Error.prototype)`,
+  ])("prints the operands before an error as they were before Error.prepareStackTrace ran: %s", async error => {
+    const { stdout } = await node(`const seen = { calls: 0 };
+      const prepare = () => (seen.calls++, "Error: a\\n    at x");
+      console.log(seen, (${error}), new Map());`);
+    expect(stdout).toBe("{ calls: 0 } Error: a\n    at x Map(0) {}\n");
+  });
+
+  test.each([
+    ["", "\nError: a\n    at x {\n  code: 'A',\n  list: [ 1, { b: 2 } ]\n}\n"],
+    [`process.env = { get FORCE_COLOR() { throw 1; } };`, "\nError: a\n    at x\n"],
+    [`process.env = { ...process.env, FORCE_COLOR: "1", NO_COLOR: undefined };`, "  code: \x1b[32m'A'\x1b[39m,\n"],
+    [`require("util").inspect.defaultOptions.maxArrayLength = 1;`, "  list: [ 1, ... 1 more item ]\n"],
+  ])("reports an uncaught plain error after %p", async (before, expected) => {
+    // What the text of -e itself throws has the line above its stack, and is not plain.
+    const { stderr, exitCode } = await node(`${before}
+      const error = Object.assign(new Error("a"), { code: "A", list: [1, { b: 2 }] });
+      error.stack = "Error: a\\n    at x";
+      setImmediate(() => { throw error; });`);
+    expect(stderr).toInclude(expected);
+    expect(exitCode).toBe(1);
+  });
+
   test("follows util.inspect.defaultOptions", async () => {
     const { stdout } = await node(`require("util").inspect.defaultOptions.numericSeparator = true; console.log(1e6)`);
     expect(stdout).toBe("1_000_000\n");
@@ -1852,4 +1911,25 @@ test.concurrent.each([
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+});
+
+test("the origin of an eval follows Error.prepareStackTrace and the source map switch", () => {
+  const map = { version: 3, sources: ["orig.ts"], names: [], mappings: "AAyBA;AACA;AACA" };
+  using dir = tempDir("as-node-eval-origin", {
+    "gen.cjs": `let n = 0;
+function site() { return eval("new Error()" + " ".repeat(n++)); }
+const file = () => console.log(site().stack.match(/eval at site \\(.*?(\\w+\\.\\w+):\\d+/)[1]);
+file();
+Error.prepareStackTrace = (error, sites) => sites[0].getEvalOrigin();
+file();
+Error.prepareStackTrace = undefined;
+file();
+process.setSourceMapsEnabled(false);
+file();
+require("module").setSourceMapsSupport(true);
+file();
+//# sourceMappingURL=data:application/json;base64,${btoa(JSON.stringify(map))}`,
+  });
+  const { stdout } = fakeNodeRun(String(dir), ["--enable-source-maps", "gen.cjs"]);
+  expect(stdout.split(/\r?\n/)).toEqual(["orig.ts", "gen.cjs", "orig.ts", "gen.cjs", "orig.ts"]);
 });

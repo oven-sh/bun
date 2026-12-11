@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86cda242c8798b3caf1e5bf4194122fbb50ff1cba5c4398816f399224f5ab372.
+// Written against that file with the SHA-256 827f1097df916330d68884287e94825fe9c31789a9354d47b0911606ce6ec6b3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -1034,11 +1034,17 @@ function thenIfPromise<T>(maybePromise: Promise<T> | T, cb: ErrorCallback) {
   }
 }
 
-function writableFromFileSink(fileSink: FileSink) {
+function writableFromFileSink(fileSink: FileSink, prototype: object) {
   $assert(typeof fileSink === "object", "fileSink is not an object");
   $assert(typeof fileSink.write === "function", "fileSink.write is not a function");
   $assert(typeof fileSink.end === "function", "fileSink.end is not a function");
-  const w: $Node.WriteStream = new WriteStream("", { $fastPath: true });
+  let w: $Node.WriteStream = Object.create(prototype);
+  const made: any = WriteStream.$call(w, "", { $fastPath: true });
+  // It makes another object if the program has changed what `instanceof WriteStream` says.
+  if (made !== w) {
+    ("unlikely");
+    w = Object.setPrototypeOf(made, prototype);
+  }
   $assert(w[kWriteStreamFastPath] === true, "fast path not enabled");
   w[kWriteStreamFastPath] = fileSink;
   w.path = undefined;

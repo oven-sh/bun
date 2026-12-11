@@ -12,6 +12,7 @@
 #include "helpers.h"
 #include "JavaScriptCore/AOTHost.h"
 #include "JavaScriptCore/ArgList.h"
+#include "JavaScriptCore/EvalOrigin.h"
 #include "JavaScriptCore/JSCellButterfly.h"
 #include "wtf/text/Base64.h"
 #include "JavaScriptCore/BuiltinNames.h"
@@ -1674,6 +1675,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
     } else {
         thisObject->m_errorConstructorPrepareStackTraceValue.set(vm, thisObject, value);
     }
+    JSC::forgetLastEvalOrigin(vm);
 
     return true;
 }

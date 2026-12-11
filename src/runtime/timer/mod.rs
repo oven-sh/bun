@@ -354,8 +354,8 @@ pub(crate) struct All {
     pub(crate) thread_id: std::thread::ThreadId,
     pub(crate) timers: TimerHeap,
     pub(crate) active_timer_count: Cell<i32>,
-    /// Those of `active_timer_count` that are `Timeout` objects.
-    pub(crate) timeout_ref_count: Cell<i32>,
+    /// Those of `active_timer_count` that are not `Timeout` objects.
+    pub(crate) native_ref_count: Cell<i32>,
     /// Whether we have emitted a warning for passing a negative timeout duration
     pub(crate) warned_negative_number: Cell<bool>,
     /// Whether we have emitted a warning for passing NaN for the timeout duration
@@ -388,7 +388,7 @@ impl All {
             thread_id: std::thread::current().id(),
             timers: TimerHeap::default(),
             active_timer_count: Cell::new(0),
-            timeout_ref_count: Cell::new(0),
+            native_ref_count: Cell::new(0),
             warned_negative_number: Cell::new(false),
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
@@ -699,6 +699,13 @@ impl All {
 
     /// `uws_loop` is the calling VM's uws loop.
     pub(crate) fn increment_timer_ref(&self, delta: i32, uws_loop: &bun_uws_sys::Loop) {
+        self.native_ref_count.update(|count| count + delta);
+        self.increment_timeout_ref(delta, uws_loop);
+    }
+
+    /// For a `Timeout` object.
+    #[inline]
+    pub(crate) fn increment_timeout_ref(&self, delta: i32, uws_loop: &bun_uws_sys::Loop) {
         let old = self.active_timer_count.get();
         let new = old + delta;
         debug_assert!(new >= 0);

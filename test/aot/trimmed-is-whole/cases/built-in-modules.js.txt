@@ -41,6 +41,11 @@ for await (const chunk of Readable.from(["a", "b"])) console.log(chunk);
 //// url
 import { URL, fileURLToPath } from "node:url";
 console.log(new URL("http://a/b?c=1").searchParams.get("c"), fileURLToPath("file:///x/y"));
+try {
+  new URL("not a url");
+} catch (error) {
+  console.log(error.code);
+}
 //// querystring
 import querystring from "node:querystring";
 console.log(querystring.stringify({ a: [1, 2] }), querystring.parse("a=1&b=2").b);
@@ -112,6 +117,13 @@ channel.publish("hi");
 //// v8
 import v8 from "node:v8";
 console.log(v8.deserialize(v8.serialize({ a: 1 })).a);
+for (const value of [new WeakMap(), Symbol("s"), new Proxy({}, {}), Math.max]) {
+  try {
+    v8.serialize(value);
+  } catch (error) {
+    console.log(error.message);
+  }
+}
 //// process
 import process from "node:process";
 console.log(typeof process.pid, process.argv.length > 0);

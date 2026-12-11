@@ -2851,6 +2851,13 @@ static int ssl_data_follows(struct us_socket_t *s, struct loop_ssl_data *loop_ss
   return 0;
 }
 
+/* After an SSL_read that gave data: another could only answer SSL_ERROR_WANT_READ. */
+static int ssl_is_drained(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data) {
+  SSL *ssl = s_ssl(s);
+  return !loop_ssl_data->ssl_read_input_length && s->ssl_handshake_state == HANDSHAKE_COMPLETED &&
+         !SSL_has_pending(ssl) && !SSL_in_init(ssl) && !SSL_get_shutdown(ssl);
+}
+
 struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *data, int length) {
   /* The parameter is _Nonnull in release builds, and the helpers below return NULL for a socket that is gone. */
   struct us_socket_t *s = socket;
@@ -3034,21 +3041,6 @@ restart:
          * loads. */
         s = ssl_report_finished_handshake(s, loop_ssl_data, 1);
         if (!s) return NULL;
-        if (!read) break;
-
-        /* Deliver any parked session/keylog payloads BEFORE the data: the
-         * SSL_read that parked them has returned, the ticket preceded these
-         * bytes on the wire (Node's NewSessionCallback also runs before the
-         * data reaches JS), and the data dispatch may run JS that closes the
-         * socket (an agent with keepAlive off destroys it as soon as the
-         * response completes) - the tail flush below never runs then and the
-         * parked session would be dropped. ssl_read_input_length is 0 here
-         * (checked above), so JS writing from the session handler cannot
-         * clobber pending ciphertext. */
-        ssl_flush_pending_events(s);
-        if (ssl_gone(s)) return NULL;
-        s = us_dispatch_data(s, output, read);
-        if (!s || ssl_gone(s)) return NULL;
         break;
       }
     } else {
@@ -3062,6 +3054,8 @@ restart:
     }
 
     read += just_read;
+    /* Ahead of ssl_data_follows, which can take input and leave its report to the next SSL_read. */
+    if (ssl_is_drained(s, loop_ssl_data)) break;
 
     if (read == LIBUS_RECV_BUFFER_LENGTH ||
         (just_read < US_SSL_SHORT_RECORD && s->ssl_records_to_split && ssl_data_follows(s, loop_ssl_data))) {
@@ -3083,6 +3077,22 @@ restart:
       read = 0;
       goto restart;
     }
+  }
+
+  if (read) {
+    /* Deliver any parked session/keylog payloads BEFORE the data: the
+     * SSL_read that parked them has returned, the ticket preceded these
+     * bytes on the wire (Node's NewSessionCallback also runs before the
+     * data reaches JS), and the data dispatch may run JS that closes the
+     * socket (an agent with keepAlive off destroys it as soon as the
+     * response completes) - the tail flush below never runs then and the
+     * parked session would be dropped. ssl_read_input_length is 0 here
+     * (checked above), so JS writing from the session handler cannot
+     * clobber pending ciphertext. */
+    ssl_flush_pending_events(s);
+    if (ssl_gone(s)) return NULL;
+    s = us_dispatch_data(s, output, read);
+    if (!s || ssl_gone(s)) return NULL;
   }
 
   /* If the last SSL_write failed with WANT_READ and we've now read, give the

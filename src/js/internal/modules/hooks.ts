@@ -264,9 +264,10 @@ function code(source: Code["source"], loader: number, moduleType = ModuleType.De
 }
 
 // For the line that `node` shows above an uncaught exception.
-const textsOfHooks = require("internal/options").startedAsNode()
-  ? (require("internal/shared").loaded.textsOfHooks = new Map())
-  : undefined;
+const textsOfHooks =
+  !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode()
+    ? require("internal/process/fatal_exception").textsOfHooks
+    : undefined;
 
 function javaScriptCode(key: string, source, isTypeScript: boolean, moduleType: ModuleType) {
   assertSource(source, true);

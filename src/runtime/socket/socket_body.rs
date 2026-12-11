@@ -2655,7 +2655,13 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // A Duplex transport's `write()` runs JS, which can close this socket.
         let _cell = handlers.keep_cell_alive();
-        let result = if self.buffered_data_for_node_net.get().len() == 0 {
+        let result = if self.buffered_data_for_node_net.get().len() != 0 {
+            self.write_behind_queue(global, data.to_js(), encoding.to_js())
+        } else if !self.has_unsent_bytes()
+            && let Some(buffer) = data.to_js().as_array_buffer(global)
+        {
+            self.write_bytes::<false>(buffer.byte_slice(), true)
+        } else {
             self.write_or_end::<false>(
                 global,
                 data.to_js(),
@@ -2664,8 +2670,6 @@ impl<const SSL: bool> NewSocket<SSL> {
                 encoding.to_js(),
                 true,
             )
-        } else {
-            self.write_behind_queue(global, data.to_js(), encoding.to_js())
         };
         let (wrote, total) = match result {
             WriteResult::Fail => return Err(jsc::JsError::Thrown),
@@ -2923,7 +2927,14 @@ impl<const SSL: bool> NewSocket<SSL> {
         if global.has_exception() {
             return WriteResult::Fail;
         }
+        self.write_bytes::<IS_END>(bytes, buffer_unwritten_data)
+    }
 
+    fn write_bytes<const IS_END: bool>(
+        &self,
+        bytes: &[u8],
+        buffer_unwritten_data: bool,
+    ) -> WriteResult {
         if !self.takes_writes() {
             return WriteResult::Success {
                 wrote: -1,

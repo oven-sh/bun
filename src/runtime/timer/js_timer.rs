@@ -81,11 +81,7 @@ impl LoopHold {
     fn count(vm: &VirtualMachine, waits_in: WaitsIn, delta: i32) {
         let timers = timer_all_of(vm);
         match waits_in {
-            WaitsIn::Heap => {
-                let timeouts = &timers.timeout_ref_count;
-                timeouts.set(timeouts.get() + delta);
-                timers.increment_timer_ref(delta, vm.uws_loop());
-            }
+            WaitsIn::Heap => timers.increment_timeout_ref(delta, vm.uws_loop()),
             WaitsIn::ImmediateQueue => timers.increment_immediate_ref(delta, vm.uws_loop()),
         }
     }

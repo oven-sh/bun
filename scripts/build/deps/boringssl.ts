@@ -42,6 +42,7 @@ export const boringssl: Dependency = {
     "patches/boringssl/ip-name-constraints.patch",
     "patches/boringssl/credentials-inherit-sigalgs.patch",
     "patches/boringssl/dtls-hello-verify.patch",
+    "patches/boringssl/clear-empty-error-queue.patch",
   ],
 
   build: cfg => {

@@ -47,7 +47,7 @@ function formatTime(ms: number) {
 type DebugFunction = (...args: unknown[]) => void;
 
 const debugImpls: Record<string, DebugFunction> = { __proto__: null } as {};
-const NODE_DEBUG = Bun.env.NODE_DEBUG;
+const NODE_DEBUG = require("internal/shared").loaded.NODE_DEBUG ?? Bun.env.NODE_DEBUG;
 const debugEnvRegex = NODE_DEBUG
   ? new RegExp(
       `^${NODE_DEBUG.replace(/[|\\{}()[\]^$+?.]/g, "\\$&")

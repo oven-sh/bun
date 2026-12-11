@@ -857,7 +857,6 @@ impl H2FrameParser {
             return;
         }
 
-        global.vm().deprecated_report_extra_memory(rest.len());
         loop {
             let (chunk, after) = rest.split_at(rest.len().min(MAX_PAYLOAD_SIZE_WITHOUT_FRAME));
             rest = after;
@@ -1332,14 +1331,13 @@ impl H2FrameParser {
         let mut pending = self.write_buffer.take();
         let _ = pending.write(bytes);
         let result: i32 = socket.write_maybe_corked(&pending[offset..]);
-        self.restore_unwritten_pending(pending, offset, bytes.len(), result)
+        self.restore_unwritten_pending(pending, offset, result)
     }
 
     fn restore_unwritten_pending(
         &self,
         pending: Vec<u8>,
         offset: usize,
-        appended: usize,
         result: i32,
     ) -> (usize, usize) {
         let total = pending.len() - offset;
@@ -1358,9 +1356,6 @@ impl H2FrameParser {
             let _ = self
                 .write_buffer
                 .with_mut(|wb| wb.write(&reentrant[reentrant_offset..]));
-            self.global()
-                .vm()
-                .deprecated_report_extra_memory(appended.min(total - written));
         }
         (written, total)
     }
@@ -1411,7 +1406,6 @@ impl H2FrameParser {
     pub(crate) fn generic_write<S: NativeSocketWrite>(&self, mut socket: S, bytes: &[u8]) -> bool {
         bun_output::scoped_log!(H2FrameParser, "_genericWrite {}", bytes.len());
 
-        let global = self.global();
         let buffered_len = self.write_buffer.get().slice()[self.write_buffer_offset.get()..].len();
         if buffered_len > 0 {
             if self.transport_write_runs_js() {
@@ -1436,7 +1430,6 @@ impl H2FrameParser {
 
                     // we still have more to buffer and even more now
                     let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                    global.vm().deprecated_report_extra_memory(bytes.len());
 
                     bun_output::scoped_log!(
                         H2FrameParser,
@@ -1464,7 +1457,6 @@ impl H2FrameParser {
                     let pending = &bytes[written as usize..];
                     // ops not all data was sent, lets buffer again
                     let _ = self.write_buffer.with_mut(|wb| wb.write(pending));
-                    global.vm().deprecated_report_extra_memory(pending.len());
 
                     bun_output::scoped_log!(
                         H2FrameParser,
@@ -1495,7 +1487,6 @@ impl H2FrameParser {
             let pending = &bytes[written as usize..];
             // ops not all data was sent, lets buffer again
             let _ = self.write_buffer.with_mut(|wb| wb.write(pending));
-            global.vm().deprecated_report_extra_memory(pending.len());
             return false;
         }
         true
@@ -1630,11 +1621,9 @@ impl H2FrameParser {
             BunSocket::Tls(socket) => self.generic_write(&*socket.ref_guard(), bytes),
             BunSocket::Tcp(socket) => self.generic_write(&*socket.ref_guard(), bytes),
             BunSocket::None => {
-                let global = self.global();
                 if self.has_nonnative_backpressure.get() {
                     // we should not invoke JS when we have backpressure is cheaper to keep it queued here
                     let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                    global.vm().deprecated_report_extra_memory(bytes.len());
                     return false;
                 }
                 // fallback to onWrite non-native callback
@@ -1655,7 +1644,6 @@ impl H2FrameParser {
                     -1 => {
                         // dropped
                         let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                        global.vm().deprecated_report_extra_memory(bytes.len());
                         self.has_nonnative_backpressure.set(true);
                         false
                     }
@@ -1992,7 +1980,6 @@ impl H2FrameParser {
         if total_written < total {
             // Copy the unwritten tail in wire order; write_buffer drains on writable.
             let mut skip = total_written;
-            let mut buffered: usize = 0;
             for seg in segments {
                 let bytes = seg.bytes(batch);
                 if skip >= bytes.len() {
@@ -2002,10 +1989,6 @@ impl H2FrameParser {
                 let rest = &bytes[skip..];
                 skip = 0;
                 let _ = self.write_buffer.with_mut(|wb| wb.write(rest));
-                buffered += rest.len();
-            }
-            if buffered > 0 {
-                self.global().vm().deprecated_report_extra_memory(buffered);
             }
         }
     }
@@ -2160,10 +2143,6 @@ extern "C" fn on_auto_flush_trampoline(ctx: *mut c_void) -> bool {
     // on the JS thread. `on_auto_flush` takes `&self`.
     unsafe { (*(ctx.cast_const().cast::<H2FrameParser>())).on_auto_flush() }
 }
-
-// (`JsValueArrayPush` / `VmReportExtraMemory` shims removed —
-// `bun_jsc::JSValue::push` and `bun_jsc::VM::deprecated_report_extra_memory`
-// are inherent methods now.)
 
 // ──────────────────────────────────────────────────────────────────────────
 // H2FrameParser impl — stream bookkeeping and engine Sink helpers

@@ -4163,3 +4163,15 @@ test.each([
   expect(printed).toContain(`2 |   return new Error("boom");`);
   expect(printed).toMatch(/at <anonymous> \(\S*script\.js:2:10\)\n +at caller \(/);
 });
+
+test.each([
+  ["compileFunction", "script"],
+  ["script", "compileFunction"],
+] as const)("a %s and a %s of the same text each report their own line", (...order) => {
+  const compiled = compileFunction(`// ${order[0]} first\n\nreturn new Error("x").stack`, [], {
+    filename: "compiled.js",
+  });
+  const functions = { compileFunction: compiled, script: runInThisContext(`(${compiled})`, { filename: "script.js" }) };
+  const places = order.map(kind => [kind, functions[kind]().match(/\w+\.js:\d+/)[0]]);
+  expect(Object.fromEntries(places)).toEqual({ compileFunction: "compiled.js:3", script: "script.js:4" });
+});

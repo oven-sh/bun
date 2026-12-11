@@ -14,7 +14,9 @@ const hooks: Record<"init" | "before" | "after" | "settled", Hook[]> = {
 };
 
 function makeRunHook(list: Hook[], takesParent: boolean): Hook {
-  return (promise, parent) => {
+  // The engine has a faster call for a hook with no more parameters than it gets.
+  return function (promise) {
+    const parent = $argument(1);
     const hookSet: Hook[] = [];
     for (let i = 0; i < list.length; i++) $arrayPush(hookSet, list[i]);
     const exceptions: unknown[] = [];

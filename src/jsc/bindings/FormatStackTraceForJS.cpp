@@ -199,7 +199,7 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
 }
 
 // What a program has set `Error.prepareStackTrace` to. It may have deleted or redefined the accessor.
-static JSValue customPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject)
+JSValue customPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
     auto* errorConstructor = globalObject->m_errorStructure.constructor(globalObject);
     JSValue property = errorConstructor->getDirect(vm, WebCore::builtinNames(vm).prepareStackTracePublicName());
@@ -478,7 +478,7 @@ WTF::String formatStackTrace(
         }
 
         if (Bun__pretendsToBeNode) [[unlikely]] {
-            if (functionName.isEmpty() && isCommonJSWrapper(frame))
+            if (functionName.isEmpty() && !JSC::Options::useReceiverInStackTrace() && isCommonJSWrapper(frame))
                 functionName = "Object.<anonymous>"_s;
             else if (sourceURLForFrame.isEmpty() && functionName == "processTicksAndRejections"_s) {
                 functionName = "process.processTicksAndRejections"_s;

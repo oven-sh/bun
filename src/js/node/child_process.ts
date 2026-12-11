@@ -1051,7 +1051,7 @@ function normalizeSpawnArguments(file, args, options?) {
 
   let envKeys: string[] = [];
   for (const key in env) {
-    ArrayPrototypePush.$call(envKeys, key);
+    $arrayPush(envKeys, key);
   }
 
   if (process.platform === "win32") {
@@ -1757,13 +1757,7 @@ class ChildProcess extends EventEmitter {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
           // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdin", {
-            __proto__: null,
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
+          $putByValDirect(this, "stdin", value);
           return value;
         },
         enumerable: true,
@@ -1775,13 +1769,7 @@ class ChildProcess extends EventEmitter {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
           // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdout", {
-            __proto__: null,
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
+          $putByValDirect(this, "stdout", value);
           return value;
         },
         enumerable: true,
@@ -1793,13 +1781,7 @@ class ChildProcess extends EventEmitter {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
           // Define as own enumerable property on first access
-          Object.defineProperty(this, "stderr", {
-            __proto__: null,
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
+          $putByValDirect(this, "stderr", value);
           return value;
         },
         enumerable: true,
@@ -1811,13 +1793,7 @@ class ChildProcess extends EventEmitter {
           if (this.#handle === undefined) return undefined;
           const value = (this.#stdioObject ??= this.#createStdioObject());
           // Define as own enumerable property on first access
-          Object.defineProperty(this, "stdio", {
-            __proto__: null,
-            value: value,
-            enumerable: true,
-            configurable: true,
-            writable: true,
-          });
+          $putByValDirect(this, "stdio", value);
           return value;
         },
         enumerable: true,
@@ -1910,7 +1886,7 @@ function createStdin(sink: $Node.FileSink) {
       } as PropertyDescriptor);
     }
   }
-  const stream = Object.setPrototypeOf(writableFromFileSink(sink), stdinPrototype);
+  const stream = writableFromFileSink(sink, stdinPrototype);
   const state = (stream._readableState = new Readable.ReadableState(undefined, stream, true));
   state.readable = false;
   state.ended = true;

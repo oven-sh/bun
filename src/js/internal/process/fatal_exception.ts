@@ -1,7 +1,9 @@
 // How `node` prints an uncaught exception: ReportFatalException in
 // https://github.com/nodejs/node/blob/v26.12.1/src/node_errors.cc
-const { getOptionValue } = require("internal/options");
-const { loaded, optionOf } = require("internal/shared");
+const getOptionValue: (name: string) => any = $bindgen("node_options_binding.bind.ts", "getOptionValue");
+
+/** What the hooks of node:module have loaded, by path. */
+const textsOfHooks = new $Map<string, string>();
 
 interface Frame {
   functionName: string;
@@ -23,7 +25,7 @@ function readSource(url: string, isInFile: boolean): string | undefined {
   try {
     if (url.endsWith("[eval]") || url.endsWith("[eval1]") || url.endsWith("[stdin]")) return (process as any)._eval;
     const path = url.startsWith("file:") ? Bun.fileURLToPath(url) : url;
-    const text = loaded.textsOfHooks?.get(path);
+    const text = textsOfHooks.$get(path);
     if (text !== undefined || !isInFile) return text;
     const fs = require("internal/fs/binding");
     if (fs.statSync(path).isFile()) return fs.readFileSync(path, "utf8");
@@ -106,11 +108,16 @@ function asErrorOfNode(error: any) {
 
 // Without the streams behind process.stderr.
 function stderrHasColors() {
+  const { optionOf } = require("internal/shared");
   if (optionOf(process.env, "FORCE_COLOR") === undefined && !require("node:tty").isatty(2)) return false;
   return require("internal/tty").getColorDepth() > 2;
 }
 
-function enhancedStack(error: any) {
+/** `inspected`: what native code made of a plain error, without colors, where stderr is no terminal. */
+function enhancedStack(error: any, inspected: string | undefined) {
+  try {
+    if (inspected !== undefined && process.env?.FORCE_COLOR === undefined) return inspected;
+  } catch {}
   try {
     const originalStack = error.stack;
     const inspect = require("internal/util/inspect").inspect;
@@ -137,7 +144,7 @@ function toText(value: unknown) {
   }
 }
 
-function textOfFatalException(error: any, frames: Frame[] = [], isDecorated: boolean) {
+function textOfFatalException(error: any, frames: Frame[] = [], isDecorated: boolean, inspected?: string) {
   const converted = asErrorOfNode(error);
   if (converted !== undefined) error = converted;
 
@@ -158,7 +165,7 @@ function textOfFatalException(error: any, frames: Frame[] = [], isDecorated: boo
   }
   if (arrow !== undefined) text = `${arrow}\n`;
 
-  const stack = isObject ? enhancedStack(error) : undefined;
+  const stack = isObject ? enhancedStack(error, inspected) : undefined;
   const traceUncaught = getOptionValue("--trace-uncaught");
   if (stack !== undefined && toText(stack) !== "") {
     text += `${toText(stack)}\n`;
@@ -195,4 +202,4 @@ function textOfUnsettledAwait(url: string, line: number, column: number) {
   return arrow === undefined ? `${url}:${line}\n` : `${arrow}\n\n\n`;
 }
 
-export default { lineOf, readSource, textOfFatalException, asSyntaxError, textOfUnsettledAwait };
+export default { textsOfHooks, lineOf, readSource, textOfFatalException, asSyntaxError, textOfUnsettledAwait };

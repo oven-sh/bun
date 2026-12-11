@@ -1289,6 +1289,22 @@ pub fn index_of_char_usize(slice: &[u8], char: u8) -> Option<usize> {
     highway::index_of_char(slice, char)
 }
 
+/// For a NUL that is a few words away, as in a file name: too near to pay for a call into SIMD code.
+#[inline]
+pub fn index_of_nul(slice: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    let (words, tail) = slice.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let zeros = word.wrapping_sub(ONES) & !word & (ONES << 7);
+        if zeros != 0 {
+            return Some(i * 8 + zeros.trailing_zeros() as usize / 8);
+        }
+    }
+    Some(words.len() * 8 + tail.iter().take_while(|&&byte| byte != 0).count())
+        .filter(|&len| len < slice.len())
+}
+
 pub fn index_of_char_pos(slice: &[u8], char: u8, start_index: usize) -> Option<usize> {
     if start_index >= slice.len() {
         return None;

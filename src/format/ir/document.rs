@@ -135,11 +135,16 @@ fn group_breaks(id: GroupId, index: u32, storage: &Storage) -> bool {
     let before = storage.pool.get(..index as usize).unwrap_or_default();
     let mut has_expanded_group = false;
     for element in before.iter().rev().take(MAX_DISTANCE) {
-        if let FormatElement::Tag(Tag::StartGroup(group)) = element {
-            has_expanded_group |= !group.mode().is_flat();
-            if group.id() == Some(id) {
-                return has_expanded_group;
+        match element {
+            // After a `=`.
+            FormatElement::IndentedLineGroup(it) if *it == id => return false,
+            FormatElement::Tag(Tag::StartGroup(group)) => {
+                has_expanded_group |= !group.mode().is_flat();
+                if group.id() == Some(id) {
+                    return has_expanded_group;
+                }
             }
+            _ => {}
         }
     }
     false

@@ -1,7 +1,8 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
-import { isHardened, locksEnvironment } from "./hardened";
+import "./hardened";
+import { without } from "./harness/capabilities";
 import { built, slot, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
@@ -84,10 +85,13 @@ describe("has no threads", () => {
     expect(await hasThreads(main, { flags: ["--define", "Thread=undefined"] })).toBe(false);
   });
 
-  test.skipIf(locksEnvironment)("whatever the options of the engine are, in the build and in the run", async () => {
-    const withOption = { BUN_JSC_useJSThreads: "1" };
-    expect(await hasThreads("", { envOfBuild: withOption, envOfRun: withOption })).toBe(false);
-  });
+  test.skipIf(!without("locked environment"))(
+    "whatever the options of the engine are, in the build and in the run",
+    async () => {
+      const withOption = { BUN_JSC_useJSThreads: "1" };
+      expect(await hasThreads("", { envOfBuild: withOption, envOfRun: withOption })).toBe(false);
+    },
+  );
 });
 
 test.concurrent.each([
@@ -146,12 +150,15 @@ test.concurrent("a Worker is the only one to start a thread", async () => {
   expect(await outputOf(files)).toBe("3");
 });
 
-test.skipIf(isHardened)("a thread of a Worker that runs none of the compiled program evaluates text", async () => {
-  const main = `
+test.skipIf(!without("hardened build"))(
+  "a thread of a Worker that runs none of the compiled program evaluates text",
+  async () => {
+    const main = `
     const code = 'postMessage(new Thread(() => eval("1 + 2")).join());' + " ".repeat(process.argv.length);
     new Worker(URL.createObjectURL(new Blob([code]))).onmessage = event => console.log(event.data);`;
-  expect(await outputOf({ "main.js": main }, { flags: ["--compile-exec-argv=--useJSThreads"] })).toBe("3");
-});
+    expect(await outputOf({ "main.js": main }, { flags: ["--compile-exec-argv=--useJSThreads"] })).toBe("3");
+  },
+);
 
 describe("types", () => {
   const uses = `

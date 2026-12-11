@@ -5722,10 +5722,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// reaches it, and the target's before the source's, so the type that was pushed first is the older one. Push
     /// numbers grow with every level, and a level's target has a lower one than its source. No two entries share one,
     /// so of two different types with the same height, exactly one is newer. A lower type is older: a walk into a finite
-    /// type meets its parts, and a declaration's own instantiations exist before the one that is compared. The exception
+    /// type meets its parts, and a declaration's own instantiations exist before the one that is compared. One exception
     /// is a type that only exists once something asks for it (`is_created_on_demand`), pushed later than a `last` of
     /// that kind which isn't built from it. The walk made it after `last`: `Exclude<A, 3>` for the constraint of
-    /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`.
+    /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`. The other
+    /// is a reference that an instantiated type argument of `last` leads to (`is_created_through_type_argument`).
     ///
     /// `by_request`: the stacks are those of the inference of the type arguments of a call of this signature, where
     /// `is_asked_no_earlier` orders the instantiations of a function type.
@@ -5756,6 +5757,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.is_created_on_demand(last)
                     && pushed(t) > pushed(last)
                     && !self.is_type_built_from(last, t)
+                    || self.is_created_through_type_argument(t, last, stacks)
             }
         }
     }
@@ -6008,8 +6010,8 @@ impl<'p, 's> Checker<'p, 's> {
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
     ) -> bool {
-        let is_written = |&(on_stack, _): &(TypeId, u32)| {
-            let (file, mapper) = match self.data(on_stack) {
+        self.has_type_argument_between(t, last, stacks, |argument| {
+            let (file, mapper) = match self.data(argument) {
                 TypeData::Fns { decls, mapper } => match decls.first() {
                     Some(first) => (first.0, *mapper),
                     None => return false,
@@ -6020,23 +6022,61 @@ impl<'p, 's> Checker<'p, 's> {
                 } => (file, mapper),
                 _ => return false,
             };
-            let is_argument = match self.data(last) {
-                &TypeData::Anon { mapper, .. } => {
-                    (self.types().mapping(mapper).iter()).any(|pair| pair.1 == on_stack)
-                }
-                TypeData::Ref { args, .. } => {
-                    (args.actual()).is_some_and(|arguments| arguments.contains(&on_stack))
-                }
-                _ => false,
-            };
-            is_argument
-                && (self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
+            (self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
                 && self.reports_semantic_errors(file)
+        })
+    }
+
+    /// True if `t` is a reference or a tuple that `last` isn't built from, and a type argument of `last` is on a stack
+    /// between `last` and `t`, and it's an instantiation of a function type, a type literal or a mapped type. tsgo
+    /// creates the types of its signatures and members when they're first requested (`resolveAnonymousTypeMembers`,
+    /// `getTypeOfMappedSymbol`), so after `last`, which has it as a type argument: the inner `Effect` of
+    /// `Effect<() => Effect<string, R>>` with a type for `R`. No type node names `t`, or it would be its own recursion
+    /// identity, so an instantiation has created it.
+    fn is_created_through_type_argument(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        let is_instantiated = |argument: TypeId| {
+            let mapper = match self.data(argument) {
+                TypeData::Fns { mapper, .. } => *mapper,
+                &TypeData::Anon {
+                    origin: Origin::TypeLiteral(..) | Origin::Mapped(..),
+                    mapper,
+                } => mapper,
+                _ => return false,
+            };
+            (self.types().mapping(mapper).iter()).any(|pair| pair.0 != pair.1)
+        };
+        matches!(self.data(t), TypeData::Ref { .. } | TypeData::Tuple { .. })
+            && self.has_type_argument_between(t, last, stacks, is_instantiated)
+            && !self.is_type_built_from(last, t)
+    }
+
+    /// True if a type argument of `last` that `is_wanted` accepts is on a stack between `last` and `t`.
+    fn has_type_argument_between(
+        &self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+        is_wanted: impl Fn(TypeId) -> bool,
+    ) -> bool {
+        let is_argument = |on_stack: TypeId| match self.data(last) {
+            &TypeData::Anon { mapper, .. } => {
+                (self.types().mapping(mapper).iter()).any(|pair| pair.1 == on_stack)
+            }
+            TypeData::Ref { args, .. } => {
+                (args.actual()).is_some_and(|arguments| arguments.contains(&on_stack))
+            }
+            _ => false,
         };
         stacks.into_iter().any(|stack| {
             let from = stack.iter().position(|it| it.0 == last);
             let to = stack.iter().rposition(|it| it.0 == t);
-            matches!((from, to), (Some(from), Some(to)) if from < to && stack[from + 1..to].iter().any(is_written))
+            matches!((from, to), (Some(from), Some(to)) if from < to
+                && stack[from + 1..to].iter().any(|it| is_wanted(it.0) && is_argument(it.0)))
         })
     }
 

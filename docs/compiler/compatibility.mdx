@@ -255,6 +255,7 @@ You can't:
 
 - Replace or delete most existing members of JavaScript's built-ins: `Array.prototype.push`, `Promise.prototype.then`, `Object.keys`
 - Replace or delete most methods of `Buffer`, `Blob`, `Request`, `Response`, `Headers`, `URL` and `URLSearchParams`
+- Replace or delete the methods of `Lock`, `Condition` and `ThreadLocal`
 - Replace `createRequire` in `node:module`, or what `process` inherits: `Object.getPrototypeOf(process).on`
 - Add anything to `Object.prototype`
 - Add some members that the language looks up by itself: `Array.prototype.then`, `Array.prototype.toJSON`, `Array.prototype[Symbol.toPrimitive]`

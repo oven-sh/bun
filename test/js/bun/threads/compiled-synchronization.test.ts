@@ -1,0 +1,91 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
+
+async function run(cmd: string[], env = {}) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+const printing = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+
+describe.each([
+  ["as analyzed", []],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
+])("%s", (_, flags) => {
+  function compiled(fixture: string) {
+    let dir: ReturnType<typeof tempDir>;
+    const executable = () => join(String(dir), isWindows ? "program.exe" : "program");
+    beforeAll(async () => {
+      dir = tempDir("threads-compiled-synchronization", {});
+      const cmd = [bunExe(), "compile", ...flags, join(import.meta.dir, fixture), "--outfile", executable()];
+      expect(await run(cmd)).toMatchObject({ exitCode: 0 });
+    }, 120_000);
+    afterAll(() => dir[Symbol.dispose]());
+    return executable;
+  }
+
+  describe("Lock, Condition and Atomics", () => {
+    const executable = compiled("compiled-synchronization-fixture.ts");
+    test.each([
+      "holdExcludes",
+      "holdEndsWhenItThrows",
+      "holdEndsWhenStackOverflows",
+      "refusedHoldLeavesLockAsItIs",
+      "otherMethodsNamedHoldAreCalled",
+      "holdsOfCoroutines",
+      "asyncWaitEndsHold",
+      "onlyReleaseWakesSleeper",
+      "waitersGetTheirTurn",
+      "queueDeliversEachItemOnce",
+      "notifyAllCountsAndWakes",
+      "eachIsSynchronizationPointOfLastIndex",
+      "conversionUnderLockSeesNewMethod",
+      "threadLocalsAreApart",
+      "atomicsAgreeWithRuntime",
+      "atomicsLoseNoUpdate",
+      "atomicsOnNeighboringBytes",
+      "atomicsKeepWhatTheyStore",
+      "atomicsSeeFrozenAndDeletedFields",
+    ])("%s", async name => {
+      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+    });
+  });
+
+  describe("a time limit", () => {
+    const executable = compiled("compiled-hold-time-limit-fixture.js");
+    test("ends the holds that were begun under it", async () => {
+      const expected = "ERR_SCRIPT_EXECUTION_TIMEOUT held free free free 0\nfree\n";
+      expect(await run([executable()])).toEqual(printing(expected + expected));
+    });
+  });
+
+  describe.skipIf(availableParallelism() < 2)("striped tables", () => {
+    const executable = compiled("compiled-striped-tables-fixture.js");
+    const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
+    test.each([
+      "keysOfEveryKind",
+      "settledAgainAndAgain",
+      "overwritesSurviveSplitsAndSettling",
+      "slotsAreReused",
+      "oneThreadWinsEachKey",
+      "orderFollowsWhatThreadsHaveSeen",
+      "sizeIsOfOneMoment",
+      "iterationsGoOn",
+      "everyOtherUseSeesTheEntries",
+      "oldSegmentsKeepNewEntries",
+      "deletedEntriesAreCollected",
+      "keysThatDoNotSpread",
+    ])("%s", async name => {
+      expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
+    });
+
+    test("keep their order without a clock", async () => {
+      const name = "orderFollowsWhatThreadsHaveSeen";
+      const env = { ...eagerly, BUN_JSC_useClockToOrderMapEntries: "0" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+  });
+});

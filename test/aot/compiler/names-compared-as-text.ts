@@ -438,6 +438,11 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "an answer of `typeof` that a `switch` writes out: the value of a string. A value is no name",
   },
   {
+    paths: /^src\/aot\/lower\/scope\/eval\.rs$/,
+    lines: /known::arguments\b/,
+    reason: "the text of an eval, which no binder has seen: all that follows is that the text is left to the run time",
+  },
+  {
     paths: /^src\/aot\/lower\/member\.rs$/,
     lines: /known::(?:arguments|caller)\b/,
     reason:

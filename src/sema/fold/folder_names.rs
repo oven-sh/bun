@@ -10,7 +10,9 @@ use crate::bind::{
     Binding, BindingInitializer, BindingKind, CommonJsVariable, Decl, PatParent, ScopeKind,
     SymbolId,
 };
-use crate::hir::{Chain, ExprId, ExprKind, Flags, FnId, ImportId, MemberKey, NodeData, UnOp};
+use crate::hir::{
+    Chain, ExprFlags, ExprId, ExprKind, Flags, FnId, ImportId, MemberKey, NodeData, UnOp,
+};
 use crate::hir_from_data::DataValue;
 use crate::import_sites::is_in_with_scope;
 use crate::module_format::settled_main_module_operand;
@@ -179,7 +181,7 @@ impl<'s> Folder<'_, 's> {
             is_index: hir.is_written_in_brackets(e) && !self.is_hot_of_import_meta(obj),
         };
         let object_state = self.path_states.get(&obj);
-        let is_computed = matches!(hir[e].kind, ExprKind::Index { index, .. } if hir.is_literal_of_copied_factory(index));
+        let is_computed = matches!(hir[e].kind, ExprKind::Index { index, .. } if hir.expr_flags(index).contains(ExprFlags::PASSED_LITERAL));
         let written = if is_computed { Atom::NONE } else { name };
         let state = object_state.and_then(|&state| self.inputs.child(state, written, form));
         // `console.log.bind(console)` binds a function that does nothing.

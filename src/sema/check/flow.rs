@@ -11246,6 +11246,8 @@ impl<'p, 's> Checker<'p, 's> {
             height: height as u32,
             event_bits: 1,
             serial: self.frames[first].serial,
+            resolution: self.innermost_resolution(),
+            times: 1,
         };
         self.provisional.insert(q, entry);
         ty

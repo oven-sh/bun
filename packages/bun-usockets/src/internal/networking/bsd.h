@@ -196,6 +196,8 @@ int bsd_check_socket_type(LIBUS_SOCKET_DESCRIPTOR fd, int type);
 int bsd_prepare_adopted_udp_socket(LIBUS_SOCKET_DESCRIPTOR fd);
 int bsd_set_reuseaddr(LIBUS_SOCKET_DESCRIPTOR fd);
 int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int addrlen, int flags);
+/* Until bsd_socket_flush, no segment leaves that is not full. Only where the system has TCP_CORK. */
+void bsd_socket_cork(LIBUS_SOCKET_DESCRIPTOR fd);
 void bsd_socket_flush(LIBUS_SOCKET_DESCRIPTOR fd);
 LIBUS_SOCKET_DESCRIPTOR bsd_create_socket(int domain, int type, int protocol, int *err);
 

@@ -2,7 +2,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
 use crate::generated_bindgen::socket_body::SocketHandle;
-use crate::socket::{Listener, NewSocket, SocketFlags};
+use crate::socket::{Listener, NewSocket, NoDelay, SocketFlags};
 
 pub(crate) fn new_detached_socket(cx: &mut JsScope<'_>, is_ssl: bool) -> JSValue {
     fn make<const SSL: bool>(global: &JSGlobalObject) -> JSValue {
@@ -32,5 +32,11 @@ pub(crate) fn do_connect<'a>(
         SocketHandle::Tls(socket) => (None, Some(socket)),
         SocketHandle::Ignored(_) => (None, None),
     };
-    Listener::connect_inner(&cx.js_thread(), maybe_tcp, maybe_tls, options.to_js())
+    Listener::connect_inner(
+        &cx.js_thread(),
+        maybe_tcp,
+        maybe_tls,
+        options.to_js(),
+        NoDelay::for_node_net(),
+    )
 }

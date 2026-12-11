@@ -726,6 +726,15 @@ int bsd_socket_delivered_bytes(LIBUS_SOCKET_DESCRIPTOR fd, uint64_t *bytes) {
 #endif
 }
 
+void bsd_socket_cork(LIBUS_SOCKET_DESCRIPTOR fd) {
+#ifdef TCP_CORK
+    int enabled = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_CORK, &enabled, sizeof(int));
+#else
+    (void) fd;
+#endif
+}
+
 void bsd_socket_flush(LIBUS_SOCKET_DESCRIPTOR fd) {
     // Linux TCP_CORK has the same underlying corking mechanism as with MSG_MORE
 #ifdef TCP_CORK

@@ -704,6 +704,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         self: &RefPtr<Self>,
         cx: &bun_jsc::JsThread<'_>,
         ssl_ctx: Option<&boringssl_sys::OwnedSslCtx>,
+        no_delay: NoDelay,
     ) -> Result<JsResult<()>, sys::SystemErrno> {
         let connection = self.connection.get().as_ref();
         let connection = connection.expect("do_connect requires self.connection to be set");
@@ -731,7 +732,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             .client_socket_groups_in(cx.context())
             .bun_connect_group::<SSL>(loop_);
         // The loop never closes on a FIN. `on_end` applies `Flags::ENDS_ON_PEER_FIN`.
-        let flags: i32 = uws::LIBUS_SOCKET_ALLOW_HALF_OPEN;
+        let flags: i32 = uws::LIBUS_SOCKET_ALLOW_HALF_OPEN | no_delay.socket_flags();
         let connect = |target, flags| {
             (group.connect(ssl_ctx.map(|ctx| &**ctx), target, flags, self.clone()))
                 .map_err(|_| sys::SystemErrno::from_raw(sys::last_error() as u16))
@@ -850,14 +851,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             .is_none_or(|enabled| enabled.to_js().to_boolean());
         log!("setNoDelay({})", enabled);
 
-        if enabled && self.flags.get().contains(Flags::NO_DELAY) && !self.socket.get().is_closed() {
-            return true;
-        }
-        let set = self.socket.get().set_no_delay(enabled);
-        if set {
-            self.update_flags(|f| f.set(Flags::NO_DELAY, enabled));
-        }
-        set
+        self.socket.get().set_no_delay(enabled)
     }
 
     /// `_handle.setTypeOfService(tos)` - returns 0 on success or a negative
@@ -3430,8 +3424,6 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
-        /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
-        const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
         const CLOSED_WITH_ALL_DATA_SENT = 1 << 31;
     }
@@ -3642,6 +3634,35 @@ impl SocketMode {
     /// Returns true for any mode that acts as a TLS server (ALPN, handshake direction).
     pub(crate) fn is_server(self) -> bool {
         self == SocketMode::Server
+    }
+}
+
+/// When a socket that is dialed, adopted or accepted gets TCP_NODELAY.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoDelay {
+    /// As it opens: `Bun.connect` and `Bun.listen`.
+    OnOpen,
+    /// At `setNoDelay()`: a `net.Socket` has Nagle's algorithm until then.
+    OnRequest,
+}
+
+impl NoDelay {
+    /// For a socket of node:net and node:tls.
+    pub(crate) fn for_node_net() -> Self {
+        use bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE;
+        if BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE.get() == Some(true) {
+            Self::OnOpen
+        } else {
+            Self::OnRequest
+        }
+    }
+
+    /// The `LIBUS_SOCKET_*` option of a dial, an adoption or a listener.
+    pub(crate) fn socket_flags(self) -> i32 {
+        match self {
+            Self::OnOpen => 0,
+            Self::OnRequest => uws::LIBUS_SOCKET_LEAVE_NODELAY,
+        }
     }
 }
 

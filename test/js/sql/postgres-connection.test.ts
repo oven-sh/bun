@@ -702,7 +702,8 @@ async function cancelServer(
     raw.on("data", onClear);
   }
 
-  const listener = net.createServer(onSocket);
+  // Each reply is a segment of its own: Nagle's algorithm would hold one back until the client acknowledges the one before.
+  const listener = net.createServer({ noDelay: true }, onSocket);
   if (options.socket) listener.listen(options.socket);
   else listener.listen(0, "127.0.0.1");
   await once(listener, "listening");

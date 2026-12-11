@@ -439,6 +439,8 @@ test.concurrent.each(["http2", "http1.1"] as const)(
       res.writeHead(200).write("a");
       opened.resolve(res);
     });
+    // The fence is for bytes that left: Nagle's algorithm would hold the end of a write back until the client acknowledges the rest.
+    server.on("connection", socket => socket.setNoDelay());
     using fence = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
     await once(server.listen(0, "127.0.0.1"), "listening");
     try {

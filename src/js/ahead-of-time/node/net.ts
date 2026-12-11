@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7c389cbcd55dcc602ed1b6e500151a220a5767f2893156419fa62f22c272bbe1.
+// Written against that file with the SHA-256 64ac5947ad923e23e21fb5dc4573e4cafa6e20d39afe3dab95018a44a4658171.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2879,6 +2879,12 @@ function keepAliveDelayOf(server) {
 }
 
 Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable = false, initialDelayMsecs = 0) {
+  // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
+  const parent = this._parent;
+  if (parent) {
+    parent.setKeepAlive(enable, initialDelayMsecs);
+    return this;
+  }
   enable = Boolean(enable);
   // Bun's native _handle.setKeepAlive takes milliseconds; the ms→seconds
   // conversion for TCP_KEEPIDLE lives in the native binding. Clamp to 0 so
@@ -2902,6 +2908,12 @@ Socket.prototype.setKeepAlive = function setKeepAlive(this: $Node.Socket, enable
 };
 
 Socket.prototype.setNoDelay = function setNoDelay(this: $Node.Socket, enable = true) {
+  // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
+  const parent = this._parent;
+  if (parent) {
+    parent.setNoDelay(enable);
+    return this;
+  }
   // Backwards compatibility: assume true when `enable` is omitted
   enable = Boolean(enable === undefined ? true : enable);
 

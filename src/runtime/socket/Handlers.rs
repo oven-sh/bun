@@ -518,6 +518,11 @@ pub(crate) struct SocketConfig {
 impl SocketConfig {
     // Full teardown is handled by Drop (all owned fields impl Drop).
 
+    /// A `net.Server` or `tls.Server`: only node:net sets `$defaultTimeout` to false.
+    pub(crate) fn is_net_server(&self) -> bool {
+        !self.default_timeout
+    }
+
     pub(crate) fn socket_flags(&self) -> i32 {
         let mut flags: i32 = if self.exclusive {
             uws::LIBUS_LISTEN_EXCLUSIVE_PORT
@@ -534,6 +539,9 @@ impl SocketConfig {
         }
         if self.pause_on_connect {
             flags |= uws::LIBUS_SOCKET_OPEN_PAUSED;
+        }
+        if self.is_net_server() {
+            flags |= super::NoDelay::for_node_net().socket_flags();
         }
 
         flags

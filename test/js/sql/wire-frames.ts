@@ -17,12 +17,13 @@ import { untilRefused } from "../../_util/until-refused";
 /**
  * Start a TCP server on `host` (127.0.0.1 unless given) with an ephemeral port. A mock that has to be dialed as
  * "localhost" listens on "::": the client tries ::1 first, and somebody else may hold the same port number there.
+ * Each write of a mock is a segment of its own: Nagle's algorithm would hold one back until the client acknowledges the one before.
  */
 export async function listeningServer(
   onSocket: (socket: net.Socket) => void,
   host = "127.0.0.1",
 ): Promise<{ port: number; server: net.Server }> {
-  const server = net.createServer(onSocket);
+  const server = net.createServer({ noDelay: true }, onSocket);
   server.listen(0, host);
   await once(server, "listening");
   return { port: (server.address() as net.AddressInfo).port, server };

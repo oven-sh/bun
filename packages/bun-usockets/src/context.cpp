@@ -269,10 +269,11 @@ void us_internal_socket_group_unlink_connecting_socket(struct us_socket_group_t 
 
 /* ── Init ───────────────────────────────────────────────────────────────── */
 
-void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int allow_half_open) {
+void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *group, unsigned char kind, int options) {
     memset((char *) s + offsetof(struct us_socket_t, timeout), 0, sizeof(struct us_socket_t) - offsetof(struct us_socket_t, timeout));
     s->timeout = LIBUS_NO_TIMEOUT;
-    s->flags.allow_half_open = allow_half_open != 0;
+    s->flags.allow_half_open = (options & LIBUS_SOCKET_ALLOW_HALF_OPEN) != 0;
+    s->nodelay = !(options & LIBUS_SOCKET_LEAVE_NODELAY);
     s->kind = kind;
     s->group = group;
 }
@@ -353,7 +354,7 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
                                            unsigned char kind, struct ssl_ctx_st *ssl_ctx,
                                            int options, int socket_ext_size) {
     /* The listener itself never dispatches, so it has no kind. */
-    us_internal_socket_init(&ls->s, group, 0, options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    us_internal_socket_init(&ls->s, group, 0, options);
 
     ls->accept_group = group;
     ls->accept_kind = kind;
@@ -515,7 +516,7 @@ static struct us_socket_t *us_socket_group_connect_resolved_dns(struct us_socket
     }
 
     struct us_socket_t *socket = (struct us_socket_t *) p;
-    us_internal_socket_init(socket, group, kind, options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    us_internal_socket_init(socket, group, kind, options);
 
     /* Fast path has no us_connecting_socket_t to stash ssl_ctx on, so attach
      * the SSL state now; on_open will see s->ssl != NULL and route through the
@@ -625,7 +626,7 @@ struct us_socket_t *us_socket_group_connect_unix(struct us_socket_group_t *group
     }
 
     struct us_socket_t *connect_socket = (struct us_socket_t *) p;
-    us_internal_socket_init(connect_socket, group, kind, options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    us_internal_socket_init(connect_socket, group, kind, options);
     connect_socket->connect_returned_zero = connected;
 
     if (ssl_ctx) {
@@ -654,7 +655,7 @@ static int start_one(struct us_connecting_socket_t *c, struct addrinfo *ai) {
         if (!c->last_candidate_error) c->last_candidate_error = LIBUS_ERR;
         return 0;
     }
-    us_internal_socket_init(s, group, c->kind, c->options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    us_internal_socket_init(s, group, c->kind, c->options);
     s->timeout = c->timeout;
 
     us_internal_socket_group_link_socket(group, s);
@@ -850,7 +851,9 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
         }
     } else {
         us_poll_change(&s->p, s->group->loop, LIBUS_SOCKET_READABLE);
-        bsd_socket_nodelay(us_poll_fd(&s->p), 1);
+        if (s->nodelay) {
+            bsd_socket_nodelay(us_poll_fd(&s->p), 1);
+        }
         us_internal_poll_set_type(&s->p, POLL_TYPE_SOCKET);
         us_socket_timeout(s, 0);
 

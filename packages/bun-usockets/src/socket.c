@@ -541,12 +541,13 @@ struct us_socket_t *us_socket_from_fd(struct us_socket_group_t *group, unsigned 
     }
 
     struct us_socket_t *s = (struct us_socket_t *) p1;
-    us_internal_socket_init(s, group, kind, options & LIBUS_SOCKET_ALLOW_HALF_OPEN);
+    us_internal_socket_init(s, group, kind, options);
     s->flags.is_paused = open_paused;
     s->flags.is_ipc = ipc;
 
-    /* We always use nodelay */
-    bsd_socket_nodelay(fd, 1);
+    if (s->nodelay) {
+        bsd_socket_nodelay(fd, 1);
+    }
     apple_no_sigpipe(fd);
     bsd_set_nonblocking(fd);
     us_internal_socket_group_link_socket(group, s);
@@ -909,9 +910,12 @@ unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, int *po
 }
 
 void us_socket_nodelay(struct us_socket_t *s, int enabled) {
-    if (!us_socket_is_shut_down(s)) {
-        bsd_socket_nodelay(us_poll_fd((struct us_poll_t *) s), enabled);
+    /* Turning it off is never skipped: an adopted descriptor can have it on without the bit. */
+    if (us_socket_is_shut_down(s) || (enabled && s->nodelay)) {
+        return;
     }
+    bsd_socket_nodelay(us_poll_fd((struct us_poll_t *) s), enabled);
+    s->nodelay = enabled != 0;
 }
 
 #ifndef EBADF

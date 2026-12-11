@@ -1285,6 +1285,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     stop_dns_for_vm_teardown,
     stop_active_handles_for_vm_teardown,
     disarm_all_timers_for_vm_teardown,
+    send_last_messages_of_threads: crate::ipc_host::send_last_messages_of_threads,
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1426,6 +1427,7 @@ pub(crate) fn stop_active_handles_for_test_isolation(vm: &VirtualMachine) {
 
 /// `RuntimeHooks::stop_active_handles_for_vm_teardown`
 fn stop_active_handles_for_vm_teardown(vm: &VirtualMachine) -> SweepResult {
+    crate::ipc_host::release_for_vm_teardown(vm);
     stop_active_handles(vm, bun_jsc::StopReason::VmTeardown)
 }
 

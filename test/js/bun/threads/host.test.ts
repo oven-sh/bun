@@ -483,6 +483,26 @@ describe("Workers", () => {
     worker(`const thread = new Thread(() => { for (;;); }); parentPort.postMessage("terminate"); thread.join();`),
   );
 
+  for (const [owner, start] of [
+    ["the Worker", "listen()"],
+    ["another thread", "new Thread(listen)"],
+  ]) {
+    prints(
+      `terminate() while a thread is blocked on a socket of ${owner}`,
+      parent,
+      ["exit 1"],
+      worker(`const state = { connected: 0 };
+              function listen() {
+                const open = () => { Atomics.store(state, "connected", 1); Atomics.notify(state, "connected"); };
+                const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, data() {} } });
+                const client = "Bun.connect({ hostname: '127.0.0.1', port: " + port + ", socket: { data() {} } })";
+                new Thread(() => Bun.spawnSync([${JSON.stringify(bunExe())}, "-e", client]));
+              }
+              ${start};
+              new Thread(() => Atomics.wait(state, "connected", 0)).asyncJoin().then(() => parentPort.postMessage("terminate"));`),
+    );
+  }
+
   prints(
     "process.exit() in a thread ends only the Worker",
     parent,
@@ -555,6 +575,29 @@ describe("bun test", () => {
       exitCode: 0,
     });
   });
+
+  prints(
+    "--isolate sends a thread's last message, and does not call back in the next file",
+    `Bun.spawn([process.execPath, "test", "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"], {
+       stdio: ["ignore", "ignore", "ignore"],
+       ipc: message => console.log(message),
+       onExit: (_, code) => (process.exitCode = code),
+     });`,
+    ["a", "b"],
+    {
+      args: ["main.js"],
+      files: {
+        "a.test.js": `test("sends when its server is stopped", async () => {
+          const { promise, resolve: open } = Promise.withResolvers();
+          const close = () => new Thread(() => process.send("a", () => process.exit(7))).join();
+          const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, close, data() {} } });
+          await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+          await promise;
+        });`,
+        "b.test.js": `test("sends", done => void process.send("b", done));`,
+      },
+    },
+  );
 
   test.concurrent("an uncaught error in a thread fails the test", async () => {
     const files = {

@@ -91,7 +91,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
 /// Version 55: A block-level function in sloppy code stays a declaration instead of becoming a `let`.
-const EXPECTED_VERSION: u32 = 55;
+/// Version 56: A function declaration as the body of a label or `if` makes an ambiguous file CommonJS.
+const EXPECTED_VERSION: u32 = 56;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

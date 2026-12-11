@@ -36,6 +36,15 @@ fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
     StmtNodeList::from_bump(list)
 }
 
+/// A function declaration, behind any number of labels.
+fn is_labelled_function(stmt: &Stmt) -> bool {
+    match stmt.data {
+        StmtData::SFunction(_) => true,
+        StmtData::SLabel(label) => is_labelled_function(&label.stmt),
+        _ => false,
+    }
+}
+
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only
 // `visit_and_append_stmt` is surfaced. Full draft body preserved under  mod _draft below.
 
@@ -1416,6 +1425,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         while let StmtData::SLabel(label) = labeled.data {
             labeled = label.stmt;
         }
+        let is_function = matches!(labeled.data, StmtData::SFunction(_));
         match labeled.data {
             StmtData::SFor(_)
             | StmtData::SForIn(_)
@@ -1424,10 +1434,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             | StmtData::SDoWhile(_) => {
                 p.current_scope.label_stmt_is_loop = true;
             }
+            StmtData::SFunction(_) => p.mark_sloppy_only_syntax(),
             _ => {}
         }
 
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
+        if is_function
+            && p.keeps_labelled_function_bare()
+            && let StmtData::SBlock(block) = data.stmt.data
+            && let [function] = block.stmts.slice()
+            && is_labelled_function(function)
+        {
+            data.stmt = *function;
+        }
         p.pop_scope();
 
         stmts.push(*stmt);

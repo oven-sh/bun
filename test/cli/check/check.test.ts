@@ -5234,6 +5234,27 @@ const kind: number = Shape.kind;
       `);
     });
 
+    // 0 is falsy like `null`, `false` and `""`. Any other number is an `exports` that exposes nothing.
+    test("resolves a package whose `exports` is 0 as if it had none", async () => {
+      const manifest = (exports: string) => `{ "exports": ${exports}, "types": "./index.d.ts" }`;
+      using dir = project({
+        "node_modules/zero/package.json": manifest("0"),
+        "node_modules/zero/index.d.ts": `export declare const zero: "zero";\n`,
+        "node_modules/negative/package.json": manifest("-0.0"),
+        "node_modules/negative/index.d.ts": `export declare const negative: "negative";\n`,
+        "node_modules/one/package.json": manifest("1"),
+        "node_modules/one/index.d.ts": `export declare const one: "one";\n`,
+        "a.ts": `import { zero } from "zero";\nimport { negative } from "negative";\nimport { one } from "one";\nexport const all: never[] = [zero, negative, one];\n`,
+      });
+      const { stdout } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,21): error TS2307: Cannot find module 'one' or its corresponding type declarations.
+        a.ts(4,30): error TS2322: Type '"zero"' is not assignable to type 'never'.
+        a.ts(4,36): error TS2322: Type '"negative"' is not assignable to type 'never'.
+        a.ts(4,46): error TS2322: Type 'any' is not assignable to type 'never'."
+      `);
+    });
+
     test("loads only the @types packages listed in `types`", async () => {
       using dir = project({
         "tsconfig.json": JSON.stringify({

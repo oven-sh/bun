@@ -1121,12 +1121,12 @@ impl<'p, 's> Checker<'p, 's> {
                 .iter()
                 .all(|&p| self.is_string_index_signature_only(p));
         }
-        if !self.is_object_type(ty) || self.is_generic_mapped_type(ty) {
-            return false;
-        }
-        // FOR SPEED: a tuple has a `length`. A deferred tuple takes the slow path because
-        // requesting its members resolves its elements.
-        if self.is_tuple(ty) && self.types().deferred(ty).is_none() {
+        // A class, an interface or a reference to one (`ObjectFlagsClassOrInterface | ObjectFlagsReference`) never is,
+        // and its members aren't resolved to find out.
+        if !self.is_object_type(ty)
+            || matches!(self.data(ty), TypeData::Ref { .. } | TypeData::Tuple { .. })
+            || self.is_generic_mapped_type(ty)
+        {
             return false;
         }
         self.members(ty).is_some_and(|m| {

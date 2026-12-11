@@ -957,6 +957,8 @@ pub struct Options {
     pub content_mappers: Vec<crate::content_mapper::Mapper>,
     /// `ContentMapperExtensionRewrites`
     pub content_mapper_extension_rewrites: Vec<crate::content_mapper::ExtensionRewrite>,
+    /// `ContentMapperFileMatcher`: which of `content_mappers` reads a file.
+    pub content_mapper_file_matcher: crate::content_mapper::FileMatcher,
     /// The compiler options as content mappers get them. `None` without content mappers.
     pub compiler_options_for_content_mappers: Option<Json>,
 }
@@ -2472,6 +2474,22 @@ pub fn output_declaration_file_name(
             let mut path = join(output_dir, &relative);
             path.extend_from_slice(extension);
             Some(path)
+        }
+    }
+}
+
+/// `GetDeclarationEmitExtensionForPath`
+pub(crate) fn get_declaration_emit_extension_for_path(path: &[u8]) -> Vec<u8> {
+    match known_extension(path) {
+        b".mjs" | b".mts" | b".d.mts" => b".d.mts".to_vec(),
+        b".cjs" | b".cts" | b".d.cts" => b".d.cts".to_vec(),
+        b".ts" | b".d.ts" | b".tsx" | b".js" | b".jsx" => b".d.ts".to_vec(),
+        _ => {
+            let base = get_base_file_name(path);
+            match strings::last_index_of_char(base, b'.') {
+                Some(at) => [&b".d"[..], &base[at..], b".ts"].concat(),
+                None => b".d.ts".to_vec(),
+            }
         }
     }
 }
@@ -4088,15 +4106,28 @@ impl<'h> Resolver<'h> {
                         look.outcome.using_extra_extension.set(true);
                         return Some(found);
                     }
-                    return if look.declarations {
-                        let declaration = [b".d", original_extension, b".ts"].concat();
+                    let file_name = [stem, original_extension].concat();
+                    if !look.declarations || is_declaration_file_name(&file_name) {
+                        return None;
+                    }
+                    // Mappers with overlapping extensions name a declaration file by any of them: `b.part.toml` is
+                    // declared by `b.d.part.toml.ts` or by `b.part.d.toml.ts`.
+                    let mut extension = original_extension;
+                    while !extension.is_empty() {
+                        let stem = &file_name[..file_name.len() - extension.len()];
+                        let declaration = [b".d", extension, b".ts"].concat();
                         let found =
-                            self.try_file(&[stem, &declaration[..]].concat(), &declaration, look)?;
-                        look.outcome.arbitrary_extension.set(true);
-                        Some(found)
-                    } else {
-                        None
-                    };
+                            self.try_file(&[stem, &declaration[..]].concat(), &declaration, look);
+                        if found.is_some() {
+                            look.outcome.arbitrary_extension.set(true);
+                            return found;
+                        }
+                        let extra =
+                            crate::content_mapper::extensions_of(&self.options.content_mappers);
+                        extension =
+                            crate::content_mapper::longest_extension(&extension[1..], extra, true);
+                    }
+                    return None;
                 }
             };
         let typed = if look.typescript {

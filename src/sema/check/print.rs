@@ -6,6 +6,7 @@
 
 use super::enclosing_declaration::Enclosing;
 use super::errors_declaration_emit::{EndOfChain, Meaning};
+use super::explain::NOWHERE;
 use crate::util::SharedSort;
 
 use super::*;
@@ -2894,8 +2895,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if self.tracker.is_none() && !self.is_transformer {
             return None;
         }
-        let options = &self.c.files().options;
-        options.rewritten_module_specifier(specifier)
+        let files = self.c.files();
+        // `enclosingFile`
+        let enclosing = self.enclosing_declaration.filter(|it| it.file != NOWHERE.0);
+        let importing_file = enclosing.map(|it| files.module(it.file).file_name());
+        (files.options).rewritten_module_specifier(importing_file, specifier)
     }
 
     /// `getSpecifierForModuleSymbol`, and `importModeOverride` of `symbolToTypeNode`.

@@ -1803,6 +1803,7 @@ fn run_one(
             .options
             .content_mapper_extension_rewrites
             .clone(),
+        content_mapper_file_matcher: project.options.content_mapper_file_matcher.clone(),
         ..Default::default()
     };
     // For each declaration file: its source's index in the program, whether `getOutputPath` finds
@@ -1837,11 +1838,16 @@ fn run_one(
             None => path.to_vec(),
         };
         let looked_up = match files.module(file).content_mapped {
-            Some(_) => Some(bun_sema::program::change_to_declaration_extension(
-                files.options,
-                looked_up,
-                files.is_case_sensitive,
-            )),
+            // The name comes from the source's path, which is the one that a mapper's `include` matches.
+            Some(_) => {
+                let declaration_path = bun_sema::program::change_to_declaration_extension(
+                    files.options,
+                    path.to_vec(),
+                    files.is_case_sensitive,
+                );
+                let name = strings::after_last_char(&declaration_path, b'/');
+                Some(join(parent_directory(&looked_up), name))
+            }
             None => bun_sema::resolve::output_declaration_file_name(&looked_up, None),
         };
         // Ordered like the program's files.

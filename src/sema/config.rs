@@ -4,7 +4,7 @@
 //! A port of `internal/tsoptions/tsconfigparsing.go` and `internal/vfs/vfsmatch/vfsmatch.go`.
 
 use crate::config_options::{Declaration, In, converted, is_enum, is_file_path, is_list};
-use crate::content_mapper::{self, ExtensionRewrite, Mapper};
+use crate::content_mapper::{self, Mapper};
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
     Host, Options, ancestors, basename, combine_paths, contains_path, displayed_path,
@@ -224,6 +224,7 @@ impl Project {
             base,
             extension_groups: supported_extensions(&self.options),
             extra_extensions: extra_extensions.map(<[u8]>::to_vec).collect(),
+            mapper_files: self.options.content_mapper_file_matcher.clone(),
             case_sensitive,
         }
     }
@@ -272,6 +273,8 @@ pub struct Roots {
     /// `supported_extensions`, `extra_supported_extensions`
     extension_groups: &'static [&'static [&'static [u8]]],
     extra_extensions: Vec<Vec<u8>>,
+    /// `Options::content_mapper_file_matcher`
+    mapper_files: content_mapper::FileMatcher,
     case_sensitive: bool,
 }
 
@@ -293,6 +296,9 @@ impl Roots {
     /// called for sibling files with the same name and another extension, because `a.ts` replaces `a.js`.
     pub fn has(&self, file: &SplitFilePath, is_file: &dyn Fn(&[u8]) -> bool) -> bool {
         let path = file.path;
+        if self.mapper_files.is_unclaimed(path) {
+            return false;
+        }
         let is_literal = |path: &[u8]| {
             (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitive))
         };
@@ -920,6 +926,17 @@ impl PendingConfig {
         if extended.content_mappers.is_specified {
             inherited.content_mappers = extended.content_mappers;
             inherited.content_mappers_config_file = extended.content_mappers_config_file;
+            // The specs of a mapper's `include` are relative to the file that writes them, like those of `include`.
+            for mapper in inherited.content_mappers.items.iter_mut().flatten() {
+                let Json::Object(properties) = mapper else {
+                    continue;
+                };
+                for (name, value) in properties {
+                    if let (b"include", Json::Array(specs)) = (&name[..], value) {
+                        *specs = rebase(std::mem::take(specs));
+                    }
+                }
+            }
         }
     }
 
@@ -1006,6 +1023,22 @@ fn invalid_dot_dot_after_recursive_wildcard(s: &[u8]) -> bool {
     last_dot.is_some_and(|dot| dot > wildcard)
 }
 
+/// `specToDiagnostic`: the code of the error in `spec`, which is relative to `base`.
+fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u8]) -> Option<u32> {
+    // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
+    let path = join(base, spec);
+    let path = displayed_path(&path);
+    if path.starts_with(b"//") && is_refused_network_path(&path, &displayed_path(base)) {
+        Some(5116)
+    } else if disallows_trailing_recursion && invalid_trailing_recursion(spec) {
+        Some(5010)
+    } else if invalid_dot_dot_after_recursive_wildcard(spec) {
+        Some(5065)
+    } else {
+        None
+    }
+}
+
 /// `validateSpecs`
 fn validate_specs(
     specs: Vec<Vec<u8>>,
@@ -1016,19 +1049,7 @@ fn validate_specs(
     specs
         .into_iter()
         .filter(|spec| {
-            // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
-            let path = join(base, spec);
-            let path = displayed_path(&path);
-            let code = if path.starts_with(b"//")
-                && is_refused_network_path(&path, &displayed_path(base))
-            {
-                5116
-            // `disallowTrailingRecursion`
-            } else if key == b"include" && invalid_trailing_recursion(spec) {
-                5010
-            } else if invalid_dot_dot_after_recursive_wildcard(spec) {
-                5065
-            } else {
+            let Some(code) = spec_to_diagnostic(spec, key == b"include", base) else {
                 return true;
             };
             problems.push(Problem::new(
@@ -1254,17 +1275,25 @@ fn project_from_raw(
         session,
         &raw.content_mappers,
         &options,
-        &containing_file,
+        (&containing_file, base),
         &mut problems,
     );
-    let about_mappers = ConfigError::from_problems(host, session, config_path, &problems);
+    // `contentMapperSourceFile`: the errors are in the file that writes the mappers.
+    let source_file = match &raw.content_mappers_config_file[..] {
+        b"" => config_path,
+        declaring => declaring,
+    };
+    let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
     errors.extend(about_mappers.into_iter().map(|error| ConfigError {
         is_about_options: false,
         ..error
     }));
     if !options.content_mappers.is_empty() {
+        let (mappers, is_case_sensitive) = (&options.content_mappers, host.is_case_sensitive());
         options.content_mapper_extension_rewrites =
-            content_mapper::extension_rewrites(&options.content_mappers, host.is_case_sensitive());
+            content_mapper::extension_rewrites(mappers, is_case_sensitive);
+        options.content_mapper_file_matcher =
+            content_mapper::FileMatcher::new(mappers, base, is_case_sensitive);
         options.compiler_options_for_content_mappers =
             Some(marshal_compiler_options(&compiler, config_path));
     }
@@ -1322,7 +1351,8 @@ fn project_from_raw(
     }
 }
 
-/// `parseContentMapper`. Returns `None` if `value` isn't an object or has an error.
+/// `parseContentMapper`. Returns `None` if `value` isn't an object or has an error. A mapper without `extensions` gets
+/// those of its package.
 fn parse_content_mapper(value: &Json, index: usize, problems: &mut Vec<Problem>) -> Option<Mapper> {
     value.as_object()?;
     let reported = problems.len();
@@ -1336,14 +1366,21 @@ fn parse_content_mapper(value: &Json, index: usize, problems: &mut Vec<Problem>)
         _ => requires(b"contentMapper.package", b"string"),
     }
     // `parseStringArrayStrict`
-    let extensions = value.get(b"extensions").and_then(Json::as_array);
-    let extensions = extensions.and_then(|list| {
-        let strings = list.iter().map(|it| it.as_str().map(<[u8]>::to_vec));
-        strings.collect::<Option<Vec<_>>>()
-    });
-    match extensions {
-        Some(extensions) => mapper.extensions = extensions,
-        None => requires(b"contentMapper.extensions", b"string[]"),
+    let strings = |list: &Json| -> Option<Vec<Vec<u8>>> {
+        let strings = list.as_array()?.iter();
+        strings.map(|it| it.as_str().map(<[u8]>::to_vec)).collect()
+    };
+    if let Some(extensions) = value.get(b"extensions") {
+        match strings(extensions) {
+            Some(extensions) => mapper.extensions = extensions,
+            None => requires(b"contentMapper.extensions", b"string[]"),
+        }
+    }
+    if let Some(include) = value.get(b"include") {
+        match strings(include) {
+            Some(include) => mapper.include = Some(include),
+            None => requires(b"contentMapper.include", b"string[]"),
+        }
     }
     if let Some(outputs) = (value.get(b"outputExtensions")).filter(|it| **it != Json::Null) {
         match string_map(outputs) {
@@ -1360,41 +1397,91 @@ fn parse_content_mapper(value: &Json, index: usize, problems: &mut Vec<Problem>)
 }
 
 /// `parseStringStringMapStrict`. The result is sorted by source extension.
-fn string_map(value: &Json) -> Option<Vec<ExtensionRewrite>> {
-    let entries = value.as_object()?.iter().map(|(source, target)| {
-        Some(ExtensionRewrite {
-            source: source.clone(),
-            target: target.as_str()?.to_vec(),
-        })
-    });
-    let mut entries: Vec<ExtensionRewrite> = entries.collect::<Option<_>>()?;
+fn string_map(value: &Json) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let entries = value.as_object()?.iter();
+    let entries = entries.map(|(source, target)| Some((source.clone(), target.as_str()?.to_vec())));
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = entries.collect::<Option<_>>()?;
     // If a name is repeated, the last value counts.
     entries.reverse();
-    entries.shared_sort_by_as_go(|a, b| a.source.cmp(&b.source));
-    entries.dedup_by(|next, first| next.source == first.source);
+    entries.shared_sort_by_as_go(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|next, first| next.0 == first.0);
     Some(entries)
 }
 
 /// The part of `parseJsonConfigFileContentWorker` about `contentMappers`. Returns the mappers that are in use. Their
-/// packages are looked up from `containing_file`, and only their `package.json` is read.
+/// packages are looked up from `containing_file`, the file that writes the list, and only their `package.json` is read.
+/// The specs of an `include` are relative to `base`.
 fn content_mappers(
     host: &dyn Host,
     session: &Session,
     list: &List,
     options: &Options,
-    containing_file: &[u8],
+    (containing_file, base): (&[u8], &[u8]),
     problems: &mut Vec<Problem>,
 ) -> Vec<Mapper> {
     let is_case_sensitive = host.is_case_sensitive();
+    // Without permission to run the mappers, no package is looked up.
+    let runs_external_code = host.content_mapper_processes().is_some();
+    // `rawMapper.Has`
+    let writes = |index: usize, property: &[u8]| {
+        let element = list.items.iter().flatten().nth(index);
+        element.is_some_and(|element| element.get(property).is_some())
+    };
     // Each mapper with its index in the list.
     let mut mappers: Vec<(usize, Mapper)> = Vec::new();
     for (index, element) in list.items.iter().flatten().enumerate() {
-        mappers.extend(parse_content_mapper(element, index, problems).map(|it| (index, it)));
+        let Some(mut mapper) = parse_content_mapper(element, index, problems) else {
+            continue;
+        };
+        let at_package = ConfigLocation::ContentMapper(index, b"package");
+        if runs_external_code {
+            let package = &mapper.package;
+            match resolve_content_mapper_manifest(host, session, containing_file, package) {
+                // The mapper stays without a name, and isn't used.
+                Err(mut problem) => {
+                    problem.at = at_package;
+                    problems.push(*problem);
+                }
+                Ok(manifest) => {
+                    if !writes(index, b"extensions") {
+                        let Some(extensions) = manifest.default_extensions else {
+                            problems.push(Problem::new(18141, &[package], at_package));
+                            continue;
+                        };
+                        mapper.extensions = extensions;
+                    }
+                    // `null` has no mappings, and it turns the package's off.
+                    if !writes(index, b"outputExtensions") {
+                        mapper.output_extensions = manifest.default_output_extensions;
+                    }
+                    mapper.name = manifest.name;
+                    mapper.version = manifest.version;
+                    mapper.exec = manifest.exec;
+                    mapper.dynamic_config = manifest.dynamic_config;
+                    mapper.package_directory = manifest.package_directory;
+                }
+            }
+        }
+        // A spec with an error stays in the list.
+        for spec in mapper.include.iter_mut().flatten() {
+            if let Some(code) = spec_to_diagnostic(spec, true, base) {
+                let at = ConfigLocation::ContentMapper(index, b"include");
+                problems.push(Problem::new(code, &[spec], at));
+            }
+            if let Some(substituted) = substitute_if_template(spec, base) {
+                *spec = substituted;
+            }
+        }
+        mappers.push((index, mapper));
     }
     let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    // The extensions of the mappers without an `include`. Two of those can't register the same one.
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     for (index, mapper) in &mut mappers {
         let index = *index;
+        let (has_own_extensions, has_include) =
+            (writes(index, b"extensions"), mapper.include.is_some());
+        let mut seen_by_mapper: FxHashSet<Vec<u8>> = FxHashSet::default();
         mapper.extensions.retain(|extension| {
             let code = if !extension.starts_with(b".") {
                 18065
@@ -1402,12 +1489,24 @@ fn content_mappers(
                 18123
             } else if content_mapper::has_reserved_source_extension(extension) {
                 18066
-            } else if !seen.insert(canonical(extension)) {
-                18067
             } else {
-                return true;
+                let canonical_extension = canonical(extension);
+                let is_repeated = seen_by_mapper.contains(&canonical_extension)
+                    || !has_include && seen.contains(&canonical_extension);
+                if !is_repeated {
+                    if !has_include {
+                        seen.insert(canonical_extension.clone());
+                    }
+                    seen_by_mapper.insert(canonical_extension);
+                    return true;
+                }
+                18067
             };
-            let at = ConfigLocation::ContentMapperExtension(index, extension.clone());
+            // An extension that comes from the package has no place of its own in the file.
+            let at = match has_own_extensions {
+                true => ConfigLocation::ContentMapperExtension(index, extension.clone()),
+                false => ConfigLocation::ContentMapper(index, b"package"),
+            };
             problems.push(Problem::new(code, &[extension], at));
             false
         });
@@ -1415,7 +1514,8 @@ fn content_mappers(
             let at = ConfigLocation::ContentMapper(index, b"outputExtensions");
             problems.push(Problem::new(code, &[extension], at));
         };
-        for ExtensionRewrite { source, target } in &mapper.output_extensions {
+        let has_own_outputs = writes(index, b"outputExtensions");
+        for (source, target) in &mapper.output_extensions {
             for extension in [source, target] {
                 if content_mapper::contains_path_separator(extension) {
                     report(18123, extension);
@@ -1424,7 +1524,7 @@ fn content_mappers(
                 }
             }
             let mut registered = mapper.extensions.iter();
-            if !registered.any(|it| canonical(it) == canonical(source)) {
+            if has_own_outputs && !registered.any(|it| canonical(it) == canonical(source)) {
                 report(18119, source);
             }
         }
@@ -1433,56 +1533,114 @@ fn content_mappers(
         return Vec::new();
     }
     // Without permission to run them, their extensions aren't registered and their files are unknown files.
-    if host.content_mapper_processes().is_none() {
+    if !runs_external_code {
         problems.push(Problem::new(18068, &[], ConfigLocation::ContentMappersKey));
         return Vec::new();
     }
-    let mut resolved = Vec::new();
-    for (index, mut mapper) in mappers {
-        // `null` has no mappings, and it turns the package's off.
-        let has_own_outputs = (list.items.iter().flatten().nth(index))
-            .is_some_and(|element| element.get(b"outputExtensions").is_some());
-        if let Err(mut problem) = resolve_content_mapper_manifest(
-            host,
-            session,
-            containing_file,
-            &mut mapper,
-            has_own_outputs,
-        ) {
-            problem.at = ConfigLocation::ContentMapper(index, b"package");
-            problems.push(*problem);
-            continue;
-        }
+    mappers.retain(|(_, mapper)| !mapper.name.is_empty());
+    for (index, mapper) in &mappers {
         for source in &mapper.extensions {
-            let target = content_mapper::output_extension(&mapper, source, is_case_sensitive);
+            let target = content_mapper::output_extension(mapper, source, is_case_sensitive);
             let is_identity = |target: &[u8]| {
                 target == &source[..] || !is_case_sensitive && target.eq_ignore_ascii_case(source)
             };
             if let Some(target) = target.filter(|target| !is_identity(target))
                 && !options.rewrite_relative_import_extensions
             {
-                let at = ConfigLocation::ContentMapper(index, b"");
+                let at = ConfigLocation::ContentMapper(*index, b"");
                 problems.push(Problem::new(18120, &[source, target], at));
             }
         }
-        resolved.push(mapper);
     }
-    resolved
+    // Each extension of each mapper, with what its files are built into.
+    struct ExtensionOutput {
+        /// An index into `mappers`.
+        mapper: usize,
+        extension: Vec<u8>,
+        /// The extension itself if nothing maps it.
+        output: Vec<u8>,
+        is_mapped: bool,
+    }
+    let mut extension_outputs: Vec<ExtensionOutput> = Vec::new();
+    for (at, (_, mapper)) in mappers.iter().enumerate() {
+        for extension in &mapper.extensions {
+            let output = content_mapper::output_extension(mapper, extension, is_case_sensitive);
+            extension_outputs.push(ExtensionOutput {
+                mapper: at,
+                extension: canonical(extension),
+                output: canonical(output.unwrap_or(extension)),
+                is_mapped: output.is_some(),
+            });
+        }
+    }
+    let related_at = |at: ConfigLocation, code: u32| {
+        let text = host.read(containing_file)?;
+        let file = TsConfigSourceFile::parse(host, session, text)?;
+        let (start, end) = Problem::new(code, &[], at).span_in(&file)?;
+        Some((crate::program::IN_CONFIGURATION, start, end, code))
+    };
+    for (at, extension) in extension_outputs.iter().enumerate() {
+        for other in &extension_outputs[at + 1..] {
+            if extension.mapper == other.mapper {
+                continue;
+            }
+            let (longer, shorter) = match extension.extension.len() < other.extension.len() {
+                true => (other, extension),
+                false => (extension, other),
+            };
+            let has_include = |it: &ExtensionOutput| mappers[it.mapper].1.include.is_some();
+            let Some(stem) = longer.extension.strip_suffix(&shorter.extension[..]) else {
+                continue;
+            };
+            if !has_include(longer) && !has_include(shorter) {
+                continue;
+            }
+            // What rewrites a specifier can't tell which mapper reads the file, so both must give the file the same
+            // name: `.part.vue` to `.js` and `.vue` to `.js` take different ends off it.
+            if longer.output == [stem, &shorter.output[..]].concat() {
+                continue;
+            }
+            let (index, mapper) = &mappers[extension.mapper];
+            let (code, related_code) = match extension.is_mapped {
+                true if !writes(*index, b"outputExtensions") => (18127, 18131),
+                true => (18127, 18130),
+                false => (18128, 18130),
+            };
+            let args: [&[u8]; 2] = [&mapper.package, &extension.extension];
+            let at = ConfigLocation::ContentMapper(mappers[other.mapper].0, b"");
+            let mut problem = Problem::new(code, &args, at);
+            let related = ConfigLocation::ContentMapper(*index, b"");
+            problem.related.extend(related_at(related, related_code));
+            problems.push(problem);
+        }
+    }
+    mappers.into_iter().map(|(_, mapper)| mapper).collect()
 }
 
-/// `resolveContentMapperManifest`: fills in what the `package.json` of `mapper.package` says about the mapper.
-/// `has_own_outputs`: the configuration file sets `outputExtensions`, so the package's defaults don't apply.
+/// `contentmapper.Manifest`: what the `package.json` of a mapper's package says about the mapper.
+struct Manifest {
+    name: Vec<u8>,
+    version: Vec<u8>,
+    exec: Vec<Vec<u8>>,
+    dynamic_config: bool,
+    /// `DefaultOutputExtensions`, sorted by source extension.
+    default_output_extensions: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `DefaultExtensions`. `None`: the package doesn't say.
+    default_extensions: Option<Vec<Vec<u8>>>,
+    /// The package's real directory.
+    package_directory: Vec<u8>,
+}
+
+/// `resolveContentMapperManifest`: finds the package `package` from `containing_file` and reads its `package.json`.
 fn resolve_content_mapper_manifest(
     host: &dyn Host,
     session: &Session,
     containing_file: &[u8],
-    mapper: &mut Mapper,
-    has_own_outputs: bool,
-) -> Result<(), Box<Problem>> {
-    let package = mapper.package.clone();
-    let error = |code: u32| Box::new(Problem::new(code, &[&package], ConfigLocation::Nowhere));
+    package: &[u8],
+) -> Result<Manifest, Box<Problem>> {
+    let error = |code: u32| Box::new(Problem::new(code, &[package], ConfigLocation::Nowhere));
     let directory =
-        crate::resolve::resolve_package_directory(host, session, &package, containing_file);
+        crate::resolve::resolve_package_directory(host, session, package, containing_file);
     let directory = directory.ok_or_else(|| error(18075))?;
     let contents = host.read(&join(&directory, b"package.json"));
     let contents = contents.ok_or_else(|| error(18075))?;
@@ -1505,11 +1663,27 @@ fn resolve_content_mapper_manifest(
     });
     let exec = exec.filter(|it| !it.is_empty());
     let exec = exec.ok_or_else(|| error(18079))?;
+    // `Expected[[]string]`: `null` is a value of the wrong type, and a `null` in the list is `""`.
+    let default_extensions = match manifest.get(b"extensions") {
+        Some(extensions) => {
+            let strings = extensions.as_array().and_then(|list| {
+                let strings = list.iter().map(|it| match it {
+                    Json::Null => Some(Vec::new()),
+                    it => it.as_str().map(<[u8]>::to_vec),
+                });
+                strings.collect::<Option<Vec<_>>>()
+            });
+            let args: [&[u8]; 2] = [b"typescript.contentMapper.extensions", b"string[]"];
+            let requires = || Box::new(Problem::new(5024, &args, ConfigLocation::Nowhere));
+            Some(strings.ok_or_else(requires)?)
+        }
+        None => None,
+    };
     let outputs = match manifest.get(b"outputExtensions") {
         Some(outputs) => string_map(outputs).ok_or_else(|| error(18122))?,
         None => Vec::new(),
     };
-    for ExtensionRewrite { source, target } in &outputs {
+    for (source, target) in &outputs {
         let mut both = [source, target].into_iter();
         if let Some(extension) = both.find(|it| content_mapper::contains_path_separator(it)) {
             let problem = Problem::new(18123, &[extension], ConfigLocation::Nowhere);
@@ -1518,7 +1692,7 @@ fn resolve_content_mapper_manifest(
         if !content_mapper::is_valid_extension(source)
             || !content_mapper::is_valid_extension(target)
         {
-            let args: [&[u8]; 3] = [&package, source, target];
+            let args: [&[u8]; 3] = [package, source, target];
             return Err(Box::new(Problem::new(
                 18121,
                 &args,
@@ -1526,15 +1700,15 @@ fn resolve_content_mapper_manifest(
             )));
         }
     }
-    mapper.name = text(b"name").to_vec();
-    mapper.version = text(b"version").to_vec();
-    mapper.exec = exec;
-    mapper.dynamic_config = manifest.get(b"dynamicConfig").and_then(Json::as_bool) == Some(true);
-    mapper.package_directory = directory;
-    if !has_own_outputs {
-        mapper.output_extensions = outputs;
-    }
-    Ok(())
+    Ok(Manifest {
+        name: text(b"name").to_vec(),
+        version: text(b"version").to_vec(),
+        exec,
+        dynamic_config: manifest.get(b"dynamicConfig").and_then(Json::as_bool) == Some(true),
+        default_output_extensions: outputs,
+        default_extensions,
+        package_directory: directory,
+    })
 }
 
 /// `json.Marshal(CompilerOptions)`: `compiler` with each enum as its number, each library as its file name, and paths as
@@ -1710,8 +1884,13 @@ fn file_names_from_specs_noting(
     let mut wildcard_files: Vec<Option<Vec<u8>>> = Vec::new();
     let mut wildcard_indices = crate::util::FxHashMap::<Vec<u8>, usize>::default();
     let mut wildcard_json_files = OrderedFiles::default();
+    // A file with a content mapper's extension that no mapper reads isn't a file of the project.
+    let mapper_files = &options.content_mapper_file_matcher;
     for name in literal {
         let file = join(base, name);
+        if mapper_files.is_unclaimed(&file) {
+            continue;
+        }
         literal_files.insert(key(&file), file);
     }
     if !include.is_empty() {
@@ -1730,6 +1909,9 @@ fn file_names_from_specs_noting(
             case_sensitive,
             on_match,
         ) {
+            if mapper_files.is_unclaimed(&file) {
+                continue;
+            }
             if file.ends_with(b".json") {
                 let patterns = json_only.get_or_insert_with(|| {
                     include
@@ -1804,8 +1986,12 @@ enum Usage {
     Files,
     Directories,
     Exclude,
+    /// `UsageContentMapperInclude`: an include pattern that also matches hidden files and what's in `node_modules` and
+    /// the like, which the search for a project's files leaves out.
+    ContentMapperInclude,
 }
 
+#[derive(Clone, Debug)]
 enum Segment {
     Literal(Vec<u8>),
     /// `*`: any characters except `/`.
@@ -1814,6 +2000,7 @@ enum Segment {
     Question,
 }
 
+#[derive(Clone, Debug)]
 enum Component {
     Literal(Vec<u8>),
     /// Contains `*` or `?`. In an include pattern it doesn't match `node_modules` and the like.
@@ -1822,11 +2009,42 @@ enum Component {
     DoubleAsterisk,
 }
 
+#[derive(Clone, Debug)]
 struct GlobPattern {
     components: Vec<Component>,
     is_exclude: bool,
     case_sensitive: bool,
     exclude_min_js: bool,
+    /// `matchAllNames`: see `Usage::ContentMapperInclude`.
+    match_all_names: bool,
+}
+
+/// `vfsmatch.SpecMatcher` for the `include` of a content mapper.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecMatcher {
+    patterns: Vec<GlobPattern>,
+}
+
+impl SpecMatcher {
+    /// `NewSpecMatcher(specs, base, UsageContentMapperInclude, ..)`. Returns `None` if no spec can match a file.
+    pub(crate) fn of_include(
+        specs: &[Vec<u8>],
+        base: &[u8],
+        case_sensitive: bool,
+    ) -> Option<SpecMatcher> {
+        let compile =
+            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitive);
+        let patterns: Vec<GlobPattern> = specs.iter().filter_map(|spec| compile(spec)).collect();
+        (!patterns.is_empty()).then_some(SpecMatcher { patterns })
+    }
+
+    /// `MatchFileName`
+    pub(crate) fn matches_file_name(&self, path: &[u8]) -> bool {
+        let path = typescript_path(path);
+        self.patterns
+            .iter()
+            .any(|pattern| pattern.matches_path(path))
+    }
 }
 
 /// `IsImplicitGlob`: `foo` is treated as `foo/**/*` if it has no extension and no wildcard.
@@ -1912,7 +2130,15 @@ impl GlobPattern {
             is_exclude: usage == Usage::Exclude,
             case_sensitive,
             exclude_min_js: usage == Usage::Files,
+            match_all_names: usage == Usage::ContentMapperInclude,
         })
+    }
+
+    /// True for an include pattern of a project's files: a wildcard of it matches no hidden name, and no
+    /// `node_modules` or the like.
+    #[inline]
+    fn skips_special_names(&self) -> bool {
+        !self.is_exclude && !self.match_all_names
     }
 
     fn matches_path(&self, path: &[u8]) -> bool {
@@ -1956,7 +2182,8 @@ impl GlobPattern {
                     Component::DoubleAsterisk if next.last().is_some_and(|&last| from <= last) => {}
                     Component::DoubleAsterisk => {
                         let is_traversable = |part: &[u8]| {
-                            self.is_exclude || !is_hidden(part) && !is_package_folder(part)
+                            !self.skips_special_names()
+                                || !is_hidden(part) && !is_package_folder(part)
                         };
                         let mut to = from;
                         next.push(to);
@@ -1971,7 +2198,7 @@ impl GlobPattern {
                         }
                     }
                     Component::Wildcard(segments) => {
-                        if (self.is_exclude || !is_package_folder(part))
+                        if (!self.skips_special_names() || !is_package_folder(part))
                             && self.match_wildcard(segments, part)
                         {
                             next.push(from + 1);
@@ -2032,7 +2259,8 @@ impl GlobPattern {
                     Component::DoubleAsterisk if next.last().is_some_and(|&last| from <= last) => {}
                     Component::DoubleAsterisk => {
                         let is_traversable = |part: &[u8]| {
-                            self.is_exclude || !is_hidden(part) && !is_package_folder(part)
+                            !self.skips_special_names()
+                                || !is_hidden(part) && !is_package_folder(part)
                         };
                         let mut to = from;
                         next.push(to);
@@ -2047,7 +2275,7 @@ impl GlobPattern {
                         }
                     }
                     Component::Wildcard(segments) => {
-                        if (self.is_exclude || !is_package_folder(part))
+                        if (!self.skips_special_names() || !is_package_folder(part))
                             && self.match_wildcard(segments, part)
                         {
                             next.push(from + 1);
@@ -2080,7 +2308,7 @@ impl GlobPattern {
     /// `matchWildcard`
     fn match_wildcard(&self, segments: &[Segment], s: &[u8]) -> bool {
         // In an include pattern, a leading wildcard doesn't match a hidden file.
-        if !self.is_exclude
+        if self.skips_special_names()
             && is_hidden(s)
             && matches!(segments.first(), Some(Segment::Star | Segment::Question))
         {

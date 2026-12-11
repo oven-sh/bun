@@ -8,10 +8,11 @@
 //! check asked for it. Every response is untrusted: each offset is checked against the text it points into before it's
 //! used, and no allocation is sized from a number in a response.
 
+use crate::config::SpecMatcher;
 use crate::json::Json;
 use crate::resolve::{
     displayed_path, equate_string_case_insensitive, file_extension_is, is_declaration_file_name,
-    is_rooted_disk_path, path_is_relative,
+    is_rooted_disk_path, join, parent_directory, path_is_relative, to_path,
 };
 use crate::util::SharedSort;
 use crate::verify::{ConfigLocation, Problem};
@@ -29,8 +30,12 @@ pub struct Mapper {
     pub package: Vec<u8>,
     /// `Definition.Extensions`, each with its `.`.
     pub extensions: Vec<Vec<u8>>,
-    /// `Definition.OutputExtensions`, sorted by source extension.
-    pub output_extensions: Vec<ExtensionRewrite>,
+    /// `Definition.Include`: the mapper only reads the files that one of these specs matches. `None`: the entry has no
+    /// `include`, and the mapper reads every file with one of its extensions that no other mapper's `include` matches.
+    pub include: Option<Vec<Vec<u8>>>,
+    /// `Definition.OutputExtensions`: each source extension with the extension of the file it's built into, sorted by
+    /// source extension.
+    pub output_extensions: Vec<(Vec<u8>, Vec<u8>)>,
     /// `Definition.Options`
     pub options: Option<Json>,
     /// `Manifest.Name` and `Manifest.Version`
@@ -78,23 +83,21 @@ pub(crate) fn has_reserved_source_extension(extension: &[u8]) -> bool {
     })
 }
 
-/// `GetLongestExtensionFromPath`
-fn longest_extension<'e>(
-    path: &[u8],
-    extensions: impl Iterator<Item = &'e [u8]>,
+/// `GetLongestExtensionFromPath`: returns the end of `path` that is the longest of `extensions` it ends with, as `path`
+/// spells it. Empty if it ends with none of them.
+pub(crate) fn longest_extension<'p, 'e>(
+    path: &'p [u8],
+    extensions: impl IntoIterator<Item = &'e [u8]>,
     is_case_sensitive: bool,
-) -> &'e [u8] {
+) -> &'p [u8] {
+    let path = strings::without_trailing_slash(path);
     let mut longest: &[u8] = b"";
     for extension in extensions {
-        if extension.len() > longest.len()
-            && path.len() >= extension.len()
-            && equal(
-                &path[path.len() - extension.len()..],
-                extension,
-                is_case_sensitive,
-            )
-        {
-            longest = extension;
+        if extension.len() > longest.len() && path.len() >= extension.len() {
+            let end = &path[path.len() - extension.len()..];
+            if equal(end, extension, is_case_sensitive) {
+                longest = end;
+            }
         }
     }
     longest
@@ -104,28 +107,101 @@ fn equal(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
     a == b || !is_case_sensitive && equate_string_case_insensitive(a, b)
 }
 
-/// `ContentMapperExtensions`
+/// `ContentMapperExtensions`: the extensions of all the mappers, each once.
 pub fn extensions_of(mappers: &[Mapper]) -> impl Iterator<Item = &[u8]> {
-    let extensions = mappers.iter().flat_map(|mapper| &mapper.extensions);
-    extensions.map(|extension| &extension[..])
+    let all = move || mappers.iter().flat_map(|mapper| &mapper.extensions);
+    let first_of_each =
+        (all().enumerate()).filter(move |&(at, it)| !all().take(at).any(|earlier| earlier == it));
+    first_of_each.map(|(_, extension)| &extension[..])
 }
 
-/// `ExtensionIsOneOf(contentMapperExtensions)`: true if a mapper reads the file at `path`.
-pub fn is_mapped(mappers: &[Mapper], path: &[u8]) -> bool {
-    extensions_of(mappers).any(|extension| file_extension_is(path, extension))
+/// `ExtensionIsOneOf(ContentMapperExtensions())`: true if a mapper registers the extension of `path`, whether or not
+/// one reads the file.
+pub fn has_extension_of(mappers: &[Mapper], path: &[u8]) -> bool {
+    let mut extensions = mappers.iter().flat_map(|mapper| &mapper.extensions);
+    extensions.any(|extension| file_extension_is(path, extension))
 }
 
-/// `GetContentMapperForFileName`: returns the index of the mapper that registers the longest extension `path` ends with.
-pub fn mapper_for_file_name(
-    mappers: &[Mapper],
-    path: &[u8],
+/// `contentmapper.FileMatcher`: which mapper reads a file. That depends on the file's extension and, for a mapper with
+/// an `include`, on the file's path.
+#[derive(Clone, Debug, Default)]
+pub struct FileMatcher {
+    mappers: Vec<MapperFiles>,
     is_case_sensitive: bool,
-) -> Option<usize> {
-    let extension = longest_extension(path, extensions_of(mappers), is_case_sensitive);
-    mappers.iter().position(|mapper| {
-        let mut own = mapper.extensions.iter();
-        own.any(|it| equal(extension, it, is_case_sensitive))
-    })
+}
+
+/// The files that one mapper reads.
+#[derive(Clone, Debug)]
+struct MapperFiles {
+    /// `Definition.Extensions`
+    extensions: Vec<Vec<u8>>,
+    /// `None`: the mapper has no `include`. `Some(None)`: its `include` matches no file.
+    include: Option<Option<SpecMatcher>>,
+}
+
+impl FileMatcher {
+    /// `NewFileMatcher`. The specs of an `include` are relative to `base_directory`.
+    pub fn new(mappers: &[Mapper], base_directory: &[u8], is_case_sensitive: bool) -> FileMatcher {
+        let files_of = |mapper: &Mapper| MapperFiles {
+            extensions: mapper.extensions.clone(),
+            include: (mapper.include.as_ref())
+                .map(|specs| SpecMatcher::of_include(specs, base_directory, is_case_sensitive)),
+        };
+        FileMatcher {
+            mappers: mappers.iter().map(files_of).collect(),
+            is_case_sensitive,
+        }
+    }
+
+    /// `match`: returns the index of the mapper that reads the file at `file_name`, and the extension of `file_name`
+    /// that the mapper registers. The first mapper whose `include` matches the file reads it. Otherwise it's the mapper
+    /// without an `include` that registers the longest extension.
+    pub fn find<'f>(&self, file_name: &'f [u8]) -> Option<(usize, &'f [u8])> {
+        let mut fallback: Option<(usize, &[u8])> = None;
+        for (index, mapper) in self.mappers.iter().enumerate() {
+            let extensions = mapper.extensions.iter().map(Vec::as_slice);
+            let extension = longest_extension(file_name, extensions, self.is_case_sensitive);
+            if extension.is_empty() {
+                continue;
+            }
+            match &mapper.include {
+                Some(include) => {
+                    if (include.as_ref()).is_some_and(|it| it.matches_file_name(file_name)) {
+                        return Some((index, extension));
+                    }
+                }
+                None => {
+                    if fallback.is_none_or(|it| extension.len() > it.1.len()) {
+                        fallback = Some((index, extension));
+                    }
+                }
+            }
+        }
+        fallback
+    }
+
+    /// `GetMapperForFileName`
+    pub fn mapper_for_file_name(&self, file_name: &[u8]) -> Option<usize> {
+        Some(self.find(file_name)?.0)
+    }
+
+    /// `ExtensionForFileName`. Empty if no mapper reads the file.
+    pub fn extension_for_file_name<'f>(&self, file_name: &'f [u8]) -> &'f [u8] {
+        self.find(file_name).map_or(b"", |found| found.1)
+    }
+
+    /// `HasRegisteredExtension`: true if a mapper registers the extension of `file_name`.
+    pub fn has_registered_extension(&self, file_name: &[u8]) -> bool {
+        self.mappers.iter().any(|mapper| {
+            let extensions = mapper.extensions.iter().map(Vec::as_slice);
+            !longest_extension(file_name, extensions, self.is_case_sensitive).is_empty()
+        })
+    }
+
+    /// `IsUnclaimed`: true if a mapper registers the extension of `file_name`, but none reads the file.
+    pub fn is_unclaimed(&self, file_name: &[u8]) -> bool {
+        self.has_registered_extension(file_name) && self.find(file_name).is_none()
+    }
 }
 
 /// `tspath.ExtensionRewrite`: files with the extension `source` are built into files with the extension `target`.
@@ -133,6 +209,41 @@ pub fn mapper_for_file_name(
 pub struct ExtensionRewrite {
     pub source: Vec<u8>,
     pub target: Vec<u8>,
+    /// `Runtime`: the helper that rewrites a computed specifier when the program runs can apply it, because the
+    /// mapper reads every file with the extension.
+    pub runtime: bool,
+}
+
+/// `HasRuntimeExtensionRewrites`
+pub(crate) fn has_runtime_extension_rewrites(rewrites: &[ExtensionRewrite]) -> bool {
+    let mut rewrites = rewrites.iter();
+    rewrites.any(|rewrite| rewrite.runtime && rewrite.source != rewrite.target)
+}
+
+/// `checkDynamicImportExtensionRewriting`: true if a mapper with an `include` has its files built into files with
+/// another extension. A specifier that's computed when the program runs can't be rewritten then, because the helper
+/// that does it can't tell which mapper reads the file.
+pub(crate) fn has_filtered_extension_rewrite(rewrites: &[ExtensionRewrite]) -> bool {
+    let mut rewrites = rewrites.iter();
+    rewrites.any(|rewrite| !rewrite.runtime && rewrite.source != rewrite.target)
+}
+
+/// `FilterExtensionRewrites`: returns the rewrite of `extension`, which is the one a mapper reads a file with, and not
+/// that of a longer extension that another mapper registers. Empty if `extension` is empty or has no rewrite.
+pub(crate) fn filter_extension_rewrites<'r>(
+    rewrites: &'r [ExtensionRewrite],
+    extension: &[u8],
+    is_case_sensitive: bool,
+) -> &'r [ExtensionRewrite] {
+    if extension.is_empty() {
+        return &[];
+    }
+    let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    let extension = canonical(extension);
+    let found = rewrites
+        .iter()
+        .position(|rewrite| canonical(&rewrite.source) == extension);
+    found.map_or(&[], |at| &rewrites[at..=at])
 }
 
 /// `getContentMapperOutputExtension`
@@ -142,12 +253,12 @@ pub(crate) fn output_extension<'m>(
     is_case_sensitive: bool,
 ) -> Option<&'m [u8]> {
     let outputs = &mapper.output_extensions;
-    let exact = outputs.iter().find(|it| it.source == source);
+    let exact = outputs.iter().find(|it| it.0 == source);
     let found = exact.or_else(|| {
         let mut outputs = outputs.iter().filter(|_| !is_case_sensitive);
-        outputs.find(|it| it.source.eq_ignore_ascii_case(source))
+        outputs.find(|it| it.0.eq_ignore_ascii_case(source))
     });
-    found.map(|it| &it.target[..])
+    found.map(|it| &it.1[..])
 }
 
 /// `computeContentMapperExtensionRewrites`. Empty unless some extension maps to a different one.
@@ -165,6 +276,7 @@ pub(crate) fn extension_rewrites(
             rewrites.push(ExtensionRewrite {
                 source: source.clone(),
                 target: target.unwrap_or(source).to_vec(),
+                runtime: mapper.include.is_none(),
             });
         }
     }
@@ -229,14 +341,46 @@ pub(crate) fn should_rewrite_extension(
 }
 
 impl crate::resolve::Options {
+    /// `GetContentMapperForFileName(..) != nil`: true if a content mapper reads the file at `path`.
+    pub(crate) fn is_content_mapped(&self, path: &[u8]) -> bool {
+        (self.content_mapper_file_matcher.mapper_for_file_name(path)).is_some()
+    }
+
+    /// `RewritesForImport`: returns the rewrites that apply to `specifier` in the file at `importing_file`. A relative
+    /// specifier gets the rewrite of the mapper that reads the file it names as it's written. The checker reports a
+    /// specifier that resolves to a file of another mapper.
+    pub(crate) fn content_mapper_rewrites_for_import(
+        &self,
+        importing_file: &[u8],
+        specifier: &[u8],
+    ) -> &[ExtensionRewrite] {
+        let rewrites = &self.content_mapper_extension_rewrites[..];
+        if !path_is_relative(specifier) {
+            return rewrites;
+        }
+        let path = join(parent_directory(importing_file), specifier);
+        let extension = (self.content_mapper_file_matcher).extension_for_file_name(&path);
+        filter_extension_rewrites(rewrites, extension, self.use_case_sensitive_file_names)
+    }
+
     /// `rewriteModuleSpecifier` of the declaration transformer: returns `specifier` as a declaration file has it, if
-    /// that isn't how it's written. It refers to what the mapped file is built into.
-    pub(crate) fn rewritten_module_specifier(&self, specifier: &[u8]) -> Option<Vec<u8>> {
-        let rewrites = &self.content_mapper_extension_rewrites;
+    /// that isn't how it's written. It refers to what the mapped file is built into. `importing_file`: the file that
+    /// has the specifier, if that's known.
+    pub(crate) fn rewritten_module_specifier(
+        &self,
+        importing_file: Option<&[u8]>,
+        specifier: &[u8],
+    ) -> Option<Vec<u8>> {
+        if !self.rewrite_relative_import_extensions {
+            return None;
+        }
+        let rewrites = match importing_file {
+            Some(file) => self.content_mapper_rewrites_for_import(file, specifier),
+            None => &self.content_mapper_extension_rewrites[..],
+        };
         let is_case_sensitive = self.use_case_sensitive_file_names;
-        (self.rewrite_relative_import_extensions
-            && should_rewrite_extension(specifier, rewrites, is_case_sensitive))
-        .then(|| rewrite_extension(specifier, rewrites, is_case_sensitive))?
+        should_rewrite_extension(specifier, rewrites, is_case_sensitive)
+            .then(|| rewrite_extension(specifier, rewrites, is_case_sensitive))?
     }
 }
 

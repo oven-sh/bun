@@ -194,7 +194,9 @@ impl Checker<'_, '_> {
                 (Some(_), CLASS_PRIVATE_FIELD_SET) => Some(4),
                 // The helper gets the content mappers' extensions as two more arguments.
                 (Some(_), REWRITE_RELATIVE_IMPORT_EXTENSION)
-                    if !files.options.content_mapper_extension_rewrites.is_empty() =>
+                    if crate::content_mapper::has_runtime_extension_rewrites(
+                        &files.options.content_mapper_extension_rewrites,
+                    ) =>
                 {
                     Some(3)
                 }
@@ -301,7 +303,8 @@ impl Checker<'_, '_> {
 
     /// `checkImportCallExpression` and `checkCallExpression`: with `rewriteRelativeImportExtensions`, a specifier that
     /// isn't a string literal is rewritten when the program runs, unless
-    /// `disableDynamicImportExtensionRewriting` turns that off.
+    /// `disableDynamicImportExtensionRewriting` turns that off. `checkDynamicImportExtensionRewriting` reports a
+    /// specifier that can't be rewritten, and then no helper is asked for.
     fn emit_helpers_of_computed_specifiers(
         &self,
         file: FileId,
@@ -312,6 +315,9 @@ impl Checker<'_, '_> {
         let options = &self.files().options;
         if !options.rewrite_relative_import_extensions
             || options.disable_dynamic_import_extension_rewriting
+            || crate::content_mapper::has_filtered_extension_rewrite(
+                &options.content_mapper_extension_rewrites,
+            )
         {
             return;
         }

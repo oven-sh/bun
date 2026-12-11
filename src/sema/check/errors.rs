@@ -843,6 +843,18 @@ impl Checker<'_, '_> {
             }
         }
         let index = self.exprs_by_kind(file);
+        // `checkDynamicImportExtensionRewriting`: a specifier that's computed when the program runs can't be rewritten
+        // if which mapper reads a file depends on an `include`.
+        let options = &self.files().options;
+        let reports_computed_specifiers = options.rewrite_relative_import_extensions
+            && !options.disable_dynamic_import_extension_rewriting
+            && crate::content_mapper::has_filtered_extension_rewrite(
+                &options.content_mapper_extension_rewrites,
+            );
+        let is_computed = |specifier: ExprId| {
+            !matches!(hir[specifier].kind, ExprKind::Missing)
+                && !is_string_literal_like(hir, specifier)
+        };
         // `checkImportCallExpression`
         for &e in index.of(ExprTag::ImportCall) {
             let ExprKind::ImportCall { args, phase } = hir[e].kind else {
@@ -851,10 +863,18 @@ impl Checker<'_, '_> {
             if self.bound(file).is_unchecked(e.idx()) || self.is_never_checked(hir[e].pos) {
                 continue;
             }
+            let argument = hir.id_at(args, 0);
+            if reports_computed_specifiers && is_computed(argument) {
+                let start = self.start_inside_parentheses(file, e);
+                self.error_at(
+                    (file, start, self.end_inside_parentheses(file, e)),
+                    18133,
+                    &[],
+                );
+            }
             if let Some(options) = hir.ids(args).nth(1) {
                 self.check_import_call_options(file, options);
             }
-            let argument = hir.id_at(args, 0);
             // `resolveExternalModuleNameWorker`
             if phase != ImportPhase::Source && is_string_literal_like(hir, argument) {
                 let specifier_use = SpecifierUse {
@@ -870,6 +890,20 @@ impl Checker<'_, '_> {
                     ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
+            }
+        }
+        // `checkCallExpression`: the same for `require(path)` in JavaScript.
+        if hir.is_js && reports_computed_specifiers {
+            for &call in index.of(ExprTag::Call) {
+                let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
+                if is_computed
+                    && !self.bound(file).is_unchecked(call.idx())
+                    && !self.is_never_checked(hir[call].pos)
+                {
+                    let start = self.start_inside_parentheses(file, call);
+                    let end = self.end_inside_parentheses(file, call);
+                    self.error_at((file, start, end), 18133, &[]);
+                }
             }
         }
         // `checkAliasSymbol` for the names that `const a = require("m")` declares, and

@@ -18,11 +18,14 @@ use super::explain::NOWHERE;
 use super::sink::{NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{ClassOwner, Decl, Parent, PatParent, SymbolId};
-use crate::content_mapper::{extension_rewrite, rewrite_extension, should_rewrite_extension};
+use crate::content_mapper::{
+    extension_rewrite, filter_extension_rewrites, rewrite_extension, should_rewrite_extension,
+};
 use crate::program::{TypeOnlyDeclaration, source_file_may_be_emitted};
 use crate::resolve::{
     ModuleKind, Options, ScriptTarget, file_extension_is, get_relative_path_from_directory,
-    is_declaration_file_name, parent_directory, path_is_relative, try_extract_ts_extension,
+    is_declaration_file_name, parent_directory, path_is_relative, to_path,
+    try_extract_ts_extension,
 };
 use crate::util::SharedSort;
 use crate::verify::relative_from_file;
@@ -1016,10 +1019,24 @@ impl Checker<'_, '_> {
                 Some(path) => self.atoms().bytes(path),
                 None => target.file_name(),
             };
-            let rewrites = &options.content_mapper_extension_rewrites[..];
+            let is_case_sensitive = files.is_case_sensitive;
+            // What the specifier is rewritten to is decided by the file that its spelling names, and what the file it
+            // resolves to is built into by that file.
+            let rewrites = options.content_mapper_rewrites_for_import(importing.file_name(), text);
+            let mapped_specifier = rewrite_extension(text, rewrites, is_case_sensitive);
+            let resolved_rewrites = filter_extension_rewrites(
+                &options.content_mapper_extension_rewrites,
+                (options.content_mapper_file_matcher).extension_for_file_name(target.file_name()),
+                is_case_sensitive,
+            );
+            let mapped_source = (target.content_mapped)
+                .and_then(|_| {
+                    extension_rewrite(target.file_name(), resolved_rewrites, is_case_sensitive)
+                })
+                .filter(|it| it.source != it.target);
             // `checkDeclarationRewrite`: the declaration file gets the rewritten specifier, even of a type-only import.
             let checks_declaration_rewrite = options.emits_declarations
-                && rewrite_extension(text, rewrites, files.is_case_sensitive).is_some()
+                && (mapped_specifier.is_some() || mapped_source.is_some())
                 && path_is_relative(text)
                 && importing.facts.kind != FileKind::Declaration;
             // `ResolvedUsingTsExtension`
@@ -1064,17 +1081,42 @@ impl Checker<'_, '_> {
                 && (kind != SpecifierKind::ImportType && !site.is_type_only
                     || checks_declaration_rewrite)
             {
-                let should_rewrite =
-                    should_rewrite_extension(text, rewrites, files.is_case_sensitive);
-                let mapped_source = (target.content_mapped)
-                    .and_then(|_| {
-                        extension_rewrite(target.file_name(), rewrites, files.is_case_sensitive)
-                    })
-                    .filter(|it| it.source != it.target);
+                let should_rewrite = should_rewrite_extension(text, rewrites, is_case_sensitive);
+                let resolved_specifier =
+                    rewrite_extension(text, resolved_rewrites, is_case_sensitive);
+                let using_extra_extension = importing.extra_extension_imports.contains(&key);
                 // `resolvedUsingRewritableExtension`
-                let using_ts_extension = using_ts_extension
-                    || mapped_source.is_some() && importing.extra_extension_imports.contains(&key);
-                if !using_ts_extension && should_rewrite {
+                let using_ts_extension =
+                    using_ts_extension || mapped_source.is_some() && using_extra_extension;
+                let canonical = |specifier: &Option<Vec<u8>>| {
+                    let specifier = specifier.as_deref().unwrap_or(text);
+                    to_path(specifier, is_case_sensitive).into_owned()
+                };
+                // The two rewrites differ: the mapper that reads the file isn't the one that the specifier names.
+                let depends_on_resolution = path_is_relative(text)
+                    && target.content_mapped.is_some()
+                    && (canonical(&mapped_specifier) != canonical(&resolved_specifier)
+                        || mapped_source.is_some()
+                            && resolved_specifier.is_none()
+                            && using_extra_extension);
+                if depends_on_resolution {
+                    let is_mapped_specifier = mapped_specifier.is_some();
+                    let has_root_dirs = !options.root_dirs.is_empty();
+                    let has_module_suffixes = !options.module_suffixes.is_empty();
+                    // Whether the specifier appears to match the mapper's `include`, and what makes it resolve to
+                    // another file.
+                    let code = match (has_root_dirs, has_module_suffixes, is_mapped_specifier) {
+                        _ if is_mapped_specifier == mapped_source.is_some() => 18132,
+                        (false, false, _) => 18132,
+                        (true, true, true) => 18138,
+                        (true, true, false) => 18139,
+                        (true, false, true) => 18134,
+                        (true, false, false) => 18135,
+                        (false, true, true) => 18136,
+                        (false, true, false) => 18137,
+                    };
+                    self.error_at(at, code, &[]);
+                } else if !using_ts_extension && should_rewrite {
                     let path = relative_from_file(
                         importing.file_name(),
                         resolved_file_name,

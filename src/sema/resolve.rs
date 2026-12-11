@@ -3706,10 +3706,11 @@ impl<'h> Resolver<'h> {
     /// exactly. That file is then the result, regardless of the requested kinds of file,
     /// before the extension is interpreted.
     fn exact_file(&self, substitution: &[u8], path: &[u8], look: Look) -> Option<Vec<u8>> {
-        if known_extension(substitution).is_empty() {
+        let extension_from_substitution = known_extension(substitution);
+        if extension_from_substitution.is_empty() {
             return None;
         }
-        self.try_file(path, look)
+        self.try_file(path, extension_from_substitution, look)
     }
 
     /// `tryLoadModuleUsingRootDirs`: a candidate inside one of `rootDirs` is tried there, and then
@@ -3870,8 +3871,9 @@ impl<'h> Resolver<'h> {
     }
 
     /// `tryFile`: `path`, if it is a file. With `moduleSuffixes`, the first existing file among
-    /// `path` with each suffix inserted before its extension.
-    fn try_file(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+    /// `path` with each suffix inserted before its extension. That is `extension`, which `path` ends with, if a content
+    /// mapper registers it, and else the extension of `path` that TypeScript knows.
+    fn try_file(&self, path: &[u8], extension: &[u8], look: Look) -> Option<Vec<u8>> {
         if path.ends_with(b"/") {
             return None;
         }
@@ -3885,7 +3887,11 @@ impl<'h> Resolver<'h> {
         let found = if self.options.module_suffixes.is_empty() {
             lookup(path).then(|| path.to_vec())
         } else {
-            let extension = known_extension(path);
+            let mut extra = crate::content_mapper::extensions_of(&self.options.content_mappers);
+            let extension = match extra.any(|it| it == extension) {
+                true => extension,
+                false => known_extension(path),
+            };
             let stem = &path[..path.len() - extension.len()];
             self.options
                 .module_suffixes
@@ -3987,7 +3993,7 @@ impl<'h> Resolver<'h> {
     fn first_file(&self, stem: &[u8], extensions: &[&[u8]], look: Look) -> Option<Vec<u8>> {
         extensions
             .iter()
-            .find_map(|e| self.try_file(&[stem, *e].concat(), look))
+            .find_map(|e| self.try_file(&[stem, *e].concat(), e, look))
     }
 
     /// `loadModuleFromFile`: the file that `candidate` maps to through its own extension, or else `candidate`
@@ -4069,15 +4075,19 @@ impl<'h> Resolver<'h> {
                     let mut extra =
                         crate::content_mapper::extensions_of(&self.options.content_mappers);
                     if extra.any(|e| e == original_extension)
-                        && let Some(found) =
-                            self.try_file(&[stem, original_extension].concat(), look)
+                        && let Some(found) = self.try_file(
+                            &[stem, original_extension].concat(),
+                            original_extension,
+                            look,
+                        )
                     {
                         look.outcome.using_extra_extension.set(true);
                         return Some(found);
                     }
                     return if look.declarations {
-                        let found = self
-                            .try_file(&[stem, b".d", original_extension, b".ts"].concat(), look)?;
+                        let declaration = [b".d", original_extension, b".ts"].concat();
+                        let found =
+                            self.try_file(&[stem, &declaration[..]].concat(), &declaration, look)?;
                         look.outcome.arbitrary_extension.set(true);
                         Some(found)
                     } else {
@@ -4092,7 +4102,7 @@ impl<'h> Resolver<'h> {
         };
         let typed = typed.or_else(|| {
             if look.declarations {
-                self.try_file(&[stem, declaration].concat(), look)
+                self.try_file(&[stem, declaration].concat(), declaration, look)
             } else {
                 None
             }
@@ -4122,7 +4132,7 @@ impl<'h> Resolver<'h> {
             b".ts" | b".d.ts" | b".js" | b"" => look.is_config_lookup,
             _ => false,
         };
-        is_json.then(|| self.try_file(&[stem, b".json"].concat(), look))?
+        is_json.then(|| self.try_file(&[stem, b".json"].concat(), b".json", look))?
     }
 
     /// `loadFileNameFromPackageJSONField`: the file at `path`, which a `package.json` names. A
@@ -4140,7 +4150,7 @@ impl<'h> Resolver<'h> {
         let is_declaration = is_declaration_file_name(path);
         let is_implementation = !is_declaration && has_ts_implementation_extension(path);
         if look.typescript && is_implementation || look.declarations && is_declaration {
-            let found = self.try_file(path, look)?;
+            let found = self.try_file(path, known_extension(path), look)?;
             let extension = try_extract_ts_extension(&found);
             // A trailing `*` matches a part of the specifier that includes the extension.
             look.outcome
@@ -4152,7 +4162,7 @@ impl<'h> Resolver<'h> {
         if look.is_config_lookup
             && look.json
             && known_extension(path) == b".json"
-            && let Some(found) = self.try_file(path, look)
+            && let Some(found) = self.try_file(path, b".json", look)
         {
             return Some(found);
         }

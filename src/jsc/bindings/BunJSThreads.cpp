@@ -93,6 +93,7 @@ extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
 extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
+extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
 extern "C" void* Bun__getVM();
 void willCreateVM();
 void requireCellCage(VM&);
@@ -195,6 +196,18 @@ class ThreadHost final : public ThreadScheduler::Client {
     JSGlobalObject* realmToResumeIn(VM& vm) final
     {
         return WebCore::clientData(vm)->defaultGlobalObject;
+    }
+
+    void scheduleCheckOfFailedThread(VM& vm) final
+    {
+        Bun__VmHandle__postTask(WebCore::clientData(vm)->vmHandle.get(), new WebCore::EventLoopTask([&vm](WebCore::ScriptExecutionContext&) {
+            vm.group()->scheduler().checkFailedThread(vm);
+        }));
+    }
+
+    void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final
+    {
+        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
     }
 
     void willDestroyVM(VM& vm) final

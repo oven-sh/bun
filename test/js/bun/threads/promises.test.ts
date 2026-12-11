@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-async function run(scenario: string) {
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--useJSThreads", join(import.meta.dir, "promises-fixture.ts"), scenario],
-    env: bunEnv,
-    stderr: "pipe",
-  });
+async function spawn(...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
+}
+
+function run(scenario: string) {
+  return spawn(bunExe(), "--useJSThreads", join(import.meta.dir, "promises-fixture.ts"), scenario);
 }
 
 async function expectResult(scenario: string, result: unknown) {
@@ -35,6 +35,25 @@ describe.concurrent("a rejection is reported by the thread that made the promise
       exitCode: 1,
     });
   });
+});
+
+describe.concurrent("a for-await loop has the same AsyncLocalStorage store as without threads", () => {
+  const fixture = join(import.meta.dir, "for-await-fixture.mjs");
+  const withoutThreads = async () => ({ ...(await spawn(bunExe(), fixture)), stderr: "", exitCode: 0 });
+
+  test("interpreted", async () => {
+    expect(await spawn(bunExe(), "--useJSThreads", fixture)).toEqual(await withoutThreads());
+  });
+
+  test("compiled", async () => {
+    using dir = tempDir("threads-for-await", {
+      "main.mjs": `import ${JSON.stringify(fixture)}; new Thread(() => {}).join();`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const build = await spawn(bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable);
+    expect(build).toMatchObject({ exitCode: 0 });
+    expect(await spawn(executable)).toEqual(await withoutThreads());
+  }, 120_000);
 });
 
 describe.concurrent("shared promises", () => {

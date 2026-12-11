@@ -1,6 +1,6 @@
 use super::head::{split_run, stray_cr_in_trailers};
 use super::{Body, RequestError, RequestParser};
-use crate::byte_sets::ABOVE_SPACE;
+use crate::byte_sets::{CONTENT, QUOTED_TEXT, UNQUOTED};
 
 impl RequestParser {
     pub(super) fn start_chunk(&mut self) {
@@ -20,7 +20,11 @@ impl RequestParser {
         }
         while let [byte, rest @ ..] = *input {
             match self.body {
-                Body::ChunkSize | Body::ChunkExtension | Body::ChunkSizeLf => {
+                Body::ChunkSize
+                | Body::ChunkExtension
+                | Body::QuotedExtension
+                | Body::EscapedExtension
+                | Body::ChunkSizeLf => {
                     *input = self.read_size_line(input);
                     if self.body != Body::ChunkData || self.remaining != 2 {
                         continue;
@@ -86,15 +90,13 @@ impl RequestParser {
                 self.body = Body::ChunkExtension;
             }
         }
-        if self.body == Body::ChunkExtension {
-            let extension;
-            (extension, input) = split_run(input, &ABOVE_SPACE);
-            self.extension_len += extension.len();
-        }
+        input = self.skip_extension(input);
         if self.body != Body::ChunkSizeLf {
-            (self.body, input) = match input {
-                [] => return input,
-                [b'\r', rest @ ..] => (Body::ChunkSizeLf, rest),
+            (self.body, input) = match (self.body, input) {
+                (_, []) => return input,
+                (Body::ChunkSize | Body::ChunkExtension, [b'\r', rest @ ..]) => {
+                    (Body::ChunkSizeLf, rest)
+                }
                 _ => (INVALID, input),
             };
         }
@@ -109,6 +111,31 @@ impl RequestParser {
                 self.body = INVALID;
                 input
             }
+        }
+    }
+
+    /// Up to a byte that no extension has there. Only a quoted string contains blanks.
+    fn skip_extension<'a>(&mut self, mut input: &'a [u8]) -> &'a [u8] {
+        loop {
+            let (text, rest) = match self.body {
+                Body::ChunkExtension => split_run(input, &UNQUOTED),
+                Body::QuotedExtension => split_run(input, &QUOTED_TEXT),
+                Body::EscapedExtension => (&[][..], input),
+                _ => return input,
+            };
+            self.extension_len += text.len();
+            let [byte, after @ ..] = rest else {
+                return rest;
+            };
+            self.body = match (self.body, byte) {
+                (Body::ChunkExtension, b'"') => Body::QuotedExtension,
+                (Body::QuotedExtension, b'"') => Body::ChunkExtension,
+                (Body::QuotedExtension, b'\\') => Body::EscapedExtension,
+                (Body::EscapedExtension, byte) if CONTENT.contains(*byte) => Body::QuotedExtension,
+                _ => return rest,
+            };
+            self.extension_len += 1;
+            input = after;
         }
     }
 

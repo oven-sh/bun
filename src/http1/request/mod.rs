@@ -64,6 +64,8 @@ enum Body {
     Content,
     ChunkSize,
     ChunkExtension,
+    QuotedExtension,
+    EscapedExtension,
     ChunkSizeLf,
     ChunkData,
     Trailers,

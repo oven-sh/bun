@@ -413,7 +413,17 @@ fn every_byte() {
 
         let extension = chunked(&with(b"1;", b"a\r\nx\r\n0\r\n\r\n"));
         for setup in [SERVE, NODE, INSECURE] {
-            assert_eq!(is_ok(setup, &extension), byte > b' ', "{byte}");
+            let is_unquoted = byte > b' ' && byte != b'"';
+            assert_eq!(is_ok(setup, &extension), is_unquoted, "{byte}");
+        }
+
+        let quoted = chunked(&with(b"1;a=\"", b"\"\r\nx\r\n0\r\n\r\n"));
+        let escape: [&[u8]; _] = [b"1;a=\"", &padding, b"\\", &[byte], b"\"\r\nx\r\n0\r\n\r\n"];
+        let escaped = chunked(&escape.concat());
+        for setup in [SERVE, NODE, INSECURE] {
+            let is_quoted = is_content(byte) && !matches!(byte, b'"' | b'\\');
+            assert_eq!(is_ok(setup, &quoted), is_quoted, "{byte}");
+            assert_eq!(is_ok(setup, &escaped), is_content(byte), "{byte}");
         }
     }
 }
@@ -761,6 +771,8 @@ fn chunks() {
         (b"000\r\n\r\n", ")"),
         (b"0;a=b\r\n\r\n", ")"),
         (b"1\r\na\r\n02;\r\nbc\r\n0\r\n\r\n", " {abc})"),
+        (b"1;a=\"b c\";d\r\ne\r\n0;f=\" \"\r\n\r\n", " {e})"),
+        (b"1;a=\"\\\"b\\\\\"\r\nc\r\n0\r\n\r\n", " {c})"),
         (b"2\r\n\r\n\r\n0\r\n\r\n", r" {\r\n})"),
         (
             b"a\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n",
@@ -773,6 +785,11 @@ fn chunks() {
         (b"", "..body"),
         (b"1", "..body"),
         (b"1;a", "..body"),
+        (b"1;a=\"b c", "..body"),
+        (b"1;a=\"b\\", "..body"),
+        (b"1;a=\"b\r\n", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\\\r\n", "!InvalidChunkedEncoding"),
+        (b"1;a=\"b\" \r\n", "!InvalidChunkedEncoding"),
         (b"1\r", "..body"),
         (b"2\r\na", " {a}..body"),
         (b"1\r\na\r", " {a}..body"),

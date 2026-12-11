@@ -1,9 +1,12 @@
 import assert from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
+import { once } from "node:events";
 import fs from "node:fs";
+import http2 from "node:http2";
 import net from "node:net";
 import os from "node:os";
+import { Duplex } from "node:stream";
 import vm from "node:vm";
 import zlib from "node:zlib";
 
@@ -389,6 +392,32 @@ const cases = {
       Atomics.notify(state, "isOver");
       await Promise.all(joinAll([blocked, listener]));
     }
+  },
+
+  async "a Thread does not write the HTTP/2 frames of another"() {
+    const meet = barrier(2);
+    const threads = many(2, async () => {
+      const writers = new Set();
+      const endTo = other =>
+        new Duplex({
+          read() {},
+          write(chunk, encoding, done) {
+            writers.add(Thread.current);
+            setImmediate(() => (other().push(chunk), done()));
+          },
+        });
+      const [near, far] = [endTo(() => far), endTo(() => near)];
+      const server = http2.createServer().on("stream", stream => (stream.respond(), meet(), stream.end()));
+      server.emit("connection", far);
+      const client = http2.connect("http://localhost", { createConnection: () => near });
+      await once(client, "connect");
+      const request = client.request().resume();
+      await once(request, "close");
+      client.destroy();
+      far.destroy();
+      return [...writers].map(writer => writer.id);
+    });
+    for (const thread of threads) assert.deepStrictEqual(await thread.asyncJoin(), [thread.id]);
   },
 
   async "many Threads with timers"() {

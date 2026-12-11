@@ -34,6 +34,7 @@ const cases = [
   "timers keep their order while other Threads clear and collect them",
   "a Thread collects the WebSocket server of another",
   "a request handler waits for the socket of another Thread",
+  "a Thread does not write the HTTP/2 frames of another",
   "many Threads with timers",
   "readFileSync() waits for another Thread",
   "spawnSync() waits for another Thread",

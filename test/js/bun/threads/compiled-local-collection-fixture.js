@@ -99,6 +99,42 @@ const cases = {
     });
   },
 
+  async parkedThreadsShareCarrier() {
+    const local = new ThreadLocal();
+    const state = { arrived: 0, mayGoOn: 0 };
+    const keep = depth => void (local.value = build(depth));
+    const threads = Array.from(
+      { length: 24 },
+      () =>
+        new Thread(() => {
+          churn();
+          const tree = build(5);
+          keep(4);
+          if (Atomics.add(state, "arrived", 1) === 23) Atomics.store(state, "mayGoOn", 1);
+          else while (!Atomics.load(state, "mayGoOn")) Atomics.wait(state, "mayGoOn", 0);
+          Atomics.notify(state, "mayGoOn");
+          check(size(tree) + size(local.value), 94);
+        }),
+    );
+    await Promise.all(threads.map(thread => thread.asyncJoin()));
+  },
+
+  async storesWithoutLocks() {
+    const map = new Map();
+    const list = [];
+    const box = { tree: build(1) };
+    await onThreads(index => {
+      for (let i = 0; i < 3000; i++) {
+        map.set(`${index} ${i}`, build(1));
+        list.push(build(1));
+        check(size(Atomics.exchange(box, "tree", build(1))), 3);
+        if (i % 300 === 0) churn();
+      }
+    });
+    for (const tree of [...map.values(), ...list]) check(size(tree), 3);
+    check(map.size + list.length, 18000);
+  },
+
   // Quadratic if each shift() looks for something to publish.
   async sharedQueue() {
     const queue = Array.from({ length: 200_000 }, (_, id) => ({ id }));

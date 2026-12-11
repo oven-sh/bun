@@ -2809,6 +2809,12 @@ WebCore::FetchHeaders* WebCore__FetchHeaders__createEmpty()
 {
     return &WebCore::FetchHeaders::create().leakRef();
 }
+extern "C" WebCore::FetchHeaders* WebCore__FetchHeaders__createForJSON()
+{
+    WebCore::HTTPHeaderMap headers;
+    headers.set(HTTPHeaderName::ContentType, MAKE_STATIC_STRING_IMPL("application/json;charset=utf-8"));
+    return &WebCore::FetchHeaders::create(WTF::move(headers)).leakRef();
+}
 WebCore::FetchHeaders* WebCore__FetchHeaders__cast_(JSC::EncodedJSValue JSValue0)
 {
     return WebCoreCast<WebCore::JSFetchHeaders, WebCore::FetchHeaders>(JSValue0);

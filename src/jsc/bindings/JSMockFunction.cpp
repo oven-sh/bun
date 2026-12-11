@@ -1597,9 +1597,10 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
             unsigned length = butterfly->publicLength();
             if (length < butterfly->vectorLength()) [[likely]] {
                 JSC::publicationFence();
-                butterfly->contiguous().at(array, length).setWithoutWriteBarrier(value);
-                butterfly->setPublicLength(length + 1);
-                vm.writeBarrier(array, value);
+                vm.heap.storeWithBarrier(array, value, [=]() ALWAYS_INLINE_LAMBDA {
+                    butterfly->contiguous().at(array, length).setWithoutWriteBarrier(value);
+                    butterfly->setPublicLength(length + 1);
+                });
                 return array;
             }
         }

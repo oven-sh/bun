@@ -741,13 +741,14 @@ function codeRanges(fd: number, path: string): CodeRange[] {
  * Whether `exe` carries the code of `profile`: the same bytes at the same
  * link-time addresses. The starts are addresses in the profile, and a
  * breakpoint planted at one of them in any other build lands mid-instruction.
- * Stripping and `bun build --compile` both leave the code as it was.
+ * Stripping and `bun build --compile` both leave the code as it was. `--aot`
+ * adds the program's own code behind it.
  */
 export function sameCode(profile: string, exe: string): boolean {
   const [a, b] = [openSync(profile, "r"), openSync(exe, "r")];
   try {
     const [ours, theirs] = [codeRanges(a, profile), codeRanges(b, exe)];
-    if (ours.length !== theirs.length) return false;
+    if (ours.length > theirs.length) return false;
     for (const [i, range] of ours.entries()) {
       const other = theirs[i]!;
       if (range.address !== other.address || range.size !== other.size) return false;
@@ -887,6 +888,29 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
       env: { ...env, ORDERFILE_FEATURES: feature },
     })),
   };
+}
+
+/** Compiles aot-fixture.js ahead of time, and returns a run that only starts and one that allocates enough to be collected. */
+export function aotWorkloads(bunProfile: string, scratch: string): Workload[] {
+  const cwd = join(scratch, "aot");
+  const exe = join(cwd, "orderfile-aot");
+  mkdirSync(cwd);
+  copyFileSync(join(here, "aot-fixture.js"), join(cwd, "fixture.js"));
+  // A program of one module skips most of module evaluation.
+  writeFileSync(join(cwd, "main.js"), `import "./fixture.js";\nprocess.exit(0);\n`);
+  const build = runCommand([bunProfile, "build", "--compile", "--aot", "main.js", "--outfile", exe], {
+    cwd,
+    label: "bun build --compile --aot",
+    timeout: WORKLOAD_TIMEOUT_MS,
+  });
+  if (build.status !== 0) throw new Error(`could not compile aot-fixture.js\n${build.stdout}${build.stderr}`);
+  if (!sameCode(bunProfile, exe)) {
+    throw new Error(`--aot did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
+  }
+  return [
+    { name: "aot startup", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "0" } },
+    { name: "aot program", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "100000" } },
+  ];
 }
 
 /** The longest of a group's runs takes ~15 s under trace (the app's idle feature waits 11.5 s). */
@@ -1096,7 +1120,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     await checkpoint(interrupted);
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
+      ...(windows ? [] : [...aotWorkloads(bunProfile, scratch), appWorkloads(bunProfile, scratch)]),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },

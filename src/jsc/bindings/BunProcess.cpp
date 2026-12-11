@@ -1830,6 +1830,8 @@ int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 
 static void writeToStandardError(std::span<const char> bytes)
 {
+    if (JSC::threadsEnabled())
+        return writeAllToSharedStandardError(bytes);
     writeToStandardDescriptor(2, bytes);
 }
 
@@ -1893,6 +1895,10 @@ JSC_DEFINE_CUSTOM_GETTER(lazyProcessStderr, (JSGlobalObject * globalObject, Enco
     JSObject* process = asObject(JSValue::decode(thisValue));
     JSValue stream = constructStderr(vm, process);
     RETURN_IF_EXCEPTION(scope, {});
+    JSC::CellLocker locker { process };
+    // Another thread may have made its stream first, or replaced or deleted the property.
+    if (JSValue current = process->getDirect(vm, name); JSC::threadsEnabled() && (!current || !current.isCustomGetterSetter()))
+        RELEASE_AND_RETURN(scope, JSValue::encode(process->get(globalObject, name)));
     AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
     process->putDirect(vm, name, stream, 0);
     return JSValue::encode(stream);
@@ -1912,6 +1918,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteWarning, (JSC::JSGlobalObject * le
         auto text = callFrame->argument(0).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         auto bytes = makeUTF8CString(text);
+        JSC::BlockingScope blocking;
         if (Bun__Node__appendToFile(byteCast<uint8_t>(path.span()).data(), path.length(), byteCast<uint8_t>(bytes.span()).data(), bytes.length()))
             return JSValue::encode(jsUndefined());
     }
@@ -1925,7 +1932,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteWarning, (JSC::JSGlobalObject * le
         readMembersThatMakingStandardErrorReads(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         // Writing through the stream reads process.stderr, which lists the key from then on.
-        if (!isStderrPlaceholder) {
+        if (JSC::CellLocker locker { process }; JSC::staticPropertyIsPending(vm, *process, stderrName)) {
             AllowLazyMaterializationOfImmutableProperties allowMaterialization(vm);
             process->putDirectCustomAccessor(vm, stderrName, CustomGetterSetter::create(vm, lazyProcessStderr, nullptr), static_cast<unsigned>(PropertyAttribute::CustomValue));
         }

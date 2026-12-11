@@ -14,7 +14,7 @@ beforeAll(async () => {
   dir = tempDir("threads-compiled-local-collection", {});
   executable = join(String(dir), isWindows ? "program.exe" : "program");
   const fixture = join(import.meta.dir, "compiled-local-collection-fixture.js");
-  const command = [bunExe(), "compile", "--aot-testing=ShareEverything", fixture, "--outfile", executable];
+  const command = [bunExe(), "compile", "--aot-testing=PublishCells", fixture, "--outfile", executable];
   expect(await run(command)).toMatchObject({ exitCode: 0 });
 }, 120_000);
 afterAll(() => dir[Symbol.dispose]());
@@ -25,6 +25,8 @@ async function logOfLocalCollections(name: string) {
     BUN_JSC_localNurserySize: "131072",
     BUN_JSC_logLocalCollection: "1",
     BUN_JSC_scribbleFreeCells: "1",
+    BUN_JSC_jsThreadCarriers: "3",
+    BUN_JSC_contendedWritesToStripeMap: "1",
   });
   const errors = stderr.replace(/^\[Local .*\r?\n/gm, "");
   expect({ stdout, errors, exitCode }).toEqual({ stdout: name + "\n", errors: "", exitCode: 0 });
@@ -37,6 +39,8 @@ describe.concurrent.each([
   "localViewsOfSharedBuffers",
   "classEvaluatedByEachThread",
   "rootsOfOneThread",
+  "parkedThreadsShareCarrier",
+  "storesWithoutLocks",
   "sharedQueue",
   "requestsAndResponses",
 ])("%s", name => {

@@ -222,6 +222,10 @@ impl ScriptExecutionContext {
         self.timers.take()
     }
 
+    pub(crate) fn address_of_newest_handle(&self) -> usize {
+        self.tail.get().addr()
+    }
+
     /// Nothing is armed and no client socket is open: freeing it strands nothing.
     pub(crate) fn owns_nothing(&self) -> bool {
         self.tail.get().is_null()

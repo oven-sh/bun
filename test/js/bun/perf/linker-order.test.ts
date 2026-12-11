@@ -21,6 +21,7 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  aotWorkloads,
   demangleRust,
   generateOrderFile,
   hintNames,
@@ -45,6 +46,7 @@ import {
   parseSymbolMap,
   symbolMapFor,
 } from "../../../../scripts/orderfile/windows-symbols.ts";
+import { unsupported as aotIsUnsupported } from "../../../aot/harness/compiler";
 
 /**
  * `<buildDir>/linker.order` lists the functions bun executes while starting up
@@ -1745,6 +1747,24 @@ describe.skipIf(!canTrace || isWindows)("function tracer, following children", (
     });
     expect(sameCode(bunExe(), compiled)).toBe(true);
   });
+
+  it.skipIf(isDebug || isASAN || !!aotIsUnsupported)(
+    "the ahead-of-time workloads keep bun's own code, and run to their end",
+    async () => {
+      using dir = tempDir("orderfile-aot", {});
+      const results: unknown[] = [];
+      for (const { name, exe, cwd, env } of aotWorkloads(bunExe(), String(dir))) {
+        await using proc = Bun.spawn({ cmd: [exe!], env: { ...bunEnv, ...env }, cwd, stderr: "ignore" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        results.push({ name, lines: stdout.trim().split("\n").length, exitCode });
+      }
+      expect(results).toEqual([
+        { name: "aot startup", lines: 1, exitCode: 0 },
+        { name: "aot program", lines: 5, exitCode: 0 },
+      ]);
+    },
+    60_000,
+  );
 
   it.concurrent("refuses to follow children into one shared file", async () => {
     const { stdout, stderr, exitCode, traces } = await traceSelfExec(await following(), "trace.bin");

@@ -7015,6 +7015,16 @@ describe("a `// @bun @bun-cjs` file", () => {
       typescript: new Bun.Transpiler({ loader: "ts" }).transformSync(wrapper("f(a < b, b > (c));\n")),
       sixthParameter: transpiler.transformSync(wrapper("exports.url = meta.url;\n", parameters + ", meta")),
       commaAfterParameters: transpiler.transformSync(wrapper(body, parameters + ",")),
+      // `import.meta` goes to the sixth parameter below the directives, also with a legal comment among them.
+      sixthParameterAndDirectives: transpiler.transformSync(
+        wrapper(
+          `/*! a license */\n"use strict";\n/*! more */\n"use custom";\nexports.url = meta.url;\n`,
+          parameters + ", meta",
+        ),
+      ),
+      sixthParameterAndLegalComment: transpiler.transformSync(
+        wrapper(`/*! a license */\nexports.url = meta.url;\n`, parameters + ", meta"),
+      ),
     }).toEqual({
       transformSync: body,
       transform: body,
@@ -7024,6 +7034,8 @@ describe("a `// @bun @bun-cjs` file", () => {
       typescript: "f(a < b, b > c);\n",
       sixthParameter: "var meta = import.meta;\nexports.url = meta.url;\n",
       commaAfterParameters: body,
+      sixthParameterAndDirectives: `"use strict";\n"use custom";\n/*! a license */\n/*! more */\nvar meta = import.meta;\nexports.url = meta.url;\n`,
+      sixthParameterAndLegalComment: "var meta = import.meta;\n/*! a license */\nexports.url = meta.url;\n",
     });
   });
 

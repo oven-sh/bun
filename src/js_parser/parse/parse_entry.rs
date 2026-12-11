@@ -2722,10 +2722,15 @@ impl<'a, 'log> Parser<'a, 'log> {
                 decls: G::DeclList::init_one(decl),
                 ..Default::default()
             };
-            let after_directives = stmts
-                .iter()
-                .position(|stmt| !matches!(stmt.data, js_ast::StmtData::SDirective(_)))
-                .unwrap_or(stmts.len());
+            // Below the last directive of the prologue. A legal comment can stand inside the prologue.
+            let mut after_directives = 0;
+            for (i, stmt) in stmts.iter().enumerate() {
+                match stmt.data {
+                    js_ast::StmtData::SDirective(_) => after_directives = i + 1,
+                    js_ast::StmtData::SComment(_) => {}
+                    _ => break,
+                }
+            }
             stmts.insert(after_directives, p.s(local, loc));
         }
 

@@ -35,7 +35,7 @@ describe.each([
     "entriesAreNotLost",
     "piecesOfTextAreKeys",
     "methodsOfAnyReceiver",
-    "storesByNameStopAtFreezing",
+    "storesByNameMeetFreezingAndDeletion",
     "tableThatAllReadIsWritten",
     "storesOfAllSurviveGrowth",
     "loopsGoOnWhileAnotherThreadAppends",

@@ -259,7 +259,7 @@ const cases = {
       }
     });
   },
-  storesByNameStopAtFreezing() {
+  storesByNameMeetFreezingAndDeletion() {
     const opaque = value => Reflect.get({ value }, JSON.parse('"value"'));
     const makers = [
       () => ({ stamp: opaque(0) }),
@@ -280,6 +280,20 @@ const cases = {
       },
       [object => (stampWhenFrozen = Object.freeze(object).stamp)],
       object => same(object.stamp, stampWhenFrozen),
+    );
+    // A store that has found the slot filled must not fill it again behind a deletion, which has taken the key off the list.
+    intrude(
+      1500,
+      () => opaque(makers[made++ % makers.length]()),
+      (object, i) => {
+        for (let k = 0; k < 16; k++) object.stamp = i;
+      },
+      [object => delete object.stamp],
+      object => {
+        object.stamp = -1;
+        same(Object.keys(object).filter(key => key === "stamp").length, 1);
+        same(Object.values(object).at(-1), -1);
+      },
     );
   },
   tableThatAllReadIsWritten() {

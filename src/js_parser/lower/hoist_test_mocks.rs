@@ -315,7 +315,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     namespace_ref: import.namespace_ref,
                     alias,
                     import_record_index: import.import_record_index,
-                    was_originally_property_access: false,
                 }));
         }
         MockHoistOrder::LoweredImport

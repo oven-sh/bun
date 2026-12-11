@@ -4208,8 +4208,6 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EImportIdentifier(e) => {
                     // Potentially use a property access instead of an identifier
-                    let mut did_print = false;
-
                     let ref_ = if self.options.module_type != bundle_opts::Format::InternalBakeDev {
                         self.symbols().follow(e.ref_)
                     } else {
@@ -4219,39 +4217,10 @@ pub(crate) mod __gated_printer {
 
                     if symbol.import_item_status == js_ast::ImportItemStatus::Missing {
                         self.print_undefined(expr.loc, level);
-                        did_print = true;
-                    } else if let Some(namespace) = &symbol.namespace_alias {
-                        if (namespace.import_record_index as usize) < self.import_records.len() {
-                            let import_record =
-                                self.import_record(namespace.import_record_index as usize);
-                            if namespace.was_originally_property_access {
-                                did_print = true;
-                                self.print_space_before_identifier();
-                                self.add_source_mapping(expr.loc);
-                                self.print_namespace_alias(import_record, namespace);
-                            } else if import_record
-                                .flags
-                                .contains(ImportRecordFlags::WAS_ORIGINALLY_REQUIRE)
-                                && import_record.path.is_disabled
-                            {
-                                self.add_source_mapping(expr.loc);
-
-                                if import_record.flags.contains(
-                                    ImportRecordFlags::HANDLES_IMPORT_ERRORS
-                                        | ImportRecordFlags::WAS_UNRESOLVED,
-                                ) {
-                                    self.print_require_error(import_record.path.text);
-                                } else {
-                                    self.print_disabled_import();
-                                }
-                                did_print = true;
-                            }
-                        }
-
-                        if !did_print {
-                            did_print = true;
-                            self.print_space_before_identifier();
-                            self.add_source_mapping(expr.loc);
+                    } else {
+                        self.print_space_before_identifier();
+                        self.add_source_mapping(expr.loc);
+                        if let Some(namespace) = &symbol.namespace_alias {
                             self.print_symbol(namespace.namespace_ref);
                             let alias = namespace.alias.slice();
                             if lexer::is_identifier(alias) {
@@ -4264,13 +4233,9 @@ pub(crate) mod __gated_printer {
                                 self.print_string_literal_utf8(alias, false);
                                 self.print(b"]");
                             }
+                        } else {
+                            self.print_symbol(e.ref_);
                         }
-                    }
-
-                    if !did_print {
-                        self.print_space_before_identifier();
-                        self.add_source_mapping(expr.loc);
-                        self.print_symbol(e.ref_);
                     }
                 }
                 ExprData::EAwait(e) => {
@@ -4489,32 +4454,6 @@ pub(crate) mod __gated_printer {
                 self.print_string_characters_utf16(str.slice16(), c);
             } else {
                 self.print_string_characters_utf8(str.slice8(), c);
-            }
-        }
-
-        pub(crate) fn print_namespace_alias(
-            &mut self,
-            _import_record: &ImportRecord,
-            namespace: &G::NamespaceAlias,
-        ) {
-            self.print_symbol(namespace.namespace_ref);
-
-            // In the case of code like this:
-            // module.exports = require("foo")
-            // if "foo" is bundled
-            // then we access it as the namespace symbol itself
-            // that means the namespace alias is empty
-            if namespace.alias.is_empty() {
-                return;
-            }
-
-            if lexer::is_identifier(namespace.alias.slice()) {
-                self.print(b".");
-                self.print_identifier(namespace.alias.slice());
-            } else {
-                self.print(b"[");
-                self.print_string_literal_utf8(namespace.alias.slice(), false);
-                self.print(b"]");
             }
         }
 
@@ -5545,55 +5484,6 @@ pub(crate) mod __gated_printer {
                         return Ok(());
                     }
 
-                    // No need to copy the items: build a Vec of arena
-                    // borrows instead and swap-remove the borrows; the printer is
-                    // the only consumer of the filtered list, and a re-print
-                    // recomputes the identical filtering, so the AST write-back
-                    // is unnecessary.
-                    let mut array: Vec<&js_ast::ClauseItem> = slice_of(s.items).iter().collect();
-                    {
-                        let mut i: usize = 0;
-                        while i < array.len() {
-                            let item = array[i];
-
-                            if !item.original_name.slice().is_empty() {
-                                let symbol = self.symbols().get_const(item.name.ref_);
-                                if let Some(symbol) = symbol {
-                                    if let Some(namespace) = &symbol.namespace_alias {
-                                        if namespace.was_originally_property_access {
-                                            let import_record = self.import_record(
-                                                namespace.import_record_index as usize,
-                                            );
-                                            self.print(b"var ");
-                                            self.print_symbol(item.name.ref_);
-                                            self.print_equals();
-                                            self.print_namespace_alias(import_record, namespace);
-                                            self.print_semicolon_after_statement();
-                                            array.swap_remove(i);
-
-                                            if i < array.len() {
-                                                self.print_indent();
-                                                self.print_space_before_identifier();
-                                                self.print(b"export");
-                                                self.print_space();
-                                            }
-
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-
-                            i += 1;
-                        }
-
-                        if array.is_empty() {
-                            self.prev_stmt_tag = new_tag;
-                            return Ok(());
-                        }
-                        // The write-back into the AST is intentionally skipped (see note above).
-                    }
-
                     self.print(b"{");
 
                     if !s.is_single_line {
@@ -5602,7 +5492,7 @@ pub(crate) mod __gated_printer {
                         self.print_space();
                     }
 
-                    for (i, item) in array.iter().enumerate() {
+                    for (i, item) in slice_of(s.items).iter().enumerate() {
                         if i != 0 {
                             self.print(b",");
                             if s.is_single_line {

@@ -235,7 +235,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                                 namespace_ref: id.ref_,
                                                 alias: js_ast::StoreStr::new(name),
                                                 import_record_index,
-                                                was_originally_property_access: true,
                                             }));
                                     }
 

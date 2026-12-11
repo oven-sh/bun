@@ -246,6 +246,33 @@ devTest("export * as namespace", {
     await c.expectMessage("PASS");
   },
 });
+devTest('import * as ns; ns[""]', {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `
+      const value = 1;
+      export { value as "" };
+    `,
+    "common.cjs": `
+      module.exports = { "": "cjs" };
+    `,
+    "routes/index.ts": `
+      import * as esm from '../module';
+      import * as cjs from '../common.cjs';
+      export default function(req, meta) {
+        return new Response('Value: ' + JSON.stringify([esm[""], cjs[""]]));
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals('Value: [1,"cjs"]');
+    await dev.patch("routes/index.ts", {
+      find: "Value",
+      replace: "Patched",
+    });
+    await dev.fetch("/").equals('Patched: [1,"cjs"]');
+  },
+});
 devTest("ESM <-> CJS sync", {
   files: {
     "index.html": emptyHtmlFile({

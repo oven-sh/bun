@@ -1286,7 +1286,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                         namespace_ref,
                         alias: js_ast::StoreStr::new(name),
                         import_record_index,
-                        was_originally_property_access: false,
                     }));
             }
             import.items = js_ast::StoreSlice::new_mut(self.arena.alloc_slice_fill_iter([

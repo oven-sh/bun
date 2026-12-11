@@ -1870,7 +1870,14 @@ impl<'p, 's> Checker<'p, 's> {
                             c.note_state_was_read();
                         }
                         let (bases, in_place) = (BaseMembers::Inherited, Some(key));
-                        c.build_declared_shape(target, under, binding, bases, in_place, Some(resolving))
+                        c.build_declared_shape(
+                            target,
+                            under,
+                            binding,
+                            bases,
+                            in_place,
+                            Some(resolving),
+                        )
                     },
                     &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
@@ -3974,11 +3981,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut keys = Vec::with_capacity(props.len());
         for prop in props.iter() {
             let (is_undeclared, declaration_position) = self.order_of_property(prop);
-            keys.push((
-                is_undeclared,
-                declaration_position,
-                atoms.bytes(prop.name),
-            ));
+            keys.push((is_undeclared, declaration_position, atoms.bytes(prop.name)));
         }
         props.shrink_to_fit();
         if keys.is_sorted() {
@@ -9906,7 +9909,9 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(super) fn is_resolving_object_type(&self, ty: TypeId) -> bool {
         let mut calls = self.resolving_object_types.iter().rev();
-        calls.find(|it| it.resolving == ty).is_some_and(|it| !it.has_members)
+        calls
+            .find(|it| it.resolving == ty)
+            .is_some_and(|it| !it.has_members)
             && self.resolved_members(ty).is_none()
     }
 

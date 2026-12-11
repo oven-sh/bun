@@ -400,9 +400,51 @@ const cases = {
     for (let i = 0; i < 1500; i++) same(map.get(i * 1346269), i);
     same([...map].length, 1500);
   },
+
+  // A directory that stopped growing would leave every later key a list of segments to walk.
+  sparseDirectoryIsGivenUp() {
+    const before = numberOfStripedTables();
+    const map = new Map();
+    onThreads(1, () => {
+      for (const step of [1, 1346269]) {
+        striped(map);
+        for (let i = 0; i < 300; i++) map.set(i * step, i);
+      }
+    });
+    same(numberOfStripedTables() <= before, true);
+    same(map.size, 599);
+  },
+};
+
+function fillCage(map) {
+  const ends = onThreads(3, index => {
+    let key = index;
+    try {
+      for (; ; key += 3) map.set(key, key);
+    } catch (error) {
+      same(error instanceof RangeError, true);
+    }
+    for (let each = index; each < key; each += 3000) same(map.get(each), each);
+    return (key - index) / 3;
+  });
+  return ends[0] + ends[1] + ends[2];
+}
+
+// For a small BUN_JSC_markedBlockCageSizeInMB.
+const casesWithoutMemory = {
+  insertionThrows() {
+    fillCage(striped(new Map()));
+  },
+
+  fullMapCanBeRead() {
+    const map = new Map();
+    let count = fillCage(map);
+    for (const _ of map.keys()) count--;
+    same(count, 0);
+  },
 };
 
 for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[2]] : Object.keys(cases)) {
-  cases[name]();
+  (cases[name] ?? casesWithoutMemory[name])();
   console.log(name);
 }

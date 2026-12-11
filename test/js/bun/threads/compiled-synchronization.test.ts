@@ -54,6 +54,11 @@ describe.each([
     ])("%s", async name => {
       expect(await run([executable(), name])).toEqual(printing(name + "\n"));
     });
+
+    test("sleeperIsHandedTheLock", async () => {
+      const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+      expect(await run([executable(), "sleeperIsHandedTheLock"], env)).toEqual(printing("sleeperIsHandedTheLock\n"));
+    });
   });
 
   describe("a time limit", () => {
@@ -85,12 +90,21 @@ describe.each([
       "oldSegmentsKeepNewEntries",
       "deletedEntriesAreCollected",
       "keysThatDoNotSpread",
+      "sparseDirectoryIsGivenUp",
     ])("%s", async name => {
       expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
     });
 
     test.skipIf(availableParallelism() < 2)("come of contention", async () => {
       expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
+    });
+
+    test.each([
+      ["insertionThrows", eagerly],
+      ["fullMapCanBeRead", {}],
+    ])("in a small cage: %s", async (name, options) => {
+      const env = { ...options, BUN_JSC_markedBlockCageSizeInMB: "128" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
     });
 
     test("keep their order without a clock", async () => {

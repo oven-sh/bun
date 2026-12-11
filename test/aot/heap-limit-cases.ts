@@ -242,9 +242,6 @@ const endedForRequestThatMayNotFail = ({ stderr, exitCode }: { stderr: string; e
       "FATAL: out of memory. The limit on address space (ulimit -v) leaves no room for more JavaScript objects. Raise the limit.\n") ||
   (exitCode !== 0 && stderr.includes("Segmentation fault at address 0xBBADBEEF"));
 
-// CI sets this flag, and its search for children at exit allocates. With hardened malloc, buffers can have left it no room. These programs have no children.
-const exitsWithoutAllocating: Record<string, string> = hasHardenedMalloc ? { BUN_FEATURE_FLAG_NO_ORPHANS: "0" } : {};
-
 // It is one run of 3,000 on Linux arm64 with musl. Of twenty runs one may end so. Every other run prints what the case expects.
 async function expectWithAddressSpaceUsedUp(
   limit: number,
@@ -254,10 +251,7 @@ async function expectWithAddressSpaceUsedUp(
 ) {
   const results = await Promise.all(
     Array.from({ length: 20 }, () =>
-      run(["sh", "-c", `ulimit -c 0 && ulimit -v ${limit} && exec ./program`], cwd, {
-        ...exitsWithoutAllocating,
-        ...env,
-      }),
+      run(["sh", "-c", `ulimit -c 0 && ulimit -v ${limit} && exec ./program`], cwd, env),
     ),
   );
   const others = results.filter(result => !endedForRequestThatMayNotFail(result));
@@ -2578,7 +2572,6 @@ console.log("alive");
             ...(await Promise.all(
               Array.from({ length: 20 }, () =>
                 run(["sh", "-c", `ulimit -c 0 && ulimit -v ${limit} && exec ./program`], String(folder), {
-                  ...exitsWithoutAllocating,
                   BUN_JSC_numberOfGCMarkers: "64",
                 }),
               ),

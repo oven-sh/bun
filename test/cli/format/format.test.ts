@@ -2547,7 +2547,7 @@ describe.concurrent("bun fmt", () => {
 
   describe("YAML whose values Prettier changes", () => {
     // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
-    // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.
+    // scalar that became a marker, a byte order mark that was the start of a key, or something that can't be parsed.
     test.each([
       ["? |+\n  a\n\n:   m\n", "? |+\n  a\n\n: m\n", "? |+\n  a\n\n\n: m\n"],
       ["k:   l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n", "k: l\n? >+\n  a\n\n\n"],
@@ -2590,6 +2590,29 @@ describe.concurrent("bun fmt", () => {
       ],
       ["  a: |1\n    x\n   y\n", "a: |1\n  x\n y\n", "a: |1\n    x\n   y\n"],
       ["-   - |1\n       x\n      y\n", "- - |1\n     x\n    y\n", "- - |1\n       x\n      y\n"],
+      // An empty line after the comment of a block scalar is part of the string.
+      ["x:   | # c\n\n  b\n", "x: | # c\n\n  b\n", "x: | # c\n\n\n  b\n"],
+      // A comment ends with the line, so what follows it isn't printed behind it.
+      ["{ x:   , # c\n  y: 1 }\n", "{\n  x: , # c\n  y: 1,\n}\n", "{\n  x: ,# c\n  y: 1,\n}\n"],
+      ["{ x: 1,\n  y:\n     # c\n}\n", "{\n  x: 1,\n  y,\n  # c\n}\n", "{ x: 1, y:\n    # c }\n"],
+      [
+        "{ x: 1,\n  y: 2,\n     # c\n  z: 3 }\n",
+        "{\n  x: 1,\n  y: 2,\n  # c\n  z: 3,\n}\n",
+        "{ x: 1, y:\n    2\n    # c, z: 3 }\n",
+      ],
+      ["{ : \n  # c\n}\n", "{\n  : ,\n  # c\n}\n", "{\n  : ,\n  # c}\n"],
+      // There's no comma in an empty collection.
+      ["a:   [\n  # b,\n]\n", "a: [\n    # b,\n  ]\n", "a: [\n    ,\n    # b,\n  ]\n"],
+      ["a:   {\n  # b: c,\n}\n", "a: {\n    # b: c,\n  }\n", "a: {\n    ,\n    # b: c,\n  }\n"],
+      // A comment that's indented like a block scalar would be part of it.
+      ["-   |\n  a\n # b\n- c\n", "- |\n  a\n # b\n- c\n", "- |\n  a\n  # b\n- c\n"],
+      // `: a: b` can't be parsed.
+      [":\n  a:   b\n", ":\n  a: b\n", ": a: b\n"],
+      [":\n-   a\n", ":\n  - a\n", ": - a\n"],
+      // `---` and `...` at the start of a line end the document.
+      ["  a\n  --- b\n", "a\n  --- b\n", "a\n--- b\n"],
+      ["# a\n  --- b\n", "# a\n  --- b\n", "# a\n--- b\n"],
+      ['  "a\n  ... b"\n', '"a\n  ... b"\n', '"a\n... b"\n'],
     ])("%j", async (before, after, byPrettier) => {
       expect(after).not.toBe(byPrettier);
       expect(Bun.YAML.parse(after)).toEqual(Bun.YAML.parse(before));
@@ -2611,6 +2634,23 @@ describe.concurrent("bun fmt", () => {
         expect(result.exitCode).toBe(0);
       },
     );
+
+    test("a comment between an empty key and its value stays", async () => {
+      const result = await format({ "a.yaml": "?\n  # k\n:\n  a: b\n" }, [], { reads: ["a.yaml"] });
+      expect(result.files).toEqual({ "a.yaml": "?\n  # k\n: a: b\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("--prose-wrap=always doesn't wrap a line of a folded scalar that's indented more", async () => {
+      // A line break in it would be part of the string. Prettier 3.9.9 prints `    a a\n  a\n`.
+      const before = "text:   >\n  one\n    a a a\n";
+      const after = "text: >\n  one\n    a a a\n";
+      const result = await format({ "a.yaml": before }, ["--prose-wrap=always", "--print-width=7"], {
+        reads: ["a.yaml"],
+      });
+      expect(result.files).toEqual({ "a.yaml": after });
+      expect(result.exitCode).toBe(0);
+    });
 
     test("--debug-check reports a scalar that would change", async () => {
       // With no indentation, as in Prettier, the text of the scalar becomes the next key: `a: >\nb: c\n`.

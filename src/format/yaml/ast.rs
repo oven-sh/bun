@@ -1313,6 +1313,21 @@ fn should_own_end_comment(nodes: &[Node<'_>], id: Id, comment: Position) -> bool
     }
     match node.kind {
         Kind::SequenceItem => comment.start.column > node.position.start.column,
+        // Between braces or brackets a comma or a bracket comes after the pair. Prettier prints it in the comment.
+        Kind::MappingKey | Kind::MappingValue
+            if node.parent.is_some_and(|parent| {
+                let parent = &nodes[parent.index()];
+                let end = parent
+                    .children
+                    .last()
+                    .map(|value| nodes[value.index()].position);
+                parent.kind == Kind::FlowMappingItem
+                    && (node.kind == Kind::MappingValue
+                        || end.is_none_or(|value| value.start.offset == value.end.offset))
+            }) =>
+        {
+            false
+        }
         Kind::MappingKey | Kind::MappingValue => {
             let parent_column = node
                 .parent

@@ -755,20 +755,26 @@ impl BunTest {
 
     fn propagate(&self, child: &BaseScope) {
         if child.only.get() != Only::No {
-            // note that we overwrite '.yes' with '.contains' to support only-inside-only
-            for scope in self.scopes_from(child.parent) {
-                match scope.base.only.replace(Only::Contains) {
-                    Only::Contains => break, // already marked
-                    Only::Yes => test_context::suite_mode_changed(scope),
-                    Only::No => {}
-                }
-            }
+            self.propagate_only(child.parent);
         }
         if child.has_callback.get() {
             for scope in self.scopes_from(child.parent) {
                 if scope.base.has_callback.replace(true) {
                     break; // already marked
                 }
+            }
+        }
+    }
+
+    /// Out of line, so that a registration without `only` pays for nothing in it.
+    #[inline(never)]
+    fn propagate_only(&self, innermost: Option<ScopeId>) {
+        // note that we overwrite '.yes' with '.contains' to support only-inside-only
+        for scope in self.scopes_from(innermost) {
+            match scope.base.only.replace(Only::Contains) {
+                Only::Contains => break, // already marked
+                Only::Yes => test_context::suite_mode_changed(scope),
+                Only::No => {}
             }
         }
     }

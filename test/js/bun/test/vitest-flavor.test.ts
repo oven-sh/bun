@@ -946,7 +946,7 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
     );
     expect({ log, errors, exitCode }).toEqual({
       log: [
-        "Cannot use TestRunner.getCurrentSuite() during preload.",
+        "Cannot use TestRunner.getCurrentSuite() outside of a test file.",
         "preload beforeEach a.test.js",
         "a.test.js in a.test.js",
         "preload beforeEach b.test.js",

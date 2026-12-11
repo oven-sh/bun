@@ -540,7 +540,10 @@ pub(crate) fn get_current_test(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
 #[optimize(size)]
 pub(crate) fn get_current_suite(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
     let global = cx.global();
-    let buntest = super::bun_test::js_fns::clone_active_strong(global, Signature::Str(b"TestRunner.getCurrentSuite()"))?;
+    let active = super::bun_test::clone_active_strong().filter(|_| !global.bun_vm().is_in_preload.get());
+    let Some(buntest) = active else {
+        return Err(global.throw(format_args!("Cannot use TestRunner.getCurrentSuite() outside of a test file.")));
+    };
     let scope = match buntest.phase.get() {
         Phase::Collection => buntest.collection.active_scope.get(),
         Phase::Execution | Phase::Done => ScopeId::ROOT,

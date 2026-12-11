@@ -1,6 +1,7 @@
 #include "root.h"
 #include "BunJSThreads.h"
 
+#include "Bindgen/OwningThread.h"
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
 #include "FormatStackTraceForJS.h"
@@ -79,12 +80,6 @@ extern "C" void Bun__JSThreads__unlockWord(ThreadLocks::Word* word)
     ThreadLocks::unlock(*word);
 }
 
-extern "C" NEVER_INLINE bool Bun__JSThreads__isInHeapOfThisThread(EncodedJSValue encodedValue)
-{
-    JSValue value = JSValue::decode(encodedValue);
-    return !value || !value.isCell() || &value.asCell()->owningVM() == &value.asCell()->vm();
-}
-
 extern "C" NEVER_INLINE EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalObject* globalObject, const BunString* message)
 {
     return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString(), JSValue()));
@@ -105,7 +100,8 @@ extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
 extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
 extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
-extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*);
+extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, uint64_t threadID);
+extern "C" void Bun__JSThreads__becomeHeir();
 extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
 extern "C" uint32_t Bun__JSThreads__newContextIdentifier();
 extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
@@ -244,7 +240,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         --stateOfThisThread->numberOfEventLoops;
     }
 
-    void* claimEventLoop(VM&, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox); }
+    void* claimEventLoop(VM& vm, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox, vm.groupMember()->threadID); }
     void switchToEventLoop(VM&, void* seat) final { Bun__JSThreads__switchToEventLoop(seat); }
 
     static void destroyOtherContexts(JSGlobalObject* globalObject)
@@ -311,6 +307,15 @@ class ThreadHost final : public ThreadScheduler::Client {
     JSGlobalObject* realmToResumeIn(VM& vm) final
     {
         return WebCore::clientData(vm)->defaultGlobalObject;
+    }
+
+    JSObject* functionOfRequestedThread(VM& vm) final
+    {
+        return JSNativeStdFunction::create(vm, realmToResumeIn(vm), 0, emptyString(), [](JSGlobalObject* realm, CallFrame*) {
+            Bun__JSThreads__becomeHeir();
+            Bindgen::becomeOwner(realm->vm());
+            return encodedJSUndefined();
+        });
     }
 
     void postTask(VM& vm, void (*function)(VM&)) final
@@ -460,9 +465,9 @@ extern "C" void Bun__JSThreads__shutDown(VM* vm)
     vm->group()->scheduler().shutDownThreads();
 }
 
-extern "C" void* Bun__JSThreads__ownerOf(EncodedJSValue cell)
+extern "C" void Bun__JSThreads__requestThread(VM* vm)
 {
-    return WebCore::clientData(JSValue::decode(cell).asCell()->owningVM())->bunVM;
+    ThreadScheduler::requestThread(*vm);
 }
 
 extern "C" WebCore::EventLoopTask* Bun__JSThreads__createTask(JSGlobalObject* globalObject, EncodedJSValue value, void (*run)(JSGlobalObject*, EncodedJSValue, const void*), const void* function)

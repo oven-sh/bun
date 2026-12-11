@@ -29,7 +29,6 @@ struct BindingsOfThread {
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(OfEventLoop);
 
         JSC::Strong<JSC::JSObject> subtleCrypto;
-        JSC::Strong<JSC::JSObject> standInsOfClasses; // Bindgen/OwningThread.cpp
         std::array<Deque<UnsettledOutput>, 2> unsettledOutput; // Of stdout and of stderr.
     };
 
@@ -47,8 +46,9 @@ struct BindingsOfThread {
     Vector<std::unique_ptr<OfEventLoop>> ofEventLoops;
     // A WeakMap, for standInOnThisThread().
     JSC::Strong<JSC::JSObject> standIns;
-    // A WeakMap, for markAsOfThisThread().
-    JSC::Strong<JSC::JSObject> seatsOfCells;
+    // WeakMaps, for Bindgen/OwningThread.cpp.
+    JSC::Strong<JSC::JSObject> standInsOfClasses;
+    JSC::Strong<JSC::JSObject> standInsOfSignals;
     std::unique_ptr<SecureContextCache> secureContextCache;
     bool isInsideErrorPrepareStackTraceCallback { false };
 };

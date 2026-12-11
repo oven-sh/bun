@@ -15,10 +15,10 @@ use bun_core::scoped::ScopedFlag as _;
 use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
-use super::Blocking;
 use super::loader::SharedLoaderSettings;
 use super::seats;
 use super::settings::SharedSettings;
+use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
 use crate::webcore::DomContext;
@@ -39,7 +39,6 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
-    safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
         value: JSValue,
@@ -542,7 +541,17 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             break;
         }
         close_what_is_left(vm);
-        if !vm.script_allowed() || (try_become_idle(vm) && seats::try_release(false)) {
+        if vm.script_allowed() && seats::may_have_file_polls() {
+            vm.auto_tick_active();
+            run_event_loop(vm);
+            close_what_is_left(vm);
+        }
+        if !vm.script_allowed() {
+            break;
+        }
+        let owner = seats::owner();
+        if try_become_idle(vm) && seats::try_release(false) {
+            seats::leave_file_polls_to_heir(vm, owner);
             break;
         }
     }
@@ -683,7 +692,7 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
 pub type PostedFunction = fn(&JSGlobalObject, JSValue) -> JsResult<()>;
 
 /// Calls `function` with `value` in a task of `to`, which is a thread of the same realm.
-pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
+pub fn post(to: &Owner, global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
     unsafe extern "C" fn run(global: &JSGlobalObject, value: JSValue, function: *const ()) {
         // SAFETY: it is the argument of `post`.
         let function = unsafe { core::mem::transmute::<*const (), PostedFunction>(function) };
@@ -693,7 +702,7 @@ pub fn post(to: &VmHandle, global: &JSGlobalObject, value: JSValue, function: Po
         });
     }
     let task = Bun__JSThreads__createTask(global, value, run, function as *const ());
-    drop(to.post::<CppTask>(task));
+    to.post::<CppTask>(task);
 }
 
 /// Wakes the event loop of `vm`, unless it is the caller's.
@@ -708,20 +717,13 @@ pub unsafe fn wake_if_elsewhere(vm: NonNull<VirtualMachine>) {
     }
 }
 
-/// The native thread that allocated `cell`.
-pub fn owner_of(cell: JSValue) -> VmHandle {
-    let owner = Bun__JSThreads__ownerOf(cell).cast::<VirtualMachine>();
-    // SAFETY: a VM outlives its cells. The handle is for other threads.
-    unsafe { owner.as_ref() }.handle_ref().clone()
-}
-
-/// Calls `function` with `cell` in a task of the native thread that allocated it. If the `Thread`
-/// that did has ended, the task is part of a later one.
+/// Calls `function` with `cell` in a task of the Thread that it belongs to.
 pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFunction) {
-    post(&owner_of(cell), global, cell, function);
+    post(&Owner::of(cell), global, cell, function);
 }
 
 /// Calls `function` with `value` in a task of the thread that made the realm.
 pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
-    post(global.bun_vm().root_handle(), global, value, function);
+    let vm = global.bun_vm().root_handle().clone();
+    post(&Owner { vm, id: 0 }, global, value, function);
 }

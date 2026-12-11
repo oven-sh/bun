@@ -1122,7 +1122,7 @@ When the size grows, the member that grew it calls `heap.report_extra_memory(thi
 ### Threads
 
 With [`new Thread`](/runtime/threads), any thread can get hold of an instance. An instance belongs to the thread that
-allocated its object, which is also the one that finalizes it. `threads` says who else may use the struct. Without
+allocated its object. Any thread that shares that thread's VM can finalize it. `threads` says who else may use the struct. Without
 `--useJSThreads` it has no effect.
 
 | `threads`           | Who may use the struct                                                                             | What a cast such as `as_class_ref` gives            |

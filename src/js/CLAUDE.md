@@ -87,7 +87,7 @@ With `--useJSThreads`, and in a compiled program that uses `Thread`, every threa
 - Fill a lazily made table in a local variable, then store it.
 - Scratch state, a pool, a native handle or a `/g` RegExp used with `exec()` at module scope: one for each thread (`ofThread`, `perThread`).
 - Never change a global for the duration of a call (`Error.stackTraceLimit`), and never keep `$asyncContext` in a constant.
-- An object that works from an event loop calls `checkOwner` before it changes any state.
+- An object that works from an event loop calls `takeOwnership` in its constructor, and `checkOwner` before it changes any state.
 
 ## Build Process
 

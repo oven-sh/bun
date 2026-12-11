@@ -29,6 +29,8 @@ struct ThreadState {
     RejectedPromiseQueue rejectedPromises;
     // Stands in for the global object, whose lock every thread would be taking.
     JSC::JSCell* ownerOfRejectedPromises { nullptr };
+    // For Bindgen::takeOwnership() of the cells of this heap, by any thread.
+    std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
     unsigned numberOfEventLoops { 0 };
     // Pointers, so that a program without these modules links none of their code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };

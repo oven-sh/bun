@@ -203,7 +203,7 @@ impl TimeoutObject {
         if !vm.context_may_name(vm.context_of_caller(), timer.event_loop_timer.context()) {
             return;
         }
-        if let Some(owner) = owner.clone().filter(|owner| *owner != vm.handle()) {
+        if let Some(owner) = owner.clone().filter(|owner| !owner.is_current_thread(vm)) {
             timer.shared.add(Request::Cancel);
             drop(timers);
             let id = JSValue::js_number(id as f64);
@@ -389,7 +389,7 @@ impl TimeoutObject {
         }
         let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
         if !self.id_was_read.load(Ordering::Relaxed) {
-            let owner = js_threads::enabled().then(|| js_threads::owner_of(this));
+            let owner = js_threads::enabled().then(|| js_threads::Owner::of(this));
             timers.put_no_clobber(self.id, NamedTimer { timer: self, owner })?;
             self.id_was_read.store(true, Ordering::Release);
         }

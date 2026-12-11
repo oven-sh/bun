@@ -3,11 +3,14 @@
 
 #include "BindingsOfThread.h"
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedPerformance.h"
 #include "SharedNative.h"
 #include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/DeferredWorkTimer.h>
+#include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/IsoSubspaceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
@@ -16,18 +19,103 @@
 
 namespace Bun::Bindgen {
 
+extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
+
+uint64_t becomeOwner(JSC::VM& vm)
+{
+    return Bun__JSThreads__ownerOfSeat() ?: JSC::JSThread::currentID(vm);
+}
+
+uint64_t becomeOwnerThatTakesTasks(JSC::VM& vm)
+{
+    Bun__JSThreads__willUseEventLoop();
+    return becomeOwner(vm);
+}
+
+static Owner decodeOwner(JSC::VM& vmOfCell, JSC::JSValue value)
+{
+    if (auto* box = dynamicDowncast<JSC::InternalFieldTuple>(value))
+        return decodeOwner(box->owningVM(), box->getInternalField(0));
+    return { vmOfCell, value.isNumber() ? static_cast<uint64_t>(value.asNumber()) : 0 };
+}
+
+Owner ownerOf(const JSC::JSCell* cell)
+{
+    JSC::VM& vm = cell->owningVM();
+    if (!vm.isThreadVM())
+        return { vm, 0 };
+    if (auto* stamp = JSC::IsoSubspace::stampOf(cell))
+        return { vm, stamp->load(std::memory_order_relaxed) };
+    JSC::JSWeakMap* owners = threadState(vm)->ownersOfCells;
+    return decodeOwner(vm, owners ? owners->get(const_cast<JSC::JSCell*>(cell)) : JSC::jsUndefined());
+}
+
+Owner takeOwnership(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
+{
+    if (Owner owner = ownerOf(cell); owner.id || !owner.vm.isThreadVM() || JSC::IsoSubspace::stampOf(cell))
+        return owner;
+    JSC::VM& vm = globalObject->vm();
+    JSC::VM& vmOfCell = cell->owningVM();
+    JSC::JSValue owner = JSC::jsNumber(vm.isThreadVM() ? becomeOwner(vm) : 0);
+    if (&vm != &vmOfCell)
+        owner = JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), owner, JSC::jsUndefined());
+
+    auto& slot = threadState(vmOfCell)->ownersOfCells;
+    JSC::JSWeakMap* owners = slot;
+    if (!owners) [[unlikely]] {
+        auto* created = JSC::JSWeakMap::create(vm, globalObject->weakMapStructure());
+        if (slot.compare_exchange_strong(owners, created))
+            vm.heap.protect(owners = created);
+    }
+    JSC::CellLocker locker { owners };
+    if (JSC::JSValue earlier = owners->get(cell); !earlier.isUndefined())
+        return decodeOwner(vmOfCell, earlier);
+    owners->set(vm, cell, owner);
+    return decodeOwner(vmOfCell, owner);
+}
+
+bool isCurrentThread(JSC::VM& vm, Owner owner)
+{
+    // A VM also sweeps, and is torn down, with no Thread.
+    uint64_t current = JSC::JSThread::currentID(vm);
+    return &owner.vm == &vm && (owner.id == current || !owner.id || !current || owner.id == Bun__JSThreads__ownerOfSeat());
+}
+
 bool belongsToAnotherThreadSlow(const JSC::JSCell* cell)
+{
+    return !isCurrentThread(cell->vm(), ownerOf(cell));
+}
+
+bool isInHeapOfAnotherVMSlow(const JSC::JSCell* cell)
 {
     return &cell->owningVM() != &cell->vm();
 }
 
-// A timeline ends with its Thread. What listens to a signal is told even after that.
-static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm, bool outliveThread)
+// What listens to a signal is told even after its Thread has ended. So the signal keeps a list of the stand-ins of this VM alive,
+// and one that nothing follows any more goes to the next Thread.
+static JSC::JSValue standInForSignal(JSC::VM& vm, JSC::JSGlobalObject* realm, Generated::JSAbortSignal* signal)
 {
-    if (JSC::JSThread* thread = vm.groupMember()->thread; thread && !outliveThread)
+    uint64_t owner = becomeOwnerThatTakesTasks(vm);
+    auto& all = BindingsOfThread::of(vm).standInsOfSignals;
+    if (!all)
+        all.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
+    auto* lists = uncheckedDowncast<JSC::JSWeakMap>(all.get());
+    JSC::JSValue standIn = signal->findStandIn(realm);
+    if (standIn.isCell()) {
+        if (auto* stamp = JSC::IsoSubspace::stampOf(standIn.asCell()))
+            stamp->store(owner, std::memory_order_relaxed);
+        return standIn;
+    }
+    standIn = signal->createStandIn(realm);
+    lists->set(vm, signal, JSC::InternalFieldTuple::create(vm, realm->internalFieldTupleStructure(), standIn, lists->get(signal)));
+    return standIn;
+}
+
+static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* realm)
+{
+    if (JSC::JSThread* thread = vm.groupMember()->thread)
         return thread->locals(vm);
-    Bun__JSThreads__willUseEventLoop();
-    auto& standIns = BindingsOfThread::ofEventLoop(vm).standInsOfClasses;
+    auto& standIns = BindingsOfThread::of(vm).standInsOfClasses;
     if (!standIns)
         standIns.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
@@ -64,13 +152,13 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     // To its callers this is a cast.
     JSC::DeferGCForAWhile deferGC(vm);
     JSC::JSGlobalObject* realm = JSC::asObject(cell)->realm();
-    JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm, signal);
+    JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
         if (isRedisClient)
             standIn = createDefaultRedisClient.load()(realm);
         else
-            standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
+            standIn = signal ? standInForSignal(vm, realm, signal) : Generated::JSPerformance::createForRealm(realm);
         if (!standIn)
             return nullptr;
         standIns->set(vm, cell, standIn);
@@ -135,9 +223,22 @@ extern "C" JSC::JSCell* Bun__Bindgen__forThisThread(JSC::JSCell* cell)
     return forThisThreadSlow(cell);
 }
 
-extern "C" const BunVmHandleRef* Bun__Bindgen__retainOwningThread(JSC::JSCell* cell)
+extern "C" NEVER_INLINE bool Bun__Bindgen__belongsToAnotherThread(JSC::EncodedJSValue encodedValue)
 {
-    return RefPtr { WebCore::clientData(cell->owningVM())->vmHandle }.leakRef();
+    JSC::JSValue value = JSC::JSValue::decode(encodedValue);
+    return value && value.isCell() && belongsToAnotherThreadSlow(value.asCell());
+}
+
+extern "C" void Bun__Bindgen__takeOwnership(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)
+{
+    takeOwnership(globalObject, cell);
+}
+
+extern "C" void* Bun__Bindgen__ownerOf(JSC::JSCell* cell, uint64_t* id)
+{
+    Owner owner = ownerOf(cell);
+    *id = owner.id;
+    return WebCore::clientData(owner.vm)->bunVM;
 }
 
 extern "C" unsigned Bun__Bindgen__suspendLocks()

@@ -87618,8 +87618,11 @@ SQLITE_PRIVATE void sqlite3VdbeSwap(Vdbe *pA, Vdbe *pB){
   pA->zNormSql = pB->zNormSql;
   pB->zNormSql = zTmp;
 #endif
-  pB->expmask |= pA->expmask;
-  pB->smimask |= pA->smimask;
+  /* Bun: from SQLite 3.55.0, https://github.com/sqlite/sqlite/commit/795e28a89e. The statement that sqlite3Reprepare()
+  ** compiled keeps its own expmask and smimask. With the masks of the old statement ORed in, a parameter that
+  ** the new plan depends on could count as one that only matters when it is 0 or 1, and a new value for it
+  ** did not compile the statement again: wrong rows after CREATE INDEX ... WHERE col = <the bound value>.
+  ** The update to 3.55.0 or later replaces this file and this patch with it. */
   pB->prepFlags = pA->prepFlags;
   memcpy(pB->aCounter, pA->aCounter, sizeof(pB->aCounter));
   pB->aCounter[SQLITE_STMTSTATUS_REPREPARE]++;

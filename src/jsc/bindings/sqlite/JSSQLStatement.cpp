@@ -70,6 +70,7 @@ static constexpr int32_t kOwnedByDatabaseFlag = 1 << 3;
 
 #include "SqliteCallbackRoots.h"
 #include "SqliteUserFunction.h"
+#include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 
 #if !USE(SYSTEM_MALLOC)
@@ -962,24 +963,35 @@ struct SQLiteBinder {
             return false;
         }
 
-        sqlite3_clear_bindings(stmt);
+        sqliteBeforeBind(stmt);
         if (named)
             return bindNamed(named);
 
         unsigned count = values->length();
-        if (!count)
-            return true;
-
         unsigned required = sqlite3_bind_parameter_count(stmt);
         if (count != required) {
+            // An empty list is not a mismatch: it gives no parameter a value.
+            if (!count) {
+                for (unsigned i = 1; i <= required; i++) {
+                    if (!bindNull(i))
+                        return false;
+                }
+                return true;
+            }
             // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
             if (atPrepare && values == arguments.asCell())
                 return true;
             throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count)));
+            bindNullFrom(1);
             return false;
         }
 
-        for (unsigned i = 0; i < count; i++) {
+        unsigned i = 0;
+        auto nullTheRest = makeScopeExit([&] {
+            if (i < count) [[unlikely]]
+                bindNullFrom(i + 1);
+        });
+        for (; i < count; i++) {
             JSC::JSValue value = element(values, i);
             RETURN_IF_EXCEPTION(scope, false);
             if (!bindValue(i + 1, value))
@@ -990,12 +1002,37 @@ struct SQLiteBinder {
 
 private:
     // Script that ran during a property read can have finalized `stmt` (statement.finalize(), db.close()).
+    bool isStillAlive() const
+    {
+        return statement ? statement->stmt.get() == stmt : versionDB->handle() == db;
+    }
+
     bool checkStillAlive()
     {
-        if (statement ? statement->stmt.get() == stmt : versionDB->handle() == db) [[likely]]
+        if (isStillAlive()) [[likely]]
             return true;
         throwException(globalObject, scope, createError(globalObject, statement ? finalizedMessage(statement) : "Database has closed"_s));
         return false;
+    }
+
+    // For a parameter that a call gives no value. SQLite refuses when script that the call ran left `stmt` in a
+    // run: the call must not go on and read the rows of that run.
+    bool bindNull(int i)
+    {
+        if (sqlite3_bind_null(stmt, i) == SQLITE_OK) [[likely]]
+            return true;
+        throwException(globalObject, scope, createSQLiteError(globalObject, db));
+        return false;
+    }
+
+    // After the throw of a call that fails: a later call without values must not run with what an earlier call
+    // bound to the parameters that this one did not reach. A bind that works resets the connection's error.
+    NEVER_INLINE void bindNullFrom(int first)
+    {
+        if (!isStillAlive())
+            return;
+        for (int i = first, count = sqlite3_bind_parameter_count(stmt); i <= count; i++)
+            sqlite3_bind_null(stmt, i);
     }
 
     JSC::JSValue element(JSC::JSArray* array, unsigned i)
@@ -1046,7 +1083,12 @@ private:
             return value;
         };
 
-        for (unsigned i = 0; i < count; i++) {
+        unsigned i = 0;
+        auto nullTheRest = makeScopeExit([&] {
+            if (i < count) [[unlikely]]
+                bindNullFrom(i + 1);
+        });
+        for (; i < count; i++) {
             JSC::JSValue value;
             if (names.isEmpty() || names[i].prefixed.isNull()) {
                 value = ownProperty({}, i);
@@ -1060,8 +1102,11 @@ private:
             RETURN_IF_EXCEPTION(scope, false);
 
             if (!value) {
-                if (!strict)
+                if (!strict) {
+                    if (!bindNull(i + 1))
+                        return false;
                     continue;
+                }
                 throwException(globalObject, scope, createError(globalObject, makeString("Missing parameter \""_s, missingParameter(i), "\""_s)));
                 return false;
             }
@@ -1089,7 +1134,7 @@ private:
             return true;
 
         if (result == kExceptionPending)
-            sqlite3_clear_bindings(stmt);
+            bindNullFrom(1);
         else if (result == kUnsupportedValue)
             throwException(globalObject, scope, createTypeError(globalObject, "Binding expected string, TypedArray, boolean, number, bigint or null"_s));
         else
@@ -2626,6 +2671,14 @@ void JSSQLStatement::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 }
 
 DEFINE_VISIT_CHILDREN(JSSQLStatement);
+
+JSC_DEFINE_HOST_FUNCTION(jsSQLStatementReprepareCountForTesting, (JSC::JSGlobalObject*, JSC::CallFrame* callFrame))
+{
+    auto* statement = dynamicDowncast<JSSQLStatement>(callFrame->argument(0));
+    if (!statement || !statement->stmt)
+        return JSValue::encode(jsUndefined());
+    return JSValue::encode(jsNumber(sqlite3_stmt_status(statement->stmt.get(), SQLITE_STMTSTATUS_REPREPARE, 0)));
+}
 
 JSValue createJSSQLStatementConstructor(Zig::GlobalObject* globalObject)
 {

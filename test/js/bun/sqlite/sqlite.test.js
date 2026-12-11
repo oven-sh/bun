@@ -4406,6 +4406,134 @@ describe("binding values", () => {
       { a: null },
     ]);
   });
+
+  // sqlite3_clear_bindings() before the binds expired every statement whose plan had read a bound value. Since
+  // SQLite 3.54 the plan of `g = ?` under an ORDER BY does that, and each call compiled the SQL again (#50273).
+  describe("a call with values does not make SQLite compile the statement again", () => {
+    const compiledAgain = internalForTesting.sqliteStatementReprepareCount;
+    const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
+    // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
+    // those give wrong rows without it, so there every call compiles the statement again.
+    const keepsTheClear = (() => {
+      if (!isMacOS) return false;
+      using db = new Database(":memory:");
+      return /^3\.54\.[01]$/.test(db.query("SELECT sqlite_version() AS v").get().v);
+    })();
+
+    function open(options) {
+      const db = new Database(":memory:", options);
+      db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, g, pos INTEGER NOT NULL, x)");
+      db.run("CREATE UNIQUE INDEX t_g_pos ON t (g, pos)");
+      return db;
+    }
+
+    // run(), because a run that returns a row sets the count back to 0.
+    function compiledAgainIn100Calls(db, statement, args) {
+      statement.run(...args(0));
+      const before = compiledAgain(statement);
+      for (let i = 1; i <= 100; i++) statement.run(...args(i));
+      return compiledAgain(statement) - before;
+    }
+
+    it.skipIf(keepsTheClear).each([
+      ["numbers", ORDERED, i => [i + 2]],
+      ["the number 0", ORDERED, () => [0]],
+      ["the number 1", ORDERED, () => [1]],
+      ["true", ORDERED, () => [true]],
+      ["0 and 1 in turns", ORDERED, i => [i & 1]],
+      ["bigints", ORDERED, i => [BigInt(i + 2)]],
+      ["strings", ORDERED, i => ["g" + i]],
+      ["a list", ORDERED, i => [[i + 2]]],
+      ["ORDER BY the rowid", "SELECT id FROM t WHERE g = ? ORDER BY id", i => [i + 2]],
+      ["GROUP BY", "SELECT count(*) FROM t WHERE g = ? GROUP BY pos", i => [i + 2]],
+      ["a named parameter", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ $g: i + 2 }]],
+      ["a named parameter without its prefix", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ g: i + 2 }]],
+      ["a named parameter and one that gets no value", "SELECT id FROM t WHERE g = $g AND x IS $x ORDER BY pos", i => [{ $g: i + 2 }]], // prettier-ignore
+    ])("%s", (_, sql, args) => {
+      using db = open();
+      expect({
+        "db.query()": compiledAgainIn100Calls(db, db.query(sql), args),
+        "db.prepare()": compiledAgainIn100Calls(db, db.prepare(sql), args),
+      }).toEqual({ "db.query()": 0, "db.prepare()": 0 });
+    });
+
+    it.skipIf(keepsTheClear)("strict and safeIntegers", () => {
+      using db = open({ strict: true, safeIntegers: true });
+      const statement = db.query("SELECT id FROM t WHERE g = $g ORDER BY pos");
+      expect(compiledAgainIn100Calls(db, statement, i => [{ g: BigInt(i + 2) }])).toBe(0);
+    });
+
+    it("the rows are those of the values of each call", () => {
+      using db = open();
+      db.run("INSERT INTO t (g, pos) VALUES (0, 0), (1, 0), (1, 1), (5, 0), ('five', 0)");
+      const statement = db.query(ORDERED);
+      expect([5, 1, 0, true, false, "five", 5n, 6, 1].map(g => statement.values(g).flat())).toEqual([
+        [4],
+        [2, 3],
+        [1],
+        [2, 3],
+        [1],
+        [5],
+        [4],
+        [],
+        [2, 3],
+      ]);
+    });
+  });
+
+  // What sqlite3_clear_bindings() before the binds did for a later call without values.
+  describe("a parameter that a call gives no value is NULL, also after a call that gave it one", () => {
+    it("a named parameter that the object does not have", () => {
+      using db = new Database(":memory:");
+      const query = db.query("SELECT $a AS a, $b AS b, $c AS c");
+      expect([query.get({ $a: 1, $b: "two", $c: 3 }), query.get({ $b: 4 }), query.get(), query.get({})]).toEqual([
+        { a: 1, b: "two", c: 3 },
+        { a: null, b: 4, c: null },
+        { a: null, b: 4, c: null },
+        { a: null, b: null, c: null },
+      ]);
+    });
+
+    it("a list with the wrong number of values", () => {
+      using db = new Database(":memory:");
+      const query = db.query("SELECT ? AS a, ? AS b");
+      expect(query.get(1, "two")).toEqual({ a: 1, b: "two" });
+      expect(() => query.get(3)).toThrow("SQLite query expected 2 values, received 1");
+      expect(query.get()).toEqual({ a: null, b: null });
+    });
+
+    const getterAt1 = () => Object.defineProperty([3, 4, 5], 1, { get() { throw new Error("from the getter"); } }); // prettier-ignore
+    it.each([
+      ["a value that cannot be bound", {}, q => q.get(3, Symbol(), 5), "Binding expected", { a: 3, b: null, c: null }],
+      ["a getter that throws", {}, q => q.get(getterAt1()), "from the getter", { a: 3, b: null, c: null }],
+      ["a BigInt out of range", { safeIntegers: true }, q => q.get(3n, 4n, 2n ** 64n), "is out of range", { a: null, b: null, c: null }], // prettier-ignore
+      ["a named parameter that strict mode misses", { strict: true }, q => q.get({ a: 3, c: 5 }), 'Missing parameter "b"', { a: 3, b: null, c: null }], // prettier-ignore
+    ])("the values after %s", (_, options, bind, message, left) => {
+      using db = new Database(":memory:", options);
+      const query = db.query("SELECT $a AS a, $b AS b, $c AS c");
+      expect(query.get({ $a: "one", $b: "two", $c: "three", a: "one", b: "two", c: "three" })).toEqual({ a: "one", b: "two", c: "three" }); // prettier-ignore
+      expect(() => bind(query)).toThrow(message);
+      expect(query.get()).toEqual(left);
+    });
+  });
+
+  // SQLite before 3.55.0 gave the compiled-again statement the old one's record of which parameters its plan had read.
+  // macOS loads the system's SQLite.
+  it.skipIf(isMacOS)("a cached statement sees a partial index that is created on the value of its parameter", () => {
+    using db = new Database(":memory:");
+    db.run("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, pos INTEGER NOT NULL)");
+    db.run("INSERT INTO t (id, g, pos) VALUES (1, 5, 10), (2, 5, 11), (3, 6, 12), (4, 6, 13)");
+    const statement = db.query("SELECT id FROM t WHERE g = ? ORDER BY pos");
+    const ids = g => statement.values(g).flat();
+    expect(ids(5)).toEqual([1, 2]);
+    db.run("CREATE INDEX t_pos_of_5 ON t (pos) WHERE g = 5");
+    expect([ids(5), ids(6), ids(5), ids(6)]).toEqual([
+      [1, 2],
+      [3, 4],
+      [1, 2],
+      [3, 4],
+    ]);
+  });
 });
 
 describe("named parameters", () => {
@@ -4979,6 +5107,216 @@ describe("the newest run of a Statement owns its cursor", () => {
         for (const _row of s.iterate()) throw new Error("boom");
       }).toThrow("boom");
       expect(db.query("SELECT * FROM child").all()).toEqual([]);
+    });
+  });
+});
+
+// A read of the values runs script: a getter, a Proxy trap, an accessor in a list. That script can start a run of the
+// same Statement and leave it on a row. sqlite3_clear_bindings() freed the copies of the text and blob values, which
+// such a run still reads. sqlite3_bind_null() refuses a statement that is on a row.
+describe("a bind that fails keeps the values of a run of the same Statement", () => {
+  const outOfRange = new RangeError("BigInt value '1180591620717411303424' is out of range");
+  const NAMED = "SELECT $p AS p, $s || x AS s, x FROM t";
+  const NUMBERED = "SELECT ?1 AS p, ?2 || x AS s, x FROM t";
+  const innerRow = x => ({ p: "inner", s: "inner" + x, x: BigInt(x) });
+
+  function open() {
+    const db = new Database(":memory:", { safeIntegers: true });
+    db.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)");
+    return db;
+  }
+
+  // "other" has the length of "inner" and of "outer": it takes the allocation that a clear of the values would free.
+  function bindOther(db) {
+    expect(db.query("SELECT $v AS v").get({ $v: "other" })).toEqual({ v: "other" });
+  }
+
+  it.each([
+    ["get()", (q, values) => q.get(values)],
+    ["all()", (q, values) => q.all(values)],
+    ["values()", (q, values) => q.values(values)],
+    ["raw()", (q, values) => q.raw(values)],
+    ["run()", (q, values) => q.run(values)],
+    ["iterate()", (q, values) => q.iterate(values).next()],
+  ])("%s: a getter leaves an iterator on a row, then a value throws", (_, use) => {
+    using db = open();
+    const q = db.query(NAMED);
+    let iterator;
+    let firstRow;
+    const values = {
+      get $p() {
+        iterator = q.iterate({ $p: "inner", $s: "inner" });
+        firstRow = iterator.next().value;
+        return 2n ** 70n;
+      },
+      $s: "outer",
+    };
+
+    expect(() => use(q, values)).toThrow(outOfRange);
+    bindOther(db);
+    expect(firstRow).toEqual(innerRow(1));
+    expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+  });
+
+  // The other reads that run script. `start` leaves an iterator on its first row.
+  it.each([
+    [
+      "an accessor in a list",
+      NUMBERED,
+      ["inner", "inner"],
+      start =>
+        Object.defineProperty([, "outer"], 0, {
+          get() {
+            start();
+            return 2n ** 70n;
+          },
+        }),
+    ],
+    [
+      "a getter of a key that is an index",
+      NUMBERED,
+      ["inner", "inner"],
+      start => ({
+        get 0() {
+          start();
+          return 2n ** 70n;
+        },
+        1: "outer",
+      }),
+    ],
+    [
+      "a trap of a Proxy",
+      NAMED,
+      [{ $p: "inner", $s: "inner" }],
+      start =>
+        new Proxy(
+          { $p: 2n ** 70n, $s: "outer" },
+          {
+            get(target, key) {
+              if (key === "$p") start();
+              return target[key];
+            },
+          },
+        ),
+    ],
+  ])("%s leaves an iterator on a row, then a value throws", (_, sql, innerValues, makeValues) => {
+    using db = open();
+    const q = db.query(sql);
+    let iterator;
+    let firstRow;
+    const values = makeValues(() => {
+      iterator = q.iterate(...innerValues);
+      firstRow = iterator.next().value;
+    });
+
+    expect(() => q.get(values)).toThrow(outOfRange);
+    bindOther(db);
+    expect(firstRow).toEqual(innerRow(1));
+    expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+  });
+
+  // A parameter without a value is bound to NULL, and SQLite binds only a statement that no run is in the middle of.
+  // A parameter with a value has always thrown this.
+  describe("a trap of a Proxy that has no value for the parameter", () => {
+    const misuse = expect.objectContaining({ code: "SQLITE_MISUSE", message: "bad parameter or other API misuse" });
+    const absent = start =>
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor() {
+            start();
+            return undefined;
+          },
+        },
+      );
+
+    it("and leaves an iterator on a row: the call throws, and the iterator keeps its rows", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let iterator;
+      const values = absent(() => {
+        if (iterator) return;
+        iterator = q.iterate({ $p: "inner", $s: "inner" });
+        iterator.next();
+      });
+
+      expect(() => q.all(values)).toThrow(misuse);
+      bindOther(db);
+      expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+    });
+
+    it("and an empty list after an accessor left an iterator on a row: the call throws", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let iterator;
+      const args = Object.defineProperty([], 0, {
+        get() {
+          iterator = q.iterate({ $p: "inner", $s: "inner" });
+          iterator.next();
+          return [];
+        },
+      });
+
+      // Statement#native takes the array of arguments as it is. The public methods pass a fresh array.
+      expect(() => q.native.all(args)).toThrow(misuse);
+      expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+    });
+
+    it("and runs the statement with all(): the call throws", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let ran = false;
+      const values = absent(() => {
+        if (ran) return;
+        ran = true;
+        q.all({ $p: "inner", $s: "inner" });
+      });
+
+      expect(() => q.all(values)).toThrow(misuse);
+      expect(q.all({ $p: "next", $s: "next" }).map(row => row.p)).toEqual(["next", "next", "next"]);
+    });
+  });
+
+  // In a child: SQLite itself reads the bytes of the freed copy, and a build with ASAN stops there. 5000 bytes is past
+  // SQLite's lookaside of 1200 bytes, so the copy is an allocation of its own.
+  it("an iterator reads the whole text of its own run", async () => {
+    const src = `
+      const { Database } = require("bun:sqlite");
+      const A = Buffer.alloc(5000, "A").toString();
+      const B = Buffer.alloc(5000, "B").toString();
+      const db = new Database(":memory:", { safeIntegers: true });
+      db.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)");
+      const q = db.query("SELECT $p AS p, $s || x AS s, x FROM t");
+      let iterator;
+      try {
+        q.get({
+          get $p() {
+            iterator = q.iterate({ $p: "inner", $s: A });
+            iterator.next();
+            return 2n ** 70n;
+          },
+          $s: "outer",
+        });
+      } catch (e) {
+        console.log(e.message);
+      }
+      db.query("SELECT $v AS v").get({ $v: B });
+      for (const row of iterator) console.log(String(row.x), row.p, row.s.length, row.s === A + row.x);
+    `;
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", src],
+      // symbolize=0: the report of a build with ASAN comes at once.
+      env: { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0"].filter(Boolean).join(":") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
+      stdout: ["BigInt value '1180591620717411303424' is out of range", "2 inner 5001 true", "3 inner 5001 true", ""],
+      stderr: "",
+      exitCode: 0,
     });
   });
 });

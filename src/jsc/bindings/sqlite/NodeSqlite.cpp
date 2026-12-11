@@ -74,6 +74,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSIteratorPrototype.h>
+#include <wtf/BitVector.h>
 #include <wtf/Lock.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/StdLibExtras.h>
@@ -2250,6 +2251,7 @@ GCClient::IsoSubspace* JSStatementSync::subspaceForImpl(VM& vm)
 bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope, int index, JSValue value)
 {
     int r = SQLITE_OK;
+    m_mayHaveBindings = true;
     switch (sqliteFromJS(globalObject, scope, SqliteParameter { m_stmt.get(), index }, value, r)) {
     case SqliteFromJS::Done:
         break;
@@ -2272,11 +2274,16 @@ bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope,
 bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame)
 {
     auto& vm = getVM(globalObject);
-    sqlite3_clear_bindings(m_stmt.get());
+    sqliteBeforeBind(m_stmt.get());
 
     size_t anonStart = 0;
     size_t argc = callFrame->argumentCount();
     int paramCount = sqlite3_bind_parameter_count(m_stmt.get());
+    // The parameters that the object of named parameters gave a value: those below `namedEnd` while its keys come
+    // in the order of the parameters, and the bits of `boundByName` from the first key that does not.
+    int namedEnd = 1;
+    bool keysInOrder = true;
+    WTF::BitVector boundByName;
 
     // Named parameters: Node treats any non-ArrayBufferView object in the
     // first slot as a named-params bag (V8's IsObject() && !IsArrayBufferView()).
@@ -2341,6 +2348,17 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
                     return false;
                 }
                 if (!bindValue(globalObject, scope, index, v)) return false;
+                if (keysInOrder && index == namedEnd) [[likely]] {
+                    ++namedEnd;
+                } else {
+                    if (keysInOrder) {
+                        keysInOrder = false;
+                        boundByName.ensureSize(static_cast<size_t>(paramCount) + 1);
+                        for (int i = 1; i < namedEnd; ++i)
+                            boundByName.quickSet(static_cast<size_t>(i));
+                    }
+                    boundByName.quickSet(static_cast<size_t>(index));
+                }
             }
             anonStart = 1;
         }
@@ -2352,15 +2370,42 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // "?2", …) but Node treats those as positional — only `$foo` /
     // `:foo` / `@foo` are skipped here.
     int anonIdx = 1;
+    // The positional values went past a named parameter that the object gave no value.
+    bool skippedUnbound = false;
     for (size_t i = anonStart; i < argc; ++i) {
         while (true) {
             const char* name = sqlite3_bind_parameter_name(m_stmt.get(), anonIdx);
             if (name == nullptr || name[0] == '?') break;
+            if (!(keysInOrder ? anonIdx < namedEnd : boundByName.quickGet(static_cast<size_t>(anonIdx))))
+                skippedUnbound = true;
             ++anonIdx;
         }
         if (!bindValue(globalObject, scope, anonIdx, callFrame->argument(i))) return false;
         ++anonIdx;
     }
+
+    // A parameter that this call gave no value is NULL, as in Statement::BindParams of
+    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc. Without `skippedUnbound`, every
+    // parameter below `anonIdx` has a value: the positional ones in order, the named ones from the object.
+    // An object can have run script that left the statement in a run. SQLite then refuses the first bind below.
+    if (!m_mayHaveBindings && !anonStart)
+        return true;
+    int first = skippedUnbound ? 1 : keysInOrder ? std::max(namedEnd, anonIdx)
+                                                 : anonIdx;
+    for (int i = first; i <= paramCount; ++i) {
+        if (keysInOrder ? i < namedEnd : boundByName.quickGet(static_cast<size_t>(i))) continue;
+        if (i < anonIdx) {
+            const char* name = sqlite3_bind_parameter_name(m_stmt.get(), i);
+            if (name == nullptr || name[0] == '?') continue;
+        }
+        if (sqlite3_bind_null(m_stmt.get(), i) != SQLITE_OK) [[unlikely]] {
+            throwSqliteError(globalObject, scope, connection());
+            return false;
+        }
+    }
+    // This call bound nothing, so every parameter is NULL now.
+    if (keysInOrder && namedEnd == 1 && anonIdx == 1)
+        m_mayHaveBindings = false;
 
     return true;
 }
@@ -3363,9 +3408,10 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     sqlite3_stmt* stmt = stmtObj->statement();
     stmtObj->reset();
     RETURN_IF_EXCEPTION(scope, nullptr);
-    sqlite3_clear_bindings(stmt);
+    sqliteBeforeBind(stmt);
     int paramCount = sqlite3_bind_parameter_count(stmt);
-    for (int i = 0; i < static_cast<int>(nParams) && i < paramCount; ++i) {
+    int i = 0;
+    for (; i < static_cast<int>(nParams) && i < paramCount; ++i) {
         JSValue v = callFrame->argument(static_cast<size_t>(i) + 1);
         // Reuse StatementSync's canonical JS→SQLite bridge so BigInt
         // overflow, int32 fast path, and undefined rejection stay in
@@ -3373,6 +3419,14 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         // drifted and silently truncated 2n**64n to 0.
         if (!stmtObj->bindValue(globalObject, scope, i + 1, v))
             return nullptr;
+    }
+    // The text of a template can have a `?` of its own. The cached statement is the same as for a template
+    // with a value there, so the parameters after the last value are NULL and not what that call bound.
+    for (; i < paramCount; ++i) {
+        if (sqlite3_bind_null(stmt, i + 1) != SQLITE_OK) [[unlikely]] {
+            throwSqliteError(globalObject, scope, db->connection());
+            return nullptr;
+        }
     }
     return stmtObj;
 }

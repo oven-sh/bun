@@ -16,6 +16,24 @@
 #include <span>
 #include <wtf/SetForScope.h>
 
+// It expires a statement whose plan read a bound value, and the next sqlite3_step() compiles the SQL again. Bind NULL
+// to the parameters that get no value.
+#pragma GCC poison sqlite3_clear_bindings
+
+// Before the binds of a call that gives values, when `stmt` is not in a run. A library that the process loads can be
+// SQLite 3.54.0 or 3.54.1. There, a statement that sqlite3_step() compiled again for a new schema can keep its plan
+// for a new value of a parameter that the plan depends on: fixed in 3.55.0, and in the bundled SQLite. Only the
+// clear expires such a statement, so with that library every call compiles the SQL again (#50273).
+ALWAYS_INLINE void sqliteBeforeBind(sqlite3_stmt* stmt)
+{
+#if LAZY_LOAD_SQLITE
+    if (lazy_sqlite3_clear_bindings_of_3_54 && !sqlite3_stmt_busy(stmt)) [[unlikely]]
+        lazy_sqlite3_clear_bindings_of_3_54(stmt);
+#else
+    UNUSED_PARAM(stmt);
+#endif
+}
+
 // JSSQLStatement.cpp: the one-time sqlite3_config() calls of the process.
 extern "C" void Bun__initializeSQLite();
 

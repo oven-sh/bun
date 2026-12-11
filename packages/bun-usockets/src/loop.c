@@ -651,7 +651,8 @@ static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, 
     return storage;
 }
 
-extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
+/* True if it has done the waiting, for a Thread that shares its VM. */
+extern int Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access, struct us_loop_t * _Nonnull loop, const struct timespec * _Nullable timeout);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 extern _Bool Bun__JSThreads__areEnabled(void);
 
@@ -685,8 +686,12 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
      * if it had none to share. */
     int released_heap_access = 0;
     /* `had_wakeups` also counts the wakeup that ended the last wait, so this one can still block. */
-    if (loop->data.jsc_vm && (will_idle_inside_event_loop || (may_block && Bun__JSThreads__areEnabled())))
-        Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
+    if (loop->data.jsc_vm && (will_idle_inside_event_loop || (may_block && Bun__JSThreads__areEnabled()))
+        && Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access, loop, timeout)) {
+        static const struct timespec no_time = {0, 0};
+        timeout = &no_time;
+        will_idle_inside_event_loop = 0;
+    }
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop))

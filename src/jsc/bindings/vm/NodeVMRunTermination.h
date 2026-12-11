@@ -41,10 +41,13 @@ public:
     // SigintWatcher's signal thread, under its lock: record the SIGINT, then request m_vm's termination.
     JSC::VM& vm() const { return m_vm; }
     void setSigintReceived() { m_sigintReceived = true; }
+    bool hasVM { true };
 
 private:
     void disarm(); // stop listening: nothing of this run's can fire once it returns
-    bool timedOut() const { return m_deadline && m_deadline->didFire(); }
+    // Another Thread has the VM during the call, and must not be the one that is terminated.
+    static void setAside(const ScopedLambda<void()>&);
+    bool timedOut() const { return m_deadline && (m_timedOutAside || m_deadline->didFire()); }
     bool wasCutShort() const { return timedOut() || m_sigintReceived; }
     const NodeVMRunTermination* enclosingRunCutShort() const;
 
@@ -53,6 +56,8 @@ private:
     const std::optional<Seconds> m_timeout;
     std::atomic<bool> m_sigintReceived { false }; // read on this thread only once disarm()ed
     RefPtr<JSC::TerminationDeadline> m_deadline;
+    MonotonicTime m_endTime { MonotonicTime::infinity() };
+    bool m_timedOutAside { false };
     bool m_listeningForSigint { false };
     // The run this one is nested in, if any: runs nest on the stack, so the innermost is tracked per thread.
     NodeVMRunTermination* const m_enclosing;

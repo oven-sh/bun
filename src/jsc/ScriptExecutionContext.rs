@@ -12,6 +12,7 @@ use core::marker::PhantomData;
 use core::ptr;
 
 use bun_core::IntrusiveField;
+use bun_core::js_threads::SeatId;
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
 use crate::virtual_machine::SweepResult;
@@ -222,6 +223,24 @@ impl ScriptExecutionContext {
         self.timers.take()
     }
 
+    /// [`stop_handles`](Self::stop_handles), but for those of the other Threads of the VM.
+    pub(crate) fn stop_handles_of_thread(&self) {
+        let mut next = *self.tail.get();
+        // SAFETY: a linked handle is alive. Stopping one can unlink any other, so the walk starts over.
+        unsafe {
+            while let Some(handle) = next.as_ref() {
+                if handle.seat.get() != SeatId::current() {
+                    next = *handle.prev.get();
+                    continue;
+                }
+                self.unlink(handle);
+                handle.context_stopped.set(true);
+                (handle.on_abort)(next, AbortCause::ContextStopped(StopReason::Disposed));
+                next = *self.tail.get();
+            }
+        }
+    }
+
     pub(crate) fn address_of_newest_handle(&self) -> usize {
         self.tail.get().addr()
     }
@@ -264,6 +283,7 @@ impl ScriptExecutionContext {
         handle.prev.set(tail);
         handle.next.set(ptr::null_mut());
         handle.context.set(ptr::from_ref(self));
+        handle.seat.set(SeatId::current());
         if tail.is_null() {
             self.head.set(node);
         } else {
@@ -336,6 +356,7 @@ pub struct AbortHandle {
     context_stopped: core::cell::Cell<bool>,
     /// The owner never runs script by itself, like the sink of an idle `process.stdout`, or has a keep-alive to say so.
     only_waits_to_be_closed: core::cell::Cell<bool>,
+    seat: Cell<SeatId>,
     /// The owner calls no script when `signal` fires.
     aborts_silently: Cell<bool>,
 }
@@ -419,6 +440,7 @@ impl AbortHandle {
             next_follower: Cell::new(ptr::null_mut()),
             context_stopped: core::cell::Cell::new(false),
             only_waits_to_be_closed: core::cell::Cell::new(false),
+            seat: Cell::new(SeatId::FIRST),
             aborts_silently: Cell::new(false),
         };
         AbortHandleOf(handle, PhantomData)

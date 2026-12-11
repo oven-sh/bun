@@ -186,6 +186,16 @@ func main() {
 			})()
 			return 1
 		})
+	case "sleep":
+		count, before, first := size(1e5), rss(), time.Now()
+		var waiting atomic.Int64
+		group := start(count, func(int) { waiting.Add(1); time.Sleep(3 * time.Second) })
+		for waiting.Load() < int64(count) {
+			time.Sleep(time.Millisecond)
+		}
+		started, each := time.Since(first).Milliseconds(), (rss()-before)/float64(count)
+		group.Wait()
+		fmt.Printf("%.2f KB; start %d ms, all %d ms\n", each, started, time.Since(first).Milliseconds())
 	case "park":
 		count, before, last := size(1e6), rss(), time.Now()
 		lap := func() int64 { passed := time.Since(last); last = time.Now(); return passed.Milliseconds() }

@@ -485,9 +485,10 @@ enum MemberBinding {
 pub(super) enum MembersInPlace {
     /// `setStructuredTypeMembers(t, nil, nil, nil, nil)`: a type literal, until it has returned.
     Empty,
-    /// `setStructuredTypeMembers(t, members, nil, nil, nil)` with `getExportsOfSymbol(symbol)`.
+    /// `setStructuredTypeMembers(t, members, nil, nil, nil)` with `getExportsOfSymbol(symbol)`. A class has nothing in
+    /// place at this stage.
     Exports,
-    /// .. and with the properties of the base constructor type.
+    /// .. and, for a class, with the properties of the base constructor type.
     Inherited,
     /// `d.indexInfos = indexInfos`
     IndexInfos,
@@ -4803,7 +4804,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// class or function it starts with `getExportsOfSymbol`, which assigns the early-bound symbols
     /// to `links.resolvedExports` before it checks the computed names. So a re-entry from a
     /// computed name resolves everything from the early-bound symbols:
-    /// `f(class { static [a] = 1 })` has its construct signature at that point. After that the
+    /// `f(class { static [a] = 1 })` has its construct signature at that point. A class has no members in place until
+    /// its base constructor type is resolved, so a re-entry before that resolves everything too. After that the
     /// members are in place (`has_members_in_place`), up to the stage recorded in
     /// `anonymous_members_in_place`.
     fn origin_shape_in_the_meantime(&mut self, key: TypeId, origin: Origin) -> Shape<'s> {
@@ -4817,9 +4819,14 @@ impl<'p, 's> Checker<'p, 's> {
                 MembersInPlace::Signatures,
             );
         }
-        match self.members_in_place_of(origin) {
-            Some((in_place, _)) => self.build_origin_shape(origin, MemberBinding::Late, in_place),
-            None => Shape::new_in(self.arena),
+        match (self.members_in_place_of(origin), origin) {
+            (Some((in_place, _)), _) => {
+                self.build_origin_shape(origin, MemberBinding::Late, in_place)
+            }
+            (None, Origin::ClassStatic(_)) => {
+                self.build_origin_shape(origin, MemberBinding::Late, MembersInPlace::Signatures)
+            }
+            (None, _) => Shape::new_in(self.arena),
         }
     }
 
@@ -5006,11 +5013,6 @@ impl<'p, 's> Checker<'p, 's> {
                     });
                 }
                 self.add_namespace_exports(&mut b, sym);
-                let at = self.anonymous_members_in_place.len();
-                if is_whole {
-                    let entry = (origin, MembersInPlace::Exports, self.stack.len());
-                    self.anonymous_members_in_place.push(entry);
-                }
                 if until >= MembersInPlace::Inherited {
                     // Static members are inherited too.
                     let base = self.base_constructor_type_of_class(sym);
@@ -5031,8 +5033,11 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                     }
                 }
+                // `setStructuredTypeMembers(t, members, nil, nil, nil)` comes after the base constructor type.
+                let at = self.anonymous_members_in_place.len();
                 if is_whole {
-                    self.anonymous_members_in_place[at].1 = MembersInPlace::Inherited;
+                    let entry = (origin, MembersInPlace::Inherited, self.stack.len());
+                    self.anonymous_members_in_place.push(entry);
                 }
                 if until >= MembersInPlace::IndexInfos {
                     // `getIndexInfosOfIndexSymbol`: on this side, the siblings of a computed name

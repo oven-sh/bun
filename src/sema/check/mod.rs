@@ -1480,6 +1480,7 @@ impl<'s> Program<'s> {
             calls_with_own_instantiation: Vec::new(),
             last_call_outcome: call::CallOutcome::Chosen,
             call_resolution_stack: Vec::new(),
+            recursive_call_resolutions: 0,
             resolved_meanwhile_of_class: [0; 256],
             fully_marked: FullyMarked::default(),
             resolutions_marked_circular: Default::default(),
@@ -3629,6 +3630,8 @@ pub struct Checker<'p, 's> {
     last_call_outcome: call::CallOutcome,
     /// `callResolutionStack`. The flag is for a decorator, which is another node than its expression.
     call_resolution_stack: Vec<(FileId, ExprId, bool)>,
+    /// How many entries of `call_resolution_stack` have the same call below them (`recursiveResolution`).
+    recursive_call_resolutions: u32,
     /// The number of resolutions in progress of a call that has an entry there. `getResolvedSignature` would return that
     /// signature and check nothing.
     resolutions_with_unused_result: u32,

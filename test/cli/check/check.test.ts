@@ -1155,6 +1155,39 @@ export const $ = scope({ a: 1, b: () => $.type("a") });
     }
   });
 
+  // Here the second resolution checks the literal under no other contextual type than the first one, so both infer from
+  // a literal with the same members. TypeScript makes a type on every check, and `b` is `unknown` in the reverse mapped
+  // type of the second resolution alone, which is the one that the call keeps.
+  test("infers from its own check of an object literal in a call that is resolved inside itself", async () => {
+    using dir = project({
+      "a.ts": `type Validate<D> = { [K in keyof D]: D[K] extends () => infer R ? () => R : D[K] };
+interface Scope<D> { get<K extends keyof D>(k: K): D[K] }
+declare function scope<D>(def: Validate<D>): Scope<D>;
+declare function constScope<const D>(def: Validate<D>): Scope<D>;
+declare function recordScope<D extends Record<string, unknown>>(def: Validate<D>): Scope<D>;
+declare const rest: { c: string };
+export const arrow = scope({ a: 1, b: () => arrow });
+export const method = constScope({ a: 1, b() { return method.get("a"); } });
+export const spread = scope({ a: 1, b() { return spread; }, ...rest });
+export const constrained = recordScope({ a: 1, b: () => constrained.get("a") });
+const v1: never = arrow;
+const v2: never = method;
+const v3: never = spread;
+const v4: never = constrained;
+`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout).toBe(
+      [
+        "a.ts(11,7): error TS2322: Type 'Scope<{ a: number; b: unknown; }>' is not assignable to type 'never'.",
+        "a.ts(12,7): error TS2322: Type 'Scope<{ readonly a: 1; readonly b: unknown; }>' is not assignable to type 'never'.",
+        "a.ts(13,7): error TS2322: Type 'Scope<{ c: string; a: number; b: unknown; }>' is not assignable to type 'never'.",
+        "a.ts(14,7): error TS2322: Type 'Scope<{ a: number; b: unknown; }>' is not assignable to type 'never'.",
+      ].join("\n"),
+    );
+    expect(exitCode).toBe(1);
+  });
+
   // An error message prints a type, which infers a return type, which reports an error whose message prints a type, and so
   // on. TypeScript discards an error that is created two messages deep. A missing property is reported at the end of the
   // file's check, when nothing is being printed.

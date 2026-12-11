@@ -362,7 +362,8 @@ impl<'p, 's> Checker<'p, 's> {
         ty: TypeId,
     ) -> TypeId {
         if !self.bound(file).type_by_alias[node.idx()]
-            || !matches!(self.hir(file)[node].kind, TypeNodeKind::Union(_))
+            // `getUnionTypeEx` returns the type of the only member as it is: `type A = | boolean`.
+            || !matches!(self.hir(file)[node].kind, TypeNodeKind::Union(members) if members.len() > 1)
             || !self.is_union(ty)
         {
             return ty;

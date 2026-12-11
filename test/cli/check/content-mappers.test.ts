@@ -396,6 +396,72 @@ tsconfig.json(1,${(await columnOf(dir, `"x":0`)) + 4}): error m3: bad x`,
     });
   });
 
+  const notFound = `main.ts(1,30): error TS2307: Cannot find module './App.vue' or its corresponding type declarations.`;
+
+  describe("a package that is a path", () => {
+    const packageJson = JSON.stringify({
+      name: "m",
+      version: "1.0.0",
+      typescript: { contentMapper: { exec: [bunExe(), "mapper.js"] } },
+    });
+    // The mapper in `node_modules/m` would exit right away.
+    const unused = `process.exit(9);`;
+
+    test("is relative to tsconfig.json", async () => {
+      const files = { "tools/m/package.json": packageJson, "tools/m/mapper.js": prelude + `serve();` };
+      const contentMappers = [{ package: "./tools/m", extensions: [".vue"] }];
+      await expectErrors({ mapper: unused, files, config: { contentMappers } }, errorsOfApp);
+    });
+
+    test("isn't looked up in node_modules", async () => {
+      const contentMappers = [{ package: "./m", extensions: [".vue"] }];
+      using dir = project({ mapper: `serve();`, config: { contentMappers } });
+      const { stdout } = await check(dir, ["--runExternalCode"]);
+      expect(stdout).toBe(
+        `${notFound}
+tsconfig.json(1,${await columnOf(dir, `"./m"`)}): error TS18075: The content mapper package './m' could not be resolved.`,
+      );
+    });
+
+    test("is relative to the tsconfig.json that has it, not to one that extends it", async () => {
+      const files = {
+        "shared/base.json": JSON.stringify({ contentMappers: [{ package: "./m", extensions: [".vue"] }] }),
+        "shared/m/package.json": packageJson,
+        "shared/m/mapper.js": prelude + `serve();`,
+      };
+      const config = { extends: "./shared/base.json", contentMappers: undefined };
+      await expectErrors({ mapper: unused, files, config }, errorsOfApp);
+    });
+
+    test("is reported in the tsconfig.json that has it", async () => {
+      const base = JSON.stringify({ contentMappers: [{ package: "./missing", extensions: [".vue"] }] });
+      const config = { extends: "./shared/base.json", contentMappers: undefined };
+      await expectErrors(
+        { mapper: `serve();`, files: { "shared/base.json": base }, config },
+        `${notFound}
+shared/base.json(1,${base.indexOf(`"./missing"`) + 1}): error TS18075: The content mapper package './missing' could not be resolved.`,
+      );
+    });
+  });
+
+  describe("an entry without extensions", () => {
+    const contentMappers = [{ package: "m" }];
+
+    test("has those of the package", async () => {
+      const manifest = { extensions: [".vue"] };
+      await expectErrors({ mapper: `serve();`, manifest, config: { contentMappers } }, errorsOfApp);
+    });
+
+    test("is an error if the package has none", async () => {
+      using dir = project({ mapper: `serve();`, config: { contentMappers } });
+      const { stdout } = await check(dir, ["--runExternalCode"]);
+      expect(stdout).toBe(
+        `${notFound}
+tsconfig.json(1,${await columnOf(dir, `"m"`)}): error TS18141: Content mapper 'm' must specify 'extensions' in tsconfig or its package manifest.`,
+      );
+    });
+  });
+
   test("two entries with the same package share a process", async () => {
     using dir = project({
       mapper: `fs.appendFileSync(__dirname + "/started.txt", "x"); serve();`,

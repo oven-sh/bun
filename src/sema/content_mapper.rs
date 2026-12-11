@@ -1644,6 +1644,22 @@ fn int32(value: &Json) -> Result<i32, Malformed> {
     i32::try_from(integer(value)?).map_err(|_| Malformed)
 }
 
+/// `SpanMapSegment` as `json.Unmarshal` reads it into a `[]int32`: `null` is a tuple without numbers.
+fn segment_tuple(tuple: &Json) -> Result<&[Json], Malformed> {
+    match tuple {
+        Json::Null => Ok(&[]),
+        tuple => tuple.as_array().ok_or(Malformed),
+    }
+}
+
+/// A number of a `SpanMapSegment`: `null` is 0.
+fn segment_number(value: &Json) -> Result<i32, Malformed> {
+    match value {
+        Json::Null => Ok(0),
+        value => int32(value),
+    }
+}
+
 /// A project that a mapper knows about.
 struct OpenProject {
     /// `projectHandle`
@@ -1897,8 +1913,8 @@ struct UnusedExpectDirectiveDiagnostic<'j> {
 struct RawOutput<'j> {
     text: &'j [u8],
     extension: &'j [u8],
-    /// `json.Value`: it's decoded after `extension` is checked.
-    mappings: Option<&'j Json>,
+    /// `[]SpanMapSegment`: tuples of 32-bit integers. How many numbers each has is checked after `extension`.
+    mappings: &'j [Json],
     unused_expect_directive_diagnostics: Vec<UnusedExpectDirectiveDiagnostic<'j>>,
     directives: Vec<RawDirective>,
 }
@@ -1943,10 +1959,16 @@ impl<'j> RawOutput<'j> {
                 });
             }
         }
+        let mappings = fields.list(b"mappings")?;
+        for tuple in mappings {
+            for number in segment_tuple(tuple)? {
+                segment_number(number)?;
+            }
+        }
         Ok(RawOutput {
             text: fields.string(b"text")?,
             extension: fields.string(b"extension")?,
-            mappings: fields.get(b"mappings"),
+            mappings,
             unused_expect_directive_diagnostics: unused,
             directives,
         })
@@ -1964,17 +1986,16 @@ impl<'j> RawOutput<'j> {
         };
         let virtual_positions = PositionNormalizer::new(self.text, initialized.encoding);
         let virtual_positions = virtual_positions.ok_or(TransformError::Response)?;
-        // `spanmap.Unmarshal` and `normalizeMappings`
-        let tuples = self.mappings.map_or(Some(&[][..]), Json::as_array);
-        let segments = tuples.ok_or(TransformError::Response)?.iter().map(|tuple| {
-            let tuple = tuple.as_array().ok_or(Malformed)?;
+        // `spanmap.FromTuples` and `normalizeMappings`
+        let segments = self.mappings.iter().map(|tuple| {
+            let tuple = segment_tuple(tuple)?;
             if tuple.len() != 5 && tuple.len() != 6 {
                 return Err(Malformed);
             }
             // Without a sixth number, every feature is on.
             let mut numbers = [0, 0, 0, 0, 0, FEATURE_MASK];
             for (number, value) in numbers.iter_mut().zip(tuple) {
-                *number = int32(value)?;
+                *number = segment_number(value)?;
             }
             let [
                 virtual_start,

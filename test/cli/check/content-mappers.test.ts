@@ -595,6 +595,24 @@ describe.concurrent("a mapper that doesn't follow the protocol", () => {
     );
   });
 
+  // The types in `mappings` are checked with the rest of the response. How many numbers a tuple has is only checked
+  // after the extension.
+  const unsupportedCoffee = failed(
+    "The content mapper returned an output with unsupported virtual extension '.coffee'.",
+  );
+  test.each([
+    ["that aren't a list", `"x"`, invalidResponse],
+    ["with a string in a tuple", `[["a"]]`, invalidResponse],
+    ["with a tuple that is null", `[null]`, unsupportedCoffee],
+    ["with too few numbers", `[[0, 5, 0, 5]]`, unsupportedCoffee],
+  ])("an unsupported extension, and mappings %s", async (_, mappings, errors) => {
+    await expectErrors({ mapper: changed(`r.extension = ".coffee"; r.mappings = ${mappings}`) }, errors);
+  });
+
+  test("null in a tuple is 0", async () => {
+    await expectErrors({ mapper: changed(`r.mappings[0][4] = null`) }, errorsOfApp);
+  });
+
   test("after five files it isn't used again", async () => {
     const files: Record<string, string> = { "main.ts": "export {};\n" };
     for (let i = 0; i < 8; i++) files[`F${i}.vue`] = app;

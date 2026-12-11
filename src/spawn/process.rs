@@ -1248,7 +1248,7 @@ mod spawn_process_body {
         envp: Option<CStrList<'_>>,
     ) -> bun_sys::Result<(windows_process::Child, Vec<Option<OwnedHandle>>)> {
         use bun_sys::windows_format::{crt_descriptors, wtf16};
-        use bun_sys::{E, Error, O, Tag};
+        use bun_sys::{E, Error, Tag};
         use w::{PipeDirection, PipeMode, PipePair};
         use windows_process::{Command, Console, Descriptor, Invocation};
 
@@ -1376,13 +1376,9 @@ mod spawn_process_body {
                 }
                 (Stdio::Path(path), _) => {
                     has_inherited_fd = true;
-                    let access = match index {
-                        0 => O::RDONLY,
-                        1 | 2 => O::WRONLY,
-                        _ => O::RDWR,
-                    };
+                    let flags = bun_spawn_sys::path_open_flags(index);
                     let path = bun_core::ZBox::from_bytes(path);
-                    duplicate_fd(bun_sys::File::open(&path, access | O::CREAT, 0o644)?.fd())?
+                    duplicate_fd(bun_sys::File::open(&path, flags, 0o644)?.fd())?
                 }
             };
             descriptors.push(descriptor);

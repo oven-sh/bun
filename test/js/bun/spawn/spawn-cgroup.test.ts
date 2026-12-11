@@ -246,6 +246,73 @@ describe.concurrent.skipIf(!isLinux)("spawn({ cgroup }) without cgroupfs", () =>
     expect(readFileSync(join(String(dir), "tasks"), "utf8")).toBe("not a cgroup");
   });
 
+  // The spawn says which of its steps failed: the cgroup, the open of a Bun.file() in `stdio`, or another step.
+  describe("the step that fails", () => {
+    // What the spawn throws, or "spawned".
+    function spawnError(options: object) {
+      try {
+        Bun.spawnSync({ cmd: ["true"], env: bunEnv, ...options });
+      } catch (e: any) {
+        return { code: e.code, syscall: e.syscall, path: e.path };
+      }
+      return "spawned";
+    }
+
+    test("a missing Bun.file() stdin names the file when the child joined the cgroup", () => {
+      using dir = tempDir("spawn-cgroup", { "cgroup.procs": "" });
+      const missing = join(String(dir), "missing.txt");
+      const error = spawnError({ cgroup: String(dir), stdin: Bun.file(missing) });
+      expect({ error, exists: existsSync(missing) }).toEqual({
+        error: { code: "ENOENT", syscall: "open", path: missing },
+        exists: false,
+      });
+    });
+
+    test.each(["missing.txt", "in.txt"])(
+      "a directory without cgroup.procs names the cgroup, not a stdin of %s",
+      name => {
+        using dir = tempDir("spawn-cgroup", { "in.txt": "" });
+        const error: any = spawnError({ cgroup: String(dir), stdin: Bun.file(join(String(dir), name)) });
+        expect({
+          code: error.code,
+          path: error.path,
+          namesCommand: error.syscall === "posix_spawn",
+          namesStdin: error.syscall === "open",
+          created: existsSync(join(String(dir), "missing.txt")),
+        }).toEqual({ code: "ENOENT", path: String(dir), namesCommand: false, namesStdin: false, created: false });
+      },
+    );
+
+    test("a missing command names the command when the child joined the cgroup", () => {
+      using dir = tempDir("spawn-cgroup", { "cgroup.procs": "" });
+      const cmd = [join(String(dir), "missing-command")];
+      expect(spawnError({ cmd, cgroup: String(dir) })).toEqual({
+        code: "ENOENT",
+        syscall: "posix_spawn",
+        path: cmd[0],
+      });
+    });
+
+    // For a user that is not root, clone3() itself refuses the root cgroup: no child exists that could run a step.
+    test.skipIf(isRoot || !existsSync("/sys/fs/cgroup/cgroup.controllers"))(
+      "a cgroup that refuses the child names the cgroup, with and without a Bun.file() stdin",
+      () => {
+        using dir = tempDir("spawn-cgroup", {});
+        const missing = join(String(dir), "missing.txt");
+        const errors = ["ignore", Bun.file(missing)].map(stdin => {
+          const error: any = spawnError({ cgroup: "/sys/fs/cgroup", stdin });
+          return {
+            path: error.path,
+            namesCommand: error.syscall === "posix_spawn",
+            namesStdin: error.syscall === "open",
+          };
+        });
+        const refused = { path: "/sys/fs/cgroup", namesCommand: false, namesStdin: false };
+        expect({ errors, created: existsSync(missing) }).toEqual({ errors: [refused, refused], created: false });
+      },
+    );
+  });
+
   test("a frozen cgroup is refused up front instead of hanging the parent", () => {
     using v2 = tempDir("spawn-cgroup", { "cgroup.procs": "", "cgroup.freeze": "1\n" });
     expect(() => Bun.spawnSync({ cmd: ["true"], cgroup: String(v2) })).toThrow(

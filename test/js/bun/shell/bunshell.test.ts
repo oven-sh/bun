@@ -6,7 +6,7 @@
  */
 import { $ } from "bun";
 import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
-import { chmodSync, mkdirSync, symlinkSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, symlinkSync } from "fs";
 import { mkdir, rm, stat } from "fs/promises";
 import {
   bunExe,
@@ -548,6 +548,23 @@ describe("bunshell", () => {
     }
     const stream = new Response("hello from a stream\n").body!;
     expect(await $`cat < ${await new Response(stream).blob()}`.text()).toBe("hello from a stream\n");
+  });
+
+  // The spawn opens this redirect. A builtin does not: it reads the body of the Response.
+  test("redirect stdin of a spawned command from a Response over a missing Bun.file", async () => {
+    using dir = tempDir("shell-stdin-missing", {});
+    const missing = join(String(dir), "missing.txt");
+    const code = "process.stdin.pipe(process.stdout)";
+    const { exitCode, stdout, stderr } = await $`${BUN} -e ${code} < ${new Response(Bun.file(missing))}`
+      .env(bunEnv)
+      .quiet()
+      .nothrow();
+    expect({ exitCode, stdout: stdout.toString(), stderr: stderr.toString(), exists: existsSync(missing) }).toEqual({
+      exitCode: 1,
+      stdout: "",
+      stderr: `bun: No such file or directory: ${missing}\n`,
+      exists: false,
+    });
   });
 
   // TODO This sometimes fails

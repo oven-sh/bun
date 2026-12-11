@@ -4025,6 +4025,24 @@ pub mod spawn_ffi {
         }
     }
 
+    /// Matches `SpawnStep`: the step of the spawn that failed, when that step has a name.
+    #[repr(u8)]
+    #[derive(Copy, Clone, PartialEq, Eq, Default)]
+    pub enum SpawnStep {
+        #[default]
+        Unidentified = 0,
+        Open = 1,
+        Cgroup = 2,
+    }
+
+    /// Matches `bun_spawn_failure_t`. `fd` is the target of the `Open` action that failed.
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    pub struct SpawnFailure {
+        pub step: SpawnStep,
+        pub fd: c_int,
+    }
+
     /// Matches `bun_spawn_request_t`.
     #[repr(C)]
     pub struct BunSpawnRequest {
@@ -4042,7 +4060,13 @@ pub mod spawn_ffi {
         pub set_gid: bool,
         /// Linux: directory fd of the cgroup the child starts in. -1 = unset.
         pub cgroup_fd: c_int,
+        /// Where a failed spawn says which step failed. Nullable.
+        pub failure: *mut SpawnFailure,
     }
+
+    const _: () = assert!(core::mem::size_of::<SpawnFailure>() == 8);
+    const _: () = assert!(core::mem::size_of::<BunSpawnRequest>() == 64);
+    const _: () = assert!(core::mem::offset_of!(BunSpawnRequest, failure) == 56);
 
     impl Default for BunSpawnRequest {
         fn default() -> Self {
@@ -4058,6 +4082,7 @@ pub mod spawn_ffi {
                 set_uid: false,
                 set_gid: false,
                 cgroup_fd: -1,
+                failure: core::ptr::null_mut(),
             }
         }
     }

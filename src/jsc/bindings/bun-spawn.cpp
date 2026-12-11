@@ -105,6 +105,18 @@ typedef struct bun_spawn_file_action_list_t {
     size_t len;
 } bun_spawn_file_action_list_t;
 
+// The step of the spawn that failed, when that step has a name.
+enum class SpawnStep : uint8_t {
+    Unidentified,
+    Open,
+    Cgroup,
+};
+
+typedef struct bun_spawn_failure_t {
+    SpawnStep step;
+    int fd; // the target of the Open action that failed
+} bun_spawn_failure_t;
+
 typedef struct bun_spawn_request_t {
     const char* chdir;
     bool detached;
@@ -117,7 +129,12 @@ typedef struct bun_spawn_request_t {
     bool set_uid;
     bool set_gid;
     int cgroup_fd; // -1 = unset; Linux: directory fd of the cgroup the child starts in
+    bun_spawn_failure_t* failure; // nullable; written when a step that has a name fails
 } bun_spawn_request_t;
+
+// `bun_core::spawn_ffi` in src/bun_core/util.rs has the same layout.
+static_assert(sizeof(bun_spawn_failure_t) == 8);
+static_assert(sizeof(bun_spawn_request_t) == 64 && offsetof(bun_spawn_request_t, failure) == 56);
 
 typedef struct bun_pending_fork_t {
     const int* fds;
@@ -290,16 +307,23 @@ extern "C" ssize_t posix_spawn_bun(
     // Save it so the parent can restore it once vfork returns, like Go's
     // forkAndExecInChild1 and systemd's safe_fork_full do.
     int saved_dumpable = (request->set_uid || request->set_gid) ? prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) : -1;
-    volatile bool cgroup_failed = false;
+    bool cgroup_failed = false;
     bool join_cgroup_in_child = false;
 #endif
     pid_t child = -1;
 
 #if OS(DARWIN) || OS(FREEBSD)
+    // What the fork child writes to the pipe: the parent cannot see a store to `request->failure` in the child's memory.
+    struct ChildError {
+        int err;
+        bun_spawn_failure_t failure;
+    };
     const auto childFailed = [&]() -> ssize_t {
-        int err = errno;
-        // Write errno to pipe so parent can read it
-        (void)write(errpipe[1], &err, sizeof(err));
+        ChildError child_error = {};
+        child_error.err = errno;
+        if (request->failure)
+            child_error.failure = *request->failure;
+        (void)write(errpipe[1], &child_error, sizeof(child_error));
         close(errpipe[1]);
         closeRangeOrLoop(0, INT_MAX, false);
         rawExit(127);
@@ -357,7 +381,8 @@ extern "C" ssize_t posix_spawn_bun(
                 }
             }
             if (members < 0 || write(members, "0", 1) != 1) {
-                cgroup_failed = true;
+                if (request->failure)
+                    request->failure->step = SpawnStep::Cgroup;
                 return childFailed();
             }
             close(members);
@@ -438,6 +463,8 @@ extern "C" ssize_t posix_spawn_bun(
                 int opened = open(action.path, action.flags, action.mode);
 
                 if (opened == -1) {
+                    if (request->failure)
+                        *request->failure = { SpawnStep::Open, action.fds[0] };
                     return childFailed();
                 }
 
@@ -553,6 +580,8 @@ extern "C" ssize_t posix_spawn_bun(
             // (rmdir'd), EAGAIN (pids.max) ... — all about the destination.
             errno = static_cast<int>(-rc);
             cgroup_failed = true;
+            if (request->failure)
+                request->failure->step = SpawnStep::Cgroup;
         }
     }
     // Otherwise vfork(): the parent is suspended until the child calls exec
@@ -592,22 +621,24 @@ extern "C" ssize_t posix_spawn_bun(
     if (child != -1) {
         // Try to read error from child. The pipe read end is blocking.
         // - If exec succeeds: write end closes due to O_CLOEXEC, read() returns 0
-        // - If exec fails: child writes errno, then exits, read() returns sizeof(int)
-        int child_err = 0;
+        // - If exec fails: child writes errno and the failed step, then exits, read() returns sizeof(ChildError)
+        ChildError child_error = {};
         ssize_t n;
 
         // Retry read on EINTR - signals are blocked but some may still interrupt
         do {
-            n = read(errpipe[0], &child_err, sizeof(child_err));
+            n = read(errpipe[0], &child_error, sizeof(child_error));
         } while (n == -1 && errno == EINTR);
 
         close(errpipe[0]);
 
-        if (n == sizeof(child_err)) {
+        if (n == sizeof(child_error)) {
             // Child failed to exec - it wrote errno and exited
             // Reap the zombie child process
             waitpid(child, NULL, 0);
-            res = child_err;
+            res = child_error.err;
+            if (request->failure)
+                *request->failure = child_error.failure;
         } else if (n == 0) {
             // Exec succeeded (pipe closed with no data written)
             // Don't wait - the child is now running as a new process
@@ -645,10 +676,6 @@ extern "C" ssize_t posix_spawn_bun(
     } else {
         // vfork() failed
         res = errno;
-    }
-    // Negative: joining the cgroup failed, not the spawn proper.
-    if (cgroup_failed) {
-        res = -res;
     }
 
     // PR_SET_DUMPABLE only accepts SUID_DUMP_DISABLE (0) / SUID_DUMP_USER (1);

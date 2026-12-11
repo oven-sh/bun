@@ -398,6 +398,10 @@ impl PosixStreamingWriter {
         mem::size_of::<Self>() + self.outgoing.memory_cost()
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.base.handle.is_closed()
+    }
+
     pub fn set_force_sync(&self, value: bool) {
         self.force_sync.set(value);
     }

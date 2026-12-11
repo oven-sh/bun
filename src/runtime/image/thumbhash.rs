@@ -157,6 +157,10 @@ fn dct(chan: &[f32], w: u32, h: u32, nx: u32, ny: u32) -> Channel {
                 }
             }
             f /= (w * h) as f32;
+            // A wave that turns more often than there are pixels looks like a slower one, or like the average.
+            if cx >= w || cy >= h {
+                f = 0.0;
+            }
             if cx == 0 && cy == 0 {
                 c.dc = f;
             } else {

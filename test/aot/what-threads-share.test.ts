@@ -36,6 +36,12 @@ async function analyze(program: Program, ...flags: string[]) {
 
 const passed = { stdout: "true\n", stderr: "", exitCode: 0 };
 
+const apart = "--aot-testing=TellLibraryApart";
+function inBothModes(title: string, body: (flags: string[]) => void) {
+  describe.concurrent(title, () => body([]));
+  describe.concurrent(`${title}, with TellLibraryApart`, () => body([apart]));
+}
+
 describe.concurrent("nothing else is shared", () => {
   const programs: Record<string, Program> = {
     "a parallel map": `
@@ -380,7 +386,7 @@ test.concurrent("a result that gets to untracked code is not shared while its th
   expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: passed });
 });
 
-describe.concurrent("it is found to be shared", () => {
+inBothModes("it is found to be shared", flags => {
   // Each answers with `x`.
   const tracked = `
     ({ ...{ x } }).x
@@ -476,7 +482,7 @@ describe.concurrent("it is found to be shared", () => {
     }).asyncJoin());`;
 
   test("through the language and the built-ins", async () => {
-    expect(await analyze(through(tracked))).toMatchObject({ missed: [], untracked: [], run: passed });
+    expect(await analyze(through(tracked), ...flags)).toMatchObject({ missed: [], untracked: [], run: passed });
   });
 
   // The same value, as untracked code hands it back.
@@ -943,11 +949,11 @@ describe.concurrent("it is found to be shared", () => {
     ),
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name])).toMatchObject({ missed: [], run: passed });
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
   });
 });
 
-describe.concurrent("an error that nothing handles is printed", () => {
+inBothModes("an error that nothing handles is printed", flags => {
   const programs: Record<string, Program> = {
     "with its getters": `
       const log = [];
@@ -1001,25 +1007,30 @@ describe.concurrent("an error that nothing handles is printed", () => {
       });`,
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name])).toMatchObject({ missed: [], run: { exitCode: 1 } });
+    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: { exitCode: 1 } });
   });
 
-  test("after the thread has ended, if it comes from the library", async () => {
+  // The second program is too much for the second attempt, so the switch changes nothing about it.
+  test.each([
+    ["the library", ``, flags.includes(apart)],
+    ["untracked code", `globalThis.kept = list; globalThis.kept.push(1);`, false],
+  ])("after the thread has ended only if the analysis needs that: beside %s", async (_, use, endsFirst) => {
     const program = `
       new Thread(() => {
         const list = [];
+        ${use}
         setInterval(() => list.push(1), 1);
         const reason = {
           get message() {
             const length = list.length;
-            Bun.sleepSync(50);
+            for (let i = 0; i < ${endsFirst ? 50 : 10_000} && list.length === length; i++) Bun.sleepSync(1);
             return list.length === length ? "unchanged" : "changed";
           },
         };
         AbortSignal.abort(reason).throwIfAborted();
       });`;
-    expect((await analyze(program)).run).toMatchObject({
-      stderr: expect.stringContaining("error: unchanged"),
+    expect((await analyze(program, ...flags)).run).toMatchObject({
+      stderr: expect.stringContaining(endsFirst ? "error: unchanged" : "error: changed"),
       exitCode: 1,
     });
   });
@@ -1027,7 +1038,7 @@ describe.concurrent("an error that nothing handles is printed", () => {
   test("by the library under --unhandled-rejections", async () => {
     const program = `new Thread(() => void Promise.reject(1)).join();`;
     // The check at run time fails if the library was compiled for the main thread alone.
-    const { run } = await analyze(program, "--compile-exec-argv=--unhandled-rejections=warn");
+    const { run } = await analyze(program, "--compile-exec-argv=--unhandled-rejections=warn", ...flags);
     expect(run).toMatchObject({ stderr: expect.stringContaining("UnhandledPromiseRejectionWarning"), exitCode: 0 });
   });
 });
@@ -1062,7 +1073,7 @@ test.concurrent("no object hides among the elements of a typed array or a built-
   expect((await analyze(program)).run).toEqual({ ...passed, stdout: "-1\n" });
 });
 
-describe.concurrent("the library on a thread", () => {
+inBothModes("the library on a thread", flags => {
   // The main thread keeps changing what it has handed to the library.
   const besideMain = (head: string, body: string) => `
     import { EventEmitter } from "node:events";
@@ -1154,9 +1165,16 @@ describe.concurrent("the library on a thread", () => {
       return new Proxy(own, {}).length === 3 && new Intl.NumberFormat("en").format(1) === "1";`,
     ],
   };
-  test.each(Object.keys(programs))("shares nothing: %s", async name => {
-    const program = besideMain(...programs[name]);
-    expect(await analyze(program)).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  const isApart = flags.includes(apart);
+  const expected = isApart
+    ? { missed: [], needless: [], untracked: [], run: passed }
+    : {
+        missed: [],
+        untracked: expect.arrayContaining([expect.stringContaining("may run untracked code")]),
+        run: passed,
+      };
+  test.each(Object.keys(programs))(isApart ? "shares nothing: %s" : "is untracked code by default: %s", async name => {
+    expect(await analyze(besideMain(...programs[name]), ...flags)).toMatchObject(expected);
   });
 
   const withLog = ([head, body]: [string, string]) =>
@@ -1188,8 +1206,8 @@ describe.concurrent("the library on a thread", () => {
       `inspect({ a: 1, b: 2 });`,
     ],
   };
-  test.each(Object.keys(narrow))("shares only what goes through %s", async name => {
-    expect(await analyze(withLog(narrow[name]))).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  test.each(Object.keys(narrow))(`shares ${isApart ? "only" : "also"} what goes through %s`, async name => {
+    expect(await analyze(withLog(narrow[name]), ...flags)).toMatchObject(expected);
   });
 
   const lose = `const lose = detail => new CustomEvent("", { detail }).detail;`;
@@ -1477,7 +1495,7 @@ describe.concurrent("the library on a thread", () => {
       }).join();
       ${use}
       console.log(list.push(0) > 0); // shared`;
-    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+    expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: passed });
   });
 
   test("a join does not hand over a promise that the library has yet to settle", async () => {
@@ -1495,17 +1513,17 @@ describe.concurrent("the library on a thread", () => {
       })();
       ${nextThread("await Bun.sleep(1);")}
       console.log(list.push(0) > 0); // shared`;
-    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+    expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: passed });
   });
 
   test("the next thread does not inherit the timeline of the one that has created `performance`", async () => {
     const program = `
       const count = () => (performance.mark(""), performance.getEntries().length);
       console.log([0, 1].every(() => new Thread(count).join() === 1));`;
-    expect((await analyze(program)).run).toEqual(passed);
+    expect((await analyze(program, ...flags)).run).toEqual(passed);
   });
 
   test.each(Object.keys(wide))("shares what goes through %s", async name => {
-    expect(await analyze(withLog(wide[name]))).toMatchObject({ missed: [], run: passed });
+    expect(await analyze(withLog(wide[name]), ...flags)).toMatchObject({ missed: [], run: passed });
   });
 });

@@ -735,8 +735,22 @@ fn platforms() {
     assert!(exists_on(BuiltinId::ProcessGetuid, Platforms::DARWIN));
     assert!(!exists_on(BuiltinId::ProcessGetuid, Platforms::WINDOWS));
     assert_eq!(entry(BuiltinId::Array).platforms, Platforms::all());
+    let left_to_engine = [
+        BuiltinId::Thread,
+        BuiltinId::Lock,
+        BuiltinId::Condition,
+        BuiltinId::ThreadLocal,
+        BuiltinId::ConcurrentAccessError,
+    ];
     for id in all_ids() {
-        assert!(!entry(id).platforms.is_empty(), "{}", text_of(id));
+        let mut holders = core::iter::successors(Some(id), |&it| entry(it).holder);
+        let needs_threads = holders.any(|it| left_to_engine.contains(&it));
+        assert_eq!(
+            entry(id).platforms.is_empty(),
+            needs_threads,
+            "{}",
+            text_of(id)
+        );
         if let Some(holder) = entry(id).holder {
             let is_where_holder_is = entry(holder).platforms.contains(entry(id).platforms);
             assert!(is_where_holder_is, "{}", text_of(id));

@@ -3598,8 +3598,8 @@ pub struct Checker<'p, 's> {
     calls_with_own_instantiation: Vec<(FileId, ExprId)>,
     /// How the last `resolve_call` got the signature it returned.
     last_call_outcome: call::CallOutcome,
-    /// `callResolutionStack`
-    call_resolution_stack: Vec<(FileId, ExprId)>,
+    /// `callResolutionStack`. The flag is for a decorator, which is another node than its expression.
+    call_resolution_stack: Vec<(FileId, ExprId, bool)>,
     /// The number of resolutions in progress of a call that has an entry there. `getResolvedSignature` would return that
     /// signature and check nothing.
     resolutions_with_unused_result: u32,

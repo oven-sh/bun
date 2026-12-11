@@ -7289,3 +7289,89 @@ int main(void) {
 #include <stdio.h>
 static const char *first = "a%n"; static char made[] = "made%n"; static const char *last = "b%n";
 int main(void) { printf("%s %d\n", made, (int)(last > first ? last - first : first - last)); }
+//// posix: `abs` and `fabs` without a prototype
+//// 4294967296 5 1.5 4.5
+int printf(const char *, ...);
+#define NI __attribute__((noinline))
+long long llabs(); int abs(); double fabs(); long double fabsl(); float fabsf();
+long long wide; int narrow; double real; long double longer; float ignored;
+NI void f(unsigned u, int i, long long l, long double ld, double d) { wide = llabs(u) + llabs(i), narrow = abs(l), real = fabs(ld), longer = fabsl(d), ignored = fabsf(d); }
+int main(void) { f(-5, -5, 0xfffffffb, -1.5L, -4.5); printf("%lld %d %g %g\n", wide, narrow, real, (double)longer); }
+//// all: own functions without a prototype that have names of the library
+//// 100 7 -4 -6
+int printf(const char *, ...);
+int abs(x) long long x; { return x < 0 ? 100 : 200; }
+long labs(p) short p; { return 7; }
+static long long llabs();
+double pow(x, n) double x; int n; { return x * n; }
+volatile long long big = -0x100000000; volatile int i = -3; volatile double two = 2;
+int main(void) { printf("%d %ld %lld %g\n", abs(big), labs(i), llabs(i), pow(two, i)); }
+static long long llabs(x) int x; { return x - 1; }
+//// linux: an own function without a prototype that has a name of the library
+//// 6
+int printf(const char *, ...);
+double exp();
+int main(void) { printf("%g\n", exp(3)); }
+double exp(n) int n; { return n * 2; }
+//// linux: a function that assembly places behind all code
+//// ok
+int puts(const char *);
+__asm__(".text\n.globl near, far\n.type far, @function\nnear: ret\nfar = near + 1000000\n");
+extern char near[], far[];
+int main(void) { puts(far - near == 1000000 ? "ok" : "no"); }
+//// windows: a parameter behind that of `#@`
+//// 121 y z
+int printf(const char *, ...);
+#define BOTH(a, b) #@a b
+#define MIXED(a, b) #@a, #b
+int main(void) { printf("%d %c %s\n", BOTH(x, + 1), MIXED(y, z)); }
+//// glibc: headers that are included within a function
+//// A2
+int main(void) {
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+  putchar(toupper('a')), printf("%d\n", (int)strlen("bc"));
+}
+//// all: `return` without a value in `main`
+//// left 0
+int printf(const char *, ...);
+int main(int n, char **v) { if (n == 7 && printf("left ")) return; printf("%d\n", main(7, v)); }
+//// all: local arrays of which only a part has values
+//// 441 431 1173 36 23 1
+#include <stdio.h>
+#include <string.h>
+#define NI __attribute__((noinline))
+#define VALUES 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+NI static void dirty(void) { volatile char room[1 << 17]; memset((char *)room, 7, sizeof room); }
+NI static long sum(const void *p, long n) { long s = 0; for (long i = 0; i < n; i++) s += ((const char *)p)[i] * (i % 7 + 1); return s; }
+NI static long tail(int x) { char a[1 << 16] = { VALUES, x }; return sum(a, sizeof a); }
+NI static long apart(int x) { char a[1 << 16] = { VALUES, [40000] = 5, x, [65535] = 1 }; return sum(a, sizeof a); }
+NI static long shortly(int x) { char a[1040] = { VALUES, 0, 0, 3 }, b[1041] = { VALUES, 0, 0, 3, x }, c[13] = { VALUES }; return sum(a, 1040) + sum(b, 1041) + sum(c, 13); }
+NI static long zeros(int x) { int a[100] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, x }; return sum(a, sizeof a); }
+NI static long mixed(int x) { struct { short s[20]; double d; int b : 3; char t[5000]; long long l; } a = { { VALUES }, 0.0, 1, .l = x }; return a.s[12] + a.s[19] + a.d + a.b + sum(a.t, 5000) + a.l; }
+#define F(i) NI static int f##i(void) { char a[1 << 20] = { VALUES, i }; return sum(a, 20); }
+#define TEN(m, i) m(i##0) m(i##1) m(i##2) m(i##3) m(i##4) m(i##5) m(i##6) m(i##7) m(i##8) m(i##9)
+#define ALL(m) TEN(m, 1) TEN(m, 2) TEN(m, 3) TEN(m, 4) TEN(m, 5) TEN(m, 6) TEN(m, 7)
+#define NAME(i) f##i,
+ALL(F)
+int (*volatile large[])(void) = { ALL(NAME) };
+int main(void) {
+  long (*all[])(int) = { tail, apart, shortly, zeros, mixed };
+  for (int i = 0; i < 5; i++) dirty(), printf("%ld ", all[i](9));
+  printf("%d\n", large[69] != 0);
+}
+//// posix x64: `return` without a value hands the room for the result back
+//// left 1
+int printf(const char *, ...);
+struct large { long long a[4]; };
+__attribute__((naked)) static void *call(struct large *room, struct large (*f)(void)) { __asm__("jmp *%rsi"); }
+__attribute__((noinline)) static struct large leave(void) { if (printf("left ")) return; return (struct large){ 0 }; }
+int main(void) { struct large room; printf("%d\n", call(&room, leave) == &room); }
+//// linux: `main` is not inlined
+//// 1
+int printf(const char *, ...);
+static long long other(int);
+inline __attribute__((always_inline)) long long main(int n, char **v) { if (n > 1) return; printf("%lld\n", other(2)); }
+static long long other(int n) { return main(n, 0) + 1; }
+long long main(int, char **);

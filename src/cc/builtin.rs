@@ -570,11 +570,22 @@ impl Tu {
         let (t, letters) = (self.t(callee.ty), &signature[1..]);
         let mut parameters = letters
             .iter()
-            .zip(self.params.slice(t.first, t.first + t.n));
+            .zip(self.params.slice(t.first, t.first + t.nall));
         fits(signature[0], t.base)
-            && (t.fl & TF_OLD != 0
-                || (letters.len() as u32 == t.n + (t.fl & TF_VARIADIC != 0) as u32
+            && ((t.fl & TF_OLD != 0 && t.nall == 0)
+                || (letters.len() as u32 == t.nall + (t.fl & TF_VARIADIC != 0) as u32
                     && parameters.all(|it| fits(*it.0, it.1.ty))))
+    }
+    /// To the type of the result, although the declaration has no prototype.
+    pub(crate) fn converts_argument(&self, callee: Ex, argument: Ty) -> bool {
+        let result = self.t(callee.ty).base;
+        (callee.k, self.kind(callee.ty)) == (E_MEM, KFUNC)
+            && match self.idents[callee.aux].special {
+                L_ABS => self.is_int(argument),
+                L_FABS => self.is_float(argument) && self.kind(result) != KFLOAT,
+                _ => false,
+            }
+            && !self.is_like_any_function(callee)
     }
     /// The same for a function whose only parameter is complex.
     #[cold]
@@ -699,7 +710,7 @@ impl Tu {
                 let text = self.known_text(arg(self, 0));
                 text.map(|it| rvx(self.iconst(I64, it.len() as i64), self.t_size))
             }
-            (L_ABS, 1) if self.nd(arg(self, 0)).ty <= I64 => {
+            (L_ABS, 1) if self.nd(arg(self, 0)).ty == result => {
                 let vt = self.nd(arg(self, 0)).ty;
                 let (mut n, traps) = (arg(self, 0), self.f.features & features::TRAPS != 0);
                 if traps {
@@ -718,7 +729,7 @@ impl Tu {
                 ))
             }
             (L_FABS | L_SQRT, 1)
-                if self.nd(arg(self, 0)).ty >= F32
+                if self.nd(arg(self, 0)).ty == result
                     && (k == L_FABS
                         || (self.may_leave_errno()
                             && self.nd(arg(self, 0)).ty != F80

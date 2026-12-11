@@ -573,7 +573,8 @@ impl Assembler {
             }
         } else if kind == Kind::Address32 && is_indirect {
             kind = Kind::Near32;
-            value.number -= 4 * (self.target.system == System::MacOs) as i64;
+            let to_end = 4 * (self.target.system == System::MacOs) as i64;
+            value.number = value.number.wrapping_sub(to_end);
         }
         relocate(into, kind, is_indirect, value.plus, value.number)
     }

@@ -1074,36 +1074,54 @@ impl Tu {
         if size == 0 || (d.covered == size && d.constants <= 12 && !d.revisits) {
             return Ok(ty);
         }
-        let many = d.constants > 12 && !d.revisits && base.op == LADDR;
-        let mut template = 0;
-        if many {
-            template = self.g.link.literal_space(size as u64, 16);
-        }
-        if !d.revisits && base.op == LADDR {
-            for i in slot + 1..self.ir.stmts.n() {
-                let s = self.ir.stmts[i];
-                if (s.op, s.x) != (S_EVAL, INITIALIZES) {
-                    continue;
-                }
-                let n = *self.nd(s.a);
-                if n.op != STORE || n.fl & F_VOL != 0 || !self.is_const(n.b) {
-                    continue;
-                }
-                let a = *self.nd(n.a);
-                if a.op == LADDR && a.a == base.a && (many || self.nd(n.b).imm() == 0) {
-                    if many {
-                        self.write_static(template + a.b - base.b, n.x, n.b)?;
-                    }
-                    self.ir.stmts[i].op = S_NOP;
-                }
+        const MOST_BYTES_FOR_CONSTANT: i64 = 64;
+        const MOST_ZEROS_COPIED: i64 = 1024;
+        let constant = |it: &Tu, i: u32| {
+            let s = it.ir.stmts[i];
+            let n = ((s.op, s.x) == (S_EVAL, INITIALIZES)).then(|| *it.nd(s.a))?;
+            let is_plain = n.op == STORE && n.fl & F_VOL == 0 && it.is_const(n.b);
+            let a = is_plain.then(|| *it.nd(n.a))?;
+            (a.op == LADDR && a.a == base.a).then(|| (a.b - base.b, n, it.nd(n.b).imm() == 0))
+        };
+        let end = match !d.revisits && base.op == LADDR {
+            true => self.ir.stmts.n(),
+            false => slot + 1,
+        };
+        let mut copied = 0;
+        if d.constants > 12 {
+            let others = (slot + 1..end).filter_map(|i| constant(self, i).filter(|it| !it.2));
+            let ends = others.map(|(at, n, _)| at + MT_SIZE[n.x as usize] as u32);
+            copied = ends.max().unwrap_or(0).next_multiple_of(16) as i64;
+            if copied > d.constants as i64 * MOST_BYTES_FOR_CONSTANT + MOST_ZEROS_COPIED {
+                copied = 0;
+            } else if copied != 0 && size <= copied + MOST_ZEROS_COPIED {
+                copied = size;
             }
         }
-        let n = if many {
-            let from = self.gaddr(0, template as i64);
-            self.copy(l.n, from, size)
-        } else {
-            self.zero(l.n, size)
+        let template = match copied {
+            0 => 0,
+            _ => self.g.link.literal_space(copied as u64, 16),
         };
+        for i in slot + 1..end {
+            if let Some((at, n, is_zero)) = constant(self, i)
+                && (copied != 0 || is_zero)
+            {
+                if !is_zero {
+                    self.write_static(template + at, n.x, n.b)?;
+                }
+                self.ir.stmts[i].op = S_NOP;
+            }
+        }
+        let mut n = 0;
+        if copied != 0 {
+            let from = self.gaddr(0, template as i64);
+            n = self.copy(l.n, from, copied);
+        }
+        if copied != size {
+            let rest = self.add_off(l.n, copied);
+            let zero = self.zero(rest, size - copied);
+            n = self.comma(n, zero);
+        }
         self.ir.stmts[slot] = Stmt {
             op: S_EVAL,
             x: 0,

@@ -3468,7 +3468,10 @@ impl Tu {
                     places.begin_unnamed();
                 }
                 a = self.promote(a)?;
-                self.type_without_prototype(a)
+                match ft.fl == TF_OLD && self.converts_argument(callee, a.ty) {
+                    true => ret,
+                    false => self.type_without_prototype(a),
+                }
             };
             let mut mt = self.t(pty).mt;
             if mt == V128 && places.takes_vectors_for_integers() {

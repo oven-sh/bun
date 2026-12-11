@@ -27,7 +27,7 @@ const WRITTEN_AGAIN: u8 = 8;
 const BESIDE_READ: u8 = 16; // of memory or a division, which may come first
 const MOST_TEMPLATES_BEING_READ: u32 = 64;
 const OBSTACLES: u32 =
-    FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE;
+    FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_TOO_DEEP | FN_MUST_LEAVE | FN_ENTRY_POINT;
 const HAS_TO: u32 = FN_NEEDS_CONSTANTS | FN_FRAME | FN_SAVE_ALL | FN_ALLOCA;
 /// Of a function with `always_inline`, be it at the price of optimizing the caller.
 const HAS_TO_IF_TOLD: u32 = FN_ADDS_TO_SET | FN_HIDES_VALUES | FN_KEEPS_FRAME;

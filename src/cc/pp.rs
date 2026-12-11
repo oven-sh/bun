@@ -595,7 +595,7 @@ impl Tu {
             }
         }
         let start = self.macro_toks.n();
-        let (mut uses, mut pastes) = (false, false);
+        let (mut uses, mut pastes, mut operator) = (false, false, STRINGIZE);
         loop {
             let mut t = self.lex_d();
             if t.k() == EOL {
@@ -615,10 +615,7 @@ impl Tu {
                     uses = true;
                     if let Some(last) = last {
                         if last.k() == HASH {
-                            *last = last.with_k(STRINGIZE).with_aux(i as u16);
-                            continue;
-                        } else if last.k() == CHARIZE {
-                            *last = last.with_aux(i as u16);
+                            *last = last.with_k(operator).with_aux(i as u16);
                             continue;
                         }
                         if last.k() == PASTE {
@@ -634,10 +631,11 @@ impl Tu {
                     }
                 }
             }
+            operator = STRINGIZE;
             if is_fn && t.k() == HASH && self.g.options.target.follows_microsoft() {
                 let ahead = self.macro_toks.all().last().copied().unwrap_or(t);
                 if self.g.text[self.p] == b'@' {
-                    (self.p, t) = (self.p + 1, t.with_k(CHARIZE));
+                    (self.p, operator) = (self.p + 1, CHARIZE);
                 } else if !is_first && !t.has(SPACE) && self.spell(ahead) == b"L" {
                     self.macro_toks.push(t.with_k(PASTE));
                 }

@@ -811,7 +811,8 @@ impl Link {
             let (s, name) = (&self.syms[g], self.name(g));
             s.fl & (G_DEFINED | G_FUNC) == G_DEFINED | G_FUNC
                 && s.alias == 0
-                && s.addr >= self.base + AREAS[CODE] as u64
+                && (AREAS[CODE] as u64..=self.top[CODE] as u64)
+                    .contains(&s.addr.wrapping_sub(self.base))
                 && !name.is_empty()
                 && name.iter().all(u8::is_ascii_graphic)
         })

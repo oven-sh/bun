@@ -3498,7 +3498,13 @@ impl Tu {
                 }
                 self.check_global(name, ty, K_EXTERN, &at)?;
                 self.declare_in_block(name, ty, s.storage, at)?;
-                if self.tok.k() == LC {
+                if self.tok.k() == LC
+                    && (t.kind, s.storage) == (KFUNC, K_EXTERN)
+                    && self.dir >= self.g.first_system_dir
+                {
+                    // The library has it as well.
+                    return self.skip_braces();
+                } else if self.tok.k() == LC {
                     return self.err("unsupported: nested function");
                 }
             } else if s.storage == K_STATIC {

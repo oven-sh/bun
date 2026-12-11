@@ -688,7 +688,7 @@ impl Tu {
                 self.expect(RC)?;
             } else if k == K_EXTENSION {
                 self.next()?;
-            } else if k == LB
+            } else if (k == LB && self.peek()?.k() == LB)
                 || (self.starts_type(self.tok) && !(k == IDENT && self.peek()?.k() == COLON))
             {
                 if !scoped {
@@ -1093,6 +1093,15 @@ impl Tu {
     fn returns_address_of_result(&self) -> bool {
         !self.f.template && self.g.options.target.arch == Arch::X64
     }
+    fn result_by_default(&mut self) -> u32 {
+        if self.f.flags & FN_ENTRY_POINT != 0 {
+            self.iconst(I32, 0)
+        } else if self.f.ret_ptr != 0 && self.returns_address_of_result() {
+            self.var_node(self.f.ret_ptr)
+        } else {
+            0
+        }
+    }
     fn return_statement(&mut self, must_leave: bool) -> Res {
         self.next()?;
         let (ret, convention) = (self.f.ret, self.convention_of_function());
@@ -1189,6 +1198,8 @@ impl Tu {
                     }
                 }
             }
+        } else {
+            a = self.result_by_default();
         }
         if must_leave {
             self.leave_by(handed_on, a)?;
@@ -1997,14 +2008,8 @@ impl Tu {
         self.depth -= 1;
         let to_spare = self.stmt(S_NOP, 0, 0, 0);
         self.body_block()?;
-        let zero = if is_entry_point {
-            self.iconst(I32, 0)
-        } else if self.f.ret_ptr != 0 && self.returns_address_of_result() {
-            self.var_node(self.f.ret_ptr)
-        } else {
-            0
-        };
-        self.stmt(S_RET, 0, zero, 0);
+        let result = self.result_by_default();
+        self.stmt(S_RET, 0, result, 0);
         self.pop_syms(syms);
         for &[entry, from, _] in self.gotos.slice(gotos, self.gotos.n()) {
             if from != 0 {

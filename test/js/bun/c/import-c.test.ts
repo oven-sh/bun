@@ -928,6 +928,12 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ["#define f(a,) a\nint b = f(1);", "bad macro parameter"],
       ["#define f(..., a) a\nint b = f(1);", "bad macro parameter"],
       ["#define f(a) #b\nchar *c = f(1);", "no parameter follows the # in this macro"],
+      ["#define f(a) #@b\nint c = f(1);", "no parameter follows the # in this macro"],
+      ["int f(void) { return ({ [0] 1; }); }", "expression expected"],
+      ...(isMacOS ? ['__asm__(".data\\n.long _puts@GOT+0x8000000000000000");'] : []).map(
+        it => [it, "an object file cannot reach its data. It has to be compiled with -fPIC"] as [string, string],
+      ),
+      ["int f(void) { extern inline int rand(void) { return 4; } return rand(); }", "unsupported: nested function"],
       ["#define f ## 1\nint b = f;", "this macro starts or ends with ##"],
       ["#define f(a) a ##\nint b = f(1);", "this macro starts or ends with ##"],
       ["#define f() 1\nint b = f(2);", "too many macro arguments"],
@@ -2781,6 +2787,8 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
     "large.js": `require("./large.c")[process.argv[2]]();`,
     "large.c": `#include "lib.c"\n${Buffer.alloc(1 << 20, "\n")}`,
     "index.js": `require("./lib.c")[process.argv[2]]();`,
+    "far.c": `__asm__(".text\\n.globl far\\n.type far, @function\\nnear: ret\\nfar = near + 1000000"); int f(void) { return 0; }`,
+    "far.js": `require("./far.c").f(); require("./lib.c").reads();`,
     "cc.js": `
       import { cc } from "bun:ffi";
       cc({ source: import.meta.dir + "/lib.c", symbols: { reads: { returns: "int" } } }).close();
@@ -2891,6 +2899,12 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       const cmd = name == "bundled" ? [bunExe(), "bundled/index.js"] : [program];
       expect(await crash([...cmd, "reads"])).toMatchObject({ blames, frames });
       if (name == "minified") expect(readFileSync(program).includes("\x06\0\0\0middle")).toBe(false);
+    });
+
+    test.skipIf(!isLinux)("beside a symbol that lies behind the code of its file", async () => {
+      const built = await spawn([bunExe(), "build", "--compile", "far.js", "--outfile=far"], String(dir));
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await crash([join(String(dir), "far")])).toMatchObject({ blames, frames: ["leaf", "middle", "reads"] });
     });
 
     test("is not reported, unlike one in what it calls of Bun", async () => {
@@ -3387,6 +3401,21 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     const flags = ["--compile", "--disallow-code-generation-from-strings=strict", "--outfile=out"];
     expect(await spawn([bunExe(), "build", ...flags, "index.js"], String(dir))).toMatchObject({ exitCode: 0 });
     expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3\nEvalError", stderr: "", exitCode: 0 });
+  });
+
+  test("--compile embeds a file for cc()", async () => {
+    using dir = tempDir("embedded-c", {
+      "add.c": add,
+      "index.js": `
+        import { cc } from "bun:ffi";
+        import source from "./add.c" with { type: "file" };
+        console.log(cc({ source, symbols: { add: { args: ["int", "int"], returns: "int" } } }).symbols.add(1, 2));
+      `,
+    });
+    const built = await spawn([bunExe(), "build", "--compile", "index.js", "--outfile=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    rmSync(join(String(dir), "add.c"));
+    expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3", stderr: "", exitCode: 0 });
   });
 
   test.skipIf(!isWindows)("--compile leaves a fault to the __try of what JavaScript calls", async () => {

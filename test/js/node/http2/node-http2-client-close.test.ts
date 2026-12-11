@@ -1469,6 +1469,36 @@ describe("a stream that errors after both halves have closed", () => {
     }
   });
 
+  for (const late of ["write", "end"] as const) {
+    test(`client: ${late}() after close(), while the body is still going out`, async () => {
+      const server = http2.createServer();
+      const reset = Promise.withResolvers<number>();
+      server.on("stream", stream => {
+        stream.on("close", () => reset.resolve(stream.rstCode!));
+        stream.respond();
+        stream.resume();
+      });
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const req = client.request({ ":method": "POST", ":path": "/" });
+        const events: string[] = [];
+        const closed = Promise.withResolvers<void>();
+        req.on("error", (error: any) => events.push(error.code));
+        req.on("close", closed.resolve);
+        await EventEmitter.once(req, "response");
+        req.write(Buffer.alloc(200_000));
+        req.write("body");
+        req.close();
+        req[late]("late");
+        await closed.promise;
+        assert.deepStrictEqual([...events, req.rstCode, await reset.promise], ["ERR_STREAM_WRITE_AFTER_END", 0, 0]);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+  }
+
   // request() ends a GET itself. The errored writable side never emits 'finish', so 'close' can't wait for it.
   for (const late of ["write", "end"] as const) {
     test(`client: ${late}() on a GET that was made before 'connect'`, async () => {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 87a698a4d943139edd01f0b556a1825ae80ecc4fd9eead52e9740f2137bf9d1d.
+// Written against that file with the SHA-256 2d73313fca48abc588506a761c605f5b91a774d3c1076b47af02a7e6abe450fd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -2361,6 +2361,10 @@ function abortIfWritableOpen(stream: Http2Stream) {
   if ((stream[bunHTTP2StreamStatus] & StreamState.Closed) === 0) emitAbortedOnce(stream);
   return true;
 }
+// close() waits for 'finish', which a writable that a late chunk errored never emits.
+function destroyIfErrored(stream: Http2Stream) {
+  if (stream._writableState.errored) scheduleDestroyIfNotDestroyed(stream);
+}
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
   stream[bunHTTP2StreamStatus] |= StreamState.EndedForUser;
@@ -2996,7 +3000,9 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
       return false;
     }
-    return super.write(chunk, encoding, callback);
+    const result = super.write(chunk, encoding, callback);
+    if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+    return result;
   }
 
   end(chunk?, encoding?, callback?: () => void) {
@@ -3015,7 +3021,9 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
       // The writable is already ending, so this queues the callback and never reaches _final. A chunk fails as it does in write().
       if (chunk != null) {
         if ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0) {
-          return super.end(chunk, encoding, callback);
+          super.end(chunk, encoding, callback);
+          if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+          return this;
         }
         if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
         return this;

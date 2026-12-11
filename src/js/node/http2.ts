@@ -2276,6 +2276,10 @@ function abortIfWritableOpen(stream: Http2Stream) {
   if ((stream[bunHTTP2StreamStatus] & StreamState.Closed) === 0) emitAbortedOnce(stream);
   return true;
 }
+// close() waits for 'finish', which a writable that a late chunk errored never emits.
+function destroyIfErrored(stream: Http2Stream) {
+  if (stream._writableState.errored) scheduleDestroyIfNotDestroyed(stream);
+}
 function endWritableForUser(stream: Http2Stream) {
   if (stream.destroyed) return;
   stream[bunHTTP2StreamStatus] |= StreamState.EndedForUser;
@@ -2919,7 +2923,9 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
       return false;
     }
-    return super.write(chunk, encoding, callback);
+    const result = super.write(chunk, encoding, callback);
+    if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+    return result;
   }
 
   end(chunk?, encoding?, callback?) {
@@ -2938,7 +2944,9 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
       // The writable is already ending, so this queues the callback and never reaches _final. A chunk fails as it does in write().
       if (chunk != null) {
         if ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0) {
-          return super.end(chunk, encoding, callback);
+          super.end(chunk, encoding, callback);
+          if ((status & StreamState.Closed) !== 0) destroyIfErrored(this);
+          return this;
         }
         if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
         return this;

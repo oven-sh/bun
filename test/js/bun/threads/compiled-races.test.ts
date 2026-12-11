@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
@@ -212,3 +212,211 @@ test.concurrent.each([
   },
   120_000,
 );
+
+// Link assumes that these operations do not race, and runs again if the sharing analysis says that they can.
+describe.concurrent("what Link assumes of races", () => {
+  async function build(text: string, ...flags: string[]) {
+    using dir = tempDir("threads-link-assumptions", { "main.cjs": text });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "compile", "main.cjs", "--explain=statistics", ...flags, "--outfile", executable],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_JSC_logAOTPhaseTimes: "1" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const report = stdout + stderr;
+    expect({ report, exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await run(executable)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+    return {
+      links: report.match(/facts \| the two readings/g)!.length,
+      id: report.match(/build id +(\w+)/)![1],
+      count: (statistic: string) => Number(report.match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]),
+    };
+  }
+
+  const idleThread = `new Thread(() => 1).join();`;
+  const race = (there: string, here: string) => `
+    const state = new Int32Array(2);
+    const thread = new Thread(() => {
+      Atomics.store(state, 0, 1);
+      while (!Atomics.load(state, 1)) { ${there} }
+    });
+    while (!Atomics.load(state, 0));
+    try { ${here} } finally { Atomics.store(state, 1, 1); }
+    thread.join();`;
+
+  // Each has code to declare, a use of it on one thread, a statistic that tells whether Link relied on that, and a use that races.
+  const rules = {
+    "a name that for-in gave is still there": {
+      declare: `
+        const source = JSON.parse('{"constructor":1}');
+        function valueIn(object) { for (const name in object) return object[name]; }`,
+      alone: `console.log(valueIn(source) === 1);`,
+      statistic: "RegExpsCompiled", // Those of the library, which is compiled in once the built-ins have escaped.
+      racing: `
+        let found;
+        ${race(
+          `delete source.constructor; source.constructor = 1;`,
+          `for (let i = 0; i < 1e5 && typeof found !== "function"; i++) found = valueIn(source);`,
+        )}
+        console.log(typeof found !== "function" || found.groupBy([1, 2, 3], n => n % 2)[1].length === 2);`,
+    },
+    "a surrogate constructor keeps its prototype": {
+      declare: `
+        function Surrogate() {}
+        function inherit(child, parent) { Surrogate.prototype = parent.prototype; child.prototype = new Surrogate(); }
+        function A() {}
+        A.prototype.f = function () { return 1; };
+        function B() {}`,
+      alone: `inherit(B, A); console.log(new B().f() === 1);`,
+      statistic: "PrototypesLaidByHelpers",
+      racing: `
+        function C() {}
+        C.prototype.f = function () { return "c"; };
+        function D() {}
+        const thread = new Thread(() => inherit(D, C));
+        inherit(B, A);
+        thread.join();
+        console.log([new B().f(), new D().f()].every(result => result === 1 || result === "c"));`,
+    },
+    "a static field is defined before it is read": {
+      declare: `let seen;`,
+      alone: `
+        class A { static self = (seen = this); static n = 3; }
+        function sum() { let s = 0; for (let i = 0; i < 100; i++) s += A.n; return s; }
+        console.log(sum() === 300 && seen === A);`,
+      statistic: "SpeculationsEmitted",
+      racing: `
+        const thread = new Thread(() => { while (!seen); return seen.n; });
+        class A { static self = (seen = this); static n = 3; }
+        console.log([3, undefined].includes(thread.join()));`,
+    },
+    "a member gets its prototype before it is constructed": {
+      declare: `var space = {};`,
+      alone: `
+        space.Point = function (x) { this.x = x; };
+        space.Point.prototype = { get: function () { return this.x; } };
+        function sum() { let s = 0; for (let i = 0; i < 100; i++) s += new space.Point(i).get(); return s; }
+        console.log(sum() === 4950);`,
+      statistic: "SpeculationsEmitted",
+      racing: `
+        const thread = new Thread(() => { while (!space.Point); return new space.Point(1).get?.(); });
+        space.Point = function (x) { this.x = x; };
+        space.Point.prototype = { get: function () { return this.x; } };
+        console.log([1, undefined].includes(thread.join()));`,
+    },
+    "an object in a variable is filled before it is read": {
+      declare: `
+        let current;
+        function make(i) { const object = {}; current = object; object.inner = { i }; }
+        function sum() {
+          let s = 0;
+          for (let i = 0; i < 1000; i++) { const { inner } = current; if (inner !== undefined) s += inner.i; }
+          return s;
+        }
+        make(1);`,
+      alone: `make(2); console.log(sum() === 2000);`,
+      statistic: "UnrolledLoopsEmitted",
+      racing: `
+        let most = 0;
+        ${race(`make(2);`, `for (let i = 0; i < 100; i++) most = Math.max(most, sum());`)}
+        console.log(most <= 2000);`,
+    },
+    "a wrapper runs its callback once": {
+      declare: `
+        function wrap() {
+          var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+          var load = __commonJS(exports => { let n = 0; exports.next = () => ++n; });
+          return load;
+        }
+        const load = wrap();`,
+      alone: `console.log(load().next() + load().next() === 3);`,
+      statistic: "EnvironmentsPromotedToVariables",
+      racing: `
+        const thread = new Thread(load);
+        load();
+        thread.join();
+        console.log(load().next() === 1);`,
+    },
+    "sort leaves no holes": {
+      declare: `
+        const list = [];
+        function fill() { for (let i = 0; i < 20; i++) list.push({ i }); }
+        function isSane() {
+          list.sort((a, b) => b.i - a.i);
+          for (let i = 0; i < list.length; i++) if (list[i]?.i >= 20) return false;
+          return true;
+        }`,
+      alone: `fill(); console.log(isSane());`,
+      statistic: "ReadsOfListsWithoutHoles",
+      racing: `
+        let sane = true;
+        ${race(`for (let i = list.length; i > 0; i--) list.pop(); fill();`, `for (let i = 0; i < 2000; i++) sane &&= isSane();`)}
+        console.log(sane);`,
+    },
+  };
+
+  for (const [name, { declare, alone, statistic, racing }] of Object.entries(rules)) {
+    test(`${name}, beside a thread that shares nothing`, async () => {
+      const [without, beside, unanalyzed] = await Promise.all([
+        build(declare + alone),
+        build(idleThread + declare + alone),
+        build(idleThread + declare + alone, "--aot-testing=ShareEverything"),
+      ]);
+      expect(unanalyzed.count(statistic)).not.toBe(without.count(statistic));
+      expect([beside.links, beside.count(statistic)]).toEqual([1, without.count(statistic)]);
+    }, 120_000);
+
+    test(`${name}, unless another thread interferes`, async () => {
+      expect((await build(declare + racing)).links).toBe(2);
+    }, 120_000);
+  }
+
+  const forIn = rules["a name that for-in gave is still there"];
+  const manyFunctions = 100;
+
+  test("a loop over what threads only read stays small", async () => {
+    const { links, count } = await build(
+      `${forIn.declare} const thread = new Thread(valueIn, source); console.log(valueIn(source) === thread.join());`,
+    );
+    expect(count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
+    expect(links).toBe(1);
+  }, 120_000);
+
+  test("a loop that only Link takes to be reached stays small", async () => {
+    const { links, count } = await build(`${idleThread + forIn.declare}
+      function box(f) { return { f }; }
+      const kept = box(valueIn), called = box(() => 1);
+      console.log(called.f(source) === 1 && typeof kept.f === "function");`);
+    expect(count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
+    expect(links).toBe(1);
+  }, 120_000);
+
+  test("the assumptions are taken back if the analysis gives up", async () => {
+    const { links, count } = await build(forIn.declare + forIn.alone, "--aot-testing=Threads");
+    expect(count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
+    expect(links).toBe(2);
+  }, 120_000);
+
+  test("one race leaves the other assumptions standing", async () => {
+    const { declare, racing } = rules["a static field is defined before it is read"];
+    const { links, count } = await build(`${declare + racing + forIn.declare} if (valueIn(source) !== 1) throw 0;`);
+    expect(count("ImageFunctionsEmitted")).toBeLessThan(manyFunctions);
+    expect(links).toBe(2);
+  }, 120_000);
+
+  test("nothing is assumed without the analysis", async () => {
+    const { links, count } = await build(idleThread + forIn.declare + forIn.alone, "--aot-testing=ShareEverything");
+    expect(count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
+    expect(links).toBe(1);
+  }, 120_000);
+
+  test("the second Link does not depend on the number of the compiler's threads", async () => {
+    const [one, several] = await Promise.all(
+      [1, 8].map(threads => build(forIn.declare + forIn.racing, `--aot-threads=${threads}`)),
+    );
+    expect(one.count("ImageFunctionsEmitted")).toBeGreaterThan(manyFunctions);
+    expect(several.id).toBe(one.id);
+  }, 120_000);
+});

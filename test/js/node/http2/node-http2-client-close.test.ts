@@ -100,6 +100,14 @@ function listen(server: net.Server): Promise<number> {
   );
 }
 
+// Looks once in each turn of the event loop. A stream that is destroyed first fails the test at once.
+async function until(stream: http2.Http2Stream, holds: () => boolean) {
+  while (!holds()) {
+    assert.ok(!stream.destroyed, `the stream was destroyed before this held: ${holds}`);
+    await new Promise(setImmediate);
+  }
+}
+
 // What reads a stream from a point after it closed. A stream is `closed` as soon as the peer's END_STREAM, a reset or
 // close() closes it, and its 'close' waits for the reader.
 const lateReaders: Record<string, (stream: http2.Http2Stream) => Promise<string>> = {
@@ -214,7 +222,7 @@ describe("ClientHttp2Stream.close(code) event sequence for a reader that is ther
         const req = client.request({ ":path": "/" }, { endStream });
         if (endStream) await once(req, "finish");
         await once(req, "response");
-        while (req.readableLength < 600) await new Promise(setImmediate);
+        await until(req, () => req.readableLength >= 600);
         const events: string[] = [];
         for (const event of ["aborted", "finish", "end", "error", "close"]) req.on(event, () => events.push(event));
         if (reader === "data") req.on("data", () => events.push("data"));
@@ -1467,7 +1475,7 @@ describe("a whole body in the buffer of a stream that closed without an error is
         const req = client.request({ ":method": "POST" });
         req.end("request");
         await once(req, "response");
-        while (!req.closed) await new Promise(setImmediate);
+        await until(req, () => req.closed);
         assert.deepStrictEqual(
           { rstCode: req.rstCode, destroyed: req.destroyed, buffered: req.readableLength },
           { rstCode: NGHTTP2_NO_ERROR, destroyed: false, buffered: "whole response".length },
@@ -1485,10 +1493,10 @@ describe("a whole body in the buffer of a stream that closed without an error is
       server.on("stream", async stream => {
         try {
           stream.pause();
-          while (stream.readableLength < "whole request".length) await new Promise(setImmediate);
+          await until(stream, () => stream.readableLength >= "whole request".length);
           stream.respond({ ":status": 200 });
           stream.end();
-          while (!stream.closed) await new Promise(setImmediate);
+          await until(stream, () => stream.closed);
           assert.deepStrictEqual(
             { rstCode: stream.rstCode, destroyed: stream.destroyed, buffered: stream.readableLength },
             { rstCode: NGHTTP2_NO_ERROR, destroyed: false, buffered: "whole request".length },
@@ -1529,7 +1537,7 @@ describe("a response body that close(code) cuts short is not taken for whole by 
             const req = client.request({ ":path": "/" }, { endStream });
             if (endStream) await once(req, "finish");
             await once(req, "response");
-            while (req.readableLength < 600) await new Promise(setImmediate);
+            await until(req, () => req.readableLength >= 600);
             req.close(code);
             assert.strictEqual(await codeOfLateRead(read(req)), "ERR_STREAM_PREMATURE_CLOSE");
           } finally {
@@ -1568,7 +1576,7 @@ describe("close() of a request whose write waits for the peer's window still end
         req.write(Buffer.alloc(256 * 1024));
         await once(req, "response");
         const ended = read(req);
-        while (req.writableLength === 0) await new Promise(setImmediate);
+        await until(req, () => req.writableLength > 0);
         req.close();
         await ended;
       } finally {

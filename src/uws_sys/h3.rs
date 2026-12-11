@@ -8,6 +8,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 
 use crate::app::ListenError;
+use crate::quic::Header;
 use crate::response::{
     CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
     on_data_thunk, on_writable_thunk,
@@ -17,6 +18,7 @@ use crate::router::{RouteKind, Router, Routes};
 use crate::socket_context::BunSocketContextOptions;
 use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
 use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
 use bun_http_types::Method::Method;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -69,6 +71,18 @@ impl Request {
         let mut value = UsIoVec::new(b"");
         c::uws_h3_req_get_header(self, &UsIoVec::new(name), &mut value);
         Some(value.as_slice()).filter(|value| !value.is_empty())
+    }
+    /// `:authority`, or the `Host` field that stands in for it, comes last as `host`.
+    pub fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        let list = c::uws_h3_req_get_headers(self).as_slice().iter();
+        list.map(|header| (header.name_bytes(), header.value_bytes()))
+            .filter(|(name, _)| !name.starts_with(b":") && name != b"host")
+            .chain([(&b"host"[..], self.header(b"host").unwrap_or_default())])
+    }
+    pub fn parameter(&self, index: u16) -> &[u8] {
+        let mut value = UsIoVec::new(b"");
+        c::uws_h3_req_get_parameter(self, index, &mut value);
+        value.as_slice()
     }
 }
 
@@ -505,6 +519,12 @@ mod c {
         pub(super) safe fn uws_h3_req_get_header<'a>(
             req: &'a Request,
             name: &UsIoVec<'_>,
+            out: &mut UsIoVec<'a>,
+        );
+        pub(super) safe fn uws_h3_req_get_headers(req: &Request) -> FfiSlice<'_, Header>;
+        pub(super) safe fn uws_h3_req_get_parameter<'a>(
+            req: &'a Request,
+            index: u16,
             out: &mut UsIoVec<'a>,
         );
     }

@@ -1870,7 +1870,14 @@ impl<'p, 's> Checker<'p, 's> {
                             c.note_state_was_read();
                         }
                         let (bases, in_place) = (BaseMembers::Inherited, Some(key));
-                        c.build_declared_shape(target, under, binding, bases, in_place, Some(resolving))
+                        c.build_declared_shape(
+                            target,
+                            under,
+                            binding,
+                            bases,
+                            in_place,
+                            Some(resolving),
+                        )
                     },
                     &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
@@ -9902,7 +9909,9 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(super) fn is_resolving_object_type(&self, ty: TypeId) -> bool {
         let mut calls = self.resolving_object_types.iter().rev();
-        calls.find(|it| it.resolving == ty).is_some_and(|it| !it.has_members)
+        calls
+            .find(|it| it.resolving == ty)
+            .is_some_and(|it| !it.has_members)
             && self.resolved_members(ty).is_none()
     }
 

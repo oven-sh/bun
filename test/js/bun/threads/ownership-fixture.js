@@ -438,6 +438,9 @@ const cases = {
         }
       }
 
+      const [far] = streamed();
+      assert.strictEqual(await through(200, () => read(far)), "Deadlock");
+
       // Joins of other Threads, and by other Threads, are no deadlock.
       const [[response, end], hasAsked] = [streamed(), barrier(2)];
       const text = onThread(() => through(2, () => [read(response), hasAsked()][0]));

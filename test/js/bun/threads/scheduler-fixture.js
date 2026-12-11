@@ -495,6 +495,25 @@ const cases = {
     assert.strictEqual(os.getPriority(process.pid), 19);
   },
 
+  async "a read that was given up stays so when the owner's join times out"() {
+    for (let timeout = 20; ; timeout *= 2) {
+      const start = controller => (controller.enqueue(new Uint8Array([97])), controller.close());
+      const [response, hasAsked, hasSkipped] = [new Response(new ReadableStream({ start })), barrier(2), barrier(2)];
+      const reader = new Thread(() => [response.text().catch(error => error.message), hasAsked(), hasSkipped()][0]);
+      hasAsked();
+      assert.throws(() => vm.runInNewContext("reader.join()", { reader }, { timeout }), /timed out/);
+      // The owner answers in order.
+      const later = new Response(new ReadableStream({ start }));
+      await new Thread(() => later.text()).asyncJoin();
+      hasSkipped();
+      const result = await reader.asyncJoin();
+      // The timeout came before the join.
+      if (result === "a") continue;
+      assert.match(result, /^Deadlock/);
+      return assert.strictEqual(await response.text(), "a");
+    }
+  },
+
   async "the timeout of node:vm ends only its own Thread's script"() {
     const state = (globalThis.state = { timeouts: 0, never: 0 });
     const spin = (globalThis.spin = () => {

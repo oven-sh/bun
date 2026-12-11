@@ -268,9 +268,12 @@ A body that comes from the network or from a stream is read by the event loop of
 
 The read always goes ahead while the thread that has the body waits with `asyncJoin()`. It hangs without an error when that thread is blocked in one of these ways:
 
-- It waits for the reader in `Atomics.wait()`, a `Lock` or a `Condition`.
+- It waits for the reader in `Atomics.wait()`, a `Lock`, a `Condition`, or the `require()` of a module that another thread is evaluating.
+- It waits for the reader through a chain of more than 256 `join()` calls.
 - It calls `join()` on a third thread, which waits for the reader by any means other than `join()`. Change the first `join()` to `asyncJoin()`.
 - It calls `join()` on the reader while it is ending, when a new thread already runs its callbacks.
+
+A pending read of another thread's body keeps the reader and the process alive, even if its stream never ends.
 
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
 

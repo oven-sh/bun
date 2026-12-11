@@ -7306,8 +7306,13 @@ impl<'s> Files<'s> {
                 let mut by_lower_case: FxHashMap<Vec<u8>, Vec<(&[u8], FileId)>> =
                     FxHashMap::default();
                 for (name, file, _) in names().filter(|it| repeated.contains(&it.2)) {
-                    let names = by_lower_case.entry(to_file_name_lower_case(name));
-                    names.or_default().push((name, file));
+                    let names = by_lower_case
+                        .entry(to_file_name_lower_case(name))
+                        .or_default();
+                    // `files` can list a missing file more than once: `a.ts` and `./a.ts`.
+                    if !names.contains(&(name, file)) {
+                        names.push((name, file));
+                    }
                 }
                 case_variants.extend(by_lower_case.into_values().filter(|names| names.len() > 1));
             }

@@ -430,6 +430,8 @@ WTF::String formatStackTrace(
 
     // Pass 2: format. Everything except (display line/col, source_url) is
     // re-derived from `frame`; only the remap output is read from pass 1.
+    JSC::SourceProvider* providerOfSharedURL = nullptr;
+    WTF::String sharedURL;
     for (size_t i = 0; i < framesCount; i++) {
         StackFrame& frame = stackTrace.at(i);
         ZigStackFrame& remappedFrame = remappedFrames[i];
@@ -477,7 +479,7 @@ WTF::String formatStackTrace(
             }
         }
 
-        if (Bun__pretendsToBeNode) [[unlikely]] {
+        if (Bun__pretendsToBeNode) {
             if (functionName.isEmpty() && !JSC::Options::useReceiverInStackTrace() && isCommonJSWrapper(frame))
                 functionName = "Object.<anonymous>"_s;
             else if (sourceURLForFrame.isEmpty() && functionName == "processTicksAndRejections"_s) {
@@ -487,23 +489,34 @@ WTF::String formatStackTrace(
             // What --enable-source-maps leads to is named by its path.
             if (sourceURLForFrame.isEmpty())
                 sourceURLForFrame = "<anonymous>"_s;
-            else if (!remappedFrame.remapped || sourceURLForFrame == sourceURLs[i])
-                sourceURLForFrame = sourceURLLikeNode(frame, sourceURLForFrame);
+            else if (!remappedFrame.remapped || sourceURLForFrame.impl() == sourceURLs[i].impl() || sourceURLForFrame == sourceURLs[i]) {
+                auto providerOf = [&](size_t index) { return index < framesCount && stackTrace.at(index).codeBlock() ? stackTrace.at(index).codeBlock()->source().provider() : nullptr; };
+                auto* provider = providerOf(i);
+                if (provider && provider == providerOfSharedURL)
+                    sourceURLForFrame = sharedURL;
+                else {
+                    sourceURLForFrame = sourceURLLikeNode(frame, sourceURLForFrame);
+                    if (provider && provider == providerOf(i + 1)) {
+                        providerOfSharedURL = provider;
+                        sharedURL = sourceURLForFrame;
+                    }
+                }
+            }
         } else if (isOfNodeVM(frame.codeBlock())) [[unlikely]] {
             if (sourceURLForFrame.isEmpty())
                 sourceURLForFrame = "<anonymous>"_s;
         }
 
-        if (JSC::Options::useReceiverInStackTrace()) [[unlikely]] {
+        if (JSC::Options::useReceiverInStackTrace()) {
             if (Zig::isLeftOutByV8(vm, stackTrace, i))
                 continue;
             auto names = Zig::frameNames(vm, frame);
             if (names.isEngineBuiltin && names.displayName.isEmpty())
                 continue;
-            functionName = names.displayName;
+            functionName = WTF::move(names.displayName);
             flags = 0;
             if (!names.sourceURL.isNull())
-                sourceURLForFrame = names.sourceURL;
+                sourceURLForFrame = WTF::move(names.sourceURL);
             if (names.promiseIndex)
                 sourceURLForFrame = makeString("index "_s, *names.promiseIndex);
             else if (names.isEngineBuiltin || sourceURLForFrame.isEmpty()) {

@@ -158,6 +158,12 @@ static EncodedJSValue existingTransition(VM& vm, Structure* shape, std::span<con
     return next->transitionOffset() == (nextOffset == static_cast<PropertyOffset>(shape->inlineCapacity()) ? firstOutOfLineOffset : nextOffset) ? JSValue::encode(next) : EncodedJSValue {};
 }
 
+Structure* existingTransitionLatin1(VM& vm, Structure* shape, std::span<const Latin1Character> name)
+{
+    JSValue next = JSValue::decode(existingTransition(vm, shape, name));
+    return next ? uncheckedDowncast<Structure>(next.asCell()) : nullptr;
+}
+
 extern "C" EncodedJSValue JSC__Structure__existingTransitionLatin1(Structure* shape, JSGlobalObject* globalObject, const FfiSlice<uint8_t>& name) { return existingTransition(globalObject->vm(), shape, byteCast<Latin1Character>(name.span())); }
 extern "C" EncodedJSValue JSC__Structure__existingTransitionUTF16(Structure* shape, JSGlobalObject* globalObject, const FfiSlice<char16_t>& name) { return existingTransition(globalObject->vm(), shape, name.span()); }
 

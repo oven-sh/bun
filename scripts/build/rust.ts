@@ -337,7 +337,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
     args.push(
       "-Zprofile-rustflags",
       "--config",
-      `profile.release.package.bun_aot.rustflags=["-Cllvm-args=-inline-threshold=50"]`,
+      `profile.release.package.bun_aot.rustflags=["-Cllvm-args=-inline-threshold=25"]`,
     );
   }
 

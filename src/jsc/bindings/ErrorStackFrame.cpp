@@ -112,7 +112,7 @@ static unsigned startOfStatementThatBeginsWithLoad(StringView source, unsigned i
     return identifierStart;
 }
 
-ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
+static ZigStackFramePosition computeAdjustedPosition(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
 {
     auto expr = code->expressionInfoForBytecodeIndex(bc);
     // Equal texts share the cache of lineColumnForBytecodeIndex(), and the provider of vm.compileFunction() shifts its lines.
@@ -163,6 +163,36 @@ ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::
     }
 
     return pos;
+}
+
+ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
+{
+    auto* unlinked = code->unlinkedCodeBlock();
+    // The initializers of fields all have the source of the function that their classes are in, so the key does not tell them apart.
+    if (!Bun__pretendsToBeNode || isOfNodeVM(code) || unlinked->parseMode() == SourceParseMode::ClassFieldInitializerMode)
+        return computeAdjustedPosition(code, bc);
+
+    // As node, each frame of each stack comes here. The address of collected code is used again, and the ID of a provider is not.
+    struct Key {
+        const UnlinkedCodeBlock* unlinked;
+        SourceID provider;
+        unsigned sourceOffset;
+        unsigned instructionsSize;
+        unsigned bytecodeIndex;
+        SourceParseMode parseMode;
+        bool isConstructor;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry {
+        Key key;
+        ZigStackFramePosition position;
+    };
+    static thread_local constinit std::array<Entry, 32> recent {};
+    Key key { unlinked, code->source().provider()->asID(), static_cast<unsigned>(code->source().startOffset()), code->instructionsSize(), bc.asBits(), unlinked->parseMode(), code->isConstructor() };
+    Entry& entry = recent[pairIntHash(PtrHash<const void*>::hash(unlinked), key.bytecodeIndex) % recent.size()];
+    if (entry.key != key)
+        entry = { key, computeAdjustedPosition(code, bc) };
+    return entry.position;
 }
 
 ZigStackFramePosition getPositionOfThrowForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)

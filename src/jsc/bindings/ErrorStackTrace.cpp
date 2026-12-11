@@ -1047,7 +1047,7 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
         return names;
     }
     if (!receiver || receiver.isUndefinedOrNull() || (receiver.isObject() && (asObject(receiver)->type() == JSC::GlobalProxyType || asObject(receiver)->isGlobalObject()))) {
-        names.displayName = name;
+        names.displayName = WTF::move(name);
         return names;
     }
 

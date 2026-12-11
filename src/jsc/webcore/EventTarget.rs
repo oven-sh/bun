@@ -673,6 +673,22 @@ impl EventTarget {
         let Some(listeners) = self.listeners.get() else {
             return Ok(());
         };
+        // Every listener has a slot.
+        let at_most = f64::from(listeners.others_taken.get()) + 1.0;
+        if (listeners.max.get()).is_some_and(|max| at_most <= max || max == 0.0) {
+            return Ok(());
+        }
+        self.count_against_max_listeners(this, cx, kind)
+    }
+
+    #[inline(never)]
+    fn count_against_max_listeners<'a>(
+        &self,
+        this: Target<'a>,
+        cx: &mut JsScope<'a>,
+        kind: EventType<'a>,
+    ) -> Result<'a, ()> {
+        let listeners = self.listeners();
         let max = self.max_listeners(&cx.heap);
         if max == 0.0 || listeners.has_warned_of_max.get() {
             return Ok(());

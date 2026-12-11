@@ -914,8 +914,20 @@ std::optional<bool> specialObjectsDequal(JSC::JSGlobalObject* globalObject, Mark
 template<typename T>
 static bool looseFloatContentsEqual(std::span<const T> a, std::span<const T> b)
 {
-    for (size_t i = 0; i < a.size(); i++) {
-        if (a[i] != b[i])
+    const T* left = a.data();
+    const T* right = b.data();
+    size_t i = 0;
+    // A block without a branch compiles to vector instructions.
+    constexpr size_t block = 8;
+    for (; !std::is_same_v<T, WTF::Float16> && a.size() - i >= block; i += block) {
+        bool differs = false;
+        for (size_t j = 0; j < block; j++)
+            differs |= left[i + j] != right[i + j];
+        if (differs)
+            return false;
+    }
+    for (; i < a.size(); i++) {
+        if (left[i] != right[i])
             return false;
     }
     return true;
@@ -1679,10 +1691,11 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         }
     }
 
-    std::optional<bool> isSpecialEqual = areOrdinaryErrors ? std::nullopt : specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c1, c2);
+    bool areOrdinary = areOrdinaryErrors || (c1->type() == FinalObjectType && c2->type() == FinalObjectType);
+    std::optional<bool> isSpecialEqual = areOrdinary ? std::nullopt : specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c1, c2);
     RETURN_IF_EXCEPTION(scope, false);
     if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
-    if (!checkPrototypes || (c1->type() != c2->type() && !areOrdinaryErrors)) {
+    if (!areOrdinary && (!checkPrototypes || c1->type() != c2->type())) {
         isSpecialEqual = specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c2, c1);
         RETURN_IF_EXCEPTION(scope, false);
         if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
@@ -2397,7 +2410,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
         if (!contentsEqual) {
             return false;
         }
-        if (mode.checkPrototypes) {
+        if (mode.checkPrototypes && (hasExtraOwnProperties(left->structure()) || hasExtraOwnProperties(right->structure()))) {
             return mode.nonIndexOwnPropertiesEqual(globalObject, gcBuffer, stack, scope, left, right);
         }
         if (compareOwnProperties) break;

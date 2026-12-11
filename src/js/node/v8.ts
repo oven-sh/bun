@@ -11,7 +11,7 @@ const {
   validateOneOf,
   validateString,
 } = require("internal/validators");
-const { isDataView, isAnyArrayBuffer } = require("node:util/types");
+const { isDataView, isAnyArrayBuffer, isUint8Array } = require("node:util/types");
 interface GCEvent {
   isFullCollection: boolean;
   cost: number;
@@ -348,6 +348,8 @@ function hasBufferEnvelopeMagic(view: Uint8Array) {
 }
 
 function deserialize(value) {
+  // What serialize() returns needs no second view.
+  if (isUint8Array(value) && value[0] === 0xff && value[1] !== kBufferEnvelopeMagic[1]) return deserializeV8(value);
   let view: Uint8Array;
   if ($isTypedArrayView(value)) {
     view = new Uint8ArrayCtor(

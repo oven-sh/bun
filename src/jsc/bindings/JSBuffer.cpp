@@ -4258,29 +4258,33 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
         jsString(vm, String("DeprecationWarning"_s)), jsString(vm, String("DEP0005"_s)), jsUndefined());
 }
 
-static ALWAYS_INLINE bool showDeprecationOfConstructor(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static NEVER_INLINE JSC::EncodedJSValue createBufferAfterDeprecationCheck(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, JSValue newTarget)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    if (!globalObject->remainingChecksOfBufferConstructorCaller) [[likely]]
-        return true;
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    warnIfUserCodeCallsConstructor(globalObject, callFrame);
-    RETURN_IF_EXCEPTION(scope, false);
-    return true;
+    if (globalObject->remainingChecksOfBufferConstructorCaller) {
+        warnIfUserCodeCallsConstructor(globalObject, callFrame);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    RELEASE_AND_RETURN(scope, createJSBufferFromJS(lexicalGlobalObject, newTarget, ArgList(callFrame)));
+}
+
+// Both ways end in a tail call, so that it saves no registers.
+static ALWAYS_INLINE JSC::EncodedJSValue createBufferForConstructor(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, JSValue newTarget)
+{
+    if (lexicalGlobalObject->classInfo() == Zig::GlobalObject::info() && !uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->remainingChecksOfBufferConstructorCaller) [[likely]]
+        return createJSBufferFromJS(lexicalGlobalObject, newTarget, ArgList(callFrame));
+    return createBufferAfterDeprecationCheck(lexicalGlobalObject, callFrame, newTarget);
 }
 
 JSC_DEFINE_HOST_FUNCTION(callJSBuffer, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
-    if (!showDeprecationOfConstructor(lexicalGlobalObject, callFrame)) [[unlikely]]
-        return {};
-    return createJSBufferFromJS(lexicalGlobalObject, callFrame->thisValue(), ArgList(callFrame));
+    return createBufferForConstructor(lexicalGlobalObject, callFrame, callFrame->thisValue());
 }
 
 JSC_DEFINE_HOST_FUNCTION(constructJSBuffer, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
-    if (!showDeprecationOfConstructor(lexicalGlobalObject, callFrame)) [[unlikely]]
-        return {};
-    return createJSBufferFromJS(lexicalGlobalObject, callFrame->newTarget(), ArgList(callFrame));
+    return createBufferForConstructor(lexicalGlobalObject, callFrame, callFrame->newTarget());
 }
 
 bool JSBuffer__isBuffer(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue value)

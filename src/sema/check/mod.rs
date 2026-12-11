@@ -7350,13 +7350,15 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The serial number of the innermost resolution in progress, or 0 if there's none.
     fn innermost_resolution(&self) -> u64 {
-        let innermost = self.stack.iter().rposition(|&q| self.is_resolution(q));
-        innermost.map_or(0, |at| self.frames[at].serial)
+        match self.height_of_nearest_resolution(self.stack.len()) {
+            0 => 0,
+            height => self.frames[height - 1].serial,
+        }
     }
 
-    /// True if `entry` is for an expression that is checked again and again within one resolution. `flowTypeCache` keeps what
-    /// `getTypeOfExpression` found there. If each of the expressions leads to the ones before it, they would otherwise be
-    /// computed uses ^ depth times.
+    /// True if `entry` is for an expression that is checked again and again, the last time in the resolution that is still the
+    /// innermost one. `flowTypeCache` keeps what `getTypeOfExpression` found there. If each of the expressions leads to the
+    /// ones before it, they would otherwise be computed uses ^ depth times.
     fn is_computed_often(&self, entry: &Provisional) -> bool {
         const OFTEN: u32 = 64;
         entry.times >= OFTEN && entry.resolution == self.innermost_resolution()

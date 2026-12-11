@@ -618,14 +618,28 @@ impl JSXImportSymbols {
     }
 }
 
+/// The names that `import { assert, should } from "vitest"` statements import from "chai" instead,
+/// and for each name the import record of its statement.
 #[derive(Default)]
-pub(crate) struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>);
+pub(crate) struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>, pub(crate) Vec<u32>);
 
 impl ChaiImports {
     pub(crate) fn name(alias: &[u8]) -> Option<&'static [u8]> {
         [b"assert".as_slice(), b"should"]
             .into_iter()
             .find(|&name| name == alias)
+    }
+
+    /// Whether the statement of `import_record_index` had names moved to "chai", and TypeScript uses none of them.
+    pub(crate) fn are_unused_names_of(&self, import_record_index: u32, ts_use_counts: &[u32]) -> bool {
+        let mut names = self
+            .0
+            .iter()
+            .zip(&self.1)
+            .filter(|&(_, &record)| record == import_record_index)
+            .peekable();
+        names.peek().is_some()
+            && names.all(|((_, name), _)| ts_use_counts[name.inner_index() as usize] == 0)
     }
 }
 

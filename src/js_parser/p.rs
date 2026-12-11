@@ -1382,6 +1382,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let import_record_index =
                 self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
 
+            if self.options.features.inject_jest_globals
+                && self.import_records.items()[import_record_index as usize]
+                    .path
+                    .text
+                    == b"vitest"
+            {
+                self.import_records.items_mut()[import_record_index as usize]
+                    .flags
+                    .insert(bun_ast::ImportRecordFlags::READS_CHAI_OF_VITEST);
+            }
+
             if let Some(loader) = state.import_loader {
                 self.import_records.items_mut()[import_record_index as usize].loader = Some(loader);
             }
@@ -4183,6 +4194,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && let Some(name) = crate::parser::ChaiImports::name(alias)
             {
                 self.chai_imports.0.push((name, r#ref));
+                self.chai_imports.1.push(stmt.import_record_index);
                 self.did_apply_test_feature = true;
                 continue;
             }

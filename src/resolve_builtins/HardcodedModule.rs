@@ -824,6 +824,8 @@ const BUN_TEST_EXTRA_ALIAS_KVS: &[AliasKv] = &[
             node_only_prefix: false,
         },
     ),
+    // `import_record::VITEST_WITH_CHAI`. It is an alias so that no plugin and no package is asked for it.
+    entry!("bun:test/vitest-with-chai"),
 ];
 
 // `is_test_module` must cover these, or a file importing one would share its transpiler cache entry with `bun run`.
@@ -937,6 +939,12 @@ pub struct Cfg {
 }
 
 impl Alias {
+    /// The one alias that names no builtin module: see [`import_record::VITEST_WITH_CHAI`].
+    #[inline]
+    pub fn is_vitest_with_chai(&self) -> bool {
+        self.path.as_bytes() == import_record::VITEST_WITH_CHAI
+    }
+
     pub fn has(name: &[u8], target: Target, cfg: Cfg) -> bool {
         Self::get(name, target, cfg).is_some()
     }

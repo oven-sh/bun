@@ -2388,6 +2388,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 js_ast::PartTag::None,
             )
             .expect("unreachable");
+            // The scanner drops what is left of a statement whose names are all unused.
+            p.chai_imports = chai_imports;
         }
 
         if p.server_components_wrap_ref.is_valid() {

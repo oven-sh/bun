@@ -265,9 +265,14 @@ impl<'a> ImportScanner<'a> {
                         if unused_after_deleted_exports
                             || (!keep_unused_imports
                                 && is_typescript_enabled
-                                && found_imports
-                                && is_unused_in_typescript
-                                && !p.options.preserve_unused_imports_ts)
+                                && !p.options.preserve_unused_imports_ts
+                                && if found_imports {
+                                    is_unused_in_typescript
+                                } else {
+                                    // What is left of `import { assert } from "vitest"`, whose names are imported from "chai".
+                                    p.chai_imports
+                                        .are_unused_names_of(import_record_index, &p.ts_use_counts)
+                                })
                             || (!is_typescript_enabled
                                 && p.options.features.trim_unused_imports
                                 && found_imports
@@ -302,6 +307,15 @@ impl<'a> ImportScanner<'a> {
 
                     if convert_star_to_clause && !keep_unused_imports {
                         st.star_name_loc = bun_ast::Loc::EMPTY;
+                    }
+
+                    if !st.star_name_loc.is_empty()
+                        && p.options.features.inject_jest_globals
+                        && record!().path.text == b"vitest"
+                    {
+                        record!()
+                            .flags
+                            .insert(import_record::Flags::READS_CHAI_OF_VITEST);
                     }
 
                     if is_typescript_enabled {
@@ -728,6 +742,16 @@ impl<'a> ImportScanner<'a> {
                     p.import_records_for_current_part
                         .push(st.import_record_index);
 
+                    if p.options.features.inject_jest_globals {
+                        let record =
+                            &mut p.import_records.items_mut()[st.import_record_index as usize];
+                        if record.path.text == b"vitest" {
+                            record
+                                .flags
+                                .insert(import_record::Flags::READS_CHAI_OF_VITEST);
+                        }
+                    }
+
                     if let Some(alias) = &st.alias {
                         // "export * as ns from 'path'"
                         p.named_imports.put(
@@ -794,6 +818,13 @@ impl<'a> ImportScanner<'a> {
                             record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_ES_MODULE_ALIAS);
+                        } else if p.options.features.inject_jest_globals
+                            && crate::parser::ChaiImports::name(original).is_some()
+                            && record.path.text == b"vitest"
+                        {
+                            record
+                                .flags
+                                .insert(import_record::Flags::READS_CHAI_OF_VITEST);
                         }
                     }
                 }

@@ -4630,6 +4630,34 @@ impl VirtualMachine {
         resolve(vitest_dir, b"chai")
     }
 
+    /// The key of what [`bun_ast::import_record::VITEST_WITH_CHAI`] names for the importing module `source`: "vitest"
+    /// with the `assert` and `should` of the chai that `import { assert } from "vitest"` finds from `source`, or
+    /// "bun:test/vitest" when it finds none. A missing chai is not an error here: the file may not read the two names.
+    fn resolve_vitest_with_chai(&self, source: &bun_core::String) -> bun_core::String {
+        use bun_resolver::{GlobalCache, ResultUnion};
+        let source = source.to_utf8();
+        let source = normalize_source(source.slice());
+        let source_dir = if source == MAIN_FILE_NAME || bun_js_parser::Macro::is_macro_path(source) {
+            self.top_level_dir()
+        } else {
+            bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
+        };
+        let kind = bun_ast::ImportKind::Stmt;
+        let _log = self.log.set_for_scope(bun_ast::Log::default());
+        // Chai is not installed for a file that may never read it.
+        let chai = match (self.transpiler).with_mut(|t| {
+            t.resolver
+                .resolve_and_auto_install(source_dir, b"chai", kind, GlobalCache::disable)
+        }) {
+            ResultUnion::Success(found) => Some(found),
+            _ => self.resolve_chai_next_to_vitest(b"chai", source_dir, kind),
+        };
+        match chai.as_ref().and_then(|found| found.path_const()) {
+            Some(path) => ModuleLoader::vitest_with_chai_key(path.text),
+            None => bun_core::String::static_(b"bun:test/vitest"),
+        }
+    }
+
     /// Whether the importing module at `source` is a file that the executable loaded from disk.
     fn is_code_from_disk(&self, source: &[u8]) -> bool {
         let graph = self.standalone_module_graph;
@@ -4767,19 +4795,22 @@ impl VirtualMachine {
 
         // Bare/`node:` builtins: answer from the alias table before paying for UTF-8 copies and the resolver.
         // (Alias names are ASCII, so the Latin-1 bytes are the UTF-8 bytes whenever they can match.)
+        let key_of_alias = |hardcoded: bun_resolve_builtins::Alias| {
+            if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                specifier.clone()
+            } else if hardcoded.is_vitest_with_chai() {
+                jsc_vm.resolve_vitest_with_chai(source)
+            } else {
+                bun_core::String::static_(hardcoded.path.as_bytes())
+            }
+        };
         if specifier.is_8bit() {
             if let Some(hardcoded) = ModuleLoader::HardcodedModule::Alias::get(
                 specifier.latin1(),
                 bun_ast::Target::Bun,
                 ModuleLoader::alias_cfg(),
             ) {
-                return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
-                        specifier.clone()
-                    } else {
-                        bun_core::String::static_(hardcoded.path.as_bytes())
-                    },
-                ));
+                return Ok(Ok(key_of_alias(hardcoded)));
             }
         }
 
@@ -4791,13 +4822,7 @@ impl VirtualMachine {
             bun_ast::Target::Bun,
             ModuleLoader::alias_cfg(),
         ) {
-            return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
-                    specifier.clone()
-                } else {
-                    bun_core::String::static_(hardcoded.path.as_bytes())
-                },
-            ));
+            return Ok(Ok(key_of_alias(hardcoded)));
         }
 
         // Node's `--expose-internals`.

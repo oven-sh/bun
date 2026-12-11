@@ -58,16 +58,13 @@ async function refusedPort() {
       return held.adopt(await Bun.connect(options as any), connection => connection.terminate()).localPort;
     };
     const port = await hold("127.0.0.1");
-    try {
-      await hold("::1", port);
-    } catch (error) {
-      // Where there is no ::1 to listen on, nothing else listens on it.
-      if ((error as NodeJS.ErrnoException).syscall !== "listen") {
-        // Something has this number on ::1 already.
-        if (attempt < 10) continue;
-        throw error;
-      }
-    }
+    // EADDRINUSE: something has this number on ::1 already, so another one is tried. After any other failure the
+    // port is held on 127.0.0.1 alone: the machine has no ::1, or none that takes a connection.
+    const taken = await hold("::1", port).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => error.code === "EADDRINUSE",
+    );
+    if (taken && attempt < 10) continue;
     const owned = held.move();
     return { port, [Symbol.dispose]: () => owned.dispose() };
   }

@@ -1244,6 +1244,7 @@ impl<'s> Program<'s> {
             cycles_entered: Default::default(),
             records_cycles_entered: Default::default(),
             keys_of_properties_in_progress: Vec::new(),
+            type_param_constraints_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
             members_up_to_a_limit: Default::default(),
             tuples_with_known_length: Default::default(),
@@ -3271,6 +3272,9 @@ pub struct Checker<'p, 's> {
     cycles_entered: std::cell::RefCell<Vec<Query>>,
     records_cycles_entered: std::cell::Cell<bool>,
     keys_of_properties_in_progress: Vec<TypeId>,
+    /// The type parameters whose `constraint_of_type_param` is in progress, each with a flag that's true once an evaluation
+    /// inside that one has stored its result.
+    type_param_constraints_in_progress: Vec<(TypeId, bool)>,
     #[expect(
         clippy::vec_box,
         reason = "taking one moves a pointer instead of 280 bytes"

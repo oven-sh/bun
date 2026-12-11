@@ -2131,14 +2131,30 @@ impl<'p, 's> Checker<'p, 's> {
             return self.constraint_from_type_param(param);
         };
         let (before, scope) = (self.non_cacheable_mark(), self.begin_scope());
+        let in_progress = &mut self.type_param_constraints_in_progress;
+        let is_inner = in_progress.iter().any(|it| it.0 == param);
+        in_progress.push((param, false));
         let constraint = self.resolve_constraint_of_type_param(param, file, tp, enclosing_mapper);
+        let in_progress = &mut self.type_param_constraints_in_progress;
+        let was_assigned_inside = in_progress.pop().is_some_and(|it| it.1);
         let ended = self.end_scope(scope);
         if self.non_cacheable_mark() == before
             && let Ok(stored) = ended
         {
-            self.p
-                .type_param_constraints
-                .insert(&self.task, param, constraint, stored);
+            // `getConstraintFromTypeParameter` assigns `tp.constraint` no matter what's in progress. Of two evaluations,
+            // one inside the other, the outer one assigns last.
+            let stored = match is_inner {
+                true => stored.held_back(),
+                false => stored,
+            };
+            let constraints = &self.p.type_param_constraints;
+            match was_assigned_inside {
+                true => constraints.rewrite(&self.task, param, constraint, stored),
+                false => constraints.insert(&self.task, param, constraint, stored),
+            };
+            for outer in self.type_param_constraints_in_progress.iter_mut() {
+                outer.1 |= outer.0 == param;
+            }
         }
         constraint
     }
@@ -2166,7 +2182,8 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.has_non_circular_base_constraint(param) {
             return None;
         }
-        self.constraint_from_type_param(param)
+        // What an evaluation inside this one has assigned to `tp.constraint` isn't what this one assigns.
+        self.declared_constraint_of_type_param(param, file, tp, enclosing_mapper)
     }
 
     /// `getConstraintFromTypeParameter`: same, whether or not it's circular.
@@ -2188,6 +2205,17 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(Some(cached)) = self.p.type_param_constraints.get(&self.task, &param) {
             return Some(cached);
         }
+        self.declared_constraint_of_type_param(param, file, tp, enclosing_mapper)
+    }
+
+    /// What `getConstraintFromTypeParameter` assigns to `tp.constraint` of the type parameter `param`, declared at `tp`.
+    fn declared_constraint_of_type_param(
+        &mut self,
+        param: TypeId,
+        file: FileId,
+        tp: TypeParamId,
+        enclosing_mapper: MapperId,
+    ) -> Option<TypeId> {
         // A cloned type parameter's constraint is the declared constraint instantiated with the
         // clone's mapper.
         if enclosing_mapper != MapperId::IDENTITY {

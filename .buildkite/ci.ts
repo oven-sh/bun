@@ -284,6 +284,9 @@ const testPlatforms: Platform[] = [
             "aot/cells-lie-apart-by-kind",
             "aot/workers-within-address-space-limit",
             "aot/decoded-strings-without-memory",
+            "aot/heap-limit",
+            "aot/loops-inside-a-try-that-fill-the-memory",
+            "cli/check/errors-in-a-file-that-runs-out-of-stack",
           ]
         : []),
       "aot/the-build-under-test",

@@ -495,6 +495,8 @@ using Library = std::unique_ptr<std::remove_pointer_t<Bun::DLHandleMap::DLHandle
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
 {
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepVMsOnTheirThreads();
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(NativeAddons, Process_functionDlopen);
     if (Bun::throwIfSpawnedThread(globalObject_, "A native addon"_s)) [[unlikely]]
         return {};
@@ -4594,6 +4596,9 @@ static JSValue maybe_gid_by_name(JSC::ThrowScope& throwScope, JSGlobalObject* gl
 template<typename Function>
 static ALWAYS_INLINE int callWithoutThreadSuspension(Function&& function)
 {
+    // glibc signals each thread by its kernel ID, and waits for an answer through its thread pointer.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepVMsOnTheirThreads();
 #if OS(LINUX)
     WTF::ThreadSuspendLocker suspendLocker;
 #endif
@@ -5276,6 +5281,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionThreadCpuUsage, (JSC::JSGlobalObject * 
 #elif OS(LINUX) || OS(FREEBSD)
     // FreeBSD has supported RUSAGE_THREAD since 8.1.
     struct rusage threadUsage;
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__keepVMsOnTheirThreads();
     if (getrusage(RUSAGE_THREAD, &threadUsage) != 0) {
         throwSystemError(throwScope, globalObject, "Failed to get thread CPU usage"_s, "getrusage"_s, errno);
         return {};

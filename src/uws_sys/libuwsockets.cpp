@@ -553,6 +553,11 @@ extern "C"
     });
   }
 
+  void uws_set_loop(struct us_loop_t *loop)
+  {
+    uWS::Loop::set((uWS::Loop *)loop);
+  }
+
   struct us_loop_t *uws_get_loop()
   {
     return (struct us_loop_t *)uWS::Loop::get();

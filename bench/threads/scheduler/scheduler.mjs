@@ -129,6 +129,23 @@ function park(count) {
   console.log(`${each.toFixed(2)} KB; start ${start} ms, full collection ${collect} ms, finish ${lap()} ms`);
 }
 
+// Each Thread waits in its event loop.
+function sleepers(count) {
+  const [start, before] = [performance.now(), process.memoryUsage.rss()];
+  const state = { started: 0 };
+  const run = async () => {
+    Atomics.add(state, "started", 1);
+    await Bun.sleep(3000);
+  };
+  const threads = many(count, () => new Thread(run));
+  while (Atomics.load(state, "started") < count) Bun.sleepSync(1);
+  const [started, each] = [performance.now() - start, (process.memoryUsage.rss() - before) / 1024 / count];
+  for (const thread of threads) thread.join();
+  console.log(
+    `${each.toFixed(2)} KB; start ${started.toFixed(0)} ms, all ${(performance.now() - start).toFixed(0)} ms`,
+  );
+}
+
 const build = depth => (depth ? { left: build(depth - 1), right: build(depth - 1) } : { left: null, right: null });
 let kept;
 
@@ -170,6 +187,9 @@ switch (process.argv[2]) {
   // Threads that have all started before it is known which of them get work.
   case "uneven":
     time(() => expect(parkAll(size(1024), i => ((i * 7919) % size(1024) < 16 ? fib(36) : 0))(), 16 * 14930352), "ms");
+    break;
+  case "sleep":
+    sleepers(size(1e5));
     break;
   case "park":
     park(size(1e6));

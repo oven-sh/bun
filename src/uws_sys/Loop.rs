@@ -124,6 +124,17 @@ impl Loop {
         self.fd.get()
     }
 
+    pub fn is_dispatching(&self) -> bool {
+        self.current_ready_poll.get() < self.num_ready_polls.get()
+    }
+
+    /// For whoever waits without a tick.
+    pub fn take_wakeups(&self) -> bool {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: C only accesses it atomically.
+        unsafe { AtomicU32::from_ptr(self.pending_wakeups.as_ptr()) }.swap(0, Ordering::Acquire) > 0
+    }
+
     pub fn iteration_number(&self) -> u64 {
         self.internal_loop_data.iteration_nr.get()
     }

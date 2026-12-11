@@ -7,6 +7,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bun_core::js_threads::SeatId;
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
@@ -27,7 +28,7 @@ pub(super) struct State {
 }
 
 #[derive(Default)]
-struct Threads(Vec<VmHandle>);
+struct Threads(Vec<(VmHandle, SeatId)>);
 
 impl State {
     #[inline]
@@ -61,8 +62,8 @@ pub(super) fn publish<'a>(
     state.is_published.store(true, Ordering::Release);
     let threads = state.threads_to_tell.take();
     drop(locker);
-    for thread in threads.into_iter().flat_map(|it| it.0) {
-        AbortCatchUpTask::post(heap, &thread, signal);
+    for (thread, seat) in threads.into_iter().flat_map(|it| it.0) {
+        AbortCatchUpTask::post(heap, &thread, Some(seat), signal);
     }
     None
 }
@@ -77,9 +78,9 @@ pub(in crate::webcore) fn abort<'a>(
         reason = create_common_reason(&cx.heap, CommonAbortReason::UserAbort);
     }
     if publish(&cx.heap, signal, reason).is_none() {
-        AbortCatchUpTask::post(&cx.heap, &signal.owning_thread(), signal);
+        AbortCatchUpTask::post(&cx.heap, &signal.owning_thread(), None, signal);
     }
-    catch_up(cx, signal)
+    catch_up(cx, signal, None)
 }
 
 fn of_this_thread<'a>(heap: &JsHeap<'a>, signal: JSValue) -> Object<'a> {
@@ -112,10 +113,11 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
 }
 
 /// Brings the signal, or this thread's stand-in for it, up to date with [`State`].
-fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
-    let own = of_this_thread(&cx.heap, signal.to_js())
-        .payload_guard()
-        .ref_();
+fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>, seat: Option<SeatId>) -> Outcome {
+    // If its Thread has ended, the task is left to another event loop of the VM.
+    let mut own = signal;
+    (seat.unwrap_or_else(SeatId::current)).visit(|| own = of_this_thread(&cx.heap, signal.to_js()));
+    let own = own.payload_guard().ref_();
     match published_reason(&cx.heap, signal) {
         Some(reason) => own.abort_with(cx, reason),
         None => {
@@ -138,8 +140,8 @@ impl AbortSignalRef {
             return Self::abort(heap, reason);
         }
         let mut threads = state.threads_to_tell.take().unwrap_or_default();
-        let this_thread = VirtualMachine::get().handle();
-        if !threads.0.contains(&this_thread) {
+        let this_thread = (VirtualMachine::get().handle(), SeatId::current());
+        if threads.0.last() != Some(&this_thread) {
             threads.0.push(this_thread);
         }
         state.threads_to_tell.set(Some(threads));
@@ -147,7 +149,7 @@ impl AbortSignalRef {
         drop(locker);
         // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
         if !had_stand_ins {
-            AbortCatchUpTask::post(heap, &original.owning_thread(), original);
+            AbortCatchUpTask::post(heap, &original.owning_thread(), None, original);
         }
         let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
         EventTarget::stand_in_for(stand_in.base(), heap, original.base());
@@ -155,7 +157,7 @@ impl AbortSignalRef {
     }
 }
 
-pub struct AbortCatchUpTask(StrongWrapper<AbortSignalRef>);
+pub struct AbortCatchUpTask(StrongWrapper<AbortSignalRef>, Option<SeatId>);
 
 impl BoxedTask for AbortCatchUpTask {
     const TAG: TaskTag = task_tag::AbortCatchUp;
@@ -169,12 +171,12 @@ impl BoxedTask for AbortCatchUpTask {
 }
 
 impl AbortCatchUpTask {
-    fn post<'a>(heap: &JsHeap<'a>, thread: &VmHandle, signal: Object<'a>) {
-        drop(thread.post::<Self>(Box::new(Self(StrongWrapper::in_heap(signal, heap)))));
+    fn post<'a>(heap: &JsHeap<'a>, thread: &VmHandle, seat: Option<SeatId>, signal: Object<'a>) {
+        drop(thread.post::<Self>(Box::new(Self(StrongWrapper::in_heap(signal, heap), seat))));
     }
 
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {
-        let outcome = JsScope::of(global, |cx| catch_up(cx, self.0.get(&cx.heap)));
+        let outcome = JsScope::of(global, |cx| catch_up(cx, self.0.get(&cx.heap), self.1));
         outcome.map_err(|_| Stopped.throw(global))
     }
 }

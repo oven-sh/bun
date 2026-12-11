@@ -694,6 +694,7 @@ impl Response {
     #[inline(never)]
     fn clone_shared(&self, wrapper: JSValue, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
         if !self.get_body_value().yields_bytes_once() {
+            self.get_body_value().to_blob_if_possible();
             return self.snapshot(cx.global());
         }
         let owned = js::from_js(&wrapper).expect("it is shared and locked");

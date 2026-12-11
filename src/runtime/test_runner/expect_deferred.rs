@@ -646,6 +646,7 @@ impl ExpectDeferred {
             return Ok(JSValue::UNDEFINED);
         };
         let when_settled = private_function(global, generated::Bun__ExpectDeferred__onSettled);
+        let when_settled = bun_jsc::js_threads::keep_to_this_thread(global, when_settled)?;
         if let Some(promise) = js::promise_get_cached(thrown) {
             ExpectDeferred__callWhenSettled(global, awaited, when_settled, thrown);
             return Ok(promise);
@@ -1117,6 +1118,7 @@ impl Expect {
             JSValue::UNDEFINED,
             &[expect, attempted_call],
         )?;
+        let check = bun_jsc::js_threads::keep_to_this_thread(global, check)?;
         let attempt = bind(
             private_function(global, generated::Bun__ExpectDeferred__pollOnce),
             JSValue::UNDEFINED,

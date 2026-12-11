@@ -4,6 +4,7 @@
 #include "EventLoopTask.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSFunctionInlines.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/StrongInlines.h>
@@ -74,6 +75,27 @@ JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject*
     callOnThreadOf(cell, globalObject, callFrame->jsCallee(), callFrame->thisValue(), JSC::ArgList(callFrame), result);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
+}
+
+// `this` is the function to call.
+static JSC_DECLARE_HOST_FUNCTION(jsCallOnThreadOfThis);
+JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOfThis, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    JSC::JSObject* function = JSC::asObject(callFrame->thisValue());
+    if (belongsToAnotherThread(function))
+        return repeatCallOnThreadOf(function, globalObject, callFrame);
+    return JSC::JSValue::encode(JSC::call(globalObject, function, JSC::getCallData(function), JSC::jsUndefined(), JSC::ArgList(callFrame)));
+}
+
+extern "C" JSC::EncodedJSValue Bun__JSThreads__keepToThisThread(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedFunction)
+{
+    if (!JSC::threadsEnabled())
+        return encodedFunction;
+    JSC::VM& vm = globalObject->vm();
+    auto* function = downcast<JSC::JSFunction>(JSC::JSValue::decode(encodedFunction).asCell());
+    ASSERT(!belongsToAnotherThread(function));
+    auto* forward = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), jsCallOnThreadOfThis, JSC::ImplementationVisibility::Private);
+    return JSC::JSValue::encode(JSC::JSBoundFunction::create(vm, globalObject, forward, function, JSC::ArgList(), function->originalLength(vm), JSC::jsString(vm, function->name(vm)), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
 }
 
 JSC::JSCell* standInOnThisThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)

@@ -94,6 +94,17 @@ describe.concurrent("nothing else is shared", () => {
       });
       control.stop = true; // shared
       console.log(thread.join() % 2 === 0);`,
+    "an element of a view that a loop waits for": `
+      const flags = new Int32Array(2);
+      const thread = new Thread(() => {
+        Atomics.store(flags, 0, 1); // either
+        let turns = 0;
+        while (!flags[1]) turns++; // either
+        return turns;
+      });
+      while (!Atomics.load(flags, 0)); // either
+      flags[1] = 1; // either
+      console.log(thread.join() >= 0);`,
     "one variable of a scope": `
       function run() {
         let done = false;
@@ -319,6 +330,27 @@ describe.concurrent("nothing else is shared", () => {
   });
 });
 
+test.concurrent("a result that gets to untracked code is not shared while its thread fills it", async () => {
+  const program = `
+    import path from "node:path";
+    function count(name) {
+      const counts = new Map(), early = [], inner = [];
+      const outer = { inner };
+      for (const part of path.normalize(name).split("/")) // either
+        counts.set(part, [counts.size]);
+      path.format({ early, outer }); // either
+      early.push(1); // shared
+      inner.push(1); // shared
+      return { counts, early, outer };
+    }
+    const threads = path.normalize("a/b c").split(" ").map(name => new Thread(count, name)); // either
+    const { counts } = new Thread(count, "d").join(); // either
+    path.format(counts); // either
+    counts.clear(); // shared
+    console.log(threads[0].join().counts.size === 2); // shared`;
+  expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: passed });
+});
+
 describe.concurrent("it is found to be shared", () => {
   // Each answers with `x`.
   const tracked = `
@@ -519,6 +551,18 @@ describe.concurrent("it is found to be shared", () => {
         list.push(1); // shared`,
       "main.mjs": `import "./starts.mjs"; import "./writes.mjs"; console.log(true);`,
     },
+    "a file that throws and that a thread requires again": {
+      "list.cjs": `exports.list = [];`,
+      "throws.cjs": `
+        const { list } = require("./list.cjs");
+        if (list.push(1) === 1) // shared
+          throw new Error("first");`,
+      "run.cjs": `
+        try { require("./throws.cjs"); } catch {}
+        new Thread(() => void require("./throws.cjs")).join();
+        console.log(require("./list.cjs").list.length === 2); // shared`,
+      "main.mjs": `import "./run.cjs";`,
+    },
     "a module that a thread loads": {
       "list.mjs": `export const list = [];`,
       "late.mjs": `
@@ -554,6 +598,16 @@ describe.concurrent("it is found to be shared", () => {
         return list.length;
       }
       console.log(run() === 2);`,
+    "the value of a ThreadLocal that a listener hands on": `
+      import { EventEmitter } from "node:events";
+      const emitter = new EventEmitter();
+      const local = new ThreadLocal();
+      emitter.on("event", () => void emitter.emit("other", local.value));
+      console.log(new Thread(() => {
+        const list = (local.value = []);
+        emitter.emit("event");
+        return list.push(1); // shared
+      }).join() === 1);`,
     "a result that two threads get": `
       const maker = new Thread(() => []);
       const other = new Thread(() =>

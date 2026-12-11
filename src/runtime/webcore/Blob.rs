@@ -2161,6 +2161,7 @@ impl BlobExt for Blob {
         // JS object graph, so a heap `Vec<JSValue>` is GC-safe with
         // unbounded capacity (a prior `BoundedArray<_, 128>` panicked on overflow).
         let mut stack: Vec<JSValue> = Vec::new();
+        let mut _keep_copy = None;
         let mut joiner = bun_core::string_joiner::StringJoiner::default();
         let mut could_have_non_ascii = false;
 
@@ -2187,9 +2188,10 @@ impl BlobExt for Blob {
                     // instead of cloned, which would double peak memory for
                     // `new Blob(largeChunks)`. Non-fast arrays are conservatively
                     // treated as able to run user JS.
-                    let mut parts_can_run_js = !iter.is_fast() || !stack.is_empty();
-                    if !parts_can_run_js {
-                        let mut prescan = jsc::JSArrayIterator::init(current, global)?;
+                    let stable = iter.stable_array().filter(|_| stack.is_empty());
+                    let mut parts_can_run_js = stable.is_none();
+                    if let Some(stable) = stable {
+                        let mut prescan = jsc::JSArrayIterator::init(stable, global)?;
                         while let Some(item) = prescan.next()? {
                             if item.is_undefined_or_null() {
                                 continue;
@@ -2203,6 +2205,10 @@ impl BlobExt for Blob {
                                     break;
                                 }
                             }
+                        }
+                        if !parts_can_run_js && stable != current {
+                            _keep_copy = Some(jsc::EnsureStillAlive(stable));
+                            iter = jsc::JSArrayIterator::init(stable, global)?;
                         }
                     }
 

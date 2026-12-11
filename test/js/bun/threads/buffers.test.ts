@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 import { cases } from "./buffers-fixture";
 
@@ -17,3 +17,25 @@ for (const name of Object.keys(cases)) {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
 }
+
+test.concurrent.skipIf(isWindows || !Bun.which("cc"))("ffi: close() during another thread's call", async () => {
+  using dir = tempDir("threads-dlclose", {
+    "wait.c": "int wait_for(volatile int* flags) { flags[0] = 1; while (!flags[1]) {} return 7; }",
+    "main.js": `
+      const library = require("bun:ffi").dlopen(process.argv[2], { wait_for: { args: ["ptr"], returns: "int" } });
+      const flags = new Int32Array(2);
+      const thread = new Thread(() => library.symbols.wait_for(flags));
+      while (!Atomics.load(flags, 0));
+      library.close();
+      Atomics.store(flags, 1, 1);
+      console.log(thread.join());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "main.js", compileFixture(join(String(dir), "wait.c"))],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "7\n", stderr: "", exitCode: 0 });
+});

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { names } from "./bindings-fixture";
 
@@ -22,7 +22,8 @@ function testEachCase(names: string[], command: () => string[]) {
   for (const name of names) {
     // Windows has no SIGUSR2, and cc() cannot use Node-API there or under ASAN.
     const skip = (isWindows && name.includes("signal")) || ((isWindows || isASAN) && name.includes("Node-API"));
-    test.concurrent.skipIf(skip)(name, async () => {
+    // Only on Linux does the master side have the settings.
+    test.concurrent.skipIf(skip || (!isLinux && name.endsWith(" pty")))(name, async () => {
       expect(await run([...command(), name])).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
     });
   }
@@ -30,6 +31,53 @@ function testEachCase(names: string[], command: () => string[]) {
 
 describe("bun --useJSThreads", () => {
   testEachCase(names, () => [bunExe(), "--useJSThreads", fixture]);
+});
+
+test.concurrent("precise coverage has what threads ran", async () => {
+  const source = `
+    const session = new (require("node:inspector").Session)();
+    session.connect();
+    session.post("Profiler.enable");
+    session.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+    const threads = [0, 1, 2].map(thread => new Thread(() => {
+      const run = i => require("node:vm").runInThisContext("a => a ? 1 : " + i, "covered-" + i);
+      return Array.from({ length: 20 }, (_, i) => run(thread * 20 + i)).filter(fn => fn(1));
+    }));
+    const urls = new Set();
+    const take = () => session.post("Profiler.takePreciseCoverage").result.forEach(it => urls.add(it.url));
+    take();
+    const functions = threads.flatMap(thread => thread.join());
+    take();
+    console.log([...urls].filter(url => url.includes("covered-")).length, functions.length);`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", source])).toEqual({ stdout: "60 60\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!isLinux)("new Blob() copies its parts once", async () => {
+  const source = `
+    const peak = () => parseInt(require("node:fs").readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) * 1024;
+    const bytes = Buffer.alloc(1 << 27, 1), before = peak();
+    const blob = new Blob([bytes, "x"]);
+    console.log(Math.round((peak() - before) / blob.size));`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", source])).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a plugin of bun lint has no threads", async () => {
+  using dir = tempDir("threads-lint", {
+    ".oxlintrc.json": JSON.stringify({ jsPlugins: ["./plugin.js"], rules: { "plugin/rule": "error" } }),
+    "plugin.js": `
+      const create = context => ({ Program: node => context.report({ node, message: "Thread is " + typeof Thread }) });
+      export default { meta: { name: "plugin" }, rules: { rule: { create } } };`,
+    "a.js": "export const a = 1;",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "lint", "a.js"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_JSC_useJSThreads: "1" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout + stderr).toContain("Thread is undefined");
+  expect(exitCode).toBe(1);
 });
 
 describe("bun compile", () => {

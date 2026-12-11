@@ -88,7 +88,7 @@ extern "C" JSC::EncodedJSValue Bun__CreateFFIFunctionValue(Zig::GlobalObject* gl
     return Bun__CreateFFIFunctionWithDataValue(globalObject, symbolName, argCount, functionPointer, nullptr);
 }
 
-// Returns true if one of the functions is still on the stack, in which case the caller must not free the compiled code.
+// Returns true if one of the functions may still be on a stack, in which case the caller must not free or unload the code.
 extern "C" bool Bun__FFI__closeFunctions(Zig::GlobalObject* globalObject, JSC::EncodedJSValue libraryValue)
 {
     auto* library = dynamicDowncast<Bun::Bindgen::Generated::JSFFI>(JSC::JSValue::decode(libraryValue));
@@ -96,17 +96,17 @@ extern "C" bool Bun__FFI__closeFunctions(Zig::GlobalObject* globalObject, JSC::E
         return false;
     JSC::JSValue functionsValue = library->m_functionsValue.get();
     auto* functions = functionsValue ? dynamicDowncast<JSC::JSArray>(functionsValue) : nullptr;
+    auto& vm = JSC::getVM(globalObject);
+    // The stacks of other threads cannot be walked.
+    bool isRunning = JSC::threadsEnabled() && vm.group()->hasThreads();
     if (!functions)
-        return false;
+        return isRunning;
     const unsigned length = functions->length();
     for (unsigned i = 0; i < length; ++i) {
         if (auto* function = dynamicDowncast<Zig::JSFFIFunction>(functions->getIndexQuickly(i)))
             function->close();
     }
 
-    auto& vm = JSC::getVM(globalObject);
-    // The stacks of other threads cannot be walked.
-    bool isRunning = JSC::threadsEnabled() && vm.group()->hasThreads();
     JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) -> WTF::IterationStatus {
         JSC::CalleeBits callee = visitor->callee();
         if (!callee.isCell() || !callee.asCell())

@@ -767,6 +767,26 @@ error: Hello World`,
         "runs",
         "unwraps",
       ],
+      // The name of the sixth parameter is a parameter's name for the declarations in the module.
+      "a function with the name of the sixth parameter": [
+        () =>
+          `// @bun @bun-cjs\n${bunCjsHeader.replace(")", ", importMeta)")}` +
+          `function importMeta() {}\nmodule.exports = { v: typeof importMeta === "function" ? 42 : 0 };})\n`,
+        "runs",
+        "unwraps",
+      ],
+      "a `var` with the name of the sixth parameter": [
+        () =>
+          `// @bun @bun-cjs\n${bunCjsHeader.replace(")", ", importMeta)")}` +
+          `var importMeta;\nmodule.exports = { v: typeof importMeta.url === "string" ? 42 : 0 };})\n`,
+        "runs",
+        "unwraps",
+      ],
+      "a `let` with the name of the sixth parameter": [
+        () => `// @bun @bun-cjs\n${bunCjsHeader.replace(")", ", importMeta)")}let importMeta;\n${source}})\n`,
+        "throws",
+        `"importMeta" has already been declared`,
+      ],
       "a comma after the parameters": [
         () => `// @bun @bun-cjs\n${bunCjsHeader.replace(")", ",)")}${source}})\n`,
         "runs",

@@ -2699,10 +2699,19 @@ impl<'a, 'log> Parser<'a, 'log> {
             allow_directive_prologue: true,
             ..Default::default()
         };
+        // Declared ahead of the statements, as a parameter is: a `let` of that name is then an error.
+        if let Some((name, loc)) = import_meta_name {
+            p.declare_symbol(js_ast::symbol::Kind::Hoisted, loc, name)?;
+        }
         let mut stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut opts)?;
 
-        if let Some((name, loc)) = import_meta_name {
-            let ref_ = p.declare_symbol(js_ast::symbol::Kind::Hoisted, loc, name)?;
+        // A function declaration of that name has the name from the start, as in the function.
+        let import_meta_param = import_meta_name.and_then(|(name, loc)| {
+            let ref_ = p.current_scope.members.get(name)?.ref_;
+            let is_function = p.symbols[ref_.inner_index() as usize].kind.is_function();
+            (!is_function).then_some((ref_, loc))
+        });
+        if let Some((ref_, loc)) = import_meta_param {
             p.has_import_meta = true;
             let decl = G::Decl {
                 binding: p.b(B::Identifier { r#ref: ref_ }, loc),

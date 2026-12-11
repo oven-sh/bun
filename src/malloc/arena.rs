@@ -719,6 +719,8 @@ impl Arena {
     /// For slices of a sparse arena that the caller took, and the rest of their granules.
     #[cold]
     fn map(&self, index: usize, count: usize) -> Result<(), Refusal> {
+        // Its first call opens a file. From the thread that purges, that could take a descriptor the program just closed.
+        os::max_stretches();
         let _guard = MAP_LOCK.lock();
         let end = (index + count).next_multiple_of(GRANULE).min(self.slices);
         let mut at = index / GRANULE * GRANULE;

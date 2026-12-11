@@ -17347,6 +17347,58 @@ declare function take(x: never): void; take({ a: [1] } as const);
       expect(exitCode).toBe(1);
     });
 
+    // What the contextual type of a generic call infers for `T` is the contextual type of an argument of type `T`.
+    // `a`: `string` and `[number, string]` make a union, so the literal is a tuple. `b`: the parameters `{ x: 1 }` and
+    // `{ y: "y" }` make an intersection, so `y` keeps its literal type. `c`: of `{ k: "a" } | number`, the part that
+    // satisfies the constraint stays. `d`: `"x" & "y"` and the candidate `never` are `never`, and then the contextual
+    // type is `T` itself. `e`: `"a" | undefined` from `s` is a fresh literal type and widens, so `"b"` widens too.
+    test("the inferences from the contextual type of a generic call are alternatives for its arguments", async () => {
+      using dir = project({
+        "a.ts": `declare function box<T>(v: T): { v: T };
+declare function fn<T>(v: T): (a: T, b: T) => void;
+declare function kind<T extends { k: string }>(v: T): { v: T };
+declare function kinds<T extends { k: "a" } | { k: "b" }>(v: T): { v: T }[];
+type Deep<T> = T extends 1 ? 1 : T extends 2 ? 2 : T extends 3 ? 3 : T extends 4 ? 4 : T;
+declare function deep<T>(v: T): Deep<T>;
+declare const c: boolean;
+const s = c ? "a" : undefined;
+export const a1: { v: string } | { v: [number, string] } = box([1, "a"]);
+export const a2: { v: string } | { v: [number, string] } = box([1, 2]);
+export const b1: (a: { x: 1 }, b: { y: "y" }) => void = fn({ x: 1, y: "y" });
+export const c1: { v: { k: "a" } | number } = kind({ k: "a" });
+export const c2: { v: { k: "a" } | number } = kind({ k: "b" });
+export const d1: (a: "x", b: "y") => void = fn("x");
+export const d2: { v: never }[] = kinds({ k: "a" });
+const e1 = s ?? deep("b");
+export const e2: never = e1;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(10,14): error TS2322: Type '{ v: [number, number]; }' is not assignable to type '{ v: string; } | { v: [number, string]; }'.
+          Type '{ v: [number, number]; }' is not assignable to type '{ v: [number, string]; }'.
+            Types of property 'v' are incompatible.
+              Type '[number, number]' is not assignable to type '[number, string]'.
+                Type at position 1 in source is not compatible with type at position 1 in target.
+                  Type 'number' is not assignable to type 'string'.
+        a.ts(11,14): error TS2322: Type '(a: { x: 1; y: "y"; }, b: { x: 1; y: "y"; }) => void' is not assignable to type '(a: { x: 1; }, b: { y: "y"; }) => void'.
+          Types of parameters 'a' and 'a' are incompatible.
+            Property 'y' is missing in type '{ x: 1; }' but required in type '{ x: 1; y: "y"; }'.
+        a.ts(13,14): error TS2322: Type '{ v: { k: "b"; }; }' is not assignable to type '{ v: number | { k: "a"; }; }'.
+          Types of property 'v' are incompatible.
+            Type '{ k: "b"; }' is not assignable to type 'number | { k: "a"; }'.
+              Type '{ k: "b"; }' is not assignable to type '{ k: "a"; }'.
+                Types of property 'k' are incompatible.
+                  Type '"b"' is not assignable to type '"a"'.
+        a.ts(15,14): error TS2322: Type '{ v: { k: "a"; }; }[]' is not assignable to type '{ v: never; }[]'.
+          Type '{ v: { k: "a"; }; }' is not assignable to type '{ v: never; }'.
+            Types of property 'v' are incompatible.
+              Type '{ k: "a"; }' is not assignable to type 'never'.
+        a.ts(17,14): error TS2322: Type 'string' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7034 and TS7005 for an unannotated variable assigned a literal that contains it, in a loop", async () => {
       using dir = project({
         "a.ts": `declare const c: boolean; declare function idf<T>(v: T): T;
@@ -34096,7 +34148,7 @@ export {};
         expect(stdout).toMatchInlineSnapshot(`
           "a.ts(1,96): error TS2322: Type 'number' is not assignable to type 'string'.
           a.ts(2,126): error TS2322: Type '2' is not assignable to type '1'.
-          a.ts(6,7): error TS2322: Type '((string | number)[] | { 0: unknown; } | ({ length: 1 | 2; } & unknown[]))[]' is not assignable to type 'never'."
+          a.ts(6,7): error TS2322: Type '(string | number)[][]' is not assignable to type 'never'."
         `);
         expect(exitCode).toBe(1);
       });

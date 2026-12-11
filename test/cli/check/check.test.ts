@@ -9197,6 +9197,28 @@ export const named = (...args: [number, string]): typeof args => args;
       expect(exitCode).toBe(1);
     });
 
+    // Every name that a destructured parameter binds is in the scope of the printed signature, not only the first one.
+    // `K` is the parameter there, not the class. The rest parameter of `tuple` is expanded, so its names aren't there.
+    test("isolatedDeclarations: a type can name every element of a destructured parameter", async () => {
+      using dir = project({
+        "elements.ts": `export const later = ([x, y]: [number, string], c: typeof y): typeof y => c;
+export const hole = ([, y]: [number, string], c: typeof y): number => 1;
+export const object = ({ x, y }: { x: number; y: string }, c: typeof y): number => 1;
+export const nested = ([[x, y], z]: [[number, string], boolean], c: typeof y, d: typeof z): number => 1;
+export const method = { m([x, y]: [number, string], c: typeof y): number { return 1; } };
+export const rest = (...[a, b]: string[]): typeof b => b;
+export class K {}
+export const shadow = ([a, K]: number[]): typeof K => K;
+export const tuple = (...[a, b]: [number, string]): typeof b => b;
+`,
+      });
+      const { stdout, exitCode } = await check(dir, isolatedDeclarations);
+      expect(stdout).toMatchInlineSnapshot(
+        `"elements.ts(9,60): error TS9039: Type containing private name 'b' can't be used with --isolatedDeclarations."`,
+      );
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7022 because printing `[Symbol.iterator]` resolves the type of every variable in scope", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions":{"strict":true,"noEmit":true,"target":"esnext","module":"esnext","moduleResolution":"bundler","lib":["esnext"],"types":[],"skipLibCheck":true}}`,

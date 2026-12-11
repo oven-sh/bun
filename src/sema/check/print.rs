@@ -3525,35 +3525,38 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     continue;
                 };
                 let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-                let mut pat = hir[declaration].pat;
-                // `bindPattern` stops after the first element.
-                while !is_expanded
-                    && let Some(first) = match hir[pat].kind {
-                        PatKind::Object(props) if !props.is_empty() => Some(hir[props.at(0)].value),
-                        PatKind::Array(elems) if !elems.is_empty() => Some(hir[elems.at(0)].pat),
-                        _ => None,
+                let pat = hir[declaration].pat;
+                match hir[pat].kind {
+                    // `bindPattern` adds the symbol of the declaration of every element, nested
+                    // ones too. A hole has none.
+                    PatKind::Object(_) | PatKind::Array(_) if !is_expanded => {
+                        let mut elements = Vec::new();
+                        names_bound_by(hir, pat, &mut elements);
+                        for (name, element) in elements {
+                            let id = bound.pat_symbol[element.idx()];
+                            if id.is_some() {
+                                let symbol = self.c.files().sym(file, id);
+                                (self.fake_scope_parameters).push((name, Some(symbol), false));
+                            }
+                        }
                     }
-                {
-                    pat = first;
-                }
-                if let PatKind::Ident(name) = hir[pat].kind
-                    && bound.pat_symbol[pat.idx()].is_some()
-                {
-                    let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
-                    // `instantiateSymbol` returns the symbol itself if its type can't contain type
-                    // variables. `bindPattern` adds the symbols of the declarations.
-                    let is_declared_symbol = !is_instantiated
-                        || pat != hir[declaration].pat
-                        || maps_this_only && self.c.is_thisless_parameter(file, declaration)
-                        || {
-                            let declared = self.c.type_of_pat(file, pat);
-                            !self.c.types().object_flags(declared).intersects(
-                                ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
-                                    | ObjectFlags::HAS_REVERSE_MAPPED,
-                            )
-                        };
-                    let symbol = is_declared_symbol.then_some(symbol);
-                    (self.fake_scope_parameters).push((name, symbol, is_expanded));
+                    PatKind::Ident(name) if bound.pat_symbol[pat.idx()].is_some() => {
+                        let symbol = self.c.files().sym(file, bound.pat_symbol[pat.idx()]);
+                        // `instantiateSymbol` returns the symbol itself if its type can't contain
+                        // type variables.
+                        let is_declared_symbol = !is_instantiated
+                            || maps_this_only && self.c.is_thisless_parameter(file, declaration)
+                            || {
+                                let declared = self.c.type_of_pat(file, pat);
+                                !self.c.types().object_flags(declared).intersects(
+                                    ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                                        | ObjectFlags::HAS_REVERSE_MAPPED,
+                                )
+                            };
+                        let symbol = is_declared_symbol.then_some(symbol);
+                        (self.fake_scope_parameters).push((name, symbol, is_expanded));
+                    }
+                    _ => {}
                 }
             }
             for &type_parameter in type_parameters {

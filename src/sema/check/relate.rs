@@ -2329,7 +2329,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if !self.has_non_circular_base_constraint(t) {
                     return None;
                 }
-                self.constraint_of_indexed_access(obj, index, undefined)
+                self.constraint_from_indexed_access(t, obj, index, undefined)
             }
             // `getConstraintOfConditionalType`
             TypeData::Cond { .. } => (self.has_non_circular_base_constraint(t))
@@ -2346,8 +2346,36 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `getConstraintFromIndexedAccess`. `undefined` is the part of `accessFlags` that the indexed access type stores.
-    fn constraint_of_indexed_access(
+    /// `getConstraintFromIndexedAccess`, computed once (`resolvedConstraint`). `t` is `obj[index]`.
+    fn constraint_from_indexed_access(
+        &mut self,
+        t: TypeId,
+        obj: TypeId,
+        index: TypeId,
+        undefined: bool,
+    ) -> Option<TypeId> {
+        // A type parameter of `getUniqueTypeParameters` may have the id of one from an earlier call. In tsgo it's new,
+        // and so is a type that mentions it, so a result from before the last call isn't read.
+        let renames = self.links.restrictive_resets();
+        if let Some(&(cached, computed_at)) = self.indexed_access_constraint_memo.get(&t)
+            && computed_at == renames
+        {
+            return cached;
+        }
+        let before = self.non_cacheable_mark();
+        let result = self.compute_constraint_from_indexed_access(obj, index, undefined);
+        // A result computed while a resolution cycle or an unreported limit was hit may be incomplete, so it isn't
+        // cached.
+        if self.non_cacheable_mark() == before {
+            self.indexed_access_constraint_memo
+                .insert(t, (result, renames));
+        }
+        result
+    }
+
+    /// `computeConstraintFromIndexedAccess`. `undefined` is the part of `accessFlags` that the indexed access type
+    /// stores.
+    fn compute_constraint_from_indexed_access(
         &mut self,
         obj: TypeId,
         index: TypeId,

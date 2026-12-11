@@ -37877,6 +37877,44 @@ export const related: S extends T ? 1 : 2 = 0;
       },
     );
 
+    // `f(literals)` compares each of the 2,100 literals with the templates that sort before its own: 2,200,000 pairs,
+    // and each fails. `f(numbered)` does the same, and `numbered === others` fails for 4,400,000 pairs. TypeScript
+    // 7.1.1 rejects a string literal or a template literal type by the texts of the template literal type it's
+    // compared with, and doesn't count that toward the 2,000,000 that one comparison may take. 7.1.0 reports TS2859
+    // for each of the three. A template literal type with a type parameter, as in `g`, is still compared in full.
+    test.skipIf(isDebug || isASAN)(
+      "doesn't count comparisons that the texts of a template literal type reject toward the complexity limit",
+      async () => {
+        using dir = project({
+          "index.ts": `type D = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
+type Name = \`a\${D}\${D}\${D}\` | \`b\${D}\${D}\${D}\` | \`c\${D}\${D}\`;
+type Templates = \`\${Name}-\${string}\` | \`d-\${string}\`;
+type Generic<T extends string> = \`a\${D}\${D}\${D}-\${T}\` | \`b\${D}\${D}\${D}-\${T}\` | \`c\${D}\${D}-\${T}\`;
+declare function f(x: Templates): 1;
+declare function f(x: unknown): 2;
+declare const literals: \`\${Name}-x\`, numbered: \`\${Name}-\${number}\`;
+declare const others: \`e\${Name}-\${string}\` | \`c99-\${number}\`;
+const a: 2 = f(literals);
+const b: 2 = f(numbered);
+const c = numbered === others;
+function g<T extends string>(generic: Generic<T>) {
+  const d: 1 = f(generic);
+}
+`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toBe(
+          [
+            "index.ts(9,7): error TS2322: Type '1' is not assignable to type '2'.",
+            "index.ts(10,7): error TS2322: Type '1' is not assignable to type '2'.",
+            "index.ts(13,9): error TS2322: Type '2' is not assignable to type '1'.",
+            "index.ts(13,16): error TS2859: Excessive complexity comparing types 'Generic<T>' and 'Templates'.",
+          ].join("\n"),
+        );
+        expect(exitCode).toBe(1);
+      },
+    );
+
     // A parser like the ones PEG.js generates, as found in Yarn's release bundle. Its rules call each other in a cycle
     // and collect their results in arrays, in loops. Each alternative of the last rule used to make the check seven
     // times slower.

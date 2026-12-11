@@ -1986,11 +1986,8 @@ impl<'p, 's> Checker<'p, 's> {
             } = self.data(elem)
             {
                 let inner = self.type_arguments(elem);
-                // Too large to represent (2799, 2800), so the result is the error type.
                 if inner.len() + out_elems.len() >= 10_000 {
-                    let is_type_node = self.is_current_node_part_of_type_node();
-                    self.error_at_current_node(if is_type_node { 2799 } else { 2800 });
-                    return TypeId::ERROR;
+                    return self.tuple_too_large();
                 }
                 out_elems.extend_from_slice(inner);
                 out_flags.extend_from_slice(inner_flags);

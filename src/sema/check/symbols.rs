@@ -7010,6 +7010,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// that expression is stored, so the check of its file doesn't add the callback again. It's called here too.
     pub(super) fn call_deferred_diagnostics(&mut self, logged: usize) {
         let (mut of_task, mut of_queries) = (0, logged);
+        self.is_producing_deferred_diagnostics = true;
         loop {
             if let Some(callback) = self.reported.get(of_task) {
                 if callback.deferred.is_some() {
@@ -7026,6 +7027,7 @@ impl<'p, 's> Checker<'p, 's> {
                 break;
             }
         }
+        self.is_producing_deferred_diagnostics = false;
         self.save_deferred_diagnostics = false;
         self.reported.retain(|it| !it.is_placeholder());
         let checked = self.task.file;

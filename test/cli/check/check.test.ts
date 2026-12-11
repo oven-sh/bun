@@ -19373,6 +19373,61 @@ export type U2 = Tn<string | boolean, 1000>;
       expect(exitCode).toBe(1);
     });
 
+    // The messages of TS2339 and TS2488 are made at the end of a file's check, outside of every statement. If one of
+    // them is the first to compute a tuple type with 10,000 elements or more, TypeScript has no node to report at. It
+    // keeps the error type, so nothing that needs the type later reports it either.
+    describe("reports a tuple type that's too large only if a statement computes it before a message prints it", () => {
+      const twice = `type Twice<T extends any[]> = [...T, ...T];
+type T12 = Twice<Twice<Twice<Twice<Twice<Twice<Twice<Twice<Twice<Twice<Twice<Twice<[any]>>>>>>>>>>>>;
+`;
+      const made = `${twice}declare function make<T extends any[]>(items: T): { all: Twice<Twice<T>>; count: number };
+declare const items: T12;
+const made = make(items);
+`;
+      const reads = `made.all;\nconst count: number = made;\n`;
+      const declares = `declare const later: { all: Twice<Twice<T12>>; count: number };
+let same: Twice<Twice<T12>> | undefined;
+`;
+      const missing = "error TS2339: Property 'size' does not exist on type '{ all: any; count: number; }'.";
+      const unrelated = "error TS2322: Type '{ all: any; count: number; }' is not assignable to type 'number'.";
+      const notIterable =
+        "error TS2488: Type '{ all: any; count: number; }' must have a '[Symbol.iterator]()' method that returns an iterator.";
+      test.each([
+        [
+          "a message, then a property of an instantiated type",
+          { "a.ts": made, "b.ts": `made.size;\n`, "c.ts": reads },
+          [`b.ts(1,6): ${missing}`, `c.ts(2,7): ${unrelated}`],
+        ],
+        [
+          "a property of an instantiated type, then a message",
+          { "a.ts": made, "b.ts": reads, "c.ts": `made.size;\n` },
+          [
+            "b.ts(1,1): error TS2800: Expression produces a tuple type that is too large to represent.",
+            `b.ts(2,7): ${unrelated}`,
+            `c.ts(1,6): ${missing}`,
+          ],
+        ],
+        [
+          "a message, then the type annotations of a later file",
+          { "a.ts": twice, "b.ts": `for (const item of later) {}\n`, "c.ts": declares },
+          [`b.ts(1,20): ${notIterable}`],
+        ],
+        [
+          "the type annotations of an earlier file, then a message",
+          { "a.ts": twice, "b.ts": declares, "c.ts": `for (const item of later) {}\n` },
+          [
+            "b.ts(1,29): error TS2799: Type produces a tuple type that is too large to represent.",
+            `c.ts(1,20): ${notIterable}`,
+          ],
+        ],
+      ] as const)("%s", async (_, files, expected) => {
+        using dir = project(files);
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toBe(expected.join("\n"));
+        expect(exitCode).toBe(1);
+      });
+    });
+
     // Each of the 56 conditional types compares `M[X]` with the 90,002 members of `U`, and each comparison asks for
     // the constraint of `M[X]`. TypeScript 7.1 computes it once. It used to take an instantiation each time, and
     // 5,000,000 in a statement are TS2589. A debug build takes too long for so many comparisons.

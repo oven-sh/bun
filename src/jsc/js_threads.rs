@@ -217,6 +217,11 @@ impl SharedStateLock {
     }
 }
 
+thread_local! {
+    /// How many runs of the shell are on the current Thread's stack. Only counted with debug assertions.
+    pub static DEBUG_SHELL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Whether this native thread allocated the cell, and so will finalize it. True for what is not a cell.
 #[inline]
 pub fn is_in_heap_of_this_thread(value: JSValue) -> bool {

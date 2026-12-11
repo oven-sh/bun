@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "imports": {
+    "#pool": {
+      "pool": "./lib/pool.mjs",
+      "default": "./lib/no-pool.mjs"
+    }
+  }
+}

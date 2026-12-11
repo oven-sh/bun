@@ -333,7 +333,6 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "useConcurrentGC"_s,
         "useConcurrentJIT"_s,
         "useJSThreadInlineJoin"_s,
-        "useJSThreadLending"_s,
         "useWasm"_s,
     };
     return std::ranges::any_of(names, [&](ASCIILiteral name) {

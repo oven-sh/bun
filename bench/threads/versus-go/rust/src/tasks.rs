@@ -3,7 +3,7 @@ use crate::*;
 use rayon::prelude::*;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-fn runtime() -> tokio::runtime::Runtime {
+pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cores())
         .enable_io()
@@ -149,7 +149,7 @@ pub fn spawn(size: usize) {
     );
 }
 
-fn churn(seed: i32, steps: usize) -> i32 {
+pub fn churn(seed: i32, steps: usize) -> i32 {
     (0..steps).fold(seed, |value, _| mix(value, value >> 15) ^ 1)
 }
 

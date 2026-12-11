@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
+import { locksEnvironment } from "../../../aot/hardened";
 
 const fixture = join(import.meta.dir, "scheduler-fixture.js");
 
@@ -10,6 +11,7 @@ const oneCarrier = {
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
+const lending = { BUN_JSC_useJSThreadLending: "1" };
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -49,12 +51,11 @@ const cases = [
   "a Thread with an event loop is the holder of its asyncHold()",
 ];
 
-function testCases(command: () => string[]) {
+function testCases(command: () => string[], takesAnyOption = true) {
   const passesWith = (env: object) => async (name: string) =>
     expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
-  test.concurrent.each(cases)("no lending: %s", passesWith({ ...eightCarriers, BUN_JSC_useJSThreadLending: "0" }));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
   test.concurrent.each([
     "state of a Thread",
@@ -80,9 +81,16 @@ function testCases(command: () => string[]) {
       exitCode: 0,
     });
   });
-  test.concurrent("with a preloaded library: the main thread stays where it is", () =>
-    passesWith({ ...eightCarriers, LD_PRELOAD: libcPathForDlopen() })("the main thread stays where it is"),
-  );
+  test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
+
+  describe.if(takesAnyOption)("lending", () => {
+    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
+    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
+    test.concurrent.each(["the main thread stays where it is"])(
+      "with a preloaded library: %s",
+      passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() }),
+    );
+  });
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
@@ -98,5 +106,5 @@ describe("bun compile", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  testCases(() => [executable()]);
+  testCases(() => [executable()], !locksEnvironment);
 });

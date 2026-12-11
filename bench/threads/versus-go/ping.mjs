@@ -1,6 +1,6 @@
 // `size` round trips between two tasks.
 import { size, startClock, stopClock } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { Channel } from "./lib/threads.mjs";
 
 let total;

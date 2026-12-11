@@ -4,7 +4,7 @@ import * as babel from "prettier/plugins/babel";
 import * as estree from "prettier/plugins/estree";
 import { format } from "prettier/standalone";
 import { counter, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { threadPerCore } from "./lib/threads.mjs";
 
 const directory = `${process.env.ROOT}/test/js/node/test/parallel/`;

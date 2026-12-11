@@ -1,7 +1,7 @@
 // Looks up every word of `size` files in one cache, which starts empty. A miss splits the word at its capitals, as a spelling
 // checker does. Each Worker has a cache of its own.
 import { counter, lines, read, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { endOfWord, hashOf } from "./lib/text.mjs";
 import { threadPerCore } from "./lib/threads.mjs";
 

@@ -1,7 +1,7 @@
 // Serves `size` requests on 512 connections. Each looks up a symbol, counts the hit and answers with a suggestion in JSON.
 // The client is in http.go, and runs on other cores.
 import { cores, extra, lines, startClock, stopClock } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { suggest } from "./lib/text.mjs";
 import { Channel, needThreads } from "./lib/threads.mjs";
 

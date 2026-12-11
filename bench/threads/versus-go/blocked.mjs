@@ -1,6 +1,6 @@
 // `size` tasks wait at once, each on its own inbox. Then each gets a message and replies. Without Threads, they are async functions.
 import { cores, elapsed, extra, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { startPool } from "./lib/pool.mjs";
+import { startPool } from "#pool";
 import { mix } from "./lib/text.mjs";
 import { Channel, needThreads } from "./lib/threads.mjs";
 

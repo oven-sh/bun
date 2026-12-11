@@ -1,4 +1,6 @@
 // Lock, Condition and Atomics where compiled code does them in line. Prints the name of each case that has passed. Arguments: [case] [scale].
+import { edenGC } from "bun:jsc";
+
 const scale = Number(process.argv[3] ?? 1);
 
 function same(actual: unknown, expected: unknown) {
@@ -93,7 +95,8 @@ const steps: [string, string, Step][] = [
 
 const cases: Record<string, () => unknown> = {
   holdExcludes() {
-    const [outer, inner] = [new Lock(), new Lock()];
+    const outer = new Lock();
+    const inner = new Lock();
     const totals = { count: 0 };
     const view = new Float64Array(1);
     const turns = 100000 * scale;
@@ -112,7 +115,8 @@ const cases: Record<string, () => unknown> = {
   },
 
   holdEndsWhenItThrows() {
-    const [outer, inner] = [new Lock(), new Lock()];
+    const outer = new Lock();
+    const inner = new Lock();
     const caught = onThreads(3, () => {
       let count = 0;
       for (let i = 0; i < 3000; i++) {
@@ -172,17 +176,12 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
-  otherMethodsNamedHoldAreCalled() {
-    class Doubling extends Lock {
-      hold(body: () => any): any {
-        return super.hold(body) * 2;
-      }
-    }
-    const patched = new Lock();
-    hidden(patched).hold = () => 7;
-    const results: number[] = [];
-    for (const lock of [new Lock(), new Doubling(), patched, new Lock()]) results.push(lock.hold(() => 1));
-    same(results.join(), "1,2,7,1");
+  // It would not be if this program extended Lock or stored to a property of that name.
+  holdIsCompiled() {
+    same(
+      new Lock().hold(() => new Error().stack!.split("\n")[2].includes("hold (native")),
+      true,
+    );
   },
 
   async holdsOfCoroutines() {
@@ -205,7 +204,8 @@ const cases: Record<string, () => unknown> = {
   },
 
   async asyncWaitEndsHold() {
-    const [lock, condition] = [new Lock(), new Condition()];
+    const lock = new Lock();
+    const condition = new Condition();
     const stage = new Int32Array(new SharedArrayBuffer(4));
     const other = new Thread(() => {
       waitFor(stage, 0, 1);
@@ -251,20 +251,46 @@ const cases: Record<string, () => unknown> = {
     });
   },
 
+  // Long enough for the waiters to stop looking by themselves.
+  async longHoldWakesWaiters() {
+    for (const isAsync of [false, true]) {
+      const lock = new Lock();
+      const waiter = lock.hold(() => {
+        const thread = new Thread(() => (isAsync ? lock.asyncHold(() => 1) : lock.hold(() => 1)));
+        Bun.sleepSync(200);
+        return thread;
+      });
+      same(await waiter.join(), 1);
+    }
+  },
+
+  async oldLocksKeepTheirWaiters() {
+    const locks = Array.from({ length: 300 }, () => new Lock());
+    Bun.gc(true);
+    const results = locks.map((lock, i) => lock.asyncHold(() => i));
+    edenGC();
+    for (let i = 0; i < 300; i++) results.push(new Lock().asyncHold(() => 300 + i));
+    (await Promise.all(results)).forEach((result, i) => same(result, i));
+  },
+
   async waitersGetTheirTurn() {
     const lock = new Lock();
-    const state = { turns: 0, inside: 0 };
+    const state = { turns: 0, inside: 0, hasBegun: false };
     const visit = (turns: number) => {
       same(++state.inside, 1);
-      for (const end = performance.now() + 0.2; performance.now() < end;);
+      state.hasBegun = !turns;
+      for (const end = performance.now() + 2; performance.now() < end;);
       state.inside--;
       return (state.turns += turns);
     };
     const greedy = new Thread(() => {
       while (lock.hold(() => visit(0)) < 20);
     });
-    for (let i = 0; i < 10; i++) lock.hold(() => visit(1));
-    for (let i = 0; i < 10; i++) await lock.asyncHold(() => visit(1));
+    for (let i = 0; i < 20; i++) {
+      while (!state.hasBegun);
+      if (i < 10) lock.hold(() => visit(1));
+      else await lock.asyncHold(() => visit(1));
+    }
     greedy.join();
   },
 
@@ -285,7 +311,8 @@ const cases: Record<string, () => unknown> = {
   },
 
   notifyAllCountsAndWakes() {
-    const [lock, condition] = [new Lock(), new Condition()];
+    const lock = new Lock();
+    const condition = new Condition();
     let arrived = 0;
     onThreads(5, () => {
       for (let round = 1; round <= 300 * scale; round++) {
@@ -299,7 +326,9 @@ const cases: Record<string, () => unknown> = {
   },
 
   eachIsSynchronizationPointOfLastIndex() {
-    const [lock, condition, counter] = [new Lock(), new Condition(), { hits: 0 }];
+    const lock = new Lock();
+    const condition = new Condition();
+    const counter = { hits: 0 };
     const words = /\w+/g;
     const mail = { asked: 0, answered: 0 };
     const other = new Thread(() => {
@@ -335,7 +364,8 @@ const cases: Record<string, () => unknown> = {
       class Derived extends Base {
         x = 1;
       }
-      const [lock, change] = [new Lock(), { isMade: false }];
+      const lock = new Lock();
+      const change = { isMade: false };
       const turns = new Int32Array(new SharedArrayBuffer(4));
       const reader = new Thread(() => {
         const o = hidden(new Derived());
@@ -343,9 +373,8 @@ const cases: Record<string, () => unknown> = {
         for (let turn = 0; ; turn++) {
           Atomics.store(turns, 0, turn);
           bytes.fill(turn);
-          const isMade = lock.hold(() => change.isMade);
-          const number = o * 1;
-          if (isMade) return number;
+          let number = 0;
+          if (lock.hold(() => ((number = o * 1), change.isMade))) return number;
         }
       });
       waitFor(turns, 0, 30);
@@ -497,5 +526,3 @@ for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[
   await cases[name]();
   console.log(name);
 }
-
-export {};

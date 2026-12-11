@@ -1,7 +1,9 @@
 // A time limit ends the holds that were begun under it, although it runs no finally block, and no other.
 import { runInNewContext } from "node:vm";
 
-const [outer, first, second] = [new Lock(), new Lock(), new Lock()];
+const outer = new Lock();
+const first = new Lock();
+const second = new Lock();
 const never = new Condition();
 
 function stateOf(lock) {

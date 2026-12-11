@@ -1,5 +1,6 @@
 // Maps and Sets that threads contend for. Prints the name of each case that has passed. Arguments: [case] [scale].
-import { heapStats } from "bun:jsc";
+// All but the first are for BUN_JSC_contendedWritesToStripeMap=1 and BUN_JSC_pauseFactorAfterSettlingMap=0.
+import { edenGC, heapStats } from "bun:jsc";
 
 const scale = Number(process.argv[3] ?? 1);
 
@@ -28,17 +29,10 @@ function numberOfStripedTables() {
   return heapStats().objectTypeCounts.StripedTable ?? 0;
 }
 
-// All stay alive, so that the count only falls when one is settled.
-const tables = [];
+// With contendedWritesToStripeMap=1, any deletion that reaches the runtime does it.
 function striped(table) {
-  tables.push(table);
-  table instanceof Map ? table.set(tables, 0) : table.add(tables);
-  for (const before = numberOfStripedTables(); numberOfStripedTables() <= before;) {
-    onThreads(3, () => {
-      for (let i = 0; i < 20000; i++) table.delete(tables);
-    });
-  }
-  table.delete(tables);
+  table instanceof Map ? table.set(-1n, 0) : table.add(-1n);
+  table.delete(-1n);
   return table;
 }
 
@@ -100,6 +94,40 @@ function followModels(map, meanwhile) {
 }
 
 const cases = {
+  contentionStripes() {
+    const map = new Map();
+    const before = numberOfStripedTables();
+    while (numberOfStripedTables() === before) {
+      onThreads(3, index => {
+        for (let i = 0; i < 20000; i++) map.set(i, index);
+      });
+    }
+    same([...map].length, 20000);
+  },
+
+  // No other thread has these, so their code takes no lock.
+  codeForOneThreadSeesTheEntries() {
+    const map = new Map();
+    const set = new Set();
+    const before = numberOfStripedTables();
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 100; i++) {
+        map.set(i, (map.get(i) ?? 0) + 1).set("k" + i, round);
+        set.add(i);
+        map.delete(-1n);
+        set.delete(-1n);
+      }
+      same(numberOfStripedTables() > before, true);
+      let sum = 0;
+      for (let i = 0; i < 100; i++) if (set.has(i)) sum += map.get(i) + map.get("k" + i) + map.size + set.size;
+      same(sum, 100 * (2 * round + 301));
+      for (const [, value] of map) sum -= value;
+      same(sum, 30000);
+      if (round & 1) set.clear();
+      same([...set].length, round & 1 ? 0 : 100);
+    }
+  },
+
   keysOfEveryKind() {
     followModels(striped(new Map()), () => {});
   },
@@ -110,7 +138,7 @@ const cases = {
   },
 
   overwritesSurviveSplitsAndSettling() {
-    for (let round = 0; round < 4 * scale; round++) {
+    for (let round = 0; round < 12 * scale; round++) {
       const map = striped(new Map());
       const growing = { threads: 2 };
       onThreads(4, index => {
@@ -142,6 +170,21 @@ const cases = {
         else if (index === 2 && map.has(key)) map.set(key, key);
         else same((map.get(key) ?? key) & 63, key);
       }
+    });
+  },
+
+  slotIsReusedDuringComparison() {
+    const map = striped(new Map());
+    const [stored, asked] = [1, 2].map(() => Buffer.alloc(1 << 15, "k").toString());
+    const state = { isDone: false };
+    onThreads(2, reads => {
+      for (let i = 0; !reads && i < 10000 * scale; i++) {
+        map.set(stored, "long").delete(stored);
+        for (let key = 0; key < 64; key++) map.set(key, "short");
+        for (let key = 0; key < 64; key++) map.delete(key);
+      }
+      while (reads && !state.isDone) same(map.get(asked) ?? "long", "long");
+      state.isDone = true;
     });
   },
 
@@ -246,18 +289,22 @@ const cases = {
 
   oldSegmentsKeepNewEntries() {
     const map = striped(new Map());
-    const count = 3000;
-    for (let round = 0; round < 3 * scale; round++) {
-      onThreads(2, index => {
-        for (let i = index; i < count; i += 2)
-          round % 3 === 2 ? map.set(`key ${i} ${round}`, i) : map.set(i, [round, i]);
-        const garbage = [];
-        for (let i = 0; i < 700000; i++) garbage[i & 63] = [`key ${i}`, -1];
-        return garbage;
-      });
-      for (let i = 0; i < count; i++)
-        round % 3 === 2 ? same(map.get(`key ${i} ${round}`), i) : same(map.get(i).join(), `${round},${i}`);
+    // New values, other values, new keys, and then so many keys that segments are split.
+    const rounds = [
+      [100, i => i, i => [i]],
+      [100, i => i, i => [-i]],
+      [100, i => BigInt(i) << 64n, i => i],
+      [3000, i => -i, i => i],
+    ];
+    for (const [count, keyAt, valueAt] of rounds) {
       Bun.gc(true);
+      onThreads(1, () => {
+        for (let i = 0; i < count; i++) map.set(keyAt(i), valueAt(i));
+        edenGC();
+        const other = striped(new Map());
+        for (let i = 0; i < 20000; i++) other.set(BigInt(-i) << 64n, [0.5]);
+      });
+      for (let i = 0; i < count; i++) same(String(map.get(keyAt(i))), String(valueAt(i)));
     }
   },
 

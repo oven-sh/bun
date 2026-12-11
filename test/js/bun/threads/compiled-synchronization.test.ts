@@ -34,10 +34,12 @@ describe.each([
       "holdEndsWhenItThrows",
       "holdEndsWhenStackOverflows",
       "refusedHoldLeavesLockAsItIs",
-      "otherMethodsNamedHoldAreCalled",
+      "holdIsCompiled",
       "holdsOfCoroutines",
       "asyncWaitEndsHold",
       "onlyReleaseWakesSleeper",
+      "longHoldWakesWaiters",
+      "oldLocksKeepTheirWaiters",
       "waitersGetTheirTurn",
       "queueDeliversEachItemOnce",
       "notifyAllCountsAndWakes",
@@ -62,14 +64,16 @@ describe.each([
     });
   });
 
-  describe.skipIf(availableParallelism() < 2)("striped tables", () => {
+  describe("striped tables", () => {
     const executable = compiled("compiled-striped-tables-fixture.js");
     const eagerly = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
     test.each([
+      "codeForOneThreadSeesTheEntries",
       "keysOfEveryKind",
       "settledAgainAndAgain",
       "overwritesSurviveSplitsAndSettling",
       "slotsAreReused",
+      "slotIsReusedDuringComparison",
       "oneThreadWinsEachKey",
       "orderFollowsWhatThreadsHaveSeen",
       "sizeIsOfOneMoment",
@@ -80,6 +84,10 @@ describe.each([
       "keysThatDoNotSpread",
     ])("%s", async name => {
       expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
+    });
+
+    test.skipIf(availableParallelism() < 2)("come of contention", async () => {
+      expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
     });
 
     test("keep their order without a clock", async () => {

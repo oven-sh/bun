@@ -27,7 +27,7 @@ use crate::lockfile_real::package::{
 };
 use crate::lockfile_real::{self as lockfile, Tree};
 use crate::network_task::ForTarballError;
-use crate::package_install::{self, PackageInstall};
+use crate::package_install::{self, OwnNodeModules, PackageInstall};
 use crate::package_manager::{self, Options, PackageManager};
 use crate::package_manager_real::progress_strings::ProgressStrings;
 use crate::package_manager_task as task;
@@ -63,6 +63,11 @@ pub struct PackageInstaller<'a> {
     pub(crate) skip_delete: bool,
     /// For `set_outlived_root`: the workspaces whose first tree the install has reached.
     pub(crate) workspaces_seen: Vec<PackageID>,
+    /// The current package is a workspace or a `link:` package that an earlier install had copied,
+    /// so its scripts have run.
+    pub(crate) refreshes_copy: bool,
+    /// The folder that the current package was copied from instead of linked.
+    pub(crate) copied_from: Option<Path>,
     pub(crate) root_node_modules_folder: Dir,
     /// Acquired when the first package is linked, so an install with nothing to link never takes
     /// the lock.
@@ -203,6 +208,52 @@ impl DeferredLinks {
             tree_dirs: Vec::new(),
             shared_trees,
         }
+    }
+}
+
+pub(crate) struct CopiedFolder {
+    folder: Path,
+    node_modules: Vec<u8>,
+    alias: bun_core::ZBox,
+    own_node_modules: OwnNodeModules,
+    /// Not a workspace, and not the project itself.
+    is_link_package: bool,
+    /// Its packages are installed in the original, so the copy has none of its own.
+    mirrors_packages: bool,
+}
+
+impl CopiedFolder {
+    fn destination(&self) -> Path {
+        Path::from_parts(&[&self.node_modules, self.alias.as_bytes()])
+    }
+
+    /// Copies the folder over what is at the destination. Returns false if it failed.
+    fn copy(&self) -> bool {
+        let src: &[u8] = &self.folder;
+        let err = match Dir::open(&self.node_modules) {
+            Ok(node_modules) => match package_install::copy_instead_of_linking(
+                src,
+                &node_modules,
+                &self.node_modules,
+                &self.alias,
+                self.own_node_modules,
+            ) {
+                package_install::InstallResult::Success => {
+                    if self.is_link_package {
+                        package_install::trim_nested_copies(&self.destination(), src);
+                    }
+                    return true;
+                }
+                package_install::InstallResult::Failure(failure) => failure.err,
+            },
+            Err(err) => err.into(),
+        };
+        Output::err(
+            err,
+            "failed to copy <b>{}<r> to node_modules",
+            (bun_core::fmt::escape_control_chars(self.alias.as_bytes()),),
+        );
+        false
     }
 }
 
@@ -444,6 +495,256 @@ fn find_native_binlink_target_tree(
     }
 }
 
+/// The workspace or `link:` package whose link in the root `node_modules` leads to `tree_id`.
+fn link_of_tree(lockfile: &Lockfile, mut tree_id: lockfile::tree::Id) -> Option<DependencyID> {
+    let buffers = &lockfile.buffers;
+    let trees = buffers.trees.as_slice();
+    while trees[tree_id as usize].parent != 0 {
+        // A parent comes before its children, and the root has none.
+        let parent = trees[tree_id as usize].parent;
+        if parent >= tree_id {
+            return None;
+        }
+        tree_id = parent;
+    }
+    if tree_id == 0 {
+        return None;
+    }
+    let tree = &trees[tree_id as usize];
+    let deps = buffers.dependencies.as_slice();
+    let package_id = buffers.resolutions[tree.dependency_id as usize];
+    let resolution = lockfile
+        .packages
+        .items_resolution()
+        .get(package_id as usize)?;
+    (is_link_tag(resolution.tag)
+        && !tree.is_unlinked_member(trees, buffers.hoisted_dependencies.as_slice(), deps))
+    .then_some(tree.dependency_id)
+}
+
+/// `from_root` goes through `link`. This is the same place without the link.
+fn path_in_original(lockfile: &Lockfile, link: DependencyID, from_root: &[u8]) -> Option<Path> {
+    let alias = lockfile.str(&lockfile.buffers.dependencies[link as usize].name);
+    let rest = from_root.get(b"node_modules/".len() + alias.len()..)?;
+    let mut path = original_for_packages(lockfile, lockfile.buffers.resolutions[link as usize])?;
+    path.push(rest);
+    Some(path)
+}
+
+/// If this install copied the folder that `tree_id` is in, the path of the tree in the original,
+/// where its packages belong and their scripts run.
+fn path_in_copied_folder(
+    lockfile: &Lockfile,
+    tree_id: lockfile::tree::Id,
+    from_root: &[u8],
+) -> Option<Path> {
+    if !package_install::copies_instead_of_linking() {
+        return None;
+    }
+    path_in_original(lockfile, link_of_tree(lockfile, tree_id)?, from_root)
+}
+
+/// Like `path_in_copied_folder`, for a command that goes by what an earlier install left on disk.
+pub fn path_in_folder_copied_earlier(
+    lockfile: &Lockfile,
+    tree_id: lockfile::tree::Id,
+    from_root: &[u8],
+) -> Option<Path> {
+    if cfg!(not(windows)) {
+        return None;
+    }
+    let link = link_of_tree(lockfile, tree_id)?;
+    let alias = lockfile.str(&lockfile.buffers.dependencies[link as usize].name);
+    let top_level_dir = FileSystem::get().top_level_dir();
+    if !package_install::is_copy(&Path::from_parts(&[top_level_dir, b"node_modules", alias])) {
+        return None;
+    }
+    path_in_original(lockfile, link, from_root)
+}
+
+/// The absolute path of the `node_modules` of `tree_id`, whose path in the tree is `from_root`.
+pub fn tree_path(lockfile: &Lockfile, tree_id: lockfile::tree::Id, from_root: &[u8]) -> Path {
+    path_in_copied_folder(lockfile, tree_id, from_root)
+        .or_else(|| path_in_folder_copied_earlier(lockfile, tree_id, from_root))
+        .unwrap_or_else(|| {
+            let mut path = Path::from_top_level_dir();
+            path.push(from_root);
+            path
+        })
+}
+
+/// A package that is linked, not installed.
+fn is_link_tag(tag: resolution::Tag) -> bool {
+    matches!(tag, resolution::Tag::Symlink | resolution::Tag::Workspace)
+}
+
+/// The folder of a workspace, or of a `link:` to a path that the project is allowed to link to.
+fn linked_folder(lockfile: &Lockfile, package_id: PackageID) -> Option<Path> {
+    let resolution = &lockfile.packages.items_resolution()[package_id as usize];
+    let folder = match resolution.tag {
+        resolution::Tag::Workspace => lockfile.str(resolution.workspace()),
+        resolution::Tag::Symlink
+            if crate::dependency::is_link_path(lockfile.str(resolution.symlink()))
+                && lockfile.is_trusted_folder_package(package_id) =>
+        {
+            lockfile.str(resolution.symlink())
+        }
+        _ => return None,
+    };
+    Some(Path::resolve(&[FileSystem::get().top_level_dir(), folder]))
+}
+
+/// The folder that the packages of a copied workspace or `link:` package are installed in. A `link:`
+/// package that contains the project is copied without its `node_modules`, so they go in its copy.
+fn original_for_packages(lockfile: &Lockfile, package_id: PackageID) -> Option<Path> {
+    let folder = linked_folder(lockfile, package_id)?;
+    let tag = lockfile.packages.items_resolution()[package_id as usize].tag;
+    (tag == resolution::Tag::Workspace
+        || bun_paths::strip_prefix(FileSystem::get().top_level_dir(), &folder).is_none())
+    .then_some(folder)
+}
+
+/// Sets `global_link_dir_path` if `link_package_source` needs it.
+pub fn prepare_link_package_sources(manager: &mut PackageManager) {
+    let lockfile: &Lockfile = &manager.lockfile;
+    if cfg!(windows)
+        && (lockfile.packages.items_resolution().iter()).any(|resolution| {
+            resolution.tag == resolution::Tag::Symlink
+                && !crate::dependency::is_link_path(lockfile.str(resolution.symlink()))
+        })
+    {
+        let _ = crate::package_manager_real::directories::try_global_link_dir(manager);
+    }
+}
+
+/// The folder that the `link:` package at `installed` was copied from instead of linked. `None` for
+/// every other package. A package that was registered with `bun link` is only found after a call of
+/// `prepare_link_package_sources`.
+pub fn link_package_source(
+    manager: &PackageManager,
+    package_id: PackageID,
+    installed: &[u8],
+) -> Option<Path> {
+    let lockfile: &Lockfile = &manager.lockfile;
+    let resolution = &lockfile.packages.items_resolution()[package_id as usize];
+    if cfg!(not(windows)) || resolution.tag != resolution::Tag::Symlink {
+        return None;
+    }
+    let target = lockfile.str(resolution.symlink());
+    let src = if crate::dependency::is_link_path(target) {
+        linked_folder(lockfile, package_id)?
+    } else if !manager.global_link_dir_path.is_empty() {
+        Path::resolve(&[manager.global_link_dir_path, target])
+    } else {
+        return None;
+    };
+    package_install::is_copy_of(installed, &src).then_some(src)
+}
+
+/// Whether `installed` is the copy of a package that `bun link` registered, and
+/// `prepare_link_package_sources` could not open the directory that leads to its original.
+pub fn is_original_unknown(
+    manager: &PackageManager,
+    package_id: PackageID,
+    installed: &[u8],
+) -> bool {
+    let lockfile: &Lockfile = &manager.lockfile;
+    let resolution = &lockfile.packages.items_resolution()[package_id as usize];
+    resolution.tag == resolution::Tag::Symlink
+        && !crate::dependency::is_link_path(lockfile.str(resolution.symlink()))
+        && manager.global_link_dir_path.is_empty()
+        && package_install::is_copy(installed)
+}
+
+/// Replaces the copy of `src` at `node_modules/<alias>`, after its scripts ran. Returns false if it
+/// failed.
+#[must_use]
+pub fn copy_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) -> bool {
+    if !alias_is_safe_install_target(alias) {
+        Output::err_generic(
+            "refusing to copy dependency with unsafe name {}",
+            (bun_core::fmt::quote(alias),),
+        );
+        return false;
+    }
+    let dest = Path::from_parts(&[node_modules, alias]);
+    let is_link_package = package_install::is_copy_of(&dest, src);
+    if is_link_package {
+        package_install::begin_copy(&Dir::cwd(), &dest);
+    } else {
+        let _ = Dir::cwd().delete_tree(&dest);
+    }
+    let copied = CopiedFolder {
+        folder: Path::from(src),
+        node_modules: node_modules.to_vec(),
+        alias: bun_core::ZBox::from_bytes(alias),
+        own_node_modules: OwnNodeModules::Copy,
+        is_link_package,
+        mirrors_packages: false,
+    }
+    .copy();
+    if copied && is_link_package {
+        package_install::mark_as_copy(&Dir::cwd(), &dest, src);
+    }
+    copied
+}
+
+/// Copies each folder of `copied_folders` once more, with the packages that were installed into it
+/// and what scripts made. Returns how many failed.
+pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
+    let mut failed = 0;
+    // A workspace inside another one's `node_modules` comes later.
+    for copied in copied_folders.iter().rev() {
+        // An optional package is removed when its scripts fail.
+        if bun_sys::exists_z(&copied.destination()) && !copied.copy() {
+            failed += 1;
+        }
+    }
+    failed
+}
+
+/// Removes the packages that a workspace no longer has from its copy in the root `node_modules`. Any
+/// other copy has packages installed into it that the workspace never had. Returns how many failed.
+pub(crate) fn prune_workspace_copies(lockfile: &Lockfile) -> u32 {
+    let buffers = &lockfile.buffers;
+    let Some(root) = buffers.trees.first().filter(|_| cfg!(windows)) else {
+        return 0;
+    };
+    let resolutions = lockfile.packages.items_resolution();
+    let top_level_dir = FileSystem::get().top_level_dir();
+    let mut failed = 0;
+    for &dep_id in root
+        .dependencies
+        .get(buffers.hoisted_dependencies.as_slice())
+    {
+        let package_id = buffers.resolutions[dep_id as usize];
+        let alias = lockfile.str(&buffers.dependencies[dep_id as usize].name);
+        let is_workspace = (resolutions.get(package_id as usize))
+            .is_some_and(|resolution| resolution.tag == resolution::Tag::Workspace);
+        if !is_workspace || !alias_is_safe_install_target(alias) {
+            continue;
+        }
+        let Some(src) = linked_folder(lockfile, package_id) else {
+            continue;
+        };
+        let dest = Path::from_parts(&[top_level_dir, b"node_modules", alias]);
+        if package_install::is_copy(&dest)
+            && let Ok(original) = Dir::open(&src)
+            && let Err(err) = Dir::open(&dest)
+                .and_then(|copy| crate::prune::prune_copy(&original, &copy, b"node_modules"))
+        {
+            failed += 1;
+            Output::err(
+                err,
+                "failed to remove old packages from {}",
+                (bun_core::fmt::quote(&dest),),
+            );
+            bun_core::note!("run \"bun install\" to copy it again");
+        }
+    }
+    failed
+}
+
 pub(crate) fn abs_node_modules_path(
     lockfile: &Lockfile,
     string_buf: &[u8],
@@ -462,9 +763,7 @@ pub(crate) fn abs_node_modules_path(
         &mut rel_buf,
         &mut depth_buf,
     );
-    let mut abs = Path::from_top_level_dir();
-    abs.push(rel);
-    abs.check_len().ok()
+    tree_path(lockfile, tree_id, rel).check_len().ok()
 }
 
 /// For a workspace or a `link:` package, this only removes the link.
@@ -873,7 +1172,7 @@ impl<'a> PackageInstaller<'a> {
                     &mut depth_buf,
                 );
 
-                self.node_modules.set_path(rel_path);
+                self.set_tree_path(tree_id as u32, rel_path);
                 self.link_tree_bins(tree_id as u32, pass);
             }
         }
@@ -1037,6 +1336,37 @@ impl<'a> PackageInstaller<'a> {
         }
     }
 
+    /// A script of the root tree can load a copied workspace, which doesn't have its own packages yet.
+    pub(crate) fn complete_copies_before_scripts(&mut self, log_level: Options::LogLevel) {
+        if self.summary.copied_folders.is_empty() {
+            return;
+        }
+        // The scripts of those packages go first.
+        loop {
+            self.run_available_scripts(log_level);
+            let running = (self.manager().pending_lifecycle_script_tasks).load(Ordering::Relaxed);
+            if running == 0 {
+                break;
+            }
+            self.manager_mut().sleep_until(|manager| {
+                manager.report_slow_lifecycle_scripts();
+                (manager.pending_lifecycle_script_tasks).load(Ordering::Relaxed) < running
+            });
+        }
+        // They were copied before this install updated them in the original.
+        for copied in (self.summary.copied_folders.iter()).filter(|copied| copied.mirrors_packages)
+        {
+            let mut packages = copied.destination();
+            packages.push(b"node_modules");
+            let _ = Dir::cwd().delete_tree(&packages);
+        }
+        // Otherwise the copy after the scripts is enough.
+        if !self.pending_lifecycle_scripts.is_empty() {
+            let failed = copy_folders_again(&self.summary.copied_folders);
+            self.summary.fail += failed;
+        }
+    }
+
     pub(crate) fn complete_remaining_scripts(&mut self, log_level: Options::LogLevel) {
         for entry in core::mem::take(&mut self.pending_lifecycle_scripts) {
             // Don't use `sleep`, which only returns once every script has exited. One script
@@ -1074,6 +1404,10 @@ impl<'a> PackageInstaller<'a> {
 
     /// Check if a tree is ready to start running lifecycle scripts
     fn can_run_scripts(&self, scripts_tree_id: lockfile::tree::Id) -> bool {
+        // They wait for `complete_copies_before_scripts`.
+        if scripts_tree_id == 0 && !self.summary.copied_folders.is_empty() {
+            return false;
+        }
         let deps = self.tree_ids_to_trees_the_id_depends_on.at(scripts_tree_id);
         // .monotonic is okay because this value isn't modified from any other thread.
         (deps.subset_of(&self.completed_trees) || deps.eql(&self.completed_trees))
@@ -1208,8 +1542,16 @@ impl<'a> PackageInstaller<'a> {
             &mut rel_path_buf,
             &mut depth_buf,
         );
-        self.node_modules.set_path(rel_path);
+        self.set_tree_path(tree_id, rel_path);
         self.node_modules.tree_id = tree_id;
+    }
+
+    /// `from_root` is the path of `tree_id`.
+    pub(crate) fn set_tree_path(&mut self, tree_id: lockfile::tree::Id, from_root: &[u8]) {
+        match path_in_copied_folder(self.lockfile(), tree_id, from_root) {
+            Some(path) => self.node_modules.path = path.to_vec(),
+            None => self.node_modules.set_path(from_root),
+        }
     }
 
     /// Returns true if the thread pool has to link the waiting packages before the walk enters
@@ -1338,7 +1680,10 @@ impl<'a> PackageInstaller<'a> {
         if !self.skip_delete || tree.parent == lockfile::tree::INVALID_ID {
             return;
         }
-        let outlived = if lockfile.is_importer_tree_id(tree_id) {
+        let in_original = path_in_copied_folder(lockfile, tree_id, path);
+        let outlived = if lockfile.is_importer_tree_id(tree_id)
+            || (tree.parent == 0 && in_original.is_some())
+        {
             // A workspace that's depended on under two names has two trees for one folder. Whatever
             // the second tree finds there was linked by this install for the first tree.
             let workspace = lockfile.buffers.resolutions[tree.dependency_id as usize];
@@ -1346,7 +1691,12 @@ impl<'a> PackageInstaller<'a> {
             if is_first_tree {
                 self.workspaces_seen.push(workspace);
             }
-            is_first_tree && bun_sys::directory_exists_at(Fd::cwd(), path).unwrap_or(true)
+            is_first_tree
+                && match in_original {
+                    Some(path) => bun_sys::directory_exists_at(Fd::cwd(), &path),
+                    None => bun_sys::directory_exists_at(Fd::cwd(), path),
+                }
+                .unwrap_or(true)
         } else {
             self.trees[tree.parent as usize].outlived_root
         };
@@ -2040,8 +2390,48 @@ impl<'a> PackageInstaller<'a> {
             let skip_delete = self.skip_delete && !outlived_root;
 
             let install_result: package_install::InstallResult = match resolution.tag {
-                resolution::Tag::Symlink | resolution::Tag::Workspace => installer
-                    .install_from_link(skip_delete, destination_dir, &self.manager().total_tasks),
+                resolution::Tag::Symlink | resolution::Tag::Workspace => {
+                    let target = installer.cache_dir_subpath.as_bytes();
+                    let source = || Path::resolve(&[FileSystem::get().top_level_dir(), target]);
+                    let was_copy = cfg!(windows)
+                        && !self.skip_verify_installed_version_number
+                        && self
+                            .package_path(installer.destination_dir_subpath)
+                            .is_ok_and(|dest| package_install::is_copy_of(&dest, &source()));
+                    let result = installer.install_from_link(
+                        skip_delete,
+                        destination_dir,
+                        // The ones of a workspace are installed later.
+                        match resolution.tag {
+                            resolution::Tag::Workspace => OwnNodeModules::Skip,
+                            _ => OwnNodeModules::Copy,
+                        },
+                        &self.manager().total_tasks,
+                    );
+                    let copies = package_install::copies_instead_of_linking();
+                    self.refreshes_copy = copies && was_copy;
+                    self.copied_from = copies.then(source);
+                    if let Some(src) = &self.copied_from
+                        && matches!(result, package_install::InstallResult::Success)
+                    {
+                        package_install::mark_as_copy(
+                            destination_dir,
+                            installer.destination_dir_subpath,
+                            src,
+                        );
+                        let copied = CopiedFolder {
+                            folder: Path::from(src),
+                            node_modules: self.node_modules.path.clone(),
+                            alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
+                            own_node_modules: OwnNodeModules::Copy,
+                            is_link_package: resolution.tag == resolution::Tag::Symlink,
+                            mirrors_packages: self.node_modules.tree_id == 0
+                                && original_for_packages(self.lockfile(), package_id).is_some(),
+                        };
+                        self.summary.copied_folders.push(copied);
+                    }
+                    result
+                }
                 _ => 'result: {
                     let staging = self
                         .staging_lock
@@ -2102,6 +2492,7 @@ impl<'a> PackageInstaller<'a> {
                             installer.install_from_link(
                                 skip_delete,
                                 destination_dir,
+                                OwnNodeModules::Copy,
                                 &self.manager().total_tasks,
                             )
                         } else if installer.cache_dir_subpath.as_bytes() != b"." {
@@ -2118,6 +2509,7 @@ impl<'a> PackageInstaller<'a> {
                                 .install_from_link(
                                     false,
                                     destination_dir,
+                                    OwnNodeModules::Copy,
                                     &self.manager().total_tasks,
                                 ),
                                 Err(err) => package_install::InstallResult::fail(
@@ -2198,6 +2590,30 @@ impl<'a> PackageInstaller<'a> {
                     );
                 }
             };
+
+            let is_project = resolution.tag == resolution::Tag::Root
+                || (resolution.tag == resolution::Tag::Folder
+                    && installer.cache_dir == Fd::cwd()
+                    && installer.cache_dir_subpath.as_bytes() == b".");
+            if is_project
+                && package_install::copies_instead_of_linking()
+                && matches!(install_result, package_install::InstallResult::Success)
+            {
+                let copied = CopiedFolder {
+                    folder: Path::from_top_level_dir(),
+                    node_modules: self.node_modules.path.clone(),
+                    alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
+                    own_node_modules: OwnNodeModules::Skip,
+                    is_link_package: false,
+                    mirrors_packages: false,
+                };
+                package_install::mark_as_copy(
+                    destination_dir,
+                    installer.destination_dir_subpath,
+                    FileSystem::get().top_level_dir(),
+                );
+                self.summary.copied_folders.push(copied);
+            }
 
             // A folder that a published package ships inside itself is copied from that package's
             // directory, not from the cwd, so its symlinks are not recreated.
@@ -2303,7 +2719,12 @@ impl<'a> PackageInstaller<'a> {
         match install_result {
             package_install::InstallResult::Success => {
                 let is_duplicate = self.successfully_installed.is_set(package_id as usize);
-                self.summary.success += (!is_duplicate) as u32;
+                let is_refresh = is_link_tag(resolution.tag) && self.refreshes_copy;
+                if is_refresh {
+                    self.summary.skipped += 1;
+                } else {
+                    self.summary.success += (!is_duplicate) as u32;
+                }
                 self.successfully_installed.set(package_id as usize);
 
                 if log_level.show_progress() {
@@ -2327,8 +2748,21 @@ impl<'a> PackageInstaller<'a> {
                         resolution,
                     );
 
+                let is_newly_trusted = is_trusted_through_update_request || {
+                    let dep =
+                        &self.lockfile().buffers.dependencies.as_slice()[dependency_id as usize];
+                    let pkg_name_hash = self.pkg_name_hashes[package_id as usize];
+                    let (trusted_name, trusted_name_hash) = resolution.trusted_name(
+                        (alias, dep.name_hash as TruncatedPackageNameHash),
+                        (pkg_name, pkg_name_hash as TruncatedPackageNameHash),
+                    );
+                    (self.manager().summary.added_trusted_dependencies)
+                        .get(&trusted_name_hash)
+                        .is_some_and(|added| **added == *trusted_name.slice(string_buf!()))
+                };
                 if resolution.tag != resolution::Tag::Root
                     && (resolution.tag == resolution::Tag::Workspace || is_trusted)
+                    && (!is_refresh || is_newly_trusted)
                 {
                     self.enqueue_lifecycle_scripts_for_trusted(
                         log_level,
@@ -2507,7 +2941,11 @@ impl<'a> PackageInstaller<'a> {
         let pkg_name_hash = self.pkg_name_hashes[package_id as usize];
 
         let folder_path = match self.package_path(alias.slice(string_buf)) {
-            Ok(folder_path) => folder_path,
+            // The scripts run in the original, not in its copy.
+            Ok(folder_path) => match &self.copied_from {
+                Some(folder) if is_link_tag(resolution.tag) => Path::from(folder),
+                _ => folder_path,
+            },
             Err(err) => {
                 let name = alias.slice(string_buf);
                 return self.on_scripts_error(log_level, "enqueue lifecycle", name, err.into());

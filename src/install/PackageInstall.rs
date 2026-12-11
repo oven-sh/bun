@@ -78,6 +78,8 @@ pub struct Summary {
     pub(crate) places: Vec<(u64, PackageID)>,
 
     pub(crate) offline_misses: OfflineMisses,
+
+    pub(crate) copied_folders: Vec<crate::package_installer::CopiedFolder>,
 }
 
 /// Only used with `--offline`. Has one entry per folder. `report_offline_misses` decides which ones
@@ -354,6 +356,205 @@ fn long_os_path(parts: &[&[u8]]) -> OSPath {
     let mut path = OSPath::from_parts(parts);
     path.make_long_path();
     path
+}
+
+/// Such as `exFAT`. Set on Windows by the first link that fails because it has none.
+pub(crate) static FILE_SYSTEM_WITHOUT_LINKS: std::sync::OnceLock<String> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn copies_instead_of_linking() -> bool {
+    cfg!(windows) && FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
+}
+
+/// Creates and removes a link in `directory`. A network file system can have links without saying so.
+#[cfg(windows)]
+pub(crate) fn probe_link(directory: &[u8]) -> sys::Maybe<()> {
+    let mut probe = path::Path::from(directory);
+    probe.push_fmt(format_args!(".bun-link-{:x}", bun_core::fast_random()));
+    let target = path::Path::from_parts(&[directory, b"node_modules"]);
+    sys::symlink_or_junction(&probe, &target, None)?;
+    let _ = sys::rmdir(&probe);
+    Ok(())
+}
+
+/// Called when creating a link in `directory` failed with `errno`. If its file system has no links,
+/// this returns true and the rest of the install copies instead.
+#[cfg(windows)]
+#[cold]
+fn switch_to_copying(directory: &[u8], errno: sys::E) -> bool {
+    let Some(name) = sys::windows::file_system_without_links(&path::Path::from(directory)) else {
+        return false;
+    };
+    // These two come before the file system is asked for a link.
+    if matches!(errno, sys::E::EPERM | sys::E::EEXIST) && probe_link(directory).is_ok() {
+        return false;
+    }
+    let _ = FILE_SYSTEM_WITHOUT_LINKS.set(name);
+    true
+}
+
+/// Whether a package that is copied instead of linked keeps its own `node_modules`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnNodeModules {
+    Copy,
+    Skip,
+}
+
+/// In the folder of a package that is copied instead of linked. Empty until the copy is complete,
+/// and then it contains the path that it was copied from.
+const COPY_MARKER: &[u8] = b".bun-copy";
+
+pub(crate) fn is_copy(folder: &[u8]) -> bool {
+    cfg!(windows)
+        && crate::isolated_install::installer::is_link(&path::Path::from(folder)) == Some(false)
+        && path::Path::from_parts(&[folder, COPY_MARKER])
+            .check_len()
+            .is_ok_and(|marker| sys::exists_z(&marker))
+}
+
+/// Like `is_copy`, for a `folder` in `dir` that is known not to be a link.
+pub(crate) fn is_copy_at(dir: &Dir, folder: &[u8]) -> bool {
+    cfg!(windows) && sys::exists_at(dir.fd(), &path::Path::from_parts(&[folder, COPY_MARKER]))
+}
+
+/// Only for comparing, never for use as a path: a package from a registry can contain a marker too.
+fn read_copy_marker(folder: &[u8]) -> Option<Vec<u8>> {
+    if !is_copy(folder) {
+        return None;
+    }
+    let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
+    sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
+        .and_then(|marker| marker.read_to_end())
+        .ok()
+}
+
+pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {
+    read_copy_marker(folder).is_some_and(|copied_from| copied_from.eq_ignore_ascii_case(src))
+}
+
+/// `folder` is a copy of `src`, and contains the copies of what `src` links to. This removes the ones
+/// that it also has further up, and ends cycles, which each install would nest one level deeper.
+pub(crate) fn trim_nested_copies(folder: &[u8], src: &[u8]) {
+    fn list(dir: &[u8]) -> Vec<Vec<u8>> {
+        let mut names = Vec::new();
+        if let Ok(opened) = Dir::open(dir) {
+            let mut iter = sys::iterate_dir(opened.fd());
+            while let Ok(Some(entry)) = iter.next() {
+                names.push(entry.name.slice_u8().to_vec());
+            }
+        }
+        names
+    }
+    fn trim_package(
+        folder: &[u8],
+        node_modules: &[u8],
+        alias: &[u8],
+        enclosing: &mut Vec<Vec<u8>>,
+    ) {
+        let package = path::Path::from_parts(&[node_modules, alias]);
+        let Some(copied_from) = read_copy_marker(&package) else {
+            return;
+        };
+        let further_up = (path::ancestors(node_modules).skip(2))
+            .take_while(|ancestor| path::strip_prefix(ancestor, folder).is_some())
+            .map(|ancestor| path::Path::from_parts(&[ancestor, b"node_modules", alias]))
+            .find(|candidate| sys::exists_z(candidate));
+        let nested = path::Path::from_parts(&[node_modules, alias, b"node_modules"]);
+        if further_up.is_some_and(|other| is_copy_of(&other, &copied_from)) {
+            if let Ok(dir) = Dir::open(node_modules) {
+                let _ = dir.delete_tree(alias);
+                crate::prune::prune_bins(&dir);
+            }
+        } else if (enclosing.iter()).any(|outer| outer.eq_ignore_ascii_case(&copied_from)) {
+            let _ = Dir::cwd().delete_tree(&nested);
+        } else {
+            enclosing.push(copied_from);
+            trim(folder, &nested, enclosing);
+            enclosing.pop();
+        }
+    }
+    fn trim(folder: &[u8], node_modules: &[u8], enclosing: &mut Vec<Vec<u8>>) {
+        for name in list(node_modules) {
+            if !strings::starts_with_char(&name, b'@') {
+                trim_package(folder, node_modules, &name, enclosing);
+                continue;
+            }
+            for scoped in list(&path::Path::from_parts(&[node_modules, &name])) {
+                let alias = [name.as_slice(), b"/", &scoped].concat();
+                trim_package(folder, node_modules, &alias, enclosing);
+            }
+        }
+    }
+    let project = bun_fs::FileSystem::get().top_level_dir();
+    trim(
+        folder,
+        &path::Path::from_parts(&[folder, b"node_modules"]),
+        &mut vec![project.to_vec(), src.to_vec()],
+    );
+}
+
+/// If this fails, the next install takes the copy for a new package and runs its scripts again.
+pub(crate) fn mark_as_copy(dir: &Dir, folder: &[u8], src: &[u8]) {
+    let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
+    let flags = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
+    let _ =
+        sys::File::openat(dir.fd(), &marker, flags, 0o644).and_then(|marker| marker.write_all(src));
+}
+
+/// Empties `folder` and marks it, so that the next install recognizes a copy that was interrupted.
+pub(crate) fn begin_copy(dir: &Dir, folder: &[u8]) {
+    let _ = dir.delete_tree(folder);
+    let _ = dir.make_path(folder);
+    mark_as_copy(dir, folder, b"");
+}
+
+/// Copies the folder at the absolute path `src` to `dest_name` in `dest`, whose path is
+/// `dest_path`.
+pub(crate) fn copy_instead_of_linking(
+    src: &[u8],
+    dest: &Dir,
+    #[cfg_attr(not(windows), expect(unused_variables))] dest_path: &[u8],
+    dest_name: &ZStr,
+    own_node_modules: OwnNodeModules,
+) -> InstallResult {
+    let contains_dest = || -> sys::Result<bool> {
+        let mut src_buf = bun_paths::path_buffer_pool::get();
+        let mut dest_buf = bun_paths::path_buffer_pool::get();
+        let real_src = sys::get_fd_path(Dir::open(src)?.fd(), &mut src_buf)?;
+        let real_dest = sys::get_fd_path(dest.fd(), &mut dest_buf)?;
+        Ok(path::strip_prefix(&*real_dest, &*real_src).is_some())
+    };
+    let mut skip_dirs: Vec<&OSPathSlice> = vec![bun_paths::os_path_literal!(".git")];
+    // If it is copied too, a copy inside `src` would contain itself.
+    if own_node_modules == OwnNodeModules::Skip || contains_dest().unwrap_or(true) {
+        skip_dirs.push(bun_paths::os_path_literal!("node_modules"));
+    }
+    PackageFiles {
+        cache_dir: Fd::cwd(),
+        cache_dir_path: b"",
+        cache_dir_subpath: &path::Path::from(src),
+        #[cfg(windows)]
+        destination_dir_path: dest_path,
+        destination_dir_subpath: dest_name,
+    }
+    .install_with_copyfile(dest, &skip_dirs)
+    .report()
+}
+
+/// Like `copy_instead_of_linking`, but nothing that is at `dest_name` is mixed with the new files.
+fn replace_with_copy(
+    src: &[u8],
+    dest: &Dir,
+    dest_path: &[u8],
+    dest_name: &ZStr,
+    own_node_modules: OwnNodeModules,
+) -> InstallResult {
+    begin_copy(dest, dest_name.as_bytes());
+    let result = copy_instead_of_linking(src, dest, dest_path, dest_name, own_node_modules);
+    if matches!(result, InstallResult::Success) {
+        mark_as_copy(dest, dest_name.as_bytes(), src);
+    }
+    result
 }
 
 /// Open a directory handle relative to `dir`.
@@ -1033,7 +1234,14 @@ impl<'a> PackageInstall<'a> {
                 &|tag| tarball_tag_matches(tag, integrity, skips_verify),
                 root_node_modules_dir,
             ),
-            resolution::Tag::Root => self.verify_directory_exists(root_node_modules_dir),
+            resolution::Tag::Root | resolution::Tag::Symlink | resolution::Tag::Workspace
+                if copies_instead_of_linking() =>
+            {
+                false
+            }
+            resolution::Tag::Root => {
+                self.verify_directory_exists(root_node_modules_dir) && !self.destination_is_copy()
+            }
             resolution::Tag::Symlink | resolution::Tag::Workspace => {
                 self.verify_link(root_node_modules_dir)
             }
@@ -1046,6 +1254,7 @@ impl<'a> PackageInstall<'a> {
                 } else {
                     // Inside an installed package, and replaced together with it.
                     self.verify_directory_exists(root_node_modules_dir)
+                        && !self.destination_is_interrupted_copy()
                 }
             }
             _ => self.verify_package_json_name_and_version(root_node_modules_dir),
@@ -1072,6 +1281,23 @@ impl<'a> PackageInstall<'a> {
         };
         sys::fstatat(self.cache_dir, self.cache_dir_subpath)
             .is_ok_and(|target| target.st_ino == linked.st_ino && target.st_dev == linked.st_dev)
+            // Every inode is 0 on a file system that has no file IDs.
+            && (linked.st_ino != 0 || !self.destination_is_copy())
+    }
+
+    fn destination_path(&self) -> path::Path {
+        path::Path::from_parts(&[
+            &self.node_modules.path,
+            self.destination_dir_subpath.as_bytes(),
+        ])
+    }
+
+    fn destination_is_copy(&self) -> bool {
+        cfg!(windows) && is_copy(&self.destination_path())
+    }
+
+    fn destination_is_interrupted_copy(&self) -> bool {
+        cfg!(windows) && is_copy_of(&self.destination_path(), b"")
     }
 
     /// A folder's contents can change while its lockfile entry stays the same, so this compares the
@@ -1509,7 +1735,10 @@ impl PackageFiles<'_> {
             if let Err(windows::Win32Error::FILE_EXISTS | windows::Win32Error::ALREADY_EXISTS) =
                 result
             {
-                let _ = sys::unlink_w(dest);
+                if sys::unlink_w(dest).is_err() {
+                    // It also deletes a read-only file.
+                    let _ = sys::unlink(&path::Path::from(&dest[..]));
+                }
                 result = windows::CopyFileW(src, dest, true);
             }
             result.map_err(|err| copy_failed(err.to_e().into(), entry_path, &mut failed_file))
@@ -1671,6 +1900,32 @@ impl PackageFiles<'_> {
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
+        // EPERM: without the privilege to create symlinks, the file system is never asked.
+        #[cfg(windows)]
+        let link_errno = match result {
+            Err(crate::Error::Sys(bun_errno::SystemErrno::EPERM)) => Some(sys::E::EPERM),
+            Err(crate::Error::Sys(
+                bun_errno::SystemErrno::EISDIR | bun_errno::SystemErrno::ENOTSUP,
+            )) => Some(sys::E::ENOTSUP),
+            _ => None,
+        };
+        // Where only junctions work, this is the only package that is copied.
+        #[cfg(windows)]
+        if link_errno.is_some_and(|errno| {
+            let directory: &[u8] = self.destination_dir_path;
+            switch_to_copying(directory, errno)
+                || sys::windows::file_system_without_links(&path::Path::from(directory)).is_some()
+        }) {
+            drop(state);
+            return Ok(replace_with_copy(
+                &self.source_path(),
+                dest_dir,
+                self.destination_dir_path,
+                self.destination_dir_subpath,
+                OwnNodeModules::Skip,
+            ));
+        }
+
         Ok(match result {
             Ok(()) => InstallResult::Success,
             Err(err) => InstallResult::fail(err, Step::CopyingFiles),
@@ -1748,6 +2003,7 @@ impl<'a> PackageInstall<'a> {
         &mut self,
         skip_delete: bool,
         destination_dir: &Dir,
+        own_node_modules: OwnNodeModules,
         total_tasks: &Cell<u32>,
     ) -> InstallResult {
         // If this fails, we don't care.
@@ -1755,10 +2011,15 @@ impl<'a> PackageInstall<'a> {
         if !skip_delete && self.destination_dir_subpath.as_bytes() != b"." {
             self.uninstall_before_install(destination_dir, total_tasks);
         }
-        self.link_into(destination_dir)
+        self.link_into(destination_dir, own_node_modules)
     }
 
-    fn link_into(&mut self, destination_dir: &Dir) -> InstallResult {
+    /// `own_node_modules` matters if the folder is copied, because it cannot be linked.
+    fn link_into(
+        &mut self,
+        destination_dir: &Dir,
+        own_node_modules: OwnNodeModules,
+    ) -> InstallResult {
         let dest_path = self.destination_dir_subpath;
         // `None` when there is no directory component.
         let subdir = path::dirname(dest_path.as_bytes());
@@ -1807,6 +2068,18 @@ impl<'a> PackageInstall<'a> {
                 }
             }
         };
+        let copy = |src: &[u8]| {
+            replace_with_copy(
+                src,
+                destination_dir,
+                &self.node_modules.path,
+                self.destination_dir_subpath,
+                own_node_modules,
+            )
+        };
+        if copies_instead_of_linking() {
+            return copy(to_path);
+        }
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
         {
@@ -1830,6 +2103,16 @@ impl<'a> PackageInstall<'a> {
                             Err(e) => err = e,
                             Ok(_) => break 'brk,
                         }
+                    }
+
+                    // EISDIR: the volume's `ERROR_INVALID_FUNCTION`. EINVAL: a junction to a share.
+                    // EEXIST: an earlier copy is in use, so it could not be moved aside.
+                    if matches!(
+                        err.get_errno(),
+                        sys::E::EISDIR | sys::E::ENOTSUP | sys::E::EINVAL | sys::E::EEXIST
+                    ) && switch_to_copying(&self.node_modules.path, err.get_errno())
+                    {
+                        return copy(target_z.as_bytes());
                     }
 
                     return InstallResult::fail(
@@ -1994,7 +2277,7 @@ impl<'a> PackageInstall<'a> {
                 destination_dir_subpath: &dest,
                 ..*self
             }
-            .link_into(destination_dir);
+            .link_into(destination_dir, OwnNodeModules::Copy);
         }
     }
 }

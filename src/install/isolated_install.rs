@@ -1662,6 +1662,35 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
     }
 }
 
+/// Switches to the hoisted linker and returns true if the project's file system has no links. This
+/// can't wait for a link to fail, because by then the existing `node_modules` has been moved aside.
+#[cfg(windows)]
+pub(crate) fn fall_back_to_hoisted(manager: &mut PackageManager) -> bool {
+    use bun_install_types::NodeLinker::NodeLinker;
+
+    if !manager.options.do_.install_packages() {
+        return false;
+    }
+    let top_level_dir = Path::from_top_level_dir();
+    let Some(file_system) = sys::windows::file_system_without_links(&top_level_dir) else {
+        return false;
+    };
+    // The volume reports `ERROR_INVALID_FUNCTION`, which maps to `EISDIR`.
+    if !crate::package_install::probe_link(&top_level_dir)
+        .is_err_and(|err| matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP))
+    {
+        return false;
+    }
+    if manager.options.log_level.is_verbose() {
+        bun_core::warn!(
+            "the isolated linker needs symlinks or junctions, which this file system ({}) does not support. Using the hoisted linker.",
+            bun_fmt::escape_control_chars(file_system.as_bytes()),
+        );
+    }
+    manager.options.node_linker = NodeLinker::Hoisted;
+    true
+}
+
 /// Runs on main thread
 pub(crate) fn install_isolated_packages(
     manager: &mut PackageManager,

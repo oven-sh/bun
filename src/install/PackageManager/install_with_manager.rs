@@ -871,6 +871,8 @@ pub fn install_with_manager(
             config_version,
             !load_result.migrated_from_npm() && manager.lockfile.workspace_paths.len() > 0,
         );
+    #[cfg(windows)]
+    let isolated = isolated && !crate::isolated_install::fall_back_to_hoisted(manager);
     let mut removes_collapsed_copies = false;
     let mut install_summary: PackageInstallSummary = 'install_summary: {
         if !manager.options.do_.install_packages() {
@@ -1023,6 +1025,9 @@ pub fn install_with_manager(
             core::mem::take(&mut install_summary.places),
         );
     }
+    if !install_summary.copied_folders.is_empty() {
+        install_summary.fail += crate::package_installer::prune_workspace_copies(&manager.lockfile);
+    }
     if manager.options.global && manager.options.do_.install_packages() {
         crate::bin_real::link_free_global_bins(&manager.lockfile, manager.options.bin_path);
     }
@@ -1036,7 +1041,12 @@ pub fn install_with_manager(
     }
 
     if runs_root_scripts {
+        let has_root_scripts = manager.root_lifecycle_scripts.is_some();
         run_root_lifecycle_scripts(manager, log_level)?;
+        if has_root_scripts {
+            install_summary.fail +=
+                crate::package_installer::copy_folders_again(&install_summary.copied_folders);
+        }
     }
 
     if log_level != Options::LogLevel::Silent {

@@ -2070,8 +2070,8 @@ pub mod env;
 pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
-    guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
-    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    file_system_without_links, guess_handle, is_delete_pending, is_device_path, is_disk_file,
+    is_same_object, mkdtemp, open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;

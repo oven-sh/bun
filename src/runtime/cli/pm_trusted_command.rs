@@ -66,6 +66,11 @@ struct Blocked {
     /// Other projects share the directory, so nothing runs there until an install moves the
     /// package.
     in_global_store: bool,
+    /// Where the file system has no links: the source of each copy of the package, and the
+    /// `node_modules` that the copy is in.
+    copies: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its scripts would run in a copy that the next install replaces.
+    original_unknown: bool,
     action: Action,
 }
 
@@ -116,6 +121,7 @@ impl Blocked {
         if linker == NodeLinker::Isolated && bun_sys::exists_z(&store) {
             return Self::find_in_store(pm);
         }
+        bun_install::package_installer::prepare_link_package_sources(pm);
         // The tree saved in the lockfile also has the dependencies that packages bundle, and no
         // install runs the scripts of those. The install tree leaves them out.
         bun_install::prune::with_install_tree(pm, Self::find_in_tree)?
@@ -151,6 +157,8 @@ impl Blocked {
                 scripts_list,
                 in_global_store: !is_link
                     && bun_sys::readlink(&entry_dir, &mut link_buf[..]).is_ok(),
+                copies: Vec::new(),
+                original_unknown: false,
                 action: Action::Skip,
             });
         }
@@ -163,12 +171,15 @@ impl Blocked {
         let resolutions = lockfile.buffers.resolutions.as_slice();
 
         let mut blocked: Vec<Blocked> = Vec::new();
-        let mut top_level_dir = Path::from_top_level_dir();
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
         while let Some(node_modules) = tree_iterator.next(None) {
-            let mut path = top_level_dir.push_scoped(node_modules.relative_path);
+            let mut path = bun_install::package_installer::tree_path(
+                lockfile,
+                node_modules.tree_id,
+                node_modules.relative_path,
+            );
             if !bun_sys::exists_z(&path) {
                 continue;
             }
@@ -181,8 +192,33 @@ impl Blocked {
                     continue;
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id as usize].name;
+                let node_modules_path = path.to_vec();
                 let folder = path.push_scoped(alias.slice(buf));
-                if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)? {
+                // Its scripts run in the original, as in an install.
+                let copied_from =
+                    bun_install::package_installer::link_package_source(pm, package_id, &folder);
+                let scripts_folder: &[u8] = match &copied_from {
+                    Some(src) => src,
+                    None => &folder,
+                };
+                if let Some(scripts_list) =
+                    Self::scripts_at(pm, dep_id, package_id, scripts_folder)?
+                {
+                    let mut copies = Vec::new();
+                    if let Some(src) = &copied_from {
+                        copies.push((src.to_vec(), node_modules_path));
+                    }
+                    if bun_install::package_installer::path_in_folder_copied_earlier(
+                        lockfile,
+                        node_modules.tree_id,
+                        node_modules.relative_path,
+                    )
+                    .is_some()
+                    {
+                        let mut in_workspace_copy = Path::from_top_level_dir();
+                        in_workspace_copy.push(node_modules.relative_path.as_bytes());
+                        copies.push((folder.to_vec(), in_workspace_copy.to_vec()));
+                    }
                     blocked.push(Blocked {
                         dep_id,
                         package_id,
@@ -190,6 +226,10 @@ impl Blocked {
                         depth: node_modules.depth,
                         scripts_list,
                         in_global_store: false,
+                        copies,
+                        original_unknown: bun_install::package_installer::is_original_unknown(
+                            pm, package_id, &folder,
+                        ),
                         action: Action::Skip,
                     });
                 }
@@ -487,6 +527,11 @@ impl TrustCommand {
             return Ok(());
         }
 
+        if (blocked.iter()).any(|info| info.action == Action::Run && info.original_unknown) {
+            // Exits with the reason why the directory cannot be opened.
+            let _ = bun_install::package_manager_real::directories::global_link_dir(pm);
+        }
+
         Blocked::find_bin_conflicts(pm, &mut blocked)?;
 
         // Opened before any script runs: a script whose trust cannot be recorded must not run.
@@ -556,6 +601,15 @@ impl TrustCommand {
 
             while pm.pending_lifecycle_script_tasks.load(Ordering::Relaxed) > 0 {
                 pm.sleep();
+            }
+        }
+
+        let mut failed_to_copy = false;
+        for info in blocked.iter().filter(|info| info.action == Action::Run) {
+            let (alias, _) = info.names(&pm.lockfile);
+            for (src, node_modules) in &info.copies {
+                failed_to_copy |=
+                    !bun_install::package_installer::copy_package_again(src, node_modules, alias);
             }
         }
 
@@ -703,6 +757,11 @@ impl TrustCommand {
         }
         Self::print_aliased_args(&aliased_args);
 
+        if failed_to_copy {
+            bun_core::note!("run \"bun install\" to copy it again");
+            Output::flush();
+            Global::exit(1);
+        }
         Ok(())
     }
 }

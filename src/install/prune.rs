@@ -380,6 +380,9 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
     let failed = execute(&plan, quiet);
     let lost_bins = housekeeping(&plan, layout, manager);
     hand_over_names(&plan, &lost_bins, layout, manager);
+    // On exFAT, a deleted `@scope` folder stays until the plan closes it.
+    drop(plan);
+    let stale_copies = crate::package_installer::prune_workspace_copies(&manager.lockfile);
 
     if !quiet {
         Output::flush();
@@ -395,7 +398,7 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
         );
         print_elapsed();
     }
-    if failed > 0 {
+    if failed > 0 || stale_copies > 0 {
         Global::exit(1);
     }
     Ok(())
@@ -1102,7 +1105,10 @@ impl<'a> HoistedTree<'a> {
         }
         match res.tag {
             ResolutionTag::Symlink | ResolutionTag::Workspace => {
-                return if kind == EntryKind::SymLink {
+                return if kind == EntryKind::SymLink
+                    || (kind == EntryKind::Directory
+                        && crate::package_install::is_copy_at(&folder, alias))
+                {
                     Installed::Matches
                 } else {
                     Installed::Mismatch
@@ -1406,6 +1412,30 @@ pub(crate) fn remove_collapsed_copies(manager: &mut PackageManager, before: &Loc
     };
     plan_and_remove_collapsed_copies(manager, before);
     restore_tree(&mut manager.lockfile, saved);
+}
+
+/// Removes the packages and bins in the subfolder `folder` of `copy` that `original` no longer has.
+pub(crate) fn prune_copy(original: &Dir, copy: &Dir, folder: &[u8]) -> sys::Maybe<()> {
+    fn open_both(original: &Dir, copy: &Dir, name: &[u8]) -> Option<(Dir, Dir)> {
+        open_real_subdir(original, name).zip(open_real_subdir(copy, name))
+    }
+    let Some((original, copy)) = open_both(original, copy, folder) else {
+        return Ok(());
+    };
+    for (name, _) in read_entries(&copy) {
+        let name: &[u8] = &name;
+        if is_dangling(&original, name) {
+            copy.delete_tree(name)?;
+        } else if name.starts_with(b"@") {
+            prune_copy(&original, &copy, name)?;
+        } else if let Some((original, copy)) = open_both(&original, &copy, name) {
+            prune_copy(&original, &copy, b"node_modules")?;
+        }
+    }
+    if folder == b"node_modules" {
+        prune_bins(&copy);
+    }
+    Ok(())
 }
 
 fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile) {

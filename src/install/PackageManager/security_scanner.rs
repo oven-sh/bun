@@ -103,6 +103,8 @@ fn do_partial_install_of_security_scanner(
         manager.lockfile.workspace_paths.len() > 0,
     );
     let isolated = linker == bun_install_types::NodeLinker::NodeLinker::Isolated;
+    #[cfg(windows)]
+    let isolated = isolated && !IsolatedInstall::fall_back_to_hoisted(manager);
     let mut summary = if isolated {
         IsolatedInstall::install_isolated_packages(
             manager,

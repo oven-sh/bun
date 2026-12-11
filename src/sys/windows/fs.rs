@@ -784,6 +784,24 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     map_path_error(result, Tag::statfs, path)
 }
 
+/// The name of the file system that `directory` is on, such as `exFAT`, if it has no reparse points
+/// and so neither symlinks nor junctions. `None` if it has them or cannot say.
+pub fn file_system_without_links(directory: &ZStr) -> Option<String> {
+    let nt_path = resolve_nt_path(directory).ok()?;
+    let options = w::FILE_DIRECTORY_FILE
+        | w::FILE_SYNCHRONOUS_IO_NONALERT
+        | w::FILE_OPEN_FOR_FREE_SPACE_QUERY;
+    let directory = open_existing(nt_path.root_and_name(), w::SYNCHRONIZE, options).ok()?;
+    let info: w::FILE_FS_ATTRIBUTE_INFORMATION =
+        nt::query_volume_info(directory.as_raw_handle()).ok()?;
+    if info.FileSystemAttributes & w::FILE_SUPPORTS_REPARSE_POINTS != 0 {
+        return None;
+    }
+    let name = &info.FileSystemName;
+    let len = (info.FileSystemNameLength as usize / size_of::<u16>()).min(name.len());
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
 // ── directories / links ─────────────────────────────────────────────────────
 
 pub fn mkdir(path: &ZStr, _mode: Mode) -> Maybe<()> {

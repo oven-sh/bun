@@ -1,4 +1,5 @@
 use bun_paths::Path;
+use bun_sys::FdExt as _;
 
 use crate::isolated_install::installer::{is_link, remove_link};
 use crate::lockfile::Lockfile;
@@ -32,7 +33,8 @@ pub(crate) fn remove_stale_workspace_links(previous: &Lockfile, current: &Lockfi
     }
 }
 
-/// `readlink` only succeeds for a symlink or a junction, so a real directory or file is left alone.
+/// `readlink` only succeeds for a symlink or a junction, so a real directory or file is left alone,
+/// unless it's a copy that was made because the file system has no links.
 fn remove_link_in(package_dir: &[u8], name: &[u8]) {
     let mut path = Path::from_top_level_dir();
     path.push(package_dir);
@@ -46,5 +48,7 @@ fn remove_link_in(package_dir: &[u8], name: &[u8]) {
     let mut link_target = bun_paths::path_buffer_pool::get();
     if bun_sys::readlink(&path, &mut link_target).is_ok() {
         let _ = remove_link(&path);
+    } else if crate::package_install::is_copy(&path) {
+        let _ = bun_sys::Fd::cwd().delete_tree(&path);
     }
 }

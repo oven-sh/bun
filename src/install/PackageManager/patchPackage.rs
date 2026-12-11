@@ -1768,7 +1768,17 @@ fn pkg_info_for_name_and_version(
             Global::crash();
         };
         if let Some(&id) = (pairs.iter()).find(|id| node_modules.dependencies.contains(&id.0)) {
-            break (id, node_modules.relative_path.as_bytes().to_vec());
+            let copied = crate::package_installer::path_in_folder_copied_earlier(
+                lockfile,
+                node_modules.tree_id,
+                node_modules.relative_path,
+            );
+            // The caller expects a relative path, which one outside the project does not have.
+            let top_level_dir = FileSystem::get().top_level_dir();
+            let relative = (copied.as_ref())
+                .and_then(|path| bun_paths::strip_prefix(path, top_level_dir))
+                .unwrap_or(node_modules.relative_path);
+            break (id, relative.to_vec());
         }
     };
 

@@ -279,10 +279,22 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder
             .set_frequency(split.taken, BlockFrequency::Unlikely);
         self.builder.switch_to(split.taken);
+        let reads_holder_second = base.is_none();
         let (base, property) = match base {
             Some(base) => (base, self.lower_member_key(key)),
             None => lower_member_operands(self, access, None),
         };
+        if reads_holder_second && member.name.is_none() && self.file.inputs.options.uses_threads {
+            // Another thread may have stored both in between, and then the holder has no `default`.
+            let answer = self.builder.get_module_variable(variable);
+            let again = self.split_on_type(answer, TypeTable::ABSENT);
+            self.builder.switch_to(again.not_taken);
+            for result in [result, result_on_answer] {
+                self.builder.write_variable(result, again.not_taken_value);
+            }
+            self.jump(join);
+            self.builder.switch_to(again.taken);
+        }
         let written = emit_member_read(self, access, base, property);
         self.builder.write_variable(result, written);
         let nothing = self.builder.absent();

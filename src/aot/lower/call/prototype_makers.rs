@@ -290,7 +290,7 @@ impl FileLowering<'_, '_, '_, '_> {
         Some(parent)
     }
 
-    fn is_evaluated_once(&self, scope: ScopeId) -> bool {
+    pub(in crate::lower) fn is_evaluated_once(&self, scope: ScopeId) -> bool {
         let (hir, bound) = (self.hir, self.bound);
         let mut unit = bound.code_unit(scope);
         loop {

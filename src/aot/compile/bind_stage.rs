@@ -1666,6 +1666,7 @@ impl Build<'_> {
         let mut known_helpers = KnownHelpers::compute_below_added_names(
             view.files(),
             &contents.names_added_to_builtins,
+            self.uses_js_threads(),
             &in_parallel,
         );
         known_helpers.keep_private_states_in_collections(&contents.replaced_builtins);

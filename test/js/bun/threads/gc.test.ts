@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "gc-fixture.ts");
@@ -42,7 +42,8 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   test.concurrent.each(cases)("%s", async name => {
-    expect(await run(executable, name)).toEqual(ok);
+    // With ASAN a compiled program keeps dead cells poisoned until the next collection.
+    expect(await run(executable, name, ...(isASAN ? ["keeps dead cells"] : []))).toEqual(ok);
   });
 });
 

@@ -45,7 +45,8 @@ describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s"
 });
 
 describe.concurrent("out of memory", () => {
-  const smallCage = { BUN_JSC_markedBlockCageSizeInMB: "64" };
+  // With ASAN every other cell is a red zone.
+  const smallCage = { BUN_JSC_markedBlockCageSizeInMB: isASAN ? "128" : "64" };
 
   test("each thread that fills the cage gets an error, and the room comes back", async () => {
     expect(await run([executable, "all fill the cage"], smallCage)).toEqual(

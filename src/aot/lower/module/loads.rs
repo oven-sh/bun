@@ -832,6 +832,55 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(loaded)
     }
 
+    fn find_set_that_keeps_require(
+        &self,
+        call: ExprId,
+        own_require: Option<OwnRequire>,
+    ) -> Option<VariableKey> {
+        let modules = self.file.inputs.modules;
+        let is_checked_by_identity = modules.is_closed_world() && self.may_maker_be_replaced(call);
+        match own_require {
+            Some(OwnRequire::Made)
+                if is_checked_by_identity
+                    || modules.is_require_made_by_file_imported(self.file.file) =>
+            {
+                Some(VariableKey::RequiresMadeForOwnFile(self.file.file))
+            }
+            Some(OwnRequire::MadeForPath(_)) if is_checked_by_identity => {
+                Some(VariableKey::RequiresMadeForPaths(self.file.file))
+            }
+            _ => None,
+        }
+    }
+
+    /// Threads that made a set at its first use would replace each other's.
+    pub(in crate::lower) fn create_sets_of_requires_for_threads(&mut self) {
+        let (file, hir, bound) = (self.file.file, self.file.hir, self.file.bound);
+        let decisions = self.file.decisions();
+        let mut sets: SmallVec<[VariableKey; 3]> = SmallVec::new();
+        for call in (0..hir.exprs.len() as u32).map(ExprId) {
+            let ExprKind::Call(id) = hir[call].kind else {
+                continue;
+            };
+            if decisions.is_dead_expr(call) || !is_call_of_create_require(hir, bound, call) {
+                continue;
+            }
+            let own_require = find_own_require(hir, bound, Some(decisions), call);
+            let kept = self.find_set_that_keeps_require(call, own_require);
+            let chosen = find_chosen_require_base(hir, bound, call)
+                .map(|_| VariableKey::RequiresMadeForOwnFile(file));
+            let noted = self
+                .find_question_on_base(call, hir[id].args, own_require)
+                .map(|_| VariableKey::RequiresMadeForOtherFolders(file));
+            for set in [kept, chosen, noted].into_iter().flatten() {
+                if !sets.contains(&set) {
+                    sets.push(set);
+                    self.ensure_set_of_requires(set);
+                }
+            }
+        }
+    }
+
     fn try_lower_create_require(
         &mut self,
         call: ExprId,
@@ -843,20 +892,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let (written, arguments) = (hir[id].callee, hir[id].args);
         let own_require = find_own_require(hir, bound, Some(decisions), call);
         let is_behind_test = is_create_require_behind_get_builtin_module(hir, bound, written);
-        let modules = self.file.inputs.modules;
-        let is_checked_by_identity = modules.is_closed_world() && self.may_maker_be_replaced(call);
-        let kept = match own_require {
-            Some(OwnRequire::Made)
-                if is_checked_by_identity
-                    || modules.is_require_made_by_file_imported(self.file.file) =>
-            {
-                Some(VariableKey::RequiresMadeForOwnFile(self.file.file))
-            }
-            Some(OwnRequire::MadeForPath(_)) if is_checked_by_identity => {
-                Some(VariableKey::RequiresMadeForPaths(self.file.file))
-            }
-            _ => None,
-        };
+        let kept = self.find_set_that_keeps_require(call, own_require);
         let choice = find_chosen_require_base(hir, bound, call);
         let question = self.find_question_on_base(call, arguments, own_require);
         if !is_behind_test && kept.is_none() && choice.is_none() && question.is_none() {
@@ -1198,7 +1234,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.continue_in(done);
     }
 
-    pub(in crate::lower) fn add_to_set_of_requires(&mut self, set: VariableKey, made: ValueId) {
+    fn ensure_set_of_requires(&mut self, set: VariableKey) -> ValueId {
         let variable = self.file.ensure_variable(set);
         let held = self.builder.get_module_variable(variable);
         let requires = self.builder.create_variable(None);
@@ -1216,7 +1252,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(adding);
 
         self.continue_in(adding);
-        let requires = self.builder.read_variable(requires);
+        self.builder.read_variable(requires)
+    }
+
+    pub(in crate::lower) fn add_to_set_of_requires(&mut self, set: VariableKey, made: ValueId) {
+        let requires = self.ensure_set_of_requires(set);
         let add = self.emit_builtin_itself(BuiltinId::WeakSetPrototypeAdd);
         call::emit_call(self, add, Some(requires), &[made]);
     }

@@ -42,7 +42,7 @@ unsafe extern "C" {
 
 /// What a root and its threads have in common. Made when the root starts its first thread.
 pub struct Group {
-    root: NonNull<VirtualMachine>,
+    root: Root,
     root_handle: VmHandle,
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
@@ -57,14 +57,21 @@ pub struct Group {
     is_root_exiting: AtomicBool,
 }
 
+// The threads get it through C++, where nothing would check this.
+const _: () = {
+    const fn is_shareable<T: Send + Sync>() {}
+    is_shareable::<Group>();
+};
+
+struct Root(NonNull<VirtualMachine>);
+
 // SAFETY: only the VMs of the root and its threads hold it. The root owns it, so it can have no
 // `Ticket`. Instead the root's teardown waits until each thread has its own tickets back
 // (`shut_down_js_threads`), and joins the threads when it destroys its `JSC::VM`, which is before
-// `root` is freed. `root` is read only as `VirtualMachine::root_vm` says. The seed and the settings
-// are only copied, under their locks, and no VM of the group is destroyed while one runs script.
-unsafe impl Send for Group {}
+// the root is freed. It is read only as `VirtualMachine::root_vm` says.
+unsafe impl Send for Root {}
 // SAFETY: as above.
-unsafe impl Sync for Group {}
+unsafe impl Sync for Root {}
 
 struct Seed {
     transform_options: TransformOptions,
@@ -78,7 +85,7 @@ impl Group {
         let mut env_loader = bun_core::handle_oom(root.env_loader().clone_for_worker());
         env_loader.map.map.share();
         Self {
-            root: NonNull::from(root),
+            root: Root(NonNull::from(root)),
             root_handle: root.handle(),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
@@ -123,7 +130,7 @@ impl VirtualMachine {
     pub unsafe fn root_vm(&self) -> &VirtualMachine {
         match self.js_thread_group() {
             // SAFETY: the root is freed after its threads have ended.
-            Some(group) => unsafe { group.root.as_ref() },
+            Some(group) => unsafe { group.root.0.as_ref() },
             None => self,
         }
     }
@@ -134,7 +141,7 @@ impl VirtualMachine {
         (self.root_handle().try_ticket()).expect("threads end before the root waits for tickets")
     }
 
-    fn root_handle(&self) -> &VmHandle {
+    pub(super) fn root_handle(&self) -> &VmHandle {
         (self.js_thread_group()).map_or_else(|| self.handle_ref(), |group| &group.root_handle)
     }
 
@@ -348,7 +355,7 @@ impl Group {
     /// As `VirtualMachine::root_vm`.
     pub(crate) unsafe fn root(&self) -> &VirtualMachine {
         // SAFETY: the root is freed after its threads have ended.
-        unsafe { self.root.as_ref() }
+        unsafe { self.root.0.as_ref() }
     }
 }
 

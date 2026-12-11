@@ -6,7 +6,7 @@ use bun_io::heap::HeapNode as _;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) use bun_event_loop::EventLoopTimer::{
     Clock, EventLoopTimer, OwnedTimer, State as EventLoopTimerState, Tag as EventLoopTimerTag,
@@ -174,7 +174,7 @@ pub(crate) struct EventLoopDelayMonitor {
 
 struct EnabledInterval {
     /// Weak, so a histogram that is collected while enabled stops being sampled. It holds no JS value.
-    interval: std::rc::Weak<Interval>,
+    interval: std::sync::Weak<Interval>,
     next: Timespec,
 }
 
@@ -188,20 +188,20 @@ impl Default for EventLoopDelayMonitor {
 }
 
 impl EventLoopDelayMonitor {
-    pub(crate) fn enable(&self, interval: &Rc<Interval>) {
+    pub(crate) fn enable(&self, interval: &Arc<Interval>) {
         let now = Timespec::now(TimespecMockMode::ForceRealTime);
         // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
         unsafe { &mut *self.enabled.get() }.push(EnabledInterval {
-            interval: Rc::downgrade(interval),
+            interval: Arc::downgrade(interval),
             next: now.add_ms(i64::from(interval.resolution_ms)),
         });
         self.schedule();
     }
 
-    pub(crate) fn disable(&self, interval: &Rc<Interval>) {
+    pub(crate) fn disable(&self, interval: &Arc<Interval>) {
         // SAFETY: as `enable`.
         unsafe { &mut *self.enabled.get() }
-            .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Rc::as_ptr(interval)));
+            .retain(|enabled| !core::ptr::eq(enabled.interval.as_ptr(), Arc::as_ptr(interval)));
         self.schedule();
     }
 

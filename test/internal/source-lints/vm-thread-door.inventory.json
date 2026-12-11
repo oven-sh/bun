@@ -58,12 +58,25 @@
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
   },
+  "src/jsc/js_threads/loader.rs": {
+    "unsafe impl Send": [
+      "Options"
+    ]
+  },
   "src/jsc/js_threads/runner.rs": {
     "unsafe impl Send": [
-      "Group"
+      "Root"
     ],
     "unsafe impl Sync": [
-      "Group"
+      "Root"
+    ]
+  },
+  "src/jsc/js_threads/shared_cell.rs": {
+    "unsafe impl Send": [
+      "SharedCell"
+    ],
+    "unsafe impl Sync": [
+      "SharedCell"
     ]
   },
   "src/jsc/thread_isolated.rs": {
@@ -154,11 +167,6 @@
       "PipelineTask"
     ]
   },
-  "src/runtime/ipc_host.rs": {
-    "unsafe impl Send": [
-      "MessageOfThread"
-    ]
-  },
   "src/runtime/napi/napi_body.rs": {
     "VmBound<": [
       "TsfnJsSide"
@@ -188,11 +196,6 @@
     "unsafe impl Sync": [
       "CoreFoundation",
       "FSEventsLoop"
-    ]
-  },
-  "src/runtime/node/histogram.rs": {
-    "unsafe impl Sync": [
-      "Histogram"
     ]
   },
   "src/runtime/node/memory_pressure.rs": {

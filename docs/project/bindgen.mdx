@@ -827,7 +827,7 @@ class. With `"accept"` nothing is checked, and Rust gets `this: JsLocal<'a>` in 
 Before any of that, the Rust function that `standInForThis` names is asked for an instance to use instead:
 `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. It is how `addEventListener` works on the global object.
 
-`b.self` is the class itself as an argument, a result or a getter of its own members. It can also be `.optional` or
+`b.self` is the class itself as an argument, a result or a getter of its own members. It can also be `.withValue`, `.optional` or
 `.nullable`. A result that is an instance is a `JsWrapper`, a `JsLocal` or a `JSValue`. `b.instance(() => Class)` is for
 a body that needs the object and not only its struct. It names the class late, so two classes can name each other.
 

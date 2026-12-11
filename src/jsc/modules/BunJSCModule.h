@@ -10,8 +10,7 @@
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "JavaScriptCore/JSNativeStdFunction.h"
-#include "MessagePort.h"
-#include "SerializedScriptValue.h"
+#include "GeneratedStructuredClone.h"
 #include <JavaScriptCore/APICast.h>
 #include <JavaScriptCore/AggregateError.h>
 #include <JavaScriptCore/BytecodeIndex.h>
@@ -51,9 +50,7 @@
 #include "ZigSourceProvider.h"
 #include "StrongRootBlock.h"
 #include "BunClientData.h"
-#include "mimalloc.h"
-extern "C" char* mi_stats_get_json(size_t, char*);
-extern "C" char* mi_heap_dump_json(bool include_blocks, bool hash_addresses);
+#include "bun_malloc.h"
 
 #if OS(DARWIN)
 #if ASSERT_ENABLED
@@ -384,7 +381,7 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
     using MimallocString = std::unique_ptr<char, decltype([](char* string) { mi_free(string); })>;
     auto scope = DECLARE_THROW_SCOPE(vm);
     mi_collect(false);
-    if (MimallocString json { mi_stats_get_json(0, nullptr) }) {
+    if (MimallocString json { mi_stats_json() }) {
         JSValue parsed = JSONParse(globalObject, String::fromUTF8(json.get()));
         RETURN_IF_EXCEPTION(scope, {});
         object->putDirect(vm, Identifier::fromString(vm, "mimalloc"_s),
@@ -852,82 +849,6 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshotForDebugging,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSONParse(globalObject, WTF::move(jsonString))));
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionSerialize,
-    (JSGlobalObject * lexicalGlobalObject,
-        CallFrame* callFrame))
-{
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionSerialize);
-    auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-
-    JSValue value = callFrame->argument(0);
-    JSValue optionsObject = callFrame->argument(1);
-    bool asNodeBuffer = false;
-    if (optionsObject.isObject()) {
-        JSC::JSObject* options = optionsObject.getObject();
-        auto binaryTypeValue = options->getIfPropertyExists(globalObject, JSC::Identifier::fromString(vm, "binaryType"_s));
-        RETURN_IF_EXCEPTION(throwScope, {});
-        if (binaryTypeValue) {
-            if (!binaryTypeValue.isString()) {
-                throwTypeError(globalObject, throwScope, "binaryType must be a string"_s);
-                return {};
-            }
-
-            asNodeBuffer = binaryTypeValue.toWTFString(globalObject) == "nodebuffer"_s;
-            RETURN_IF_EXCEPTION(throwScope, {});
-        }
-    }
-
-    Vector<JSC::Strong<JSC::JSObject>> transferList;
-    Vector<RefPtr<MessagePort>> dummyPorts;
-    ExceptionOr<Ref<SerializedScriptValue>> serialized = SerializedScriptValue::create(*globalObject, value, WTF::move(transferList), dummyPorts, SerializationForStorage::Yes);
-    EXCEPTION_ASSERT(serialized.hasException() == !!throwScope.exception());
-    if (serialized.hasException()) {
-        WebCore::propagateException(*globalObject, throwScope, serialized.releaseException());
-        RELEASE_AND_RETURN(throwScope, {});
-    }
-
-    auto serializedValue = serialized.releaseReturnValue();
-    auto arrayBuffer = serializedValue->toArrayBuffer();
-
-    if (asNodeBuffer) {
-        size_t byteLength = arrayBuffer->byteLength();
-        auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-        JSC::JSUint8Array* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(arrayBuffer), 0, byteLength);
-        RETURN_IF_EXCEPTION(throwScope, {});
-        return JSValue::encode(uint8Array);
-    }
-
-    if (arrayBuffer->isShared()) {
-        return JSValue::encode(JSArrayBuffer::create(vm, globalObject->arrayBufferStructureWithSharingMode<ArrayBufferSharingMode::Shared>(), WTF::move(arrayBuffer)));
-    }
-
-    return JSValue::encode(JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(), WTF::move(arrayBuffer)));
-}
-JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionDeserialize);
-    auto& vm = JSC::getVM(globalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSValue value = callFrame->argument(0);
-
-    JSValue result;
-
-    if (auto* jsArrayBuffer = dynamicDowncast<JSArrayBuffer>(value)) {
-        result = SerializedScriptValue::fromArrayBuffer(*globalObject, globalObject, jsArrayBuffer->impl(), 0, jsArrayBuffer->impl()->byteLength());
-    } else if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
-        auto arrayBuffer = view->possiblySharedImpl()->possiblySharedBuffer();
-        result = SerializedScriptValue::fromArrayBuffer(*globalObject, globalObject, arrayBuffer.get(), view->byteOffset(), view->byteLength());
-    } else {
-        throwTypeError(globalObject, throwScope, "First argument must be an ArrayBuffer"_s);
-        return {};
-    }
-
-    RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(result));
-}
-
 extern "C" JSC::EncodedJSValue ByteRangeMapping__findExecutedLines(
     JSC::JSGlobalObject*, const BunString* sourceURL, bool ignoreSourceMap);
 
@@ -935,6 +856,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
     (JSGlobalObject * globalObject,
         CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(CodeCoverage, functionCodeCoverageForFile);
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
@@ -1043,8 +965,8 @@ DEFINE_NATIVE_MODULE(BunJSC)
     putNativeFn(Identifier::fromString(vm, "profile"_s), functionRunProfiler);
     putNativeFn(Identifier::fromString(vm, "codeCoverageForFile"_s), functionCodeCoverageForFile);
     putNativeFn(Identifier::fromString(vm, "setTimeZone"_s), functionSetTimeZone);
-    putNativeFn(Identifier::fromString(vm, "serialize"_s), functionSerialize);
-    putNativeFn(Identifier::fromString(vm, "deserialize"_s), functionDeserialize);
+    putNativeFn(Identifier::fromString(vm, "serialize"_s), Bun::Bindgen::Generated::StructuredClone::jsSerialize);
+    putNativeFn(Identifier::fromString(vm, "deserialize"_s), Bun::Bindgen::Generated::StructuredClone::jsDeserialize);
     putNativeFn(Identifier::fromString(vm, "estimateShallowMemoryUsageOf"_s), functionEstimateDirectMemoryUsageOf);
     putNativeFn(Identifier::fromString(vm, "percentAvailableMemoryInUse"_s), functionPercentAvailableMemoryInUse);
 

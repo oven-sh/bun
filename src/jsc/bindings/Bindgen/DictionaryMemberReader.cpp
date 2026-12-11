@@ -38,10 +38,10 @@ JSValue DictionaryMemberReader::get(unsigned index)
     return getIfPropertyExistsPrototypePollutionMitigation(m_vm, m_globalObject, m_object, m_memberNames[index]);
 }
 
-JSValue DictionaryMemberReader::getAsWebIDL(unsigned index)
+JSValue DictionaryMemberReader::getAsWebIDL(const Identifier& name)
 {
     auto scope = DECLARE_THROW_SCOPE(m_vm);
-    JSValue value = m_object->get(m_globalObject, m_memberNames[index]);
+    JSValue value = m_object->get(m_globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
     return value;
 }

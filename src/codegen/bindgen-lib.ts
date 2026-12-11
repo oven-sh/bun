@@ -14,15 +14,19 @@ import {
   type DictionaryOptions,
   DictionaryType,
   DoubleType,
+  type EnumerationOptions,
   EnumerationType,
   type EnumerationValues,
   FunctionDefinition,
   type FunctionOptions,
+  InstanceType,
   integers,
   type MemberOptions,
   ModuleDefinition,
   NamespaceDefinition,
   type NamespaceOptions,
+  NativeClassDefinition,
+  type NativeClassOptions,
   NativePromiseContextType,
   PromisePtrType,
   RecordResultType,
@@ -42,7 +46,7 @@ export { null_ as null, undefined_ as undefined };
 /** Strict: only a boolean. `.loose` for `ToBoolean`. */
 export const bool = new BoolType();
 
-/** Strict: a number that is an integer in range. `.allowBigInt`, `.loose`, `.wrap`, `.enforceRange()`, `.validateInteger()`. As a result, `b.u64.asBigInt`. */
+/** Strict: a number that is an integer in range. `.allowBigInt`, `.loose`, `.wrap`, `.clamp`, `.enforceRange()`, `.validateInteger()`. As a result, `b.u64.asBigInt`. */
 export const { u8, u16, i32, u32, u64, usize } = integers;
 
 /** Strict: only a number. `.loose` for `ToNumber`, then `.allowBigInt`. As a result, `b.f64.asDate`. */
@@ -112,7 +116,8 @@ export const rest = (element: Type) => new RestType(element);
 // A named type is called what it is exported as: `export const Formatter = b.enumeration([..])`.
 
 /** An array in place of a value lists several spellings of it; the first is the one given back to JS. `{ RgbArray: "[rgb]" }` names the variants. */
-export const enumeration = (values: EnumerationValues) => new EnumerationType(values);
+export const enumeration = (values: EnumerationValues, options?: EnumerationOptions) =>
+  new EnumerationType(values, options);
 
 export const dictionary = (members: Record<string, Type | MemberOptions>, options?: DictionaryOptions) =>
   new DictionaryType(members, options);
@@ -123,8 +128,15 @@ export const union = (alternatives: Record<string, Type>) => new UnionType(alter
 /** A JS class whose state is the Rust struct at `options.rustPath`, stored inside the wrapper object. */
 const class_ = (options: ClassOptions) => new ClassType(options);
 
+/** An instance as the object itself, a `JsWrapper<'a, T>`: `b.instance(() => AbortSignal)`. */
+export const instance = (ofClass: () => ClassType) => new InstanceType(ofClass);
 /** The class being declared, in its own signatures: a `JsWrapper<'a, Self>`. */
 export { selfType as self } from "./bindgen-lib-internal.ts";
+
+/** A Rust struct in an `Rc` that C++ holds and calls. JavaScript never sees it. */
+export const native = (options: NativeClassOptions) => new NativeClassDefinition(options);
+/** For `b.native`: a `WebCore::EventLoopTask`, which a lambda converts to, as a `CppTask`. And a `JSC::JSGlobalObject*` that can be null. */
+export { cppTaskType as cppTask, globalObjectType as globalObject } from "./bindgen-lib-internal.ts";
 
 export const fn = (options: FunctionOptions) => new FunctionDefinition([options], options);
 

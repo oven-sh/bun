@@ -6,7 +6,7 @@ mod typed_files;
 use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::Expr;
-use bun_core::{Global, Output};
+use bun_core::{Global, Output, strings};
 use bun_options_types::context::ContextData;
 use bun_paths::{Path, without_trailing_sep};
 
@@ -22,11 +22,14 @@ const EXTERNAL_PACKAGE_FIELDS: [&[u8]; 3] = [
     b"optionalDependencies",
 ];
 
+const URL_SYNTAX: &[u8] = b"#?%*";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LibraryError {
     OutdirHoldsProject { outdir: Vec<u8> },
     EntryPointInsideOutdir { entry_point: Vec<u8> },
     BackslashInEntryPoint { entry_point: Vec<u8> },
+    UrlSyntaxInExport { path: Vec<u8> },
     UnparsablePackageJson { path: Vec<u8> },
     NoEntryPoint { directory: Vec<u8> },
 }
@@ -50,6 +53,11 @@ impl LibraryError {
                 entry_point,
                 b" has a backslash in its name, which is a separator in package.json",
             ]),
+            Self::UrlSyntaxInExport { path } => write(&[
+                b"could not add ",
+                bun_core::fmt::quote(path).to_string().as_bytes(),
+                b" to \"exports\" in package.json: #, ?, % and * have a special meaning there",
+            ]),
             Self::UnparsablePackageJson { path } => write(&[path, b" could not be parsed"]),
             Self::NoEntryPoint { directory } => write(&[
                 b"No entry point. There is no \"exports\", \"module\" or \"main\" in package.json that is a source file, and no index.ts, index.tsx, index.mts or index.js in ",
@@ -67,6 +75,9 @@ impl LibraryError {
             exit_without_entry_point("bun build", " --library", &message);
         }
         Output::err_generic("{}", (BStr::new(&message),));
+        if let Self::UrlSyntaxInExport { .. } = self {
+            bun_core::note!("Rename the entry point or its folder");
+        }
         Global::exit(1);
     }
 }
@@ -187,9 +198,8 @@ fn find_external_packages(
             entry_point: entry_point.to_vec(),
         });
     }
-    let has_backslash = |entry_point: &[u8]| {
-        bun_core::strings::contains_char(bun_paths::basename(entry_point), b'\\')
-    };
+    let has_backslash =
+        |entry_point: &[u8]| strings::contains_char(bun_paths::basename(entry_point), b'\\');
     if let Some(entry_point) = entry_points.iter().find(|it| has_backslash(it)) {
         return Err(LibraryError::BackslashInEntryPoint {
             entry_point: entry_point.to_vec(),
@@ -230,4 +240,24 @@ pub(crate) fn configure_library(ctx: &mut ContextData) {
         .external
         .extend(packages.unwrap_or_else(|error| error.exit()));
     load_script_as_code(ctx);
+}
+
+/// `write_package_json` knows all names, but the JavaScript is in `outdir` by then.
+#[cold]
+pub(crate) fn check_names_of_entry_points(ctx: &ContextData, root_directory: &[u8]) {
+    let working_directory = ctx.args.absolute_working_dir.as_deref().unwrap_or_default();
+    let is_in_name = |it: &[u8]| strings::contains(&ctx.bundler_options.entry_naming, it);
+    for entry_point in &ctx.args.entry_points {
+        let source = real_path(&absolute_path(working_directory, entry_point));
+        let path = bun_paths::strip_prefix(&source, root_directory).unwrap_or_default();
+        if strings::index_of_any(path, URL_SYNTAX).is_some()
+            && is_in_name(b"[dir]")
+            && is_in_name(b"[name]")
+            && declarations::declaration_path(path).is_some()
+            && bun_sys::exists(&source)
+        {
+            let path = bun_paths::to_portable(path).to_vec();
+            LibraryError::UrlSyntaxInExport { path }.exit();
+        }
+    }
 }

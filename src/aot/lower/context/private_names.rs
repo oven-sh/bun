@@ -54,9 +54,12 @@ fn length_of_private_name(text: &[u8]) -> usize {
 }
 
 impl<'p> FileLowering<'_, '_, 'p, '_> {
+    fn shortens_private_names(&self) -> bool {
+        self.inputs.options.minifies_identifiers || self.inputs.options.obfuscates
+    }
+
     fn shortens_private_names_of(&self, home: FileId) -> bool {
-        let options = self.inputs.options;
-        (options.minifies_identifiers || options.obfuscates)
+        self.shortens_private_names()
             && match self.inputs.sources.kind(home) {
                 SourceKind::Program | SourceKind::Data | SourceKind::TypesOnly => true,
                 SourceKind::RuntimeModule(_) | SourceKind::RuntimeFunctions => false,
@@ -94,19 +97,16 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
         name: PrivateNameId,
     ) -> StringId {
         let written = self.written_private_name(home, name);
-        if !self.shortens_private_names_of(home) {
+        if !self.shortens_private_names() {
             return self.intern_bytes(written);
         }
         if let Some(&text) = self.shown_names.private_names.get(&(home, name)) {
             return text;
         }
-        let text = match self.short_private_name(home, name) {
-            Some(short) => {
-                self.list_written_name(&short, written);
-                self.intern_bytes(&short)
-            }
-            None => self.intern_bytes(written),
-        };
+        let short = self.short_private_name(home, name);
+        let shown = short.as_deref().unwrap_or(written);
+        self.list_written_name(shown, written);
+        let text = self.intern_bytes(shown);
         self.shown_names.private_names.insert((home, name), text);
         text
     }
@@ -172,6 +172,22 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
             Some(short) => Cow::Owned(short.into_vec()),
             None => Cow::Borrowed(written_name(self.queries.atom_bytes(written))),
         }
+    }
+
+    /// Where the private name of a member stands in the file, and the name.
+    pub(in crate::lower) fn find_private_name_in_text(
+        &self,
+        member: MemberId,
+    ) -> Option<((u32, u32), Vec<u8>)> {
+        let name = self.bound.private_name_of_member(member)?;
+        let written = self.written_private_name(self.file, name);
+        let start = self.hir[member].name_pos;
+        let text = self.hir.text.get(start as usize..)?;
+        let length = match text.starts_with(written) {
+            true => written.len(),
+            false => length_of_private_name(text),
+        };
+        Some(((start, start + length as u32), written.to_vec()))
     }
 
     pub(in crate::lower) fn find_private_names_in_text(&self) -> Vec<ReplacedText> {

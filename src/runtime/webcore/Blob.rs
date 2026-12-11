@@ -524,14 +524,11 @@ impl BlobExt for Blob {
         writer.write_all(ct)?;
         writer.write_int_le::<u8>(self.content_type_was_set.get() as u8)?;
 
-        let store_tag: store::SerializeTag = if let Some(store) = self.store.get() {
-            if matches!(store.data, store::Data::File(_)) {
-                store::SerializeTag::File
-            } else {
-                store::SerializeTag::Bytes
-            }
-        } else {
-            store::SerializeTag::Empty
+        let store_tag = match self.store.get().as_ref().map(|store| &store.data) {
+            Some(store::Data::File(_)) => store::SerializeTag::File,
+            Some(store::Data::Bytes(_)) => store::SerializeTag::Bytes,
+            Some(store::Data::S3(_)) => store::SerializeTag::S3,
+            None => store::SerializeTag::Empty,
         };
 
         writer.write_int_le::<u8>(store_tag as u8)?;
@@ -545,13 +542,13 @@ impl BlobExt for Blob {
                 let stored_name = &bytes.stored_name[..];
                 writer.write_int_le::<u32>(stored_name.len() as u32)?;
                 writer.write_all(stored_name)?;
-            } else {
+            } else if let store::Data::File(file) = &store.data {
                 // Version 4: a file-backed slice's window end. Written before
                 // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
                 // on the wire and the receiver stats it locally, like v3.
                 writer.write_int_le::<u64>(self.size.get())?;
                 self.resolve_size();
-                store.serialize(writer)?;
+                file.serialize(writer)?;
             }
         }
 
@@ -2396,7 +2393,9 @@ impl BlobExt for Blob {
         check_s3: bool,
     ) -> Blob {
         // ─── S3 (`s3://…`) branch ──────────────────────────────────────────
-        if check_s3 {
+        if check_s3
+            && !bun_removable_features::is_removed(bun_removable_features::Feature::S3Client)
+        {
             if let PathOrFileDescriptor::Path(p) = &*path_or_fd {
                 if p.slice().starts_with(b"s3://") {
                     let vm = global_this.bun_vm();
@@ -2699,42 +2698,6 @@ impl<'a> FormDataContext<'a> {
 // Structured clone serialize / deserialize
 // ──────────────────────────────────────────────────────────────────────────
 
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__onStructuredCloneSerialize(
-    this: &RefCountedBlob,
-    serializer: &mut bun_jsc::CloneSerializer,
-) {
-    let _ = this.on_structured_clone_serialize(serializer);
-}
-
-/// Returns an empty value without throwing when the bytes are not a valid record (the deserializer reports its usual error).
-///
-/// # Safety
-/// `[*ptr, end)` is the unread part of the `SerializedScriptValue`'s buffer.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Blob__onStructuredCloneDeserialize(
-    global_this: &JSGlobalObject,
-    ptr: &mut *const u8,
-    end: *const u8,
-) -> JSValue {
-    let start = *ptr;
-    let total_length: usize = (end as usize) - (start as usize);
-    // SAFETY: `[start, end)` spans `total_length` bytes (fn contract).
-    let mut buffer_stream =
-        bun_io::FixedBufferStream::new(unsafe { bun_core::ffi::slice(start, total_length) });
-
-    let result = match on_structured_clone_deserialize(global_this, &mut buffer_stream) {
-        Ok(v) => v,
-        Err(e) if e.name() == "OutOfMemory" => return global_this.throw_out_of_memory_value(),
-        Err(_) => return JSValue::ZERO,
-    };
-
-    // SAFETY: `pos <= total_length`, so the advanced cursor stays within `[start, end]`.
-    *ptr = unsafe { start.add(buffer_stream.pos) };
-
-    result
-}
-
 // Only ever called with f64 (Blob.last_modified). A concrete impl
 // because Rust forbids `[u8; size_of::<F>()]`
 // without `generic_const_exprs`. Bit-cast → native-endian bytes.
@@ -2742,40 +2705,33 @@ fn write_float<W: bun_io::Write>(value: f64, writer: &mut W) -> crate::Result<()
     Ok(writer.write_all(&value.to_ne_bytes())?)
 }
 
-fn read_float<B: AsRef<[u8]>>(reader: &mut bun_io::FixedBufferStream<B>) -> crate::Result<f64> {
-    let mut bytes_buf = [0u8; core::mem::size_of::<f64>()];
-    reader.read_exact(&mut bytes_buf)?;
-    Ok(f64::from_ne_bytes(bytes_buf))
+fn read_number<T: bun_core::AnyBitPattern>(
+    reader: &mut bun_core::RacyBytes<'_>,
+) -> crate::Result<T> {
+    let (number, rest) = (reader.split_at(size_of::<T>())).ok_or(crate::Error::TooSmall)?;
+    *reader = rest;
+    number.first().ok_or(crate::Error::TooSmall)
 }
 
-fn read_slice<B: AsRef<[u8]>>(
-    reader: &mut bun_io::FixedBufferStream<B>,
-    len: usize,
-) -> crate::Result<Vec<u8>> {
-    let buffer = reader.buffer.as_ref();
-    let end = reader
-        .pos
-        .checked_add(len)
-        .filter(|&end| end <= buffer.len())
-        .ok_or(crate::Error::TooSmall)?;
-    let slice = buffer[reader.pos..end].to_vec();
-    reader.pos = end;
-    Ok(slice)
+fn read_slice(reader: &mut bun_core::RacyBytes<'_>, len: usize) -> crate::Result<Vec<u8>> {
+    let (slice, rest) = reader.split_at(len).ok_or(crate::Error::TooSmall)?;
+    *reader = rest;
+    Ok(slice.try_to_vec()?)
 }
 
-fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
+pub(crate) fn on_structured_clone_deserialize(
     global_this: &JSGlobalObject,
-    reader: &mut bun_io::FixedBufferStream<B>,
+    reader: &mut bun_core::RacyBytes<'_>,
 ) -> crate::Result<JSValue> {
-    let version = reader.read_int_le::<u8>()?;
-    let offset = reader.read_int_le::<u64>()?;
+    let version = read_number::<u8>(reader)?;
+    let offset = read_number::<u64>(reader)?;
 
-    let content_type_len = reader.read_int_le::<u32>()?;
+    let content_type_len = read_number::<u32>(reader)?;
     let content_type = read_slice(reader, content_type_len as usize)?;
 
-    let content_type_was_set: bool = reader.read_int_le::<u8>()? != 0;
+    let content_type_was_set: bool = read_number::<u8>(reader)? != 0;
 
-    let store_tag = store::SerializeTag::from_raw(reader.read_int_le::<u8>()?)
+    let store_tag = store::SerializeTag::from_raw(read_number::<u8>(reader)?)
         .ok_or(crate::Error::InvalidValue)?;
 
     // Version 4: file-backed records carry the blob's own size so a sliced
@@ -2784,7 +2740,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
 
     let blob: Blob = match store_tag {
         store::SerializeTag::Bytes => 'bytes: {
-            let bytes_len = reader.read_int_le::<u32>()?;
+            let bytes_len = read_number::<u32>(reader)?;
             let bytes = read_slice(reader, bytes_len as usize)?;
 
             let mut blob = Blob::init(bytes, global_this);
@@ -2794,7 +2750,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
                     break 'versions;
                 }
 
-                let name_len = reader.read_int_le::<u32>()?;
+                let name_len = read_number::<u32>(reader)?;
                 let name = read_slice(reader, name_len as usize)?;
 
                 let store = blob.store.as_mut().as_mut().and_then(Store::get_mut);
@@ -2813,15 +2769,15 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
         store::SerializeTag::File => 'file: {
             use crate::node::types::PathOrFileDescriptorSerializeTag;
             if version >= 4 {
-                file_size = Some(reader.read_int_le::<u64>()?);
+                file_size = Some(read_number::<u64>(reader)?);
             }
             let pathlike_tag =
-                PathOrFileDescriptorSerializeTag::from_raw(reader.read_int_le::<u8>()?)
+                PathOrFileDescriptorSerializeTag::from_raw(read_number::<u8>(reader)?)
                     .ok_or(crate::Error::InvalidValue)?;
 
             match pathlike_tag {
                 PathOrFileDescriptorSerializeTag::Fd => {
-                    let fd = Fd(reader.read_struct()?);
+                    let fd = Fd(read_number(reader)?);
                     // Wire bytes are untrusted: enforce the same range as `FdJsc::from_js_validated`
                     // so a crafted record cannot materialize an fd no JS could construct (fd == -1
                     // hits `Fd::as_borrowed_fd`'s `raw != -1` assert on posix and aborts).
@@ -2841,7 +2797,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
                     );
                 }
                 PathOrFileDescriptorSerializeTag::Path => {
-                    let path_len = reader.read_int_le::<u32>()?;
+                    let path_len = read_number::<u32>(reader)?;
                     // Apply the same checks as the JS API (`Valid::path_string_length`, `Valid::path_null_bytes`).
                     if path_len as usize >= bun_paths::MAX_PATH_BYTES {
                         return Err(crate::Error::InvalidValue);
@@ -2856,6 +2812,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
             }
         }
         store::SerializeTag::Empty => Blob::init_empty(global_this),
+        store::SerializeTag::S3 => return Err(crate::Error::InvalidValue),
     };
 
     'versions: {
@@ -2863,8 +2820,8 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
             break 'versions;
         }
 
-        blob.is_jsdom_file.set(reader.read_int_le::<u8>()? != 0);
-        blob.last_modified.set(read_float(reader)?);
+        blob.is_jsdom_file.set(read_number::<u8>(reader)? != 0);
+        blob.last_modified.set(read_number::<f64>(reader)?);
 
         if version == 2 {
             break 'versions;
@@ -2872,7 +2829,7 @@ fn on_structured_clone_deserialize<B: AsRef<[u8]>>(
 
         // Version 3: Read File name if this is a File object
         if blob.is_jsdom_file.get() {
-            let name_len = reader.read_int_le::<u32>()?;
+            let name_len = read_number::<u32>(reader)?;
             let name_bytes = read_slice(reader, name_len as usize)?;
             blob.name.set(BunString::clone_utf8(&name_bytes));
         }
@@ -4552,36 +4509,25 @@ pub(crate) extern "C" fn Blob__sharedView(
     BlobBytes::InMemory
 }
 
-/// # Safety
-/// `[ptr, ptr+len)` must be a valid readable byte range (or `ptr` null / `len` 0).
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Blob__fromBytes(
+fn from_bytes(
     global_this: &JSGlobalObject,
-    ptr: *const u8,
-    len: usize,
-) -> RefPtr<RefCountedBlob> {
-    if ptr.is_null() || len == 0 {
+    bytes: &[u8],
+) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+    if bytes.is_empty() {
         return Blob::new(Blob::init_empty(global_this));
     }
-    // SAFETY: caller guarantees [ptr, ptr+len) is valid.
-    let bytes = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-    let store = Store::init(bytes);
+    let store = Store::init(bytes.to_vec());
     Blob::new(Blob::init_with_store(store, global_this))
 }
 
-/// Same as Blob__fromBytes but stamps content_type with a copy of `mime`.
-///
-/// # Safety
-/// `[ptr, ptr+len)` must be a valid readable byte range.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Blob__fromBytesWithType(
+/// Same as [`from_bytes`] but stamps content_type with a copy of `mime`.
+// HOST_EXPORT(Blob__fromBytesWithType, c)
+pub(crate) fn from_bytes_with_type(
     global_this: &JSGlobalObject,
-    ptr: *const u8,
-    len: usize,
-    mime: CStrRef<'_>,
-) -> RefPtr<RefCountedBlob> {
-    // SAFETY: forwarded from caller's contract.
-    let blob = unsafe { Blob__fromBytes(global_this, ptr, len) };
+    bytes: &[u8],
+    mime: bun_core::CStrRef<'_>,
+) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+    let blob = from_bytes(global_this, bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
         blob.content_type
@@ -4607,7 +4553,8 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
     {
         // Windows Chrome backend never calls this; if it ever does, fall back to copying.
         // SAFETY: forwarded from caller's contract.
-        return unsafe { Blob__fromBytesWithType(global_this, ptr, len, mime) };
+        let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
+        return from_bytes_with_type(global_this, bytes, mime);
     }
     #[cfg(unix)]
     {

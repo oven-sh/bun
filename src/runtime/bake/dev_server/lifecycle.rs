@@ -442,7 +442,8 @@ impl Drop for DevServer {
             socket.release(self);
             socket.dev = ::core::ptr::null_mut();
             if let Some(websocket) = socket.underlying {
-                websocket.close();
+                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
+                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
             }
         }
 
@@ -567,9 +568,10 @@ impl DevServer {
     }
 
     /// Returns true if a catch-all handler was attached.
-    pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
+    #[inline(never)] // --trim cuts the routes of the development server at this call.
+    pub(crate) fn set_routes<const SSL: bool>(
         &mut self,
-        server: &crate::server::NewServer<SSL, DEBUG>,
+        server: &crate::server::NewServer<SSL>,
         router: Router<'_, uws::NewApp<SSL>>,
     ) -> crate::Result<bool> {
         // TODO: all paths here must be prefixed with publicPath if set.

@@ -17,7 +17,7 @@ using uWS::Http2Request;
 using uWS::Http2Response;
 using uWS::Http2ResponseData;
 
-static inline std::string_view h2sv(const char* p, size_t n) { return p ? std::string_view { p, n } : std::string_view {}; }
+static inline std::string_view h2sv(const us_iovec_t* bytes) { return { (const char*)bytes->iov_base, bytes->iov_len }; }
 
 extern "C" {
 
@@ -59,11 +59,11 @@ static_assert(+Http2ResponseData::HTTP_STATUS_CALLED == +uWS::HttpResponseData<f
         && +Http2ResponseData::HTTP_REQUEST_BODY_TOO_LARGE == +uWS::HttpResponseData<false>::HTTP_REQUEST_BODY_TOO_LARGE,
     "Rust reads this word and the word of HttpResponseData as one State (src/uws_sys/Response.rs)");
 
-void uws_h2_res_end(uws_h2_res_t* res, const char* data, size_t length, bool close_connection)
+void uws_h2_res_end(uws_h2_res_t* res, const us_iovec_t* data, bool close_connection)
 {
     Http2Response* r = (Http2Response*)res;
     r->clearOnWritableAndAborted();
-    r->end(h2sv(data, length), close_connection);
+    r->end(h2sv(data), close_connection);
 }
 
 void uws_h2_res_end_stream(uws_h2_res_t* res, bool close_connection)
@@ -91,9 +91,9 @@ void uws_h2_res_force_close(uws_h2_res_t* res)
     r->close(uWS::http2::ERR_INTERNAL_ERROR);
 }
 
-bool uws_h2_res_try_end(uws_h2_res_t* res, const char* bytes, size_t len, size_t total_len, bool close)
+bool uws_h2_res_try_end(uws_h2_res_t* res, const us_iovec_t* bytes, size_t total_len, bool close)
 {
-    return ((Http2Response*)res)->tryEnd(h2sv(bytes, len), total_len, close).first;
+    return ((Http2Response*)res)->tryEnd(h2sv(bytes), total_len, close).first;
 }
 
 bool uws_h2_res_accept_request_body(uws_h2_res_t* res) { return ((Http2Response*)res)->acceptRequestBody(); }
@@ -109,30 +109,26 @@ void uws_h2_res_grow_request_window(uws_h2_res_t* res) { ((uWS::Http2Response*)r
 void uws_h2_res_pause(uws_h2_res_t* res) { ((Http2Response*)res)->pause(); }
 void uws_h2_res_resume(uws_h2_res_t* res) { ((Http2Response*)res)->resume(); }
 
-void uws_h2_res_write_status(uws_h2_res_t* res, const char* status, size_t length)
+void uws_h2_res_write_status(uws_h2_res_t* res, const us_iovec_t* status)
 {
-    ((Http2Response*)res)->writeStatus(h2sv(status, length));
+    ((Http2Response*)res)->writeStatus(h2sv(status));
 }
 
-void uws_h2_res_write_header(uws_h2_res_t* res, const char* key, size_t key_len,
-    const char* value, size_t value_len)
+void uws_h2_res_write_header(uws_h2_res_t* res, const us_iovec_t* key, const us_iovec_t* value)
 {
-    ((Http2Response*)res)->writeHeader(h2sv(key, key_len), h2sv(value, value_len));
+    ((Http2Response*)res)->writeHeader(h2sv(key), h2sv(value));
 }
 
-void uws_h2_res_write_header_int(uws_h2_res_t* res, const char* key, size_t key_len, uint64_t value)
+void uws_h2_res_write_header_int(uws_h2_res_t* res, const us_iovec_t* key, uint64_t value)
 {
-    ((Http2Response*)res)->writeHeader(h2sv(key, key_len), value);
+    ((Http2Response*)res)->writeHeader(h2sv(key), value);
 }
 
 void uws_h2_res_flush_headers(uws_h2_res_t* res, bool) { ((Http2Response*)res)->flushHeaders(); }
 
-bool uws_h2_res_write(uws_h2_res_t* res, const char* data, size_t* length)
+bool uws_h2_res_write(uws_h2_res_t* res, const us_iovec_t* data, size_t* written)
 {
-    size_t written = 0;
-    bool ok = ((Http2Response*)res)->write(h2sv(data, *length), &written);
-    *length = written;
-    return ok;
+    return ((Http2Response*)res)->write(h2sv(data), written);
 }
 
 bool uws_h2_res_has_responded(uws_h2_res_t* res) { return ((Http2Response*)res)->hasResponded(); }
@@ -174,13 +170,7 @@ void uws_h2_res_cork(uws_h2_res_t* res, void* ctx, void (*corker)(void*))
     ((Http2Response*)res)->cork([ctx, corker]() { corker(ctx); });
 }
 
-typedef struct uws_res_s uws_res_t;
-uint64_t uws_res_get_remote_address_info(uws_res_t* res, const char** dest, int* port, bool* is_ipv6);
-uint64_t uws_h2_res_get_remote_address_info(uws_h2_res_t* res, const char** dest, int* port, bool* is_ipv6)
-{
-    /* The HTTP/1 shim only reads the us_socket_t behind the response. */
-    return uws_res_get_remote_address_info((uws_res_t*)((Http2Response*)res)->conn->s, dest, port, is_ipv6);
-}
+us_socket_t* uws_h2_res_socket(uws_h2_res_t* res) { return ((Http2Response*)res)->conn->s; }
 
 #pragma clang attribute pop
 
@@ -190,7 +180,7 @@ void uws_h2_app_route(uws_h2_app_t* app, uws_route_kind_t kind, const us_iovec_t
     uWS::MoveOnlyFunction<void(Http2Response*, Http2Request*)> route = [handler, user_data](auto* res, auto* req) {
         handler((uws_h2_res_t*)res, (uws_h3_req_t*)req, user_data);
     };
-    uws_add_route((H2App*)app, kind, h2sv((const char*)pattern->iov_base, pattern->iov_len), std::move(route));
+    uws_add_route((H2App*)app, kind, h2sv(pattern), std::move(route));
 }
 
 } // extern "C"

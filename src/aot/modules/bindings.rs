@@ -8,9 +8,11 @@ use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::hir::ExprId;
 use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::program::Sym;
+use bun_sort::SortByNumber;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SyntheticExportId(pub u32);
+bun_sort::id_key! { SyntheticExportId, |it| it.0, |number| SyntheticExportId(number); }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Holder {
@@ -179,7 +181,7 @@ pub(super) fn list_in_order_of_stars(requests: &[ModuleRequest]) -> Vec<ModuleRe
     let stars = requests.iter();
     let mut stars: Vec<&ModuleRequest> =
         stars.filter(|it| it.star_place != NO_STAR_PLACE).collect();
-    stars.sort_by_key(|it| it.star_place);
+    stars.sort_by_number(|it| it.star_place);
     let mut is_mentioned = vec![false; stars.len()];
     let mut listed = Vec::with_capacity(requests.len() + stars.len());
     let mut next = 0;
@@ -261,7 +263,7 @@ impl<'g> Candidates<'g> {
     pub fn hold_every_name(self, analysis: &FileAnalysis<'_>, written: &ImportSpecifier) -> bool {
         let spelled_modules = self.spelled_modules().iter();
         let mut spellings: Vec<u32> = spelled_modules.map(|it| it.spelling.0).collect();
-        spellings.sort_unstable();
+        spellings.sort_numbers();
         let alternatives = analysis.alternatives_of(written);
         !alternatives.is_empty()
             && alternatives.iter().all(|alternative| match alternative {

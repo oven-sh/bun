@@ -505,6 +505,11 @@ declare module 'm' { import q = await.b; }
 `,
     ["(4,33) TS1003", "(4,38) TS1109"],
   ],
+  [
+    "a decorator without a declaration, in statements that are parsed again",
+    "`${//\nawait[}`b``await(import{/\n@await",
+    ["(2,7) TS1137", "(2,18) TS1135", "(2,25) TS1003", "(3,2) TS1109", "(3,7) TS1146", "(3,7) TS1160"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

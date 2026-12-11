@@ -16,6 +16,17 @@ const used = {
   plain: (form: string) => `export function ${form}UsedQ1(): string {
   return "${form}UsedTextQ2";
 }`,
+  wrapped: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
+export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
+  wrappedReadingThis: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
+export const ${form}UsedQ1 = wrap(function (this: object) {
+  return "${form}UsedTextQ2" + Object.keys(this).length;
+});`,
+  wrappedByFunctionReadingThis: (form: string) => `const wrap = (made: Function) =>
+  function (this: any, ...list: any[]) { return made.apply(this, list); };
+export const ${form}UsedQ1 = wrap(function (this: object) {
+  return "${form}UsedTextQ2" + Object.keys(this).length;
+});`,
   readingThis: (form: string) => `export function ${form}UsedQ1(this: object): string {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 }`,
@@ -91,12 +102,14 @@ const boundByName: Record<string, Form> = {
     statements: `const names = await import("./handedOnByStarBetween"); show(names.USED());`,
   },
   required: { statements: `const names = require(MODULE); show(names.USED());` },
+  requiredIfTrue: { statements: `const names = true ? require(MODULE) : null; show(names!.USED());` },
+  awaitedIfTrue: { statements: `const names = true ? await import(MODULE) : null; show(names!.USED());` },
+  memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   calledAsMethod: { statements: `const names = await import(MODULE); show(names["USED"].call(null));` },
 };
 
 const readByName: Record<string, Form> = {
   awaitedVariable: { statements: `var names = await import(MODULE); show(names.USED());` },
-  memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   promiseInConstant: { statements: `const promise = import(MODULE); const names = await promise; show(names.USED());` },
   promiseCaught: { statements: `const names = await import(MODULE).catch(() => null); show(names!.USED());` },
   promiseAfterAll: { statements: `const names = await import(MODULE).finally(() => {}); show(names.USED());` },
@@ -112,7 +125,51 @@ const readByName: Record<string, Form> = {
   assignedLater: { statements: `let names; if (argumentCount > 0) names = await import(MODULE); show(names!.USED());` },
   assignedPattern: { statements: `let USED; ({ USED } = await import(MODULE)); show(USED());` },
   chosen: { statements: `const names = argumentCount > 0 ? await import(MODULE) : null; show(names!.USED());` },
+  requiredIfChosen: { statements: `const names = argumentCount > 0 ? require(MODULE) : null; show(names!.USED());` },
+  requiredByArrow: { statements: `const load = () => require(MODULE); show(load().USED());` },
   copied: { statements: `const names = await import(MODULE); const copy = names; show(copy.USED());` },
+  givenToFunction: { statements: `const call = (names: any) => names.USED(); show(call(await import(MODULE)));` },
+  givenToSecondParameter: {
+    statements: `function call(_: number, { USED }: any) { return USED(); } show(call(1, await import(MODULE)));`,
+  },
+  givenToImmediateFunction: { statements: `((names: any) => show(names.USED()))(await import(MODULE));` },
+  givenBackByFunction: { statements: `const same = (names: any) => names; show(same(await import(MODULE)).USED());` },
+  functionNamedInThen: {
+    statements: `const call = (names: any) => names.USED(); show(await import(MODULE).then(call));`,
+  },
+  loadedByCallbackOfThen: {
+    statements: `const names = await Promise.resolve().then(() => import(MODULE)); show(names.USED());`,
+  },
+  loadedAfterAnother: {
+    statements: `show(await import("node:path").then(() => import(MODULE)).then(names => names.USED()));`,
+  },
+  loadedByCallbackOfCatch: {
+    statements: `const names = await Promise.reject(1).catch(() => import(MODULE)); show(names.USED());`,
+  },
+  loadedAfterPromiseInVariable: {
+    statements: `const ready = Promise.resolve(); await ready; const names = await ready.then(() => import(MODULE)); show(names.USED());`,
+  },
+  callbackNotThereYet: {
+    statements: `const promise: any = import(MODULE).then(callback); var callback: any = () => 1; show((await promise).USED());`,
+  },
+  callbackThereAlready: {
+    statements: `const callback = (names: any) => show(names.USED()); await import(MODULE).then(callback);`,
+  },
+  loadedAfterNewPromise: {
+    statements: `const ready = new Promise(resolve => resolve(1)); await ready.then(() => import(MODULE)).then(names => show(names.USED()));`,
+  },
+  listOfAll: { statements: `const list = await Promise.all([1, import(MODULE)]); show(list[1].USED(), list.length);` },
+  listOfAllInThen: { statements: `await Promise.all([import(MODULE)]).then(list => show(list[0].USED()));` },
+  elementOfAwaitedAll: { statements: `show((await Promise.all([import(MODULE)]))[0].USED());` },
+  promiseOfAll: {
+    statements: `const promise = Promise.all([import(MODULE), 2]); const [names] = await promise; show(names.USED());`,
+  },
+  givenBackByAll: {
+    statements: `const load = () => Promise.all([1, import(MODULE)]); const [, { USED }] = await load(); show(USED());`,
+  },
+  assignedElement: {
+    statements: `let names: any; [, names] = await Promise.all([1, import(MODULE)]); show(names.USED());`,
+  },
   starInConstant: {
     top: `import * as starInConstantNames from MODULE;`,
     statements: `const names = starInConstantNames; show(names.USED());`,
@@ -125,6 +182,26 @@ const readByName: Record<string, Form> = {
     top: `import * as awaitedStarNames from MODULE;`,
     statements: `const names = await awaitedStarNames; show(names.USED());`,
   },
+  starOfLoaded: {
+    files: { "starOfLoadedBetween.ts": `export * as names from MODULE;` },
+    statements: `const between = await import("./starOfLoadedBetween"); show(between.names.USED());`,
+  },
+  starInPatternOfLoaded: {
+    files: { "starInPatternOfLoadedBetween.ts": `import * as names from MODULE;\nexport { names };` },
+    statements: `const { names: { USED } } = await import("./starInPatternOfLoadedBetween"); show(USED());`,
+  },
+  starOfImportedAndLoaded: {
+    top: `import * as starOfImportedAndLoadedNames from "./starOfImportedAndLoadedBetween";`,
+    files: { "starOfImportedAndLoadedBetween.ts": `export * as names from MODULE;` },
+    statements: `const between = await import("./starOfImportedAndLoadedBetween"); show(between.names.USED(), starOfImportedAndLoadedNames.names.USED());`,
+  },
+  starOfStarOfLoaded: {
+    files: {
+      "starOfStarOfLoadedBetween.ts": `export * as outer from "./starOfStarOfLoadedInner";`,
+      "starOfStarOfLoadedInner.ts": `export * as outer from "./starOfStarOfLoadedInner";\nexport * as names from MODULE;`,
+    },
+    statements: `let between: any = await import("./starOfStarOfLoadedBetween"); between = between.outer; between = between.outer; show(between.names.USED());`,
+  },
   starOfAsyncFunction: {
     top: `import * as starOfAsyncFunctionNames from MODULE;`,
     statements: `const load = async () => starOfAsyncFunctionNames; show((await load()).USED());`,
@@ -133,9 +210,65 @@ const readByName: Record<string, Form> = {
     top: `import * as starOfCallbackOfThenNames from MODULE;`,
     statements: `const load = async () => starOfCallbackOfThenNames; show((await load().then(it => it)).USED());`,
   },
+  keptByThenOfLoader: {
+    statements: `let names; const load = () => import(MODULE); await load().then(it => (names = it)); show(names.USED());`,
+  },
+  givenBackByThenOfConstant: {
+    statements: `function load() { return import(MODULE); } const promise = load(); show((await promise.then(it => it)).USED());`,
+  },
+  loadedBesideStrictArguments: {
+    statements: `function load() { show(arguments.length); return import(MODULE); } show((await load()).USED());`,
+  },
+  allBesideExportedPromise: {
+    top: `import "./allBesideExportedPromiseAlone.cjs";`,
+    files: {
+      "allBesideExportedPromiseAlone.cjs": `(function (root) { function make() {} make.Promise = exports.Promise = root.Promise; })(globalThis);
+(function (root, factory) { factory(exports, root); })(globalThis, function (exports) { exports.Promise = class {}; });
+exports.Pool = class { constructor(own) { this.Promise = own; } };`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  allBesideEnumWithPromise: {
+    top: `import "./allBesideEnumWithPromiseAlone.cjs";`,
+    files: {
+      "allBesideEnumWithPromiseAlone.cjs": `(function (e) { e[(e.Promise = 1)] = "Promise"; })((exports.Kind = {}));
+(function (e) { e.Promise = "promise"; })((exports.Tag = {}));
+exports.root = globalThis;`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  allBesideGuardedPolyfill: {
+    top: `import "./allBesideGuardedPolyfillAlone.cjs";`,
+    files: {
+      "allBesideGuardedPolyfillAlone.cjs": `(function (root) { if (!root.Promise) root.Promise = class {}; root.Promise ??= class {}; })(globalThis);
+if (typeof Promise === "undefined") globalThis.Promise = class {};`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  formBesideOptionsWithoutType: {
+    top: `import "./formBesideOptionsWithoutTypeAlone.mjs";`,
+    files: {
+      "formBesideOptionsWithoutTypeAlone.mjs": `import { USED } from MODULE with { type: "tsx" };\nconsole.log(USED());`,
+    },
+    statements: `show((await import(MODULE, { with: {} })).USED());`,
+  },
+  givenBackByThenOfAll: {
+    statements: `const names = await Promise.all([import(MODULE)]).then(([it]) => it); show(names.USED());`,
+  },
+  givenBackByThenOfAsyncArrow: {
+    statements: `const names = await (async () => import(MODULE))().catch(show).then(it => it); show(names.USED());`,
+  },
   starInAll: {
     top: `import * as starInAllNames from MODULE;`,
     statements: `const [names] = await Promise.all([starInAllNames]); show(names.USED());`,
+  },
+  requiredOnCycle: {
+    top: `import { requiredOnCycleLoad } from "./requiredOnCycleBetween";`,
+    files: {
+      "requiredOnCycle.ts": `import "./requiredOnCycleBetween";\n${moduleNamed("requiredOnCycle")}`,
+      "requiredOnCycleBetween.ts": `export function requiredOnCycleLoad() { const { USED } = require(MODULE); return USED(); }`,
+    },
+    statements: `show(requiredOnCycleLoad());`,
   },
   // Resolving a promise with the namespace object of a module calls the module's `then`.
   thenOfImport: {
@@ -175,10 +308,82 @@ const outOfSight: Record<string, Form> = {
   },
   printed: { statements: `show(Bun.inspect(await import(MODULE)).length > 9);` },
   storedInObject: { statements: `const held = { names: await import(MODULE) }; show(held.names.USED());` },
-  givenToFunction: { statements: `const call = (names: any) => names.USED(); show(call(await import(MODULE)));` },
+  givenToArguments: {
+    statements: `function call(..._: unknown[]) { return arguments[0].USED(); } show(call(await import(MODULE)));`,
+  },
+  givenToRest: { statements: `const call = (...list: any[]) => list[0].USED(); show(call(await import(MODULE)));` },
+  givenAfterSpread: {
+    statements: `const call = (names: any) => names.USED(); show(call(...[await import(MODULE)].slice(), await import(MODULE)));`,
+  },
+  listSpread: { statements: `const list = await Promise.all([import(MODULE)]); show([...list][0].USED());` },
+  listIndexed: {
+    statements: `const list = await Promise.all([import(MODULE)]); show(list[argumentCount - 1].USED());`,
+  },
+  starOfLoadedPassedOn: {
+    files: { "starOfLoadedPassedOnBetween.ts": `export * as names from MODULE;` },
+    statements: `const { names } = await import("./starOfLoadedPassedOnBetween"); show(Object.keys(names).length);`,
+  },
+  // The `then` of this object hands what the callback returns to somebody else.
+  thenOfOtherObject: {
+    statements: `const other = { then: (load: any) => load().then((names: any) => Object.keys(names).length) }; show(await other.then(() => import(MODULE)));`,
+  },
   readsThis: {
     files: { "readsThis.ts": moduleNamed("readsThis", "readingThis") },
     statements: `const names = await import(MODULE); show(names.USED());`,
+  },
+  readsThisOfHandedOn: {
+    files: { "readsThisOfHandedOn.ts": moduleNamed("readsThisOfHandedOn", "readingThis") },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED?.());`,
+  },
+  readsThisInWrappedFunction: {
+    files: { "readsThisInWrappedFunction.ts": moduleNamed("readsThisInWrappedFunction", "wrappedReadingThis") },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED());`,
+  },
+  // Nobody knows what the function that `wrap` gives back does with its `this`.
+  madeByCall: {
+    top: `import * as madeByCallNames from MODULE;`,
+    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
+    statements: `show(madeByCallNames.USED());`,
+  },
+  madeByCallAndAwaited: {
+    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
+    statements: `const names = await import(MODULE); show(names.USED());`,
+  },
+  starReadsThisInWrapper: {
+    top: `import * as starReadsThisInWrapperNames from MODULE;`,
+    files: { "starReadsThisInWrapper.ts": moduleNamed("starReadsThisInWrapper", "wrappedByFunctionReadingThis") },
+    statements: `show(starReadsThisInWrapperNames.USED());`,
+  },
+  awaitedReadsThisInWrapper: {
+    files: { "awaitedReadsThisInWrapper.ts": moduleNamed("awaitedReadsThisInWrapper", "wrappedByFunctionReadingThis") },
+    statements: `show((await import(MODULE)).USED());`,
+  },
+  // The object that is left over has the methods of every object.
+  readOffRest: { statements: `const { other, ...others } = await import(MODULE); show(other, others.USED());` },
+  readOffRestInThen: { statements: `await import(MODULE).then(({ ...others }) => show(others.USED()));` },
+  methodOfRest: {
+    statements: `const { USED, ...others } = await import(MODULE); show(USED(), others.hasOwnProperty("FORMUnusedQ3"));`,
+  },
+  methodOfRestOfStar: {
+    top: `import * as methodOfRestOfStarNames from MODULE;`,
+    statements: `const { USED, ...others } = methodOfRestOfStarNames; show(USED(), others.hasOwnProperty("FORMUnusedQ3"));`,
+  },
+  listAsThis: {
+    statements: `const list: any = await Promise.all([function (this: any) { return this[1].USED(); }, import(MODULE)]); show(list[0]());`,
+  },
+  promiseWithOwnThen: {
+    statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); await promise.then(() => import(MODULE));`,
+  },
+  promiseWithOwnThenGivenBack: {
+    statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); const same = Promise.resolve(promise); await same.then(() => import(MODULE));`,
+  },
+  // Both modules export the function, and only the object of the first one goes out of sight.
+  handedOnByOtherModule: {
+    files: {
+      "handedOnByOtherModule.ts": moduleNamed("handedOnByOtherModule", "wrapped"),
+      "handedOnByOtherModuleBetween.ts": `export { USED } from MODULE;`,
+    },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED(), (await import("./handedOnByOtherModuleBetween")).USED());`,
   },
   exportedOn: {
     files: { "exportedOnBetween.ts": `export const names = await import(MODULE);` },
@@ -202,6 +407,25 @@ export const ownPromiseSeen = count;`,
   },
   namedArguments: {
     statements: `await import(MODULE).then(function () { show(Object.keys(arguments[0]).length); });`,
+  },
+  calleeOfArguments: {
+    files: {
+      "calleeOfArgumentsAlone.cjs": `function load() { exports.again = arguments.callee; return import(MODULE); }\nload();`,
+    },
+    statements: `show((await require("./calleeOfArgumentsAlone.cjs").again()).USED());`,
+  },
+  declaredInWith: {
+    files: { "declaredInWithAlone.cjs": `exports.load = null;\nwith (exports) { var load = () => import(MODULE); }` },
+    statements: `show((await require("./declaredInWithAlone.cjs").load()).USED());`,
+  },
+  instantiated: {
+    files: { "instantiated.ts": moduleNamed("instantiated", "readingThis") },
+    statements: `const names = await import(MODULE); show((names.USED<number>)());`,
+  },
+  starInstantiated: {
+    top: `import * as starInstantiatedNames from MODULE;`,
+    files: { "starInstantiated.ts": moduleNamed("starInstantiated", "readingThis") },
+    statements: `show((starInstantiatedNames.USED<number>)());`,
   },
   starPassedOn: {
     top: `import * as starPassedOnNames from MODULE;`,
@@ -242,17 +466,18 @@ describe("compile/aot/exports read by name", () => {
   let bytes = Buffer.alloc(0);
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
 
+  const build = async (from: string, outfile: string, ...flags: string[]) =>
+    built(
+      await spawned(
+        [bunExe(), ...compileCommand, ...withoutDebugInformation, ...flags, "./main.ts", "--outfile", outfile],
+        from,
+        bunEnv,
+      ),
+    );
+
   beforeAll(async () => {
-    const build = async (outfile: string, ...flags: string[]) =>
-      built(
-        await spawned(
-          [bunExe(), ...compileCommand, ...withoutDebugInformation, ...flags, "./main.ts", "--outfile", outfile],
-          folder,
-          bunEnv,
-        ),
-      );
-    await build(plain);
-    await build(obfuscated, "--minify", buildFlags.obfuscate);
+    await build(folder, plain);
+    await build(folder, obfuscated, "--minify", buildFlags.obfuscate);
     bytes = bytesAndStoredStrings(obfuscated);
   }, 300_000);
 
@@ -280,6 +505,36 @@ describe("compile/aot/exports read by name", () => {
   eachRow(Object.keys(boundByName).map(form => [form]))("the name of the export that is read is gone too: %s", form => {
     expect(found([`${form}UsedQ1`])).toEqual([]);
   });
+
+  test("an array and an object of a JSON file stay without the rest of the file", async () => {
+    const data = `{
+  "jsonKeyQ1": "jsonTextQ2",
+  "jsonListQ3": ["jsonElementQ4"],
+  "jsonTableQ5": { "jsonMemberQ6": "jsonValueQ7" },
+  "jsonRestQ8": [{ "jsonInnerQ9": 1 }]
+}`;
+    using dir = tempDir("aot-members-of-json", {
+      "data.json": data,
+      "other.ts": `import { jsonListQ3 } from "./data.json";
+export const add = () => jsonListQ3.push("more");`,
+      "main.ts": `import { jsonListQ3 } from "./data.json";
+import * as data from "./data.json";
+import { add } from "./other";
+add();
+console.log(jsonListQ3.join(), Object.entries(data.jsonTableQ5).join());`,
+    });
+    const executable = join(String(dir), "program" + extension);
+    await build(String(dir), executable, "--minify", buildFlags.obfuscate);
+    const { stdout, stderr, exitCode } = await spawned([executable], String(dir), bunEnv);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "jsonElementQ4,more jsonMemberQ6,jsonValueQ7\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    const held = bytesAndStoredStrings(executable);
+    const kept = data.match(/json\w+/g)!.filter(word => held.includes(word));
+    expect(kept).toEqual(["jsonElementQ4", "jsonMemberQ6", "jsonValueQ7"]);
+  }, 300_000);
 
   eachRow(Object.keys(outOfSight).map(form => [form]))(
     "every export stays where the object goes out of sight: %s",

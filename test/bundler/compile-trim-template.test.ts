@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isLinux, isWindows } from "harness";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawned, unsupported } from "../aot/harness/commands";
 import { inTurn } from "../aot/harness/shared-builds";
@@ -18,6 +18,22 @@ server.stop(true);`,
 if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]], check: true });`,
 };
 const sizeOf = (executable: string) => statSync(isWindows ? executable + ".exe" : executable).size;
+
+// On Windows a build copies the table of functions behind the program if the last page of .pdata has no room for one more: at 3 of
+// 1,024 sizes of the table.
+function sizeOfCopiedTable(executable: string) {
+  if (!isWindows) return 0;
+  const bytes = readFileSync(executable + ".exe");
+  const optionalHeader = bytes.readUInt32LE(0x3c) + 24;
+  const sections = optionalHeader + bytes.readUInt16LE(optionalHeader - 4);
+  const [address, size] = [0, 4].map(at => bytes.readUInt32LE(optionalHeader + 112 + 3 * 8 + at));
+  for (let index = 0; index < bytes.readUInt16LE(optionalHeader - 18); index++) {
+    const section = sections + index * 40;
+    const isProgram = bytes.toString("latin1", section, section + 4) === ".bun";
+    if (isProgram && address >= bytes.readUInt32LE(section + 12)) return size;
+  }
+  return 0;
+}
 
 describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template", () => {
   const dir = tempDirForAotBuilds("compile-trim-template", files);
@@ -72,7 +88,9 @@ describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template
           stdout: ran.stdout,
           exitCode: ran.exitCode,
         };
-        larger[title] = sizeOf(join(folder, `on-template-${index}`)) - sizeOf(join(folder, `on-bun-${index}`));
+        const [templateProgram, bunProgram] = [`on-template-${index}`, `on-bun-${index}`].map(it => join(folder, it));
+        // The table that the template had is in the file as well.
+        larger[title] = sizeOf(templateProgram) - sizeOf(bunProgram) - 2 * sizeOfCopiedTable(templateProgram);
       }),
     );
     expect(found).toEqual(expected);

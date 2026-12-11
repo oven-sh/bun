@@ -12,6 +12,7 @@
 use crate::mal_prelude::*;
 use bun_ast::Ref;
 use bun_collections::StringHashMap;
+use bun_sort::SortByNumber;
 
 use crate::bun_renamer as renamer;
 use crate::bun_renamer::ChunkRenamer;
@@ -172,7 +173,7 @@ pub(crate) fn assign_minified(
             }
         }
     }
-    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.sort_by_number(|it| (core::cmp::Reverse(it.0), it.1));
 
     // One name sequence for the bundle, tuned to its overall character mix.
     let mut freq = bun_ast::CharFreq { freqs: [0i32; 64] };

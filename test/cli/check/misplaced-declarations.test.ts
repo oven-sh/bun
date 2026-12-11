@@ -14,7 +14,7 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.0.2, and those of missing names that it doesn't look up.
 test.concurrent.each<[string, object, Record<string, string>, string[]]>([
   [
     "unused exports in a block",
@@ -108,7 +108,7 @@ export {};
 export {};
 `,
     },
-    ["main.ts(1,16) TS1258"],
+    ["main.ts(1,16) TS1258", "main.ts(1,31) TS2304"],
   ],
   [
     "`export default` without an expression",

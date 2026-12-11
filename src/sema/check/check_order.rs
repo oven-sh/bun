@@ -11,9 +11,11 @@
 //! - `getReturnTypeFromBody`, called from `contextuallyCheckFunctionExpressionOrObjectLiteralMethod`,
 //!   `checkFunctionExpressionOrObjectLiteralMethodDeferred`, `checkAccessorDeclaration`, `checkReturnStatement` and
 //!   `checkCallExpression`
-//! - `getTypeOfSymbol` for a variable
+//! - `getTypeOfSymbol` for a variable. Of an initializer that `getQuickTypeOfExpression` has a type for, it checks
+//!   only the callee.
 //! - `checkIndexConstraints` for a class
 
+use super::call::{AllowMembers, SignatureKind};
 use super::*;
 use crate::bind::{Decl, FnOwner, PatParent};
 use crate::util::FxHashSet;
@@ -126,11 +128,56 @@ impl Checker<'_, '_> {
         order: &mut CheckOrder,
         visit: &mut dyn FnMut(&mut Self, FileId, ExprId, Node) -> bool,
     ) -> bool {
-        ty.is_none()
-            && initializer.is_some()
-            && order.is_followed(file)
-            && order.is_resolved.insert((file, declaration))
-            && self.follow_node(file, self.hir(file).node(initializer), order, visit)
+        if ty.is_some()
+            || initializer.is_none()
+            || !order.is_followed(file)
+            || !order.is_resolved.insert((file, declaration))
+        {
+            return false;
+        }
+        let hir = self.hir(file);
+        let Some((callee, signature)) = self.quick_type_of_initializer(file, initializer) else {
+            return self.follow_node(file, hir.node(initializer), order, visit);
+        };
+        callee.is_some() && self.follow_node(file, hir.node(callee), order, visit)
+            || (signature.and_then(|signature| self.sig_decl(signature)))
+                .is_some_and(|(of, func, _)| self.follow_returned(of, func, order, visit))
+    }
+
+    /// `getQuickTypeOfExpression`, if it has a type for `e`. Returns what it checks of `e`: the callee of a call or a
+    /// `new` that has a single signature without type parameters. For a call it asks for the return type of that
+    /// signature, which is returned too. Of `x as T` it checks nothing.
+    fn quick_type_of_initializer(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<(ExprId, Option<SigId>)> {
+        let hir = self.hir(file);
+        let (call, kind) = match hir[e].kind {
+            ExprKind::Await(awaited) => return self.quick_type_of_initializer(file, awaited),
+            ExprKind::As { .. } => return Some((ExprId::NONE, None)),
+            ExprKind::Call(call) => (call, SignatureKind::Call),
+            ExprKind::New(call) => (call, SignatureKind::Construct),
+            _ => return None,
+        };
+        let Call { callee, chain, .. } = hir[call];
+        let is_call = kind == SignatureKind::Call;
+        if is_call
+            && (matches!(hir[callee].kind, ExprKind::Super)
+                || crate::bind::required_specifier(hir, e).is_some()
+                || self.is_symbol_or_symbol_for_call(file, e))
+        {
+            return None;
+        }
+        let called = self.type_of_expr(file, callee);
+        // `checkNonNullExpression`, but not for a call in an optional chain.
+        let func_type = match chain {
+            Chain::No => self.check_non_null_type_with_reporter(called, |_, _| {}),
+            _ => called,
+        };
+        let signature = self.single_signature(func_type, kind, AllowMembers::Yes)?;
+        (self.sig_type_params(signature).is_empty())
+            .then_some((callee, is_call.then_some(signature)))
     }
 
     fn follow_node(

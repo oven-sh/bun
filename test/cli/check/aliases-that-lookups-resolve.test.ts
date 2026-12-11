@@ -1,7 +1,7 @@
 // An import in a function isn't checked, so its circular definition is only reported where something else resolves the alias.
-// What a namespace's `export =` exports is checked since TypeScript 7.1, so a name that isn't found there resolves the
-// aliases around it. The `export =` itself has no target there, so the namespace exports no value and no cycle of
-// aliases goes through it.
+// What a namespace's `export =` exports is checked since TypeScript 7.1: an alias is resolved where the namespace is,
+// and a name that isn't found resolves the aliases around it. The `export =` itself has no target there, so the
+// namespace exports no value and no cycle of aliases goes through it.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -321,6 +321,36 @@ import a = N.c;
       "a.ts(2,13): error TS6196: 'I' is declared but never used.",
       "a.ts(3,3): error TS1063: An export assignment cannot be used in a namespace.",
       "a.ts(4,20): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    name: "an alias that `export =` in a namespace resolves first",
+    a: `export {};
+namespace N {
+  export = a;
+}
+import b = missing.x;
+import a = b.y;
+`,
+    errors: [
+      "a.ts(3,3): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(5,12): error TS2304: Cannot find name 'missing'.",
+      "a.ts(5,12): error TS2503: Cannot find namespace 'missing'.",
+    ],
+  },
+  {
+    name: "an alias that `export default` in a namespace resolves first",
+    a: `export {};
+namespace N {
+  export default a;
+}
+import b = missing.x;
+import a = b.y;
+`,
+    errors: [
+      "a.ts(3,3): error TS1319: A default export can only be used in an ECMAScript-style module.",
+      "a.ts(5,12): error TS2304: Cannot find name 'missing'.",
+      "a.ts(5,12): error TS2503: Cannot find namespace 'missing'.",
     ],
   },
 ];

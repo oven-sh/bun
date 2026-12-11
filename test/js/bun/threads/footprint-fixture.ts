@@ -35,7 +35,7 @@ function start(count: number) {
     });
     threads.push(thread);
   }
-  for (let seen; (seen = Atomics.load(state, "started")) < threads.length; ) Atomics.wait(state, "started", seen);
+  for (let seen; (seen = Atomics.load(state, "started")) < threads.length;) Atomics.wait(state, "started", seen);
 }
 
 async function end() {

@@ -86,6 +86,15 @@ impl Writer<'_, '_> {
             text.extend_from_slice(self.atoms.bytes(member));
         }
         let (start, end) = (self.file[key].pos, self.file[key].end);
+        // Only brackets keep the key apart from the keywords in `return(a)["b"]in c`.
+        let in_front = self.file.text.get((start as usize).wrapping_sub(1));
+        if in_front.is_some_and(u8::is_ascii_lowercase) {
+            text.insert(0, b' ');
+        }
+        let mut behind = self.file.text.iter().skip(end as usize);
+        if (behind.find(|&&it| it != b'!')).is_some_and(u8::is_ascii_lowercase) {
+            text.push(b' ');
+        }
         let text = self.atoms.intern(&text);
         (self.file.texts_written_by_loader).push(TextWrittenByLoader { start, end, text });
     }

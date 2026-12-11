@@ -406,6 +406,14 @@ impl<'p> Checker<'p, '_> {
                 if hir.kind(child) != Kind::Identifier {
                     return self.is_symbol_used_below(file, child, tested_symbol, target);
                 }
+                // `resolveEntityName` counts as a use, even of a name that is only assigned.
+                if let NodeData::Expr(e) = hir.data(child)
+                    && let ExprKind::Ident(name) = hir[e].kind
+                    && self.bound(file).is_write_only_access(hir, e)
+                {
+                    let scope = self.enclosing_scope_of_expr(file, e);
+                    self.note_use_of_tracked_name(file, scope, name, SymFlags::VALUE);
+                }
                 let child_symbol = self.get_symbol_at_location(file, child);
                 is_same_symbol(&child_symbol, tested_symbol)
                     && target.is_none_or(|(expr, tested_node)| {

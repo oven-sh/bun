@@ -606,16 +606,21 @@ impl Checker<'_, '_> {
             .iter()
             .chain(index.of(ExprTag::Assign))
         {
-            let (ExprKind::Binary { op, right, .. }
+            let (ExprKind::Binary { op, left, right }
             | ExprKind::Assign {
                 op: Some(op),
+                target: left,
                 value: right,
                 ..
             }) = hir[e].kind
             else {
                 continue;
             };
-            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) && is_checked(u, e) {
+            if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr)
+                && is_checked(u, e)
+                && self.is_arithmetic_operand(file, left)
+                && self.is_arithmetic_operand(file, right)
+            {
                 let location = Location::Expr(file, right);
                 self.note_evaluated(file, u, &mut evaluated, right, location);
             }
@@ -626,6 +631,16 @@ impl Checker<'_, '_> {
                 let location = Location::Member(file, EnumMemberId(i as u32));
                 self.note_evaluated(file, u, &mut evaluated, member.init, location);
             }
+        }
+    }
+
+    /// What `checkArithmeticOperandType` returns for the operand `e`.
+    fn is_arithmetic_operand(&mut self, file: FileId, e: ExprId) -> bool {
+        let ty = self.type_of_expr(file, e);
+        let ty = self.non_null_type(ty);
+        self.is_number_like(ty) || {
+            let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
+            self.is_assignable(ty, numeric)
         }
     }
 
@@ -701,8 +716,18 @@ impl Checker<'_, '_> {
                 ExprKind::Dot { .. } if is_property_access_entity_name_expression(hir, e) => {
                     self.note_qualified_name(file, u, e);
                 }
-                // A constant's initializer.
                 ExprKind::Ident(_) => {
+                    // `note_identifiers` omits a name that is assigned: `${x = 1}`.
+                    let bound = self.bound(file);
+                    let assigned = bound.symbol_of_expr(e);
+                    if assigned.is_some()
+                        && bound.symbol(assigned).flags.intersects(SymFlags::VALUE)
+                        && !u.is_inside_declaration_of(e, assigned)
+                        && self.value_of_other_declaration(file, e).is_none()
+                    {
+                        u.referenced[assigned.idx()] |= VALUE;
+                    }
+                    // A constant's initializer.
                     if let Some(symbol) =
                         self.resolve_entity_name_expression(file, e, SymFlags::VALUE)
                         && let Some((of, d)) = self.constant_variable_declaration(symbol, location)

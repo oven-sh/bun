@@ -2194,7 +2194,7 @@ impl<'p> Printer<'_, 'p, '_> {
 impl Checker<'_, '_> {
     /// `isUse` of a `resolveName` of the node builder, which starts in `scope` of `file`. Nothing
     /// reads `symbolReferenceLinks` once `checkSourceFile` has returned.
-    pub(super) fn note_use_of_tracked_name(
+    pub(in crate::check) fn note_use_of_tracked_name(
         &mut self,
         file: FileId,
         scope: ScopeId,

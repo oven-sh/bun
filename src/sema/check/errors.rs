@@ -3170,6 +3170,7 @@ bun_core::comptime_string_map! {
         b"Map" => (2583, 2583),
         b"Set" => (2583, 2583),
         b"Promise" => (2583, 2583),
+        b"Symbol" => (2583, 2583),
         b"WeakMap" => (2583, 2583),
         b"WeakSet" => (2583, 2583),
         b"Iterator" => (2583, 2583),

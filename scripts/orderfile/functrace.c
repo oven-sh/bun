@@ -164,7 +164,11 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old)
         if (old) memset(old, 0, sizeof *old);
         return 0;
     }
-    return real_sigaction(sig, act, old);
+    if (!armed || !act) return real_sigaction(sig, act, old);
+    // A handler has breakpoints too (see below). JavaScriptCore's block every signal.
+    struct sigaction copy = *act;
+    sigdelset(&copy.sa_mask, SIGTRAP);
+    return real_sigaction(sig, &copy, old);
 }
 
 // mimalloc's scavenger (and any library that wants a quiet background thread)

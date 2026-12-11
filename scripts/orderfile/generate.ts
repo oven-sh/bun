@@ -890,26 +890,44 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
   };
 }
 
-/** Compiles aot-fixture.js ahead of time, and returns a run that only starts and one that allocates enough to be collected. */
-export function aotWorkloads(bunProfile: string, scratch: string): Workload[] {
-  const cwd = join(scratch, "aot");
+/** Compiles `main`, which can import aot-fixture.js as `./fixture.js`, ahead of time in the new directory `cwd`. */
+function compileAheadOfTime(bunProfile: string, cwd: string, main: string): string {
   const exe = join(cwd, "orderfile-aot");
   mkdirSync(cwd);
   copyFileSync(join(here, "aot-fixture.js"), join(cwd, "fixture.js"));
-  // A program of one module skips most of module evaluation.
-  writeFileSync(join(cwd, "main.js"), `import "./fixture.js";\nprocess.exit(0);\n`);
+  writeFileSync(join(cwd, "main.js"), main);
   const build = runCommand([bunProfile, "build", "--compile", "--aot", "main.js", "--outfile", exe], {
     cwd,
     label: "bun build --compile --aot",
     timeout: WORKLOAD_TIMEOUT_MS,
   });
-  if (build.status !== 0) throw new Error(`could not compile aot-fixture.js\n${build.stdout}${build.stderr}`);
+  if (build.status !== 0) {
+    throw new Error(`could not compile ${basename(cwd)}-fixture.js\n${build.stdout}${build.stderr}`);
+  }
   if (!sameCode(bunProfile, exe)) {
     throw new Error(`--aot did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
   }
+  return exe;
+}
+
+/** Compiles aot-fixture.js ahead of time, and returns a run that only starts and one that allocates enough to be collected. */
+export function aotWorkloads(bunProfile: string, scratch: string): Workload[] {
+  const cwd = join(scratch, "aot");
+  // A program of one module skips most of module evaluation.
+  const exe = compileAheadOfTime(bunProfile, cwd, `import "./fixture.js";\nprocess.exit(0);\n`);
   return [
     { name: "aot startup", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "0" } },
     { name: "aot program", exe, args: [], cwd, env: { ORDERFILE_ITEMS: "100000" } },
+  ];
+}
+
+/** The same for threads-fixture.js. */
+export function threadsWorkloads(bunProfile: string, scratch: string): Workload[] {
+  const cwd = join(scratch, "threads");
+  const exe = compileAheadOfTime(bunProfile, cwd, readFileSync(join(here, "threads-fixture.js"), "utf8"));
+  return [
+    { name: "threads startup", exe, args: [], cwd, env: { ORDERFILE_JOBS: "0" } },
+    { name: "threads program", exe, args: [], cwd, env: { ORDERFILE_JOBS: "200" } },
   ];
 }
 
@@ -1120,7 +1138,9 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     await checkpoint(interrupted);
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : [...aotWorkloads(bunProfile, scratch), appWorkloads(bunProfile, scratch)]),
+      ...(windows ? [] : aotWorkloads(bunProfile, scratch)),
+      ...(process.platform === "linux" ? threadsWorkloads(bunProfile, scratch) : []),
+      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },

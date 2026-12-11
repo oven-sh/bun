@@ -17,7 +17,7 @@ class Item {
   }
 }
 
-function load(text) {
+export function load(text) {
   const items = [];
   for (const line of text.split("\n")) {
     const parent = items[items.length >> 3] ?? null;
@@ -28,7 +28,7 @@ function load(text) {
   return items;
 }
 
-function index(items) {
+export function index(items) {
   const byName = new Map();
   const lengths = new Map();
   const depths = new WeakMap();
@@ -45,7 +45,7 @@ function index(items) {
   return { names: new Set(byName.keys()), lengths: Array.from(lengths, ([, length]) => length), groups };
 }
 
-function summarize(items, { names, lengths, groups }) {
+export function summarize(items, { names, lengths, groups }) {
   const numbers = new Int32Array(lengths.length).fill(1);
   numbers.set(lengths.slice(1));
   const rows = items

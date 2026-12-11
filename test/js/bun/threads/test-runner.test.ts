@@ -81,3 +81,105 @@ test.concurrent.each(Object.entries(compiledRuns))(
   },
   120_000,
 );
+
+const threads = [0, 1, 2, 3];
+const rounds = Array.from({ length: 16 }, (_, round) => round);
+const meet = `
+  const arrived = new Int32Array(new SharedArrayBuffer(400));
+  globalThis.meet = step => {
+    Atomics.add(arrived, step, 1);
+    while (Atomics.load(arrived, step) < ${threads.length});
+  };
+`;
+
+async function expectCompiledRunToPass(files: Record<string, string>) {
+  using dir = tempDir("threads-test-runner", files);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--aot"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const testFiles = Object.keys(files).filter(name => name.endsWith(".test.js"));
+  expect(stderr).toContain(` ${testFiles.length} pass\n 0 fail\n`);
+  expect(exitCode).toBe(0);
+}
+
+test.concurrent.each([
+  ["may leave the cache", `for (const key in require.cache) if (key.endsWith("other.js")) delete require.cache[key];`],
+  ["imports a mock", `mock.module("./other.js", () => ({ other: 2 }));`],
+])(
+  "in a compiled run, threads make one instance of a module that %s",
+  async (_, setup) => {
+    const files: Record<string, string> = { "other.js": `export const other = 1;` };
+    const functions = Array.from({ length: 60 }, (_, i) => `export function get${i}() { return state; }`).join("\n");
+    for (const round of rounds) {
+      files[`shared${round}.js`] = `
+        import "./cycle${round}.js";
+        export { other } from "./other.js";
+        const state = {};
+        export const own = state;
+        ${functions}
+      `;
+      files[`cycle${round}.js`] = `import { get0 } from "./shared${round}.js"; globalThis.early = get0;`;
+      for (const name of threads.map(thread => `${round}-${thread}`)) {
+        files[`root${name}.js`] = `
+          import "./first${name}.js";
+          import { get59, own } from "./shared${round}.js";
+          export const seen = [get59, get59(), own];
+        `;
+        files[`first${name}.js`] = `import "./meet${name}.js"; import "./root${name}.js"; globalThis.first = ${round};`;
+        files[`meet${name}.js`] = `export {}; meet(${rounds.length + round});`;
+      }
+    }
+    files["main.test.js"] = `
+      import { expect, mock, test } from "bun:test";
+      ${setup}
+      ${meet}
+      const loads = [${threads.map(thread => `[${rounds.map(round => `() => import("./root${round}-${thread}.js")`)}]`)}];
+      async function loadAll(loads) {
+        const seen = [];
+        for (const [round, load] of loads.entries()) {
+          meet(round);
+          seen.push(...(await load()).seen);
+        }
+        return seen;
+      }
+      test("import", async () => {
+        const seen = await Promise.all(loads.map(own => new Thread(() => loadAll(own)).asyncJoin()));
+        expect(new Set(seen.flat()).size).toBe(${2 * rounds.length});
+      });
+    `;
+    await expectCompiledRunToPass(files);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "in a compiled run, threads get one import.meta of a module that has been loaded again since",
+  () => {
+    const user = `export { other } from "./other.js"; export const getMeta = () => import.meta;`;
+    const testFile = `
+      import { expect, test, vi } from "bun:test";
+      ${rounds.map(round => `import { getMeta as get${round} } from "./user${round}.js";`).join("\n")}
+      vi.mock("./other.js", () => ({ other: 2 }));
+      ${meet}
+      test("import.meta", () => {
+        const earlier = globalThis.getters;
+        globalThis.getters = [${rounds.map(round => `get${round}`)}];
+        if (!earlier) return;
+        const readers = [${threads}].map(() => new Thread(() => earlier.map((get, round) => (meet(round), get()))));
+        expect(new Set(readers.flatMap(reader => reader.join())).size).toBe(${rounds.length});
+      });
+    `;
+    return expectCompiledRunToPass({
+      ...Object.fromEntries(rounds.map(round => [`user${round}.js`, user])),
+      "other.js": `export const other = 1;`,
+      "a.test.js": testFile,
+      "b.test.js": testFile,
+    });
+  },
+  120_000,
+);

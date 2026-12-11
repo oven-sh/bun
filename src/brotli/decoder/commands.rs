@@ -10,7 +10,7 @@ use bun_highway::brotli_decoder::{
     self as machine, ContextParts, Destination, Distance, Format, Frame, Machine, MetaBlock,
     Progress, Root, SymbolLists, SymbolTree, Uncoded, Unfinished,
 };
-use bun_highway::{with_avx2, with_bmi2};
+use bun_highway::{out_of_line, with_bmi2};
 
 use super::bit_reader::BitReader;
 use super::huffman::{Forest, peek_symbol};
@@ -331,7 +331,7 @@ impl<'a> Ready<'a> {
         self.use_lanes(true);
         match (&mut self.machine, contexts.mode) {
             (Some(machine), None) => machine.set_literal_tree(contexts.first),
-            (Some(machine), Some(_)) => with_avx2(
+            (Some(machine), Some(_)) => out_of_line(
                 #[inline(always)]
                 || contexts.look_up(tables, machine.set_literal_trees(contexts.first)),
             )?,

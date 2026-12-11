@@ -133,7 +133,9 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
         returns,
         end,
         contains_this,
+        is_in_conditional_type,
         is_context_sensitive,
+        may_infer_parameter_types,
     } = *info;
     let scope = numbering.scope(scope);
     let returns: Vec<StmtId> = bound.ids(returns).collect();
@@ -146,7 +148,9 @@ fn describe_fn(info: &FnInfo, bound: &Bound<'_>, numbering: &Numbering) -> Strin
             returns,
             end,
             contains_this,
-            is_context_sensitive
+            is_in_conditional_type,
+            is_context_sensitive,
+            may_infer_parameter_types
         )
     )
 }
@@ -202,7 +206,7 @@ fn describe(
     #[rustfmt::skip]
     let BoundIn {
         block: _, ran_out_of_stack, is_unbound, is_bound_in_part, symbols, scopes, tables: _, entries, name_slots: _,
-        nested_names, ids,
+        has_signature_that_names_a_local, nested_names, ids,
         file_symbol, export_stars, ambient_modules, pattern_ambient_modules, global_augmentations,
         redeclarations, umd_globals, specifiers, module_augmentations, ambient_specifiers,
         commonjs_indicator, module_exports_property, expr_symbol, expr_parent, expr_flow,
@@ -220,7 +224,7 @@ fn describe(
         private_names_outside_class_bodies, classes_of_private_names, free_idents, alias_idents,
         idents_out_of_namespaces, arguments_objects, identifiers_in_parameters, jsdoc_param_errors,
         names_resolved_for_arguments, flow, flow_edges, flow_shared, context_sensitive, flow_depth,
-        has_loop_types_that_depend_on_order, expr_kinds, expr_kind_counts, kind_counts,
+        has_loop_types_that_depend_on_order, has_calls_in_comma_expressions, expr_kinds, expr_kind_counts, kind_counts,
         runtime: _,
     } = bound;
 
@@ -288,8 +292,8 @@ fn describe(
     ));
 
     push_fields!(described, scalar_text: ran_out_of_stack, is_unbound, is_bound_in_part, file_symbol, commonjs_indicator,
-        module_exports_property, flow_depth, has_loop_types_that_depend_on_order,
-        lists_assignment_patterns);
+        module_exports_property, flow_depth, has_loop_types_that_depend_on_order, has_signature_that_names_a_local,
+        has_calls_in_comma_expressions, lists_assignment_patterns);
     push_fields!(described, list_text: entries, nested_names, export_stars, ambient_modules,
         pattern_ambient_modules, global_augmentations, redeclarations, umd_globals, specifiers,
         module_augmentations, ambient_specifiers, expr_parent, stmt_parent,

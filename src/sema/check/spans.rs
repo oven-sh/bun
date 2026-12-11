@@ -1484,6 +1484,15 @@ impl<'s> Checker<'_, 's> {
             return (0, 0);
         };
         let name = match kind {
+            // "if it's reparsed, the node itself": an `@overload` tag.
+            StmtKind::Fn(f)
+                if hir
+                    .fns
+                    .get(f.idx())
+                    .is_some_and(|f| f.flags.contains(crate::hir::Flags::REPARSED)) =>
+            {
+                return (start, loc.end);
+            }
             StmtKind::Fn(f) => hir.fns.get(f.idx()).map(|f| (f.name, f.name_pos)),
             StmtKind::Class(c) => hir.classes.get(c.idx()).map(|c| (c.name, c.name_pos)),
             StmtKind::Interface(i) => hir.interfaces.get(i.idx()).map(|i| (i.name, i.name_pos)),
@@ -1629,7 +1638,8 @@ impl<'s> Checker<'_, 's> {
         );
         match member.kind {
             MemberKind::Property | MemberKind::Getter | MemberKind::Setter => {}
-            MemberKind::Method if is_in_class => {}
+            MemberKind::Method
+                if is_in_class && !member.flags.contains(crate::hir::Flags::REPARSED) => {}
             MemberKind::Constructor if !member.flags.contains(crate::hir::Flags::REPARSED) => {
                 let mut at = member.start as usize;
                 loop {
@@ -1844,6 +1854,9 @@ impl Checker<'_, '_> {
             NodeData::Expr(e) if hir.is_missing(node) => {
                 let pos = hir[e].end.min(hir[e].pos);
                 (pos, pos)
+            }
+            NodeData::Param(p) if hir[p].loc.pos == hir[p].loc.end => {
+                (hir[p].loc.pos, hir[p].loc.pos)
             }
             NodeData::Expr(e) => (
                 self.error_start_inside_parentheses(file, e),

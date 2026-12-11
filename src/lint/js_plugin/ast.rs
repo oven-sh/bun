@@ -18,6 +18,7 @@ use crate::estree::{Dialect, NodeType, Nodes, Object, Sink, VNode, Value};
 use crate::selector::{EsNode, Selector};
 use crate::span::Span;
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::mem::take;
 
@@ -437,7 +438,7 @@ impl<'a> Writer<'a, '_> {
             // oxlint keeps which flags there are, and writes them in the order of the alphabet.
             Value::Object(Object::Regex { pattern, flags }) if self.is_oxlint => {
                 let mut sorted = flags.to_vec();
-                sorted.sort_unstable();
+                sorted.sort_numbers();
                 self.pair(Tag::RegExpParts, Some(pattern), &sorted, span)
             }
             Value::Object(Object::Regex { pattern, flags }) => {

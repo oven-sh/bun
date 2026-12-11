@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -213,7 +214,7 @@ fn is_unsafe_for_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &m
             let assignments = known.assignments.entry(variable.key()).or_insert_with(|| {
                 let assignments = variable.references().filter(|it| it.is_write() && !it.is_init());
                 let mut starts: Vec<u32> = assignments.map(|it| it.ident().start()).collect();
-                starts.sort_unstable();
+                starts.sort_numbers();
                 starts
             });
             let first_in_loop = assignments.get(assignments.partition_point(|&it| it < whole.start));

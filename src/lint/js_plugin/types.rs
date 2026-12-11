@@ -12,6 +12,7 @@ use crate::ast::File;
 use crate::estree::TypeAtLocation;
 use crate::types::{Type, TypeFlags};
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
 
 /// `ts.TypeFlags` before TypeScript 6, by the bit of [`TypeFlags`], which has the values of TypeScript 6 and later.
@@ -113,7 +114,7 @@ impl Types {
                 ])
             })
             .collect();
-        rows.sort_unstable();
+        rows.shared_sort_unstable();
         self.words.extend(rows.iter().flatten());
     }
 }

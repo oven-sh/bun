@@ -88,7 +88,7 @@ fn record_property(
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     // ───────────────────────────── tokens ─────────────────────────────
 
     /// True if the token is the name `word`, which isn't a TypeScript keyword.

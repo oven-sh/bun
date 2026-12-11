@@ -834,12 +834,10 @@ import styles from "./styles.css" with { type: "file" };
 import { file, serve } from "bun";
 
 serve({
-  // Inside the compiled executable, file() on an embedded path returns an
-  // in-memory Blob, which routes only accepts wrapped in a Response.
   routes: {
-    "/favicon.ico": new Response(file(favicon)),
-    "/logo.png": new Response(file(logo)),
-    "/styles.css": new Response(file(styles)),
+    "/favicon.ico": file(favicon),
+    "/logo.png": file(logo),
+    "/styles.css": file(styles),
   },
   fetch(req) {
     return new Response("Not found", { status: 404 });
@@ -986,7 +984,7 @@ Bun puts each asset at the root of the executable, which is `import.meta.dir` in
 
 With `--aot`, an asset from outside the working directory is also at the root under its own name: `--asset ../../shared/data.txt` is at `/$bunfs/root/data.txt`. See [Files above the root](/compiler/compatibility#files-above-the-root) for the limits on `..` paths.
 
-`__dirname` and `__filename` are the paths your source file had on the build machine, so using them puts those paths in the executable. With `--aot`, Bun falls back to embedded files when such a path isn't on disk, so `path.join(__dirname, "public")` finds the files from `--asset ./public`.
+`__dirname` and `__filename` are the paths your source file had on the build machine, so using them puts those paths in the executable. With `--obfuscate`, they're the same as `import.meta.dirname` and `import.meta.filename`. With `--aot`, Bun falls back to embedded files when such a path isn't on disk, so `path.join(__dirname, "public")` finds the files from `--asset ./public`.
 
 You can also embed individual files with the `with { type: "file" }` import attribute, or by adding them as extra entry points. Entry points work for files that use the `file` loader (images, fonts and so on), and for `.wasm` and `.node` files. With `--aot`, Bun parses text files with an unknown extension, like `.svg` or `.csv`, as code, so use `--asset` for those.
 
@@ -1045,12 +1043,11 @@ import "./public/styles.css" with { type: "file" };
 import { embeddedFiles, serve } from "bun";
 
 // Build static routes from all embedded files
-const staticRoutes: Record<string, Response> = {};
+const staticRoutes: Record<string, Blob> = {};
 for (const blob of embeddedFiles) {
   // Remove hash from filename: "icon-a1b2c3d4.png" -> "icon.png"
   const name = blob.name.replace(/-[a-z0-9]+\./, ".");
-  // embeddedFiles are plain Blobs, which routes does not accept directly
-  staticRoutes[`/${name}`] = new Response(blob);
+  staticRoutes[`/${name}`] = blob;
 }
 
 serve({

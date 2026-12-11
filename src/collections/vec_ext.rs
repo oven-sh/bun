@@ -71,11 +71,6 @@ pub trait VecExt<T>: Sized {
     where
         T: Copy;
     fn ordered_remove(&mut self, index: usize) -> T;
-    /// Reserves `additional` and returns that many slots of spare capacity. The
-    /// caller writes some prefix then calls `set_len` to commit. Unlike
-    /// `spare_capacity_mut()` the returned slice is exactly `additional` long,
-    /// not `capacity - len`.
-    fn reserve_spare(&mut self, additional: usize) -> &mut [core::mem::MaybeUninit<T>];
 
     fn memory_cost(&self) -> usize;
     fn deep_clone_with<F>(&self, clone_one: F) -> Self
@@ -230,11 +225,6 @@ impl<T, A: Allocator + Default> VecExt<T> for Vec<T, A> {
     #[inline]
     fn ordered_remove(&mut self, index: usize) -> T {
         self.remove(index)
-    }
-    #[inline]
-    fn reserve_spare(&mut self, additional: usize) -> &mut [core::mem::MaybeUninit<T>] {
-        self.reserve(additional);
-        &mut self.spare_capacity_mut()[..additional]
     }
 
     #[inline]

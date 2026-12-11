@@ -191,7 +191,13 @@ impl Checker<'_, '_> {
         func: FnId,
     ) -> bool {
         let hir = self.hir(file);
-        self.check_grammar_modifiers(file, func)
+        // FOR SPEED: most functions have no modifiers.
+        let may_have_modifiers = match hir[func].kind {
+            FnKind::Expr | FnKind::Arrow => hir[func].flags.contains(Flags::ASYNC),
+            FnKind::FunctionType | FnKind::ConstructorType => false,
+            _ => true,
+        };
+        may_have_modifiers && self.check_grammar_modifiers(file, func)
             || self.check_grammar_type_parameter_list(hir, file, func)
             || self.check_grammar_parameter_list(hir, file, func)
             || self.check_grammar_arrow_function(hir, file, func)
@@ -235,8 +241,12 @@ impl Checker<'_, '_> {
             let is_optional = parameter.flags.contains(Flags::OPTIONAL);
             if parameter.flags.contains(Flags::REST) {
                 let name = hir[parameter.pat].pos;
+                // The `...` and the `?` that the reparser makes for a `@param` tag are positioned at the tag.
+                let tag = f.flags.contains(Flags::REPARSED).then_some(parameter.loc);
                 if i != f.params.len() - 1 {
-                    return if is_erased {
+                    return if let Some(tag) = tag {
+                        self.grammar_error_at((file, tag.pos, tag.end), 1014, &[])
+                    } else if is_erased {
                         self.grammar_error_on_token_before(file, name, b"...", 1014)
                     } else {
                         self.early_grammar_error_on_token_before(file, name, b"...", 1014)
@@ -255,6 +265,9 @@ impl Checker<'_, '_> {
                     }
                 }
                 if is_optional {
+                    if let Some(tag) = tag {
+                        return self.grammar_error_at((file, tag.pos, tag.end), 1047, &[]);
+                    }
                     let end = self.end_of_pat(file, parameter.pat);
                     return self.grammar_error_on_token_after(file, end, b'?', 1047);
                 }

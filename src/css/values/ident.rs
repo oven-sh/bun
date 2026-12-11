@@ -197,10 +197,10 @@ impl<'bump> IdentOrRef<'bump> {
         }
     }
 
-    pub(crate) fn as_original_string(self, symbols: &'bump [bun_ast::Symbol]) -> &'bump [u8] {
+    pub(crate) fn as_original_string(self, symbols: &[bun_ast::Symbol<'bump>]) -> &'bump [u8] {
         match self {
             Self::Ident(ident) => ident.v,
-            Self::Ref(r) => symbols[r.inner_index() as usize].original_name.slice(),
+            Self::Ref(r) => symbols[r.inner_index() as usize].original_name,
         }
     }
 

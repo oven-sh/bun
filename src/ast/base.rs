@@ -1,5 +1,3 @@
-use crate::symbol;
-
 // ───────────────────────────────── Index ─────────────────────────────────
 
 /// In some parts of Bun, we have many different IDs pointing to different things.
@@ -122,40 +120,3 @@ impl Default for Index {
 pub use crate::{Ref, RefInt, RefTag};
 
 const _: () = assert!(Ref::NONE.is_empty());
-
-// ─────────────── getSymbol dispatch trait ───────────────
-//
-// Different parts of the bundler use different formats of the symbol table.
-// In the parser you only have one array, and .sourceIndex() is ignored.
-// In the bundler, you have a 2D array where both parts of the ref are used.
-pub trait SymbolTable {
-    fn get_symbol(&mut self, r: Ref) -> &mut symbol::Symbol;
-}
-
-impl SymbolTable for [symbol::Symbol] {
-    #[inline]
-    fn get_symbol(&mut self, r: Ref) -> &mut symbol::Symbol {
-        &mut self[r.inner_index() as usize]
-    }
-}
-
-impl SymbolTable for Vec<symbol::Symbol> {
-    #[inline]
-    fn get_symbol(&mut self, r: Ref) -> &mut symbol::Symbol {
-        &mut self[r.inner_index() as usize]
-    }
-}
-
-// `impl SymbolTable for symbol::Map` (the bundler's 2-D table arm) lives next
-// to `Map` in `symbol.rs` — it does the `source_index + inner_index` lookup.
-
-/// `Ref` methods that need `Symbol` / JSON writer.
-impl Ref {
-    #[inline]
-    pub(crate) fn get_symbol<T: SymbolTable + ?Sized>(
-        self,
-        symbol_table: &mut T,
-    ) -> &mut symbol::Symbol {
-        symbol_table.get_symbol(self)
-    }
-}

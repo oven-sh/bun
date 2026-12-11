@@ -8,8 +8,7 @@
 //!
 //! For the parser that builds a JavaScript file's HIR ([`syntax::read`]), the same reader is all of
 //! jsdoc.go. A [`syntax::Syntax`] parses what the reader otherwise skips and receives the errors,
-//! and the result is the tags in [`syntax`]. One jsdoc.go function isn't ported: `parseSeeTag`. A
-//! `@see` tag is read as an unknown tag.
+//! and the result is the tags in [`syntax`].
 
 use self::syntax::{
     Callback, ClassName, DeclaredName, Name, Property, Signature, Syntax, TagKind, TagType,
@@ -1113,8 +1112,8 @@ impl<'a, 's> Reader<'a, 's> {
             b"type" => self.parse_type_tag(previous, start, &tag_name, Some(margin), indent_text),
             b"satisfies" => self.parse_satisfies_tag(start, margin, indent_text),
             b"exception" | b"throws" => self.parse_throws_tag(start, margin, indent_text),
-            b"see" => self.parse_see_tag(start, margin, indent_text),
             b"import" => self.parse_import_tag(start, margin, indent_text),
+            b"see" => self.parse_see_tag(start, margin, indent_text),
             _ => self.parse_unknown_tag(start, margin, indent_text),
         };
         let tag = self.finish_tag(kind, start, &tag_name);
@@ -1209,6 +1208,45 @@ impl<'a, 's> Reader<'a, 's> {
     ) -> TagKind<'a> {
         self.parse_trailing_tag_comments(start, self.scanner.full_start, indent, indent_text);
         TagKind::Other
+    }
+
+    /// `parseSeeTag`
+    fn parse_see_tag(&mut self, start: usize, margin: usize, indent_text: usize) -> TagKind<'a> {
+        let has_name_reference = match self.scanner.token {
+            // `isIdentifier`
+            JSDocToken::Identifier => {
+                let rest = self.text.get(self.scanner.pos..).unwrap_or_default();
+                !super::errors_declaration_emit::is_reserved_word(&self.token_value())
+                    && !rest.starts_with(b"://")
+            }
+            JSDocToken::OpenBrace => {
+                let state = self.mark();
+                let next = self.next_token();
+                self.rewind(state);
+                matches!(next, JSDocToken::Identifier | JSDocToken::PrivateIdentifier)
+            }
+            _ => false,
+        };
+        if has_name_reference {
+            self.parse_jsdoc_name_reference();
+        }
+        self.parse_unknown_tag(start, margin, indent_text)
+    }
+
+    /// `parseJSDocNameReference`. Consumes nothing if there's no name.
+    fn parse_jsdoc_name_reference(&mut self) {
+        let state = self.mark();
+        let has_brace = self.parse_optional(JSDocToken::OpenBrace);
+        if self.parse_jsdoc_link_name().is_empty() {
+            self.rewind(state);
+            return;
+        }
+        if has_brace && !self.parse_optional_jsdoc(JSDocToken::CloseBrace) {
+            self.error_at_token(1005, &[b"}"]);
+        }
+        // `Scan` may have read the token after the name to the end of the comment.
+        self.reset_pos(self.scanner.full_start);
+        self.next_token_jsdoc();
     }
 
     /// `parseSimpleTag` for a tag that represents `modifier`.
@@ -1573,36 +1611,6 @@ impl<'a, 's> Reader<'a, 's> {
     /// `parseThrowsTag`
     fn parse_throws_tag(&mut self, start: usize, margin: usize, indent_text: usize) -> TagKind<'a> {
         self.try_parse_type_expression();
-        self.parse_unknown_tag(start, margin, indent_text)
-    }
-
-    /// `parseSeeTag`
-    fn parse_see_tag(&mut self, start: usize, margin: usize, indent_text: usize) -> TagKind<'a> {
-        let has_name_reference = match self.scanner.token {
-            // `isIdentifier`
-            JSDocToken::Identifier => {
-                let rest = self.text.get(self.scanner.pos..).unwrap_or_default();
-                !super::errors_declaration_emit::is_reserved_word(&self.token_value())
-                    && !rest.starts_with(b"://")
-            }
-            JSDocToken::OpenBrace => {
-                let state = self.mark();
-                let next = self.next_token();
-                self.rewind(state);
-                matches!(next, JSDocToken::Identifier | JSDocToken::PrivateIdentifier)
-            }
-            _ => false,
-        };
-        // `parseJSDocNameReference`
-        if has_name_reference {
-            let has_brace = self.parse_optional(JSDocToken::OpenBrace);
-            self.parse_jsdoc_link_name();
-            if has_brace && !self.parse_optional_jsdoc(JSDocToken::CloseBrace) {
-                self.error_at_token(1005, &[token_to_string(JSDocToken::CloseBrace)]);
-            }
-            self.reset_pos(self.scanner.full_start);
-            self.next_token_jsdoc();
-        }
         self.parse_unknown_tag(start, margin, indent_text)
     }
 
@@ -2143,15 +2151,15 @@ impl<'a, 's> Reader<'a, 's> {
     /// `parseJSDocLinkName`. Returns an empty list if there's no name.
     fn parse_jsdoc_link_name(&mut self) -> Vec<Cow<'a, [u8]>> {
         let mut name = Vec::new();
-        match self.scanner.token {
-            JSDocToken::Identifier => name.push(self.parse_identifier_name()),
-            // `tokenIsIdentifierOrKeyword`
-            JSDocToken::PrivateIdentifier => {
-                name.push(self.token_value());
-                self.next_token();
-            }
-            _ => return name,
+        // `tokenIsIdentifierOrKeyword`
+        if !matches!(
+            self.scanner.token,
+            JSDocToken::Identifier | JSDocToken::PrivateIdentifier
+        ) {
+            return name;
         }
+        name.push(self.token_value());
+        self.next_token();
         while self.scanner.token == JSDocToken::Dot {
             name.push(match self.next_token() {
                 JSDocToken::PrivateIdentifier => Cow::default(),
@@ -2201,7 +2209,12 @@ impl<'a, 's> Reader<'a, 's> {
         self.skip_whitespace_or_asterisk();
         self.scanner.token == JSDocToken::OpenBrace
             && self.next_token_jsdoc() == JSDocToken::At
-            && self.next_token_jsdoc() == JSDocToken::Identifier
+            && self.is_next_jsdoc_token_link()
+    }
+
+    /// `isJSDocLinkTag`
+    fn is_next_jsdoc_token_link(&mut self) -> bool {
+        self.next_token_jsdoc() == JSDocToken::Identifier
             && matches!(&*self.token_value(), b"link" | b"linkcode" | b"linkplain")
     }
 }
@@ -2316,8 +2329,6 @@ pub mod syntax {
             const ARRAY = 1 << 3;
             /// `isConstTypeReference`: `const` without type arguments, and not in parentheses.
             const CONST = 1 << 4;
-            /// A reference to `Array` or `ReadonlyArray`, not qualified, with or without type arguments.
-            const ARRAY_REFERENCE = 1 << 5;
         }
     }
 

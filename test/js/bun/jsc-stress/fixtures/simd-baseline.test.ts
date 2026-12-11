@@ -302,8 +302,8 @@ describe("Brotli: Highway runtime dispatch", () => {
 
   // These depend on how bytes that are equally frequent get sorted.
   test.each([
-    { quality: 0, expected: 0xf3f68ec3 },
-    { quality: 3, expected: 0xf184f9d2 },
+    { quality: 0, expected: 0x492a37e2 },
+    { quality: 3, expected: 0xe600f1da },
   ])("each number of distinct bytes at quality $quality", ({ quality, expected }) => {
     const bytes = Array.from({ length: 700 }, (_, i) => Math.imul(i * i + 1, 0x9e3779b1) >>> 24);
     const streams = Array.from({ length: 256 }, (_, last) =>
@@ -326,7 +326,7 @@ describe("Brotli: Highway runtime dispatch", () => {
         params: { [constants.BROTLI_PARAM_QUALITY]: 0 },
       }),
     );
-    expect(Bun.hash.crc32(Buffer.concat(streams))).toBe(0x38d935b8);
+    expect(Bun.hash.crc32(Buffer.concat(streams))).toBe(0x4fb93913);
   });
 
   // Pairs of contexts cost the same to join, so their order decides.

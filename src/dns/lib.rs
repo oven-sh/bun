@@ -4,6 +4,7 @@ use core::ffi::c_int;
 use core::net::SocketAddr;
 #[cfg(not(windows))]
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -605,7 +606,22 @@ impl Order {
             bun_core::Global::exit(1)
         })
     }
+
+    /// The address family `fetch()` and `Bun.connect()` dial first. Process-wide, like the DNS cache they share, and set only by the CLI flag and the main thread.
+    pub fn for_connect() -> Order {
+        match CONNECT_ORDER.load(Ordering::SeqCst) {
+            4 => Order::Ipv4first,
+            6 => Order::Ipv6first,
+            _ => Order::Verbatim,
+        }
+    }
+
+    pub fn set_for_connect(order: Order) {
+        CONNECT_ORDER.store(order as u8, Ordering::SeqCst);
+    }
 }
+
+static CONNECT_ORDER: AtomicU8 = AtomicU8::new(Order::Verbatim as u8);
 
 /// A numeric address, or a host name within the RFC 1035 limits made of the bytes
 /// `bun_dns_client` allows in one or of non-ASCII bytes (UTF-8 mDNS names).
@@ -649,30 +665,5 @@ fn has_numeric_last_label(name: &[u8]) -> bool {
     match &name[last_dot.map_or(0, |dot| dot + 1)..] {
         [b'0', b'x', digits @ ..] => digits.iter().all(u8::is_ascii_hexdigit),
         digits => digits.iter().all(u8::is_ascii_digit),
-    }
-}
-
-/// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns the resolver backends + JSC
-/// stat counters). `bun_install` reaches it via a link-time extern
-/// rather than a `bun_runtime` crate dep, which would cycle.
-pub mod internal {
-    use core::ffi::c_void;
-
-    unsafe extern "Rust" {
-        /// `bun.dns.internal.prefetch` — kick off an async DNS resolution for
-        /// `(hostname, port)` so the result is cached by the time the connect
-        /// path needs it. The resolver/event-loop machinery lives in
-        /// `bun_runtime::dns_jsc::internal::prefetch`; lower-tier crates
-        /// (`bun_install`) reach it via this link-time extern to avoid a crate
-        /// cycle. Defined `#[no_mangle]` in `bun_runtime::dns_jsc`.
-        fn __bun_dns_prefetch(loop_: *const c_void, hostname: &[u8], port: u16);
-    }
-
-    #[inline]
-    pub fn prefetch<L>(loop_: *const L, hostname: &[u8], port: u16) {
-        // SAFETY: link-time extern of this signature. The macOS body dereferences
-        // `loop_`, for which the one caller passes its live uws loop.
-        unsafe { __bun_dns_prefetch(loop_.cast::<c_void>(), hostname, port) }
     }
 }

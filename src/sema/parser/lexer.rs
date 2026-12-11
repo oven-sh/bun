@@ -573,6 +573,19 @@ impl<'a> Lexer<'a> {
         self.src.get(pos).copied().unwrap_or(0)
     }
 
+    /// Scans the token whose full start is `pos`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn seek(&mut self, pos: u32) {
+        let start = pos.saturating_sub(1);
+        self.reset(Mark {
+            start,
+            end: pos,
+            ..self.mark()
+        });
+        self.next();
+    }
+
     /// Scans the next token.
     #[inline(always)]
     pub(crate) fn next(&mut self) {

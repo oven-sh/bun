@@ -54,6 +54,23 @@ impl Checker<'_, '_> {
         self.p.is_in_compile_build(file)
             && matches!(self.hir(file)[declaration].kind, VarKind::Const)
     }
+
+    /// For TypeScript such a constant is a `symbol`, which gives an object literal with that key an index signature.
+    pub(in crate::check) fn may_have_symbol_index_signature(
+        &mut self,
+        object: TypeId,
+        key: TypeId,
+    ) -> bool {
+        if !self.files().is_compile_build() || key != TypeId::ANY && key != TypeId::SYMBOL {
+            return false;
+        }
+        let atoms = self.atoms();
+        let Some(members) = self.members(object) else {
+            return false;
+        };
+        let mut properties = members.shape().props.iter();
+        properties.any(|property| atoms.is_symbol_name(property.name))
+    }
 }
 
 impl<'s> Checker<'_, 's> {

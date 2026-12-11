@@ -41,6 +41,7 @@ mod stmt;
 mod ty;
 pub mod walk;
 
+use bun_sort::SortByNumber;
 pub use decl::*;
 pub use expr::*;
 pub use list::{Iter as ListIter, List};
@@ -809,7 +810,7 @@ impl<'a> File<'a> {
                 .filter(|it| matches!(it.kind, hir::ExprKind::Dot { .. }))
                 .map(|it| (it.pos, it.end))
                 .collect();
-            tags.sort_unstable();
+            tags.sort_numbers();
             tags.into_boxed_slice()
         });
         let after = tags.partition_point(|it| it.0 <= pos);

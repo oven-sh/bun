@@ -26,6 +26,7 @@ use bun_sema::hir::{
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 #[derive(Default)]
@@ -494,11 +495,11 @@ fn collect_loads(
             is_hoisted: false,
             position: text.place_of(hir[spelling.text].pos),
         }));
-        of_file.sort_by_key(|load| (!load.is_hoisted, load.position));
+        of_file.sort_by_number(|load| (!load.is_hoisted, load.position));
         let has_deferred_load = (of_file.iter()).any(|load| load.timing == LoadTiming::Deferred);
         let first_effect_position = match has_deferred_load {
             true => {
-                calls.sort_unstable();
+                calls.sort_numbers();
                 text.find_first_effect_of_body(&calls)
             }
             false => 0,
@@ -545,7 +546,7 @@ fn find_files_found_by_name(
             }
         }
     }
-    found.sort_unstable();
+    found.sort_numbers();
     found.dedup();
     found
 }
@@ -573,7 +574,7 @@ fn find_moved_statements(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
             moved
         })
         .collect();
-    moved.sort_by_key(|&(start, _)| start);
+    moved.sort_by_number(|&(start, _)| start);
     moved
 }
 
@@ -1215,7 +1216,7 @@ fn find_files_that_may_be_loaded_behind_throw(
     settled_times: &[u32],
     mut possible_loads: Vec<PossibleLoad>,
 ) -> Vec<bool> {
-    possible_loads.sort_by_key(|load| load.earliest_time);
+    possible_loads.sort_by_number(|load| load.earliest_time);
     let mut is_followed = vec![[false; 2]; settled_times.len()];
     let mut is_any_file_followed = [false; 2];
     let mut is_file_found_by_name_followed = [false; 2];

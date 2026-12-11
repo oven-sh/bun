@@ -1362,7 +1362,7 @@ fn string_map(value: &Json) -> Option<Vec<ExtensionRewrite>> {
     let mut entries: Vec<ExtensionRewrite> = entries.collect::<Option<_>>()?;
     // If a name is repeated, the last value counts.
     entries.reverse();
-    entries.shared_sort_by(|a, b| a.source.cmp(&b.source));
+    entries.shared_sort_by_as_go(|a, b| a.source.cmp(&b.source));
     entries.dedup_by(|next, first| next.source == first.source);
     Some(entries)
 }
@@ -2321,7 +2321,7 @@ fn base_paths(path: &[u8], includes: &[Vec<u8>], case_sensitive: bool) -> Vec<Ve
     if case_sensitive {
         include_bases.shared_sort();
     } else {
-        include_bases.shared_sort_by(|a, b| compare_strings_case_insensitive(a, b));
+        include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
     }
     for base in include_bases {
         if (out.iter()).all(|known| !contains_path(known, &base, case_sensitive)) {

@@ -373,12 +373,15 @@ pub(crate) fn relative_from_file(from: &[u8], to: &[u8], is_case_sensitive: bool
 /// `verifyProjectReferences`: returns the diagnostics for the projects `root` references, directly
 /// or transitively, each with the configuration file that references it. `resolved` is
 /// `configToProjectReference`: it maps a configuration file's `tspath.Path` to its project, if the
-/// file can be read.
+/// file can be read. `is_build` is true under `tsc -b`.
 pub fn verify_project_references<'a>(
     root: &'a Project,
+    is_build: bool,
     resolved: &dyn Fn(&[u8]) -> Option<&'a Project>,
 ) -> Vec<(&'a [u8], Problem)> {
-    let build_info_file_name = if root.options.suppress_output_path_check {
+    // `GetBuildInfoFileName`
+    let has_build_info = |project: &Project| is_build || project.options.is_incremental;
+    let build_info_file_name = if root.options.suppress_output_path_check || !has_build_info(root) {
         Vec::new()
     } else {
         root.get_build_info_file_name()
@@ -417,6 +420,7 @@ pub fn verify_project_references<'a>(
             }
         }
         if !build_info_file_name.is_empty()
+            && has_build_info(config)
             && build_info_file_name == config.get_build_info_file_name()
         {
             report(6377, &[&displayed_path(&build_info_file_name), &reference]);

@@ -5,6 +5,7 @@ use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{
     CodeFile, CodeResolution, ComputedCandidate, ComputedResolution, ParsedFile, SiteResolution,
 };
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -225,7 +226,7 @@ impl<'a> ReachWhileLoading<'a> {
         imports.retain(|&(importer, imported)| {
             told.insert((importer, library.version(importer), imported))
         });
-        imports.sort_unstable();
+        imports.sort_numbers();
         imports
             .into_iter()
             .filter_map(|(importer, imported)| {

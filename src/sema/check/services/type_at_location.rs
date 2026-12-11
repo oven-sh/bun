@@ -474,7 +474,7 @@ impl<'p, 's> Checker<'p, 's> {
         meaning: SymFlags,
     ) -> Option<Sym> {
         let files = self.files();
-        files.resolve_entity_with(file, scope, names, meaning, false, self)
+        files.resolve_entity_with(file, scope, names, meaning, false, &mut &mut *self)
     }
 }
 

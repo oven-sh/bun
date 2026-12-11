@@ -78,7 +78,7 @@ impl MemoryAccessor {
                 -2 => break,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
-                    let pid = crate::output::getpid();
+                    let pid = crate::ffi::getpid();
                     let local = libc::iovec {
                         iov_base: buf.as_mut_ptr().cast(),
                         iov_len: buf.len(),
@@ -699,7 +699,10 @@ pub fn capture_from_context(
             let rf = unsafe {
                 ntdll::RtlLookupFunctionEntry(control_pc, &mut image_base, core::ptr::null_mut())
             };
-            let compiled_frame = if rf.is_null() {
+            // The one row that compiled code has passes over its frames without a frame record.
+            let compiled_frame = if rf.is_null()
+                || HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
+            {
                 compiled_frame_at_return_address(control_pc as usize)
             } else {
                 None

@@ -188,7 +188,7 @@ fn parse_stretch(
     // The checker reads no JSDoc comment of a declaration file.
     let reads_typescript_jsdoc = false;
     let jsdoc = jsdoc::State::new(&options, true, reads_typescript_jsdoc);
-    let mut parser = Parser::<false, false>::new(lx, file, stacks, declared, options, jsdoc);
+    let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
     if from.is_in_namespace {
         parser.enter_module_block();
     }
@@ -227,7 +227,7 @@ fn parse_stretch(
     (parsed, end)
 }
 
-impl Parser<'_, false, false> {
+impl Parser<'_, false> {
     /// Parses whole statements up to the first that ends at `until` or later, the end of the list or an error, and leaves
     /// them on the stack. Returns the end of the last one.
     fn stretch(&mut self, until: u32) -> u32 {
@@ -250,10 +250,10 @@ impl Parser<'_, false, false> {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(super) fn may_be_parsed_ahead(&self) -> bool {
-        !GENERAL && !COMMENTS && self.full_start() >= self.ahead.next
+        !GENERAL && self.full_start() >= self.ahead.next
     }
 
     /// Call before a statement of the file or of a namespace. Returns the statements from here on that are parsed already,

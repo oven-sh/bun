@@ -6,7 +6,7 @@
 //
 // C++: the out-of-line half of std::string and friends lives in libc++.1.dylib, so a buffer can be allocated in the
 // executable and released in the dylib, or the other way around. operator new and operator delete are therefore
-// exported (replacedOperatorNewSymbols in scripts/build/deps/mimalloc.ts): dyld binds every image in the process to
+// exported (replacedOperatorNewSymbols in scripts/build/darwin-allocator.ts): dyld binds every image in the process to
 // them. operator new looks at who called it: another image gets a block from the system allocator.
 //
 // free, realloc and operator delete look the pointer up and give a block that is not mimalloc's back to the zone that
@@ -21,7 +21,7 @@
 
 #if OS(DARWIN) && USE(BUN_MIMALLOC) && !ASAN_ENABLED
 
-#include "mimalloc.h"
+#include "bun_malloc.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -56,6 +56,12 @@ NEVER_INLINE void* moveSystemBlock(void* block, size_t newSize)
     std::memcpy(result, block, std::min(malloc_size(block), newSize));
     freeSystemBlock(block);
     return result;
+}
+
+// malloc_zone_memalign returns null for an alignment below sizeof(void*), which llvm::allocate_buffer passes.
+ALWAYS_INLINE void* allocateAlignedSystemBlock(size_t size, std::align_val_t alignment)
+{
+    return malloc_zone_memalign(malloc_default_zone(), std::max(static_cast<size_t>(alignment), sizeof(void*)), size);
 }
 
 // Where the executable's code is: it starts with the Mach-O header. `bun build --compile --trim` removes unused code and
@@ -186,7 +192,7 @@ BUN_OPERATOR_NEW operator new(size_t size, std::align_val_t alignment)
 {
     if (BUN_CALLED_FROM_EXECUTABLE) [[likely]]
         return mi_new_aligned(size, static_cast<size_t>(alignment));
-    void* block = malloc_zone_memalign(malloc_default_zone(), static_cast<size_t>(alignment), size);
+    void* block = allocateAlignedSystemBlock(size, alignment);
     return block ? block : mi_new_aligned(size, static_cast<size_t>(alignment));
 }
 
@@ -194,7 +200,7 @@ BUN_OPERATOR_NEW operator new[](size_t size, std::align_val_t alignment)
 {
     if (BUN_CALLED_FROM_EXECUTABLE) [[likely]]
         return mi_new_aligned(size, static_cast<size_t>(alignment));
-    void* block = malloc_zone_memalign(malloc_default_zone(), static_cast<size_t>(alignment), size);
+    void* block = allocateAlignedSystemBlock(size, alignment);
     return block ? block : mi_new_aligned(size, static_cast<size_t>(alignment));
 }
 
@@ -202,14 +208,14 @@ BUN_OPERATOR_NEW operator new(size_t size, std::align_val_t alignment, const std
 {
     if (BUN_CALLED_FROM_EXECUTABLE) [[likely]]
         return mi_new_aligned_nothrow(size, static_cast<size_t>(alignment));
-    return malloc_zone_memalign(malloc_default_zone(), static_cast<size_t>(alignment), size);
+    return allocateAlignedSystemBlock(size, alignment);
 }
 
 BUN_OPERATOR_NEW operator new[](size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
 {
     if (BUN_CALLED_FROM_EXECUTABLE) [[likely]]
         return mi_new_aligned_nothrow(size, static_cast<size_t>(alignment));
-    return malloc_zone_memalign(malloc_default_zone(), static_cast<size_t>(alignment), size);
+    return allocateAlignedSystemBlock(size, alignment);
 }
 
 #undef BUN_CALLED_FROM_EXECUTABLE

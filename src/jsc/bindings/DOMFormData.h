@@ -30,7 +30,6 @@
 
 #pragma once
 
-#include "ContextDestructionObserver.h"
 #include "ExceptionOr.h"
 #include <variant>
 #include <wtf/RefCounted.h>
@@ -45,14 +44,10 @@ class HTMLElement;
 class HTMLFormElement;
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(DOMFormData);
 
-class DOMFormData : public RefCounted<DOMFormData>, public ContextDestructionObserver {
+class DOMFormData : public RefCounted<DOMFormData> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(DOMFormData, DOMFormData);
 
 public:
-    // ContextDestructionObserver.
-    void ref() const final { RefCounted::ref(); }
-    void deref() const final { RefCounted::deref(); }
-
     using FormDataEntryValue = std::variant<String, RefPtr<Blob>>;
 
     struct Item {
@@ -60,8 +55,8 @@ public:
         FormDataEntryValue data;
     };
 
-    static Ref<DOMFormData> create(ScriptExecutionContext*);
-    static ExceptionOr<Ref<DOMFormData>> create(ScriptExecutionContext*, StringView urlEncodedString);
+    static Ref<DOMFormData> create();
+    static ExceptionOr<Ref<DOMFormData>> create(StringView urlEncodedString);
 
     const Vector<Item>& items() const { return m_items; }
 
@@ -77,8 +72,6 @@ public:
     size_t count() const { return m_items.size(); }
     size_t memoryCost() const;
 
-    String toURLEncodedString();
-
     class Iterator {
     public:
         explicit Iterator(DOMFormData&);
@@ -92,7 +85,7 @@ public:
     Iterator createIterator(const ScriptExecutionContext* context) { return Iterator { *this }; }
 
 private:
-    explicit DOMFormData(ScriptExecutionContext*);
+    DOMFormData() = default;
 
     ExceptionOr<void> appendItem(Item&&);
     ExceptionOr<void> set(const String& name, Item&&);

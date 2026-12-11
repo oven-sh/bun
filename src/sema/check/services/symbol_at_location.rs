@@ -777,7 +777,7 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
             }
             if name == known::default && matches!(prop.source, PropSource::Type(_)) {
                 let module = match self.c.data(ty) {
-                    TypeData::Synth(shape) => shape.default_of,
+                    TypeData::Synth(shape) => shape.default_of(),
                     TypeData::Anon {
                         origin:
                             Origin::Namespace {
@@ -1013,12 +1013,12 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
         if let TypeData::Synth(shape) = self.c.data(ty) {
             // `getInstantiationExpressionType`
-            if shape.instantiation_expression.is_some() {
+            if shape.instantiation_expression().is_some() {
                 let name = self.c.atoms().intern(b"__instantiationExpression");
                 return Some(self.named_symbol(Key::Undeclared(name), name));
             }
             // `getRestType`: the symbol of the `...rest` that declares it.
-            if shape.symbol.is_none()
+            if shape.symbol().is_none()
                 && let Some((file, start, ExprId::NONE)) = shape.symbol_declared_at
                 && file == self.file
             {

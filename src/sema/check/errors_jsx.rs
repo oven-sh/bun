@@ -528,7 +528,7 @@ impl Checker<'_, '_> {
         let ty = self.jsx_effective_first_argument(file, e, signature);
         // Cacheable only if computed from the cached signature.
         if self.p.calls.get(&self.task, &(file, e)) == Some(resolved) {
-            (self.p.jsx_attributes_types).insert(&self.task, (file, j), ty);
+            (self.p.jsx_attributes_types).insert(&mut self.task, (file, j), ty);
         }
         Some(ty)
     }
@@ -589,6 +589,8 @@ impl Checker<'_, '_> {
     ) -> TypeId {
         self.push_contextual_type(file, e, Some(contextual_type), false);
         let outer_expression = self.enter_jsx_attributes(file, e);
+        let outer_node = self.node_in_progress;
+        self.begin_jsx_attributes(file, e);
         let ty = if is_checked_once {
             self.inference_contexts.push(InferenceContextInfo {
                 file,
@@ -621,6 +623,7 @@ impl Checker<'_, '_> {
             )
         };
         self.expression_without_query = outer_expression;
+        self.node_in_progress = outer_node;
         self.pop_contextual_type();
         ty
     }
@@ -634,6 +637,15 @@ impl Checker<'_, '_> {
             .replace((CurrentNode::Node(file, attributes), self.stack.len()))
     }
 
+    /// `checkExpressionEx(node.Attributes(), ..)` sets `currentNode`.
+    fn begin_jsx_attributes(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        if matches!(hir[e].kind, ExprKind::Jsx(j) if !hir[j].attrs.is_empty()) {
+            let attributes = CurrentNode::JsxAttributes(file, e);
+            self.node_in_progress = Some((attributes, self.stack.len()));
+        }
+    }
+
     /// `checkApplicableSignatureForJsxCallLikeElement`
     pub(super) fn check_applicable_signature_for_jsx_call_like_element(
         &mut self,
@@ -643,7 +655,7 @@ impl Checker<'_, '_> {
         relation: Relation,
         check_mode: CheckMode,
         is_checked_once: bool,
-        report_errors: bool,
+        report: Option<&mut usize>,
     ) -> bool {
         let hir = self.hir(file);
         let ExprKind::Jsx(j) = hir[e].kind else {
@@ -668,6 +680,10 @@ impl Checker<'_, '_> {
         } else {
             attributes_type
         };
+        let reports_errors = report.is_some();
+        if let Some(from) = report {
+            *from = self.reported.len();
+        }
         let error_node = if tag.is_none() {
             (file, hir[e].pos, hir[j].opening_end)
         } else {
@@ -677,7 +693,7 @@ impl Checker<'_, '_> {
             && self.jsx_intrinsic_tag_name(file, tag).is_none()
             && let Some((least, factory, most)) = self.jsx_tag_expects_too_many_arguments(file, e)
         {
-            if !report_errors {
+            if !reports_errors {
                 return false;
             }
             // `entityNameToString`
@@ -706,7 +722,7 @@ impl Checker<'_, '_> {
             self.add_diagnostic(diagnostic);
             return false;
         }
-        let error_node = report_errors.then_some(error_node);
+        let error_node = reports_errors.then_some(error_node);
         let (source, target) = (check_attributes_type, param_type);
         self.check_jsx_attributes_related_to(file, e, source, target, relation, error_node)
     }
@@ -726,7 +742,12 @@ impl Checker<'_, '_> {
         let ExprKind::Jsx(j) = hir[e].kind else {
             return true;
         };
-        if self.related(source, target, relation) {
+        // `checkJsxAttribute` has got the contextual type of each attribute, which is resolved here.
+        let outer_node = self.node_in_progress;
+        self.begin_jsx_attributes(file, e);
+        let are_related = self.related(source, target, relation);
+        self.node_in_progress = outer_node;
+        if are_related {
             return true;
         }
         // `elaborateError`: a fragment has no attributes to elaborate into.

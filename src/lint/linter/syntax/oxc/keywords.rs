@@ -15,6 +15,7 @@ use crate::tokens::{skip_trivia, token_len};
 use crate::utils::oxlint::{can_be_script_or_module, source_type};
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{self, DiagnosticKind, PatKind, TypeNodeKind};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -732,7 +733,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     }
     let positions = hir.keyword_identifier_positions.iter();
     let mut positions: SmallVec<[u32; 8]> = positions.copied().collect();
-    positions.sort_unstable();
+    positions.sort_numbers();
     positions.dedup();
     let recorded: SmallVec<[(u32, bool); 8]> = positions.iter().map(|&at| (at, false)).collect();
     let mut checks = Checks {

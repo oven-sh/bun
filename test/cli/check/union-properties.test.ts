@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { bunExe, isASAN, isDebug, tempDir } from "harness";
-import { endChildren } from "../children";
-import { linesOf, tsc } from "./differential";
+import { bunExe, isASAN, isDebug, runCommandMaxRSS, tempDir } from "harness";
+import { endChildren, longLimit } from "../children";
+import { env, linesOf, tsc } from "./differential";
 
 afterAll(endChildren);
 
@@ -5045,3 +5045,73 @@ test.concurrent.skipIf(!tsc)("matches tsc on a theme's style rules for 3, 8 and 
   );
   for (const lines of ours) expect(byFile(lines)).toEqual(byFile(theirs));
 });
+
+// Subtype reduction reads every property of a member, in search of one with a unit type. It takes millions of them to
+// show in the peak or to reach a limit, which is too many for a debug or sanitized build.
+const withMethods = (types: number, methods: number, returned = "T") => `export {};
+declare const flag: boolean;
+interface Many<T, Same = string> { ${each(methods, i => `m${i}(): ${returned};`, " ")} }
+declare const ${each(types, i => `many${i}: Many<${i}>`, ", ")};
+`;
+const reducedOneByOne = (types: number) => each(types, i => `flag ? many${i} : /x/;`, " ") + "\n";
+const reducedTogether = (types: number) => `const all = [${each(types, i => `many${i}`, ", ")}];\n`;
+const wrong = "const wrong: string = 1;\n";
+const wrongAt = (line: number) => `a.ts(${line},7): error TS2322: Type 'number' is not assignable to type 'string'.`;
+
+test.skipIf(isDebug || isASAN).each([
+  // Instantiating each method takes about 95 MB.
+  ["differ between its members", 1000, "T"],
+  // These have one instantiation for all members, but a table entry for each takes about 100 MB.
+  ["its members have in common", 5000, "Same"],
+])("reducing a union takes little memory for the methods that %s", async (_, types, returned) => {
+  async function peakMegabytes(methods: number) {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": withMethods(types, methods, returned) + reducedOneByOne(types) + wrong,
+    });
+    const cmd = [bunExe(), "check", "--threads", "1"];
+    const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
+    expect(stdout.trim()).toBe(wrongAt(6));
+    expect(exitCode).toBe(1);
+    return maxRSS / 1024 / 1024;
+  }
+  const [few, many] = await Promise.all([peakMegabytes(1), peakMegabytes(900)]);
+  expect(many - few).toBeLessThan(40);
+});
+
+test.concurrent.skipIf(isDebug || isASAN).each([
+  [
+    "count toward the limit of one expression",
+    reducedTogether(300) + wrong,
+    ["a.ts(5,13): error TS2589: Type instantiation is excessively deep and possibly infinite.", wrongAt(6)],
+  ],
+  ["count only the first time in a file", reducedOneByOne(300) + reducedTogether(300) + wrong, [wrongAt(7)]],
+])(
+  "the methods that reducing a union reads %s",
+  async (_, statements, errors) => {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": withMethods(300, 17_000) + statements,
+    });
+    const root = String(dir);
+    expect(await linesOf([bunExe(), "check"], root, root)).toEqual(errors);
+  },
+  longLimit,
+);
+
+test.concurrent.skipIf(isDebug || isASAN)(
+  "a method that an index signature has read doesn't count again when reducing a union there",
+  async () => {
+    using dir = tempDir("bun-check-methods", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `${withMethods(300, 9000, "Same")}interface Read { ${each(9000, i => `m${i}: object;`, " ")} }
+type Box<L> = { x: 1; [key: number]: L extends Read[] ? ([L[number], RegExp] extends [infer U, infer U] ? U : never) : never };
+declare const box: Box<[${each(300, i => `Many<${i}>`, ", ")}]>;
+box.x;
+${wrong}`,
+    });
+    const root = String(dir);
+    expect(await linesOf([bunExe(), "check"], root, root)).toEqual([wrongAt(9)]);
+  },
+  longLimit,
+);

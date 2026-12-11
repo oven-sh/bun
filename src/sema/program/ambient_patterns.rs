@@ -12,6 +12,7 @@ use crate::bind::Decl;
 use crate::hir::{ExprId, ExprKind, MemberKind, ModuleName, TypeNodeId, TypeNodeKind};
 use crate::util::FxHashMap;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 /// A property of the type literal after `with`.
@@ -142,14 +143,14 @@ impl<'s> Files<'s> {
             {
                 values.clear();
             }
-            values.sort_unstable_by_key(|it| it.0);
+            values.sort_by_number(|it| it.0);
             values.dedup();
             found.push(ModuleAttribute {
                 name,
                 values: slice_in(&values, self.arena),
             });
         }
-        found.sort_unstable_by_key(|it| it.name.0);
+        found.sort_by_number(|it| it.name.0);
         slice_in(&found, self.arena)
     }
 

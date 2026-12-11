@@ -10,7 +10,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::is_close;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::explain::Line;
-use super::sink::held;
+use super::sink::{Reported, held};
 use super::*;
 use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
@@ -315,6 +315,9 @@ impl<'p> Checker<'p, '_> {
         let ExprKind::Index { obj, index, .. } = self.hir(file).checked_kind(e) else {
             return;
         };
+        if self.may_have_symbol_index_signature(object, key) {
+            return;
+        }
         let at_access = self.span_of_expr(file, e);
         let at_index = self.span_of_parenthesized_expr(file, index);
         let is_target = self.is_assignment_target(file, e);
@@ -518,7 +521,9 @@ impl<'p> Checker<'p, '_> {
         let Some(symbol) = self.symbol_of_identifier(file, index, name) else {
             return false;
         };
-        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE) {
+        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE)
+            || !self.may_be_in_for_in_statement(file, index)
+        {
             return false;
         }
         let (mut child, mut node) = (hir.child(index), hir.parent(hir.child(index)));
@@ -536,6 +541,25 @@ impl<'p> Checker<'p, '_> {
             (child, node) = (node, hir.parent(node));
         }
         false
+    }
+
+    /// Reads the binder's tables, so that a file doesn't allocate `File::parents` for an ordinary `a[i]`.
+    fn may_be_in_for_in_statement(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut node = Parent::Expr(e);
+        loop {
+            node = match self.parent_of_node(file, node) {
+                // The tables leave out the statements around an import's attributes and an invalid heritage clause.
+                Parent::File => {
+                    return !matches!(node, Parent::Stmt(_)) || bound.is_unchecked(e.idx());
+                }
+                Parent::None => return true,
+                Parent::Stmt(s) if s.is_some() && matches!(hir[s].kind, StmtKind::ForIn { .. }) => {
+                    return true;
+                }
+                parent => parent,
+            };
+        }
     }
 
     /// `getForInVariableSymbol`
@@ -580,11 +604,12 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let statics = self.type_of_symbol(target);
-        // `prototype`, and the exports of a namespace merged with the class, aren't declared `static`.
+        // `IsStatic(prop.ValueDeclaration)`. `prototype`, the exports of a namespace merged with the class, and the
+        // members of an interface that the class inherits from, aren't declared `static`.
         self.prop_ref(statics, name).is_some_and(|(prop, _)| {
             matches!(
                 self.value_declaration_of_prop(prop),
-                Some((_, Decl::Member(_)))
+                Some((file, Decl::Member(m))) if self.hir(file)[m].flags.contains(Flags::STATIC)
             )
         })
     }
@@ -612,8 +637,13 @@ impl<'p> Checker<'p, '_> {
             };
             for prop in &members.shape().props {
                 let candidate = written_name(self.atoms().bytes(prop.name));
-                if candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
-                    || !is_close(text, candidate)
+                let is_candidate = !candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
+                    && is_close(text, candidate);
+                // `isValidPropertyAccessForCompletions` comes before the names are compared. For a protected property it
+                // requests the base types of the classes around the access.
+                let requests_base_types =
+                    access.is_some() && prop.flags.contains(PropFlags::PROTECTED);
+                if !is_candidate && !requests_base_types
                     || self.is_union(object)
                         && !self.get_property_of_type(object, prop.name).is_some()
                 {
@@ -649,7 +679,7 @@ impl<'p> Checker<'p, '_> {
                         }
                     }
                 };
-                if !is_within_reach {
+                if !is_candidate || !is_within_reach {
                     continue;
                 }
                 // `compareSymbols` breaks ties between equally close candidates.
@@ -746,7 +776,8 @@ impl<'p> Checker<'p, '_> {
         member: MemberId,
         name: Atom,
     ) -> Option<(FileId, u32)> {
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let type_params = match bound.member_owner[member.idx()] {
             MemberOwner::Class(c) => hir[c].type_params,
             MemberOwner::Interface(i) => hir[i].type_params,
@@ -1205,6 +1236,10 @@ impl<'p> Checker<'p, '_> {
     ) -> Option<(ClassId, MemberId)> {
         let hir = self.hir(file);
         let &class = self.bound(file).private_class.get(&e)?;
+        const FEW_MEMBERS: usize = 32;
+        if hir[class].members.len() > FEW_MEMBERS {
+            return Some((class, self.private_member(file, class, name)?));
+        }
         let declared = |is_static: bool| {
             hir[class].members.iter().find(|&m| {
                 hir[m].key == PropKey::Private(name)
@@ -1212,6 +1247,26 @@ impl<'p> Checker<'p, '_> {
             })
         };
         Some((class, declared(false).or_else(|| declared(true))?))
+    }
+
+    /// The member of `class` that `this.#name` refers to.
+    fn private_member(&self, file: FileId, class: ClassId, name: Atom) -> Option<MemberId> {
+        let mut known = self.private_members.borrow_mut();
+        if known.0 != Some((file, class)) {
+            let hir = self.hir(file);
+            known.0 = Some((file, class));
+            known.1.clear();
+            for is_static in [true, false] {
+                for m in hir[class].members.iter().rev() {
+                    if let PropKey::Private(name) = hir[m].key
+                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                    {
+                        known.1.insert(name, m);
+                    }
+                }
+            }
+        }
+        known.1.get(&name).copied()
     }
 
     /// The class that declares the first property of `ty` whose private name has the same source text as `name`.
@@ -1336,22 +1391,33 @@ impl<'p> Checker<'p, '_> {
                 self.modifier_flags_of_synthetic_property(of, &parts, writing)
             }
             (Some(&PropSource::Symbol(sym)), _) => {
-                let flags = match self.files().value_declaration(sym) {
-                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
+                let files = self.files();
+                let (symbol_flags, value_declaration) = if files.symbol(sym).name == known::computed
+                {
+                    let (flags, declaration, _) = self.merged_symbol_of_property(sym);
+                    (flags, declaration)
+                } else {
+                    (files.flags(sym), files.value_declaration(sym))
+                };
+                let flags = match value_declaration {
                     // Only accessors need the declaration list, because the accessor in use determines the flags.
-                    Some((f, Decl::Member(m)))
-                        if self.files().flags(sym).intersects(SymFlags::ACCESSOR) =>
+                    Some((f, declaration @ (Decl::Member(_) | Decl::ParameterProperty(_))))
+                        if symbol_flags.intersects(SymFlags::ACCESSOR) =>
                     {
                         let declared = self.members_of_symbol(sym);
                         let accessor_of_kind = |kind: MemberKind| {
                             (declared.iter().copied()).find(|&(f, m)| self.hir(f)[m].kind == kind)
                         };
                         let setter = accessor_of_kind(MemberKind::Setter).filter(|_| writing);
-                        let (f, m) = setter
-                            .or_else(|| accessor_of_kind(MemberKind::Getter))
-                            .unwrap_or((f, m));
-                        self.hir(f)[m].flags
+                        let accessor = setter.or_else(|| accessor_of_kind(MemberKind::Getter));
+                        match (accessor, declaration) {
+                            (Some((f, m)), _) => self.hir(f)[m].flags,
+                            (None, Decl::ParameterProperty(p)) => self.hir(f)[p].flags,
+                            (None, Decl::Member(m)) => self.hir(f)[m].flags,
+                            _ => Flags::empty(),
+                        }
                     }
+                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
                     Some((f, Decl::Member(m))) => self.hir(f)[m].flags,
                     // JSDoc modifiers of the first assignment.
                     Some((f, Decl::ThisProperty(first) | Decl::Expando(first))) => {

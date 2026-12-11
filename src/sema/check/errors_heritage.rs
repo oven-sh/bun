@@ -10,6 +10,7 @@ use super::sink::held;
 use super::*;
 use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner};
 use crate::util::FxHashSet;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -24,6 +25,18 @@ struct IndexConstraints<'a> {
     locals: &'a [(FileId, Span<MemberId>)],
     /// `interfaceDeclaration`, for a property and an index signature that come from different base interfaces.
     interface: Option<(Node, Sym)>,
+}
+
+/// What `Checker::single_prop` finds.
+struct SingleProp<'a> {
+    /// `singleProp`
+    prop: &'a Prop<'a>,
+    /// The intersection's property is a clone of `singleProp`, one per intersection.
+    merged_instantiations: bool,
+    /// `getTargetSymbol(singleProp)`
+    target: &'a Prop<'a>,
+    /// For a member of a generic class or interface, `instantiation_of_member`.
+    instantiation: Option<TypeId>,
 }
 
 /// `getParentOfSymbol(getSymbolOfDeclaration(m)) == t.symbol`. `locals` is `IndexConstraints::locals`.
@@ -74,7 +87,10 @@ impl Checker<'_, '_> {
             && let Some(&base) = self.base_types(sym).first()
         {
             match self.unrelated_with_this_argument(class_type, base, this, false) {
-                Some(with_this) => self.issue_member_specific_error(file, c, with_this, 2415),
+                Some(with_this) => {
+                    self.members(class_type);
+                    self.issue_member_specific_error(file, c, with_this, 2415);
+                }
                 // The static side is checked only if the instance side has no error.
                 None => {
                     let static_type = self.type_of_symbol(sym);
@@ -108,6 +124,8 @@ impl Checker<'_, '_> {
                 self.unrelated_with_this_argument(class_type, implemented, this, false)
             {
                 let generic_diag = if is_class { 2720 } else { 2420 };
+                // A limit that they reach is reported at the class, not at the member that needs them.
+                self.members(class_type);
                 self.issue_member_specific_error(file, c, with_this, generic_diag);
             }
         }
@@ -347,11 +365,11 @@ impl Checker<'_, '_> {
         broad_diag: u32,
     ) {
         let hir = self.hir(file);
-        let apparent_base = self.apparent_type(base_with_this);
         let mut issued_member_error = false;
         for m in hir[c].members.iter() {
             let member = &hir[m];
-            if member.flags.contains(Flags::STATIC) {
+            // The symbol of a constructor is `__constructor`, which is the name of no property.
+            if member.flags.contains(Flags::STATIC) || member.kind == MemberKind::Constructor {
                 continue;
             }
             // `declaredProp.Name != ast.InternalSymbolNameComputed`
@@ -359,8 +377,8 @@ impl Checker<'_, '_> {
                 continue;
             };
             let (Some((prop, mapper)), Some((base_prop, base_mapper))) = (
-                self.prop_ref(type_with_this, name),
-                self.prop_ref(apparent_base, name),
+                self.get_property_of_type(type_with_this, name),
+                self.get_property_of_type(base_with_this, name),
             ) else {
                 continue;
             };
@@ -414,40 +432,99 @@ impl Checker<'_, '_> {
     }
 
     /// `singleProp` of `createUnionOrIntersectionProperty`, where an intersection's members all have that symbol, or
-    /// instantiations of it that `compareProperties` finds equal. The flag is `mergedInstantiations`: the property is a
-    /// clone of it, one per intersection.
-    fn single_prop<'a, 'b>(&mut self, prop: &'a Prop<'b>) -> Option<(&'a Prop<'b>, bool)> {
+    /// instantiations of it that `compareProperties` finds equal.
+    fn single_prop<'a>(&mut self, prop: &'a Prop<'a>) -> Option<SingleProp<'a>> {
         let PropSource::Intersected(_, parts) = &prop.source else {
             return None;
         };
         let (single_prop, others) = parts.split_first()?;
-        if (others.iter()).any(|other| other.source != single_prop.source) {
-            return None;
+        let (target, instantiation) = self.target_symbol_and_instantiation(single_prop);
+        let mut merged_instantiations = false;
+        for other in others {
+            let (other_target, other_instantiation) = self.target_symbol_and_instantiation(other);
+            if other_target.source != target.source
+                && (!matches!(
+                    (&target.source, &other_target.source),
+                    (PropSource::Intersected(..), PropSource::Intersected(..))
+                ) || self.identity_of_target_symbol(other_target, other)
+                    != self.identity_of_target_symbol(target, single_prop))
+            {
+                return None;
+            }
+            // `prop != singleProp`
+            merged_instantiations |= other_instantiation != instantiation;
         }
         let ty = self.type_of_prop(single_prop, MapperId::IDENTITY);
-        if (others.iter()).any(|other| self.type_of_prop(other, MapperId::IDENTITY) != ty) {
-            return None;
+        for other in others {
+            let other = self.type_of_prop(other, MapperId::IDENTITY);
+            if other != ty && self.regular(other) != self.regular(ty) {
+                return None;
+            }
         }
-        let PropSource::Symbol(symbol) = single_prop.source else {
-            return Some((single_prop, false));
-        };
-        let is_generic = (self.files().parent_of_symbol(symbol))
-            .is_some_and(|parent| !self.local_type_params_of_symbol(parent).is_empty());
-        // `prop != singleProp`
-        let merged_instantiations = is_generic && {
-            let instantiation = self.instantiation_of_member(symbol, single_prop.mapper);
-            (others.iter())
-                .any(|other| self.instantiation_of_member(symbol, other.mapper) != instantiation)
-        };
-        Some((single_prop, merged_instantiations))
+        Some(SingleProp {
+            prop: single_prop,
+            merged_instantiations,
+            target,
+            instantiation,
+        })
     }
 
     /// `getTargetSymbol`
     fn target_symbol<'a>(&mut self, prop: &'a Prop<'a>) -> &'a Prop<'a> {
         match self.single_prop(prop) {
-            Some((single_prop, false)) => self.target_symbol(single_prop),
+            Some(single) if !single.merged_instantiations => single.target,
             _ => prop,
         }
+    }
+
+    /// What identifies `target`, the target symbol of `prop`. An intersection's property is one symbol per instantiation
+    /// of the intersection.
+    fn identity_of_target_symbol<'a>(
+        &mut self,
+        target: &'a Prop<'a>,
+        prop: &Prop,
+    ) -> Result<TypeId, &'a PropSource<'a>> {
+        let PropSource::Intersected(whole, _) = target.source else {
+            return Err(&target.source);
+        };
+        let containing_type = self.instantiate(whole, target.mapper);
+        Ok(match std::ptr::eq(target, prop) {
+            true => containing_type,
+            false => self.instantiate(containing_type, prop.mapper),
+        })
+    }
+
+    /// What identifies `getTargetSymbol(prop)`, where the type that has `prop` has `mapper`.
+    fn target_symbol_identity<'a>(
+        &mut self,
+        prop: &'a Prop<'a>,
+        mapper: MapperId,
+    ) -> Result<TypeId, &'a PropSource<'a>> {
+        let target = self.target_symbol(prop);
+        self.identity_of_target_symbol(target, prop)
+            .map(|containing_type| self.instantiate(containing_type, mapper))
+    }
+
+    /// `getTargetSymbol`, and, for a member of a generic class or interface, `instantiation_of_member`.
+    fn target_symbol_and_instantiation<'a>(
+        &mut self,
+        prop: &'a Prop<'a>,
+    ) -> (&'a Prop<'a>, Option<TypeId>) {
+        let (target, instantiation) = match self.single_prop(prop) {
+            Some(single) if !single.merged_instantiations => (single.target, single.instantiation),
+            _ => (prop, None),
+        };
+        let PropSource::Symbol(symbol) = target.source else {
+            return (target, None);
+        };
+        let is_generic = (self.files().parent_of_symbol(symbol))
+            .is_some_and(|parent| !self.local_type_params_of_symbol(parent).is_empty());
+        let instantiation = match instantiation {
+            _ if !is_generic => None,
+            Some(ty) => Some(self.instantiate(ty, prop.mapper)),
+            None => self.instantiation_of_member(symbol, prop.mapper),
+        };
+        (target, instantiation)
     }
 
     /// `prop.Flags&SymbolFlagsClassMember`. It has `SymbolFlagsMethod` for `CheckFlagsSyntheticMethod` too
@@ -473,8 +550,8 @@ impl Checker<'_, '_> {
             PropSource::Copy(_, of, true) => self.kinds_of_prop(&of[0]),
             // `createUnionOrIntersectionProperty`: `propFlags` and `syntheticFlag`.
             PropSource::Intersected(_, parts) => {
-                if let Some((single_prop, _)) = self.single_prop(prop) {
-                    return self.kinds_of_prop(single_prop);
+                if let Some(single) = self.single_prop(prop) {
+                    return self.kinds_of_prop(single.prop);
                 }
                 let (mut flags, mut is_method) = (SymFlags::empty(), true);
                 for part in parts.iter() {
@@ -821,7 +898,7 @@ impl Checker<'_, '_> {
                 }
             }
             let count = bases.len().saturating_sub(later);
-            bases = List::Own(bases.iter().copied().take(count).collect());
+            bases = List::from(bases.iter().copied().take(count).collect::<Vec<_>>());
         }
         if is_first {
             let at = self.span_of_token(file, name_pos);
@@ -893,9 +970,9 @@ impl Checker<'_, '_> {
             .map(|prop| prop.name)
             .collect();
         let access = PropFlags::PRIVATE | PropFlags::PROTECTED;
-        // For a private or protected property, also its declaration.
-        let mut seen: FxHashMap<Atom, (TypeId, PropFlags, Option<&PropSource>, TypeId)> =
-            FxHashMap::default();
+        let mut seen: FxHashMap<Atom, (TypeId, PropFlags, TypeId)> = FxHashMap::default();
+        // Of the private and protected properties.
+        let mut target_symbols: FxHashMap<Atom, Result<TypeId, &PropSource>> = FxHashMap::default();
         // Each declaration lists what it extends. A base without a conflict has none when it comes again.
         let mut without_conflict: FxHashSet<TypeId> = FxHashSet::default();
         let mut identical = true;
@@ -917,11 +994,14 @@ impl Checker<'_, '_> {
                 let prop_type = self.type_of_prop_as_read(prop, members.mapper);
                 match seen.get(&prop.name) {
                     None => {
-                        let source = prop.flags.intersects(access).then_some(&prop.source);
-                        seen.insert(prop.name, (prop_type, prop.flags, source, declared_base));
+                        if prop.flags.intersects(access) {
+                            let target = self.target_symbol_identity(prop, members.mapper);
+                            target_symbols.insert(prop.name, target);
+                        }
+                        seen.insert(prop.name, (prop_type, prop.flags, declared_base));
                     }
                     // `isPropertyIdenticalTo`, `compareProperties`
-                    Some(&(other, flags, source, from)) => {
+                    Some(&(other, flags, from)) => {
                         // Non-public properties are identical only if they have the same declaration. For the rest,
                         // optionality is compared.
                         let same = if flags.intersects(access) {
@@ -930,7 +1010,9 @@ impl Checker<'_, '_> {
                             PropFlags::OPTIONAL | PropFlags::READONLY
                         };
                         if flags & access == prop.flags & access
-                            && (!flags.intersects(access) || source == Some(&prop.source))
+                            && (!flags.intersects(access)
+                                || target_symbols.get(&prop.name)
+                                    == Some(&self.target_symbol_identity(prop, members.mapper)))
                             && flags & same == prop.flags & same
                             && (self.is_identical(other, prop_type))
                         {
@@ -1022,7 +1104,7 @@ impl Checker<'_, '_> {
             || (infos.iter()).any(|info| cx.local_index(self, info).is_some_and(|at| at.0 == file))
         {
             reported_here.extend(&local.nowhere);
-            reported_here.sort_unstable();
+            reported_here.sort_numbers();
         }
         for index in reported_here {
             let prop = &props[index as usize];
@@ -1103,6 +1185,11 @@ impl Checker<'_, '_> {
                     .then(|| (f, self.hir(f).node(p)))
             }
             Decl::Member(m) if is_local(locals, f, m) => Some((f, self.hir(f).node(m))),
+            Decl::ThisProperty(e) => {
+                let class = self.class_of_this_property(f, e)?;
+                let hir = self.hir(f);
+                (locals.contains(&(f, hir[class].members))).then(|| (f, hir.node(e)))
+            }
             _ => None,
         })
     }
@@ -1115,7 +1202,7 @@ impl Checker<'_, '_> {
         let mut locals: SmallVec<[(FileId, Span<MemberId>); 2]> = (locals.iter().copied())
             .filter(|local| !local.1.is_empty())
             .collect();
-        locals.sort_unstable_by_key(|local| (local.0.0, local.1.start));
+        locals.sort_by_number(|local| (local.0.0, local.1.start));
         let mut found = LocalProperties {
             locals,
             declarations: Vec::with_capacity(props.len()),

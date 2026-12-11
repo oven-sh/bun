@@ -2201,7 +2201,7 @@ fn share_modules_among_types<'r>(
         false => vec![entry_points],
     };
     for mut later in graphs {
-        let mut first_forms: FxHashMap<&'r [u8], u32> = FxHashMap::default();
+        let mut first_forms = FirstForms::default();
         // What one load reaches by statements runs before the calls in it do.
         while let Some(root) = later.pop_front() {
             let mut level = VecDeque::from([root]);
@@ -2234,10 +2234,46 @@ fn share_modules_among_types<'r>(
     }
 }
 
+#[derive(Default)]
+struct FirstForms<'r> {
+    imports: FxHashMap<&'r [u8], u32>,
+    code_exports: FxHashMap<&'r [u8], u32>,
+}
+
+impl<'r> FirstForms<'r> {
+    fn import_form(
+        &mut self,
+        host: &dyn CodeHost,
+        LoadKey { path, loader }: LoadKey<'r>,
+        asked_for: u32,
+    ) -> u32 {
+        let exported = match host.loads_as_code(path, loader) {
+            true => self.code_exports.get(path).copied(),
+            false => None,
+        };
+        let first = exported.unwrap_or(asked_for);
+        *self.imports.entry(path).or_insert(first)
+    }
+
+    fn code_export_form(
+        &mut self,
+        host: &dyn CodeHost,
+        files: &[WalkedFile<'_, 'r>],
+        path: &'r [u8],
+        asked_for: u32,
+    ) -> u32 {
+        let imported = self.imports.get(path).copied().filter(|&it| {
+            let LoadKey { path, loader } = files[it as usize].target.key;
+            host.loads_as_code(path, loader)
+        });
+        imported.unwrap_or_else(|| *self.code_exports.entry(path).or_insert(asked_for))
+    }
+}
+
 fn share_form<'r>(
     host: &dyn CodeHost,
     files: &mut [WalkedFile<'_, 'r>],
-    first_forms: &mut FxHashMap<&'r [u8], u32>,
+    first_forms: &mut FirstForms<'r>,
     index: u32,
     next: usize,
 ) {
@@ -2249,10 +2285,18 @@ fn share_form<'r>(
         let payload = parsed.and_then(|it| it.payload.as_ref());
         payload.is_some_and(|it| host.stands_for_text_that_cannot_be_read(it))
     };
-    if !first_forms.contains_key(path) && cannot_be_read() {
+    let CodeTarget {
+        key,
+        is_code_export,
+        ..
+    } = file.code_targets()[next];
+    if !first_forms.imports.contains_key(path) && cannot_be_read() {
         return;
     }
-    let reached = *first_forms.entry(path).or_insert(asked_for);
+    let reached = match is_code_export {
+        true => first_forms.code_export_form(host, files, path, asked_for),
+        false => first_forms.import_form(host, key, asked_for),
+    };
     retarget_load(files, index, next, reached);
 }
 
@@ -2452,7 +2496,7 @@ impl<'s, 'r> CopiesInSession<'s, 'r> {
         let session = context.session;
         let arena = session.arena();
         let analyzed = &parsed.code.analyzed;
-        let keep_settings = || session.keep(analyzed.settings.clone());
+        let keep_settings = || &*session.keep(analyzed.settings.clone());
         update.settings =
             Some(*(self.settings.lock().entry(analyzed.settings)).or_insert_with(keep_settings));
         update.package = analyzed.package.map(|package| {

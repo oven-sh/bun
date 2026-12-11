@@ -340,7 +340,7 @@ impl Checker<'_, '_> {
                 MemberOwner::None => hir.kind(location),
                 owner => kind_of_member(hir[m].kind, || matches!(owner, MemberOwner::Class(_))),
             },
-            _ => hir.kind(location),
+            _ => hir.kind_uncached(location),
         };
         // The binder reports the modifiers of `export as namespace N`. `parseTypeMember` doesn't parse any before a
         // signature without a name.

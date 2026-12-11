@@ -18,7 +18,11 @@ feature Test "bun:test and node:test"
   cxx-function removeLingeringMock (^|\s)JSC::AOT::Modules::removeLingeringMock\(
   cxx-function runFileBesideMock (^|\s)JSC::AOT::Modules::runFileBesideMock\(
 
+feature CodeCoverage "code coverage in bun test and bun:jsc"
+
 feature WebView "Bun.WebView"
+  cxx-function JSWebView Bun::JSWebView::visitChildren\(
+  cxx-function CDP Bun::CDP::(Transport::(rejectAllAndMarkDead|updateKeepAlive)|rejectViewSlots)\(
 
 feature OpenInEditor "Bun.openInEditor"
 
@@ -27,6 +31,9 @@ feature Unsafe "Bun.unsafe"
 feature Ffi "bun:ffi and its C compiler"
   exports
   minimum 20000
+  cxx-function NapiEnv NapiEnv::~NapiEnv\(
+  cxx-function NapiExternal Bun::NapiExternal::destroy\(
+  cxx-function HandleScopeImpl Bun::HandleScopeImpl::(destroy|visitChildren)\(
 
 feature Plugin "Bun.plugin"
 
@@ -39,6 +46,7 @@ feature Secrets "Bun.secrets"
 feature Shell "the Bun.$ shell"
   minimum 200000 elf
   minimum 200000 macho
+  cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Color "Bun.color"
 
@@ -95,14 +103,30 @@ feature BunJsc "bun:jsc"
 feature ModuleGraph "Bun.ModuleGraph"
 
 feature Valkey "Bun.redis and Bun.RedisClient"
+  cxx-function create_no_js_no_pubsub JSValkeyClient>::create_no_js_no_pubsub$
 
 feature RuntimeTranspiler "Bun.Transpiler and the transpiler for code loaded at run time"
   minimum 700000
+
+feature Macros "macros"
 
 feature DataFileLoaders "import() and require() of JSON, TOML, YAML, text and other data files that aren't in the executable"
 
 feature Bundler "Bun.build, HTML imports and the development server"
   minimum 450000
+  c-function Bun__loadBuiltinEntryPoint Bun__JSRequest__createForBake BunServe__onResolvePlugins BunServe__onRejectPlugins
+  cxx-function dev_server ^<*bun_runtime::bake::dev_server::(?!http::is_allowed_host_header|http::host_without_port|get_deinit_count_for_testing)
+  cxx-function dev_server ^_R((?!Cs)\w)*Cs[0-9A-Za-z]+_11bun_runtime4bake10dev_server
+  cxx-function dev_server ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::bake::dev_server::DevServer>>$
+  cxx-function bake ^(<|core::ptr::drop_glue::<)bun_runtime::bake::config::(\w+::)?(Framework|SplitBundlerOptions|UserOptions)>
+  cxx-function html_bundle ^<*bun_runtime::server::html_bundle::(?!\w+\sas\sbun_jsc::JsClass>)
+  cxx-function html_bundle ::(apply_static_route|route_raw::cb)::<bun_runtime::server::html_bundle::Route,
+  cxx-function html_bundle ^core::ptr::drop_glue::<bun_ptr::ref_count::RefPtr<bun_runtime::server::html_bundle::Route>>$
+  cxx-function bake_types ^(<*|<alloc::rcs::arc::Arc<)bun_bundler::bundle_v2::bv2_impl::bake_types::
+  cxx-function ServePlugins ServePlugins>::(get_or_start_load|init_pending|load_and_resolve_plugins)
+  cxx-function JSBundlerPlugin JSBundlerPlugin
+  cxx-function ParkedBuild ^core::ptr::drop_glue::<bun_ptr::ref_count::RefPtr<bun_runtime::api::\S*ParkedBuild>>$
+  cxx-function InspectorBunFrontendDevServerAgent InspectorBunFrontendDevServerAgent(__notify|::)
 
 feature CssParser "the CSS parser"
 
@@ -118,14 +142,20 @@ feature LibdeflateCompressor "gzip and deflate compression with libdeflate"
 
 feature BrotliEncoder "Brotli compression"
   minimum 300000
+  cxx-function bun_brotli ^core::ptr::drop_glue::<alloc::boxed::Box<bun_brotli::encoder::Encoder>>$
 
 feature ZstdCompressor "zstd compression"
   minimum 150000
 
 feature NativeAddons "native addons, process.dlopen and N-API"
   exports
+  cxx-function NapiEnv NapiEnv::~NapiEnv\(
+  cxx-function NapiExternal Bun::NapiExternal::destroy\(
+  cxx-function HandleScopeImpl Bun::HandleScopeImpl::(destroy|visitChildren)\(
 
 feature Terminal "Bun.Terminal"
+  c-function Bun__Bindgen__Terminal__fromJS
+  cxx-function bun_terminal_body ^<bun_runtime::api::bun_terminal_body::(Terminal|Options)>::\w+$
 
 feature CryptoHasher "Bun.CryptoHasher"
 
@@ -150,9 +180,13 @@ feature Dns "Bun.dns and node:dns"
   minimum 40000 elf
   minimum 40000 macho
 
-feature BunUtilities "Bun.stripANSI, Bun.mmap, Bun.which, Bun.indexOfLine, Bun.sleep, Bun.sleepSync, Bun.gc, Bun.shrink, Bun.allocUnsafe, Bun.nanoseconds, Bun.peek and Bun.concatArrayBuffers"
+feature BunUtilities "Bun.stripANSI, Bun.which, Bun.indexOfLine, Bun.sleep, Bun.sleepSync, Bun.gc, Bun.shrink, Bun.nanoseconds, Bun.peek and Bun.concatArrayBuffers"
 
-feature ExternalSerializedValues "deserialize in bun:jsc and node:v8, and IPC with advanced serialization"
+feature Mmap "Bun.mmap"
+
+feature AllocUnsafe "Bun.allocUnsafe"
+
+feature ExternalSerializedValues "serialize and deserialize in bun:jsc and node:v8, and IPC with advanced serialization"
 
 feature Image "Bun.Image"
   minimum 200000
@@ -164,16 +198,35 @@ feature Glob "Bun.Glob"
 feature StringWidth "Bun.stringWidth"
 
 feature S3Responses "S3 response parsing"
+  cxx-function __s3_ ^<*bun_runtime::webcore::__s3_(xml_response|list_objects)::
 
 feature S3Client "Bun.s3, Bun.S3Client and s3: URLs"
+  c-function S3Error__toErrorInstance Bun__Bindgen__S3Client__create
+  cxx-function bun_s3_signing ^(<*|core::ptr::drop_glue::<|<bun_ptr::ref_count::RefCount<)bun_s3_signing::(credentials|upload|acl|storage_class)::
+  cxx-function bun_s3_signing ::get_optional_enum_from_map::<bun_s3_signing::
+  cxx-function __s3_ ^<*bun_runtime::webcore::__s3_(client|credentials_jsc|multipart|simple_request|download_stream)::
+  cxx-function __s3_ ::FnOnce<\(bun_runtime::webcore::__s3_simple_request::S3UploadResult,\)>>::call_once
+  cxx-function s3_client ^<*bun_runtime::webcore::s3_client::(?!\w+\sas\sbun_jsc::JsClass>|.*::test_runner::)
+  cxx-function S3BlobDownloadTask ^<*bun_runtime::webcore::blob::S3BlobDownloadTask\b
+  cxx-function do_read_from_s3 do_read_from_s3
+  cxx-function S3Ext ^<*bun_jsc::webcore_types::store::S3\sas\sbun_runtime::webcore::blob::store::S3Ext>::
+  cxx-function s3 ::(init_s3|get_s3_credentials|parse_s3_endpoint|create_s3_default_client)$
+  cxx-function constructS3FileInternal Bun::constructS3FileInternal
+  cxx-function NetworkSink ^Bun__Bindgen__NetworkSink(Prototype|Class)__
 
 feature BrotliDecoder "Brotli decompression"
   minimum 20000
+  cxx-function bun_brotli ^<bun_brotli::(decoder|streaming)::(?!SpareTables\b)
+  cxx-function bun_brotli ^core::ptr::drop_glue::<bun_brotli::decoder::Codes>$
 
-feature Http3 "HTTP/3 in Bun.serve and fetch"
-  c-function us_quic_loop_process us_quic_loop_flush_if_pending
-  cxx-function uws_h3_ ^uws_h3_(?!app_clear_routes$|listen_socket_port$|listen_socket_local_address$|listen_socket_close$)
-  cxx-function Http3 (^|\s)uWS::Http3\w*::
+feature Http3 "HTTP/3 in Bun.serve"
+  cxx-function lsquic_ ^lsquic_
+  cxx-function lsqpack_ ^lsqpack_
+  cxx-function us_quic_ ^us_quic_
+  cxx-function bun_uws_sys ^<bun_uws_sys::h3::(App|OwnedApp)\b
+  cxx-function Http3Response [<\s]uWS::Http3Response[*>]
+  cxx-function uws_h3_ ^uws_h3_(?!req_|app_clear_routes$|listen_socket_port$|listen_socket_local_address$|listen_socket_close$)
+  cxx-function Http3 (^|\s)uWS::Http3(?!Request::)\w*::
   cxx-function H3 (^|\s)uWS::H3\w*::
 
 feature TlsSockets "TLS sockets and servers"
@@ -184,12 +237,17 @@ feature X509 "crypto.X509Certificate and crypto.KeyObject"
 feature Tls "TLS"
   c-function us_internal_ssl_attach us_internal_ssl_detach us_internal_ssl_close us_internal_ssl_shutdown
   c-function us_internal_ssl_on_open us_internal_ssl_on_data us_internal_ssl_on_writable us_internal_ssl_on_timeout
-  c-function us_internal_ssl_on_end us_internal_ssl_on_end_after_rejected_send us_internal_ssl_on_close
+  c-function us_internal_ssl_on_end us_internal_ssl_close_after_rejected_send us_internal_ssl_on_close
   c-function us_internal_ssl_write us_internal_ssl_writev us_internal_ssl_fatal_write_error us_internal_ssl_spill_pending
-  c-function us_internal_ssl_is_shut_down us_internal_ssl_is_low_prio us_internal_ssl_is_handshake_finished
-  c-function us_internal_ssl_handshake_callback_has_fired us_internal_ssl_get_native_handle us_internal_ssl_verify_error
-  c-function us_internal_ssl_sni_servername us_internal_ssl_socket_relocated us_internal_ssl_ctx_up_ref us_internal_ssl_ctx_unref
+  c-function us_internal_ssl_is_shut_down us_internal_ssl_is_low_prio
+  c-function us_internal_ssl_get_native_handle us_internal_ssl_verify_error
+  c-function us_internal_ssl_sealed_close_notify us_internal_ssl_socket_relocated us_internal_ssl_ctx_up_ref us_internal_ssl_ctx_unref
   c-function us_internal_free_loop_ssl_data
+  c-function us_internal_ssl_trim_scratch
+
+feature BundledRootCerts "the bundled root certificates"
+  entered-from startup
+  minimum 60000 elf
 
 feature BunInfo "the development server's /bun:info route"
 

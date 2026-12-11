@@ -157,6 +157,17 @@ describe("bundler", () => {
     capture: ["`?`", "hello`\\?`"],
     target: "bun",
   });
+  itBundled("edgecase/NamespaceOfExportStarFromExternal", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as paths from './paths';
+        console.log(typeof paths.join, Object.keys(paths).includes("resolve"));
+      `,
+      "/paths.js": /* js */ `export * from "node:path";`,
+    },
+    target: "node",
+    run: { stdout: "function true" },
+  });
   // https://github.com/oven-sh/bun/issues/2699
   itBundled("edgecase/ImportNamedFromExportStarCJS", {
     files: {
@@ -1650,6 +1661,45 @@ describe("bundler", () => {
       "-179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 /* g */",
     ],
   });
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/EnumMemberRaisedToAPower${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { Other } from "./other";
+          import * as other from "./other";
+          enum Color { Red = -1, Green = 2, Blue = -0.5, Least = -Infinity }
+          const exponent = Number("2");
+          console.log(Color.Red ** exponent, Color["Blue"] ** exponent, Color.Green ** exponent, Color.Least ** exponent);
+          console.log(Other.Red ** exponent, Other["Red"] ** exponent, other.Other.Red ** exponent);
+          console.log(2 ** Color.Red, -(Color.Red ** exponent), (-Color.Red) ** exponent, 3 - Color.Red, -Color.Red);
+        `,
+        "/other.ts": /* ts */ `
+          export enum Other { Red = -3 }
+        `,
+      },
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      run: { stdout: "1 0.25 4 Infinity\n9 9 9\n0.5 -1 1 4 1" },
+    });
+    itBundled(`edgecase/MissingImportRaisedToAPower${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import * as lib from "./lib.js";
+          console.log(lib.missing ** Number("2"));
+        `,
+        "/lib.js": /* js */ `
+          export const present = 1;
+        `,
+      },
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      bundleWarnings: {
+        "/entry.js": [`Import "missing" will always be undefined because there is no matching export in "lib.js"`],
+      },
+      run: { stdout: "NaN" },
+    });
+  }
   // Stack overflow possibility
   itBundled("edgecase/AwsCdkLib", {
     files: {
@@ -3542,11 +3592,7 @@ describe("bundler", () => {
       },
     });
   }
-  // The macro module is transpiled by the macro VM, not by the bundler. That
-  // VM has to be created from the build's transform options, or the macro
-  // module does not see `--define` and `--loader`. The `Bun.build()` variant
-  // lives in transpiler/macro-test.test.ts: the macro VM of a worker thread
-  // outlives the build that created it, so that test needs its own process.
+  // The macro module is transpiled by the macro VM, not by the bundler.
   itBundled("edgecase/MacroSeesBuildDefinesAndLoaders", {
     files: {
       "/entry.ts": /* js */ `

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::bind::{Decl, ScopeKind};
+use crate::util::SharedSort;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "infer_traces.rs"]
@@ -608,7 +609,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let [(file, func)] = decls[..] else {
                     return None;
                 };
-                match self.bound(file).fns[func.idx()].owner {
+                match self.trees_of_any_file(file).bound.fns[func.idx()].owner {
                     crate::bind::FnOwner::Type(node) => Some((file, node)),
                     _ => None,
                 }
@@ -960,7 +961,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 ranks[i] = ranks[i].min(rank);
             }
-            pairs.sort_by(|a, b| match a.0 == b.0 {
+            pairs.shared_sort_by(|a, b| match a.0 == b.0 {
                 true => ranks[a.1].cmp(&ranks[b.1]),
                 false => (depths[b.0].cmp(&depths[a.0]))
                     .then_with(|| self.compare_types(targets[a.0], targets[b.0])),
@@ -2017,7 +2018,7 @@ impl<'p, 's> Checker<'p, 's> {
         let declared = self.declared_sig(target);
         let is_method = match self.sig_decl(declared) {
             Some((file, func, _)) => matches!(
-                self.hir(file)[func].kind,
+                self.trees_of_any_file(file).hir[func].kind,
                 FnKind::Method | FnKind::Constructor
             ),
             None => false,
@@ -2258,7 +2259,7 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         keys.extend(
                             shape
-                                .index
+                                .index()
                                 .iter()
                                 .map(|i| i.key)
                                 .filter(|&key| key == TypeId::NUMBER || key == TypeId::SYMBOL),
@@ -2731,6 +2732,10 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.hir(file)[func].type_params.is_empty() {
             return Vec::new();
         }
+        // The contextual signature leads back to the function, so there are no type parameters to adopt.
+        if self.adopting_type_params.contains(&(file, func)) {
+            return Vec::new();
+        }
         let Some(owner) = self.takes_context(file, func) else {
             return Vec::new();
         };
@@ -2740,17 +2745,17 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // tsc stored the type parameters when it checked the function, so a cycle through this
         // lookup isn't an error.
+        self.adopting_type_params.push((file, func));
         self.eager.push(self.stack.len());
         let contextual = self.assigned_contextual_signature(file, func);
         self.eager.pop();
-        let Some(contextual) = contextual else {
-            return Vec::new();
-        };
         // The contextual signature can be the function's own signature.
-        if (self.sig_decl(contextual)).is_some_and(|(f, g, _)| (f, g) == (file, func)) {
-            return Vec::new();
-        }
-        let mut params = self.sig_type_params(contextual).into_vec();
+        let contextual = contextual.filter(|&contextual| {
+            !(self.sig_decl(contextual)).is_some_and(|(f, g, _)| (f, g) == (file, func))
+        });
+        let params = contextual.map(|contextual| self.sig_type_params(contextual).into_vec());
+        self.adopting_type_params.pop();
+        let mut params = params.unwrap_or_default();
         params.retain(|&param| {
             self.types()
                 .map(mapper, param)
@@ -3005,6 +3010,9 @@ impl<'p, 's> Checker<'p, 's> {
         let param = n.params[index];
         if param == TypeId::ERROR {
             return param;
+        }
+        if c.priority & PRIORITY_RETURN != 0 && c.covariant.contains(&TypeId::ANY) {
+            self.type_arguments_from_any += 1;
         }
         // The type containing the signature has been instantiated. A clone already reflects that.
         let outer = if self.is_cloned_type_param(param) {
@@ -3393,8 +3401,8 @@ impl<'p, 's> Checker<'p, 's> {
             ),
             TypeData::Synth(shape) => (
                 shape.mapper,
-                shape.is_object_rest_type
-                    || shape.instantiation_expression.is_some()
+                shape.is_object_rest_type()
+                    || shape.instantiation_expression().is_some()
                     || shape.symbol_declared_at.is_some_and(|it| it.2.is_some()),
             ),
             _ => return false,
@@ -3515,8 +3523,8 @@ impl<'p, 's> Checker<'p, 's> {
             | TypeData::Cond { mapper, .. } => left.extend(values(*mapper)),
             TypeData::Synth(shape) => {
                 if all {
-                    signatures.extend(shape.call.iter().chain(&shape.construct).copied());
-                } else if !shape.call.is_empty() || !shape.construct.is_empty() {
+                    signatures.extend(shape.call().iter().chain(shape.construct()).copied());
+                } else if !shape.call().is_empty() || !shape.construct().is_empty() {
                     return true;
                 }
                 for p in &shape.props {
@@ -3530,7 +3538,7 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                     }
                 }
-                left.extend(shape.index.iter().map(|i| i.value));
+                left.extend(shape.index().iter().map(|i| i.value));
                 left.extend(values(shape.mapper));
             }
             TypeData::IndexedAccess { obj, index, .. } => left.extend([*obj, *index]),

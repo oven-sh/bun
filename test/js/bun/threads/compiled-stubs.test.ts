@@ -56,6 +56,7 @@ describe.each([
     "trapIsReplacedByOtherProperty",
     "keyOrdersAreAddedWhileRead",
     "substringsAreFoundWhileTableChanges",
+    "substringsOfBothWidthsAreFound",
     "weakTablesAreReadWhileRehashed",
     "loopGoesOnAfterStepsOfAnotherThread",
     "tablesChangeUnderSteps",

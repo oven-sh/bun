@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
+import { locksEnvironment } from "../../../aot/hardened";
 
 const fixture = join(import.meta.dir, "scheduler-fixture.js");
 
@@ -10,6 +11,7 @@ const oneCarrier = {
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
+const lending = { BUN_JSC_useJSThreadLending: "1" };
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -42,15 +44,18 @@ const cases = [
   "a wait below native code for a Thread of the same stack",
   "waits below native code for Threads whose frames have been copied",
   "a Lock has waiters below native code and others",
+  "a Thread does not end before what it has started",
+  "a getter takes a Lock",
+  "a Thread has the rest of its turn to handle what another has rejected",
+  "a rejection is reported while the other Threads are blocked",
   "a Thread with an event loop is the holder of its asyncHold()",
 ];
 
-function testCases(command: () => string[]) {
+function testCases(command: () => string[], takesAnyOption = true) {
   const passesWith = (env: object) => async (name: string) =>
     expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
-  test.concurrent.each(cases)("no lending: %s", passesWith({ ...eightCarriers, BUN_JSC_useJSThreadLending: "0" }));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
   test.concurrent.each([
     "state of a Thread",
@@ -58,9 +63,34 @@ function testCases(command: () => string[]) {
     "each Thread ends its own holds",
     "a bound function with many arguments blocks",
   ])("frames are copied at every switch: %s", passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksPerCarrier: "1" }));
-  test.concurrent("with a preloaded library: the main thread stays where it is", () =>
-    passesWith({ ...eightCarriers, LD_PRELOAD: libcPathForDlopen() })("the main thread stays where it is"),
-  );
+  test.concurrent.skipIf(isASAN).each([
+    ["a getter takes a Lock", 8_000_000],
+    ["waits below native code for Threads whose frames have been copied", 16_000_000],
+    ["a getter takes a Lock until there is no room for another stack", 800_000],
+  ])("with a limit on data: %s", async (name, spare) => {
+    const limit = parseInt((await run([...command(), "mapped kilobytes"], oneCarrier)).stdout) + spare;
+    const cmd = ["sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...command(), name];
+    expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  });
+  // Each Thread takes three, so they run out at each step in turn.
+  test.concurrent.each([128, 129, 130])("Threads listen until none of %d descriptors is left", async limit => {
+    const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];
+    expect(await run([...cmd, "Threads listen until there is no descriptor left"], oneCarrier)).toEqual({
+      stdout: "ok\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+  test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
+
+  describe.if(takesAnyOption)("lending", () => {
+    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
+    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
+    test.concurrent.each(["the main thread stays where it is"])(
+      "with a preloaded library: %s",
+      passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() }),
+    );
+  });
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
@@ -76,5 +106,5 @@ describe("bun compile", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  testCases(() => [executable()]);
+  testCases(() => [executable()], !locksEnvironment);
 });

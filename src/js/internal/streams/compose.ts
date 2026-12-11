@@ -103,14 +103,16 @@ export default function compose(...streams) {
         onfinish = callback;
       };
 
-      head.on("drain", function drained() {
+      const drained = function drained() {
         if (USES_THREADS && require("internal/threads").leavesCallToItsThread(drained)) return;
         if (ondrain) {
           const cb = ondrain;
           ondrain = null;
           cb();
         }
-      });
+      };
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(drained);
+      head.on("drain", drained);
     } else if (isWebStream(head)) {
       const writable = (isTransformStream(head) ? head.writable : head) as WritableStream;
       const writer = writable.getWriter();

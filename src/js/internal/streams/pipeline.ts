@@ -87,6 +87,7 @@ async function pumpToNode(iterable, writable, finish, { end }) {
       callback();
     }
   };
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(resume);
 
   const wait = () =>
     new Promise<void>((resolve, reject) => {
@@ -203,11 +204,13 @@ function pipelineImpl(streams, callback, opts?) {
     if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
     finishImpl(err, --finishCount === 0);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
   function finishOnlyHandleError(err) {
     if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finishOnlyHandleError, err)) return;
     finishImpl(err, false);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finishOnlyHandleError);
 
   function finishImpl(err, final?) {
     if (err && (!error || error.code === "ERR_STREAM_PREMATURE_CLOSE" || error.name === "AbortError")) {

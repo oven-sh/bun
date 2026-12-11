@@ -369,6 +369,11 @@ extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, int descriptor, double sec
     return ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
 }
 
+extern "C" bool Bun__JSThreads__trySetTimerOfVM(VM* vm, double seconds)
+{
+    return ThreadScheduler::trySetTimerOfVM(*vm, Seconds { seconds });
+}
+
 extern "C" void Bun__JSThreads__ring(ThreadMailbox* mailbox)
 {
     ThreadScheduler::ring(*mailbox);

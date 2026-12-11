@@ -119,6 +119,27 @@ function tryToMoveMainThread() {
   return kernelThread() !== process.pid;
 }
 
+// Returns how many Threads could be made.
+function takeLockInGetters() {
+  const [lock, threads] = [new Lock(), []];
+  const pause = () => Atomics.wait({ x: 0 }, "x", 0, 0.05);
+  // The first pause lets another Thread get the lock.
+  const nap = () => (pause(), lock.hold(pause));
+  const object = {
+    get property() {
+      return nap();
+    },
+  };
+  lock.hold(() => {
+    try {
+      while (threads.length < 600) threads.push(new Thread(() => [nap(), object.property, nap()]));
+    } catch (error) {
+      assert.ok(error instanceof RangeError);
+    }
+  });
+  return joinAll(threads).length;
+}
+
 async function withPipe(run) {
   const path = `${os.tmpdir()}/scheduler-${process.pid}`;
   Bun.spawnSync(["mkfifo", path]);
@@ -352,6 +373,80 @@ const cases = {
       clearInterval(timer);
     };
     await together(...Array(12).fill(hold));
+  },
+
+  async "Threads listen until there is no descriptor left"() {
+    const [hasTried, state] = [barrier(300), { failed: 0 }];
+    const listen = async () => {
+      let listener;
+      try {
+        listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      } catch {
+        Atomics.add(state, "failed", 1);
+      }
+      await Bun.sleep(1);
+      hasTried();
+      listener?.stop();
+    };
+    await together(...Array(300).fill(listen));
+    assert.ok(state.failed > 0 && state.failed < 300);
+  },
+
+  async "a Thread has the rest of its turn to handle what another has rejected"() {
+    const handleLate = count => async () => {
+      await Bun.sleep(1);
+      const all = Array.from({ length: count }, () => Promise.withResolvers());
+      if (count % 2) Bun.gc(true);
+      new Thread(() => all.forEach(each => each.reject("late"))).join();
+      await Promise.allSettled(all.map(each => each.promise));
+    };
+    await together(...[1, 2, 20, 600, 5000, 5001].map(handleLate));
+  },
+
+  async "a rejection is reported while the other Threads are blocked"() {
+    const [isReported, state] = [barrier(13), { blocked: 0 }];
+    process.on("unhandledRejection", thread => (assert.ok(thread === Thread.current), isReported()));
+    const block = () => {
+      Array.from({ length: 2000 }, () => void new Promise(() => {}));
+      Atomics.add(state, "blocked", 1);
+      isReported();
+    };
+    const reject = async () => {
+      while (Atomics.load(state, "blocked") < 12) await Bun.sleep(1);
+      // The promise takes the place of a dead one of theirs.
+      Bun.gc(true);
+      Promise.reject(Thread.current);
+    };
+    await together(reject, ...Array(12).fill(block));
+  },
+
+  "a Thread does not end before what it has started"() {
+    const word = new Int32Array(new SharedArrayBuffer(4));
+    const code = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const nap = () => [0, 1].forEach(() => Atomics.wait(word, 0, 0, 0.5));
+    const expectSettled = threads =>
+      joinAll(threads).forEach(each => assert.strictEqual(Bun.peek.status(each), "fulfilled"));
+    for (const start of [
+      () => Atomics.waitAsync(word, 0, 0, 0.3).value,
+      () => WebAssembly.compile(code),
+      () => crypto.subtle.digest("SHA-256", new Uint8Array(100_000)),
+      () => crypto.subtle.digest("SHA-256", code),
+    ]) {
+      for (let round = 0; round < 5; round++) {
+        expectSettled(many(100, async () => (nap(), await start(), nap())));
+        new Thread(() => expectSettled(many(4, start))).join();
+      }
+    }
+  },
+
+  "a getter takes a Lock": () => assert.strictEqual(takeLockInGetters(), 600),
+  "a getter takes a Lock until there is no room for another stack"() {
+    const count = takeLockInGetters();
+    assert.ok(count > 10 && count < 600);
+  },
+  "mapped kilobytes"() {
+    new Thread(() => Bun.gc(true)).join();
+    console.log(/VmData:\s*(\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]);
   },
 
   "the main thread stays where it is": () => assert.ok(!tryToMoveMainThread()),

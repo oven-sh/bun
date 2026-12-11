@@ -468,8 +468,11 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     let tasks = event_loop.queued_task_count()
         + event_loop.immediate_task_count()
         + usize::from(event_loop.has_yield_tasks())
-        + usize::from(event_loop.has_pending_refs())
-        + usize::from(seats::has_news())
+        + event_loop
+            .concurrent_ref
+            .load(Ordering::Relaxed)
+            .cast_unsigned() as usize
+        + seats::count_news()
         + usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get())
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();

@@ -9,7 +9,7 @@ use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_core::Timespec;
 use bun_core::js_threads::SeatId;
@@ -28,13 +28,15 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: i32, seconds: f64) -> bool;
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
-    safe fn uws_set_loop(loop_: Option<&ThreadLoop>);
+    safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
+    safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
+    safe fn uws_set_loop(loop_: &ThreadLoop);
 }
 
 /// How other threads reach a seat. It lives as long as its VM.
 #[derive(Default)]
 pub struct Inbox {
-    has_news: AtomicBool,
+    news: AtomicUsize,
     tasks: ConcurrentQueue,
     state: Guarded<InboxState>,
 }
@@ -81,7 +83,7 @@ impl Inbox {
     }
 
     fn wake(&self, state: &InboxState) -> bool {
-        let had_news = self.has_news.swap(true, Ordering::SeqCst);
+        let had_news = self.news.fetch_add(1, Ordering::SeqCst) > 0;
         match (state.mailbox, state.polled_loop) {
             (None, _) => return false,
             _ if had_news => {}
@@ -159,8 +161,7 @@ impl Seats {
     }
 
     fn create_poller(&self, vm: &VirtualMachine) -> &'static Poller {
-        uws_set_loop(None);
-        let loop_ = Loop::get();
+        let loop_ = uws_create_unopened_loop();
         vm.event_loop().as_handle().set_as_parent_of(loop_);
         (loop_.internal_loop_data.jsc_vm).set(ptr::from_ref(vm.jsc_vm()).cast());
         let poller = Box::leak(Box::new(Poller {
@@ -207,7 +208,7 @@ impl Seats {
             }
         };
         self.poller.set(poller);
-        uws_set_loop(Some(poller.loop_));
+        uws_set_loop(poller.loop_);
         vm.event_loop_handle.set(Some(poller.loop_));
         vm.event_loop().uws_loop.set(Some(poller.loop_));
         self.current.set(to);
@@ -255,14 +256,14 @@ pub(super) unsafe fn destroy() {
         SEATS.set(None);
         for poller in seats.pollers.take() {
             if !ptr::eq(poller, seats.poller.get()) {
-                uws_set_loop(Some(poller.loop_));
+                uws_set_loop(poller.loop_);
                 bun_uws::free_thread_loop();
             }
             drop(Box::from_raw(ptr::from_ref(poller).cast_mut()));
         }
         for seat in seats.all.take() {
             // It would need the VM.
-            core::mem::forget(seat.of_runtime.take());
+            let _ = core::mem::ManuallyDrop::new(seat.of_runtime.take());
             drop(Box::from_raw(ptr::from_ref(seat).cast_mut()));
         }
     }
@@ -336,7 +337,12 @@ unsafe extern "C" fn Bun__JSThreads__switchToEventLoop(to: *const c_void) {
 
 #[inline]
 pub(super) fn has_news() -> bool {
-    (seats().current.get().inbox.has_news).load(Ordering::SeqCst)
+    count_news() > 0
+}
+
+#[inline]
+pub(super) fn count_news() -> usize {
+    seats().current.get().inbox.news.load(Ordering::SeqCst)
 }
 
 pub(super) fn take_news(vm: &VirtualMachine) {
@@ -345,7 +351,7 @@ pub(super) fn take_news(vm: &VirtualMachine) {
     }
     let (inbox, event_loop) = (&seats().current.get().inbox, vm.event_loop());
     let mut state = inbox.state.lock();
-    inbox.has_news.store(false, Ordering::SeqCst);
+    inbox.news.store(0, Ordering::SeqCst);
     (event_loop.concurrent_ref).fetch_add(core::mem::take(&mut state.refs), Ordering::SeqCst);
     drop(state);
     for task in inbox.tasks.pop_batch() {
@@ -381,6 +387,14 @@ pub fn is_claimed(id: SeatId) -> bool {
     seat_with(id).is_some_and(|seat| seat.is_claimed.get())
 }
 
+/// Null unless another Thread has it.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__addresseeOfOtherSeat(index: u32) -> *const Inbox {
+    seat_with(SeatId::from_index(index))
+        .filter(|seat| seat.is_claimed.get() && seat.id != SeatId::current())
+        .map_or(ptr::null(), |seat| &raw const seat.inbox)
+}
+
 /// Whether what that seat has opened is among what is being closed.
 // HOST_EXPORT(Bun__JSThreads__isClosingSeat, c)
 pub fn is_closing(index: u32) -> bool {
@@ -411,6 +425,14 @@ fn wait(vm: &VirtualMachine, descriptor: i32, timeout: Option<&Timespec>) -> boo
     with_thread_set_aside(vm, || {
         Bun__JSThreads__waitForEvents(vm.jsc_vm(), descriptor, seconds)
     })
+}
+
+/// Or a timer of the engine would wake every Thread of the VM.
+#[cold]
+pub fn try_leave_to_any_seat(vm: &VirtualMachine, deadline: &Timespec) -> bool {
+    let now = Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+    let seconds = deadline.ns().saturating_sub(now.ns()) as f64 / 1e9;
+    Bun__JSThreads__trySetTimerOfVM(vm.jsc_vm(), seconds)
 }
 
 /// For about a millisecond.
@@ -449,6 +471,10 @@ extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Time
     if ptr::eq(loop_, &raw const **seats.poller.get().loop_) {
         super::runner::will_use_event_loop();
         seats.claim_poller();
+        if !loop_.try_open() {
+            let_others_run(vm);
+            return true;
+        }
         return has_news() || wait(vm, loop_.fd(), timeout);
     }
     let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;

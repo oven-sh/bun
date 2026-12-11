@@ -579,7 +579,8 @@ impl All {
 
         let maybe_now: &mut Option<Timespec> = now_out;
 
-        let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
+        let wtf_next = (self.drain_due_wtf_timers(maybe_now, vm))
+            .filter(|next| !(vm.is_js_thread() && seats::try_leave_to_any_seat(vm, next)));
 
         let reg_next = self.timers.peek().map(|first| {
             // SAFETY: `peek` returns a live heap node.

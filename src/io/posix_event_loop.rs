@@ -1065,6 +1065,7 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
     pub unsafe fn new(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> Self {
         if bun_core::js_threads::enabled() && event_loop.is(EventLoopCtxKind::Js) {
             bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
+            event_loop.loop_().try_open();
         }
         let poll = FilePoll {
             fd,

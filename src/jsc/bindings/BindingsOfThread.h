@@ -47,6 +47,8 @@ struct BindingsOfThread {
     Vector<std::unique_ptr<OfEventLoop>> ofEventLoops;
     // A WeakMap, for standInOnThisThread().
     JSC::Strong<JSC::JSObject> standIns;
+    // A WeakMap, for markAsOfThisThread().
+    JSC::Strong<JSC::JSObject> seatsOfCells;
     std::unique_ptr<SecureContextCache> secureContextCache;
     bool isInsideErrorPrepareStackTraceCallback { false };
 };

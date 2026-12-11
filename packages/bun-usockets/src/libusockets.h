@@ -582,6 +582,10 @@ void *us_socket_session_sink(us_socket_r s);
 /* Returns a new event loop with user data extension */
 struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
 
+/* With epoll. It cannot fail, because it takes its descriptors with its first poll, or when it is opened. */
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+int us_loop_try_open(us_loop_r loop);
+
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;
 

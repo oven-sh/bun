@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 384127b5201d73ab742128d28ba13cca40fc8deb0ca172341f08521c60477c2d.
+// Written against that file with the SHA-256 9f450b6ce3f43df31dcac245ce8920117e8b6c65bc43e6a571bc7a3a79f96449.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1200,8 +1200,8 @@ Server.prototype.closeIdleConnections = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.close = function (this: $Node.HttpServer, optionalCallback?: (error?: Error) => void) {
-  if (USES_THREADS) require("internal/threads").checkOwner(this[serverSymbol], "A listening socket");
   const server = this[serverSymbol];
+  if (USES_THREADS) require("internal/threads").checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
   clearInterval(this[kConnectionsCheckingInterval]);

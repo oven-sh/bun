@@ -492,6 +492,7 @@ fn with_loaded_bind_input<R>(
         let known_helpers = KnownHelpers::compute_below_added_names(
             application.files(),
             &contents.names_added_to_builtins,
+            build.uses_js_threads(),
             &in_parallel,
         );
         let run_of_library = crate::test_runs::RunContents::default();
@@ -522,6 +523,7 @@ fn with_loaded_bind_input<R>(
             runs_in_several_realms: false,
             files_are_named_out_of_sight: false,
             helpers_of_tests_name_files: false,
+            may_use_threads: build.uses_js_threads(),
             run: &contents.run,
             in_parallel: &in_parallel,
             beside: &beside,

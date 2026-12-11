@@ -213,6 +213,15 @@ const scenarios = {
     console.log(hold());
   },
 
+  async "a wait during the asyncHold() of another thread"() {
+    const lock = new Lock();
+    const condition = new Condition();
+    const release = await lock.asyncHold();
+    join(new Thread(() => (condition.asyncWait(lock), process.exit(1))));
+    join(new Thread(() => condition.wait(lock)));
+    release();
+  },
+
   "mapped kilobytes"() {
     new Thread(() => Bun.gc(true)).join();
     console.log(/VmData:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1]);

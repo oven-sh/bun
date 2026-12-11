@@ -34,7 +34,8 @@ declare var Thread: {
    * Starts a thread that calls `fn(...args)`. Nothing is copied.
    *
    * If `fn` throws or rejects, and nobody has called `join()` or `asyncJoin()` by the next turn of the calling thread's
-   * event loop, `process` emits `"uncaughtException"` on the main thread. A later `join()` still throws.
+   * event loop, `process` emits `"uncaughtException"` on the main thread. That waits for the main thread's event loop, so
+   * it doesn't happen while that thread is blocked. A later `join()` still throws.
    *
    * @throws {RangeError} If the process has no room for another thread.
    *

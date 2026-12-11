@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use super::statements_behind;
 use crate::builtins::id::BuiltinId;
 use crate::ir::{BlockId, LocalVariable, TypeTable, ValueId, VariableKey};
+use crate::load::objects_created_below::find_moved_initializer;
 use crate::lower::call::emit_call;
 use crate::lower::member::PropertyName;
 use crate::lower::object::finish_object;
@@ -197,6 +198,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.convert_initializer(value, position, Some(initializer))
             }
         };
+        if self.file.inputs.options.uses_threads {
+            self.store_moved_initializer(declaration, value);
+        }
         match target {
             Some(target) => {
                 self.set_position(hir[decl.pat].pos);
@@ -205,6 +209,25 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             None => {
                 self.bind_pattern(decl.pat, value, Some(initializer));
             }
+        }
+    }
+
+    /// Another thread must not find the function that stands for a prototype without that prototype.
+    fn store_moved_initializer(&mut self, declaration: VarDeclId, function: ValueId) {
+        let hir = self.file.hir;
+        let written = hir[hir[declaration].init];
+        if !matches!(written.kind, ExprKind::Fn(_)) || written.pos != written.end {
+            return;
+        }
+        let declaring = self.file.bound.var_stmt[declaration.idx()];
+        let left_out = self.file.inputs.library_functions.left_out_declarations();
+        if let Some(store) = hir.ids(hir.body).skip_while(|&it| it != declaring).nth(1)
+            && let Some(initializer) = find_moved_initializer(hir, store)
+            && !left_out.is_statement_left_out(self.file.file, store)
+        {
+            let prototype = self.lower_expression(initializer);
+            let name = PropertyName::Constant(self.file.name_key(known::prototype));
+            self.emit_set(function, name, prototype);
         }
     }
 

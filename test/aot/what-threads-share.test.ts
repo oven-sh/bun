@@ -20,6 +20,15 @@ async function analyze(program: Program) {
     text.split("\n").map((line, index) => ({ text: line.trim(), isNamed: places.has(`${name}:${index + 1}`) })),
   );
   const run = await spawn(join(String(dir), "main.exe"));
+  const check = await spawn(
+    bunExe(),
+    "compile",
+    "main.mjs",
+    "--aot-testing=CheckSharingAtRunTime",
+    "--outfile=check.exe",
+  );
+  expect(check).toMatchObject({ exitCode: 0 });
+  expect(await spawn(join(String(dir), "check.exe"))).toMatchObject({ stderr: run.stderr, exitCode: run.exitCode });
   return {
     missed: lines.filter(line => !line.isNamed && line.text.endsWith("// shared")).map(line => line.text),
     needless: lines.filter(line => line.isNamed && !/\/\/ (shared|either)$/.test(line.text)).map(line => line.text),
@@ -721,6 +730,12 @@ describe.concurrent("it is found to be shared", () => {
         log.push(1)); // shared
       new Thread(() => resolve()).join();
       console.log(log.length === 1);`,
+    "a list that a helper of the compiler opens": `
+      let list = [1];
+      const sum = items => { let total = 0; for (const item of items) total += item; return total; };
+      new Thread(() => sum(list) + sum(new Set()) + sum("")).join();
+      list.push(2); // shared
+      console.log(sum(list) === 3);`,
     "an object that a thread makes a prototype": `
       const map = new Map();
       const thread = new Thread(() => Object.create(map));

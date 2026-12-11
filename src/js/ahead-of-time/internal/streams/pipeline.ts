@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0a00b9c1738d917e4e23ef0fb8f075650ea2ac48a1fea1df5d3a9685c2fe43aa.
+// Written against that file with the SHA-256 8c56f53a25134b8c12f5229a3899a6b0c5d9a057f594fabd8cf71143bb322159.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -153,6 +153,7 @@ async function pumpToNode(
   let onresolve: (() => void) | null = null;
 
   const resume = (err?: Error | null) => {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(resume, err)) return;
     if (err) {
       error = err;
     }

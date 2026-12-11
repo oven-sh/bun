@@ -180,6 +180,8 @@ describe("the event loop of a thread", () => {
      new Thread(() => {
        databases = Array.from({ length: 20 }, (_, i) => new (require("bun:sqlite").Database)(i + ".db"));
        for (const database of databases) database.run("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE t (x)");
+       // The SQLite of macOS would keep the file.
+       for (const database of databases) database.fileControl(require("bun:sqlite").constants.SQLITE_FCNTL_PERSIST_WAL, 0);
        alive = setInterval(() => {}, 1e6);
        setImmediate(opened.open);
      });

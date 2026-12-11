@@ -207,6 +207,10 @@ impl Port {
             || self.has_io_in_flight()
     }
 
+    pub fn has_requests_with_callbacks(&self) -> bool {
+        self.requests.callback_count() > 0
+    }
+
     pub(crate) fn is_shutdown(&self) -> bool {
         self.is_shutdown.get()
     }

@@ -113,12 +113,11 @@ const sourcesOfEvents = {
 
 const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
 
-// With lending, the main thread's VM ends up on another kernel thread. Says whether it has.
+// Says whether the main thread's VM has ended up on another kernel thread.
 function tryToMoveMainThread() {
   const spin = time => {
     for (const end = performance.now() + time / 5; performance.now() < end;);
   };
-  // Only Linux has lending.
   const hasMoved = () => isLinux && kernelThread() !== process.pid;
   for (let i = 0; i < 100 && !hasMoved(); i++) joinAll(many(3, spin));
   return hasMoved();
@@ -312,6 +311,25 @@ const cases = {
     );
   },
 
+  async "timers keep their order while other Threads clear and collect them"() {
+    const [meet, doomed] = [barrier(4), []];
+    const run = async () => {
+      const [self, fired, { promise, resolve }] = [Thread.current, [], Promise.withResolvers()];
+      for (let i = 0; i < 200; i++) {
+        AbortSignal.timeout(1 + ((i * 7) % 40));
+        setTimeout(() => fired.push(Thread.current === self && i) === 200 && resolve(), 20);
+        doomed.push(setTimeout(assert.fail, 1e6));
+      }
+      await Bun.sleep(1);
+      meet();
+      Bun.gc(true);
+      doomed.forEach(timer => clearTimeout(timer));
+      await promise;
+      assert.deepStrictEqual(fired, [...fired.keys()]);
+    };
+    await together(run, run, run, run);
+  },
+
   async "a request handler waits for the socket of another Thread"() {
     await together(async () => {
       using server = Bun.serve({
@@ -350,8 +368,7 @@ const cases = {
     Atomics.store(state, "shouldServe", 1);
     isListening();
     try {
-      // With lending, the kernel's thread does not tell the carrier.
-      if (!process.env.BUN_JSC_useJSThreadLending) assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      assert.strictEqual(placeOfEnded, state.placeOfBlocked);
       assert.strictEqual(await (await fetch(state.url)).text(), "up");
       assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
     } finally {
@@ -398,7 +415,6 @@ const cases = {
 
   "process.threadCpuUsage() counts what the main thread has used"() {
     const ticks = () => fs.readFileSync("/proc/thread-self/stat", "utf8").split(") ")[1].split(" ").slice(11, 13);
-    // On Linux the first call of threadCpuUsage() would end lending too soon.
     const sum = parts => parts.reduce((total, each) => total + Number(each), 0);
     while (isLinux ? sum(ticks()) < 20 : sum(Object.values(process.threadCpuUsage())) < 200_000);
     tryToMoveMainThread();
@@ -593,6 +609,59 @@ const cases = {
     const bound = () => run.bind(null, ...Array.from({ length: 40 }, (_, i) => ({ i })));
     const threads = [new Thread(bound()), new Thread(bound()), ...many(2, () => new Lock().hold(bound()))];
     assert.deepStrictEqual(joinAll(threads), [780, 780, 780, 780]);
+  },
+
+  "a Thread spins until the one that it has woken has run"() {
+    const state = { asked: 0, answered: 0 };
+    const asker = new Thread(() => {
+      for (let round = 1; round <= 2; round++) {
+        // Until the sleeper has tidied up, for which it is woken anyway.
+        for (const end = Date.now() + 200; Date.now() < end; );
+        Atomics.store(state, "asked", round);
+        Atomics.notify(state, "asked");
+        while (Atomics.load(state, "answered") < round);
+      }
+    });
+    for (let round = 0; round < 2; Atomics.store(state, "answered", ++round)) Atomics.wait(state, "asked", round);
+    asker.join();
+  },
+
+  "native threads keep their affinity"() {
+    const affinityOf = task => fs.readFileSync(`/proc/self/task/${task}/status`, "utf8").match(/Cpus_allowed:.*/)[0];
+    const spin = () => {
+      for (const end = performance.now() + 0.02; performance.now() < end; );
+    };
+    for (let round = 0; round < 300; round++) joinAll(many(32, spin));
+    const meet = barrier(8);
+    const seen = joinAll(many(8, () => (meet(), affinityOf(kernelThread()))));
+    assert.deepStrictEqual(seen, new Array(8).fill(affinityOf(process.pid)));
+  },
+
+  "each stack ends in a guard"() {
+    const memory = fs.openSync("/proc/self/mem");
+    function readHere(descriptor, size, position) {
+      const buffer = Buffer.alloc(size);
+      return buffer.toString("latin1", 0, fs.readSync(descriptor, buffer, 0, size, position));
+    }
+    function hasGuard() {
+      const descriptor = fs.openSync("/proc/thread-self/syscall");
+      const stackPointer = Number(readHere(descriptor, 256, 0).split(" ").at(-2));
+      fs.closeSync(descriptor);
+      const end = stackPointer - 8 * 2 ** 20;
+      for (const [, address] of fs.readFileSync("/proc/self/maps", "latin1").matchAll(/-(\w+) ---p/g))
+        if (parseInt(address, 16) > end && parseInt(address, 16) < stackPointer) return true;
+      try {
+        for (let address = stackPointer; address > end; address -= 2 ** 16) readHere(memory, 1, address);
+      } catch (error) {
+        return error.code === "EIO";
+      }
+      return false;
+    }
+    // The last one waits until it is alone, or a helper would read for it.
+    const [started, meet] = [barrier(101), barrier(101)];
+    const others = many(100, () => JSON.parse("0", () => (started(), meet())));
+    started();
+    assert(new Thread(() => JSON.parse("0", () => (meet(), joinAll(others), hasGuard()))).join());
   },
 
   "a wait below native code for a Thread of the same stack"() {

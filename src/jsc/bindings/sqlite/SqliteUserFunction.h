@@ -36,18 +36,18 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
     return true;
 }
 
-inline void letOtherThreadsCollectDuringQueries(sqlite3* db)
+// While there are any, a destructor leaves its statement to the connection, which may be in the middle of anything.
+inline thread_local unsigned numberOfThreadsParkedInSqlite = 0;
+int pollDuringSqliteQuery(void*);
+
+inline void letOtherThreadsRunDuringQueries(sqlite3* db)
 {
     // Null in a custom library built with SQLITE_OMIT_PROGRESS_CALLBACK.
     auto* setProgressHandler = sqlite3_progress_handler;
     if (!JSC::threadsEnabled() || !setProgressHandler)
         return;
     constexpr int instructionsPerPoll = 10000;
-    auto poll = [](void*) {
-        JSC::BlockingScope blocking;
-        return 0;
-    };
-    setProgressHandler(db, instructionsPerPoll, poll, nullptr);
+    setProgressHandler(db, instructionsPerPoll, pollDuringSqliteQuery, nullptr);
 }
 
 // SQLite TEXT / column names / errmsg can carry non-UTF-8 bytes (a Latin-1

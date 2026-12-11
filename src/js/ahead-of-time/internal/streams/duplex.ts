@@ -98,6 +98,7 @@ function Duplex(this: $Node.Duplex, options?: $Node.DuplexOptions): void {
 
   this._events ??= preallocatedEvents();
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   const StateOfReadables = Readable.ReadableState;
   this._readableState =
     StateOfReadables === ReadableState

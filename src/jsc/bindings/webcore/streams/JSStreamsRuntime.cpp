@@ -21,6 +21,7 @@
 #include "ZigGlobalObject.h"
 #include "SharedNative.h"
 
+#include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
 #include <JavaScriptCore/SlotVisitorMacros.h>
@@ -69,6 +70,8 @@ static NEVER_INLINE EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSG
     using Handler = JSStreamsRuntime::Handler;
     bool isReaction = index < reactionHandlerCount;
     JSValue context = callFrame->argument(isReaction ? 1 : 0);
+    if (auto* pair = dynamicDowncast<InternalFieldTuple>(context))
+        context = pair->getInternalField(pair->getInternalField(0).inherits<JSPromise>() ? 1 : 0);
     auto handler = static_cast<Handler>(index);
     bool contextIsState = context.isCell() && !context.isString();
     if (!contextIsState || !Bun::belongsToAnotherThread(context.asCell()))

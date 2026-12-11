@@ -1540,6 +1540,27 @@ for (const [how, page] of Object.entries({
   }
 }
 
+test.concurrent("bun bake keeps a namespace import of a page that only code for production reads", async () => {
+  using dir = tempDir("bake-command-page-namespace", {
+    "app/analytics.ts": `globalThis.analytics = "analytics"; export const init = () => {};`,
+    "app/pages/index.tsx": `
+      import * as analytics from "../analytics.ts";
+      if (process.env.NODE_ENV === "production") analytics.init();
+      export const getServerSideProps = async () => ({ props: {} });
+      export default () => <h1>Home</h1>;
+    `,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const html = await (await fetch(url)).text();
+  const bundleUrl = html.match(/<script type="module" src="([^"]+)"/)![1];
+  const bundle = await (await fetch(new URL(bundleUrl, url))).text();
+  expect(bundle).toContain("app/analytics.ts");
+});
+
 test.concurrent("bun bake reports a page that a route of app/server.ts hides", async () => {
   using dir = tempDir("bake-command-hidden-page", {
     "app/pages/index.ts": `export default () => "page-index";`,

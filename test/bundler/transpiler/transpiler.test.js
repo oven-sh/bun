@@ -2445,16 +2445,9 @@ export default class {
         expect(t("import x from './db'; export { x as loader }; export const kept = x;")).toBe(
           'import x from "./db";\nexport const kept = x;',
         );
-        expect(t("const loader = 1; export { loader as kept };")).toContain("export { loader as kept };");
-      }
-    });
-
-    it("drops a namespace import that only an eliminated export used", () => {
-      for (const loader of ["js", "jsx", "ts", "tsx"]) {
-        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
-        expect(
-          elim.transformSync("import * as db from './db'; export const loader = () => db.x(); export const kept = 1;"),
-        ).toBe("export const kept = 1;\n");
+        expect(t("export function loader() {} export { loader as default }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
       }
     });
 

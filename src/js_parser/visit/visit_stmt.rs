@@ -181,17 +181,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 // reshaped for borrowck — get_ptr borrows options; clone the
                 // small enum payload so `inject_replacement_export(&mut self, ...)` can run.
+                //
+                // By the local name too: the declaration of an export that is deleted goes, and
+                // with it the other names under which a clause exports it.
                 let alias = items[i].alias.slice();
-                if let Some(entry) = p.options.features.replace_exports.get_ptr(alias).cloned() {
+                let replace_exports = &p.options.features.replace_exports;
+                if let Some(entry) = replace_exports
+                    .get_ptr(alias)
+                    .filter(|entry| alias == name || !entry.is_replace())
+                    .or_else(|| replace_exports.get_ptr(name))
+                    .cloned()
+                {
                     if !entry.is_replace() {
                         p.ignore_usage(ref_);
                         p.record_usage_by_deleted_export(ref_);
                     }
-                    if alias == name {
-                        let _ = p.inject_replacement_export(stmts, ref_, stmt.loc, &entry);
-                    } else {
-                        Self::replace_reexport(p, stmts, alias, &entry);
-                    }
+                    let _ = p.inject_replacement_export(stmts, ref_, stmt.loc, &entry);
                     any_replaced = true;
                     continue;
                 }

@@ -39,6 +39,8 @@ pub(crate) struct Cursor {
     next_word: AtomicU8,
     /// New pages since the cursor last had none.
     pub(crate) pages_added: AtomicU8,
+    /// How many more blocks come from shared slabs. Until then the cursor has no page.
+    pub(crate) shared_left: AtomicU8,
 }
 const _: () = assert!(size_of::<Cursor>() == 64);
 
@@ -277,6 +279,9 @@ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
 #[inline(never)]
 fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
+    if cursor.shared_left.get() != 0 {
+        return None;
+    }
     cursor.size.set(slab.size() as u32);
     cursor.next_word.set(0);
     cursor.untouched.set(u16::MAX);

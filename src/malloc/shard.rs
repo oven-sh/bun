@@ -117,7 +117,7 @@ impl Shard {
                     let is_touched =
                         !zero && (size <= class::UNIT || align == class::MAX_SLAB_BLOCK);
                     if slab::refill(self, class, slab, is_touched).is_none() {
-                        return in_gap();
+                        return self.allocate_in_shared_slab(class, zero).or_else(in_gap);
                     }
                 }
                 let (address, is_zero) = cursor.pop::<true>()?;
@@ -126,6 +126,49 @@ impl Shard {
             None if class == HUGE => huge::allocate(self, size, align, zero, false),
             None => run::allocate(self, class, size).or_else(in_gap),
         }
+    }
+
+    /// See `mi_thread_share_slabs`.
+    pub(crate) fn share_slabs(&self) {
+        const BLOCKS_PER_CLASS: u8 = 128;
+        // A larger block has system pages of its own, which may never be touched.
+        const LARGEST_BLOCK: usize = 10 << 10;
+        for cursor in &self.cursors[..=class::of(LARGEST_BLOCK, 1)] {
+            self.abandon_page_of(cursor);
+            cursor.shared_left.set(BLOCKS_PER_CLASS);
+        }
+    }
+
+    pub(crate) fn stop_sharing_slabs(&self) {
+        (self.cursors[..SLAB_CLASSES].iter()).for_each(|it| it.shared_left.set(0));
+    }
+
+    fn abandon_page_of(&self, cursor: &Cursor) {
+        if let Some(page) = cursor.page.get_relaxed() {
+            orphans::abandon(self.remove(page));
+        }
+    }
+
+    /// Adopts an orphan for just one block, which is whole cache lines because its neighbors are other threads'.
+    #[cold]
+    #[inline(never)]
+    fn allocate_in_shared_slab(&self, class: usize, zero: bool) -> Option<Block> {
+        const CACHE_LINE: usize = cfg_select! {
+            all(target_vendor = "apple", target_arch = "aarch64") => 128,
+            _ => 64,
+        };
+        let left = &self.cursor(class).shared_left;
+        left.set(left.get().checked_sub(1)?);
+        let size = SLABS[class].size();
+        let cursor = self.cursor(class::of(size, CACHE_LINE));
+        let left = cursor.shared_left.get();
+        cursor.shared_left.set(0);
+        let block = self.allocate(size, CACHE_LINE, zero);
+        cursor.shared_left.set(left);
+        if left != 0 {
+            self.abandon_page_of(cursor);
+        }
+        block
     }
 
     /// Replaces the current page with the first on one of `lists` that `fits`, or with such an orphan.

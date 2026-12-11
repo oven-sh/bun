@@ -98,6 +98,47 @@ export function loop(n?: any) { return loop(first()); }
       "a.ts(4,34): error TS2577",
     ],
   ],
+  // A return type is known once a check has asked for it. `tsc --singleThreaded` checks `b.ts` first, then `c.ts` and
+  // `a.ts`, and prints this. With four checkers it prints nothing. The check of `b.ts` gets to the statement from the
+  // operand of the `return`, as in one file. The check of `c.ts` asks for the return type of `loop` at the statement,
+  // before it walks back to it. On more than one thread it begins first, because `c.ts` has that many types.
+  [
+    "the function never returns, which only the check of a later file knows before the statement",
+    {
+      "a.ts": `import { find } from "./c";
+export const list: any[] = find(1);
+`,
+      "b.ts": `import { find } from "./c";
+export function loop(n: any) { return loop(find(n)); }
+`,
+      "c.ts": `import { loop } from "./b";
+export function find(n: any) { loop(n); return [n]; }
+export type Zeros = [${"0, ".repeat(2000)}];
+`,
+    },
+    ["c.ts(2,17): error TS7023"],
+  ],
+  // Here `e.ts` is checked first, and it asks for the return type of `loop`. So the body of `loop` isn't searched.
+  [
+    "the function never returns, which the check of an earlier file knows before the statement",
+    {
+      "a.ts": `import { find } from "./c";
+export const list: any[] = find(1);
+`,
+      "b.ts": `import { find } from "./c";
+import "./e";
+export function loop(n: any) { return loop(find(n)); }
+`,
+      "c.ts": `import { loop } from "./b";
+export function find(n: any) { loop(n); return [n]; }
+export type Zeros = [${"0, ".repeat(2000)}];
+`,
+      "e.ts": `import { loop } from "./b";
+export const never = () => loop(1);
+`,
+    },
+    [],
+  ],
   // `true | false` is `boolean`.
   [
     "the function returns true or false",

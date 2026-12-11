@@ -5881,6 +5881,13 @@ impl<'p, 's> Checker<'p, 's> {
             && !has_return_with_no_expression
             && (has_return_of_type_never || may_return_never)
         {
+            // The call that `func` returns wasn't checked. `getTypePredicateFromBody` checks it until something asks for
+            // this return type, and only a task that's first knows if the check of an earlier file has asked.
+            if has_return_of_type_never
+                && self.returned_expression_of_type_guard(file, func).is_some()
+            {
+                self.discard_task_unless_first();
+            }
             return (aggregated_types, true);
         }
         if self.p.files.options.strict_null_checks

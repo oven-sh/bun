@@ -1783,6 +1783,71 @@ impl Checker<'_, '_> {
         // Inside two messages, the errors of the aliases would be discarded.
         if self.serialization_level < MAX_SERIALIZATION_LEVEL {
             self.resolve_aliases_in_reach(file, e, name);
+            self.resolve_global_aliases_in_reach(file, e, name);
+        }
+    }
+
+    /// The scope of the identifier `e` of `file`, which `resolveName` finds nothing for, if `onFailedToResolveSymbol`
+    /// gets to `getSuggestedSymbolForNonexistentSymbol`, as far as the symbol tables tell.
+    fn scope_searched_for_suggestion(
+        &self,
+        file: FileId,
+        e: ExprId,
+        name: Atom,
+    ) -> Option<ScopeId> {
+        let (files, bound) = (self.files(), self.bound(file));
+        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
+        if !files.failed_lookups_of(file, e).is_empty()
+            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
+        {
+            return None;
+        }
+        let i = bound.free_idents.binary_search_by_key(&e, |ident| ident.0);
+        let scope = bound.free_idents[i.ok()?].1;
+        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
+        // suggestion for a name that has another meaning.
+        let is_searched = !super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
+            && files
+                .resolve_name(file, scope, name, SymFlags::all())
+                .is_none()
+            // `checkAndReportErrorForInvalidInitializer`
+            && files
+                .resolve(file, scope, name, SymFlags::VALUE, true)
+                .is_ok();
+        is_searched.then_some(scope)
+    }
+
+    /// `getSuggestionForSymbolNameLookup(globals, ..)` for the identifier `e`: `tryResolveAlias` on each alias among
+    /// the globals that hasn't the meaning by itself. It gets there if no table before `globals` has a suggestion.
+    /// The tables have the targets of all but `Files::global_aliases_resolved_by_types`. The suggestion itself is
+    /// for `report_unresolved_identifiers` to find.
+    fn resolve_global_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
+        let files = self.files();
+        let aliases = files.global_aliases_resolved_by_types;
+        if aliases.is_empty() {
+            return;
+        }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
+        if self.is_prefix_known_to_be_missing(file, e, name) {
+            return;
+        }
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
+        let suggested = files.suggested_symbol_for_nonexistent_symbol(
+            Some((file, scope)),
+            (name, self.atoms().bytes(name)),
+            meaning,
+            &mut &mut *self,
+            SuggestionGlobals::Skipped(None),
+        );
+        if !matches!(suggested, Ok(None)) {
+            return;
+        }
+        for &alias in aliases {
+            if !files.flags(alias).intersects(meaning) {
+                let _ = self.try_resolve_alias_ex(alias, false);
+            }
         }
     }
 
@@ -1790,11 +1855,7 @@ impl Checker<'_, '_> {
     /// that checks `e` is in progress. If the target of one of them depends on that query, it's circular.
     fn resolve_aliases_in_reach(&mut self, file: FileId, e: ExprId, name: Atom) {
         let (files, bound) = (self.files(), self.bound(file));
-        // `getTargetOfAliasLikeExpression` runs before any types are known. See `report_unresolved_identifier_if`.
-        if self.stack.is_empty()
-            || !files.failed_lookups_of(file, e).is_empty()
-            || SUGGESTED_LIBS.contains_key(self.atoms().bytes(name))
-        {
+        if self.stack.is_empty() {
             return;
         }
         if self.aliases_of_properties.0 != file {
@@ -1805,25 +1866,13 @@ impl Checker<'_, '_> {
             };
             self.aliases_of_properties = (file, until, first_marks);
         }
-        let Ok(i) = bound.free_idents.binary_search_by_key(&e, |ident| ident.0) else {
-            return;
-        };
-        let scope = bound.free_idents[i].1;
-        // `checkAndReportErrorForUsingNamespaceAsTypeOrValue`, `checkAndReportErrorForUsingTypeAsValue`: there's no
-        // suggestion for a name that has another meaning.
         let pos = self.hir(file)[e].pos;
-        if pos >= self.aliases_of_properties.1
-            || super::errors_enums_names::is_primitive_type_name(self.atoms().bytes(name))
-            || files
-                .resolve_name(file, scope, name, SymFlags::all())
-                .is_some()
-            // `checkAndReportErrorForInvalidInitializer`
-            || files
-                .resolve(file, scope, name, SymFlags::VALUE, true)
-                .is_err()
-        {
+        if pos >= self.aliases_of_properties.1 {
             return;
         }
+        let Some(scope) = self.scope_searched_for_suggestion(file, e, name) else {
+            return;
+        };
         // The check of an earlier file resolves the aliases. The file's own check doesn't resolve the ones in reach of a
         // name that it has marked.
         let mut marked = Vec::new();

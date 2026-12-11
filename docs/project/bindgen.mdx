@@ -1130,6 +1130,11 @@ results, and it does not return NaN. The class has `extends`, a `rustPath` and `
 instance, with the class's prototype as its prototype. With `forBind: true`, members are called with
 that function as `this`, and `&self` is its `boundThis`. The prototype inherits from `Function.prototype`.
 
+`this` can also be a `Proxy` of that function, or an object that inherits from it.
+The member then runs on the first such function behind `this`, through the targets of proxies and through prototypes.
+No trap runs to find it, and a revoked proxy has nothing behind it. `passThis` passes the instance, as it does for
+the function itself. A member with `invalidThis: "accept"` gets `this` as it is.
+
 ### `protoCaller`
 
 Every `expect()` matcher needs the same work done before and after it. With `protoCaller: "call_matcher"`, calling a

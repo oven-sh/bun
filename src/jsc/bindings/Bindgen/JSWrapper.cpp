@@ -4,6 +4,7 @@
 #include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
+#include <JavaScriptCore/ProxyObject.h>
 
 namespace Bun::Bindgen {
 using namespace JSC;
@@ -22,6 +23,51 @@ NEVER_INLINE GCClient::IsoSubspace* createSubspaceForClass(VM& vm, unsigned clas
             OBJECT_OFFSETOF(WebCore::ExtendedDOMIsoSubspaces, m_subspaceForBindgenClass) + classIndex * sizeof(IsoSubspace*),
         },
         nullptr);
+}
+
+static JSBoundFunction* boundFunctionBehind(JSValue receiver, const ClassInfo* info)
+{
+    // `Object.setPrototypeOf(o, new Proxy(o, {}))` makes a cycle. The walk ends where it comes back to `mark`.
+    JSObject* mark = nullptr;
+    for (unsigned steps = 1; receiver.isObject(); ++steps) {
+        JSObject* object = asObject(receiver);
+        if (auto* function = dynamicDowncast<JSBoundFunction>(object)) {
+            JSValue boundThis = function->boundThis();
+            if (boundThis.isCell() && boundThis.asCell()->classInfo() == info)
+                return function;
+        }
+        if (object == mark)
+            return nullptr;
+        if (hasOneBitSet(steps))
+            mark = object;
+        auto* proxy = dynamicDowncast<ProxyObject>(object);
+        if (proxy && proxy->isRevoked())
+            return nullptr;
+        receiver = proxy ? proxy->target() : object->getPrototypeDirect();
+    }
+    return nullptr;
+}
+
+NEVER_INLINE EncodedJSValue getOnBoundFunctionBehind(JSGlobalObject* globalObject, EncodedJSValue receiver, PropertyName name, const ClassInfo* info, GetValueFunc getter)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    auto* function = boundFunctionBehind(JSValue::decode(receiver), info);
+    if (!function)
+        return throwVMDOMAttributeGetterTypeError(globalObject, scope, info, name);
+    ASSERT(function != JSValue::decode(receiver).asCell());
+    RELEASE_AND_RETURN(scope, getter(globalObject, JSValue::encode(function), name));
+}
+
+NEVER_INLINE EncodedJSValue callOnBoundFunctionBehind(JSGlobalObject* globalObject, CallFrame* callFrame, const ClassInfo* info, NativeFunction host)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    auto* function = boundFunctionBehind(callFrame->thisValue(), info);
+    if (!function)
+        RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, info->className));
+    ASSERT(function != callFrame->thisValue().asCell());
+    // The host function reads its receiver from the frame.
+    callFrame->setThisValue(function);
+    RELEASE_AND_RETURN(scope, host(globalObject, callFrame));
 }
 
 void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSValue field, ASCIILiteral name)

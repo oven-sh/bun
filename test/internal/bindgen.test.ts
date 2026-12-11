@@ -450,6 +450,11 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({ rustPath: "T", forBind: true, proto: { x: { getter: b.i32, setter: true } } })).toThrow(
     "forBind: a member is a function or a getter without a setter",
   );
+  for (const invalidThis of ["throwAsNode", "undefined"] as const)
+    expect(() => b.class({ rustPath: "T", forBind: true, proto: { x: { invalidThis } } })).toThrow(
+      'forBind: invalidThis is "throw" or "accept"',
+    );
+  expect(() => b.class({ rustPath: "T", forBind: true, proto: { x: { invalidThis: "accept" } } })).not.toThrow();
   for (const conflicting of [{ forBind: true }, { prototypeBase: "Error" }] as const) {
     expect(() => b.class({ rustPath: "T", callInstance: {}, ...conflicting })).toThrow(
       "callInstance has no forBind or prototypeBase: the prototype inherits from Function.prototype",
@@ -3049,6 +3054,10 @@ describe("classes", () => {
     const { TestBoundThis } = bindgen as any;
     const bound = (value: number) =>
       Object.setPrototypeOf(function () {}.bind(new TestBoundThis(value)), TestBoundThis.prototype);
+    // The members on a receiver that no property lookup chose. A build without assertions has no TestBoundThis to read them from.
+    const getValue = (receiver: unknown) =>
+      Object.getOwnPropertyDescriptor(TestBoundThis.prototype, "value")!.get!.call(receiver);
+    const plus = (receiver: unknown, other: number) => TestBoundThis.prototype.plus.call(receiver, other);
 
     it("the receiver is a function bound to an instance", () => {
       const five = bound(5);
@@ -3073,10 +3082,83 @@ describe("classes", () => {
     });
 
     it.each([
+      ["a Proxy of it", (fn: object) => new Proxy(fn, {})],
+      ["a Proxy of a Proxy of it", (fn: object) => new Proxy(new Proxy(fn, {}), {})],
+      ["a Proxy of it with a get trap", (fn: object) => new Proxy(fn, { get: Reflect.get })],
+      ["an object that inherits from it", (fn: object) => Object.create(fn)],
+      ["a function that inherits from it", (fn: object) => Object.setPrototypeOf(() => {}, fn)],
+      ["a Proxy of an object that inherits from it", (fn: object) => new Proxy(Object.create(fn), {})],
+      ["an object that inherits from a Proxy of it", (fn: object) => Object.create(new Proxy(fn, {}))],
+    ])("%s is a receiver", (_, wrap) => {
+      const five = bound(5);
+      const wrapped = wrap(five);
+      expect(wrapped.value).toBe(5);
+      expect(wrapped.plus(2)).toBe(7);
+      expect(wrapped.label).toBe("label 1 of 5");
+      expect(five.label).toBe("label 1 of 5");
+    });
+
+    it("the receiver is the nearest bound function", () => {
+      const inner = bound(1);
+      const outer = Object.setPrototypeOf(bound(2), inner);
+      expect(new Proxy(outer, {}).value).toBe(2);
+      expect(Object.create(new Proxy(inner, {})).plus(1)).toBe(2);
+    });
+
+    it("passThis passes the instance, whatever the receiver is", () => {
+      const instance = new TestBoundThis(5);
+      const five = Object.setPrototypeOf(function () {}.bind(instance), TestBoundThis.prototype);
+      expect(five.instance()).toBe(instance);
+      expect(new Proxy(five, {}).instance()).toBe(instance);
+      expect(Object.create(five).instance()).toBe(instance);
+    });
+
+    describe("no trap runs to find the function", () => {
+      const traps = Object.getOwnPropertyNames(Reflect) as (keyof typeof Reflect)[];
+      // Every trap hands on to Reflect and leaves its name in `calls`.
+      const counting = (calls: string[]) =>
+        Object.fromEntries(
+          traps.map(trap => [trap, (...args: unknown[]) => (calls.push(trap), (Reflect[trap] as Function)(...args))]),
+        );
+
+      it.each([
+        ["a Proxy of it", (proxy: object) => proxy],
+        ["an object that inherits from a Proxy of it", (proxy: object) => Object.create(proxy)],
+      ])("%s", (_, wrap) => {
+        const calls: string[] = [];
+        const receiver = wrap(new Proxy(bound(5), counting(calls)));
+        expect(getValue(receiver)).toBe(5);
+        expect(plus(receiver, 2)).toBe(7);
+        expect(calls).toEqual([]);
+      });
+
+      it("what getPrototypeOf answers does not count", () => {
+        expect(getValue(new Proxy(bound(5), { getPrototypeOf: () => null }))).toBe(5);
+        const calls: string[] = [];
+        const liar = new Proxy({}, { getPrototypeOf: () => (calls.push("getPrototypeOf"), bound(5)) });
+        expect(() => getValue(liar)).toThrow(
+          new TypeError("The TestBoundThis.value getter can only be used on instances of TestBoundThis"),
+        );
+        expect(calls).toEqual([]);
+      });
+    });
+
+    it.each([
       ["an instance", () => new TestBoundThis(1)],
       ["a function bound to something else", () => function () {}.bind({})],
       ["a function", () => function () {}],
       ["undefined", () => undefined],
+      ["a Proxy of a function", () => new Proxy(function () {}, {})],
+      ["a Proxy of an instance", () => new Proxy(new TestBoundThis(1), {})],
+      [
+        "a revoked Proxy",
+        () => {
+          const { proxy, revoke } = Proxy.revocable(bound(1), {});
+          revoke();
+          return proxy;
+        },
+      ],
+      ["a function bound to a receiver", () => Function.prototype.bind.call(bound(1), {})],
     ])("%s is not a receiver", (_, receiver) => {
       const { value, plus } = Object.getOwnPropertyDescriptors(TestBoundThis.prototype);
       expect(() => value.get!.call(receiver())).toThrow(
@@ -3085,6 +3167,40 @@ describe("classes", () => {
       expect(() => plus.value.call(receiver(), 1)).toThrow(
         expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_THIS" }),
       );
+    });
+
+    describe("an object that inherits from itself through Proxy objects", () => {
+      // `length` objects, each of which inherits from a Proxy of the one before, and the first from a Proxy of the last.
+      const cycleOf = (length: number) => {
+        const cycle = {};
+        let last = cycle;
+        for (let i = 1; i < length; i++) last = Object.setPrototypeOf({}, new Proxy(last, {}));
+        return Object.setPrototypeOf(cycle, new Proxy(last, {}));
+      };
+      // An object that is `hops` prototypes away from `from`.
+      const before = (from: object, hops: number) => {
+        for (let i = 0; i < hops; i++) from = Object.create(from);
+        return from;
+      };
+
+      it.each([1, 2, 5].flatMap(length => [0, 1, 3, 9].map(hops => [length, hops])))(
+        "%d of them, from %d objects before the first, is not a receiver",
+        (length, hops) => {
+          for (const receiver of [before(cycleOf(length), hops), new Proxy(before(cycleOf(length), hops), {})]) {
+            expect(() => getValue(receiver)).toThrow(
+              new TypeError("The TestBoundThis.value getter can only be used on instances of TestBoundThis"),
+            );
+            // ERR_INVALID_THIS names the constructor of the receiver, and reading that one overflows the stack.
+            expect(() => plus(receiver, 1)).toThrow(RangeError);
+          }
+        },
+      );
+
+      it.each([0, 1, 3, 9])("a function %d objects before them is a receiver", hops => {
+        const five = Object.setPrototypeOf(bound(5), before(cycleOf(2), hops));
+        expect(getValue(before(five, 3))).toBe(5);
+        expect(plus(new Proxy(before(five, 3), {}), 2)).toBe(7);
+      });
     });
   });
 

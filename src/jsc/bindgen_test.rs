@@ -767,6 +767,10 @@ impl TestBoundThis {
     pub(crate) fn plus(&self, other: i32) -> i32 {
         self.value.wrapping_add(other)
     }
+
+    pub(crate) fn instance(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
+        this_value.to_js()
+    }
 }
 
 pub(crate) struct TestProtoCaller {

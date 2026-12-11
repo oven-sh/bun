@@ -711,10 +711,10 @@ impl<'p> Checker<'p, '_> {
         })
     }
 
-    /// `instantiateSymbolTable`: returns the instantiation of the class, interface or type literal that declares
-    /// `member` whose table has an instantiated symbol for it. `mapper` is the mapper that a property with that symbol
-    /// is read with. Returns `None` if the table has `member` itself. The type of `member` is assumed to be resolved at
-    /// that point.
+    /// `instantiateSymbol` in `getPropertyAt` and `createInstantiatedSymbolTable`: returns the instantiation of the
+    /// class, interface or type literal that declares `member` whose properties have an instantiated symbol for it.
+    /// `mapper` is the mapper that a property with that symbol is read with. Returns `None` if they have `member`
+    /// itself. The type of `member` is assumed to be resolved at that point.
     pub(super) fn instantiation_of_member(
         &mut self,
         member: Sym,

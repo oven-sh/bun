@@ -2350,8 +2350,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.types().mapper_of(&pairs)
     }
 
-    /// True if `ty` stands for the `this` type of an interface that has none. `resolveClassOrInterfaceMembers` doesn't
-    /// instantiate the signatures of such an interface, so their type parameters aren't cloned.
+    /// True if `ty` stands for the `this` type of an interface that has none. `resolveObjectTypeMembers` has no mapper
+    /// for such an interface and doesn't instantiate its signatures, so their type parameters aren't cloned.
     fn is_this_of_thisless_interface(&mut self, ty: TypeId) -> bool {
         matches!(*self.data(ty), TypeData::ThisParam(owner) if !self.has_this_type(owner))
     }

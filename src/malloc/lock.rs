@@ -9,7 +9,7 @@ const AWAITED: u32 = 2;
 /// The number is the system's, because the thread had no record.
 const HAS_SYSTEM_ID: u32 = 1 << 31;
 
-/// Holds the number of the thread that has it, above the two flags.
+/// Holds the `record_number` of the thread that has it, above the two flags.
 pub(crate) struct Lock(AtomicU32);
 
 #[must_use]
@@ -17,7 +17,7 @@ pub(crate) struct Guard<'a>(Option<&'a Lock>);
 
 #[inline]
 fn token() -> u32 {
-    match os::tls::get().number.get() {
+    match os::tls::get().record_number.get() {
         0 => token_without_record(),
         number => (number << 2) | LOCKED,
     }

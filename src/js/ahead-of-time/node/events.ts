@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ec57f462a3251842b8948c7c81180212fbd3299bdd2d6b5a7f02421825271e8c.
+// Written against that file with the SHA-256 a9f9ccd0cfaf81782df6459ad6008ac841ffaee51f529be397f4f19becaddadb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1156,10 +1156,9 @@ function listenersController() {
   };
 }
 
-const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $newCppFunction(
-  "JSEventTargetNode.cpp",
-  "jsFunctionNodeEventsGetEventListeners",
-  1,
+const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node.Listener[] = $bindgen(
+  "EventTarget.bind.ts",
+  "getEventListeners",
 );
 
 function getEventListeners(emitter: EmitterOrTarget, type: $Node.EventName) {
@@ -1191,10 +1190,9 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets: EmitterOrTarg
 }
 Object.defineProperty(setMaxListeners, "name", { value: "setMaxListeners" });
 
-const jsEventTargetGetEventListenersCount: (target: unknown, type: unknown) => number | undefined = $newCppFunction(
-  "JSEventTarget.cpp",
-  "jsEventTargetGetEventListenersCount",
-  2,
+const countEventListenersOfEventTarget: (target: unknown, type: unknown) => number | undefined = $bindgen(
+  "EventTarget.bind.ts",
+  "countEventListeners",
 );
 
 function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
@@ -1203,7 +1201,7 @@ function listenerCount(emitter: EmitterOrTarget, type: $Node.EventName) {
   }
 
   // EventTarget
-  const evt_count = jsEventTargetGetEventListenersCount(emitter, type);
+  const evt_count = countEventListenersOfEventTarget(emitter, type);
   if (evt_count !== undefined) return evt_count;
 
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitter);

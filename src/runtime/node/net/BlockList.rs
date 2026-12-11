@@ -7,15 +7,6 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_ptr::RefPtr;
 use bun_threading::Guarded;
 
-/// The `BlockList` instances, by `serialize_nonce`, currently embedded in
-/// a live `SerializedScriptValue` (one entry per serialize; removed by
-/// `BlockList__onStructuredCloneDestroy`). Only the nonce is written to the
-/// wire; deserialize resolves it to an instance through this table, so wire
-/// bytes from another process (IPC `advanced` mode, `node:v8.deserialize`)
-/// cannot smuggle an arbitrary address through tag 251.
-static SERIALIZED_REFS: Guarded<Vec<(u64, RefPtr<BlockList>)>> = Guarded::new(Vec::new());
-
-use crate::generated_bindgen::block_list::js_BlockList as js;
 use crate::node::util::validators;
 use crate::socket::socket_address::{SocketAddress, sockaddr};
 
@@ -47,12 +38,6 @@ pub(crate) struct BlockList {
 
     /// We cannot lock/unlock a mutex
     estimated_size: AtomicU32,
-
-    /// Per-instance random identity; the only token written into the
-    /// structured-clone wire. Deserialize maps it back to a live instance via
-    /// [`SERIALIZED_REFS`], so the wire never carries a native address and
-    /// bytes captured before this instance existed cannot match.
-    serialize_nonce: u64,
 }
 
 impl BlockList {
@@ -61,11 +46,6 @@ impl BlockList {
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
             da_rules: Guarded::new(Vec::new()),
             estimated_size: AtomicU32::new(0),
-            serialize_nonce: {
-                let mut n = [0u8; 8];
-                bun_boringssl_sys::rand_bytes(&mut n);
-                u64::from_ne_bytes(n)
-            },
         })
     }
 
@@ -308,60 +288,6 @@ impl BlockList {
         }
         Ok(array)
     }
-}
-
-// HOST_EXPORT(BlockList__onStructuredCloneSerialize, c)
-/// Adds the entry that [`BlockList__onStructuredCloneDestroy`] removes.
-pub(crate) fn on_structured_clone_serialize(
-    this: RefPtr<crate::node::block_list_impl::BlockList>,
-    serializer: &mut bun_jsc::CloneSerializer,
-) {
-    use bun_io::Write as _;
-    let nonce = this.serialize_nonce;
-    SERIALIZED_REFS.lock().push((nonce, this));
-    _ = serializer.write_int_le(nonce);
-}
-
-/// `JSValue::ZERO`: the bytes are not a valid record (the deserializer reports its usual error).
-///
-/// # Safety
-/// `[*ptr, end)` is the unread part of the `SerializedScriptValue`'s buffer.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn BlockList__onStructuredCloneDeserialize(
-    global: &JSGlobalObject,
-    ptr: &mut *const u8,
-    end: *const u8,
-) -> JSValue {
-    let start = *ptr;
-    let total_length: usize = (end as usize) - (start as usize);
-    // SAFETY: `[start, end)` spans `total_length` bytes (fn contract).
-    let unread = unsafe { bun_core::ffi::slice(start, total_length) };
-
-    let Some((nonce, rest)) = unread.split_first_chunk() else {
-        return JSValue::ZERO;
-    };
-    let nonce = u64::from_le_bytes(*nonce);
-    *ptr = rest.as_ptr();
-
-    // One SerializedScriptValue can be deserialized many times (BroadcastChannel): a ref per wrapper.
-    let this = {
-        let refs = SERIALIZED_REFS.lock();
-        let Some((_, this)) = refs.iter().find(|(n, _)| *n == nonce) else {
-            return JSValue::ZERO;
-        };
-        this.clone()
-    };
-    js::to_js(this, global)
-}
-
-/// `~SerializedScriptValue` removes the entry that [`on_structured_clone_serialize`] added.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn BlockList__onStructuredCloneDestroy(this: *mut BlockList) {
-    let mut refs = SERIALIZED_REFS.lock();
-    let index = refs.iter().position(|(_, it)| it.as_ptr() == this);
-    let entry = index.map(|index| refs.swap_remove(index));
-    drop(refs);
-    drop(entry);
 }
 
 pub(crate) enum Rule {

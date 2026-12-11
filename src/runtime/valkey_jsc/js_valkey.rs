@@ -763,10 +763,13 @@ impl JSValkeyClient {
         let groups = vm.client_socket_groups_in(context);
 
         self.asked_server_identity.set(false);
+        let default_ctx;
         let ssl_ctx: Option<&uws::SslCtx> = match &self.tls {
             valkey::TLS::None => None,
-            // SAFETY: the VM holds it, and no script runs before the connect.
-            valkey::TLS::Enabled => Some(unsafe { &*crate::jsc_hooks::default_client_ssl_ctx(vm) }),
+            valkey::TLS::Enabled => {
+                default_ctx = crate::jsc_hooks::default_client_ssl_ctx(vm);
+                Some(&default_ctx)
+            }
             valkey::TLS::Custom(custom) => {
                 let config = vm.tls_config((**custom).clone(), false);
                 let hash = config.content_hash();

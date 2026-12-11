@@ -2541,6 +2541,14 @@ if (isLinux) {
       expect(foundBunSection).toBe(true);
     });
 
+    // The payload goes behind .bss, which then has to be in the file.
+    test.skipIf(isDebug || isASAN)("a compiled binary is not much larger than Bun", async () => {
+      using dir = tempDir("build-compile-size", { "app.js": `console.log("hi");` });
+      const outfile = join(String(dir), "app");
+      await Bun.build({ entrypoints: [join(String(dir), "app.js")], compile: { outfile } });
+      expect((await Bun.file(outfile).stat()).size - Bun.file(process.execPath).size).toBeLessThan(4 * 2 ** 20);
+    });
+
     // Regression guard for #29963. WSL1's kernel ELF loader rejects `execve`
     // with ENOEXEC when it sees a late PT_LOAD produced by repurposing
     // PT_GNU_STACK. The compiled binary must instead:

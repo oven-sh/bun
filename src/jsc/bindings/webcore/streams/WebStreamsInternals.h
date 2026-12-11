@@ -37,7 +37,6 @@
 #include <wtf/text/StringImpl.h>
 
 namespace WebCore {
-class AbortSignal;
 }
 
 namespace Bun {

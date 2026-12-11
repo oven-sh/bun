@@ -8,6 +8,7 @@ use bun_uws::{AnyResponse, ErasedResponse, ResponseKind};
 bun_opaque::opaque_handle! {
     /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `HeadersRef`).
     pub struct FetchHeaders;
+    pub struct RawHeadersInit;
 }
 
 // `FetchHeaders`/`JSGlobalObject` are opaque `UnsafeCell`-backed ZST
@@ -78,6 +79,18 @@ unsafe extern "C" {
         arg1: JSValue,
     ) -> Option<HeadersRef>;
 
+    safe fn WebCore__FetchHeaders__createFromInit(
+        global: &JSGlobalObject,
+        init: HeadersInit,
+    ) -> Option<HeadersRef>;
+    safe fn WebCore__HeadersInit__fromJS(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> Option<HeadersInit>;
+    safe fn WebCore__HeadersInit__copyOf(headers: &FetchHeaders) -> HeadersInit;
+    fn WebCore__HeadersInit__delete(init: *mut RawHeadersInit);
+    safe fn WebCore__isValidHTTPHeaderValue(value: &BunString) -> bool;
+
     safe fn WebCore__FetchHeaders__put(
         this: &mut FetchHeaders,
         name_: HTTPHeaderName,
@@ -89,6 +102,25 @@ unsafe extern "C" {
 bun_opaque::owned_handle! {
     /// Owns one ref on a `WebCore::FetchHeaders`. Not `Clone`: `clone_this()` makes a deep copy.
     pub HeadersRef(FetchHeaders) => #[inline] WebCore__FetchHeaders__deref;
+    /// Names and values that have been read from script and are yet to be validated.
+    pub HeadersInit(RawHeadersInit) => WebCore__HeadersInit__delete;
+}
+
+impl HeadersInit {
+    /// `(sequence<sequence<ByteString>> or record<ByteString, ByteString>)` of WebIDL.
+    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
+        crate::call_null_is_throw(global, || WebCore__HeadersInit__fromJS(global, value))
+    }
+
+    /// The names keep their case.
+    pub fn copy_of(headers: &FetchHeaders) -> Self {
+        WebCore__HeadersInit__copyOf(headers)
+    }
+}
+
+/// <https://fetch.spec.whatwg.org/#header-value>
+pub fn is_valid_header_value(value: &BunString) -> bool {
+    WebCore__isValidHTTPHeaderValue(value)
 }
 
 impl core::ops::DerefMut for HeadersRef {
@@ -112,6 +144,12 @@ impl HeadersRef {
     pub fn create_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
         host_fn::from_js_host_call_generic(global, || {
             WebCore__FetchHeaders__createFromJS(global, value)
+        })
+    }
+
+    pub fn create_from_init(global: &JSGlobalObject, init: HeadersInit) -> JsResult<Self> {
+        crate::call_null_is_throw(global, || {
+            WebCore__FetchHeaders__createFromInit(global, init)
         })
     }
 

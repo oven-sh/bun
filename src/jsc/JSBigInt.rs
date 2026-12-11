@@ -1,7 +1,8 @@
 use core::cmp::Ordering;
 
+use crate::bindgen::{JsHeap, JsLocal, Maybe};
 use crate::{JSGlobalObject, JSValue, JsResult};
-use bun_core::String as BunString;
+use bun_core::{RacyBytes, String as BunString};
 
 bun_opaque::opaque_handle! {
     /// Opaque JSC BigInt cell. Always used behind a reference (`&JSBigInt`).
@@ -66,5 +67,38 @@ impl JSBigInt {
 
     pub fn to_string(&self, global: &JSGlobalObject) -> JsResult<BunString> {
         crate::host_fn::from_js_host_call_generic(global, || JSC__JSBigInt__toString(self, global))
+    }
+}
+
+unsafe extern "C" {
+    safe fn JSC__JSBigInt__sign(this: JsLocal<'_, JSBigInt>) -> bool;
+    safe fn JSC__JSBigInt__length(this: JsLocal<'_, JSBigInt>) -> u32;
+    safe fn JSC__JSBigInt__digit(this: JsLocal<'_, JSBigInt>, index: u32) -> u64;
+    safe fn JSC__JSBigInt__tryCreateFromDigits<'a>(
+        heap: &JsHeap<'a>,
+        is_negative: bool,
+        digits: &RacyBytes<'_>,
+    ) -> Maybe<'a, JSBigInt>;
+}
+
+impl JsLocal<'_, JSBigInt> {
+    pub fn is_negative(self) -> bool {
+        JSC__JSBigInt__sign(self)
+    }
+
+    /// Of the magnitude, the lowest first.
+    pub fn digits(self) -> impl ExactSizeIterator<Item = u64> {
+        (0..JSC__JSBigInt__length(self)).map(move |index| JSC__JSBigInt__digit(self, index))
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    /// `None` if there are too many digits, or if there is no memory.
+    pub fn try_create_big_int(
+        &self,
+        is_negative: bool,
+        digits: RacyBytes<'_>,
+    ) -> Option<JsLocal<'a, JSBigInt>> {
+        JSC__JSBigInt__tryCreateFromDigits(self, is_negative, &digits).get()
     }
 }

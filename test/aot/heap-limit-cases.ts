@@ -161,6 +161,39 @@ parentPort!.postMessage("done");
 `,
 };
 
+const chainOfObjects = `type Link = { next: Link | null; a: number; b: number; c: number; d: number; e: number };
+function chain(length: number): Link | null {
+  return length ? { next: chain(length - 1), a: 1, b: 2, c: 3, d: 4, e: 5 } : null;
+}`;
+
+const inJobOf320MB = `import { dlopen } from "bun:ffi";
+const { CreateJobObjectA, SetInformationJobObject, QueryInformationJobObject, AssignProcessToJobObject } = dlopen("kernel32.dll", {
+  CreateJobObjectA: { args: ["u64", "u64"], returns: "u64" },
+  SetInformationJobObject: { args: ["u64", "i32", "ptr", "u32"], returns: "i32" },
+  QueryInformationJobObject: { args: ["u64", "i32", "ptr", "u32", "u64"], returns: "i32" },
+  AssignProcessToJobObject: { args: ["u64", "i64"], returns: "i32" },
+}).symbols;
+const JobObjectExtendedLimitInformation = 9, JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100;
+const job = CreateJobObjectA(0, 0), limits = Buffer.alloc(144);
+limits.writeUInt32LE(JOB_OBJECT_LIMIT_PROCESS_MEMORY, 16);
+limits.writeBigUInt64LE(320n << 20n, 112);
+if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("no limit");
+if (!AssignProcessToJobObject(job, -1)) throw new Error("no job");
+const child = Bun.spawn([process.argv[2]], { stdio: ["ignore", "inherit", "inherit"] });
+if (process.argv[3] === "lifted") {
+  const peak = () => {
+    if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length, 0)) throw new Error("no peak");
+    return limits.readBigUInt64LE(128);
+  };
+  while (child.exitCode === null && peak() < 304n << 20n) await Bun.sleep(5);
+  // How long memory is refused.
+  await Bun.sleep(500);
+  limits.writeBigUInt64LE(4n << 30n, 112);
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("not lifted");
+}
+process.exit(await child.exited);
+`;
+
 // Where the kernel hands a core to a program it starts that program whatever the limit is, but for a limit of one byte.
 const withoutCoreDump = (cmd: string[]) =>
   isWindows
@@ -1432,6 +1465,46 @@ attempt("a small copy afterward", () => structuredClone([1, { a: 2 }]));
       120_000,
     );
 
+    inPart(test.skipIf(runsOutOfRoomEarly))(
+      "one message with more values without members than fit is a RangeError",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `import { deserialize, serialize } from "bun:jsc";
+function attempt(what: string, copy: () => unknown) {
+  const all: unknown[] = [];
+  try {
+    for (let i = 0; i < 12; i++) all.push(copy());
+    console.log(what, "finished");
+  } catch (error) {
+    all.length = 0;
+    console.log(what, (error as Error).name);
+  }
+}
+function both(what: string, count: number, make: (i: number) => unknown) {
+  const part: unknown[] = [];
+  for (let i = 0; i < count; i++) part.push(make(i));
+  const bytes = serialize(part);
+  attempt(what + " from bytes", () => deserialize(bytes));
+  attempt(what + " in a set", () => structuredClone(new Set(part)));
+}
+both("dates", 200_000, i => new Date(i));
+both("views", 100_000, () => new Uint8Array(8));
+both("strings", 400_000, i => "s" + i);
+`,
+        });
+        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+          stdout: ["dates", "views", "strings"].flatMap(it => [
+            `${it} from bytes RangeError`,
+            `${it} in a set RangeError`,
+          ]),
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
     const case1 = together("1", {
       "program.ts": `import { Worker } from "node:worker_threads";
 const worker = new Worker("./worker.ts");
@@ -2614,6 +2687,97 @@ for (let round = 0; round < 2000; round++) {
 console.log("afterward");
 `),
       240_000,
+    );
+
+    inPart(test.skipIf(isASAN))(
+      "small objects fit where a program dropped large ones",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const large: (bigint | null)[] = [];
+try {
+  for (let i = 0; ; i++) large.push(BigInt(i + 1) << BigInt(160_000 * (1 + (i % 3))));
+} catch {}
+for (let i = 0; i < large.length; i++) if (i % 3) large[i] = null;
+Bun.gc(true);
+console.log(Array.from({ length: 500 }, () => chain(400)).length, large.length > 500);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd, smallHeap)).toEqual({
+          stdout: "500 true\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program at the memory limit of its job collects garbage and goes on",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          // It keeps 100 MB, and grows to five times that without a limit.
+          "program.ts": `${chainOfObjects}
+const ring: (Link | null)[] = Array.from({ length: 4000 }, () => null);
+for (let i = 0; i < ring.length * 12; i++) ring[i % ring.length] = chain(400);
+console.log(ring.filter(Boolean).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd)], cwd)).toEqual({
+          stdout: "4000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    // As Windows does while it grows the page file.
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program without garbage goes on when memory is refused for half a second",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+console.log(Array.from({ length: 16000 }, () => chain(400)).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd), "lifted"], cwd)).toEqual({
+          stdout: "16000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(isWindows || isASAN))(
+      "dropped objects are given back after a spawn that forks",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const megabytes = () => (process.platform === "darwin" ? Bun.unsafe.memoryFootprint()! : process.memoryUsage.rss()) / 2 ** 20;
+const start = megabytes();
+const held: (Link | null)[] = Array.from({ length: 10000 }, () => chain(400));
+const filled = megabytes() - start;
+const { exitCode } = Bun.spawnSync(["/bin/sh", "-c", "exit 3"], { uid: process.getuid!() });
+held.fill(null);
+const deadline = performance.now() + 10_000;
+do {
+  Bun.gc(true);
+  await Bun.sleep(50);
+} while (megabytes() - start > filled / 4 && performance.now() < deadline);
+console.log(exitCode, filled > 150, megabytes() - start <= filled / 4);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd)).toEqual({ stdout: "3 true true\n", stderr: "", exitCode: 0 });
+      },
+      120_000,
     );
 
     const case9 = together("9", sixWorkersOneAfterTheOther);

@@ -144,6 +144,12 @@ fn change(thread: &Thread, from: u32, to: u32) -> bool {
         && (thread.park.compare_exchange(from, to, SeqCst, SeqCst)).is_ok()
 }
 
+/// If so, no other sweep begins before the thread wakes, except through `sweep_again`.
+#[inline]
+pub(crate) fn has_had_its_sweep(thread: &Thread) -> bool {
+    matches!(thread.park.load(SeqCst), BEING_SWEPT | PARKED_AND_SWEPT)
+}
+
 /// For a thread with pages in its inbox, in case it sleeps.
 #[inline]
 pub(crate) fn sweep_again(thread: &Thread) {

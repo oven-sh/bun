@@ -1521,15 +1521,17 @@ test.concurrent("an edit to the data function of a page loads the page again", a
     await Promise.race([first, closed]);
     expect(updates[0]).toBe(expected);
   };
-  await edit(source("second", "h1"), "route 0");
-  expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
 
-  // An edit that the browser sees comes as code, for Fast Refresh.
-  await edit(source("second", "h2"), "route 0, with its code");
-  // So does one that changes nothing: loading the page again would lose its state.
-  await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
-
-  socket.close();
+    // An edit that the browser sees comes as code, for Fast Refresh.
+    await edit(source("second", "h2"), "route 0, with its code");
+    // So does one that changes nothing: loading the page again would lose its state.
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
 });
 
 test.concurrent("the default framework sends the browser bundle before a slow Suspense boundary", async () => {

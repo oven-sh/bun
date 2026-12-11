@@ -30241,6 +30241,49 @@ import.s\u006furce("./a");
       expect(exitCode).toBe(1);
     });
 
+    // The `as` with an escape is a name. It makes the parser that recovers from errors read the file.
+    test("an escaped `in` or `instanceof` on the next line is a class member, not an operator", async () => {
+      using dir = project({
+        "a.ts": String.raw`class A {
+  a = 1
+  \u0069n = "in"
+  b = 2
+  \u{69}nstanceof = true
+}
+const a = new A();
+export const \u0061s: [number, number] = [a.in, a.instanceof];
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(8,43): error TS2322: Type 'string' is not assignable to type 'number'.
+        a.ts(8,49): error TS2322: Type 'boolean' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // `()` is an operand, so the statement ends after it. `@dec` without a class is none, so the `in` after it is the
+    // operator, and TS1260 reports its escape.
+    test("an escaped `in` on the next line is an operator only where its left operand is missing", async () => {
+      using dir = project({
+        "a.ts": String.raw`declare const y: object, dec: any;
+()
+\u0069n y;
+export const z = @dec
+\u0069n
+y;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,2): error TS1109: Expression expected.
+        a.ts(3,1): error TS1109: Expression expected.
+        a.ts(4,22): error TS1109: Expression expected.
+        a.ts(5,1): error TS1260: Keywords cannot contain escape characters."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // tsc decodes a byte that isn't UTF-8 as U+FFFD, and tells it from a U+FFFD in the text by its length of 1.
     test("a U+FFFD in a character class is a character, and a byte that isn't UTF-8 is not", async () => {
       const fffd = "\uFFFD";

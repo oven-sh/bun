@@ -145,13 +145,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `checkExternalImportOrExportDeclaration` for the expression that starts at `at` where a
     /// module specifier belongs. Returns false, and reports nothing, if the expression is missing.
     pub(super) fn string_literal_expected(&mut self, expression: ExprId, at: u32) -> bool {
-        let is_missing = matches!(
-            self.f.exprs.get(expression.idx()),
-            Some(Expr {
-                kind: ExprKind::Missing,
-                ..
-            })
-        ) && !self.is_parenthesized(expression);
+        let is_missing = self.is_missing(expression);
         if !is_missing {
             let class = DiagnosticClass::EarlyError;
             self.flag_with_class(DiagnosticKind::Checker, class, 1141, (at, self.prev_end()));

@@ -112,10 +112,14 @@ impl Rule for NoUselessComputedKey {
         let Some((key, literal)) = computed_literal(prop.key(), cx.file()) else {
             return;
         };
+        let is_in_pattern =
+            || matches!(prop.parent(), Node::Expr(object) if utils::is_assignment_target(object));
+        // oxlint only looks at the patterns of declarations.
+        if cx.language().is_oxlint && is_in_pattern() {
+            return;
+        }
         // `{ "__proto__": a }` sets the prototype, unless it's a pattern.
-        if literal.is_any(&["__proto__"])
-            && !matches!(prop.parent(), Node::Expr(object) if utils::is_assignment_target(object))
-        {
+        if literal.is_any(&["__proto__"]) && !is_in_pattern() {
             return;
         }
         Self::report(prop.into(), key, cx);
@@ -141,8 +145,12 @@ impl Rule for NoUselessComputedKey {
         let Some((key, literal)) = computed_literal(member.key(), cx.file()) else {
             return;
         };
-        // Only `MethodDefinition` and `PropertyDefinition`.
-        if member.flags().intersects(Flags::ABSTRACT | Flags::ACCESSOR) || member.is_signature() {
+        // Only `MethodDefinition` and `PropertyDefinition`. In oxc an abstract member is one of them.
+        let other_nodes = match cx.language().is_oxlint {
+            true => Flags::ACCESSOR,
+            false => Flags::ABSTRACT | Flags::ACCESSOR,
+        };
+        if member.flags().intersects(other_nodes) || member.is_signature() {
             return;
         }
         let needs_brackets: &[&str] = match (member.kind() == MemberKind::Property, member.is_static()) {

@@ -45,7 +45,31 @@ fn is_self_enum_member<'a>(declaration: Enum<'a>, e: Expr<'a>) -> bool {
     }
 }
 
+/// For oxlint, parentheses make it an expression.
+fn is_literal_for_oxlint(e: Expr) -> bool {
+    !e.is_parenthesized() && ast_utils::is_literal(e)
+}
+
 impl PreferLiteralEnumMember {
+    fn is_allowed_by_oxlint(&self, initializer: Expr) -> bool {
+        if initializer.is_parenthesized() {
+            return false;
+        }
+        match initializer.kind() {
+            ExprKind::Unary { op: UnOp::Minus | UnOp::Plus, operand } => is_literal_for_oxlint(operand),
+            ExprKind::Unary { op: UnOp::BitNot, operand } => {
+                self.allow_bitwise_expressions && is_literal_for_oxlint(operand)
+            }
+            ExprKind::Binary {
+                op: BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr | BinOp::BitOr,
+                left,
+                right,
+            } => self.allow_bitwise_expressions && is_literal_for_oxlint(left) && is_literal_for_oxlint(right),
+            ExprKind::Template(template) => template.exprs().is_empty(),
+            _ => is_literal_for_oxlint(initializer),
+        }
+    }
+
     fn is_allowed_initializer<'a>(&self, declaration: Enum<'a>, initializer: Expr<'a>) -> bool {
         // Operands still to check, each with a flag for being part of a bitwise computation.
         let mut operands: SmallVec<[(Expr<'a>, bool); 8]> = smallvec::smallvec![(initializer, false)];
@@ -117,7 +141,11 @@ impl Rule for PreferLiteralEnumMember {
         let StmtKind::Enum(declaration) = parent.kind() else {
             return;
         };
-        if self.is_allowed_initializer(declaration, initializer) {
+        let is_allowed = match cx.language().is_oxlint {
+            true => self.is_allowed_by_oxlint(initializer),
+            false => self.is_allowed_initializer(declaration, initializer),
+        };
+        if is_allowed {
             return;
         }
         let Some(key) = member.key() else {

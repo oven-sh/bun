@@ -207,6 +207,31 @@ fn is_allowed_by_oxlint(func: Func, allow: Allow) -> bool {
     }
 }
 
+/// For the `() => {}` of `const f = () => () => {}`, oxlint prints the name `f`.
+fn name_of_arrow_that_returns(func: Func<'_>) -> Option<&[u8]> {
+    let Node::Expr(e) = func.owner() else {
+        return None;
+    };
+    let mut at = e;
+    while !at.is_parenthesized()
+        && let Node::Func(outer) = at.parent()
+        && outer.is_arrow()
+        && let Node::Expr(outer) = outer.owner()
+    {
+        at = outer;
+    }
+    if at == e || at.is_parenthesized() {
+        return None;
+    }
+    match at.parent() {
+        Node::Member(member) if member.init() == Some(at) && !member.flags().contains(Flags::ACCESSOR) => {
+            member_key_name(member)
+        }
+        Node::VarDecl(declarator) => declarator.pat().as_ident().map(Name::bytes),
+        _ => None,
+    }
+}
+
 /// Returns oxlint's name for the function, and the name it uses in its `help`.
 fn name_for_oxlint(func: Func) -> (Vec<u8>, &'static [u8]) {
     const FUNCTION: &[u8] = b"function";
@@ -228,7 +253,8 @@ fn name_for_oxlint(func: Func) -> (Vec<u8>, &'static [u8]) {
         (None, FunctionParent::VariableDeclarator(declarator)) => {
             (FUNCTION, declarator.pat().as_ident().map(Name::bytes))
         }
-        (None, FunctionParent::ObjectProperty(_) | FunctionParent::Other) => (FUNCTION, None),
+        (None, FunctionParent::Other) => (FUNCTION, name_of_arrow_that_returns(func)),
+        (None, FunctionParent::ObjectProperty(_)) => (FUNCTION, None),
     };
     match name {
         Some(name) => ([kind, b" `", name, b"`"].concat(), kind),

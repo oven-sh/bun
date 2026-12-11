@@ -44,7 +44,9 @@ impl Rule for NoUnnecessaryTypeConstraint {
         if matches!(parent, Node::Type(_)) {
             return;
         }
-        cx.report(param, UNNECESSARY_CONSTRAINT)
+        // oxlint points at the name.
+        let report_span = if cx.language().is_oxlint { param.name().span() } else { param.span() };
+        cx.report(report_span, UNNECESSARY_CONSTRAINT)
             .data("name", param.name())
             .data("constraint", keyword.text())
             .labels_with(|labels| labels.push(constraint, ""))

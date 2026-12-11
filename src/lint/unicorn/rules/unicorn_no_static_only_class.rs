@@ -34,7 +34,11 @@ fn is_plain_static_member(member: Member) -> bool {
     let flags = member.flags();
     let is_allowed = match member.kind() {
         MemberKind::Method | MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => true,
-        MemberKind::Property => !flags.intersects(Flags::ACCESSOR | Flags::READONLY | Flags::AMBIENT),
+        MemberKind::Property => {
+            !flags.intersects(Flags::ACCESSOR | Flags::READONLY)
+                // The flags also have `AMBIENT` for members of a `declare class`.
+                && !member.modifiers().iter().any(|it| it.flag() == Flags::AMBIENT)
+        }
         _ => false,
     };
     is_allowed

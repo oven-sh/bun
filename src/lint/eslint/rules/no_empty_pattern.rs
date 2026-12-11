@@ -72,7 +72,9 @@ impl Rule for NoEmptyPattern {
             PatKind::Array(elements) if elements.is_empty() => "array",
             _ => return,
         };
-        report(utils::estree_span(pat.into()), kind, matches!(pat.parent(), Node::PatProp(_)), cx);
+        // oxlint's range excludes the type annotation.
+        let at = if cx.language().is_oxlint { pat.span() } else { utils::estree_span(pat.into()) };
+        report(at, kind, matches!(pat.parent(), Node::PatProp(_)), cx);
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {

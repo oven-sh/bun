@@ -94,7 +94,8 @@ impl NoDupeKeys {
             let (here, is_oxlint) = (key.inner_span(cx.file()), cx.language().is_oxlint);
             let (defined, previous) = cx.state.entry(name).or_insert((0, here));
             let is_duplicate = *defined & defines != 0;
-            *defined |= defines;
+            // oxlint only compares with the previous key.
+            *defined = if is_oxlint { defines } else { *defined | defines };
             // oxlint reports at the previous key with that name.
             let first = *previous;
             let report_span = if is_oxlint { std::mem::replace(previous, here) } else { here };
@@ -104,8 +105,13 @@ impl NoDupeKeys {
             if *is_pattern.get_or_insert_with(|| is_assignment_target(object)) {
                 return;
             }
+            // oxlint prints a key that isn't a name or a string as it's written.
+            let name = match cx.slice(here) {
+                text @ [b'0'..=b'9' | b'.' | b'`', ..] if is_oxlint => Cow::Borrowed(text),
+                _ => get_static_key_name(key).unwrap_or_default(),
+            };
             cx.report(report_span, UNEXPECTED)
-                .data("name", get_static_key_name(key).unwrap_or_default())
+                .data("name", name)
                 .hint_with(|| Some(format!("The last one wins. The first is on line {}.", cx.line_of(first.start))))
                 .labels_with(|labels| labels.push(here, "and duplicated here"));
         }

@@ -97,7 +97,9 @@ impl ClassLiteralPropertyStyle {
             return;
         }
         if let Some(name) = truthy_name(get_static_member_access_value(member)) {
-            let has_setter = class.members().iter().any(|element| name_of_setter(element).as_ref() == Some(&name));
+            let has_setter = class.members().iter().any(|element| name_of_setter(element).as_ref() == Some(&name)
+                // Only oxlint tells static members apart.
+                && (element.is_static() == member.is_static() || !cx.language().is_oxlint));
             if has_setter {
                 return;
             }

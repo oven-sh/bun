@@ -195,7 +195,7 @@ impl DomContext {
         let Some(target) = REALMS.lock().get(&identifier).map(|it| it.vm.clone()) else {
             return false;
         };
-        match VirtualMachine::get_or_null().filter(|vm| *vm.handle_ref() == target) {
+        match VirtualMachine::get_or_null().filter(|vm| target.is_of_current_thread(vm)) {
             Some(vm) => task.run_for_cpp(vm.global()),
             None => drop(target.post::<CppTask>(task)),
         }

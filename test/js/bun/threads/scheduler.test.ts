@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, libcPathForDlopen, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "scheduler-fixture.js");
@@ -7,7 +7,6 @@ const fixture = join(import.meta.dir, "scheduler-fixture.js");
 const oneCarrier = {
   BUN_JSC_jsThreadCarriers: "1",
   BUN_JSC_jsThreadSpareCarriers: "0",
-  BUN_JSC_jsThreadStacksPerCarrier: "1",
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
@@ -24,21 +23,35 @@ const cases = [
   "many blocked Threads",
   "a child does not wait for its parent's timer",
   "an event loop lets a blocked Thread of its VM go on",
-];
-// See "What Threads of one carrier still share" in docs/Threads.md of JavaScriptCore.
-const casesThatNeedOwnCarriers = [
-  "Threads that block and then use timers",
-  "a wait below native code for a Thread of the same stack",
+  "each Thread gets its own events",
+  "a Thread ends without the others, and closes only its own",
+  "a Thread clears the timer of another",
+  "a request handler waits for the socket of another Thread",
+  "many Threads with timers",
+  "readFileSync() waits for another Thread",
+  "spawnSync() waits for another Thread",
+  "WebAssembly spins until another Thread has run",
+  "process.setgid() returns",
+  "process.setgid() returns on a Thread",
+  "process.threadCpuUsage() counts what the main thread has used",
+  "os.setPriority() changes that of the main thread",
+  "the timeout of node:vm ends only its own Thread's script",
+  "each Thread hears of an abort and of its own garbage",
+  "waits below native code for Threads whose frames have been copied",
+  "a Lock has waiters below native code and others",
+  "a Thread with an event loop is the holder of its asyncHold()",
 ];
 
 function testCases(command: () => string[]) {
   const passesWith = (env: object) => async (name: string) =>
     expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 
-  test.concurrent.each([...cases, ...casesThatNeedOwnCarriers])("eight carriers: %s", passesWith(eightCarriers));
+  test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("no lending: %s", passesWith({ ...eightCarriers, BUN_JSC_useJSThreadLending: "0" }));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
-  test.todo.each(casesThatNeedOwnCarriers)("one carrier: %s", passesWith(oneCarrier));
+  test.concurrent("with a preloaded library: the main thread stays where it is", () =>
+    passesWith({ ...eightCarriers, LD_PRELOAD: libcPathForDlopen() })("the main thread stays where it is"),
+  );
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));

@@ -187,6 +187,7 @@ public:
     ~VersionSqlite3();
 
     SqlitePtr<sqlite3> db;
+    const uint32_t seat { Bun__JSThreads__currentSeat() };
     // The VM (main thread or worker) that opened this connection. Its sqliteDatabases()[liveIndex] is this record.
     JSC::VM* const vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
@@ -240,8 +241,14 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
 {
     static std::atomic<uint64_t> nextHandleNumber { 0 };
     auto& vm = JSC::getVM(globalObject);
-    if (JSC::threadsEnabled()) [[unlikely]]
+    if (auto* state = Bun::threadState(vm)) [[unlikely]] {
         Bun__JSThreads__willUseEventLoop();
+        state->isInTransactionOfBunSQLite = [](JSC::VM& vm) {
+            return WebCore::clientData(vm)->sqliteDatabases().containsIf([](auto* record) {
+                return record->seat == Bun__JSThreads__currentSeat() && record->db && !sqlite3_get_autocommit(record->db.get());
+            });
+        };
+    }
     auto& live = WebCore::clientData(vm)->sqliteDatabases();
     Bun::letOtherThreadsCollectDuringQueries(handle.get());
     Ref record = adoptRef(*new VersionSqlite3(WTF::move(handle), &vm, WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject), nextHandleNumber++, deserializedSize, live.size()));
@@ -278,6 +285,8 @@ extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSGlobalObject* globalObject)
 {
     for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
+        if (!Bun__JSThreads__isClosingSeat(record->seat))
+            continue;
         if (record->inCallback)
             record->abandonStatements();
         else if (record->db) {

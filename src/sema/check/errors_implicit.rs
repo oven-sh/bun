@@ -1,11 +1,11 @@
-//! Implicit `any` under `noImplicitAny`: 7010 7011 7013 7020 7032 7033. The rest of `reportImplicitAny` is in
+//! Implicit `any` under `noImplicitAny`: 7010 7011 7013 7020 7032 7033 7062. The rest of `reportImplicitAny` is in
 //! symbols.rs (`report_implicit_any_of_name`) and shape.rs (`report_implicit_any`).
 
 use super::*;
 use crate::bind::{FnOwner, MemberOwner, Parent};
 
 impl Checker<'_, '_> {
-    /// `checkSignatureDeclaration` (7013 7020), `checkFunctionOrMethodDeclaration` (7010 7011),
+    /// `checkSignatureDeclaration` (7013 7020 7062), `checkFunctionOrMethodDeclaration` (7010 7011),
     /// `getTypeOfAccessors` (7032 7033)
     pub(super) fn check_signature_implicitly_any(&mut self, file: FileId, func: FnId) {
         if !self.module_options(file).no_implicit_any {
@@ -60,6 +60,9 @@ impl Checker<'_, '_> {
             }
             FnKind::CallSignature => {
                 self.error_at((file, start, self.end_of_fn(file, func)), 7020, &[]);
+            }
+            FnKind::IndexSignature => {
+                self.error_at((file, start, self.end_of_fn(file, func)), 7062, &[]);
             }
             // `checkObjectLiteralMethod`, unlike `checkFunctionOrMethodDeclaration`, doesn't report a missing body.
             FnKind::Method if matches!(owner, FnOwner::Expr(_)) => {}

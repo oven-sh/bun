@@ -1,5 +1,5 @@
 //! Type nodes, and indexed access types: 1257 1265 1266 2574 (tuple types), 1338 2838 (`infer`), 1354 (`readonly`),
-//! 2795 (`intrinsic`), 1021 1268 1337 (index signatures), 18016 (private names), 1176 (interfaces), 2848 (instantiation
+//! 2795 (`intrinsic`), 1268 1337 (index signatures), 18016 (private names), 1176 (interfaces), 2848 (instantiation
 //! expressions), 2536 4105 (`T[K]`), and 2514 for `T[-1]` through `type_from_node`.
 //!
 //! Mirrors `checkTupleType`, `checkInferType`, `checkTypeAliasDeclaration`, `checkPropertySignature`,
@@ -390,7 +390,7 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── members ─────────────────────────────
 
-    /// `checkGrammarIndexSignatureParameters`, starting at the check of the parameter's type: 1337 1268 1021.
+    /// `checkGrammarIndexSignatureParameters`, starting at the check of the parameter's type: 1337 1268.
     pub(super) fn check_grammar_index_signature_parameters(&mut self, file: FileId, m: MemberId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         if has_parse_diagnostics(hir) {
@@ -445,8 +445,6 @@ impl Checker<'_, '_> {
             || keys.is_never()
         {
             self.error_at(self.span_of_token(file, name), 1268, &[]);
-        } else if member.ty.is_none() {
-            self.error_at((file, member.start, member.loc.end), 1021, &[]);
         }
     }
 

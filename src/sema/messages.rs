@@ -4,6 +4,9 @@
 //! `tsc/internal/diagnostics/diagnostics_generated.go` of TypeScript 7.1 (Copyright Microsoft Corporation, Apache
 //! License 2.0) and isn't edited by hand. Release builds embed it compressed and inflate it when the first message is
 //! looked up.
+//!
+//! TypeScript 7.1.1 has no 1021 any more. Its line stays: a compile build reports it for an index signature without a
+//! type in a class (`check_type_member_early_errors`), which Bun's transpiler doesn't parse.
 
 use bun_core::strings;
 

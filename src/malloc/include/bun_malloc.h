@@ -50,7 +50,7 @@ void mi_on_thread_idle(void) BUN_MALLOC_NOEXCEPT;
 bool mi_on_thread_idle_start(void) BUN_MALLOC_NOEXCEPT;
 void mi_on_thread_idle_end(void) BUN_MALLOC_NOEXCEPT;
 bool mi_os_has_overcommit(void) BUN_MALLOC_NOEXCEPT;
-void mi_let_exclusive_arenas_fail(void) BUN_MALLOC_NOEXCEPT;
+void mi_let_exclusive_arenas_fail(bool (*const* on_low_memory)(void)) BUN_MALLOC_NOEXCEPT;
 
 // Each returns a string for mi_free, or null.
 char* mi_stats_json(void) BUN_MALLOC_NOEXCEPT;

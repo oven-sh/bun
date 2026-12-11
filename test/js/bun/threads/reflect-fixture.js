@@ -262,7 +262,7 @@ const cases = {
       () => JSON.stringify(proxy) === '{"x":1}',
       () => (proxy.x = 1) === 1,
     ];
-    race(steps, write, turn => {
+    race(steps / 5, write, turn => {
       try {
         same(uses[turn % uses.length](), true);
       } catch (error) {

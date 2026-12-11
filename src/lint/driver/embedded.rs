@@ -370,7 +370,11 @@ impl Origin {
             (*start, *end) = (self.position(*start), self.position(*end));
         }
         message.fix.iter_mut().for_each(|it| self.fix(it));
-        if let Some(at) = message.details.as_mut().and_then(|it| it.fix_depends_on.as_mut()) {
+        if let Some(at) = message
+            .details
+            .as_mut()
+            .and_then(|it| it.fix_depends_on.as_mut())
+        {
             at.start += self.offset;
             at.end += self.offset;
         }

@@ -65,7 +65,9 @@ pub fn apply_fixes(
         let depends_on = message.details.as_deref().and_then(|it| it.fix_depends_on);
         let is_outdated = depends_on.is_some_and(|it| {
             let mut spans = applied_spans.iter().rev();
-            spans.any(|(span, rule)| span.start < it.end && it.start < span.end && *rule != message.rule_id)
+            spans.any(|(span, rule)| {
+                span.start < it.end && it.start < span.end && *rule != message.rule_id
+            })
         });
         if last.is_some_and(|last| last >= start) || start > end || is_outdated {
             remaining.push(message);

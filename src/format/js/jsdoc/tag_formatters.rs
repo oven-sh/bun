@@ -82,7 +82,7 @@ fn dedent_code(code: &[u8]) -> Vec<u8> {
 pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
     let raw = strings::trim_unicode_whitespace_end(raw);
     // The description starts on the line after the tag's.
-    let first_line = (raw.split(|byte| *byte == b'\n').skip(1))
+    let first_line = (strings::split(raw, b"\n").skip(1))
         .find(|line| !strings::is_all_unicode_whitespace(line))
         .filter(|_| trim_start_matches(raw, |c| c == ' ').starts_with(b"\n"));
     if first_line.is_some() {

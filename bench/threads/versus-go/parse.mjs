@@ -157,7 +157,7 @@ if (VARIANT === "serial") {
   startClock();
   finish(paths.map(path => parse(read(path))));
 } else if (VARIANT === "workers") {
-  // Transferring a tree as integers and building it again is several times as fast as a structured clone.
+  // Transferring a tree as integers and building it again is faster than a structured clone.
   let ints = new Int32Array(0);
   let at = 0;
   const encode = node => {

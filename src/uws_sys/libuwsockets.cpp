@@ -564,6 +564,20 @@ extern "C"
   }
 #endif
 
+  /* The buffers of this thread's loop, which must not be running, whose contents are not needed. */
+  void uws_for_each_unused_buffer(void (*callback)(void *start, size_t length))
+  {
+    auto *loop = (struct us_loop_t *)uWS::Loop::get();
+    callback(loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
+    callback(loop->data.send_buf, LIBUS_SEND_BUFFER_LENGTH);
+    for (int index : {0, 1})
+    {
+      auto *slot = ((uWS::LoopData *)us_loop_ext(loop))->getCorkSlot(index);
+      if (!slot->socket)
+        callback(slot->buffer.get(), uWS::LoopData::CORK_BUFFER_SIZE);
+    }
+  }
+
   void uws_res_uncork(uws_http1_res_r res)
   {
     withRes(res, [](auto *uwsRes) { uwsRes->uncork(); });

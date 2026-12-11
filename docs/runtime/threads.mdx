@@ -27,6 +27,8 @@ An executable has threads only if code that's compiled into it uses `Thread`, `L
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. Timers, `fetch` and most `node:` modules share nothing by themselves, unless the program may patch them. The compiler doesn't track values through `globalThis`, `eval`, `node:vm` and some Bun APIs. Once a thread uses one of those, everything that any thread passes to a built-in module counts as shared.
 
+The functions of `console`, `node:fs`, `node:path` and `node:crypto` that threads call can become read-only in the executable, unless the compiler sees code that patches them.
+
 For types, add this line to one file of your project:
 
 ```ts

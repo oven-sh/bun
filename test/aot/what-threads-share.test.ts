@@ -964,6 +964,76 @@ describe.concurrent("the library on a thread", () => {
     expect(await analyze(program)).toEqual({ missed: [], needless: [], untracked: [], run: passed });
   });
 
+  // Evaluated text could replace whatever the threads call, so that is locked. decodeURI() keeps the build from compiling the text.
+  const besideText = (head: string) => `
+    import fs from "node:fs";
+    import path from "node:path";
+    import crypto, { createHash } from "node:crypto";
+    const evaluate = (text, ...values) => new Function("a", "b", decodeURI('"use strict";' + text))(...values);
+    const refuses = text => evaluate("const get = process.getBuiltinModule; try { " + text + " } catch (error) { return error instanceof TypeError; }");
+    const check = (value, what) => { if (!value) throw new Error(what); };
+    const list = [];
+    const counted = original => function (...values) { list.push(1); return original.apply(this, values); };
+    evaluate("", list, console);
+    ${head}
+    const threads = [0, 1].map(() => new Thread(() => {
+      const text = fs.readFileSync(path.join(".", "main.mjs"), "utf8").trim();
+      if (!text) console.info(text);
+      return createHash("md5").update(text).update(fs.readFileSync("main.mjs")).digest("hex").length;
+    }));
+    list.push(1); ${head.includes("counted") ? "// shared" : ""}
+    console.log(threads.every(thread => thread.join() === 32));`;
+
+  const locked = {
+    "what the threads call cannot be replaced": `
+      for (const place of ["get('fs').readFileSync", "get('path').join", "get('path').win32.join", "get('crypto').createHash",
+        "get('crypto').Hash.prototype.update", "get('crypto').createHash('md5').constructor.prototype", "console.info"])
+        check(refuses(place + " = () => {}") && refuses("delete " + place), place);
+      check(refuses("const it = get('crypto').createHash('md5'); it[Object.getOwnPropertySymbols(it)[0]].__proto__.digest = 1"));`,
+    "anything else can": `check(!refuses("get('fs').statSync = get('path').parse = get('fs').added = console.debug = () => {}"));`,
+    "a method can be shadowed": `
+      check(!refuses("get('crypto').createHash('md5').update = Object.create(get('crypto').Hash.prototype).digest = () => {}"));
+      check(evaluate("const heir = Object.create(process.getBuiltinModule('fs')); heir.readFileSync = 1; return heir.readFileSync === 1"));`,
+    "a setter above a hash does not run": `
+      evaluate("Object.defineProperty(process.getBuiltinModule('stream').prototype, '_options', { set() { throw 1; } })");`,
+  };
+  test.each(Object.entries(locked))("shares nothing beside evaluated text: %s", async (_, head) => {
+    expect(await analyze(besideText(head))).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+
+  const wrap = `const wrap = (object, name) => Object.defineProperty(object, name, { value: counted(object[name]) });`;
+  const open = {
+    "an assignment": `fs.readFileSync = counted(fs.readFileSync);`,
+    "a wrapper under a computed name": `${wrap} wrap(fs, "readFileSync".trim());`,
+    "a wrapper of a method": `${wrap} wrap(crypto.Hash.prototype, "update".trim());`,
+    "a wrapper of the console as an untracked value": `${wrap} wrap(evaluate("return console"), "info");`,
+    "an assignment to an untracked value": `const it = evaluate("return process.getBuiltinModule('path')"); it.join = counted(it.join);`,
+    "a wrapper of a module that is found by name": `${wrap} wrap(process.getBuiltinModule(decodeURI("fs")), "readFileSync");`,
+    "wrappers for a list of names": `${wrap} for (const name of ["debug", "info", "warn", "error"]) wrap(evaluate("return console"), name);`,
+    "text that is given the class": `evaluate("a.prototype.update = b(a.prototype.update)", crypto.Hash, counted);`,
+    "an assignment to an alias": `const it = evaluate("return process.getBuiltinModule('path')"); it.win32 = it.posix;`,
+    "text that is given the module": `evaluate("a.readFileSync = b(a.readFileSync)", fs, counted);`,
+    "a copy of the descriptors": `
+      const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(fs));
+      copy.readFileSync = counted(copy.readFileSync);`,
+    "an object that inherits from the module": `Object.create(fs).readFileSync = counted(fs.readFileSync);`,
+  };
+  test.each(Object.entries(open))("locks nothing against %s", async (_, head) => {
+    expect(await analyze(besideText(head))).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("shares what goes through a patch that the library makes on a global", async () => {
+    const program = `
+      import { mock } from "node:test";
+      const list = [];
+      mock.method(console, "info", () => list.push(1));
+      const thread = new Thread(() => console.info());
+      list.push(2); // shared
+      thread.join();
+      console.log(list.length === 2);`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
   const withLog = ([head, body]: [string, string]) =>
     besideMain(
       `const log = [];
@@ -1152,6 +1222,14 @@ describe.concurrent("the library on a thread", () => {
     "a warning of an export that has a row": [
       `import { hash } from "node:crypto"; process.removeAllListeners("warning"); process.on("warning", note);`,
       `hash("shake128", "a"); while (!log.length) await Bun.sleep(1);`,
+    ],
+    "a method that a hash is given": [
+      `import { createHash } from "node:crypto";`,
+      `const hash = createHash("md5"); hash.update("a").digest = note; hash.digest("hex");`,
+    ],
+    "the prototype of a hash": [
+      `import { createHash } from "node:crypto"; Object.getPrototypeOf(createHash("md5")).digest = note;`,
+      `createHash("md5").digest("hex");`,
     ],
     "a flag on a prototype": [
       `setImmediate(() => (EventEmitter.prototype.stop = true));`,

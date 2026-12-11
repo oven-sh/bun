@@ -387,6 +387,11 @@ function Hash(this: $Node.Hash, algorithm: string | $Node.NativeHash, options?: 
   }
 
   const handle = new _Hash(algorithm, options);
+  // The sharing analysis takes createHash(), update() and digest() to run nothing that a program can add or replace.
+  if (USES_THREADS && new.target === Hash) {
+    $putByValDirect(this, kHandle, handle);
+    $putByValDirect(this, "_options", options);
+  }
   this[kHandle] = handle;
 
   if (typeof algorithm === "string") {
@@ -402,6 +407,13 @@ function Hash(this: $Node.Hash, algorithm: string | $Node.NativeHash, options?: 
   LazyTransform.$apply(this, [options]);
 }
 $toClass(Hash, "Hash", LazyTransform);
+if (USES_THREADS) {
+  Object.defineProperty(Hash, "prototype", { writable: false, configurable: false });
+  Object.freeze(Object.getPrototypeOf(new _Hash("sha256")));
+  // Otherwise Object.assign() would run inherited setters.
+  for (const name of ["copy", "_transform", "_flush", "update", "digest"])
+    $putByValDirect(Hash.prototype, name, undefined);
+}
 
 Object.assign(Hash.prototype, {
   copy: function (this: $Node.Hash, options?: $Node.TransformOptions): $Node.Hash {

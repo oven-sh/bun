@@ -43,11 +43,45 @@ const listsDirectory = (wrap: (list: b.TableType) => b.TableType) => [
     writes: heapsOfViews,
   },
 ];
+const takes = (args: Record<string, b.TableType>, returns: b.TableType) => ({ ...answers(returns), args, uses: {} });
+const encodingOfText = b.enumeration(words("ascii base64 base64url hex latin1 utf-8 utf8"));
+const textOrBytes = b.union(b.string, b.instance("Buffer")).fresh;
+const rowsOfHash = "%EffectsOfHash%";
+const hash = b.builtin(rowsOfHash);
+const methodsOfHash = {
+  update: [
+    {
+      ...takes(
+        { data: b.union(b.primitiveValue, b.instance("TypedArray")), encoding: b.primitiveValue.optional },
+        hash,
+      ),
+      uses: { data: [b.readsContents()] },
+    },
+    { ...doesAnything, returns: hash },
+  ],
+  digest: [
+    takes({ encoding: encodingOfText }, b.string),
+    takes({ encoding: b.primitiveValue.optional }, textOrBytes),
+    doesAnything,
+  ],
+};
 // The global agents, and the settings on the `inspect` that a custom inspect function is given.
 const namesOfCommonObjects = "_defaultAgent agent colors defaultOptions replDefaults styles";
 const rowsOfExports = {
   format: answers(b.primitiveValue),
-  hash: answers(b.union(b.string, b.instance("Buffer")).fresh),
+  hash: answers(textOrBytes),
+  // Some other algorithms come with a warning.
+  createHash: [
+    takes(
+      { algorithm: b.enumeration(words("md5 sha1 sha224 sha256 sha384 sha512")), options: b.undefined.optional },
+      hash,
+    ),
+    doesAnything,
+  ],
+  readFileSync: [
+    takes({ path: b.primitiveValue, encoding: encodingOfText }, b.string),
+    { ...answers(textOrBytes), uses: { values: fsOperandUses }, writes: heapsOfViews },
+  ],
   // Plain data is fresh only beside something that is.
   getHashes: answers(b.union(b.plainData, listOf(b.string))),
   readdir: listsDirectory(promiseOf),
@@ -59,6 +93,14 @@ const rowsOfExports = {
 export default b.declarations(
   b.namespace(rows, rowsOfExports, { scope: "Module", listsAllMembers: true }),
   marked("NeedsThreads", rows, members(rows, Object.keys(rowsOfExports).join(" "))),
+
+  b.namespace(rowsOfHash, methodsOfHash, { scope: "Module", listsAllMembers: true }),
+  b.extend(rowsOfHash, {
+    effectsLike: "node:crypto.Hash",
+    marks: ["DescribesInstances", "NeedsThreads", "StaysOnCallingThread"],
+  }),
+  wraps(rowsOfHash, "digest update", name => `${rowsOfHash}.${name}`, "NeedsThreads", "OnlyForwardsToNativeCode"),
+  marked("OnlyForwardsToNativeCode", "console", members("console", "debug error info log warn")),
 
   marked(
     "StaysOnCallingThread",
@@ -129,10 +171,11 @@ export default b.declarations(
   forwards(
     "node:fs",
     `accessSync appendFileSync chmodSync chownSync closeSync copyFileSync fchmodSync fchownSync fdatasyncSync fstatSync fsyncSync
-    ftruncateSync futimesSync lchownSync linkSync lstatSync lutimesSync mkdirSync mkdtempSync openSync readFileSync readlinkSync
+    ftruncateSync futimesSync lchownSync linkSync lstatSync lutimesSync mkdirSync mkdtempSync openSync readlinkSync
     renameSync statSync symlinkSync truncateSync unlinkSync utimesSync writeFileSync`,
     fsMethod,
   ),
+  forwards("node:fs", "readFileSync", like("readFileSync")),
   forwards("node:fs", "readdirSync", like("readdirSync")),
   wraps("node:fs/promises", "readdir", like("readdir")),
   wraps("node:fs", "existsSync readSync realpathSync writeSync", fsMethod),
@@ -153,6 +196,7 @@ export default b.declarations(
     like("format"),
   ),
   wraps("node:os", "cpus loadavg networkInterfaces", like("getHashes")),
+  forwards("node:crypto", "createHash", like("createHash")),
   wraps("node:crypto", "randomInt randomUUID timingSafeEqual", like("format")),
   wraps("node:crypto", "hash pbkdf2Sync randomBytes scryptSync", like("hash")),
   wraps("node:crypto", "getCiphers getCurves getHashes", like("getHashes")),

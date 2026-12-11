@@ -23,6 +23,7 @@
 #include <wtf/JSONValues.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/StringHasher.h>
 #include <wtf/text/Base64.h>
 
 #include <cmath>
@@ -220,6 +221,14 @@ std::span<const char> jsonString(std::span<const char> field)
         --end;
     if (end - p < 2 || *p != '"' || end[-1] != '"') return {};
     return { p + 1, static_cast<size_t>(end - p - 2) };
+}
+
+WTF::String jsonStringValue(std::span<const char> field)
+{
+    auto inner = jsonString(field);
+    if (inner.empty() || !memchr(inner.data(), '\\', inner.size())) return WTF::String::fromUTF8(inner);
+    auto value = JSON::Value::parseJSON(WTF::String::fromUTF8(field));
+    return value ? value->asString() : WTF::String();
 }
 
 // --- Transport singleton ---------------------------------------------------
@@ -650,6 +659,7 @@ static void clearNavigationBits(JSWebView* view)
     view->m_chromeSettleOnSameDocument = false;
     view->m_chromeSettleOnLoad = false;
     view->m_chromeNavigationCommitted = false;
+    view->m_chromeStoppedSinceCommit = false;
     view->m_chromeTraversalUrl = WTF::String();
 }
 
@@ -668,13 +678,13 @@ static void settle(JSGlobalObject* g, JSWebView* view, PendingSlot slot, bool ok
 
 // Reject one op's slot on a CDP failure. A Navigate-slot failure also fires
 // onNavigationFailed and clears loading, like WebKit's NavFailEvent, except
-// for PageTitle: that is the post-load title fetch, and its failure (for
-// example a redirect destroying the context) is not a navigation failure.
+// for the title fetch that ends a navigation: its failure is not a
+// navigation failure.
 // The slot settles before the callback runs, so a retry with navigate()
 // from inside the callback sees an empty slot instead of ERR_INVALID_STATE.
 static void settleFailure(JSGlobalObject* g, JSWebView* view, PendingSlot slot, Method method, JSValue errValue)
 {
-    bool navigationFailed = slot == PendingSlot::Navigate && method != Method::PageTitle && method != Method::PageTitleRefresh;
+    bool navigationFailed = slot == PendingSlot::Navigate && method != Method::PageTitle && method != Method::PageTitleWhenLoaded;
     if (navigationFailed) view->m_loading = false;
     settle(g, view, slot, false, errValue);
     if (navigationFailed) {
@@ -686,7 +696,7 @@ static void settleFailure(JSGlobalObject* g, JSWebView* view, PendingSlot slot, 
 }
 
 // Slots, not m_pending: a navigation that Chrome has already answered is
-// waiting for its commit and exists only in its slot.
+// waiting for Page.loadEventFired and exists only in its slot.
 static void rejectViewSlots(JSGlobalObject* g, JSWebView* view, JSValue err)
 {
     view->m_loading = false;
@@ -707,6 +717,87 @@ static void rejectViewSlotsAsHandled(JSGlobalObject* g, JSWebView* view, JSValue
     rejectSlotAsHandled(g, view, view->m_pendingScreenshot, err);
     rejectSlotAsHandled(g, view, view->m_pendingMisc, err);
     rejectSlotAsHandled(g, view, view->m_pendingCdp, err);
+}
+
+// For events that name a frame by id alone. The main frame's id is the target's id.
+static bool isMainFrame(JSWebView* view, std::span<const char> frameId)
+{
+    auto& target = view->m_targetId;
+    if (frameId.empty() || !target.is8Bit() || target.length() != frameId.size()) return false;
+    return memcmp(target.span8().data(), frameId.data(), frameId.size()) == 0;
+}
+
+// A history entry and a document commit keep a text directive ("#a:~:text=b"). The document's own URL does not.
+static WTF::String withoutTextDirective(const WTF::String& url)
+{
+    size_t hash = url.find('#');
+    size_t directive = hash == WTF::notFound ? WTF::notFound : url.find(":~:"_s, hash);
+    if (directive == WTF::notFound) return url;
+    return url.left(directive == hash + 1 ? hash : directive);
+}
+
+// frame.url omits the fragment; frame.urlFragment ("#x") carries it.
+static WTF::String frameUrl(std::span<const char> frame)
+{
+    auto url = jsonStringValue(jsonField(frame, { "url", 3 }));
+    auto fragment = jsonField(frame, { "urlFragment", 11 });
+    if (fragment.empty()) return url;
+    return withoutTextDirective(makeString(url, jsonStringValue(fragment)));
+}
+
+static unsigned loaderKey(std::span<const char> frame)
+{
+    auto loaderId = jsonString(jsonField(frame, { "loaderId", 8 }));
+    return loaderId.empty() ? 0 : StringHasher::computeHashAndMaskTop8Bits(byteCast<Latin1Character>(loaderId));
+}
+
+// Chrome's answers to a command whose document a navigation has replaced.
+static bool documentWentAway(std::span<const char> message)
+{
+    for (auto text : { "Inspected target navigated or closed"_s, "Cannot find context with specified id"_s, "Execution context was destroyed"_s }) {
+        if (message.size() >= text.length() && !memcmp(message.data(), text.characters(), text.length())) return true;
+    }
+    return false;
+}
+
+void Transport::sendTitleFetch(JSWebView* view, Method method)
+{
+    auto expression = method == Method::PageTitleWhenLoaded ? "document.readyState==='complete'?document.title:null"_s : "document.title"_s;
+    uint32_t tid = nextId();
+    m_pending.add(tid, Pending { method, PendingSlot::Navigate, view->m_viewId });
+    send(tid, Command(tid, "Runtime.evaluate"_s, sidSpan(view->m_sessionId)).str("expression"_s, expression).boolean("returnByValue"_s, true));
+}
+
+// The bits clear now, so a second commit before the title reply is the page's own.
+static void endNavigation(Transport& t, JSWebView* view)
+{
+    view->m_loading = false;
+    clearNavigationBits(view);
+    t.sendTitleFetch(view, Method::PageTitle);
+}
+
+// Runs user code, which can navigate() or close the view: call it after the settle decision.
+static void fireOnNavigated(JSGlobalObject* g, JSWebView* view)
+{
+    if (JSObject* cb = view->m_onNavigated.get()) {
+        Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
+            JSValue::encode(jsString(g->vm(), view->m_url)), JSValue::encode(jsUndefined()));
+    }
+}
+
+// The navigation is at its document, and no load event has to follow. The reply says whether the document has loaded.
+static void askWhetherLoaded(Transport& t, JSWebView* view)
+{
+    clearNavigationBits(view);
+    view->m_chromeNavigationCommitted = true;
+    t.sendTitleFetch(view, Method::PageTitleWhenLoaded);
+}
+
+// The navigation's document changed in place, or Chrome did not announce it.
+static void commitInPlace(Transport& t, JSWebView* view)
+{
+    askWhetherLoaded(t, view);
+    fireOnNavigated(t.m_global, view);
 }
 
 // Build an Error from CDP exceptionDetails. exception.description is V8's
@@ -774,9 +865,17 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     if (!view) return; // user dropped both view and the awaited promise
 
     if (!error.empty()) {
-        if (entry.method == Method::PageTitleRefresh) return;
+        if (entry.method == Method::PageTitleRefresh || entry.method == Method::PageGetFrameTree) return;
         // {"code":-32000,"message":"..."}
         auto msgSlice = jsonString(jsonField(error, { "message", 7 }));
+        bool endsNavigation = entry.method == Method::PageTitle || entry.method == Method::PageTitleWhenLoaded;
+        if (endsNavigation && view->m_pendingNavigate && documentWentAway(msgSlice)) {
+            // The page left the document before it answered. The next document continues the navigation.
+            clearNavigationBits(view);
+            view->m_chromeSettleOnLoad = true;
+            return;
+        }
+        if (entry.method == Method::PageTitleWhenLoaded) view->m_loading = false;
         auto errStr = WTF::String::fromUTF8(std::span<const char>(msgSlice));
         settleFailure(g, view, entry.slot, entry.method,
             createError(g, errStr.isEmpty() ? "CDP error"_s : errStr));
@@ -789,7 +888,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     // into the next command by re-adding to m_pending with WTFMove'd
     // Weak. The chain carries entry.slot (= Navigate) so errors at any
     // stage reject the right promise. The promise RESOLVES on
-    // the commit that ends it — not on any response in this chain.
+    // Page.loadEventFired — not on any response in this chain.
     case Method::TargetCreateTarget: {
         // {"targetId":"<hex>"}
         auto tid = jsonString(jsonField(result, { "targetId", 8 }));
@@ -836,7 +935,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         send(0, Command(rid, "Runtime.enable"_s, sidSpan));
 
         // Page.navigate with the url stashed by the first navigate() call.
-        // The response confirms the navigation STARTED; the commit
+        // The response confirms the navigation STARTED; Page.loadEventFired
         // confirms completion. We keep the pending entry alive for the
         // response so errorText rejects the right slot.
         uint32_t cid = nextId();
@@ -856,7 +955,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
                 createError(g, errStr.isEmpty() ? "navigation failed"_s : errStr));
             return;
         }
-        // Don't settle — the commit does. No loaderId means no document load.
+        // Not settled here. No loaderId means no document load: a same-document commit ends it.
         if (jsonField(result, { "loaderId", 8 }).empty())
             view->m_chromeSettleOnSameDocument = true;
         else
@@ -864,17 +963,41 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         return;
     }
     case Method::PageReload:
-        // Same as navigate: don't settle, the commit does.
+        // Same as navigate: don't settle, Page.loadEventFired does.
         return;
 
     case Method::PageTitle:
-    case Method::PageTitleRefresh: {
-        // Runtime.evaluate("document.title") chained from a commit.
-        // result.result.value is the string. Set m_title, settle Navigate.
+    case Method::PageTitleRefresh:
+    case Method::PageTitleWhenLoaded: {
+        // result.result.value is the title. PageTitleWhenLoaded gets null from a document that has not loaded.
         auto inner = jsonField(result, { "result", 6 });
-        auto value = jsonString(jsonField(inner, { "value", 5 }));
-        view->m_title = WTF::String::fromUTF8(value);
-        if (entry.method == Method::PageTitle) settle(g, view, entry.slot, true, jsUndefined());
+        if (entry.method == Method::PageTitleWhenLoaded) {
+            auto type = jsonString(jsonField(inner, { "type", 4 }));
+            if (type.size() != 6 || memcmp(type.data(), "string", 6) != 0) {
+                if (!view->m_pendingNavigate) return;
+                // A document.open() that nothing closes: the frame has stopped, and no load event comes.
+                if (view->m_chromeStoppedSinceCommit) return endNavigation(*this, view);
+                view->m_chromeSettleOnLoad = true;
+                view->m_chromeNavigationCommitted = true;
+                return;
+            }
+            view->m_loading = false;
+        }
+        view->m_title = jsonStringValue(jsonField(inner, { "value", 5 }));
+        if (entry.method != Method::PageTitleRefresh) settle(g, view, entry.slot, true, jsUndefined());
+        return;
+    }
+
+    case Method::PageGetFrameTree: {
+        // {"frameTree":{"frame":{"id":"...","loaderId":"...","url":"...","urlFragment"?:"#..."},"childFrames"?:[...]}}
+        auto frame = jsonField(jsonField(result, { "frameTree", 9 }), { "frame", 5 });
+        unsigned loader = loaderKey(frame);
+        bool uncommitted = view->m_chromeSettleOnLoad && !view->m_chromeNavigationCommitted && view->m_pendingNavigate;
+        if (!uncommitted || !loader || loader == view->m_chromeCommittedLoader) return;
+        // The live document is not the last one that was announced, so it is the navigation's.
+        view->m_chromeCommittedLoader = loader;
+        view->m_url = frameUrl(frame);
+        commitInPlace(*this, view);
         return;
     }
 
@@ -905,14 +1028,14 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // Chain into navigateToHistoryEntry. Either commit kind ends it, a same-document one only on this entry's URL.
         view->m_chromeSettleOnSameDocument = true;
         view->m_chromeSettleOnLoad = true;
-        view->m_chromeTraversalUrl = elem ? elem->getString("url"_s) : WTF::String();
+        view->m_chromeTraversalUrl = elem ? withoutTextDirective(elem->getString("url"_s)) : WTF::String();
         uint32_t cid = nextId();
         m_pending.add(cid, Pending { Method::PageNavigateToHistoryEntry, entry.slot, entry.viewId });
         send(cid, Command(cid, "Page.navigateToHistoryEntry"_s, sidSpan(view->m_sessionId)).num("entryId"_s, entryId));
         return;
     }
     case Method::PageNavigateToHistoryEntry:
-        // Empty {} on success. The commit settles.
+        // Response is empty {} on success.
         return;
 
     case Method::RuntimeEvaluate: {
@@ -1111,110 +1234,97 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     }
 }
 
-// The main frame's id is the target's id; an <iframe>'s commits are not the view's.
-static bool isMainFrame(JSWebView* view, std::span<const char> frameId)
+bool Transport::demoteTitleFetch(JSWebView* view)
 {
-    auto& target = view->m_targetId;
-    if (!target.is8Bit() || target.length() != frameId.size()) return false;
-    return memcmp(target.span8().data(), frameId.data(), frameId.size()) == 0;
-}
-
-// Runtime.evaluate("document.title"): a PageTitle reply settles the Navigate slot, a PageTitleRefresh only sets m_title.
-void Transport::sendTitleFetch(JSWebView* view, Method method)
-{
-    uint32_t tid = nextId();
-    m_pending.add(tid, Pending { method, PendingSlot::Navigate, view->m_viewId });
-    send(tid, Command(tid, "Runtime.evaluate"_s, sidSpan(view->m_sessionId)).str("expression"_s, "document.title"_s).boolean("returnByValue"_s, true));
-}
-
-// The bits clear now, so a second commit before the title reply is the page's own.
-static void endNavigation(Transport& t, JSWebView* view)
-{
-    view->m_loading = false;
-    clearNavigationBits(view);
-    t.sendTitleFetch(view, Method::PageTitle);
-}
-
-// Both URLs come out of the same JSON decoder (Chrome escapes a quote in both); parsed only during a traversal.
-static bool commitLandsOnTraversalTarget(JSWebView* view, std::span<const char> params)
-{
-    if (view->m_chromeTraversalUrl.isNull()) return true;
-    auto root = JSON::Value::parseJSON(StringView(byteCast<Latin1Character>(params)));
-    auto o = root ? root->asObject() : nullptr;
-    return o && o->getString("url"_s) == view->m_chromeTraversalUrl;
-}
-
-static void fireOnNavigated(JSGlobalObject* g, JSWebView* view, const WTF::String& url)
-{
-    if (JSObject* cb = view->m_onNavigated.get()) {
-        Bun__EventLoop__runCallback2(g, JSValue::encode(cb), JSValue::encode(jsUndefined()),
-            JSValue::encode(jsString(g->vm(), url)), JSValue::encode(jsUndefined()));
+    bool found = false;
+    for (auto& pending : m_pending.values()) {
+        if (pending.viewId != view->m_viewId) continue;
+        if (pending.method != Method::PageTitle && pending.method != Method::PageTitleWhenLoaded) continue;
+        pending.method = Method::PageTitleRefresh;
+        found = true;
     }
+    return found;
 }
 
-// Page.frameNavigated {frame: {id, url, urlFragment?}, type}: a document committed.
+// Chrome can drop the commit event of a document, and its load event, when another page navigation ends uncommitted.
+void Transport::askWhichDocumentIsLive(JSWebView* view)
+{
+    for (auto& pending : m_pending.values()) {
+        if (pending.viewId == view->m_viewId && pending.method == Method::PageGetFrameTree) return;
+    }
+    uint32_t id = nextId();
+    m_pending.add(id, Pending { Method::PageGetFrameTree, PendingSlot::Navigate, view->m_viewId });
+    send(id, Command(id, "Page.getFrameTree"_s, sidSpan(view->m_sessionId)));
+}
+
+// Page.frameNavigated {frame: {id, parentId?, loaderId, url, urlFragment?}, type}: a document committed.
 void Transport::onFrameNavigated(JSWebView* view, std::span<const char> params)
 {
     auto frame = jsonField(params, { "frame", 5 });
-    if (!isMainFrame(view, jsonString(jsonField(frame, { "id", 2 })))) return;
-    // A document commit while a navigation is armed is its own, whatever the reply said (a <frameset>, a pushState() race): its load ends it.
-    if (view->m_chromeSettleOnSameDocument || view->m_chromeSettleOnLoad) {
+    // Only an <iframe> has a parent.
+    if (!jsonField(frame, { "parentId", 8 }).empty()) return;
+    view->m_chromeCommittedLoader = loaderKey(frame);
+    bool armed = view->m_chromeSettleOnSameDocument || view->m_chromeSettleOnLoad;
+    // A title fetch can be on its way to settle the navigation. The page went to this document first, and it continues the navigation.
+    bool continued = view->m_pendingNavigate && (view->m_chromeNavigationCommitted || !armed) && demoteTitleFetch(view);
+    // Whatever the reply said: a <frameset> page loads a document for a #fragment navigation.
+    if (continued || armed) {
         view->m_chromeSettleOnSameDocument = false;
         view->m_chromeSettleOnLoad = true;
         view->m_chromeNavigationCommitted = true;
     }
+    view->m_url = frameUrl(frame);
 
-    // frame.url omits the fragment; frame.urlFragment ("#x") carries it.
-    auto url = jsonString(jsonField(frame, { "url", 3 }));
-    auto fragment = jsonString(jsonField(frame, { "urlFragment", 11 }));
-    view->m_url = fragment.empty()
-        ? WTF::String::fromUTF8(url)
-        : makeString(WTF::String::fromUTF8(url), WTF::String::fromUTF8(fragment));
-    // m_loading stays true — loadEventFired flips it.
-
-    // A page restored from the back-forward cache is whole as it commits: no load event follows.
+    // A page restored from the back-forward cache gets no load event, unless it went into the cache before it had loaded.
     auto type = jsonString(jsonField(params, { "type", 4 }));
-    if (type.size() == 23 && memcmp(type.data(), "BackForwardCacheRestore", 23) == 0)
-        onLoadEventFired(view);
+    if (type.size() == 23 && memcmp(type.data(), "BackForwardCacheRestore", 23) == 0) {
+        if (view->m_pendingNavigate && view->m_chromeSettleOnLoad)
+            askWhetherLoaded(*this, view);
+        else
+            onLoadEventFired(view);
+    }
 
-    // After the settle decision: the callback is user code and may navigate() next.
-    fireOnNavigated(m_global, view, view->m_url);
+    fireOnNavigated(m_global, view);
 }
 
-// Page.navigatedWithinDocument: only "historyApi" (the page's own pushState/replaceState) is known not to be the view's; "fragment" and "other" settle. navigationType is Chrome 129+.
+// Page.navigatedWithinDocument {frameId, url, navigationType?}: the URL changed and the document stayed.
 void Transport::onNavigatedWithinDocument(JSWebView* view, std::span<const char> params)
 {
     if (!isMainFrame(view, jsonString(jsonField(params, { "frameId", 7 })))) return;
-    view->m_url = WTF::String::fromUTF8(jsonString(jsonField(params, { "url", 3 })));
+    view->m_url = jsonStringValue(jsonField(params, { "url", 3 }));
 
-    if (view->m_chromeSettleOnSameDocument && view->m_pendingNavigate) {
-        auto navigationType = jsonString(jsonField(params, { "navigationType", 14 }));
-        bool pagesOwn = navigationType.size() == 10 && memcmp(navigationType.data(), "historyApi", 10) == 0;
-        if (!pagesOwn && commitLandsOnTraversalTarget(view, params)) endNavigation(*this, view);
-    }
-
-    // After the settle decision: the callback is user code and may navigate() next.
-    fireOnNavigated(m_global, view, view->m_url);
+    if (!view->m_chromeSettleOnSameDocument || !view->m_pendingNavigate) return;
+    // "historyApi" is the page's own pushState() or replaceState(). Chrome older than 129 does not send the field.
+    auto navigationType = jsonString(jsonField(params, { "navigationType", 14 }));
+    if (navigationType.size() == 10 && memcmp(navigationType.data(), "historyApi", 10) == 0) return;
+    if (!view->m_chromeTraversalUrl.isNull() && view->m_url != view->m_chromeTraversalUrl) return;
+    commitInPlace(*this, view);
 }
 
-// Page.frameStoppedLoading with no commit after a same-document reply: the page's Navigation API cancelled the navigate().
-void Transport::onFrameStoppedLoading(JSWebView* view, std::span<const char> params)
-{
-    if (!view->m_chromeSettleOnSameDocument || view->m_chromeSettleOnLoad || !view->m_pendingNavigate) return;
-    if (!isMainFrame(view, jsonString(jsonField(params, { "frameId", 7 })))) return;
-    settleFailure(m_global, view, PendingSlot::Navigate, Method::PageNavigate, createError(m_global, "navigation cancelled by the page"_s));
-}
-
-// Page.loadEventFired ends the view's navigation once its own document has committed; a load the page started only refreshes the title.
+// Page.loadEventFired names no frame and no loader.
 void Transport::onLoadEventFired(JSWebView* view)
 {
-    bool ownLoad = view->m_chromeSettleOnLoad && view->m_chromeNavigationCommitted;
-    // A same-document navigate() issued while the document loaded has no stop event of its own if the page cancels it, so that load ends it, as it did before.
-    bool sameDocumentWaiting = view->m_chromeSettleOnSameDocument && !view->m_chromeSettleOnLoad;
-    if ((ownLoad || sameDocumentWaiting) && view->m_pendingNavigate) return endNavigation(*this, view);
-    // The view's navigation, if any, is still loading.
-    if (!view->m_pendingNavigate) view->m_loading = false;
+    if (!view->m_pendingNavigate) {
+        view->m_loading = false;
+        return sendTitleFetch(view, Method::PageTitleRefresh);
+    }
+    bool committed = view->m_chromeNavigationCommitted;
+    if (view->m_chromeSettleOnLoad) return committed ? endNavigation(*this, view) : askWhichDocumentIsLive(view);
+    // The commit of a same-document navigation can be late, or never come: the page can cancel it.
+    if (view->m_chromeSettleOnSameDocument) return endNavigation(*this, view);
     sendTitleFetch(view, Method::PageTitleRefresh);
+}
+
+// A document whose load is cut short (window.stop(), a download) fires no load event.
+void Transport::onFrameStoppedLoading(JSWebView* view, std::span<const char> params)
+{
+    bool committed = view->m_chromeNavigationCommitted;
+    // With neither bit, or before the commit of a same-document navigation, a stop is the previous document's.
+    if (!view->m_pendingNavigate || (!committed && !view->m_chromeSettleOnLoad)) return;
+    if (!isMainFrame(view, jsonString(jsonField(params, { "frameId", 7 })))) return;
+    if (!committed) return askWhichDocumentIsLive(view);
+    if (view->m_chromeSettleOnLoad) return endNavigation(*this, view);
+    view->m_chromeStoppedSinceCommit = true;
 }
 
 void Transport::handleEvent(std::span<const char> method, std::span<const char> params, std::span<const char> sessionId)
@@ -1261,11 +1371,13 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         return onFrameNavigated(view, params);
     if (method.size() == 19 && memcmp(method.data(), "Page.loadEventFired", 19) == 0)
         return onLoadEventFired(view);
-    // Neither was intercepted before, so both go on to addEventListener() below as they always have.
-    if (method.size() == 28 && memcmp(method.data(), "Page.navigatedWithinDocument", 28) == 0)
+    // These two also go to addEventListener() below. onNavigated can close the view.
+    if (method.size() == 28 && memcmp(method.data(), "Page.navigatedWithinDocument", 28) == 0) {
         onNavigatedWithinDocument(view, params);
-    if (method.size() == 24 && memcmp(method.data(), "Page.frameStoppedLoading", 24) == 0)
+        if (view->m_closed) return;
+    } else if (method.size() == 24 && memcmp(method.data(), "Page.frameStoppedLoading", 24) == 0) {
         onFrameStoppedLoading(view, params);
+    }
 
     // Runtime.consoleAPICalled — fires for every console.* call in the page.
     // params: {"type":"log","args":[<RemoteObject>,...],"stackTrace":{...}}.
@@ -1475,7 +1587,7 @@ void Transport::retireGlobal(Zig::GlobalObject* global)
 // One CDP::Command per op. Input.* and Page.captureScreenshot are
 // synchronous-reply — the response means the operation completed, so these
 // settle immediately on response. Page.navigate's response means the
-// navigation started; completion arrives as a Page.* commit event
+// navigation started; actual load completion arrives via Page.loadEventFired
 // (handled in Transport::handleEvent).
 
 namespace Ops {
@@ -1510,7 +1622,7 @@ static JSPromise* sendChromeOp(JSGlobalObject* g, JSWebView* v,
 // The first navigate() kicks off the attach chain: Target.createTarget
 // (browser-level, no sessionId) → Target.attachToTarget → Page.enable →
 // Page.navigate(url). Each response chains into the next command; the
-// Navigate slot promise resolves on the commit event, not on any
+// Navigate slot promise resolves on Page.loadEventFired, not on any
 // response. Subsequent navigates skip straight to Page.navigate.
 JSPromise* navigate(JSGlobalObject* g, JSWebView* view, const WTF::String& url)
 {
@@ -1527,7 +1639,7 @@ JSPromise* navigate(JSGlobalObject* g, JSWebView* view, const WTF::String& url)
     // First navigate: start the chain. Stash url; the PageEnable response
     // handler in Transport::handleResponse reads it and sends Page.navigate.
     // The Navigate slot promise is created now; it resolves much later on
-    // the commit. The chain carries the same Weak<view> forward
+    // Page.loadEventFired. The chain carries the same Weak<view> forward
     // so the pending activity count keeps this object rooted the whole time.
     //
     // newWindow:true is required for width/height — without it Chrome
@@ -1810,7 +1922,7 @@ static JSPromise* historyGo(JSGlobalObject* g, JSWebView* view, int8_t delta)
     view->m_chromeHistoryDelta = delta;
     uint32_t id = t.nextId();
     // Navigate slot — navigateToHistoryEntry IS a navigation and
-    // its commit settles PendingSlot::Navigate only.
+    // Page.loadEventFired settles PendingSlot::Navigate only.
     return sendChromeOp(g, view, view->m_pendingNavigate, PendingSlot::Navigate,
         Method::PageGetNavigationHistory, id,
         Command(id, "Page.getNavigationHistory"_s, sidSpan(view->m_sessionId)));
@@ -1822,10 +1934,10 @@ JSPromise* goForward(JSGlobalObject* g, JSWebView* view) { return historyGo(g, v
 JSPromise* reload(JSGlobalObject* g, JSWebView* view)
 {
     auto& t = transport();
-    // Armed now: Chrome's reload reply comes from the renderer and can trail the commit.
+    // Armed now, not at the reply: the answer to Page.reload comes from the renderer that the reload replaces.
     view->m_chromeSettleOnLoad = true;
     uint32_t id = t.nextId();
-    // Navigate slot — reload IS a navigation. The load event only
+    // Navigate slot — reload IS a navigation. Page.loadEventFired only
     // settles PendingSlot::Navigate; using Misc would hang waiting for a
     // settle that never comes. WKWebView's reload uses Misc because its
     // Op::Reload Ack is synchronous.

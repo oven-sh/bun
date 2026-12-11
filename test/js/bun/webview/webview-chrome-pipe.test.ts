@@ -147,18 +147,44 @@ test.concurrent("view.url follows the main frame and keeps its fragment", async 
 });
 
 // A same-document commit the page makes on its own (an SPA router, a
-// scroll-driven location.hash) fires onNavigated with nothing pending. A
-// navigate() started from inside that callback is a new, cross-document
-// navigation: the commit that ran the callback must not settle it or clear
+// scroll-driven location.hash) moves view.url and reaches a listener of the
+// CDP event. It does not fire onNavigated: nothing in (url, title) would tell
+// it from a document, and a page can make one on every scroll.
+test.concurrent("a same-document commit of the page's own moves view.url and does not fire onNavigated", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const urls = [];
+    const heard = [];
+    view.onNavigated = url => urls.push(url);
+    view.addEventListener("Page.navigatedWithinDocument", event => heard.push([event.data.url, view.url]));
+    await view.evaluate("__fake_replace_state('http://fake/page?scroll=1')");
+    await view.evaluate("__fake_hash_change('http://fake/page?scroll=1#section')");
+    print({ url: view.url, loading: view.loading, urls, heard });
+    view.close();
+  `);
+  expect(result).toEqual({
+    url: "http://fake/page?scroll=1#section",
+    loading: false,
+    urls: [],
+    heard: [
+      ["http://fake/page?scroll=1", "http://fake/page?scroll=1"],
+      ["http://fake/page?scroll=1#section", "http://fake/page?scroll=1#section"],
+    ],
+  });
+});
+
+// A navigate() started from inside the delivery of that commit is a new,
+// cross-document navigation: the commit must not settle it or clear
 // view.loading. Its page never loads here, so it has to stay pending.
-test.concurrent("a navigate() started from onNavigated of the page's own commit waits for its own load", async () => {
+test.concurrent("a navigate() started from a listener of the page's own commit waits for its own load", async () => {
   const result = await runScenario(`
     const view = newView();
     await view.navigate("http://fake/page");
     let started;
-    view.onNavigated = url => {
-      if (url.endsWith("#spa")) started = view.navigate("http://fake/never-load");
-    };
+    view.addEventListener("Page.navigatedWithinDocument", event => {
+      if (event.data.url.endsWith("#spa")) started = view.navigate("http://fake/never-load");
+    });
     await view.evaluate("__fake_replace_state('http://fake/page#spa')");
     const loading = view.loading;
     // The fake answers commands in order, so if the commit had queued a title
@@ -167,39 +193,18 @@ test.concurrent("a navigate() started from onNavigated of the page's own commit 
       started.then(() => "navigate() settled before its page loaded", () => "navigate() rejected"),
       view.evaluate("'navigate() still pending'"),
     ]);
-    print({ loading, first });
+    print({ loading, first, url: view.url });
     view.close();
   `);
-  expect(result).toEqual({ loading: true, first: "navigate() still pending" });
+  expect(result).toEqual({ loading: true, first: "navigate() still pending", url: "http://fake/page#spa" });
 });
 
-// Page.loadEventFired names no frame and no loader, so it is the load event
-// of whatever document is live. A document the page navigated to on its own
-// can finish loading after navigate() was called and before the navigation
-// commits. That load event is not the navigation's.
-test.concurrent("a load event from a document the view did not ask for settles nothing", async () => {
-  const result = await runScenario(`
-    const view = newView();
-    await view.navigate("http://fake/page");
-    const started = view.navigate("http://fake/never-load");
-    await view.evaluate("__fake_load_event()");
-    const first = await Promise.race([
-      started.then(() => "navigate() settled", () => "navigate() rejected"),
-      view.evaluate("'navigate() still pending'"),
-    ]);
-    print({ first, loading: view.loading, url: view.url });
-    view.close();
-  `);
-  expect(result).toEqual({
-    first: "navigate() still pending",
-    loading: true,
-    url: "http://fake/page",
-  });
-});
-
-// A load the page started on its own (a link, location.href) still refreshes
-// view.title once it finishes, with nothing to settle.
-test.concurrent("a load the page started on its own updates view.title", async () => {
+// A load the page started on its own (a link, location.href) refreshes
+// view.title once it finishes. Page.loadEventFired names no frame and no
+// loader, so with a navigation of the view pending it is still that
+// document's load event, not the navigation's: before Chrome has answered the
+// navigation, and after.
+test.concurrent("a load the page started on its own updates view.title and settles nothing", async () => {
   const result = await runScenario(`
     const view = newView();
     await view.navigate("http://fake/page");
@@ -207,10 +212,103 @@ test.concurrent("a load the page started on its own updates view.title", async (
     await view.evaluate("__fake_page_commit('http://fake/own')");
     await view.evaluate("__fake_load_event()");
     const titleFetches = (await view.evaluate("__fake_title_fetches()")) - before;
-    print({ url: view.url, title: view.title, loading: view.loading, titleFetches });
+    const own = { url: view.url, title: view.title, loading: view.loading, titleFetches };
+    await pageDoesOnNext(view, "Page.navigate", "__fake_load_event()");
+    const started = view.navigate("http://fake/never-load");
+    await view.evaluate("__fake_load_event()");
+    const first = await Promise.race([
+      started.then(() => "navigate() settled", () => "navigate() rejected"),
+      view.evaluate("'navigate() still pending'"),
+    ]);
+    print({ own, first, loading: view.loading, url: view.url });
     view.close();
   `);
-  expect(result).toEqual({ url: "http://fake/own", title: "page's own", loading: false, titleFetches: 1 });
+  expect(result).toEqual({
+    own: { url: "http://fake/own", title: "page's own", loading: false, titleFetches: 1 },
+    first: "navigate() still pending",
+    loading: true,
+    url: "http://fake/own",
+  });
+});
+
+// A page can leave the document of a navigation as its load ends (a redirect
+// in a load handler, a reload in a pageshow handler). The title fetch that
+// would settle the navigation is then answered by the next document, which
+// has committed and not loaded. That document continues the navigation.
+test.concurrent("a document the page goes to before the navigation settles continues it", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const urls = [];
+    const redirected = Promise.withResolvers();
+    view.onNavigated = url => {
+      urls.push(url);
+      if (url === "http://fake/redirected") redirected.resolve();
+    };
+    // The next Runtime.evaluate the fake reads is the title fetch of the navigation below.
+    await pageDoesOnNext(view, "Runtime.evaluate", "__fake_page_commit('http://fake/redirected')");
+    const started = view.navigate("http://fake/redirects");
+    await redirected.promise;
+    // The fake answers in order, so the title fetch has its reply when this resolves.
+    const first = await Promise.race([
+      started.then(() => "navigate() settled before the document loaded", () => "navigate() rejected"),
+      view.evaluate("'navigate() still pending'"),
+    ]);
+    await view.evaluate("__fake_load_event()");
+    print({ first, settled: await outcome(started), url: view.url, title: view.title, urls });
+    view.close();
+  `);
+  expect(result).toEqual({
+    first: "navigate() still pending",
+    settled: {},
+    url: "http://fake/redirected",
+    title: "page's own",
+    urls: ["http://fake/redirects", "http://fake/redirected"],
+  });
+});
+
+// The same when Chrome answers that title fetch with an error because the
+// document is gone: the navigation is not rejected, and the next document
+// ends it. Any other failure of the fetch rejects, as it always has.
+test.concurrent("a title fetch that finds its document gone does not reject the navigation", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const failed = [];
+    view.onNavigationFailed = e => failed.push(e.message);
+    await view.evaluate("__fake_fail_next_title_fetch()");
+    const started = view.navigate("http://fake/page#x");
+    const first = await Promise.race([
+      started.then(() => "navigate() settled", () => "navigate() rejected"),
+      view.evaluate("'navigate() still pending'"),
+    ]);
+    await view.evaluate("__fake_page_commit('http://fake/left')");
+    await view.evaluate("__fake_load_event()");
+    const settled = await outcome(started);
+    const left = view.url;
+    await view.evaluate("__fake_fail_next_title_fetch('Internal error')");
+    print({ first, settled, left, other: await outcome(view.navigate("http://fake/left#y")), failed });
+    view.close();
+  `);
+  expect(result).toEqual({
+    first: "navigate() still pending",
+    settled: {},
+    left: "http://fake/left",
+    other: { rejected: "Internal error" },
+    failed: [],
+  });
+});
+
+// Chrome escapes every non-ASCII character, quote and backslash of a title.
+test.concurrent("view.title is the text of the title, not its JSON", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.evaluate("__fake_set_title(decodeURIComponent('Caf%C3%A9%20%E2%80%94%20%22q%22%20%5C%20z'))").catch(() => {});
+    await view.navigate("http://fake/page");
+    print(view.title);
+    view.close();
+  `);
+  expect(result).toBe('Caf\u00e9 \u2014 "q" \\ z');
 });
 
 // goBack() fills the slot and then looks the history entry up before it asks
@@ -224,11 +322,13 @@ test.concurrent("goBack() is not settled by a commit of the page's own during th
     await pageDoesOnNext(view, "Page.getNavigationHistory", "__fake_replace_state('http://fake/b#spa')");
     const urls = [];
     view.onNavigated = url => urls.push(url);
+    const duringLookup = [];
+    view.addEventListener("Page.navigatedWithinDocument", () => duringLookup.push(view.url));
     await view.goBack();
-    print({ url: view.url, urls });
+    print({ url: view.url, urls, duringLookup });
     view.close();
   `);
-  expect(result).toEqual({ url: "http://fake/a", urls: ["http://fake/b#spa", "http://fake/a"] });
+  expect(result).toEqual({ url: "http://fake/a", urls: ["http://fake/a"], duringLookup: ["http://fake/b#spa"] });
 });
 
 // The same for the load event of a document the page navigated to during the
@@ -259,9 +359,9 @@ test.concurrent("goBack() is not settled by the load of a document it did not co
 // Chrome answers a traversal at once and commits it later: a cross-document
 // one only after the network answered. history.pushState() and
 // history.replaceState() of the page being left (a router, a scroll position
-// saved in beforeunload) land in between. They report "historyApi", which a
-// traversal never does, and must not settle the promise: the target here
-// never commits, so goBack() has to stay pending.
+// saved in beforeunload) land in between. They do not land on the entry the
+// traversal asked for and must not settle the promise: the target here never
+// commits, so goBack() has to stay pending.
 test.concurrent("goBack() is not settled by the page's own replaceState() behind the traversal's reply", async () => {
   const result = await runScenario(`
     const view = newView();
@@ -284,8 +384,8 @@ test.concurrent("goBack() is not settled by the page's own replaceState() behind
 });
 
 // A #fragment change of the page being left (a scroll spy, a link the user
-// follows) reports "fragment" like a traversal's own commit does. The
-// traversal's commit lands on the entry it asked for, and this one does not.
+// follows) is a same-document commit like a traversal's own. The traversal's
+// commit lands on the entry it asked for, and this one does not.
 test.concurrent("goBack() is not settled by a #fragment change of the page being left", async () => {
   const result = await runScenario(`
     const view = newView();
@@ -319,21 +419,50 @@ test.concurrent("goBack() settles over a same-document entry whose URL needs a J
   expect(result).toEqual({});
 });
 
-// The same window exists behind the reply of a #fragment navigate().
+// The same window exists behind the reply of a #fragment navigate(). Chrome
+// 129 and later report history.replaceState() as "historyApi", which is never
+// the navigation's own commit. That commit ends it.
 test.concurrent("navigate() to a #fragment is not settled by the page's own replaceState()", async () => {
   const result = await runScenario(`
     const view = newView();
     await view.navigate("http://fake/page");
+    const urls = [];
+    view.onNavigated = url => urls.push(url);
     const started = view.navigate("http://fake/page#never-load");
     await view.evaluate("__fake_replace_state('http://fake/page?scroll=1')");
     const first = await Promise.race([
       started.then(() => "navigate() settled", () => "navigate() rejected"),
       view.evaluate("'navigate() still pending'"),
     ]);
-    print({ first, loading: view.loading, url: view.url });
+    const afterPageCommit = { first, loading: view.loading, url: view.url };
+    await view.evaluate("__fake_hash_change('http://fake/page#never-load')");
+    print({ afterPageCommit, settled: await outcome(started), url: view.url, urls });
     view.close();
   `);
-  expect(result).toEqual({ first: "navigate() still pending", loading: true, url: "http://fake/page?scroll=1" });
+  expect(result).toEqual({
+    afterPageCommit: { first: "navigate() still pending", loading: true, url: "http://fake/page?scroll=1" },
+    settled: {},
+    url: "http://fake/page#never-load",
+    urls: ["http://fake/page#never-load"],
+  });
+});
+
+// A Chrome older than 129 does not say what kind a same-document commit is.
+// Every navigation still ends there.
+test.concurrent("a Chrome that sends no navigationType still settles same-document navigations", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/no-navigation-type");
+    await view.navigate("http://fake/no-navigation-type#x");
+    const afterFragment = view.url;
+    await view.goBack();
+    print({ afterFragment, afterBack: view.url });
+    view.close();
+  `);
+  expect(result).toEqual({
+    afterFragment: "http://fake/no-navigation-type#x",
+    afterBack: "http://fake/no-navigation-type",
+  });
 });
 
 // A navigation that reaches the runtime after it wrote a navigation command,
@@ -402,6 +531,35 @@ test.concurrent("goBack() onto a page restored from the back-forward cache settl
   });
 });
 
+// Chrome also keeps a page that has not loaded yet. Restored, it goes on
+// loading and fires its load event, and goBack() ends with that.
+test.concurrent("goBack() onto a back-forward cache page that had not loaded ends with its load", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/bfcached-loading");
+    await view.navigate("http://fake/b");
+    const committed = Promise.withResolvers();
+    view.onNavigated = url => {
+      if (url === "http://fake/bfcached-loading") committed.resolve();
+    };
+    const back = view.goBack();
+    await committed.promise;
+    const whileLoading = await Promise.race([
+      back.then(() => "goBack() settled"),
+      view.evaluate("'goBack() still pending'"),
+    ]);
+    await view.evaluate("__fake_load_event()");
+    await back;
+    print({ whileLoading, url: view.url, loading: view.loading });
+    view.close();
+  `);
+  expect(result).toEqual({
+    whileLoading: "goBack() still pending",
+    url: "http://fake/bfcached-loading",
+    loading: false,
+  });
+});
+
 // Chrome's reply to Page.navigate says same-document when it plans no load,
 // but the renderer can still load a document for it: a <frameset> page, or a
 // pushState() that races the request. The commit that arrives is the
@@ -417,101 +575,315 @@ test.concurrent("a same-document navigate() that the renderer turns into a load 
   expect(result).toEqual({ url: "http://fake/restarts#x", loading: false });
 });
 
-// A page whose Navigation API handler calls preventDefault() cancels the
-// navigation: Chrome answers it, never commits it, and reports the frame idle.
-test.concurrent("a same-document navigate() that the page cancels rejects", async () => {
+// The main frame reports that it stopped loading for a reason of its own: an
+// <iframe> that the page added has finished. That can land between Chrome's
+// answer to a same-document navigate() and the commit. It does not end the
+// navigation. The commit does.
+test.concurrent("a same-document navigate() resolves when the frame stops loading before the commit", async () => {
   const result = await runScenario(`
     const view = newView();
-    await view.navigate("http://fake/cancelled");
+    await view.navigate("http://fake/stops-first");
     const failed = [];
     view.onNavigationFailed = e => failed.push(e.message);
-    const cancelled = await outcome(view.navigate("http://fake/cancelled#x"));
-    const after = { url: view.url, loading: view.loading };
+    const settled = await outcome(view.navigate("http://fake/stops-first#x"));
+    print({ settled, failed, url: view.url, loading: view.loading });
+    view.close();
+  `);
+  expect(result).toEqual({ settled: {}, failed: [], url: "http://fake/stops-first#x", loading: false });
+});
+
+// A same-document navigation on a document that has not fired its load event
+// yet: the commit moves view.url at once, and the promise waits for that load,
+// as it does for a navigation that loads a document.
+test.concurrent("a #fragment navigate() on a document that still loads ends with that load", async () => {
+  const result = await runScenario(`
+    const view = newView();
     await view.navigate("http://fake/page");
-    print({ cancelled, failed, after, next: view.url });
+    await view.evaluate("__fake_page_commit('http://fake/own')");
+    const started = view.navigate("http://fake/own#x");
+    const first = await Promise.race([
+      started.then(() => "navigate() settled before the load", () => "navigate() rejected"),
+      view.evaluate("'navigate() still pending'"),
+    ]);
+    const committed = { first, url: view.url, loading: view.loading };
+    await view.evaluate("__fake_load_event()");
+    print({ committed, settled: await outcome(started), loading: view.loading });
     view.close();
   `);
   expect(result).toEqual({
-    cancelled: { rejected: "navigation cancelled by the page" },
-    failed: ["navigation cancelled by the page"],
-    after: { url: "http://fake/cancelled", loading: false },
-    next: "http://fake/page",
+    committed: { first: "navigate() still pending", url: "http://fake/own#x", loading: true },
+    settled: {},
+    loading: false,
   });
 });
 
-// A #fragment navigate() while the document still loads: if the page cancels
-// it, the frame reports no stop of its own, so the document's load ends the
-// navigation. If the commit comes after the load, it still updates view.url.
-test.concurrent("a #fragment navigate() issued while the document loads ends with that load", async () => {
+test.concurrent("goBack() over a same-document entry of a document that still loads ends with that load", async () => {
   const result = await runScenario(`
     const view = newView();
     await view.navigate("http://fake/page");
-    const started = view.navigate("http://fake/page#never-load");
-    // The document's own load ends: Page.loadEventFired, then the frame stops.
-    await view.evaluate("__fake_load_event()");
-    await view.evaluate("__fake_frame_stopped_loading()");
-    print(await outcome(started.then(() => ({ url: view.url, loading: view.loading }))));
-    view.close();
-  `);
-  expect(result).toEqual({ resolved: { url: "http://fake/page", loading: false } });
-});
-
-// A traversal can end on either commit kind, but once its document has
-// committed only that document's load ends it. A page that changes its hash
-// as it boots commits a same-document navigation before its load event.
-test.concurrent("goBack() onto a page that changes its hash as it loads waits for the load", async () => {
-  const result = await runScenario(`
-    const view = newView();
-    await view.navigate("http://fake/boot-hash");
-    await view.navigate("http://fake/b");
-    const before = await view.evaluate("__fake_title_fetches()");
+    await view.evaluate("__fake_page_commit('http://fake/own')");
     const urls = [];
     view.onNavigated = url => urls.push(url);
-    await view.goBack();
-    const titleFetches = (await view.evaluate("__fake_title_fetches()")) - before;
-    print({ url: view.url, urls, titleFetches });
+    await view.evaluate("__fake_hash_change('http://fake/own#section')");
+    const started = view.goBack();
+    // The fake answers in order, so this resolves after it answered the
+    // history lookup. The next evaluate is behind the traversal and its commit.
+    await view.evaluate("1");
+    const first = await Promise.race([
+      started.then(() => "goBack() settled before the load", () => "goBack() rejected"),
+      view.evaluate("'goBack() still pending'"),
+    ]);
+    const committed = { first, url: view.url };
+    await view.evaluate("__fake_load_event()");
+    print({ committed, settled: await outcome(started), urls });
     view.close();
   `);
   expect(result).toEqual({
-    url: "http://fake/boot-hash#booted",
-    urls: ["http://fake/boot-hash", "http://fake/boot-hash#booted"],
-    titleFetches: 1,
+    committed: { first: "goBack() still pending", url: "http://fake/own" },
+    settled: {},
+    urls: ["http://fake/own"],
   });
 });
 
-// A page whose Navigation API intercepts its navigations reports "other" for
-// the view's own #fragment navigate() and traversal, the same as for its own.
-// Only "historyApi" is known to be the page's own.
-test.concurrent("a same-document navigation the page's Navigation API intercepted settles", async () => {
-  const result = await runScenario(`
+// The load of the document can come before the commit of a #fragment
+// navigate(), or the commit never comes because the page cancelled it. That
+// load ends the navigation, as it did before, and a commit behind it still
+// moves view.url.
+test.concurrent(
+  "a #fragment navigate() ends with the load of its document when its commit has not arrived",
+  async () => {
+    const result = await runScenario(`
     const view = newView();
-    await view.navigate("http://fake/intercepted");
-    await view.navigate("http://fake/intercepted#x");
-    const afterFragment = view.url;
-    await view.goBack();
-    print({ afterFragment, afterBack: view.url });
+    await view.navigate("http://fake/page");
+    await view.evaluate("__fake_page_commit('http://fake/own')");
+    const started = view.navigate("http://fake/own#never-load");
+    await view.evaluate("__fake_load_event()");
+    const settled = await outcome(started);
+    const atSettle = { url: view.url, loading: view.loading };
+    await view.evaluate("__fake_hash_change('http://fake/own#never-load')");
+    print({ settled, atSettle, url: view.url });
     view.close();
   `);
-  expect(result).toEqual({ afterFragment: "http://fake/intercepted#x", afterBack: "http://fake/intercepted" });
-});
+    expect(result).toEqual({
+      settled: {},
+      atSettle: { url: "http://fake/own", loading: false },
+      url: "http://fake/own#never-load",
+    });
+  },
+);
 
-// navigationType arrived in Chrome 129. Without it every same-document commit
-// ends the pending navigation, so an older Chrome never hangs.
-test.concurrent("a Chrome that sends no navigationType still settles same-document navigations", async () => {
+// A document whose load is cut short (window.stop(), a download that the page
+// starts) is complete and fires no load event. A same-document navigation in
+// it ends on its commit.
+test.concurrent("a #fragment navigate() on a document whose load was cut short resolves", async () => {
   const result = await runScenario(`
     const view = newView();
-    await view.navigate("http://fake/no-navigation-type");
-    await view.navigate("http://fake/no-navigation-type#x");
-    await view.goBack();
-    print({ url: view.url });
+    await view.navigate("http://fake/page");
+    await view.evaluate("__fake_page_commit('http://fake/own')");
+    await view.evaluate("__fake_stop_loading()");
+    await view.navigate("http://fake/own#x");
+    print({ url: view.url, loading: view.loading });
     view.close();
   `);
-  expect(result).toEqual({ url: "http://fake/no-navigation-type" });
+  expect(result).toEqual({ url: "http://fake/own#x", loading: false });
 });
 
-// An <iframe>'s own same-document navigation arrives on the same session.
-// It is not the view's.
-test.concurrent("an iframe's #fragment change settles nothing", async () => {
+// The same when the load is cut short after the commit: the navigation waits
+// for a load event that does not come, and the stop of the frame ends it.
+test.concurrent("a #fragment navigate() that waits for a load ends when that load is cut short", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    await view.evaluate("__fake_page_commit('http://fake/own')");
+    const started = view.navigate("http://fake/own#x");
+    const first = await Promise.race([
+      started.then(() => "navigate() settled", () => "navigate() rejected"),
+      view.evaluate("'navigate() still pending'"),
+    ]);
+    await view.evaluate("__fake_stop_loading()");
+    print({ first, settled: await outcome(started), url: view.url, loading: view.loading });
+    view.close();
+  `);
+  expect(result).toEqual({
+    first: "navigate() still pending",
+    settled: {},
+    url: "http://fake/own#x",
+    loading: false,
+  });
+});
+
+// The document of a navigate() can be cut short too: it commits, its frame
+// stops, and no load event fires.
+test.concurrent("navigate() to a document whose load is cut short ends when its frame stops", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const urls = [];
+    view.onNavigated = url => urls.push(url);
+    await view.navigate("http://fake/cut-short#x");
+    print({ url: view.url, loading: view.loading, urls });
+    view.close();
+  `);
+  expect(result).toEqual({ url: "http://fake/cut-short#x", loading: false, urls: ["http://fake/cut-short#x"] });
+});
+
+// Chrome can drop the Page.frameNavigated of a document: another navigation
+// of the page ends without a commit while this one moves to a new renderer.
+// The load event still arrives, or only the stop of the frame does. The
+// runtime then asks which document is live, and a document that no commit
+// announced is the navigation's.
+test.concurrent("navigate() resolves when Chrome drops the events of its document", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const urls = [];
+    view.onNavigated = url => urls.push(url);
+    await view.navigate("http://fake/drops-commit#x");
+    const commitDropped = { url: view.url, title: view.title, loading: view.loading };
+    await view.navigate("http://fake/drops-events");
+    const loadDropped = { url: view.url, loading: view.loading };
+    await view.navigate("http://fake/next");
+    print({ commitDropped, loadDropped, next: view.url, urls });
+    view.close();
+  `);
+  expect(result).toEqual({
+    commitDropped: { url: "http://fake/drops-commit#x", title: "fake chrome", loading: false },
+    loadDropped: { url: "http://fake/drops-events", loading: false },
+    next: "http://fake/next",
+    urls: ["http://fake/drops-commit#x", "http://fake/drops-events", "http://fake/next"],
+  });
+});
+
+// A script can open the document again with document.open() and never close
+// it. It then stays "loading" and fires no load event. The stop of the frame
+// behind the commit ends a navigation inside it.
+test.concurrent("a #fragment navigate() in a document that was opened again and not closed resolves", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/reopened");
+    await view.navigate("http://fake/reopened#x");
+    print({ url: view.url, loading: view.loading });
+    view.close();
+  `);
+  expect(result).toEqual({ url: "http://fake/reopened#x", loading: false });
+});
+
+// reload() is armed when it is called, so an answer to Page.reload that comes
+// behind the commit and the load cannot leave it pending.
+test.concurrent("reload() resolves on the load of the document it reloads", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    const urls = [];
+    view.onNavigated = url => urls.push(url);
+    await view.navigate("http://fake/page#top");
+    await view.reload();
+    const reloaded = { url: view.url, loading: view.loading };
+    await view.navigate("http://fake/reload-early#top");
+    await view.reload();
+    print({ reloaded, early: view.url, urls });
+    view.close();
+  `);
+  expect(result).toEqual({
+    reloaded: { url: "http://fake/page#top", loading: false },
+    early: "http://fake/reload-early#top",
+    urls: [
+      "http://fake/page#top",
+      "http://fake/page#top",
+      "http://fake/reload-early#top",
+      "http://fake/reload-early#top",
+    ],
+  });
+});
+
+// A reload that never commits stays pending. The load of a document that the
+// page went to before the reload was answered does not end it.
+test.concurrent("reload() is not settled by the load of a document it did not commit", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/reload-stalls#top");
+    const started = view.reload();
+    await view.evaluate("__fake_load_event()");
+    const first = await Promise.race([
+      started.then(() => "reload() settled", () => "reload() rejected"),
+      view.evaluate("'reload() still pending'"),
+    ]);
+    print({ first, url: view.url });
+    view.close();
+  `);
+  expect(result).toEqual({ first: "reload() still pending", url: "http://fake/reload-stalls#top" });
+});
+
+// Chrome keeps a text directive ("#sec:~:text=hello") in the history entry
+// and drops it from the document's URL, which is what a commit reports.
+// view.url is the document's URL, and a traversal ends on its entry.
+test.concurrent("a text directive is not part of view.url, and goBack() onto its entry settles", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page#intro:~:text=loaded");
+    const loaded = view.url;
+    await view.navigate("http://fake/page#sec:~:text=hello");
+    const sameDocument = view.url;
+    await view.navigate("http://fake/page#:~:text=bare");
+    const bare = view.url;
+    await view.goBack();
+    print({ loaded, sameDocument, bare, afterBack: view.url });
+    view.close();
+  `);
+  expect(result).toEqual({
+    loaded: "http://fake/page#intro",
+    sameDocument: "http://fake/page#sec",
+    bare: "http://fake/page",
+    afterBack: "http://fake/page#sec",
+  });
+});
+
+// Two endings that still never settle, on main too. Each has a row that the
+// scenario ran, and a row marked failing for what should happen.
+const neverSettles = {
+  // The page cancels the navigation (a Navigation API handler that calls
+  // preventDefault()): Chrome answers it and nothing commits.
+  "a same-document navigate() that the page cancels": `
+    const view = newView();
+    await view.navigate("http://fake/cancelled");
+    const started = view.navigate("http://fake/cancelled#x");
+    const first = await Promise.race([
+      started.then(() => "settled", () => "settled"),
+      view.evaluate("'still pending'"),
+    ]);
+    print(first);
+    view.close();
+  `,
+  // The entry is one that an <iframe> made. The traversal moves only the
+  // iframe, and Chrome reports no commit of the main frame for it.
+  "goBack() over a history entry that an iframe made": `
+    const view = newView();
+    await view.navigate("http://fake/page");
+    await view.evaluate("__fake_subframe_entry()");
+    const started = view.goBack();
+    await view.evaluate("1");
+    const first = await Promise.race([
+      started.then(() => "settled", () => "settled"),
+      view.evaluate("'still pending'"),
+    ]);
+    print(first);
+    view.close();
+  `,
+};
+for (const [name, body] of Object.entries(neverSettles)) {
+  let outcome: Promise<unknown> | undefined;
+  const run = () => (outcome ??= runScenario(body));
+  test.concurrent(`${name}: the scenario runs`, async () => {
+    expect(await run()).toBeOneOf(["settled", "still pending"]);
+  });
+  test.concurrent.failing(`${name} settles`, async () => {
+    expect(await run()).toBe("settled");
+  });
+}
+
+// An <iframe>'s own same-document navigation arrives on the same session. It
+// is not the view's: it ends nothing and view.url stays. The main frame's
+// commit then ends the navigation.
+test.concurrent("an iframe's #fragment change settles nothing, and the main frame's does", async () => {
   const result = await runScenario(`
     const view = newView();
     await view.navigate("http://fake/page");
@@ -523,10 +895,17 @@ test.concurrent("an iframe's #fragment change settles nothing", async () => {
       started.then(() => "navigate() settled", () => "navigate() rejected"),
       view.evaluate("'navigate() still pending'"),
     ]);
-    print({ first, loading: view.loading, url: view.url, urls });
+    const afterSubframe = { first, loading: view.loading, url: view.url };
+    await view.evaluate("__fake_hash_change('http://fake/page#never-load')");
+    print({ afterSubframe, settled: await outcome(started), url: view.url, urls });
     view.close();
   `);
-  expect(result).toEqual({ first: "navigate() still pending", loading: true, url: "http://fake/page", urls: [] });
+  expect(result).toEqual({
+    afterSubframe: { first: "navigate() still pending", loading: true, url: "http://fake/page" },
+    settled: {},
+    url: "http://fake/page#never-load",
+    urls: ["http://fake/page#never-load"],
+  });
 });
 
 // The title fetch after a load the view did not ask for can fail (the
@@ -565,6 +944,22 @@ test.concurrent("Page.navigatedWithinDocument still reaches addEventListener()",
     view.close();
   `);
   expect(result).toEqual(["http://fake/page#one", "http://fake/page#spa"]);
+});
+
+// onNavigated runs before the listeners of the event. A view that the callback
+// closes hears no more events, this one included.
+test.concurrent("a view that onNavigated closes does not hear the commit as an event", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/page");
+    const heard = [];
+    view.addEventListener("Page.navigatedWithinDocument", event => heard.push(event.data.url));
+    view.onNavigated = () => view.close();
+    const navigated = await outcome(view.navigate("http://fake/page#one"));
+    print({ navigated, heard });
+    view.close();
+  `);
+  expect(result).toEqual({ navigated: { rejected: "WebView closed" }, heard: [] });
 });
 
 test.concurrent("a reply larger than the read buffer is reassembled", async () => {

@@ -209,7 +209,13 @@ static void delegateDidStartProvisionalNavigation(id self, SEL, id /*webView*/, 
     if (auto* host = objc::NavigationDelegate(self).host()) host->onProvisionalNavigationStarted();
 }
 
-// WKNavigationDelegatePrivate. The navigation argument is the old document's (or nil), so it is not read.
+static void delegateDidCommitNavigation(id self, SEL, id /*webView*/, id /*navigation*/)
+{
+    ObjCRuntime::ARPool pool;
+    if (auto* host = objc::NavigationDelegate(self).host()) host->onNavigationCommitted();
+}
+
+// WKNavigationDelegatePrivate. The navigation is never the one that loadRequest: returned.
 static void delegateDidSameDocumentNavigation(id self, SEL, id /*webView*/, id /*navigation*/, long type)
 {
     ObjCRuntime::ARPool pool;
@@ -544,6 +550,8 @@ bool ObjCRuntime::load()
         reinterpret_cast<IMP>(delegateDidFinishNavigation), "v@:@@");
     addMethod(NavigationDelegate::cls, sel("webView:didStartProvisionalNavigation:"),
         reinterpret_cast<IMP>(delegateDidStartProvisionalNavigation), "v@:@@");
+    addMethod(NavigationDelegate::cls, sel("webView:didCommitNavigation:"),
+        reinterpret_cast<IMP>(delegateDidCommitNavigation), "v@:@@");
     addMethod(NavigationDelegate::cls, sel("webView:didFailNavigation:withError:"),
         reinterpret_cast<IMP>(delegateDidFailNavigation), "v@:@@@");
     addMethod(NavigationDelegate::cls, sel("webView:didFailProvisionalNavigation:withError:"),

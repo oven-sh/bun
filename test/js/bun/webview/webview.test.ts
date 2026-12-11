@@ -329,9 +329,7 @@ it("onNavigated callback fires", async () => {
 });
 
 // A navigation that stays in the same document (a #fragment change) gets no
-// didFinishNavigation:. The host settles it from the same-document delegate
-// instead, once per navigation, and a history traversal within the document
-// reports through the same path.
+// didFinishNavigation:. The host settles it from the same-document delegate.
 it("navigate() to a #fragment of the current page resolves and fires onNavigated once", async () => {
   using server = Bun.serve({
     port: 0,
@@ -359,37 +357,22 @@ it("navigate() to a #fragment of the current page resolves and fires onNavigated
   // before the "#") is a same-document navigation as well.
   await view.navigate(base.slice(0, -1) + "#three");
   expect(urls).toEqual([base + "#one", base + "#one", base + "#two", base + "#one", base + "#three"]);
-
-  // A traversal between two #fragment entries reports through the same path.
-  // goBack() is acknowledged at once on WebKit, so wait for the report.
-  const traversed = Promise.withResolvers<string>();
-  view.onNavigated = (url: string) => traversed.resolve(url);
-  await view.goBack();
-  expect(await traversed.promise).toBe(base + "#one");
-  expect(await view.evaluate("location.hash")).toBe("#one");
+  // The document drops a text directive from its URL, so the URL that commits
+  // is not the one that was asked for.
+  await view.navigate(base + "#:~:text=hi");
+  expect(urls).toHaveLength(6);
 });
 
-it("a pushState() by the page updates view.url and fires onNavigated", async () => {
-  using server = Bun.serve({
-    port: 0,
-    fetch: () => new Response("<title>spa</title><h1>hi</h1>", { headers: { "content-type": "text/html" } }),
-  });
-  const base = `http://127.0.0.1:${server.port}/`;
-  await using view = new Bun.WebView({ width: 200, height: 200 });
-  await view.navigate(base);
-  const urls: string[] = [];
-  view.onNavigated = (url: string) => void urls.push(url);
-  await view.evaluate("history.pushState({}, '', '/app/home'), 0");
-  // The NavEvent is ahead of the next reply on the pipe.
-  await view.evaluate("1");
-  expect({ url: view.url, urls, loading: view.loading }).toEqual({
-    url: base + "app/home",
-    urls: [base + "app/home"],
-    loading: false,
-  });
-});
+// Polls the page until the expression gives the value. False after 2000 round trips.
+async function pageReaches(view: InstanceType<typeof Bun.WebView>, expression: string, value: unknown) {
+  for (let i = 0; i < 2000; i++) if ((await view.evaluate(expression)) === value) return true;
+  return false;
+}
 
-it("a replaceState() while the document loads does not end navigate() or clear loading", async () => {
+// The host ends a #fragment navigate() on a same-document commit only in a
+// document that has finished. In one that still loads, the end of that load
+// ends it, as it always has.
+it("a #fragment navigate() on a document that still loads waits for its load", async () => {
   let releaseImage = () => {};
   const imageHeld = new Promise<void>(resolve => (releaseImage = resolve));
   using server = Bun.serve({
@@ -400,41 +383,33 @@ it("a replaceState() while the document loads does not end navigate() or clear l
         await imageHeld;
         return new Response("GIF89a", { headers: { "content-type": "image/gif" } });
       }
-      return new Response(
-        "<title>spa</title><script>history.replaceState({}, '', '/app/home')</script><img src='/late.gif'>",
-        { headers: { "content-type": "text/html" } },
-      );
+      const body = path === "/slow" ? "<title>slow</title><img src='/late.gif'>" : "<title>first</title>";
+      return new Response(body, { headers: { "content-type": "text/html" } });
     },
   });
   const base = `http://127.0.0.1:${server.port}/`;
   await using view = new Bun.WebView({ width: 200, height: 200 });
-  const seen: [string, boolean][] = [];
-  const replaced = Promise.withResolvers<void>();
-  view.onNavigated = (url: string) => {
-    seen.push([url, view.loading]);
-    if (seen.length === 1) replaced.resolve();
-  };
-  const started = view.navigate(base + "spa");
-  // The page's own commit reports while the held image keeps the navigation
-  // in flight. The load ends it, and the callback runs before the promise resolves.
-  await replaced.promise;
+  await view.navigate(base);
+  // The page starts a load of its own. Its image is held, so the document has
+  // committed and has not finished.
+  await view.evaluate("location.href = '/slow', 0");
+  expect(await pageReaches(view, "location.pathname", "/slow")).toBe(true);
+  const started = view.navigate(base + "slow#x");
+  expect(await pageReaches(view, "location.hash", "#x")).toBe(true);
   const whileHeld = await Promise.race([started.then(() => "navigate() settled"), view.evaluate("1")]);
   expect(whileHeld).toBe(1);
   releaseImage();
   await started;
-  expect({ url: view.url, loading: view.loading, seen }).toEqual({
-    url: base + "app/home",
+  expect({ url: view.url, loading: view.loading, readyState: await view.evaluate("document.readyState") }).toEqual({
+    url: base + "slow#x",
     loading: false,
-    seen: [
-      [base + "app/home", true],
-      [base + "app/home", false],
-    ],
+    readyState: "complete",
   });
 });
 
-// A hash router sets location.hash as its document loads. WebKit reports that
-// the same way as a #fragment navigate() of the view's own. The navigation
-// has a document load of its own, so only that load ends it.
+// location.hash by the document that a navigate() loads is a same-document
+// commit in the document of the navigation's target. The navigation has a
+// document load of its own, so only the end of that load ends it.
 it("a location.hash change by the loading document does not end navigate() early", async () => {
   let releaseImage = () => {};
   const imageHeld = new Promise<void>(resolve => (releaseImage = resolve));
@@ -453,27 +428,147 @@ it("a location.hash change by the loading document does not end navigate() early
   });
   const base = `http://127.0.0.1:${server.port}/`;
   await using view = new Bun.WebView({ width: 200, height: 200 });
-  const routed = Promise.withResolvers<void>();
-  view.onNavigated = (url: string) => {
-    if (url === base + "app#/home") routed.resolve();
-  };
-  const started = view.navigate(base + "app");
+  const seen: [string, boolean][] = [];
+  view.onNavigated = (url: string) => void seen.push([url, view.loading]);
+  const started = view.navigate(base + "app#start");
   // The document has changed its hash and its image is held: navigate() is
   // still pending.
-  await routed.promise;
-  const whileHeld = await Promise.race([
-    started.then(() => "navigate() settled"),
-    view.evaluate("document.readyState"),
-  ]);
-  expect(whileHeld).not.toBe("navigate() settled");
-  expect(view.loading).toBe(true);
+  expect(await pageReaches(view, "location.hash", "#/home")).toBe(true);
+  const whileHeld = await Promise.race([started.then(() => "navigate() settled"), view.evaluate("1")]);
+  expect({ whileHeld, loading: view.loading }).toEqual({ whileHeld: 1, loading: true });
   releaseImage();
   await started;
-  expect({ url: view.url, loading: view.loading, readyState: await view.evaluate("document.readyState") }).toEqual({
+  expect({ url: view.url, loading: view.loading, seen }).toEqual({
     url: base + "app#/home",
     loading: false,
-    readyState: "complete",
+    seen: [[base + "app#/home", false]],
   });
+});
+
+// reload() is acknowledged at once. A #fragment navigate() behind it changes
+// the outgoing document while the reload has not committed. The end of the
+// reload ends it.
+it("a #fragment navigate() behind a reload() that has not committed waits for the reload", async () => {
+  let holdNext = false;
+  let release = () => {};
+  const requested = Promise.withResolvers<void>();
+  using server = Bun.serve({
+    port: 0,
+    async fetch() {
+      if (holdNext) {
+        holdNext = false;
+        requested.resolve();
+        await new Promise<void>(resolve => (release = resolve));
+      }
+      return new Response("<title>page</title><h1>hi</h1>", {
+        headers: { "content-type": "text/html", "cache-control": "no-store" },
+      });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}/`;
+  await using view = new Bun.WebView({ width: 200, height: 200 });
+  await view.navigate(base);
+  holdNext = true;
+  await view.reload();
+  await requested.promise;
+  // One round trip, so the host has seen the start of the reload.
+  await view.evaluate("1");
+  const started = view.navigate(base + "#x");
+  const whileHeld = await Promise.race([started.then(() => "navigate() settled"), view.evaluate("1")]);
+  expect(whileHeld).toBe(1);
+  release();
+  await started;
+  expect(view.url).toBe(await view.evaluate("location.href"));
+});
+
+// goBack() is acknowledged at once, so its same-document commit can reach the
+// host while the navigate() behind it is pending. That commit is in another
+// document than the one the navigate() loads.
+it("a navigate() to another document is not ended by the commit of a traversal before it", async () => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: req =>
+      new Response(`<title>${new URL(req.url).pathname}</title>`, { headers: { "content-type": "text/html" } }),
+  });
+  const base = `http://127.0.0.1:${server.port}/`;
+  await using view = new Bun.WebView({ width: 200, height: 200 });
+  await view.navigate(base);
+  await view.navigate(base + "#one");
+  const back = view.goBack();
+  const started = view.navigate(base + "other#x");
+  await Promise.all([back, started]);
+  expect({ url: view.url, href: await view.evaluate("location.href") }).toEqual({
+    url: base + "other#x",
+    href: base + "other#x",
+  });
+});
+
+// The same with a navigate() that stays in the document. The commit of the
+// traversal is a same-document commit of that document too, and the commit of
+// the navigate() follows it.
+it("a #fragment navigate() is not ended by the commit of a traversal before it", async () => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: () => new Response("<title>page</title><h1>hi</h1>", { headers: { "content-type": "text/html" } }),
+  });
+  const base = `http://127.0.0.1:${server.port}/`;
+  await using view = new Bun.WebView({ width: 200, height: 200 });
+  await view.navigate(base);
+  await view.navigate(base + "#one");
+  const urls: string[] = [];
+  view.onNavigated = (url: string) => void urls.push(url);
+  const back = view.goBack();
+  const started = view.navigate(base + "#two");
+  await Promise.all([back, started]);
+  expect({ url: view.url, urls, href: await view.evaluate("location.href") }).toEqual({
+    url: base + "#two",
+    urls: [base + "#two"],
+    href: base + "#two",
+  });
+});
+
+// The entry that goBack() asks for is in another document here, and it has the
+// URL of the navigate() behind it. WebKit either drops the traversal for the
+// navigate(), or runs it and then loads that URL again. The navigate() ends at
+// that URL both ways.
+it("a #fragment navigate() to the URL of the entry that a traversal asked for resolves", async () => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: () => new Response("<title>page</title><h1>hi</h1>", { headers: { "content-type": "text/html" } }),
+  });
+  const base = `http://127.0.0.1:${server.port}/`;
+  await using view = new Bun.WebView({ width: 200, height: 200 });
+  await view.navigate(base + "#a");
+  await view.navigate(base);
+  const back = view.goBack();
+  const started = view.navigate(base + "#a");
+  await Promise.all([back, started]);
+  expect(view.url).toBe(base + "#a");
+});
+
+// Here the entry is in the same document, so the traversal runs and lands on
+// the URL of the navigate() behind it. WebKit then loads that URL again. The
+// commit of the traversal does not end the navigate(): that load does.
+it("a navigate() to the URL that a traversal before it lands on waits for the load of it", async () => {
+  let documents = 0;
+  using server = Bun.serve({
+    port: 0,
+    fetch: req => {
+      if (new URL(req.url).pathname === "/") documents++;
+      return new Response("<title>page</title><h1>hi</h1>", {
+        headers: { "content-type": "text/html", "cache-control": "no-store" },
+      });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}/`;
+  await using view = new Bun.WebView({ width: 200, height: 200 });
+  await view.navigate(base + "#one");
+  await view.navigate(base + "#two");
+  const before = documents;
+  const back = view.goBack();
+  const started = view.navigate(base + "#one");
+  await Promise.all([back, started]);
+  expect({ url: view.url, loads: documents - before }).toEqual({ url: base + "#one", loads: 1 });
 });
 
 it("console callback receives (type, ...args)", async () => {

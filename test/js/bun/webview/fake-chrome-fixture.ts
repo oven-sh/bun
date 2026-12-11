@@ -63,9 +63,13 @@ let currentSessionId: string | undefined;
 const onNext = new Map<string, string>();
 // How many document.title fetches the runtime has sent: one per navigation.
 let titleFetches = 0;
-let failNextTitleFetch = false;
+let failNextTitleFetch: string | undefined;
 // What document.title answers.
 let documentTitle = "fake chrome";
+// The live document has committed and has not fired its load event.
+let documentLoading = false;
+// The loader of the live document, as Page.getFrameTree reports it.
+let liveLoaderId = "";
 Object.assign(globalThis, {
   __fake_exit(code: number): never {
     process.exit(code);
@@ -83,6 +87,7 @@ Object.assign(globalThis, {
   __fake_replace_state(url: string) {
     if (historyIndex >= 0) history[historyIndex].url = url;
     event("Page.navigatedWithinDocument", { frameId: mainFrameId(), url, navigationType: "historyApi" });
+    if (!documentLoading) event("Page.frameStoppedLoading", { frameId: mainFrameId() });
   },
   // The page follows a #fragment link of its own, or assigns location.hash:
   // a new history entry, and a commit that reports "fragment" the way a
@@ -95,10 +100,14 @@ Object.assign(globalThis, {
   __fake_subframe_hash_change(url: string) {
     commitSameDocument(url, "SUB");
   },
-  // The next document.title fetch fails, the way one does when the document
-  // it was sent to is gone by the time the renderer runs it.
-  __fake_fail_next_title_fetch() {
-    failNextTitleFetch = true;
+  // The next document.title fetch fails. The default message is what Chrome
+  // answers when the document it was sent to is gone by the time the renderer
+  // runs it.
+  __fake_fail_next_title_fetch(message = "Cannot find context with specified id") {
+    failNextTitleFetch = message;
+  },
+  __fake_set_title(title: string) {
+    documentTitle = title;
   },
   // The page navigates itself to a new document (a link, `location.href = ...`):
   // it commits, and only __fake_load_event() finishes it. The new document
@@ -106,20 +115,32 @@ Object.assign(globalThis, {
   __fake_page_commit(url: string) {
     loads++;
     documentTitle = "page's own";
+    documentLoading = true;
+    liveLoaderId = "P" + loads;
     pushEntry(url);
     event("Page.frameNavigated", {
-      frame: { id: mainFrameId(), loaderId: "P" + loads, url, mimeType: "text/html" },
+      frame: { id: "F", loaderId: liveLoaderId, url, mimeType: "text/html" },
       type: "Navigation",
     });
   },
   // The load event of the document that is live, the way one arrives for a
   // document the page itself navigated to. It names no frame and no loader.
   __fake_load_event() {
+    documentLoading = false;
     event("Page.loadEventFired", { timestamp: ++loads });
-  },
-  // The main frame has nothing left to load.
-  __fake_frame_stopped_loading() {
     event("Page.frameStoppedLoading", { frameId: mainFrameId() });
+  },
+  // The load of the live document is cut short (window.stop(), a download):
+  // it is complete, no load event fires, and the main frame reports the stop.
+  __fake_stop_loading() {
+    documentLoading = false;
+    event("Page.frameStoppedLoading", { frameId: mainFrameId() });
+  },
+  // An <iframe> makes a history entry of its own (a #fragment link in it).
+  // A traversal over that entry moves only the iframe.
+  __fake_subframe_entry() {
+    pushEntry(history[historyIndex].url, true);
+    commitSameDocument("http://fake/subframe#in", "SUB");
   },
   // How many document.title fetches the runtime has sent so far.
   __fake_title_fetches() {
@@ -158,6 +179,15 @@ function send(message: unknown) {
   sendBytes(Buffer.from(JSON.stringify(message) + "\0"));
 }
 
+// The way Chrome's JSON encoder writes text: every non-ASCII code unit escaped.
+function sendEscaped(message: unknown) {
+  const json = JSON.stringify(message).replace(
+    /[\u0080-\uffff]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  sendBytes(Buffer.from(json + "\0"));
+}
+
 // Sends the message with BAD_UTF8's first byte overwritten by 0xff, which is
 // never a valid UTF-8 byte.
 function sendWithInvalidUtf8(message: unknown) {
@@ -171,8 +201,10 @@ function event(method: string, params: unknown) {
   send({ method, params, sessionId: currentSessionId });
 }
 
-// The main frame's id is the target's id, as in Chrome. Session "S<n>" is
-// attached to target "T<n>".
+// Page.navigatedWithinDocument and Page.frameStoppedLoading name a frame by
+// id and nothing else. In Chrome the main frame's id is the target's id, and
+// session "S<n>" is attached to target "T<n>". Page.frameNavigated keeps the
+// id "F" that it has always had here: only a subframe's commit has a parentId.
 function mainFrameId() {
   return "T" + currentSessionId?.slice(1);
 }
@@ -184,7 +216,7 @@ let entries = 0;
 // Session history, the way the browser keeps it: Page.navigate appends,
 // Page.getNavigationHistory reports it, Page.navigateToHistoryEntry moves
 // inside it. Two URLs that differ only after the '#' are the same document.
-const history: { id: number; url: string }[] = [];
+const history: { id: number; url: string; subframe?: boolean }[] = [];
 let historyIndex = -1;
 const documentOf = (url: string) => url.split("#")[0];
 const fragmentOf = (url: string) => (url.includes("#") ? url.slice(url.indexOf("#")) : "");
@@ -192,45 +224,84 @@ const fragmentOf = (url: string) => (url.includes("#") ? url.slice(url.indexOf("
 // server that accepts the connection and then says nothing looks. One with
 // "stall-on-return" loads when navigated to, but a history traversal back to
 // it starts and never commits. One with "bfcached" in it comes back whole
-// from the back-forward cache when a history traversal returns to it. One
-// with "intercepted" in it is a page whose Navigation API handles every
-// same-document navigation, so those commit with navigationType "other". One
-// with "cancelled" in it is such a page that calls preventDefault(): the
-// navigation is answered, never commits, and the frame goes idle. One with
-// "restarts" in it is a <frameset> page, where the renderer turns a
+// from the back-forward cache when a history traversal returns to it, and one
+// with "bfcached-loading" in it went into the cache before it had loaded. One
+// with "stops-first" in it is a page whose main frame reports that it stopped
+// loading (an <iframe> it added has finished) after Chrome answered a
+// same-document navigation and before that navigation commits. One with
+// "cancelled" in it is a page whose Navigation API handler calls
+// preventDefault(): a same-document navigation is answered and never commits.
+// One with "restarts" in it is a <frameset> page, where the renderer turns a
 // same-document navigation into a document load. One with "boot-hash" in it
-// sets location.hash as it loads. One with "no-navigation-type" in it is an
-// older Chrome that sends Page.navigatedWithinDocument without the field.
+// sets location.hash as it loads. One with "no-navigation-type" in it is a
+// Chrome older than 129, which sends Page.navigatedWithinDocument without
+// the field. One with "drops-commit" in it is a document whose
+// Page.frameNavigated never reaches the session, the way Chrome loses one
+// when another navigation of the page ends without a commit at that moment.
+// One with "cut-short" in it is a document whose load stops before its load
+// event. One with "drops-events" in it loses its load event as well, and
+// only the stop of the frame arrives. One with "reopened" in it is a document
+// that a script opened again with document.open() and never closed: it stays
+// "loading" for good. One with "reload-early" in it commits and loads a reload
+// before Page.reload is answered, and one with "reload-stalls" never commits it.
 const neverLoads = (url: string) => url.includes("never-load");
 const stallsOnReturn = (url: string) => url.includes("stall-on-return");
 const bfcached = (url: string) => url.includes("bfcached");
-const intercepted = (url: string) => url.includes("intercepted");
+const cachedWhileLoading = (url: string) => url.includes("bfcached-loading");
+const stopsFirst = (url: string) => url.includes("stops-first");
 const cancelled = (url: string) => url.includes("cancelled");
 const restarts = (url: string) => url.includes("restarts");
 const bootHash = (url: string) => url.includes("boot-hash");
 const noNavigationType = (url: string) => url.includes("no-navigation-type");
+const dropsCommit = (url: string) => url.includes("drops-commit") || url.includes("drops-events");
+const dropsLoadEvent = (url: string) => url.includes("drops-events");
+const reopened = (url: string) => url.includes("reopened");
+const cutShort = (url: string) => url.includes("cut-short");
+const reloadEarly = (url: string) => url.includes("reload-early");
+const reloadStalls = (url: string) => url.includes("reload-stalls");
+// Chrome keeps a text directive in the history entry and in the URL a
+// document loads with, and drops it from the document's own URL.
+const withoutTextDirective = (url: string) => url.replace(/#?:~:.*$/, "");
 
-function pushEntry(url: string) {
+function pushEntry(url: string, subframe = false) {
   history.length = historyIndex + 1;
-  history.push({ id: ++entries, url });
+  history.push(subframe ? { id: ++entries, url, subframe } : { id: ++entries, url });
   historyIndex = history.length - 1;
 }
 
 // A document commits: Page.frameNavigated, with the fragment split off into
 // frame.urlFragment. A fresh load ("Navigation") ends with the load event. A
 // page restored from the back-forward cache is whole as it commits, so
-// nothing follows.
+// nothing follows, and Chrome reports the stop of the frame before the
+// commit. A page that went into the cache before it had loaded goes on
+// loading: __fake_load_event() finishes it.
 function commitDocument(url: string, type: "Navigation" | "BackForwardCacheRestore") {
   const fragment = fragmentOf(url);
-  const frame = { id: mainFrameId(), loaderId: "L" + loads, url: documentOf(url), mimeType: "text/html" };
-  event("Page.frameNavigated", { frame: fragment ? { ...frame, urlFragment: fragment } : frame, type });
-  if (type === "BackForwardCacheRestore") return;
+  const restored = type === "BackForwardCacheRestore";
+  if (restored) event("Page.frameStoppedLoading", { frameId: mainFrameId() });
+  liveLoaderId = restored ? "B" + history[historyIndex].id : "L" + loads;
+  const frame = { id: "F", loaderId: liveLoaderId, url: documentOf(url), mimeType: "text/html" };
+  if (!dropsCommit(url)) {
+    event("Page.frameNavigated", { frame: fragment ? { ...frame, urlFragment: fragment } : frame, type });
+  }
+  if (restored) {
+    documentLoading = cachedWhileLoading(url);
+    return;
+  }
+  if (cutShort(url)) return event("Page.frameStoppedLoading", { frameId: mainFrameId() });
   if (subframeNavigation) {
-    const subframe = { id: "SUB", parentId: mainFrameId(), loaderId: "S" + loads, url: "http://fake/subframe" };
+    const subframe = { id: "SUB", parentId: "F", loaderId: "S" + loads, url: "http://fake/subframe" };
     event("Page.frameNavigated", { frame: { ...subframe, mimeType: "text/html" }, type });
   }
-  if (bootHash(url)) commitSameDocument(url + "#booted");
-  event("Page.loadEventFired", { timestamp: loads });
+  if (bootHash(url) && !url.endsWith("#booted")) {
+    // location.hash in a document that still loads replaces the entry's URL.
+    history[historyIndex].url = url + "#booted";
+    documentLoading = true;
+    commitSameDocument(url + "#booted");
+    documentLoading = false;
+  }
+  if (!dropsLoadEvent(url)) event("Page.loadEventFired", { timestamp: loads });
+  event("Page.frameStoppedLoading", { frameId: mainFrameId() });
   // Send one stray event per load, with a missing or unusable sessionId.
   if (malformed === "detach-no-session-id") send({ method: "Target.detachedFromTarget", params: {} });
   if (malformed === "event-bad-utf8") {
@@ -238,13 +309,15 @@ function commitDocument(url: string, type: "Navigation" | "BackForwardCacheResto
   }
 }
 
-// A same-document navigation of the runtime's commits. A #fragment target and
-// a history traversal both report "fragment", or "other" when the page's
-// Navigation API intercepted them. No load event follows.
-function commitSameDocument(url: string, frameId = mainFrameId()) {
-  const navigationType = intercepted(url) ? "other" : "fragment";
-  if (noNavigationType(url)) return event("Page.navigatedWithinDocument", { frameId, url });
-  event("Page.navigatedWithinDocument", { frameId, url, navigationType });
+// A same-document navigation commits, with the document's own URL. No load
+// event follows. navigationType is what Chrome 129 and later add: "fragment"
+// for a #fragment target and for a history traversal.
+function commitSameDocument(target: string, frameId = mainFrameId()) {
+  const url = withoutTextDirective(target);
+  const navigationType = noNavigationType(url) ? {} : { navigationType: "fragment" };
+  event("Page.navigatedWithinDocument", { frameId, url, ...navigationType });
+  // Chrome reports the stop of a frame that is not in the middle of a load.
+  if (!documentLoading) event("Page.frameStoppedLoading", { frameId });
 }
 
 async function handle(command: { id: number; method: string; params?: any; sessionId?: string }) {
@@ -273,18 +346,19 @@ async function handle(command: { id: number; method: string; params?: any; sessi
       return reply({ sessionId: "S" + params.targetId.slice(1) });
     case "Page.navigate": {
       const url: string = params.url;
-      if (navigateError) return reply({ frameId: mainFrameId(), errorText: navigateError });
+      if (navigateError) return reply({ frameId: "F", errorText: navigateError });
       if (malformed === "navigate-bad-utf8") {
-        return sendWithInvalidUtf8({ id, result: { frameId: mainFrameId(), errorText: BAD_UTF8 }, sessionId });
+        return sendWithInvalidUtf8({ id, result: { frameId: "F", errorText: BAD_UTF8 }, sessionId });
       }
       // A #fragment target of the current document keeps that document.
       const current = history[historyIndex]?.url;
       const sameDocument = current !== undefined && documentOf(current) === documentOf(url) && fragmentOf(url) !== "";
       if (!sameDocument) loads++;
       // The reply names a loaderId only for a navigation that loads a document.
-      reply(sameDocument ? { frameId: mainFrameId() } : { frameId: mainFrameId(), loaderId: "L" + loads });
+      reply(sameDocument ? { frameId: "F" } : { frameId: "F", loaderId: "L" + loads });
       if (neverLoads(url)) return;
       if (sameDocument && cancelled(url)) return event("Page.frameStoppedLoading", { frameId: mainFrameId() });
+      if (sameDocument && stopsFirst(url)) event("Page.frameStoppedLoading", { frameId: mainFrameId() });
       pushEntry(url);
       if (sameDocument && restarts(url)) {
         loads++;
@@ -299,12 +373,32 @@ async function handle(command: { id: number; method: string; params?: any; sessi
       if (target === -1) return reply({});
       const url = history[target].url;
       const sameDocument = documentOf(history[historyIndex].url) === documentOf(url);
+      // Between an entry that an <iframe> made and its neighbour only the iframe moves.
+      const subframeOnly = history[Math.max(target, historyIndex)].subframe === true;
       reply({});
       if (neverLoads(url) || stallsOnReturn(url)) return;
       historyIndex = target;
+      if (subframeOnly) return commitSameDocument("http://fake/subframe", "SUB");
       if (sameDocument) return commitSameDocument(url);
       if (bfcached(url)) return commitDocument(url, "BackForwardCacheRestore");
       loads++;
+      return commitDocument(url, "Navigation");
+    }
+    case "Page.getFrameTree": {
+      const url = history[historyIndex]?.url ?? "about:blank";
+      const fragment = fragmentOf(url);
+      const frame = { id: "F", loaderId: liveLoaderId, url: documentOf(url), mimeType: "text/html" };
+      return reply({ frameTree: { frame: fragment ? { ...frame, urlFragment: fragment } : frame } });
+    }
+    case "Page.reload": {
+      const url = history[historyIndex].url;
+      loads++;
+      if (reloadStalls(url)) return reply({});
+      if (reloadEarly(url)) {
+        commitDocument(url, "Navigation");
+        return reply({});
+      }
+      reply({});
       return commitDocument(url, "Navigation");
     }
     case "Page.captureScreenshot":
@@ -313,15 +407,21 @@ async function handle(command: { id: number; method: string; params?: any; sessi
       mouseEvents.push({ type: params.type, x: params.x, y: params.y });
       return reply({});
     case "Runtime.evaluate": {
-      if (params.expression === "document.title") {
+      // The title fetch. Behind a same-document commit it asks for the title
+      // only of a document that has loaded, and gets null from one that has not.
+      const whenLoaded = params.expression === "document.readyState==='complete'?document.title:null";
+      if (whenLoaded || params.expression === "document.title") {
         titleFetches++;
         if (noTitleReply) return;
-        if (failNextTitleFetch) {
-          failNextTitleFetch = false;
-          const error = { code: -32000, message: "Cannot find context with specified id" };
+        if (failNextTitleFetch !== undefined) {
+          const error = { code: -32000, message: failNextTitleFetch };
+          failNextTitleFetch = undefined;
           return send({ id, error, sessionId });
         }
-        return reply({ result: { type: "string", value: documentTitle } });
+        if (whenLoaded && (documentLoading || reopened(history[historyIndex]?.url ?? ""))) {
+          return reply({ result: { type: "object", subtype: "null", value: null } });
+        }
+        return sendEscaped({ id, result: { result: { type: "string", value: documentTitle } }, sessionId });
       }
       // This is the click(selector) actionability check. It needs a DOM, so
       // reply with a fixed [cx, cy] instead of running it.

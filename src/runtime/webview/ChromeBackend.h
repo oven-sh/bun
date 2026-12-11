@@ -63,6 +63,9 @@ uint32_t jsonId(std::span<const char> json);
 // names it's fine (no escapes in CDP method names).
 std::span<const char> jsonString(std::span<const char> field);
 
+// Decodes a JSON string field. Chrome escapes quotes, backslashes and non-ASCII, and a URL can hold each.
+WTF::String jsonStringValue(std::span<const char> field);
+
 // --- Command builder -------------------------------------------------------
 // Per-method fixed templates. The builder holds an inline-capacity
 // StringBuilder; call one of the append*() methods in the right order, then
@@ -223,7 +226,7 @@ private:
 // TargetCreateTarget + TargetAttachToTarget + PageEnable form an internal
 // chain kicked off by the first navigate() on a view. Their responses
 // don't settle a user promise; the last one (PageEnable) sends the actual
-// Page.navigate and the promise resolves on the commit that ends it.
+// Page.navigate and the promise resolves on Page.loadEventFired.
 enum class Method : uint8_t {
     // Internal attach chain — responses chain into the next command.
     TargetCreateTarget,
@@ -232,15 +235,19 @@ enum class Method : uint8_t {
     // User-facing ops — responses settle (or errors reject) a slot.
     PageNavigate,
     PageReload,
-    // Chained from the commit that ends a navigation: Runtime.evaluate("document.title")
+    // Chained from Page.loadEventFired: Runtime.evaluate("document.title")
     // → set m_title, settle Navigate. Makes `await navigate(); view.title`
     // work like WKWebView (which packs title in NavDone).
     PageTitle,
     // The same fetch after a load the view did not ask for: sets m_title, settles nothing.
     PageTitleRefresh,
+    // Behind a same-document commit: null while the document still loads, and then its load ends the navigation.
+    PageTitleWhenLoaded,
+    // Asked when the frame loads or stops and no commit has announced a document.
+    PageGetFrameTree,
     // goBack/goForward chain: getNavigationHistory → navigateToHistoryEntry.
     // The first picks entries[currentIndex + delta].id; the second navigates.
-    // The commit settles, same as navigate/reload.
+    // Page.loadEventFired settles, same as navigate/reload.
     PageGetNavigationHistory,
     PageNavigateToHistoryEntry,
     PageCaptureScreenshot,
@@ -474,8 +481,10 @@ public:
     void onNavigatedWithinDocument(JSWebView*, std::span<const char> params);
     void onLoadEventFired(JSWebView*);
     void onFrameStoppedLoading(JSWebView*, std::span<const char> params);
-    // Fetches document.title into m_title. A PageTitle reply also settles the Navigate slot.
     void sendTitleFetch(JSWebView*, Method);
+    void askWhichDocumentIsLive(JSWebView*);
+    // A title fetch that would settle the Navigate slot becomes one that only sets the title. False if there is none.
+    bool demoteTitleFetch(JSWebView*);
     void rejectAllAndMarkDead(const WTF::String& reason);
     void updateKeepAlive();
     void writeRaw(const char* data, size_t len);

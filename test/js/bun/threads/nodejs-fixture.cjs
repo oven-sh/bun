@@ -247,6 +247,29 @@ const cases = {
     );
   },
 
+  async "writes to a full stdout"() {
+    const queued = { count: 0 };
+    async function write(id) {
+      const thread = Thread.current;
+      const order = [];
+      assert.strictEqual(
+        process.stdout.write(Buffer.alloc(2_000_000, String(id)) + "\n", () => order.push(0)),
+        false,
+      );
+      for (let i = 1; i < 100; i++) process.stdout.write(id + "\n", () => order.push(i));
+      assert.strictEqual(console.write("\n", "\n"), 2);
+      if (Atomics.add(queued, "count", 1) === 2) require("node:fs").writeSync(2, "queued");
+      await new Promise(resolve => process.stdout.write("", resolve));
+      assert.deepStrictEqual(
+        order,
+        Array.from({ length: 100 }, (_, i) => i),
+      );
+      assert.strictEqual(Thread.current, thread);
+    }
+    // The bytes of the main thread are the first, and its event loop does not turn until the rest have been written.
+    await Promise.all([write(0), ...[1, 2].map(id => new Thread(write, id)).map(thread => thread.join())]);
+  },
+
   async "stdout outlives the thread that made it"() {
     new Thread(() => {
       console.write("a");

@@ -199,7 +199,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 **Shared.** Any thread can use these at any time, without a `Lock`:
 
 - `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`.
-- `process.stdout` and `process.stderr`. A write is complete when it returns, and no other thread's output lands inside it.
+- `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue.
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
 - `FileHandle`, and the channels of `node:diagnostics_channel`.
 

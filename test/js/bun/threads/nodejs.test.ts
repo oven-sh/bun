@@ -32,6 +32,32 @@ function testCases(command: () => string[]) {
     });
   });
 
+  // On Windows a write to a pipe is synchronous, also without threads.
+  test.concurrent.skipIf(isWindows).each([
+    ["socket", 'exec "$@"'],
+    ["pipe", '"$@" | cat'],
+  ])("a write to a full %s is queued", async (_, script) => {
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", script, "sh", ...command(), "writes to a full stdout"],
+      env: bunEnv,
+      stderr: "pipe",
+      lazy: true,
+    });
+    const stderr = proc.stderr.getReader();
+    expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
+    const [stdout, rest, exitCode] = await Promise.all([proc.stdout.text(), stderr.read(), proc.exited]);
+    expect(Buffer.from(rest.value ?? []).toString()).toBe("");
+    const lines = stdout.split("\n");
+    for (const id of "012") {
+      const long = Buffer.alloc(2_000_000, id).toString();
+      expect(lines.filter(line => line[0] === id).map(line => (line === long ? "long" : line.slice(0, 20)))).toEqual([
+        "long",
+        ...Array(99).fill(id),
+      ]);
+    }
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent.each(["stdout", "stderr"] as const)("no write to %s is lost or torn", async name => {
     const result = await run([...command(), `writes to ${name}`]);
     expect(result[name === "stdout" ? "stderr" : "stdout"]).toBe("");

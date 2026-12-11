@@ -2488,8 +2488,7 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       rule: "no-else-return",
       // Each comment has to be there, even if another one has the same text.
       kept: "export function f(a) {\n  if (a) {\n    return 1;\n  } else // two\n  {\n    // two or three\n    return 2;\n  }\n}\n",
-      dangerous:
-        "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two or three\n    return 2;\n  \n}\n",
+      dangerous: "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two or three\n    return 2;\n  \n}\n",
     },
   ];
 

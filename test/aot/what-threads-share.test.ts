@@ -355,7 +355,8 @@ describe.concurrent("nothing else is shared", () => {
 
 test.concurrent("a result that gets to untracked code is not shared while its thread fills it", async () => {
   const program = `
-    import path from "node:path";
+    import tracked from "node:path";
+    const path = new CustomEvent("", { detail: tracked }).detail; // either
     function count(name) {
       const counts = new Map(), early = [], inner = [];
       const outer = { inner };
@@ -857,5 +858,338 @@ describe.concurrent("it is found to be shared", () => {
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name])).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("the library on a thread", () => {
+  // The main thread keeps changing what it has handed to the library.
+  const besideMain = (head: string, body: string) => `
+    import { EventEmitter } from "node:events";
+    ${head}
+    const emitter = new EventEmitter();
+    const config = { list: [] };
+    emitter.on("change", it => it.list.push(1));
+    const threads = [0, 1].map(() => new Thread(async () => {
+      const own = [];
+      ${body}
+    }).asyncJoin());
+    emitter.emit("change", config);
+    config.list.push(2);
+    console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);`;
+
+  const programs: Record<string, [head: string, body: string]> = {
+    "timers and ticks": [
+      `import { setTimeout as sleep } from "node:timers/promises";
+      function note(list, done) { done(list.push({})); }`,
+      `await new Promise(done => setTimeout(note, 1, own, done));
+      await new Promise(done => process.nextTick(note, own, done));
+      await new Promise(done => { const timer = setInterval(() => (clearInterval(timer), note(own, done)), 1); });
+      return (await sleep(1, own)).length === 3;`,
+    ],
+    "fetch and Bun.serve": [
+      ``,
+      `using server = Bun.serve({ port: 0, fetch: async request => Response.json([own.push(await request.json())]) });
+      const response = await fetch(server.url, { method: "POST", body: "{}", headers: { a: "b" }, signal: new AbortController().signal });
+      return (await response.json())[0] === own.length && response.headers.has("content-type");`,
+    ],
+    "Bun.file, the console and the process": [
+      `const name = process.argv.slice(2)[0] ?? "main.mjs", path = process.env.PATH;`,
+      `own.push(await Bun.file(name).text(), structuredClone({ own }), import.meta.dirname);
+      process.stdout.write("");
+      if (!own.length) console.log(own);
+      return own[0].includes("Thread") && process.env.PATH?.length === path?.length;`,
+    ],
+    "node:fs and node:path": [
+      `import fs, { readFileSync } from "node:fs";
+      import * as path from "node:path";
+      import { readFile } from "node:fs/promises";
+      const names = fs.readdirSync(".").filter(name => name.endsWith(".mjs")), options = { encoding: "utf8" };`,
+      `for (const name of names) {
+        own.push(readFileSync(path.join(".", name), options), await readFile(name, options), await fs.promises.readFile(name, "utf8"));
+        own.push(await new Promise(done => fs.readFile(path.parse(name).base, "utf8", (error, text) => done(text))));
+        try { require("node:fs").statSync(name + path.sep + "none"); } catch (error) { if (!error.code) return false; }
+      }
+      return own.length === 4 && own.every(text => text.length === fs.statSync("main.mjs").size);`,
+    ],
+    "node:crypto, node:zlib and node:os": [
+      `import { createHash, randomUUID } from "node:crypto";
+      import { gzipSync, gunzipSync } from "node:zlib";
+      import os from "node:os";
+      const cpus = os.cpus(), cores = os.availableParallelism() + cpus.length, id = randomUUID();`,
+      `own.push(createHash("md5").update(gunzipSync(gzipSync(id + os.EOL))).digest("hex"));
+      if (cpus.length && !("value" in Object.getOwnPropertyDescriptor(cpus[0], "model"))) return false;
+      return own[0].length === 32 && cores > 0 && crypto.randomUUID() !== id;`,
+    ],
+    "node:events and node:stream": [
+      `import { Readable, Transform, Writable } from "node:stream";
+      import { pipeline } from "node:stream/promises";
+      class Wrap extends Transform { _transform(item, encoding, done) { done(null, { item }); } }`,
+      `const mine = new EventEmitter().on("item", item => own.push(item));
+      const sink = new Writable({ objectMode: true, write: (item, encoding, done) => done(void mine.emit("item", item)) });
+      await pipeline(Readable.from([1, 2]), new Wrap({ objectMode: true }), sink);
+      return own[1].item === 2;`,
+    ],
+    "node:http": [
+      `import http from "node:http";
+      import { once } from "node:events";`,
+      `const server = http.createServer((request, response) => response.writeHead(200, { connection: "close" }).end(request.url));
+      await once(server.listen(0), "listening");
+      const response = await new Promise(done => http.get({ port: server.address().port, path: "/a" }, done));
+      for await (const chunk of response) own.push(chunk);
+      server.close();
+      return own.join("") === "/a";`,
+    ],
+    "built-ins that have no model": [
+      ``,
+      `own.push(...[1].values().map(n => ({ n })), JSON.parse("{}", (key, value) => value), await { then: done => done({}) });
+      return new Proxy(own, {}).length === 3 && new Intl.NumberFormat("en").format(1) === "1";`,
+    ],
+  };
+  test.each(Object.keys(programs))("shares nothing: %s", async name => {
+    const program = besideMain(...programs[name]);
+    expect(await analyze(program)).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+
+  const withLog = ([head, body]: [string, string]) =>
+    besideMain(
+      `const log = [];
+      const note = () => void log.push(1); // ${/[^"]note\b/.test(" " + head + body) ? "shared" : "either"}
+      ${head}`,
+      `${body}
+      return log.length > 0; // shared`,
+    );
+  const narrow: typeof programs = {
+    "a listener for warnings": [
+      `process.removeAllListeners("warning"); process.on("warning", note);`,
+      `process.emitWarning("w"); await new Promise(done => setImmediate(done));`,
+    ],
+    "a subscriber of a channel": [
+      `import { subscribe } from "node:diagnostics_channel"; import net from "node:net";
+      subscribe("net.client.socket", note);`,
+      `net.connect({ path: "none" }).on("error", () => {});`,
+    ],
+    "a patched export": [`import fs from "node:fs"; fs.readFileSync = note;`, `fs.readFileSync("none");`],
+    "an export that is patched under another name": [
+      `import fs from "node:fs"; import promises from "node:fs/promises"; fs.promises.stat = note;`,
+      `promises.stat("none");`,
+    ],
+    "a patched method": [`EventEmitter.prototype.eventNames = note;`, `new EventEmitter().eventNames();`],
+    "an option of all calls": [
+      `import { inspect } from "node:util"; inspect.defaultOptions.sorted = note;`,
+      `inspect({ a: 1, b: 2 });`,
+    ],
+  };
+  test.each(Object.keys(narrow))("shares only what goes through %s", async name => {
+    expect(await analyze(withLog(narrow[name]))).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+
+  const lose = `const lose = detail => new CustomEvent("", { detail }).detail;`;
+  const wide: typeof programs = {
+    "a module that is patched under a computed name": [
+      `import fs from "node:fs"; ((object, name) => (object[name] = note))(fs, "statSync".trim());`,
+      `fs.statSync("none");`,
+    ],
+    "a module that untracked code is given": [
+      `import fs from "node:fs"; ${lose} lose(fs).statSync = note;`,
+      `fs.statSync("none");`,
+    ],
+    "a module that is found by name": [
+      `import path from "node:path"; process.getBuiltinModule("path".trim()).join = note;`,
+      `path.join();`,
+    ],
+    "a module that is imported later": [
+      `import path from "node:path"; (await import("node:path")).default.join = note;`,
+      `path.join();`,
+    ],
+    "an accessor on a module": [
+      `import path from "node:path"; Object.defineProperty(path, "sep", { get: note });`,
+      `own.push(path.sep);`,
+    ],
+    "an object on a module": [`import path from "node:path"; path.kept = log;`, `path.kept.push(1); // shared`],
+    "the prototype of an instance": [
+      `Object.getPrototypeOf(new EventEmitter()).eventNames = note;`,
+      `new EventEmitter().eventNames();`,
+    ],
+    "a property of a method": [`new EventEmitter().on.kept = log;`, `new EventEmitter().on.kept.push(1); // shared`],
+    "a property that threads give to a method": [
+      ``,
+      `note(); new EventEmitter().on.kept ??= own;
+      own.push(1); // shared`,
+    ],
+    "a method that is added to a built-in": [`Array.prototype.note = note;`, `new EventEmitter().eventNames().note();`],
+    "the prototype of the environment": [
+      `Object.setPrototypeOf(process.env, { kept: log });`,
+      `process.env.kept.push(1); // shared`,
+    ],
+    "the list of arguments": [`process.argv[0] = log;`, `process.argv[0].push(1); // shared`],
+    "a listener on the process as an untracked value": [
+      `${lose} lose(process).on("unhandledRejection", note);`,
+      `Promise.reject(1); await Bun.sleep(1);`,
+    ],
+    "a listener of standard output": [`process.stdout.on("note", note);`, `process.stdout.emit("note");`],
+    "the agent of a request": [
+      `import http from "node:http";
+      const agent = () => http.get({ socketPath: "none" }).on("error", () => {}).agent;
+      agent().on("note", note);`,
+      `agent().emit("note");`,
+    ],
+    "an asynchronous hook": [
+      `import { createHook } from "node:async_hooks"; createHook({ init: note }).enable();`,
+      `process.nextTick(() => {});`,
+    ],
+    "the store that a thread starts with": [
+      `import { AsyncLocalStorage } from "node:async_hooks"; const storage = new AsyncLocalStorage(); storage.enterWith(log);`,
+      `storage.getStore().push(1); // shared`,
+    ],
+    "an emitter that a thread makes for all": [
+      `let common;`,
+      `(common ??= new EventEmitter()).on("note", () =>
+        note(own.push(1))).emit("note"); // shared`,
+    ],
+    "an object of the main thread that a thread emits": [
+      ``,
+      `new EventEmitter().on("note", list =>
+        list.push(1)).emit("note", log); // shared`,
+    ],
+    "an object that a thread emits and then publishes": [
+      ``,
+      `const mine = new EventEmitter().on("note", list =>
+        list.push(1)); // shared
+      log.push(own); mine.emit("note", own);`,
+    ],
+    "what an object of the host hands to every thread": [
+      `const controller = new AbortController(); controller.signal.addEventListener("abort", () => {}); controller.abort(log);`,
+      `controller.signal.reason.push(1); // shared`,
+    ],
+    "the parameters of a URL": [
+      `const url = new URL("http://a/");`,
+      `note(url.searchParams.append("a", "b")); // shared`,
+    ],
+    "a class that a module exports": [
+      `import fs from "node:fs"; fs.Stats.prototype.isFile = note;`,
+      `fs.statSync(".").isFile();`,
+    ],
+    "a global that is patched as an export": [
+      `import { performance as same } from "node:perf_hooks"; same.now = note;`,
+      `performance.now();`,
+    ],
+    "a global function that is changed as an export": [
+      `import timers from "node:timers"; timers.setTimeout.kept = note;`,
+      `setTimeout.kept();`,
+    ],
+    "a module that is patched as an export": [
+      `import util from "node:util"; import types from "node:util/types"; util.types.isDate = note;`,
+      `types.isDate();`,
+    ],
+    "an export that is changed as a global": [
+      `import { webcrypto } from "node:crypto"; crypto.kept = log;`,
+      `webcrypto.kept.push(1); // shared`,
+    ],
+    "the prototype of an export": [
+      `import { webcrypto } from "node:crypto"; Object.getPrototypeOf(webcrypto).randomUUID = note;`,
+      `crypto.randomUUID();`,
+    ],
+    "the value of a module": [`import path from "node:path"; path.valueOf().join = note;`, `path.join();`],
+    "a patch that the library makes": [
+      `import util from "node:util"; class Base { note() { note(); } } util.inherits(EventEmitter, Base);`,
+      `new EventEmitter().note();`,
+    ],
+    "a method that is borrowed for standard output": [
+      `Reflect.apply(EventEmitter.prototype.on, process.stdout, ["note", note]);`,
+      `process.stdout.emit("note");`,
+    ],
+    "a method that is borrowed for an export": [
+      `import { ok } from "node:assert"; EventEmitter.prototype.on.call(ok, "note", note);`,
+      `EventEmitter.prototype.emit.call(ok, "note");`,
+    ],
+    "a function that is an emitter": [
+      `function bus() {} Object.setPrototypeOf(bus, EventEmitter.prototype);`,
+      `note(); bus.on("note", () =>
+        own.push(1)).emit("note"); // shared`,
+    ],
+    "a function that a listener changes": [
+      `function table() {} table.size = 1;`,
+      `note(); new EventEmitter().on("note", it => delete it.size).emit("note", table);
+      own.push(table.size); // shared`,
+    ],
+    "a function that a listener asks for its name": [
+      `function work() {} work.limit = 1;`,
+      `note(); new EventEmitter().on("note", it => it.name).emit("note", work);
+      own.push(work.limit); // shared`,
+    ],
+    "an error that the library throws back": [
+      ``,
+      `note(); const error = new Error();
+      setImmediate(() =>
+        error.count = 1); // shared
+      if (own.length) new EventEmitter().emit("error", error);`,
+    ],
+    "a flag on a prototype": [
+      `setImmediate(() => (EventEmitter.prototype.stop = true));`,
+      `note(); const mine = new EventEmitter();
+      while (!mine.stop); // shared`,
+    ],
+    "a primitive on a method": [
+      `setImmediate(() =>
+        new EventEmitter().on.count); // shared`,
+      `note(); const { on } = new EventEmitter(); on.count = 1; delete on.count;`,
+    ],
+    "what a traced function returns": [
+      `import { tracingChannel } from "node:diagnostics_channel";
+      const state = { done: false }, same = tracingChannel("a").traceSync(() => state);
+      setImmediate(() =>
+        state.done = true); // shared`,
+      `note(); while (!same.done);`,
+    ],
+    "the agent in a copy of a request": [
+      `import http from "node:http";
+      const agent = () => ({ ...http.get({ socketPath: "none" }).on("error", () => {}) }).agent;
+      agent().on("note", note);`,
+      `agent().emit("note");`,
+    ],
+    "the options that a custom inspect function finds": [
+      `import { inspect } from "node:util";
+      Bun.inspect({ [Symbol.for("nodejs.util.inspect.custom")]: (depth, options, it) => void (it.defaultOptions.sorted = note) });`,
+      `inspect({ a: 1, b: 2 });`,
+    ],
+    "another list of arguments": [`process.argv = [log];`, `Bun.argv[0].push(1); // shared`],
+    "the reason that the main thread gives to a promise of another": [
+      `const rejecters = [];
+      process.on("unhandledRejection", reason =>
+        note(reason.list.push(1))); // shared
+      const timer = setInterval(() => {
+        if (!rejecters.length) return;
+        const list = [];
+        rejecters[0]({ list });
+        clearInterval(timer);
+        list.push(2); // shared
+      }, 1);`,
+      `rejecters.push(Promise.withResolvers().reject); while (!log.length) await Bun.sleep(1);`,
+    ],
+  };
+  for (const [way, left, use] of [
+    ["a call", `controller`, `abort()`],
+    ["a generator", `(function* () { controller.abort(); })()`, `next()`],
+    [
+      "a promise",
+      `(it => (Array.fromAsync([it.promise], () => controller.abort()), it))(Promise.withResolvers())`,
+      `resolve()`,
+    ],
+    ["a proxy", `new Proxy({}, { get() { controller.abort(); } })`, `name`],
+  ]) {
+    wide[`a listener that a joined thread has left behind, and ${way}`] = [
+      `const { list, left } = new Thread(() => {
+        const list = [], controller = new AbortController();
+        controller.signal.addEventListener("abort", () =>
+          list.push(1)); // shared
+        return { list, left: ${left} };
+      }).join();
+      left.${use};
+      list.push(2); // shared`,
+      `note();`,
+    ];
+  }
+  test.each(Object.keys(wide))("shares what goes through %s", async name => {
+    expect(await analyze(withLog(wide[name]))).toMatchObject({ missed: [], run: passed });
   });
 });

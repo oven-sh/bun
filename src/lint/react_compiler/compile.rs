@@ -8,8 +8,8 @@ use bun_core::strings;
 use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
-    CompilerDiagnostic, CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic,
-    CompilerSuggestion, ErrorCategory, SourceLocation,
+    CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic, CompilerSuggestion,
+    ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
 use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
@@ -51,6 +51,8 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         tagged_templates_are_always_called: is_oxlint,
         react_is_known_by_its_module: false,
         dependencies_are_sorted_by_bytes: is_oxlint,
+        date_without_arguments_is_impure: is_oxlint,
+        impure_if_no_args_is_for_render_only: is_oxlint,
         validate_no_set_state_in_render: true,
         validate_no_set_state_in_effects: true,
         validate_no_jsx_in_try_statements: true,
@@ -299,25 +301,11 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
     all.into_iter().flatten().filter_map(converted).collect()
 }
 
-/// The description, with `Date.now` changed back to `Date` where the source has `new Date()`.
-fn description_of(converted: &Converted, it: &CompilerDiagnostic) -> Option<String> {
-    let description = it.description.as_deref()?;
-    let primary_span = span_of(converted, it.primary_location().copied());
-    match description.strip_prefix("`Date.now`") {
-        Some(rest)
-            if primary_span.is_some_and(|it| converted.clock_reads.binary_search(&it).is_ok()) =>
-        {
-            Some(format!("`Date`{rest}"))
-        }
-        _ => Some(description.to_owned()),
-    }
-}
-
 fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<Item = Finding> {
     error.details.into_iter().map(move |it| match it {
         CompilerErrorOrDiagnostic::Diagnostic(it) => Finding {
             category: it.category,
-            description: description_of(converted, &it),
+            description: it.description,
             reason: it.reason,
             details: (it.details.into_iter())
                 .map(|detail| match detail {

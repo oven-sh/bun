@@ -88,6 +88,124 @@ const unlisted: Files = {
 };
 const missingIn = (text: string) => Array.from(text.matchAll(/Missing dependency `([^`]+)`/g), it => it[1]);
 
+/** `new Date()` and `Date()` in functions. oxlint 1.87.0 reports each of them. */
+const clock: Files = {
+  // https://github.com/oven-sh/bun/issues/50194: `pickNow` runs on a click. The compiler takes it to run during
+  // render, because it captures `day` before the declaration.
+  "handler.tsx": `import { useState } from "react";
+
+export function Today({ onPick, timed }: { onPick: (iso: string) => void; timed: boolean }) {
+  const pickNow = () => {
+    if (!timed) {
+      onPick(day);
+      return;
+    }
+    onPick(new Date().toISOString());
+  };
+  const [day] = useState("2026-12-07");
+  return <button onClick={pickNow}>Today</button>;
+}
+`,
+  "callbacks.jsx": `import { useCallback, useMemo } from "react";
+
+export function Submit({ form, create }) {
+  const onSubmit = async data => {
+    await create({ ...data, createdAt: new Date(), text: Date() });
+  };
+  return <form onSubmit={form.handleSubmit(onSubmit)} />;
+}
+
+export function Mapped({ items }) {
+  const all = items.map(() => new Date());
+  return <div>{all.length}</div>;
+}
+
+export function Called() {
+  const make = () => new Date();
+  const now = make();
+  return <div>{now.getTime()}</div>;
+}
+
+export function Callback({ save }) {
+  const onClick = useCallback(() => save(new Date()), [save]);
+  return <button onClick={onClick} />;
+}
+
+export function MappedInMemo({ items }) {
+  const all = useMemo(() => items.map(() => new Date()), [items]);
+  return <div>{all.length}</div>;
+}
+`,
+  // The compiler inlines none of these into the component.
+  "iife.jsx": `export function Conditional({ a }) {
+  const now = a ? (() => new Date())() : null;
+  return <div>{now?.getTime()}</div>;
+}
+
+export function Async() {
+  const now = (async () => new Date())();
+  return <div>{String(now)}</div>;
+}
+
+export function WithParameter({ a }) {
+  const now = (x => new Date())(a);
+  return <div>{now.getTime()}</div>;
+}
+`,
+  // A function with an impure call in it can be written to. Without one it's frozen when it's passed to JSX.
+  "written.jsx": `export function Written() {
+  const stamp = () => new Date();
+  stamp.label = "x";
+  return <button onClick={stamp}>a</button>;
+}
+`,
+  "render.jsx": `import React, { useMemo, useState } from "react";
+
+export function Body() {
+  const now = new Date();
+  const text = Date();
+  return <div>{now.getTime()}{text}{new Date().getFullYear()}</div>;
+}
+
+export function useNow() {
+  const [offset] = useState(0);
+  return new Date().getTime() + offset;
+}
+
+export function Memo() {
+  const now = useMemo(() => new Date(), []);
+  const text = React.useMemo(() => {
+    return Date();
+  }, []);
+  return <div>{now.getTime()}{text}</div>;
+}
+
+export function Iife() {
+  const now = (() => new Date())();
+  return <div>{now.getTime()}</div>;
+}
+
+export function State() {
+  const [now] = useState(new Date());
+  return <div>{now.getTime()}</div>;
+}
+`,
+  // The compiler doesn't inline the second callback into the hook.
+  "memo-not-inlined.ts": `import { useMemo } from "react";
+
+export function useSeed(items: number[], range?: { start?: Date }) {
+  const count = useMemo(() => items.length, [items]);
+  const seed = useMemo(() => range?.start ?? new Date(), [range?.start]);
+  return { count, seed };
+}
+`,
+  "now.jsx": `export function Component({ debounce, save }) {
+  const onClick = debounce(() => save(Date.now()));
+  return <button onClick={onClick} />;
+}
+`,
+};
+
 describe.concurrent(`bun lint: the React Compiler rules match oxlint ${expected.oxlint}`, () => {
   test(
     "on oxlint's own test cases",
@@ -178,6 +296,7 @@ describe.concurrent(`bun lint: the React Compiler rules match oxlint ${expected.
       "arguments.jsx",
       "captured-target.jsx",
       "catch.jsx",
+      "clock-names.jsx",
       "clock.jsx",
       "computed-string.jsx",
       "default.jsx",
@@ -412,6 +531,50 @@ ${chain}
   });
 });
 
+// The one place where the rules leave oxlint 1.87.0, whose reports are in expected.json. It reports `new Date()` and
+// `Date()` in each function that the compiler takes to run during render, as it does `Date.now()`. oxlint 1.94.0 and
+// later report them in the component or hook only, and oxlint 1.97.0 also in a `useMemo` callback that isn't inlined.
+// What's expected here is the output of oxlint 1.97.0.
+describe.concurrent("bun lint: `new Date()` and `Date()` are reported where they run during render", () => {
+  test("react/purity reports them in a component, a hook and a useMemo callback, and in no other function", async () => {
+    const { diagnostics, exit } = await report({ ".oxlintrc.json": rc(["react/purity"]), ...clock });
+    type Impure = { help: string; labels: { span: { line: number; column: number } }[] };
+    const found = Object.entries(diagnostics).map(([path, inFile]) => [
+      path,
+      (inFile as Impure[])
+        .map(({ help, labels: [{ span }] }) => [span.line, span.column, help.slice(0, help.indexOf(" is "))])
+        .sort(([a, b], [c, d]) => Number(a) - Number(c) || Number(b) - Number(d)),
+    ]);
+    expect(Object.fromEntries(found)).toEqual({
+      "memo-not-inlined.ts": [[5, 46, "`Date`"]],
+      // `Date.now()` is reported in a function that the compiler takes to run during render.
+      "now.jsx": [[2, 39, "`Date.now`"]],
+      "render.jsx": [
+        [4, 15, "`Date`"],
+        [5, 16, "`Date`"],
+        [6, 37, "`Date`"],
+        [11, 10, "`Date`"],
+        [15, 29, "`Date`"],
+        [17, 12, "`Date`"],
+        [23, 22, "`Date`"],
+        [28, 26, "`Date`"],
+      ],
+    });
+    expect(exit).toBe(1);
+  });
+
+  test("react/immutability reports a write to a function that has one of them", async () => {
+    const { diagnostics, exit } = await report({ ".oxlintrc.json": rc(), ...clock });
+    const others = Object.entries(diagnostics).flatMap(([path, found]) =>
+      locationsOf(found)
+        .filter(([code]) => code !== "react(purity)")
+        .map(it => [path, ...it]),
+    );
+    expect(others).toEqual([["written.jsx", "react(immutability)", 3, 3]]);
+    expect(exit).toBe(1);
+  });
+});
+
 describe.concurrent("bun lint: how a diagnostic's labels, help and note are printed", () => {
   const files = { ".oxlintrc.json": rc(["react/set-state-in-effect"]), "a.jsx": twoLabels };
 
@@ -486,6 +649,22 @@ describe.concurrent(
       },
       slow,
     );
+
+    // eslint-plugin-react-hooks 7.1.1 knows `Date` as an object with `now`. What the oxlint rules know of it must not
+    // reach these.
+    test("react-hooks/purity reports no call of Date but Date.now()", async () => {
+      const { "clock-names.jsx": names, "clock-arguments.jsx": args } = small.fork;
+      const { files, exitCode } = await messages({ ...clock, "clock-names.jsx": names, "clock-arguments.jsx": args });
+      const found = Object.entries(files).flatMap(([name, { messages }]) =>
+        messages.filter(it => it.ruleId === "react-hooks/purity").map(it => [name, it.line, it.column]),
+      );
+      // The first is the `Math.random()` in the function that `new Date(random)` is given.
+      expect(found).toEqual([
+        ["clock-arguments.jsx", 4, 24],
+        ["now.jsx", 2, 39],
+      ]);
+      expect(exitCode).toBe(1);
+    });
 
     // Matches the plugin. The report is located at the first missing dependency.
     test("missing dependencies are sorted with localeCompare", async () => {

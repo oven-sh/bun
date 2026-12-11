@@ -207,6 +207,25 @@ pub fn lookup_base_global(name: &str) -> Option<&'static Global> {
         .map(|&i| &BASE.globals[i])
 }
 
+/// Whether the type is that of the global `Date`, which `globalThis.Date` also has.
+pub fn is_date_object(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Object {
+            shape_id: Some(DATE_ID)
+        }
+    )
+}
+
+/// The type that stands for `Date` with `EnvironmentConfig::date_without_arguments_is_impure`.
+pub fn date_function() -> Type {
+    Type::Function {
+        shape_id: Some(BUILT_IN_DATE_FUNCTION_ID),
+        return_type: Box::new(Type::Poly),
+        is_constructor: false,
+    }
+}
+
 // =============================================================================
 // installTypeConfig — converts TypeConfig to internal Type
 // =============================================================================
@@ -2256,7 +2275,22 @@ fn build_typed_globals(
         None,
         false,
     );
-    let date_global = add_object(shapes, Some("Date"), vec![("now", date_now)]);
+    add_function(
+        shapes,
+        vec![("now", date_now.clone())],
+        FunctionSignatureBuilder {
+            rest_param: Some(Effect::Read),
+            return_type: Type::Poly,
+            return_value_kind: ValueKind::Mutable,
+            impure: true,
+            impure_if_no_args: true,
+            canonical_name: Some("Date"),
+            ..Default::default()
+        },
+        Some(BUILT_IN_DATE_FUNCTION_ID),
+        false,
+    );
+    let date_global = add_object(shapes, Some(DATE_ID), vec![("now", date_now)]);
     typed_globals.push(("Date", date_global.clone()));
     globals.insert("Date", date_global);
 

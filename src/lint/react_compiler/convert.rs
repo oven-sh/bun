@@ -21,9 +21,9 @@ use bun_ast::{
 };
 use bun_lint::ast::walk::{Visitor, walk_node};
 use bun_lint::ast::{
-    BinOp, Call, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, Jsx, Key,
-    KeyKind, List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
-    StmtKind, Template, UnOp, VarDecl, VarKind,
+    BinOp, Chain, Class, Expr, ExprKind, File, FnBody, FnKind, Func, Ident, Jsx, Key, KeyKind,
+    List, Member, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt, StmtKind,
+    Template, UnOp, VarDecl, VarKind,
 };
 use bun_lint::semantic::{Declaration, Symbol};
 use bun_lint::span::Span;
@@ -66,8 +66,6 @@ pub(crate) struct Converted<'a> {
     /// [`Host::parentheses`](bun_react_compiler::Host::parentheses)
     pub(crate) parentheses: Vec<(Loc, Loc)>,
     pub(crate) wrapped_defaults: Vec<WrappedDefault>,
-    /// Each `new Date()` and `Date()`, which the tree has as `Date.now()`. In source order.
-    pub(crate) clock_reads: Vec<Span>,
 }
 
 /// A default value wrapped in parentheses or a cast. oxc's lowering names it after the outermost wrapper.
@@ -172,7 +170,6 @@ pub(crate) struct Converter<'a, 'x> {
     defaults: Vec<(Loc, Loc)>,
     parentheses: Vec<(Loc, Loc)>,
     wrapped_defaults: Vec<WrappedDefault>,
-    clock_reads: Vec<Span>,
     stack: bun_core::StackCheck,
 }
 
@@ -202,7 +199,6 @@ pub(crate) fn convert<'a>(
         defaults: Vec::new(),
         parentheses: Vec::new(),
         wrapped_defaults: Vec::new(),
-        clock_reads: Vec::new(),
         stack,
     };
     converter.create_element = converter.new_symbol(b"createElement", SymbolKind::Unbound, true);
@@ -235,7 +231,6 @@ pub(crate) fn convert<'a>(
         import_bindings: converter.import_bindings,
         fragment: converter.fragment,
         recorded: converter.recorded,
-        clock_reads: converter.clock_reads,
     })
 }
 
@@ -984,25 +979,6 @@ impl<'a> Converter<'a, '_> {
                 },
                 loc,
             ),
-            ExprKind::Call(call) | ExprKind::New(call)
-                if self.flavor == Flavor::Oxlint && is_clock_read(call) =>
-            {
-                self.clock_reads.push(span);
-                let target = self.expr(call.callee())?;
-                let now = E::Dot {
-                    target,
-                    name: StoreStr::new(b"now"),
-                    name_loc: target.loc,
-                    ..E::Dot::default()
-                };
-                JsExpr::init(
-                    E::Call {
-                        target: JsExpr::init(now, target.loc),
-                        ..E::Call::default()
-                    },
-                    loc,
-                )
-            }
             ExprKind::Call(call) => {
                 let target = self.expr(call.callee())?;
                 JsExpr::init(
@@ -1607,16 +1583,6 @@ fn is_captured_pattern<'a>(pat: Pat<'a>, stmt: Stmt<'a>) -> bool {
             .any(|it| it.node().enclosing_function().map(Func::span) != enclosing_fn_span);
     });
     is_captured
-}
-
-/// `new Date()` or `Date()`. oxlint's compiler treats it as impure like `Date.now()`, which is the
-/// only one Bun's knows.
-fn is_clock_read(call: Call<'_>) -> bool {
-    let callee = call.callee();
-    call.args().is_empty()
-        && call.chain() == Chain::No
-        && callee.is_ident("Date")
-        && callee.symbol().is_none()
 }
 
 fn unary_op(op: UnOp) -> OpCode {

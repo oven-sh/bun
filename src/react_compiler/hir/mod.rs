@@ -211,6 +211,9 @@ pub struct HirFunction {
     pub instructions: HirVec<Instruction>,
     pub generator: bool,
     pub is_async: bool,
+    /// The callback of a `useMemo`, which React calls during render. Only set with
+    /// `EnvironmentConfig::impure_if_no_args_is_for_render_only`.
+    pub is_memo_callback: bool,
     pub directives: HirVec<StoreStr>,
     pub aliasing_effects: Option<HirVec<AliasingEffect>>,
 }

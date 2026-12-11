@@ -333,6 +333,7 @@ pub(super) fn lower_inner<'h>(
             instructions,
             generator,
             is_async,
+            is_memo_callback: false,
             directives,
             aliasing_effects: None,
         },

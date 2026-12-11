@@ -49,6 +49,10 @@ pub const BUILT_IN_SET_OPTIMISTIC_ID: &str = "BuiltInSetOptimistic";
 pub const BUILT_IN_START_TRANSITION_ID: &str = "BuiltInStartTransition";
 pub const BUILT_IN_USE_EFFECT_EVENT_ID: &str = "BuiltInUseEffectEvent";
 pub const BUILT_IN_EFFECT_EVENT_ID: &str = "BuiltInEffectEventFunction";
+/// `Date` as a function. No global has it: see `globals::date_function`.
+pub const BUILT_IN_DATE_FUNCTION_ID: &str = "BuiltInDateFunction";
+/// `Date` as an object with `now`.
+pub const DATE_ID: &str = "Date";
 pub const REANIMATED_SHARED_VALUE_ID: &str = "ReanimatedSharedValueId";
 
 // =============================================================================
@@ -110,6 +114,9 @@ pub struct FunctionSignature {
     pub no_alias: bool,
     pub mutable_only_if_operands_are_mutable: bool,
     pub impure: bool,
+    /// When true, `impure` only applies if the call/construct has no arguments.
+    /// Example: `new Date()` reads the clock and is impure, `new Date(timestamp)` is not.
+    pub impure_if_no_args: bool,
     pub known_incompatible: Option<&'static str>,
     pub canonical_name: Option<&'static str>,
     /// Aliasing signature in config form. Full parsing into AliasingSignature
@@ -242,6 +249,7 @@ pub fn add_function(
             no_alias: sig.no_alias,
             mutable_only_if_operands_are_mutable: sig.mutable_only_if_operands_are_mutable,
             impure: sig.impure,
+            impure_if_no_args: sig.impure_if_no_args,
             known_incompatible: sig.known_incompatible,
             canonical_name: sig.canonical_name,
             aliasing: sig.aliasing,
@@ -280,6 +288,7 @@ pub fn add_hook(
             no_alias: sig.no_alias,
             mutable_only_if_operands_are_mutable: false,
             impure: false,
+            impure_if_no_args: false,
             known_incompatible: sig.known_incompatible,
             canonical_name: None,
             aliasing: sig.aliasing,
@@ -339,6 +348,7 @@ pub struct FunctionSignatureBuilder {
     pub no_alias: bool,
     pub mutable_only_if_operands_are_mutable: bool,
     pub impure: bool,
+    pub impure_if_no_args: bool,
     pub known_incompatible: Option<&'static str>,
     pub canonical_name: Option<&'static str>,
     pub aliasing: Option<AliasingSignatureConfig>,
@@ -358,6 +368,7 @@ impl Default for FunctionSignatureBuilder {
             no_alias: false,
             mutable_only_if_operands_are_mutable: false,
             impure: false,
+            impure_if_no_args: false,
             known_incompatible: None,
             canonical_name: None,
             aliasing: None,

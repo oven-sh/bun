@@ -597,6 +597,53 @@ test("counts", () => {
   return <div>{now.getTime()}{text}{then.getTime()}</div>;
 }
 `,
+    // `Date` by another name is the same function.
+    "clock-names.jsx": `function Alias() {
+  const D = Date;
+  const now = new D();
+  return <div>{now.getTime()}</div>;
+}
+
+function OptionalCall() {
+  const text = Date?.();
+  return <div>{text}</div>;
+}
+
+function Comma() {
+  const text = (0, Date)();
+  return <div>{text}</div>;
+}
+
+function OfGlobalThis() {
+  const now = new globalThis.Date();
+  const text = global.Date();
+  return <div>{now.getTime()}{text}</div>;
+}
+
+function Shadowed({ Date }) {
+  const now = new Date();
+  return <div>{now.getTime()}</div>;
+}
+`,
+    // `Date` reads its arguments. It doesn't call a function that it's given, and doesn't write to an array.
+    "clock-arguments.jsx": `import { useMemo } from "react";
+
+function Given({ stamp }) {
+  const random = () => Math.random();
+  const a = new Date(0);
+  const b = Date(stamp);
+  const c = new Date(random);
+  return <div>{a.getTime()}{b}{c.getTime()}</div>;
+}
+
+function Read({ a }) {
+  const x = [a];
+  const d = new Date(x);
+  const m = useMemo(() => x.length, [x]);
+  d.y = 1;
+  return <div>{m}{d.y}</div>;
+}
+`,
     "arguments.jsx": `function Component() {
   return <div>{arguments.length}</div>;
 }

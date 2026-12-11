@@ -2811,6 +2811,18 @@ impl<'h> Resolver<'h> {
             resolve_package_directory_only: true,
             ..self.look(ResolutionMode::Require, true, &outcome)
         };
+        // A name that is a path names the directory itself, which is never searched for in `node_modules`.
+        if is_relative(module_name) {
+            let package_directory = join(containing_directory, module_name);
+            if !self.is_dir(&package_directory) {
+                return None;
+            }
+            let real = self.get_original_and_resolved_file_name(&package_directory, look);
+            return Some(match real {
+                Some(real) => (Some(package_directory), real),
+                None => (None, package_directory),
+            });
+        }
         let path = (self.node_modules(module_name, containing_directory, look)).file()?;
         // `createResolvedModuleHandlingSymlink`
         let follows_links = !self.options.preserve_symlinks
@@ -4927,8 +4939,9 @@ pub fn resolve_config(
     resolver.resolve_with(module_name, containing_file, look)
 }
 
-/// `ResolvePackageDirectory` under `moduleResolution: bundler`: returns the real directory of the package `name`, found
-/// in a `node_modules` above `containing_file`. Whatever the lookup caches stays in `session`.
+/// `ResolvePackageDirectory` under `moduleResolution: bundler`: returns the real directory of the package `name`. A
+/// `name` that is a path is relative to the directory of `containing_file`, and any other is found in a `node_modules`
+/// above it. Whatever the lookup caches stays in `session`.
 pub(crate) fn resolve_package_directory(
     host: &dyn Host,
     session: &Session,

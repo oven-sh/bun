@@ -3174,7 +3174,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if let TypeData::Tuple { flags, .. } = self.data(t) {
             let elems = self.type_arguments(t);
-            return self.tuple(elems, flags, false);
+            return self.normalized_tuple(elems, flags, false);
         }
         self.normalized_tuple(&[t], &[ElemFlags::VARIADIC], false)
     }

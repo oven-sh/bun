@@ -5581,27 +5581,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.array_as(element, readonly, FirstRequest::NONE)
     }
 
-    /// `createNormalizedTupleType`, starting with its first step: `[A, ...(X | Y)]` is `[A, ...X] | [A, ...Y]`.
-    fn distributed_tuple(
-        &mut self,
-        elems: &[TypeId],
-        flags: &[ElemFlags],
-        readonly: bool,
-    ) -> TypeId {
-        let Some(i) = (0..elems.len())
-            .find(|&i| flags[i].contains(ElemFlags::VARIADIC) && self.is_union(elems[i]))
-        else {
-            return self.normalized_tuple(elems, flags, readonly);
-        };
-        let mut variant_elems = elems.to_vec();
-        let mut all = Vec::new();
-        for &part in self.parts(elems[i]) {
-            variant_elems[i] = part;
-            all.push(self.distributed_tuple(&variant_elems, flags, readonly));
-        }
-        self.union(&all)
-    }
-
     /// The union of the element types of the tuple.
     pub fn tuple_element_union(&mut self, elems: &[TypeId], flags: &[ElemFlags]) -> TypeId {
         let arity = elems.len().min(flags.len());
@@ -8574,7 +8553,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     new_elems.push(new_elem);
                 }
-                Some(self.distributed_tuple(&new_elems, flags, *readonly))
+                Some(self.normalized_tuple(&new_elems, flags, *readonly))
             }
             _ => Some(t),
         }

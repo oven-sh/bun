@@ -16096,6 +16096,83 @@ export function f5<T extends readonly unknown[]>(fn: (first: boolean, ...rest: [
       expect(exitCode).toBe(1);
     });
 
+    // The constraint of `[...A, ...B]` has the constraints of `A` and `B` in their place. TypeScript builds it as any
+    // other tuple: a union in a spread is distributed, unless that makes 100,000 tuples or more.
+    test("reports TS2590 for the constraint of a tuple whose spread type parameters have too many combinations", async () => {
+      using dir = project({
+        "a.ts": `type V = [0] | [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9];
+export function f<A extends V, B extends V, C extends V, D extends V, E extends V>(x: [...A, ...B, ...C, ...D, ...E]) {
+  const first: [number, number, number, number, number] = x;
+  const second: [number, number, number, number, number] = x;
+  return [first, second];
+}
+export function g<A extends V, B extends V>(x: [...A, ...B]) {
+  const two: [number, number] = x;
+  return two;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,9): error TS2322: Type '[...A, ...B, ...C, ...D, ...E]' is not assignable to type '[number, number, number, number, number]'.
+          Type '(0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9)[]' is not assignable to type '[number, number, number, number, number]'.
+            Target requires 5 element(s) but source may have fewer.
+        a.ts(3,9): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(4,9): error TS2322: Type '[...A, ...B, ...C, ...D, ...E]' is not assignable to type '[number, number, number, number, number]'.
+          Type '(0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9)[]' is not assignable to type '[number, number, number, number, number]'.
+            Target requires 5 element(s) but source may have fewer."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // A union that is too complex to distribute stays a spread element if one of its members is generic. The constraint
+    // of the tuple, the rest of a rest parameter and the mutable copy for a spread argument are tuples built from its
+    // elements. TypeScript stores only the constraint, so the other two report TS2590 at every use.
+    test("reports TS2590 wherever a tuple is built from one that keeps a spread union too complex to distribute", async () => {
+      using dir = project({
+        "a.ts": `type U<T extends unknown[]> = T | [1] | [2] | [3] | [4] | [5] | [6] | [7] | [8] | [9];
+type Five<T extends unknown[]> = [...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>];
+type ReadonlyFive<T extends unknown[]> = readonly [...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>];
+declare function take<A extends unknown[]>(...args: A): A;
+export function f<T extends unknown[]>(x: Five<T>, y: ReadonlyFive<T> | readonly [1]) {
+  const first: [number, number, number, number, number] = x;
+  const second: [number, number, number, number, number] = x;
+  function rest(...args: [0, ...Five<T>]) {}
+  rest(0);
+  rest(0);
+  const third: string = take(...y);
+  const fourth: string = take(...y);
+  return [first, second, third, fourth];
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(2,34): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(3,51): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(5,43): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(5,55): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(6,9): error TS2322: Type '[...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]' is not assignable to type '[number, number, number, number, number]'.
+          Variadic element at position 0 in source does not match element at position 0 in target.
+        a.ts(6,9): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(7,9): error TS2322: Type '[...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]' is not assignable to type '[number, number, number, number, number]'.
+          Variadic element at position 0 in source does not match element at position 0 in target.
+        a.ts(9,3): error TS2345: Argument of type '[]' is not assignable to parameter of type '[...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]'.
+          Source has 0 element(s) but target requires 5.
+        a.ts(9,3): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(10,3): error TS2345: Argument of type '[]' is not assignable to parameter of type '[...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]'.
+          Source has 0 element(s) but target requires 5.
+        a.ts(10,3): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(11,9): error TS2322: Type '[1] | [...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]' is not assignable to type 'string'.
+          Type '[1]' is not assignable to type 'string'.
+        a.ts(11,25): error TS2590: Expression produces a union type that is too complex to represent.
+        a.ts(12,9): error TS2322: Type '[1] | [...U<T>, ...U<T>, ...U<T>, ...U<T>, ...U<T>]' is not assignable to type 'string'.
+          Type '[1]' is not assignable to type 'string'.
+        a.ts(12,26): error TS2590: Expression produces a union type that is too complex to represent."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports an error about a function, class or `satisfies` expression operand at tsc's position", async () => {
       using dir = project({
         "a.ts": `declare let n: number;

@@ -2018,6 +2018,17 @@ describe("finished() on a stream that is `closed` while its end waits in the buf
     expect(await withoutAnEvent(settled(errored))).toBe("ERR_STREAM_PUSH_AFTER_EOF");
   });
 
+  it("doesn't wait after 'aborted' for an end that has nothing in front of it", async () => {
+    for (const Type of [Readable, Duplex]) {
+      const stream = ofProtocol(Type);
+      const result = settled(stream, { writable: false });
+      stream.push(null);
+      stream.aborted = true;
+      stream.emit("aborted");
+      expect(await withoutAnEvent(result)).toBe("no error");
+    }
+  });
+
   it("takes its 'aborted' listener off", () => {
     const stream = ofProtocol();
     const cleanup = finished(stream, () => {});

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 37d0da3f48bfd3b1ebb228139ace667f7767b8e0228c61acd4db8149d957d27c.
+// Written against that file with the SHA-256 eccb1b9b2d9fe11242e4bfaeb2317e7e253fef14be75134055190725510e9e9b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -438,7 +438,13 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   let onaborted = onclose;
   if (!willEmitClose && typeof stream.aborted === "boolean") {
     onaborted = () => {
-      if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) onclose();
+      // An end with nothing in front of it waits for no reader. `readableFinished` is as old as this call, or as 'end'.
+      if (
+        !isEndPending(stream, rState, readable, readableFinished, writable, writableFinished) ||
+        isReadableFinished(stream, false)
+      ) {
+        onclose();
+      }
     };
     stream.on("aborted", onaborted);
   }

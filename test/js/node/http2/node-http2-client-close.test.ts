@@ -193,6 +193,43 @@ describe("ClientHttp2Stream.close(code) event sequence after data", () => {
   }
 });
 
+// close() leaves the end of the readable side to the reset that it sends, or to _destroy(). Both come behind 'finish',
+// and _destroy() ends a readable that nothing has emptied without an 'end'.
+describe("ClientHttp2Stream.close(code) event sequence for a reader that is there before it", () => {
+  for (const [code, endStream, reader, expected] of [
+    [NGHTTP2_NO_ERROR, true, "data", ["data", "end", "close"]],
+    [NGHTTP2_NO_ERROR, true, "readable", ["read", "end", "close"]],
+    [NGHTTP2_CANCEL, true, "data", ["data", "end", "close"]],
+    [NGHTTP2_CANCEL, true, "readable", ["read", "close"]],
+    [NGHTTP2_NO_ERROR, false, "data", ["aborted", "data", "finish", "end", "close"]],
+    [NGHTTP2_NO_ERROR, false, "readable", ["aborted", "read", "finish", "end", "close"]],
+    [NGHTTP2_CANCEL, false, "data", ["aborted", "data", "finish", "end", "close"]],
+    [NGHTTP2_CANCEL, false, "readable", ["aborted", "read", "finish", "close"]],
+  ] as const) {
+    const title = `close(${code}) of a request whose writable side is ${endStream ? "finished" : "open"}, '${reader}' listener`;
+    test(title, async () => {
+      const srv = rawH2Server();
+      const client = http2.connect(`http://127.0.0.1:${await listen(srv)}`);
+      try {
+        const req = client.request({ ":path": "/" }, { endStream });
+        if (endStream) await once(req, "finish");
+        await once(req, "response");
+        while (req.readableLength < 600) await new Promise(setImmediate);
+        const events: string[] = [];
+        for (const event of ["aborted", "finish", "end", "error", "close"]) req.on(event, () => events.push(event));
+        if (reader === "data") req.on("data", () => events.push("data"));
+        else req.on("readable", () => void (req.read() !== null && events.push("read")));
+        req.close(code);
+        await once(req, "close");
+        assert.deepStrictEqual(events, expected);
+      } finally {
+        client.destroy();
+        srv.close();
+      }
+    });
+  }
+});
+
 describe("a request that the server resets before it responds, and that nothing reads", () => {
   for (const [code, expected] of [
     [NGHTTP2_NO_ERROR, ["end", "close:0"]],

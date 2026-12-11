@@ -291,7 +291,13 @@ function eos(stream, options, callback?) {
   let onaborted = onclose;
   if (!willEmitClose && typeof stream.aborted === "boolean") {
     onaborted = () => {
-      if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) onclose();
+      // An end with nothing in front of it waits for no reader. `readableFinished` is as old as this call, or as 'end'.
+      if (
+        !isEndPending(stream, rState, readable, readableFinished, writable, writableFinished) ||
+        isReadableFinished(stream, false)
+      ) {
+        onclose();
+      }
     };
     stream.on("aborted", onaborted);
   }

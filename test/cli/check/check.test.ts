@@ -4699,7 +4699,7 @@ const kind: number = Shape.kind;
     ])("gives an exported type its `?: undefined` property for every importer: %s", async (_, body) => {
       using dir = project({
         "a.ts": `function g(): void { ${body} }\nexport const a = [{ k: 1 }, { k: 2, y: 2 }];\n`,
-        // Object types share such a property only if there's one source file.
+        // TypeScript 7.1 makes such a property for each property that a member lacks, so `y` in `g` has no part in it.
         "b.d.ts": `import { a } from "./a";\ntype Never<T extends never> = T;\nexport type B = Never<typeof a>;\n`,
         // Beside the default library the two are small enough to share a task.
         "tsconfig.json": JSON.stringify({
@@ -4708,7 +4708,7 @@ const kind: number = Shape.kind;
       });
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
       expect(stdout).toBe(
-        "b.d.ts(3,23): error TS2344: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' does not satisfy the constraint 'never'.",
+        "b.d.ts(3,23): error TS2344: Type '({ k: number; y?: undefined; } | { k: number; y: number; })[]' does not satisfy the constraint 'never'.",
       );
       expect(exitCode).toBe(1);
     });
@@ -6784,11 +6784,11 @@ export {};
         a.ts(28,7): error TS2322: Type 'DP & { c: 3; }' is not assignable to type '{ c: 3; d: 4; }'.
           Property 'd' is missing in type 'Pair<1, 2> & { c: 3; }' but required in type '{ c: 3; d: 4; }'.
         a.ts(30,3): error TS2345: Argument of type 'AP<1, 2> & { c: 3; }' is not assignable to parameter of type 'Promise<number>'.
-          Type 'Pair<1, 2> & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, [Symbol.toStringTag], finally
+          Type 'Pair<1, 2> & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, finally, [Symbol.toStringTag]
         a.ts(30,9): error TS2345: Argument of type 'DP & { c: 3; }' is not assignable to parameter of type 'Promise<number>'.
-          Type 'Pair<1, 2> & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, [Symbol.toStringTag], finally
+          Type 'Pair<1, 2> & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, finally, [Symbol.toStringTag]
         a.ts(30,15): error TS2345: Argument of type 'AT<1, 2> & { c: 3; }' is not assignable to parameter of type 'Promise<number>'.
-          Type '[1, 2] & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, [Symbol.toStringTag], finally
+          Type '[1, 2] & { c: 3; }' is missing the following properties from type 'Promise<number>': then, catch, finally, [Symbol.toStringTag]
         a.ts(34,7): error TS2322: Type '{ z: 1; } & SA' is not assignable to type '{ me: (x: number) => void; }'.
           Types of property 'me' are incompatible.
             Type '(x: { z: 1; } & SA) => void' is not assignable to type '(x: number) => void'.
@@ -11429,24 +11429,21 @@ f(x, numbers);
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(15,14): error TS2322: Type '[number]' is not assignable to type 'Same<NoInfer<[string]>>'.
-          The types returned by 'pop()' are incompatible between these types.
-            Type 'number | undefined' is not assignable to type 'string | undefined'.
-              Type 'number' is not assignable to type 'string'.
+          Types of property '0' are incompatible.
+            Type 'number' is not assignable to type 'string'.
         a.ts(16,14): error TS2322: Type '[string, string]' is not assignable to type 'Same<NoInfer<[string]>>'.
-          The types returned by 'sort(...)' are incompatible between these types.
-            Type '[string, string]' is not assignable to type '[string]'.
-              Source has 2 element(s) but target allows only 1.
+          Types of property 'length' are incompatible.
+            Type '2' is not assignable to type '1'.
         a.ts(17,14): error TS2322: Type '{ value: number; }[]' is not assignable to type 'Boxed<NoInfer<string[]>>'.
           The types returned by 'pop()' are incompatible between these types.
             Type '{ value: number; } | undefined' is not assignable to type '{ value: string; } | undefined'.
               Type '{ value: number; }' is not assignable to type '{ value: string; }'.
                 Types of property 'value' are incompatible.
                   Type 'number' is not assignable to type 'string'.
-        a.ts(18,14): error TS2740: Type '{ 0: { value: string; }; }' is missing the following properties from type 'Boxed<NoInfer<[string]>>': pop, push, concat, join, and 35 more.
+        a.ts(18,14): error TS2740: Type '{ 0: { value: string; }; }' is missing the following properties from type 'Boxed<NoInfer<[string]>>': length, pop, push, concat, and 35 more.
         a.ts(19,6): error TS2345: Argument of type '[number]' is not assignable to parameter of type 'Same<NoInfer<[string]>>'.
-          The types returned by 'pop()' are incompatible between these types.
-            Type 'number | undefined' is not assignable to type 'string | undefined'.
-              Type 'number' is not assignable to type 'string'."
+          Types of property '0' are incompatible.
+            Type 'number' is not assignable to type 'string'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -25505,8 +25502,8 @@ export const k2 = three({ f: [1] }, { f: ["a"] }, { f: [] });
       expect(exitCode).toBe(1);
     });
 
-    // From an intersection, tsc infers to a tuple property by property. The members of `Array` come first, so `pop()`
-    // provides the first candidate, and the elements come last, sorted by name.
+    // From an intersection, tsc infers to a tuple property by property. Since TypeScript 7.1.1 the elements come first,
+    // in their order, so the first element provides the first candidate. In 7.1.0 the members of `Array` came first.
     test("infers from an intersection to a tuple in the order of the tuple's properties", async () => {
       using dir = project({
         "a.ts": `interface Sink<in T> { put(v: T): void }
@@ -25523,48 +25520,43 @@ export const r3: never = f3(s3);
 declare function f4<T>(x: ((...a: any[]) => void) & [1, { [k: string]: T }]): [T];
 declare const s4: ((...a: any[]) => void) & [{ x: 1; y: "s" }, { [k: string]: string }];
 export const r4: never = f4(s4);
-// "10" comes before "2".
+// "2" comes before "10".
 declare const swapped: [0, 1, 10, 3, 4, 5, 6, 7, 8, 9, 2, 11] & { brand: 1 };
 export const r5: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] = swapped;
 `,
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(5,14): error TS2322: Type '[string]' is not assignable to type 'never'.
-        a.ts(5,29): error TS2345: Argument of type '(a: [number, string[]] & { brand: 1; }) => void' is not assignable to parameter of type '(a: [string, string[]] & { brand: 1; }) => void'.
+        "a.ts(5,14): error TS2322: Type '[number]' is not assignable to type 'never'.
+        a.ts(5,29): error TS2345: Argument of type '(a: [number, string[]] & { brand: 1; }) => void' is not assignable to parameter of type '(a: [number, number[]] & { brand: 1; }) => void'.
           Types of parameters 'a' and 'a' are incompatible.
-            Type '[string, string[]] & { brand: 1; }' is not assignable to type '[number, string[]] & { brand: 1; }'.
-              Type '[string, string[]] & { brand: 1; }' is not assignable to type '[number, string[]]'.
-                The types returned by 'pop()' are incompatible between these types.
-                  Type 'string | string[] | undefined' is not assignable to type 'number | string[] | undefined'.
-                    Type 'string' is not assignable to type 'number | string[] | undefined'.
-        a.ts(8,14): error TS2322: Type '[boolean]' is not assignable to type 'never'.
-        a.ts(8,29): error TS2345: Argument of type 'Sink<["a", boolean] & { m(a: null): string; }>' is not assignable to parameter of type 'Sink<[boolean, string] & { m(a: boolean): boolean; }>'.
-          Type '[boolean, string] & { m(a: boolean): boolean; }' is not assignable to type '["a", boolean] & { m(a: null): string; }'.
-            Type '[boolean, string] & { m(a: boolean): boolean; }' is not assignable to type '["a", boolean]'.
-              The types returned by 'pop()' are incompatible between these types.
-                Type 'string | boolean | undefined' is not assignable to type '"a" | boolean | undefined'.
-                  Type 'string' is not assignable to type '"a" | boolean | undefined'.
-        a.ts(11,14): error TS2322: Type '[number]' is not assignable to type 'never'.
-        a.ts(11,29): error TS2345: Argument of type '(a: [string, AO<number>] & AO<number>) => string' is not assignable to parameter of type '(a: [number, AO<number>] & AO<number>) => number'.
+            Type '[number, number[]] & { brand: 1; }' is not assignable to type '[number, string[]] & { brand: 1; }'.
+              Type '[number, number[]] & { brand: 1; }' is not assignable to type '[number, string[]]'.
+                Types of property '1' are incompatible.
+                  Type 'number[]' is not assignable to type 'string[]'.
+                    Type 'number' is not assignable to type 'string'.
+        a.ts(8,14): error TS2322: Type '["a"]' is not assignable to type 'never'.
+        a.ts(8,29): error TS2345: Argument of type 'Sink<["a", boolean] & { m(a: null): string; }>' is not assignable to parameter of type 'Sink<["a", string] & { m(a: "a"): "a"; }>'.
+          Type '["a", string] & { m(a: "a"): "a"; }' is not assignable to type '["a", boolean] & { m(a: null): string; }'.
+            Type '["a", string] & { m(a: "a"): "a"; }' is not assignable to type '["a", boolean]'.
+              Types of property '1' are incompatible.
+                Type 'string' is not assignable to type 'boolean'.
+        a.ts(11,14): error TS2322: Type '[string]' is not assignable to type 'never'.
+        a.ts(11,29): error TS2345: Argument of type '(a: [string, AO<number>] & AO<number>) => string' is not assignable to parameter of type '(a: [string, AO<string>] & AO<string>) => string'.
           Types of parameters 'a' and 'a' are incompatible.
-            Type '[number, AO<number>] & AO<number>' is not assignable to type '[string, AO<number>] & AO<number>'.
-              Type '[number, AO<number>] & AO<number>' is not assignable to type '[string, AO<number>]'.
-                The types returned by 'pop()' are incompatible between these types.
-                  Type 'number | AO<number> | undefined' is not assignable to type 'string | AO<number> | undefined'.
-                    Type 'number' is not assignable to type 'string | AO<number> | undefined'.
-        a.ts(14,14): error TS2322: Type '["s" | 1]' is not assignable to type 'never'.
-        a.ts(14,29): error TS2345: Argument of type '((...a: any[]) => void) & [{ x: 1; y: "s"; }, { [k: string]: string; }]' is not assignable to parameter of type '((...a: any[]) => void) & [1, { [k: string]: "s" | 1; }]'.
-          Type '((...a: any[]) => void) & [{ x: 1; y: "s"; }, { [k: string]: string; }]' is not assignable to type '[1, { [k: string]: "s" | 1; }]'.
-            The types returned by 'pop()' are incompatible between these types.
-              Type '{ x: 1; y: "s"; } | { [k: string]: string; } | undefined' is not assignable to type '1 | { [k: string]: "s" | 1; } | undefined'.
-                Type '{ [k: string]: string; }' is not assignable to type '1 | { [k: string]: "s" | 1; } | undefined'.
-                  Type '{ [k: string]: string; }' is not assignable to type '{ [k: string]: "s" | 1; }'.
-                    'string' index signatures are incompatible.
-                      Type 'string' is not assignable to type '"s" | 1'.
+            Type '[string, AO<string>] & AO<string>' is not assignable to type '[string, AO<number>] & AO<number>'.
+              Type '[string, AO<string>] & AO<string>' is not assignable to type '[string, AO<number>]'.
+                Types of property '1' are incompatible.
+                  Type 'AO<string>' is not assignable to type 'AO<number>'.
+                    Type 'string' is not assignable to type 'number'.
+        a.ts(14,14): error TS2322: Type '[string]' is not assignable to type 'never'.
+        a.ts(14,29): error TS2345: Argument of type '((...a: any[]) => void) & [{ x: 1; y: "s"; }, { [k: string]: string; }]' is not assignable to parameter of type '((...a: any[]) => void) & [1, { [k: string]: string; }]'.
+          Type '((...a: any[]) => void) & [{ x: 1; y: "s"; }, { [k: string]: string; }]' is not assignable to type '[1, { [k: string]: string; }]'.
+            Types of property '0' are incompatible.
+              Type '{ x: 1; y: "s"; }' is not assignable to type '1'.
         a.ts(17,14): error TS2322: Type '[0, 1, 10, 3, 4, 5, 6, 7, 8, 9, 2, 11] & { brand: 1; }' is not assignable to type '[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]'.
-          Types of property '10' are incompatible.
-            Type '2' is not assignable to type '10'."
+          Types of property '2' are incompatible.
+            Type '10' is not assignable to type '2'."
       `);
       expect(exitCode).toBe(1);
     });
@@ -32997,7 +32989,8 @@ export const notMapped: 0 = null! as X<O> & { a: "y" };
       expect(exitCode).toBe(1);
     });
 
-    // `isDeclarationContainedBy` compares positions only, with every declaration of the class, whatever file they're in.
+    // TypeScript 7.1.0 listed them first: `isDeclarationContainedBy` compared positions only, with every declaration of
+    // the class, whatever file they're in. 7.1.1 has one list for the static side, in the order of `compareSymbols`.
     test("lists the members that lie within the class or a namespace merged with it first", async () => {
       using dir = project({
         "tsconfig.json": JSON.stringify({
@@ -33037,8 +33030,8 @@ export const namespaceImport: typeof lib = {};
       });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(3,14): error TS2740: Type '{}' is missing the following properties from type 'typeof Lib': fixed, padding01, padding02, own, and 13 more.
-        a.ts(4,14): error TS2740: Type '{}' is missing the following properties from type 'typeof Lib': padding01, padding02, own, Inner, and 14 more."
+        "a.ts(3,14): error TS2740: Type '{}' is missing the following properties from type 'typeof Lib': early, fixed, inNamespaceRange, padding01, and 13 more.
+        a.ts(4,14): error TS2740: Type '{}' is missing the following properties from type 'typeof Lib': early, fixed, inNamespaceRange, padding01, and 14 more."
       `);
       expect(exitCode).toBe(1);
     });

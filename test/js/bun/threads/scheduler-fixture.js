@@ -122,9 +122,11 @@ function expectThisCarrier() {
     const expected = kernelThread();
     return () => assert.strictEqual(kernelThread(), expected);
   }
-  // An empty function, which belongs to the VM that has instantiated it.
-  const code = Buffer.from("0061736d0100000001040160000003020100070501016600000a040102000b", "hex");
-  return new WebAssembly.Instance(new WebAssembly.Module(code)).exports.f;
+  // This goes by the native thread, and no other carrier has run for as long.
+  const cpuTime = ({ user, system } = process.threadCpuUsage()) => user + system;
+  const microseconds = 200_000;
+  while (cpuTime() < microseconds);
+  return () => assert.ok(cpuTime() >= microseconds, "on another carrier");
 }
 
 // Says whether the main thread's VM has ended up on another kernel thread.

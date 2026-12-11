@@ -212,6 +212,7 @@ impl<const SSL: bool> Response<SSL> {
         c::uws_res_close_if_done_and_marked(&self.as_http1())
     }
 
+    /// `server.timeout()`. A value above the server's idle timeout (0 is no limit) holds until the response in flight has been sent, or until the next request head.
     pub(crate) fn timeout(&self, seconds: u8) {
         c::uws_res_timeout(&self.as_http1(), seconds)
     }

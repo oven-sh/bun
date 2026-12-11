@@ -1,6 +1,7 @@
 //! Shared-memory threads (`new Thread(fn)`), for the crates below `bun_jsc`.
 //! `bun_jsc::js_threads` has the rest.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -39,6 +40,7 @@ pub struct BlockingHooks {
     /// Returns zero if there is nothing to undo.
     pub enter: fn() -> u64,
     pub leave: fn(u64),
+    pub visit_seat: fn(SeatId, &mut dyn FnMut()),
 }
 
 /// For `bun_jsc::initialize`.
@@ -85,5 +87,57 @@ impl Drop for Blocking {
         if self.token != 0 {
             Self::leave_slow(self.token);
         }
+    }
+}
+
+/// Names one of the event loops of the Threads that share a VM: see `bun_jsc::js_threads::seats`.
+/// Any other thread only has the first. It is never 0 or 1.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct SeatId(pub u32);
+
+#[thread_local]
+static SEAT: Cell<SeatId> = Cell::new(SeatId::FIRST);
+#[thread_local]
+pub static DID_MAKE_FILE_POLL: Cell<bool> = Cell::new(false);
+
+impl Default for SeatId {
+    fn default() -> Self {
+        Self::FIRST
+    }
+}
+
+impl SeatId {
+    pub const FIRST: Self = Self(2);
+
+    pub fn from_index(index: u32) -> Self {
+        Self(Self::FIRST.0 + index)
+    }
+
+    pub fn index(self) -> u32 {
+        self.0 - Self::FIRST.0
+    }
+
+    #[inline]
+    pub fn current() -> Self {
+        SEAT.get()
+    }
+
+    pub fn make_current(self) {
+        SEAT.set(self);
+    }
+
+    /// Calls `f`, which must not run script, with this as the current event loop.
+    #[inline]
+    pub fn visit(self, mut f: impl FnMut()) {
+        #[cold]
+        #[inline(never)]
+        fn visit_other(id: SeatId, mut f: impl FnMut()) {
+            (BLOCKING.get().expect("threads are enabled").visit_seat)(id, &mut f);
+        }
+
+        if self == Self::current() {
+            return f();
+        }
+        visit_other(self, f);
     }
 }

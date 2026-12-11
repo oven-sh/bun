@@ -272,3 +272,9 @@ impl<T> Default for IntrusiveField<T> {
         }
     }
 }
+
+impl<T: HeapNode> Intrusive<T> {
+    pub fn swap(&self, other: &Self) {
+        self.root.swap(&other.root);
+    }
+}

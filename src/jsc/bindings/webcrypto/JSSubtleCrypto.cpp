@@ -159,11 +159,12 @@ static SubtleCrypto& subtleCryptoOfThisThread(JSSubtleCrypto& shared)
     if (!threadsEnabled()) [[likely]]
         return shared.wrapped();
     VM& vm = shared.vm();
-    if (!Bun::belongsToAnotherThread(&shared))
+    if (!vm.isThreadVM() && !Bun::belongsToAnotherThread(&shared))
         return shared.wrapped();
+    Bun__JSThreads__willUseEventLoop();
     auto* globalObject = defaultGlobalObject(vm);
     auto* context = globalObject->scriptExecutionContext();
-    auto& own = Bun::BindingsOfThread::of(vm).subtleCrypto;
+    auto& own = Bun::BindingsOfThread::ofEventLoop(vm).subtleCrypto;
     if (!own || uncheckedDowncast<JSSubtleCrypto>(own.get())->wrapped().scriptExecutionContext() != context)
         own.set(vm, asObject(toJSNewlyCreated(globalObject, globalObject, SubtleCrypto::create(context))));
     return uncheckedDowncast<JSSubtleCrypto>(own.get())->wrapped();

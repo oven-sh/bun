@@ -90,8 +90,14 @@ describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compi
   afterAll(() => dir?.[Symbol.dispose]());
 
   async function runCase(name: string, options: Record<string, string> = {}) {
-    // How fast the heap may grow depends on the memory of the machine.
-    const env = { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_JSC_forceRAMSize: String(2 ** 35), ...options };
+    const env = {
+      ...bunEnv,
+      BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+      BUN_JSC_useCollectionPacer: "1",
+      // How fast the heap may grow depends on the memory of the machine.
+      BUN_JSC_forceRAMSize: String(2 ** 35),
+      ...options,
+    };
     const ran = await run([executable(), name], String(dir), env);
     expect(ran).toMatchObject({ exitCode: 0 });
     return ran;
@@ -130,12 +136,13 @@ describe.skipIf(isASAN || isDebug || locksEnvironment)("the collector of a compi
     expect(collections.filter(log => log.includes("FullCollection"))).not.toBeEmpty();
   });
 
-  test("finishes marking although a large Map keeps changing", async () => {
+  test.each(["0", "1"])("finishes marking although a large Map keeps changing (pacer: %s)", async pacer => {
     // The scheduler of a machine with few cores.
     const collections = await collectionsOf("largeMap", {
       BUN_JSC_numberOfGCMarkers: "1",
       BUN_JSC_useStochasticMutatorScheduler: "0",
       BUN_JSC_gcIncrementScale: "1",
+      BUN_JSC_useCollectionPacer: pacer,
     });
     const rounds = collections.map(log => log.split("i#").length - 1);
     expectAtMost("the longest collection", Math.max(...rounds), 16, "rounds of constraints");

@@ -1,4 +1,5 @@
 // The collector follows both fields of a 16-byte object, however it was made and whenever the field was stored.
+// Under: --aot-testing=SlimEveryLayout: a program without threads has no slim layouts otherwise
 const build = depth => (depth ? { left: build(depth - 1), right: build(depth - 1) } : { left: null, right: null });
 const size = tree => (tree.left ? 1 + size(tree.left) + size(tree.right) : 1);
 

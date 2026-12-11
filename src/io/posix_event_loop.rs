@@ -128,6 +128,8 @@ pub struct FilePoll {
 
     /// Where it is registered and counted, and whose `Store` the slot is from.
     event_loop: EventLoopCtx,
+    /// The Threads of a VM can each have one.
+    loop_: &'static Loop,
 }
 
 impl FilePoll {
@@ -236,18 +238,26 @@ impl FilePoll {
                 || self.has_flag(Flags::PollProcess))
     }
 
+    fn loop_(&self) -> &'static Loop {
+        // Its Thread may be waiting for this poll alone.
+        if bun_core::js_threads::enabled() && !ptr::eq(self.loop_, self.event_loop.loop_()) {
+            self.loop_.wakeup();
+        }
+        self.loop_
+    }
+
     /// This decrements the active counter if it was previously incremented
     /// "active" controls whether or not the event loop should potentially idle
     pub fn disable_keeping_process_alive(&self) {
-        self.event_loop
-            .loop_sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
+        self.loop_()
+            .sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
 
         self.remove_flags(Flags::KeepsEventLoopAlive | Flags::HasIncrementedActiveCount);
     }
 
     pub fn enable_keeping_process_alive(&self) {
-        self.event_loop
-            .loop_add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
+        self.loop_()
+            .add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
 
         self.set_flag(Flags::KeepsEventLoopAlive);
         self.set_flag(Flags::HasIncrementedActiveCount);
@@ -323,7 +333,7 @@ impl FilePoll {
         target_os = "freebsd"
     ))]
     fn register_impl(&self, flag: Flags, one_shot: OneShotFlag) -> sys::Result<()> {
-        let (loop_, fd) = (self.event_loop.loop_(), self.fd);
+        let (loop_, fd) = (self.loop_(), self.fd);
         let watcher_fd = loop_.fd();
 
         syslog!(
@@ -558,7 +568,7 @@ impl FilePoll {
     }
 
     pub fn unregister(&self, force_unregister: bool) -> sys::Result<()> {
-        let loop_ = self.event_loop.loop_();
+        let loop_ = self.loop_();
         // Note: compute the syscall result first, then unconditionally
         // deactivate. Avoids a raw-pointer scopeguard.
         #[cfg(any(
@@ -1053,8 +1063,12 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
     /// `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to, until the poll
     /// is dropped or has another owner.
     pub unsafe fn new(event_loop: EventLoopCtx, fd: Fd, owner: Owner) -> Self {
+        if bun_core::js_threads::enabled() && event_loop.is(EventLoopCtxKind::Js) {
+            bun_core::js_threads::DID_MAKE_FILE_POLL.set(true);
+        }
         let poll = FilePoll {
             fd,
+            loop_: event_loop.loop_(),
             flags: Cell::new(FlagsSet::empty()),
             owner: Cell::new(owner),
             next_to_free: Cell::new(ptr::null_mut()),

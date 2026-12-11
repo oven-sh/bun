@@ -1,6 +1,7 @@
 #include "root.h"
 #include "BunJSThreads.h"
 
+#include "BindingsOfThread.h"
 #include "EventLoopTask.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
@@ -15,6 +16,8 @@
 #include <JavaScriptCore/VMGroup.h>
 
 namespace Bun {
+
+void setLoadsOfThreadAside(const ScopedLambda<void()>&); // BunCompiledModules.cpp
 
 using namespace JSC;
 
@@ -102,6 +105,9 @@ extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
 extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
 extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
+extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*);
+extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
+extern "C" uint32_t Bun__JSThreads__newContextIdentifier();
 extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
 extern "C" WTF::StackBounds* Bun__StackCheck__bounds();
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
@@ -185,7 +191,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         Bun__JSThreads__releaseEmptyPools(WebCore::clientData(vm)->bunVM);
         // A Thread can be waiting inside the callback of a socket.
-        if (!stateOfThisThread->isInEventLoop)
+        if (!stateOfThisThread->numberOfEventLoops)
             uws_for_each_unused_buffer(Bun__JSThreads__releasePages);
     }
 
@@ -199,6 +205,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         JSGlobalObject* globalObject = WebCore::clientData(vm.rootVM())->defaultGlobalObject;
         ThreadState& state = *clientData->threadState;
         if (state.context) {
+            destroyOtherContexts(clientData->defaultGlobalObject);
             state.context->prepareForDestruction(clientData->defaultGlobalObject);
             state.context->globalObjectDestroyed();
         }
@@ -232,18 +239,52 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void runEventLoop(VM& vm) final
     {
-        SetForScope isInEventLoop { stateOfThisThread->isInEventLoop, true };
+        ++stateOfThisThread->numberOfEventLoops;
         Bun__JSThreads__runEventLoop(WebCore::clientData(vm)->bunVM);
+        --stateOfThisThread->numberOfEventLoops;
+    }
+
+    void* claimEventLoop(VM&, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox); }
+    void switchToEventLoop(VM&, void* seat) final { Bun__JSThreads__switchToEventLoop(seat); }
+
+    static void destroyOtherContexts(JSGlobalObject* globalObject)
+    {
+        for (auto& context : std::exchange(stateOfThisThread->otherContexts, {})) {
+            if (!context)
+                continue;
+            context->prepareForDestruction(globalObject);
+            context->globalObjectDestroyed();
+        }
     }
 
     void setThreadAside(VM& vm, const ScopedLambda<void(JSValue)>& keep, const ScopedLambda<void()>& function) final
     {
         if (stateOfThisThread->rejectedPromises.isEmpty())
-            return Bun__JSThreads__setThreadAside(&function);
+            return setCallsAside(vm, function);
         auto rejections = takeRejections(keep);
-        Bun__JSThreads__setThreadAside(&function);
+        setCallsAside(vm, function);
         for (auto [promise, owner] : rejections)
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
+    }
+
+    // A thread-local variable or a member of the VM that is set around a call to script belongs here.
+    static void setCallsAside(VM& vm, const ScopedLambda<void()>& function)
+    {
+        SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
+        SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
+        auto rest = [&] {
+            setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+        };
+        if (auto* setRunsAside = stateOfThisThread->setRunsOfNodeVMAside)
+            return setRunsAside(rest);
+        rest();
+    }
+
+    bool holdsForeignLock(VM& vm) final
+    {
+        return std::ranges::any_of(std::array { stateOfThisThread->isInTransactionOfBunSQLite, stateOfThisThread->isInTransactionOfNodeSQLite }, [&](auto* test) {
+            return test && test(vm);
+        });
     }
 
     static NEVER_INLINE Vector<std::pair<JSPromise*, JSObject*>> takeRejections(const ScopedLambda<void(JSValue)>& keep)
@@ -288,6 +329,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         auto* clientData = WebCore::clientData(vm);
         Bun__JSThreads__willDestroyVM(clientData->bunVM);
+        destroyOtherContexts(clientData->defaultGlobalObject);
         leaveCellCage();
         clientData->threadState->context->globalObjectDestroyed();
         clientData->threadState->ownerOfRejectedPromises = nullptr;
@@ -310,6 +352,49 @@ extern "C" void Bun__JSThreads__willUseEventLoop()
 {
     if (VM* vm = VMGroup::currentVM(); vm && vm->isThreadVM())
         ThreadScheduler::willUseEventLoop(*vm);
+}
+
+extern "C" void Bun__JSThreads__switchContext(VM* vm, uint32_t from, uint32_t to)
+{
+    ThreadState& state = *stateOfThisThread;
+    while (state.otherContexts.size() <= std::max(from, to))
+        state.otherContexts.append(nullptr);
+    state.otherContexts[from] = std::exchange(state.context, WTF::move(state.otherContexts[to]));
+    if (!state.context)
+        state.context = WebCore::ScriptExecutionContext::createForRealm(WebCore::clientData(*vm)->defaultGlobalObject, Bun__JSThreads__newContextIdentifier());
+}
+
+extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, int descriptor, double seconds)
+{
+    return ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
+}
+
+extern "C" void Bun__JSThreads__ring(ThreadMailbox* mailbox)
+{
+    ThreadScheduler::ring(*mailbox);
+}
+
+extern "C" uint64_t Bun__JSThreads__currentID(VM* vm)
+{
+    return vm->groupMember()->threadID;
+}
+
+extern "C" bool Bun__JSThreads__sharesVM()
+{
+    VM* vm = VMGroup::currentVM();
+    return vm && ThreadScheduler::hasOtherThreads(*vm);
+}
+
+extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*))
+{
+    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }))
+        Bun__JSThreads__runBlocking(function, call);
+}
+
+extern "C" void Bun__JSThreads__keepVMsOnTheirThreads()
+{
+    if (VM* vm = VMGroup::currentVM())
+        ThreadScheduler::keepVMsOnTheirThreads(*vm);
 }
 
 extern "C" bool Bun__JSThreads__hasRejectedPromises()
@@ -355,8 +440,11 @@ extern "C" void Bun__JSThreads__resume(VM* vm)
 extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, EncodedJSValue promise)
 {
     VM& vm = globalObject->vm();
-    auto* wake = JSNativeStdFunction::create(vm, globalObject, 0, emptyString(), [handle = WebCore::clientData(vm)->vmHandle](JSGlobalObject*, CallFrame*) {
-        Bun__VmHandle__wake(handle.get());
+    Bun__JSThreads__willUseEventLoop();
+    auto* addressee = Bun__VmHandle__addressee(WebCore::clientData(vm)->bunVM);
+    auto* wake = JSNativeStdFunction::create(vm, globalObject, 0, emptyString(), [handle = WebCore::clientData(vm)->vmHandle, addressee](JSGlobalObject*, CallFrame*) {
+        // This wakes it.
+        Bun__VmHandle__refKeepAliveOf(handle.get(), addressee, 0);
         return encodedJSUndefined();
     });
     uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());

@@ -98,6 +98,11 @@ public:
         return getLazyLoop();
     }
 
+    /* The caller keeps the loop that the thread had. */
+    static void set(Loop *loop) {
+        getLazyLoop() = loop;
+    }
+
     /* Like get(), but null with errno set if the loop cannot be created. */
     static Loop *tryGet() {
         if (!getLazyLoop()) {

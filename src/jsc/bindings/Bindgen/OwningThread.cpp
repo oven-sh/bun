@@ -26,7 +26,8 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
 {
     if (JSC::JSThread* thread = vm.groupMember()->thread; thread && !outliveThread)
         return thread->locals(vm);
-    auto& standIns = BindingsOfThread::of(vm).standInsOfClasses;
+    Bun__JSThreads__willUseEventLoop();
+    auto& standIns = BindingsOfThread::ofEventLoop(vm).standInsOfClasses;
     if (!standIns)
         standIns.set(vm, JSC::JSWeakMap::create(vm, realm->weakMapStructure()));
     return uncheckedDowncast<JSC::JSWeakMap>(standIns.get());
@@ -35,11 +36,19 @@ static JSC::JSWeakMap* standInsOfThisThread(JSC::VM& vm, JSC::JSGlobalObject* re
 // Each thread has its own connection behind Bun.redis. A pointer, so that a program without it links none of its code.
 using CreateStandIn = JSC::JSCell* (*)(JSC::JSGlobalObject*);
 static std::atomic<CreateStandIn> createDefaultRedisClient;
+static std::atomic<const JSC::ClassInfo*> classOfRedisClient;
+
+static bool isDefaultRedisClient(JSC::JSCell* cell)
+{
+    const JSC::ClassInfo* info = classOfRedisClient;
+    return info && cell->classInfo() == info && JSC::asObject(cell)->getDirect(cell->vm(), WebCore::builtinNames(cell->vm()).internalPrivateName());
+}
 
 extern "C" void Bun__Bindgen__didCreateDefaultRedisClient(JSC::JSObject* client, CreateStandIn create)
 {
     JSC::VM& vm = client->vm();
     createDefaultRedisClient = create;
+    classOfRedisClient = client->classInfo();
     client->putDirect(vm, WebCore::builtinNames(vm).internalPrivateName(), JSC::jsBoolean(true));
 }
 
@@ -48,9 +57,8 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     JSC::VM& vm = cell->vm();
     auto* signal = dynamicDowncast<Generated::JSAbortSignal>(cell);
     bool isPerformance = cell->inherits<Generated::JSPerformance>();
-    bool isDefaultRedisClient = !signal && !isPerformance && createDefaultRedisClient && cell->isObject()
-        && JSC::asObject(cell)->getDirect(vm, WebCore::builtinNames(vm).internalPrivateName());
-    if (!signal && !isPerformance && !isDefaultRedisClient)
+    bool isRedisClient = isDefaultRedisClient(cell);
+    if (!signal && !isPerformance && !isRedisClient)
         return nullptr;
 
     // To its callers this is a cast.
@@ -59,7 +67,7 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     JSC::JSWeakMap* standIns = standInsOfThisThread(vm, realm, signal);
     JSC::JSValue standIn = standIns->get(cell);
     if (standIn.isUndefined()) {
-        if (isDefaultRedisClient)
+        if (isRedisClient)
             standIn = createDefaultRedisClient.load()(realm);
         else
             standIn = signal ? signal->createStandIn(realm) : Generated::JSPerformance::createForRealm(realm);
@@ -79,7 +87,7 @@ static bool isPerformanceOfRealm(JSC::JSCell* cell)
 
 JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
 {
-    if (!belongsToAnotherThreadSlow(cell) && !isPerformanceOfRealm(cell)) [[likely]]
+    if (!belongsToAnotherThreadSlow(cell) && !isPerformanceOfRealm(cell) && !(isDefaultRedisClient(cell) && cell->vm().isThreadVM())) [[likely]]
         return cell;
     return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
 }

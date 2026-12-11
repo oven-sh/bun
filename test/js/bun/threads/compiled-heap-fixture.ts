@@ -407,6 +407,39 @@ function fillCageAgainAndAgain() {
   });
 }
 
+function collectTwiceAfterFirstCycle(survives: boolean) {
+  const lock = new Lock();
+  const changed = new Condition();
+  const lists: unknown[][] = [];
+  let isDone = false;
+  fullGC();
+  console.error("threads start");
+  const threads = Array.from({ length: numberOfThreads }, () => {
+    return new Thread(() => {
+      let list: unknown[] = [];
+      try {
+        list = Array.from({ length: 64 }, () => new Array(1000).fill(depth));
+      } finally {
+        lock.hold(() => {
+          lists.push(survives ? list : list.fill(null));
+          changed.notifyAll();
+          while (!isDone) changed.wait(lock);
+        });
+      }
+    });
+  });
+  lock.hold(() => {
+    while (lists.length < numberOfThreads) changed.wait(lock);
+    edenGC();
+    console.error("second collection");
+    edenGC();
+    isDone = true;
+    changed.notifyAll();
+  });
+  for (const thread of threads) thread.join();
+  return lists.map(list => list.length);
+}
+
 function run() {
   switch (process.argv[2]) {
     case "stop":
@@ -431,6 +464,10 @@ function run() {
         for (let i = 0; i < 1000; i++) damaged += sizeOf(makeTree(12)) - 8191;
         return damaged;
       });
+    case "first cycle survives":
+      return collectTwiceAfterFirstCycle(true);
+    case "first cycle dies":
+      return collectTwiceAfterFirstCycle(false);
     case "all fill the cage":
       return fillCageTogether();
     case "fills in a row":

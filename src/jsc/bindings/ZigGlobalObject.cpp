@@ -73,6 +73,7 @@
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
 #include "BunJSThreads.h"
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
@@ -1639,6 +1640,13 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
     return { queueOfRealm, globalObject };
 }
 
+static ALWAYS_INLINE bool mayBeOfAnotherThread(JSC::JSPromise* promise)
+{
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return Bun::belongsToAnotherThread(promise) || JSC::ThreadScheduler::leavesTasksToJoiner(promise->vm());
+    return false;
+}
+
 // When another thread rejects a promise, the one that made it can be just about to add a handler.
 static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
 {
@@ -1653,7 +1661,7 @@ static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObj
 static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
-    if (!Bun::belongsToAnotherThread(promise))
+    if (!mayBeOfAnotherThread(promise))
         return Bun__handleHandledPromise(globalObject, promise);
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
         Bun__handleHandledPromise(realm.get(), promise.get());
@@ -3963,7 +3971,7 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
+            if (mayBeOfAnotherThread(promise)) [[unlikely]] {
                 leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
                 continue;
             }

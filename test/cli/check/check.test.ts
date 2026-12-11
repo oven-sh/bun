@@ -4019,6 +4019,44 @@ export function h(x) { return x; }
       expect(exitCode).toBe(1);
     });
 
+    // `IsVariableDeclarationInitializedToRequire` is false for a `require` with a type or in parentheses. The
+    // declaration file declares such a variable: `declare const { limit }: { limit: number }` and
+    // `declare const data: typeof import("./data")`. As imports, `limit` would be `1` and `data` a namespace.
+    test("a `require` with a `@type` tag or in parentheses is a variable in the declaration file", async () => {
+      const compilerOptions = { ...JSON.parse(tsconfig).compilerOptions, allowJs: true };
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ compilerOptions, files: ["b.ts"], references: [{ path: "./a" }] }),
+        "a/tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            ...compilerOptions,
+            checkJs: true,
+            noEmit: false,
+            composite: true,
+            outDir: "dist",
+            rootDir: "src",
+          },
+          include: ["src"],
+        }),
+        "a/src/data.js": `/** @typedef {string} Name */\nexports.limit = 1;\n`,
+        "a/src/x.js": `/** @type {{ limit: number }} */
+const { limit } = require("./data");
+const data = (require("./data"));
+exports.limit = limit;
+exports.data = data;
+`,
+        "b.ts": `import { limit, data } from "./a/src/x";
+export const two: 2 = limit;
+export const name: data.Name = "";
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "b.ts(2,14): error TS2322: Type 'number' is not assignable to type '2'.
+        b.ts(3,20): error TS2503: Cannot find namespace 'data'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     const options = {
       strict: true,
       composite: true,

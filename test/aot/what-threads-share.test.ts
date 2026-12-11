@@ -1160,6 +1160,40 @@ describe.concurrent("the library on a thread", () => {
       `Object.getPrototypeOf(new EventEmitter()).eventNames = note;`,
       `new EventEmitter().eventNames();`,
     ],
+    "a method that is called on a prototype": [
+      `Object.getPrototypeOf(new EventEmitter()).on("note", note);`,
+      `Object.getPrototypeOf(new EventEmitter()).emit("note");`,
+    ],
+    "a method that is called on what a computed name finds": [
+      `const name = "__PROTO__".toLowerCase(); new EventEmitter()[name].on("note", note);`,
+      `new EventEmitter()[name].emit("note");`,
+    ],
+    "an element that is pushed on a prototype of the program": [
+      `${lose} class List extends Array {} lose(new List()).__proto__.push(log);`,
+      `new List()[0].push(1); // shared`,
+    ],
+    "an object that a getter leaves on a prototype": [
+      `import { ServerResponse } from "node:http"; ServerResponse.prototype.socket.on("note", note);`,
+      `ServerResponse.prototype.socket.emit("note");`,
+    ],
+    "an object that a getter leaves on the prototype of an instance": [
+      `import { ServerResponse } from "node:http"; new ServerResponse({}).__proto__.socket.on("note", note);`,
+      `new ServerResponse({}).__proto__.socket.emit("note");`,
+    ],
+    "a list that a class of the library has": [
+      `import { PerformanceObserver } from "node:perf_hooks"; const list = PerformanceObserver.supportedEntryTypes; list.push(log);`,
+      `list.at(-1).push(1); // shared`,
+    ],
+    "a constructor that is called as a method of its module": [
+      `import http from "node:http"; try { http.IncomingMessage(log); } catch {}`,
+      `http.socket.push(1); // shared`,
+    ],
+    "a function that the library takes for an object": [
+      `import { ServerResponse } from "node:http"; const socket = () => {};
+      new Thread(() => { try { new ServerResponse({}).assignSocket(socket); } catch {} }).join();
+      socket._httpMessage.on("note", note);`,
+      `socket._httpMessage.emit("note");`,
+    ],
     "a property of a method": [`new EventEmitter().on.kept = log;`, `new EventEmitter().on.kept.push(1); // shared`],
     "a property that threads give to a method": [
       ``,

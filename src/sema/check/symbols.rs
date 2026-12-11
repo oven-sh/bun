@@ -1663,7 +1663,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The symbol that declares the property `name` of `object`.
-    fn symbol_declaring_property(&mut self, object: TypeId, name: Atom) -> Option<Sym> {
+    pub(super) fn symbol_declaring_property(&mut self, object: TypeId, name: Atom) -> Option<Sym> {
         match self.property_of_alias_target(object, name)?.source {
             PropSource::Symbol(symbol) => Some(symbol),
             _ => None,

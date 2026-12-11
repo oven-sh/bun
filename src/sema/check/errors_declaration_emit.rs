@@ -1890,8 +1890,12 @@ impl<'p, 's> Checker<'p, 's> {
         if is_cached && let Some(known) = self.emit_resolver_links.chains.get(&key) {
             return Rc::clone(known);
         }
+        let tables = match self.is_property_or_method_declaration_symbol(symbol) {
+            true => Vec::new(),
+            false => self.tables_in_scope(at),
+        };
         let mut result = Vec::new();
-        for table in self.tables_in_scope(at) {
+        for table in tables {
             result = self.chain_from_table(symbol, at, meaning, table, false, visited);
             if !result.is_empty() {
                 break;
@@ -2035,6 +2039,32 @@ impl<'p, 's> Checker<'p, 's> {
         aliases
     }
 
+    /// `isPropertyOrMethodDeclarationSymbol`
+    fn is_property_or_method_declaration_symbol(&mut self, symbol: Sym) -> bool {
+        if !self.flags_of(symbol).intersects(SymFlags::CLASS_MEMBER) {
+            return false;
+        }
+        let declarations = self.declarations_of_property(symbol);
+        !declarations.is_empty()
+            && declarations
+                .iter()
+                .all(|&(file, declaration)| match declaration {
+                    Decl::Member(member) => match self.hir(file)[member].kind {
+                        MemberKind::Getter | MemberKind::Setter => true,
+                        MemberKind::Property | MemberKind::Method => matches!(
+                            self.bound(file).member_owner[member.idx()],
+                            MemberOwner::Class(_)
+                        ),
+                        _ => false,
+                    },
+                    Decl::Property(property) => matches!(
+                        self.hir(file)[property].kind,
+                        PropKind::Method | PropKind::Getter | PropKind::Setter
+                    ),
+                    _ => false,
+                })
+    }
+
     /// `getAccessibleSymbolChain(property, enclosingDeclaration, SymbolFlagsNone, ..)`. A property isn't in any table,
     /// so the chain is an alias that resolves to it.
     #[cfg(feature = "baselines")]
@@ -2045,21 +2075,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<Sym> {
         // `isPropertyOrMethodDeclarationSymbol`
         let is_property_or_method_declaration = match &property.source {
-            PropSource::Symbol(symbol) => {
-                let list = self.members_of_symbol(*symbol);
-                !list.is_empty()
-                    && list.iter().all(|&(file, member)| {
-                        let is_in_class = matches!(
-                            self.bound(file).member_owner[member.idx()],
-                            MemberOwner::Class(_)
-                        );
-                        match self.hir(file)[member].kind {
-                            MemberKind::Getter | MemberKind::Setter => true,
-                            MemberKind::Property | MemberKind::Method => is_in_class,
-                            _ => false,
-                        }
-                    })
-            }
+            PropSource::Symbol(symbol) => self.is_property_or_method_declaration_symbol(*symbol),
             PropSource::Literal(file, literal_prop) => matches!(
                 self.hir(*file)[*literal_prop].kind,
                 PropKind::Method | PropKind::Getter | PropKind::Setter
@@ -2086,11 +2102,11 @@ impl<'p, 's> Checker<'p, 's> {
         None
     }
 
-    /// `resolveAlias`. Returns `None` for a property, which has no `Sym`.
+    /// `resolveAlias`. Returns `None` for a property that no symbol declares.
     fn resolve_alias_or_unknown(&mut self, alias: Sym) -> Option<Sym> {
         match self.resolve_alias(alias) {
             AliasTarget::Symbol(target) => Some(target),
-            AliasTarget::Property(..) => None,
+            AliasTarget::Property(object, name, _) => self.symbol_declaring_property(object, name),
             AliasTarget::Unknown => Some(self.files().unknown_symbol),
         }
     }

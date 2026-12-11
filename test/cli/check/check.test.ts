@@ -22936,6 +22936,32 @@ exports.direct = lib.make();
       expect(exitCode).toBe(1);
     });
 
+    // `exports.KK = holder.K` declares an alias. It resolves to the class through the property access, so a type that's
+    // printed in the file names the class `KK`.
+    test("names a class by the CommonJS export that is assigned a property access to it", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+        }),
+        "lib.ts": `export namespace NS { export class K { k = 1 } }
+export const holder = NS;
+`,
+        "a.cjs": `const { holder } = require("./lib");
+exports.KK = holder.K;
+/** @type {number} */
+const n = { k: new holder.K() };
+/** @type {number} */
+const t = { k: holder.K };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.cjs(4,7): error TS2322: Type '{ k: KK; }' is not assignable to type 'number'.
+        a.cjs(6,7): error TS2322: Type '{ k: typeof KK; }' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // Printing a signature with parameters or type parameters creates a scope for them, so the enclosing declaration
     // inside isn't the variable, and the function's type is written as `typeof` the variable.
     test("a function in a variable whose return type contains the function's type needs an annotation only if it has no parameters", async () => {

@@ -70,10 +70,7 @@ const kMincrlfDelay = 100;
  *  - \u2028 (Unicode 'LINE SEPARATOR')
  *  - \u2029 (Unicode 'PARAGRAPH SEPARATOR')
  */
-function newLineEnding() {
-  return /\r?\n|\r(?!\n)|\u2028|\u2029/g;
-}
-const sharedLineEnding = newLineEnding();
+const sharedLineEnding = /\r?\n|\r(?!\n)|\u2028|\u2029/g;
 
 const kLineObjectStream = Symbol("line object stream");
 const kQuestionCancel = Symbol("kQuestionCancel");
@@ -737,7 +734,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
       this[kSawReturnAt] = 0;
     }
 
-    const lineEnding = USES_THREADS ? newLineEnding() : sharedLineEnding;
+    const lineEnding = USES_THREADS ? new RegExp(sharedLineEnding) : sharedLineEnding;
     // Run test() on the new string chunk, not on the entire line buffer.
     let newPartContainsEnding = RegExpPrototypeExec(lineEnding, string);
     if (newPartContainsEnding !== null) {
@@ -1582,7 +1579,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         // falls through
         default:
           if (typeof s === "string" && s) {
-            const lineEnding = USES_THREADS ? newLineEnding() : sharedLineEnding;
+            const lineEnding = USES_THREADS ? new RegExp(sharedLineEnding) : sharedLineEnding;
     // Erase state of previous searches.
             lineEnding.lastIndex = 0;
             let nextMatch: RegExpExecArray | null;

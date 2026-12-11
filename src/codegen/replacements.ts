@@ -209,7 +209,7 @@ const constants = {
   "CAN_LOAD_NODE_PATH": "true",
   // `bun compile` replaces the value: true where these files are compiled ahead of time.
   "IS_COMPILED_AHEAD_OF_TIME": "false",
-  // `bun compile` makes it a constant: true for a program that uses `Thread`.
+  // bundle-modules.ts makes it a constant in a module, and `bun compile` everywhere.
   "USES_THREADS": "__intrinsic__usesThreads",
 };
 

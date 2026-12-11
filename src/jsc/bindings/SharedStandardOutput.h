@@ -37,5 +37,8 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject*, int fd, StandardO
 
 // BunProcess.cpp
 int writeToStandardDescriptor(int descriptor, std::span<const char>);
+#if !OS(WINDOWS)
+bool waitUntilWritable(int descriptor);
+#endif
 
 }

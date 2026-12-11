@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f4ec5faa11dd6c71eb648e977e457a2a75c11bccca5a2d6b5d6882b0c8baa429.
+// Written against that file with the SHA-256 9bd3dac5ef4093a22bf10151807241312198d387a164a91e5fe22a536750e98e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -464,8 +464,6 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   // process.nextTick of a program that is not compiled ahead of time.
   function nextTick(cb: TickCallback, ...args: unknown[]) {
     if (typeof cb !== "function") require("internal/validators").validateFunction(cb, "callback");
-    if (USES_THREADS && require("internal/threads").onSpawnedThread())
-      return require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
     if (ring.write === undefined) setUp();
     if (process._exiting) return;
     const hooked = tickInitHooks.length !== 0;
@@ -519,6 +517,16 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   }
   const asyncHooksTick = require("internal/async_hooks_tick");
   const tickInitHooks = asyncHooksTick.tickInitHooks;
+  if (USES_THREADS) {
+    const { onSpawnedThread } = require("internal/threads");
+    const ofEveryThread = {
+      nextTick(cb: TickCallback, ...args: unknown[]) {
+        if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
+        require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
+      },
+    };
+    return install(process, marker, startRing, ofEveryThread.nextTick);
+  }
   return install(process, marker, startRing, nextTick);
 }
 

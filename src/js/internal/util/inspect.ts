@@ -316,6 +316,7 @@ const keyStrRegExp = /^[a-zA-Z_][a-zA-Z_0-9]*$/;
 const numberRegExp = /^(0|[1-9][0-9]*)$/;
 
 const coreModuleRegExp = /^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/;
+const nodeModulesRegExp = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
 
 const classRegExp = /^(\s+[^(]*?)\s*{/;
 const stripCommentsRegExp = /(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g;
@@ -1898,11 +1899,11 @@ function removeDuplicateErrorKeys(ctx: Context, keys: Key[], err: Error, stack: 
 }
 
 function markNodeModules(ctx: Context, line: string) {
-  const nodeModulesRegExp = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
+  const pattern = USES_THREADS ? new RegExp(nodeModulesRegExp) : nodeModulesRegExp;
   let tempLine = "";
   let nodeModule: RegExpExecArray | null;
   let pos = 0;
-  while ((nodeModule = nodeModulesRegExp.exec(line)) !== null) {
+  while ((nodeModule = pattern.exec(line)) !== null) {
     // '/node_modules/'.length === 14
     tempLine += StringPrototypeSlice.$call(line, pos, nodeModule.index + 14);
     tempLine += ctx.stylize(nodeModule[1], "module");

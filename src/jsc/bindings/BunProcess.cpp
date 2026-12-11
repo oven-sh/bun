@@ -1785,7 +1785,7 @@ int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
     return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size()) ? 0 : EIO;
 }
 #else
-static bool waitUntilWritable(int descriptor)
+bool waitUntilWritable(int descriptor)
 {
     struct pollfd polled = { descriptor, POLLOUT, 0 };
     int ready;

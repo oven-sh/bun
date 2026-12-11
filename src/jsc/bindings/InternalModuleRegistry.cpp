@@ -92,7 +92,6 @@ static UnlinkedFunctionExecutable* createInternalModuleExecutable(JSC::VM& vm, c
     return createBuiltinExecutable(vm, source, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
 }
 
-#ifndef BUN_DYNAMIC_JS_LOAD_PATH
 static uint32_t readVarint(const uint8_t*& cursor)
 {
     uint32_t value = 0;
@@ -103,7 +102,29 @@ static uint32_t readVarint(const uint8_t*& cursor)
             return value;
     }
 }
-#endif
+
+// Empty if the text of the module is the one for this process.
+static std::span<const uint8_t> patchOfInternalModule(uint32_t id)
+{
+    if (!JSC::threadsEnabled()) [[likely]]
+        return {};
+    using namespace InternalModuleRegistryConstants;
+    return std::span { patchesForThreads }.subspan(patchesForThreadsOffsets[id], patchesForThreadsOffsets[id + 1] - patchesForThreadsOffsets[id]);
+}
+
+// src/codegen/text-patch.ts
+static String applyTextPatch(StringView base, std::span<const uint8_t> patch)
+{
+    StringBuilder text;
+    for (const uint8_t* cursor = patch.data(); cursor < patch.data() + patch.size();) {
+        uint32_t offset = readVarint(cursor);
+        text.append(base.substring(offset, readVarint(cursor)));
+        uint32_t insertedLength = readVarint(cursor);
+        text.append(byteCast<Latin1Character>(std::span { cursor, insertedLength }));
+        cursor += insertedLength;
+    }
+    return text.toString();
+}
 
 // src/codegen/lazy-function-table.ts
 static unsigned prefillSourceProviderCache(JSC::VM& vm, const SourceCode& source, uint32_t id)
@@ -212,13 +233,16 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         source = cached->source;
         executable = cached->executable.get();
     } else {
-        source = makeInternalModuleSource(internalModuleSource(id), moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
+        // Embedded bytecode and the table of lazy functions describe the text without the patch.
+        auto patch = patchOfInternalModule(id);
+        String text = patch.empty() ? internalModuleSource(id) : applyTextPatch(internalModuleSource(id), patch);
+        source = makeInternalModuleSource(text, moduleName, internalModuleString(m.urlOffset, m.urlLength), internalModuleProvenance(id));
         maybeAddCodeCoverage(vm, source);
 
         const uint8_t* cachedBytes = nullptr;
         size_t cachedSize = 0;
         uint32_t cachedEntryOffset = 0;
-        if (Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
+        if (patch.empty() && Bun__standaloneInternalModuleBytecode(::bunVM(globalObject), id, &cachedBytes, &cachedSize, &cachedEntryOffset)) {
             executable = JSC::decodeBuiltinFunction(vm, embeddedBytecode({ const_cast<uint8_t*>(cachedBytes), cachedSize }, cachedEntryOffset), *source.provider(), bun_internal_modules_header.sourceStamp);
             if (executable)
                 s_internalModulesFromBytecode.fetch_add(1, std::memory_order_relaxed);
@@ -226,7 +250,8 @@ static NEVER_INLINE JSC::JSValue generateInternalModuleFromText(JSC::JSGlobalObj
         if (!executable) {
             JSC::BuiltinSourceMetadata metadata { static_cast<unsigned>(source.length()), static_cast<unsigned>(strlen("function (")), 0, static_cast<int>(strlen("})\n")), false, true };
             executable = createBuiltinExecutable(vm, source, metadata, Identifier::fromString(vm, moduleName), ImplementationVisibility::Public, ConstructorKind::None, ConstructAbility::CannotConstruct, InlineAttribute::None);
-            prefillSourceProviderCache(vm, source, id);
+            if (patch.empty())
+                prefillSourceProviderCache(vm, source, id);
             s_internalModulesFromSource.fetch_add(1, std::memory_order_relaxed);
         }
         if (outlivesGlobal)

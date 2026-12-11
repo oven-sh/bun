@@ -1,20 +1,11 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
 import { beforeEach, expect, it } from "bun:test";
-import {
-  copyFileSync,
-  cpSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from "fs";
+import { cpSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
+  forEachLine,
   isASAN,
   isDebug,
   isLinux,
@@ -413,124 +404,49 @@ it(
   timeout,
 );
 
-it(
-  "should hot reload when a file is deleted and rewritten",
-  async () => {
-    try {
-      const root = hotRunnerRoot + ".tmp.js";
-      copyFileSync(hotRunnerRoot, root);
-      var runner = spawn({
-        cmd: [bunExe(), "--hot", "run", root],
-        env: bunEnv,
-        cwd,
-        stdout: "pipe",
-        stderr: "inherit",
-        stdin: "ignore",
-      });
-
-      var reloadCounter = 0;
-
-      async function onReload() {
-        const contents = readFileSync(root, "utf-8");
-        rmSync(root);
-        writeFileSync(root, contents);
-      }
-
-      var str = "";
-      for await (const line of runner.stdout) {
-        str += new TextDecoder().decode(line);
-        var any = false;
-        if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
-
-        for (let line of str.split("\n")) {
-          if (!line.includes("[#!root]")) continue;
-          reloadCounter++;
-          str = "";
-
-          if (reloadCounter === 3) {
-            runner.unref();
-            runner.kill();
-            break;
-          }
-
-          expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);
-          any = true;
-        }
-
-        if (any) await onReload();
-      }
-      rmSync(root);
-      expect(reloadCounter).toBe(3);
-    } finally {
-      // @ts-ignore
-      runner?.unref?.();
-      // @ts-ignore
-      runner?.kill?.(9);
-    }
-  },
-  timeout,
-);
-
-it(
-  "should hot reload when a file is renamed() into place",
-  async () => {
+it.each<[string, (path: string, contents: string) => void]>([
+  [
+    "deleted and rewritten",
+    (path, contents) => {
+      rmSync(path);
+      writeFileSync(path, contents);
+    },
+  ],
+  [
+    "renamed() into place",
+    (path, contents) => {
+      writeFileSync(path + ".tmpfile", contents);
+      rmSync(path);
+      renameSync(path + ".tmpfile", path);
+    },
+  ],
+])(
+  "should hot reload when a file is %s",
+  async (_, save) => {
     const root = hotRunnerRoot + ".tmp.js";
-    copyFileSync(hotRunnerRoot, root);
-    try {
-      var runner = spawn({
-        cmd: [bunExe(), "--hot", "run", root],
-        env: bunEnv,
-        cwd,
-        stdout: "pipe",
-        stderr: "inherit",
-        stdin: "ignore",
-      });
+    const source = readFileSync(hotRunnerRoot, "utf-8");
+    const contentsOf = (saves: number) => `${source}console.write("[#!save] ${saves}\\n");\n`;
+    writeFileSync(root, contentsOf(0));
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", root],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
 
-      var reloadCounter = 0;
-
-      async function onReload() {
-        const contents = readFileSync(root, "utf-8");
-        rmSync(root + ".tmpfile", { force: true });
-        await 1;
-        writeFileSync(root + ".tmpfile", contents);
-        await 1;
-        rmSync(root);
-        await 1;
-        renameSync(root + ".tmpfile", root);
-        await 1;
-      }
-
-      var str = "";
-      for await (const line of runner.stdout) {
-        str += new TextDecoder().decode(line);
-        var any = false;
-        if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
-
-        for (let line of str.split("\n")) {
-          if (!line.includes("[#!root]")) continue;
-          reloadCounter++;
-          str = "";
-
-          if (reloadCounter === 3) {
-            runner.unref();
-            runner.kill();
-            break;
-          }
-
-          expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);
-          any = true;
-        }
-
-        if (any) await onReload();
-      }
-      rmSync(root);
-      expect(reloadCounter).toBe(3);
-    } finally {
-      // @ts-ignore
-      runner?.unref?.();
-      // @ts-ignore
-      runner?.kill?.(9);
+    let saves = 0;
+    let runs = 0;
+    for await (const line of forEachLine(runner.stdout)) {
+      if (line.includes("[#!root]")) expect(line).toEndWith(` Reloaded: ${++runs}`);
+      // A save is several changes, so it can run more than once.
+      if (line !== `[#!save] ${saves}`) continue;
+      if (++saves === 3) break;
+      save(root, contentsOf(saves));
     }
+    expect(saves).toBe(3);
+    expect(runs).toBeGreaterThanOrEqual(3);
   },
   timeout,
 );

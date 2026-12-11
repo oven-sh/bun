@@ -167,6 +167,16 @@ const cases = {
     }
   },
 
+  globalObject() {
+    globalThis.turn = 0;
+    let turn = 0;
+    whileWriting(
+      1000,
+      i => (globalThis["added" + i] = i),
+      () => (same(globalThis.turn, turn), (globalThis.turn = ++turn)),
+    );
+  },
+
   deleteOutOfSight() {
     const link = new Link();
     const remove = Reflect[ordinary('"deleteProperty"')];

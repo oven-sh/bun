@@ -30,6 +30,7 @@ describe.each([
     "lateFields",
     "computedKeys",
     "dictionary",
+    "globalObject",
     "deleteOutOfSight",
     "deleteInSight",
     "nullishInTypedField",

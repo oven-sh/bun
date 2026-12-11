@@ -448,10 +448,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn type_operator(&mut self) -> TypeNodeId {
         let start = self.pos();
         match self.token() {
+            // `isContextualTypePrefixKeyword`: "A dot after a contextual type prefix starts a qualified name."
+            T::KeyOf | T::Unique | T::Readonly | T::Infer if self.is_before_dot() => {}
             T::KeyOf => {
                 self.next();
                 let operand = self.nested_type_operator();
-                self.finish_type(TypeNodeKind::Keyof(operand), start)
+                return self.finish_type(TypeNodeKind::Keyof(operand), start);
             }
             T::Readonly => {
                 self.next();
@@ -465,13 +467,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 {
                     oxc::readonly_type(&mut self.f.diagnostics, start);
                 }
-                self.finish_type(TypeNodeKind::Readonly(operand), start)
+                return self.finish_type(TypeNodeKind::Readonly(operand), start);
             }
             T::Unique => {
                 self.next();
                 let operand_start = self.pos();
                 let operand = self.nested_type_operator();
-                match self.f.types.last() {
+                return match self.f.types.last() {
                     Some(&TypeNode {
                         kind: TypeNodeKind::Keyword(Keyword::Symbol),
                         pos,
@@ -482,16 +484,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     }
                     // `checkGrammarTypeOperatorNode` reports it.
                     _ => self.finish_type(TypeNodeKind::Unique(operand), start),
-                }
+                };
             }
-            T::Infer => self.infer_type(),
-            _ => {
-                let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
-                let ty = self.postfix_type();
-                self.context = saved;
-                ty
-            }
+            T::Infer => return self.infer_type(),
+            _ => {}
         }
+        let saved = self.enter_context(0, ctx::DISALLOW_CONDITIONAL_TYPES);
+        let ty = self.postfix_type();
+        self.context = saved;
+        ty
+    }
+
+    /// `nextTokenIsDot`, in a `lookAhead`.
+    fn is_before_dot(&mut self) -> bool {
+        let can_be_dot = matches!(self.lx.first_byte_of_next(), 0 | b'.');
+        can_be_dot && self.peek() == T::Dot
     }
 
     fn nested_type_operator(&mut self) -> TypeNodeId {

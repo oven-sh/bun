@@ -11353,8 +11353,8 @@ declare module "bun" {
      * If `data` is an object of files and `path` ends with `.zip`, in upper or lower case, `format` defaults to `"zip"`,
      * unless `compress` is `"gzip"`. An `Archive` and existing archive data keep their format.
      *
-     * A new zip archive, or a new tarball with {@link Bun.file} entries, streams to a temporary file next to `path`
-     * without being held in memory. Bun does not touch `path` until the archive is complete.
+     * A new zip archive, or a new tarball with {@link Bun.file} entries, streams to `path` without being held in
+     * memory. If that fails on the way, the file is empty. An entry that is the file at `path` is left out.
      *
      * @param path - The file path to write the archive to
      * @param data - The input data for the archive (same as `new Archive()`)

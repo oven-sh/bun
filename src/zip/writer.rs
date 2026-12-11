@@ -338,6 +338,15 @@ impl Directory {
         self.add(member, local_offset)
     }
 
+    /// In their lower byte.
+    pub fn flip_flags_of_first(&mut self, bits: u8) {
+        const FIELD_AT: usize = 8;
+        self.reopen();
+        if let Some(flags) = self.bytes.get_mut(FIELD_AT) {
+            *flags ^= bits;
+        }
+    }
+
     pub fn check_comment(comment: &[u8]) -> Result<u16, Problem> {
         len_of(comment, Problem::CommentTooLong)
     }

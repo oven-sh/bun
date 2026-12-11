@@ -1389,6 +1389,8 @@ function cppMethod(type: ClassType, declared: FunctionDefinition): string {
       : fn.name === "@@inspectCustom"
         ? "return JSC::JSValue::encode(thisObject);"
         : undefined;
+  // These are short and hot, and a locker keeps them from ending with a jump.
+  const hasCopyForThreads = type.webIDL && type.threads === "locked" && !isStaticFunction(fn) && receiver !== "value";
   const leadingTypes = isStaticFunction(fn)
     ? []
     : receiver === "value"
@@ -1424,6 +1426,7 @@ ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(
 ${cppEnterReceiver(type, threads, onAnotherThread)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
+  hasCopyForThreads,
 )}
 ${
   declared === type.callInstance
@@ -2087,8 +2090,9 @@ function cppHostFunction(
   takeThis = "",
   record = "",
   afterThis: readonly string[] = [],
+  hasCopyForThreads = false,
 ): string {
-  const defineHostFunction = `${fn.exportName ? "BUN" : "JSC"}_DEFINE_HOST_FUNCTION(${name}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))`;
+  const defineHostFunction = `${fn.exportName ? "BUN" : "JSC"}_DEFINE_HOST_FUNCTION${hasCopyForThreads ? "_WITH_COPY_FOR_THREADS" : ""}(${name}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))`;
   const leading = takeThis ? ["thisObject", ...afterThis] : cppLeadingOfFunction(fn);
   const body = (signature: Signature) => cppCallBody(signature, symbol(signature), leading);
   if (fn.signatures[0].rejects) {

@@ -4502,9 +4502,7 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => {
                     let ty = self.type_of_expr(file, item);
                     // `checkExpressionForMutableLocation`. An assertion has the asserted type.
-                    let ty = if self.is_same_in_every_location(ty) {
-                        ty
-                    } else if is_const {
+                    let ty = if is_const {
                         self.regular(ty)
                     } else if matches!(hir[item].kind, ExprKind::As { .. } | ExprKind::AsConst(_)) {
                         ty
@@ -6535,17 +6533,11 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         let prop = &hir[p];
         let ty = self.type_of_expr(file, expr);
-        // `checkExpressionForMutableLocation`. `checkJsxAttribute` passes the initializer,
-        // and a `JsxExpression` is neither a valid argument of a const assertion nor an
+        // `checkExpressionForMutableLocation`, which `checkObjectLiteralMethod` doesn't call. `checkJsxAttribute`
+        // passes the initializer, and a `JsxExpression` is neither a valid argument of a const assertion nor an
         // assertion.
         let is_expression = expr.is_some() && jsx_expression_around(hir, expr).is_none();
-        let expression_type = if self.is_same_in_every_location(ty) {
-            // `checkJsxAttribute` asks for the contextual type all the same. The attributes are `currentNode`
-            // then, so a limit that the type reaches is reported there.
-            let owner = self.bound(file).prop_owner[p.idx()];
-            if owner.is_some() && matches!(hir[owner].kind, ExprKind::Jsx(_)) {
-                self.instantiated_contextual_type(file, prop.value);
-            }
+        let expression_type = if prop.kind == PropKind::Method {
             ty
         } else if is_expression && self.is_const_context(file, expr) {
             self.regular(ty)
@@ -6554,6 +6546,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             ty
         } else {
+            // The contextual type is requested for a type that it can't widen too. That resolves the type of the property
+            // that the literal's contextual type has for the member here, under the contextual types that are pushed now.
             let expected = self.instantiated_contextual_type(file, prop.value);
             self.widen_literal_for_context(ty, expected)
         };

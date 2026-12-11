@@ -75,7 +75,6 @@ enum ExceptionCode : uint8_t {
 
     // Node errors
     InvalidThisError,
-    InvalidURLError,
     CryptoOperationFailedError,
 };
 
@@ -124,7 +123,6 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::StackOverflowError,
         WebCore::ExceptionCode::ExistingExceptionError,
         WebCore::ExceptionCode::InvalidThisError,
-        WebCore::ExceptionCode::InvalidURLError,
         WebCore::ExceptionCode::CryptoOperationFailedError>;
 };
 

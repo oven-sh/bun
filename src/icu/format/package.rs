@@ -37,6 +37,11 @@ pub const TREES: [&[u8]; 6] = [b"", b"zone", b"curr", b"unit", b"lang", b"region
 /// A table like `Currencies` without the names, and without what is the same as in the root or as the code.
 pub const CURRENCY_SYMBOLS: &str = "Symbols";
 
+/// In the linked data no other currency has a format.
+pub const CURRENCIES_WITH_FORMATS: [[u8; 3]; 9] = [
+    *b"CVE", *b"EEK", *b"ESP", *b"EUR", *b"GRD", *b"ITL", *b"LUF", *b"PTE", *b"TRY",
+];
+
 /// The item with the keys of the bundles in the tree with this index. Trees that are not in `TREES` go with the first.
 pub const fn keys_of(tree: usize) -> usize {
     match tree.checked_sub(FIRST_TREE_WITH_KEYS) {

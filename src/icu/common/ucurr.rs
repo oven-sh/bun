@@ -14,7 +14,7 @@ use crate::common::unicode::ucurr::*;
 use crate::common::uresdata::DataString;
 use crate::common::uresimp::*;
 use crate::common::utypes::*;
-use bun_icu_format::package::CURRENCY_SYMBOLS;
+use bun_icu_format::package::{CURRENCIES_WITH_FORMATS, CURRENCY_SYMBOLS};
 use std::ffi::CStr;
 
 /// Ends at the first character that is not invariant.
@@ -61,6 +61,10 @@ pub(crate) fn table_of_symbols() -> Result<&'static [u8], UErrorCode> {
         true => b"Currencies",
         false => CURRENCY_SYMBOLS.as_bytes(),
     })
+}
+
+pub(crate) fn may_have_format(code: [u8; 3]) -> Result<bool, UErrorCode> {
+    Ok(CURRENCIES_WITH_FORMATS.contains(&code) || searches_files()?)
 }
 
 pub(crate) fn symbol_of(
@@ -114,18 +118,24 @@ pub(crate) struct PluralNames<'a> {
     names: Option<UResourceBundle>,
 }
 
+/// Perf: a function that runs for the first time can take a page fault.
 impl<'a> PluralNames<'a> {
+    #[inline(always)]
     pub(crate) fn new(currency: &'a [u16], locale: &'a [u8]) -> Result<Self, UErrorCode> {
-        let names = ures_open(Some(U_ICUDATA_CURR), &normalized_name(locale)?)
-            .and_then(|bundle| bundle.get_by_key(b"CurrencyPlurals"))
-            .and_then(|plurals| plurals.get_by_key_with_fallback(&key_of(currency)));
+        let mut names = None;
+        if let Ok(bundle) = ures_open(Some(U_ICUDATA_CURR), &normalized_name(locale)?)
+            && let Ok(plurals) = bundle.get_by_key(b"CurrencyPlurals")
+        {
+            names = plurals.get_by_key_with_fallback(&key_of(currency)).ok();
+        }
         Ok(Self {
             currency,
             locale,
-            names: names.ok(),
+            names,
         })
     }
 
+    #[inline(always)]
     pub(crate) fn get(&self, count: &[u8]) -> Result<Vec<u16>, UErrorCode> {
         let at = |count: &[u8]| (self.names.as_ref()?.get_string_by_key_with_fallback(count)).ok();
         match at(count).or_else(|| at(b"other")) {

@@ -118,11 +118,12 @@ fn order(locale: &CStr, pairs: &[(&str, &str)]) -> Result<Vec<i32>> {
 #[test]
 #[cfg_attr(miri, ignore = "takes minutes to interpret")]
 fn numbers() {
-    let expected = ["2 franci elvețieni", "2 Liter pro Tag"];
+    let expected = ["2 franci elvețieni", "2 Liter pro Tag", "₧\u{a0}2"];
     check("numbers", expected, || {
         Ok([
             formatted(c"ro_MD", "currency/CHF unit-width-full-name .", 2.0)?,
             formatted(c"de_AT", "unit/liter-per-day unit-width-full-name", 2.0)?,
+            formatted(c"ca", "currency/ESP .", 2.0)?,
         ])
     });
 }

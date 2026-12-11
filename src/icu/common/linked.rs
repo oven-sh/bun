@@ -20,7 +20,6 @@ use bun_icu_format::record::Record;
 use bun_icu_format::schema::{Host, MAX_PARTS, Schema, Target};
 use bun_icu_format::squeezed::{MAX_ITEMS, Squeezed};
 use bun_icu_format::text::item;
-use std::hint::black_box;
 
 fn exists(package: Package, item: usize) -> bool {
     match package.flags(item) {
@@ -185,7 +184,7 @@ impl Text {
                 && !schema.chunk(last).is_squeezed()
                 && let Some(model) = best_effort(|| text.model())
             {
-                bundles.read_chunk(model, &record, tree, last, &mut |it| _ = black_box(it));
+                text.decode(model, last, None);
             }
         }
         Ok(text)
@@ -233,11 +232,19 @@ impl Text {
             let fill = |out: &mut _| squeezed.expand(slice_as_bytes_mut(out));
             return self.keep(cached, squeezed.length / 2, Squeezed::SLACK / 2, fill);
         }
-        let copy = &mut |image: &[_]| {
-            self.keep(cached, image.len(), 0, |out| out.copy_at(0, image));
-        };
-        bundles.read_chunk(defer_oom(self.model())?, &self.record, tree, chunk, copy);
+        self.decode(defer_oom(self.model())?, chunk, Some(cached));
         cached.get()
+    }
+
+    /// Perf: `new` passes `None` to drop the image, so that this code has run before the first name is read.
+    #[inline(never)]
+    fn decode(&self, model: &Model, chunk: usize, cached: Option<&OnceUnits>) {
+        let copy = &mut |image: &[_]| {
+            if let Some(cached) = cached {
+                self.keep(cached, image.len(), 0, |out| out.copy_at(0, image));
+            }
+        };
+        Bundles(linked()).read_chunk(model, &self.record, self.tree.into(), chunk, copy);
     }
 
     /// `fill` writes `count` units, and can overwrite `slack` more.

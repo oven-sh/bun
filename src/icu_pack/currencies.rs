@@ -2,7 +2,7 @@
 
 use crate::reach::language_of;
 use crate::resb::{Bundle, Res};
-use bun_icu_format::package::CURRENCY_SYMBOLS;
+use bun_icu_format::package::{CURRENCIES_WITH_FORMATS, CURRENCY_SYMBOLS};
 
 fn string(text: &str) -> Res<'static> {
     Res::String(text.encode_utf16().collect())
@@ -15,9 +15,11 @@ fn without_names<'a>(bundle: &Bundle<'a>) -> Vec<(&'a str, Res<'a>)> {
         Some(_) => panic!("{} has no table of currencies", bundle.name),
         None => &[],
     };
-    let without_name = |(code, currency): &(_, Res<'a>)| match currency {
+    let without_name = |(code, currency): &(&'a str, Res<'a>)| match currency {
         Res::Array(parts) if let [symbol, _] = &parts[..] => (*code, symbol.clone()),
         Res::Array(parts) if let [symbol, _, format] = &parts[..] => {
+            let is_known = (CURRENCIES_WITH_FORMATS.iter()).any(|it| it == code.as_bytes());
+            assert!(is_known, "add {code} to CURRENCIES_WITH_FORMATS");
             let parts = vec![symbol.clone(), string(""), format.clone()];
             (*code, Res::Array(parts))
         }

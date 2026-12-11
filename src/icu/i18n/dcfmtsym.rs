@@ -7,7 +7,7 @@ use crate::common::locid::Locale;
 use crate::common::memory::{Appendable, defer_oom};
 use crate::common::resource::ResourceValue;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::ucurr::{table_of_symbols, ucurr_for_locale};
+use crate::common::ucurr::{may_have_format, table_of_symbols, ucurr_for_locale};
 use crate::common::udata::searches_files;
 use crate::common::uinvchar::uchar_to_char;
 use crate::common::uloc::ulocimp_get_name_to;
@@ -250,8 +250,12 @@ impl DecimalFormatSymbols {
         bundle: &UResourceBundle,
         currency: CurrencyCode,
     ) -> Result<(), UErrorCode> {
+        let code = currency.map(uchar_to_char);
+        if !may_have_format(code)? {
+            return Ok(());
+        }
         let found = (bundle.get_by_key_with_fallback(table_of_symbols()?))
-            .and_then(|all| all.get_by_key_with_fallback(until_nul(&currency.map(uchar_to_char))));
+            .and_then(|all| all.get_by_key_with_fallback(until_nul(&code)));
         if let Ok(found) = found
             && found.get_size() > 2
             && let Ok(format) = found.get_by_index(2)

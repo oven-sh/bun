@@ -674,6 +674,7 @@ eo{
         CVE{"$", "eskudo", {"#,##0.00 ¤¤", "$", "."}}
         EUR{"€", "eŭro"}
         USD{"US$", "dolaro"}
+        XTS{"T$", "testo", {"¤ #,##0.00", ":", "'"}}
     }
     Currencies%narrow{
         USD{"$"}

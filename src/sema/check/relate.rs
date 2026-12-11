@@ -281,6 +281,10 @@ pub(super) struct Relater {
     failed: FxHashSet<Key>,
     /// Each with its entry, and whether it replaces the entry that is there.
     failures_to_store: Vec<(Key, u8, Stored, bool)>,
+    /// The comparisons in `maybe_keys` for which another comparison has stored an entry in
+    /// `Checker::relations_of_this_task` while this one waited for a return type. See
+    /// `Checker::take_over_any_return_comparisons`.
+    replaces: Vec<Key>,
     /// True if `compareTypes` of `compareSignaturesRelated` is `compareTypesAssignable`. Each pair
     /// of types is then a separate check, and nothing else in this relater is used.
     compares_types_assignable: bool,
@@ -326,6 +330,7 @@ impl Relater {
             stores_failures_locally: false,
             failed: FxHashSet::default(),
             failures_to_store: Vec::new(),
+            replaces: Vec::new(),
             compares_types_assignable: false,
             error_node: (FileId(0), 0, 0),
             head_message: None,
@@ -1605,6 +1610,7 @@ impl<'p, 's> Checker<'p, 's> {
         r.expanding = 0;
         r.overflow = false;
         r.hit_cached_overflow = false;
+        r.replaces.clear();
         if is_trial {
             cold_path();
             r.failed.clear();
@@ -5260,9 +5266,6 @@ impl<'p, 's> Checker<'p, 's> {
             || stored.is_some() && self.returns_inferred != returns_inferred && self.task.commits();
         let replaces = self.in_progress_variance_reads != variance_reads;
         let propagating = self.reliability;
-        if has_any_for_return && !r.is_for_query && !r.overflow {
-            self.keep_any_return_comparison(key, result, propagating);
-        }
         self.reliability |= save_reliability;
         if recursion & REC_SOURCE != 0 {
             r.source_stack.pop();
@@ -5302,6 +5305,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else {
             self.note_failed_comparison(r, sd, td);
+            if !r.replaces.is_empty() {
+                self.forget_replaced_comparison(r, key);
+            }
             // A result that's false under assumptions is false without them, and so is one that an overflow cut
             // off. That doesn't hold if the native stack ran low, which isn't an overflow in typescript-go.
             let is_cut_short = r.overflow && (r.is_for_query || r.relation_count > 0);
@@ -5341,6 +5347,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
             r.relation_count -= 1;
             r.forget_maybe_keys_from(maybe_start);
+        }
+        // After `forget_replaced_comparison`, because an entry that is there stays.
+        if has_any_for_return && !r.is_for_query && !r.overflow {
+            self.keep_any_return_comparison(key, result, propagating);
         }
         result
     }
@@ -5394,10 +5404,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let waiting = std::mem::take(&mut r.maybe_keys);
         self.comparisons_waiting_for_returns.push(waiting);
+        let stored_before = self.replaced_any_return_comparisons.len();
         let ty = self.non_circular_return_type_of_signature(sig);
         r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
-        if !self.replaced_any_return_comparisons.is_empty() {
-            self.forget_any_return_comparisons(&r.maybe_keys);
+        if self.replaced_any_return_comparisons.len() > stored_before {
+            self.take_over_any_return_comparisons(r, stored_before);
         }
         ty
     }
@@ -5426,18 +5437,25 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `waiting` have the return type they waited for, so what was stored for them until then no longer holds.
+    /// `r` has the return type that it waited for. `r.relation.get` finds what was stored since `stored_before` for the
+    /// comparisons that `r` has in progress, until `r.relation.set` stores their own results. So the entries stay, and
+    /// `r` notes which ones its results replace.
     #[cold]
     #[inline(never)]
-    fn forget_any_return_comparisons(&mut self, waiting: &[Key]) {
-        let entries = &mut self.relations_of_this_task;
-        self.replaced_any_return_comparisons.retain(|key| {
-            let is_replaced = waiting.contains(key);
-            if is_replaced {
-                entries.remove(key);
-            }
-            !is_replaced
-        });
+    fn take_over_any_return_comparisons(&mut self, r: &mut Relater, stored_before: usize) {
+        let in_progress = &r.maybe_keys;
+        let stored = &mut self.replaced_any_return_comparisons;
+        (r.replaces).extend(stored.extract_if(stored_before.., |key| in_progress.contains(key)));
+    }
+
+    /// `r` has its own result for `key`. If `r` took over an entry for it, that entry goes, as with `r.relation.set`.
+    #[cold]
+    #[inline(never)]
+    fn forget_replaced_comparison(&mut self, r: &mut Relater, key: Key) {
+        if let Some(at) = r.replaces.iter().position(|&replaced| replaced == key) {
+            r.replaces.swap_remove(at);
+            self.relations_of_this_task.remove(&key);
+        }
     }
 
     /// `relation.set(key, entry)` for a key that has no entry.
@@ -5544,6 +5562,9 @@ impl<'p, 's> Checker<'p, 's> {
             let Some(key) = r.pop_maybe_key() else {
                 break;
             };
+            if !r.replaces.is_empty() && !matches!(keys, MaybeKeys::Forgotten) {
+                self.forget_replaced_comparison(r, key);
+            }
             match (keys, stored) {
                 (MaybeKeys::Forgotten, _) => continue,
                 (MaybeKeys::Succeeded | MaybeKeys::SucceededReplacing, Some(_))

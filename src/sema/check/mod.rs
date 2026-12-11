@@ -3177,7 +3177,8 @@ pub struct Checker<'p, 's> {
     any_returns_in_resolution: u64,
     /// The comparisons in progress that have requested one of them.
     comparisons_waiting_for_returns: Vec<Vec<relate::Key>>,
-    /// The entries of `relations_of_this_task` that one of those will replace.
+    /// The entries of `relations_of_this_task` that one of those will replace. It takes them over when it has the return
+    /// type (`relate::Relater::replaces`).
     replaced_any_return_comparisons: Vec<relate::Key>,
     /// The height of `stack` at each request of `hasArrayOrTypeTypeConstraint` in progress.
     array_or_tuple_constraint_requests: Vec<usize>,

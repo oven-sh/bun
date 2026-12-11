@@ -103,8 +103,8 @@ pub(crate) enum Format {
     /// Decode-only via system backend (ImageIO/WIC); no static codec.
     /// macOS pasteboard's preferred representation for screenshots.
     Tiff,
-    /// Decode-only, first frame. Static LZW decoder everywhere; system
-    /// backend tried first (handles disposal/animation we don't).
+    /// Portable single-frame encoder. Decoding takes the first frame and
+    /// tries the system backend before the portable decoder.
     Gif,
 }
 
@@ -209,7 +209,7 @@ pub(crate) struct Decoded {
     /// ICC color profile bytes pulled from the source container (JPEG APP2,
     /// PNG iCCP, WebP ICCP), global-allocator-owned. `None` when the
     /// source didn't carry one or the decode path doesn't extract it —
-    /// BMP/GIF (no ICC chunk) and system backends (which already colour-
+    /// BMP/GIF decoders and system backends (which already colour-
     /// manage into sRGB during decode, so the profile is no longer
     /// needed). The image pipeline hands this straight to the matching
     /// encoder — the RGBA buffer is NOT converted to sRGB, so the bytes
@@ -446,7 +446,7 @@ impl Default for EncodeOptions {
 }
 
 /// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG
-/// iCCP, WebP ICCP). `None` ⇒ no profile chunk/marker is written. The
+/// iCCP, WebP ICCP, GIF application extension). `None` skips embedding. The
 /// pipeline forwards this from the decode step so a non-sRGB source
 /// (P3, Adobe RGB, XYB/Jpegli) preserves its colour meaning through
 /// re-encode.
@@ -485,6 +485,7 @@ pub(crate) fn encode(
             }
         }
         Format::Webp => webp::encode(rgba, width, height, opts.quality, opts.lossless, icc),
+        Format::Gif => gif::encode(rgba, width, height, icc),
         // Same routing rationale as decode(): the OS encoder is a capability
         // fallback, not a fast path — ImageIO's quality scale doesn't match
         // libjpeg's, and it can't honour compressionLevel/palette/
@@ -504,10 +505,7 @@ pub(crate) fn encode(
             }
             Err(Error::UnsupportedOnPlatform)
         }
-        // Decode-only formats — no .bmp()/.tiff()/.gif() chain methods, so the
-        // pipeline never sets these on EncodeOptions.format. Exhaustiveness
-        // arm only.
-        Format::Bmp | Format::Tiff | Format::Gif => Err(Error::UnsupportedOnPlatform),
+        Format::Bmp | Format::Tiff => Err(Error::UnsupportedOnPlatform),
     }
 }
 

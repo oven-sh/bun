@@ -4,6 +4,29 @@ import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync } from "harness";
 import { join } from "path";
 
 describe.concurrent("run-shell", () => {
+  // A comment at the end of a line does not take the next line with it.
+  const twoLines = "echo a # comment\necho b\n";
+  test.each<[string, Record<string, string>, string[]]>([
+    ["a script file", { "script.sh": twoLines }, ["script.sh"]],
+    [
+      "a package.json script",
+      { "package.json": JSON.stringify({ scripts: { go: twoLines } }) },
+      ["--shell=bun", "--silent", "run", "go"],
+    ],
+    ["bun exec", {}, ["exec", twoLines]],
+  ])("a comment at the end of a line in %s", async (_name, files, args) => {
+    using dir = tempDir("run-shell-comment", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a\nb\n", stderr: "", exitCode: 0 });
+  });
+
   test("running a shell script works", async () => {
     const dir = tmpdirSync();
     mkdirSync(dir, { recursive: true });

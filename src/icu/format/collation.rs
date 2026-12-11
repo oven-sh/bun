@@ -30,7 +30,7 @@ pub fn ce32_of_primary(primary: u16) -> u32 {
 /// The root is the first.
 pub const MAX_TRIES: usize = 128;
 
-/// The item after its header: the options, the end of each part, the parts.
+/// The item after its header: the options, the end of each part, the parts, the rest of the pool.
 #[derive(Clone, Copy)]
 pub struct Root<'a> {
     pub options: u32,
@@ -41,13 +41,14 @@ pub struct Root<'a> {
     pub index_2: &'a [u8],
     /// Those of all but rare Han. The arrays of the tailorings start like them.
     pub values: &'a [u8],
-    /// It is read as CEs, as CE32s and as contexts.
+    /// It is read as CEs, as CE32s and as contexts. `values` and `mappings` are in it, after what the root refers to.
     pub pool: &'a [u8],
     mappings: &'a [u8],
 }
 
 impl<'a> Root<'a> {
     pub const PARTS: usize = 7;
+    pub const PARTS_BEFORE_POOL: usize = 4;
 
     pub fn new(bytes: &'a [u8]) -> Self {
         let fields = bytes.as_chunks().0;
@@ -57,7 +58,7 @@ impl<'a> Root<'a> {
             let end = field(1 + i) as usize;
             (bytes.get(core::mem::replace(&mut start, end)..end)).unwrap_or_default()
         });
-        let [scripts, fast_latin, index, index_2, values, mappings, pool] = parts;
+        let [scripts, fast_latin, index, index_2, _, values, mappings] = parts;
         Self {
             options: field(0),
             scripts,
@@ -65,7 +66,7 @@ impl<'a> Root<'a> {
             index,
             index_2,
             values,
-            pool,
+            pool: (bytes.get(field(Self::PARTS_BEFORE_POOL) as usize..)).unwrap_or_default(),
             mappings,
         }
     }

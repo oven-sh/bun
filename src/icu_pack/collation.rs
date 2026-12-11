@@ -711,6 +711,14 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
         point_index_1(&mut index_1, values, empty_of_root, &mut next_index_2);
     }
     push_runs(&mut mappings, &index_1, &[], &BTreeMap::new(), &han);
+    // Loading the root reads the indexes and the first values. Linux maps 64 KB at a fault, so also what lies between them.
+    assert!(pool.bytes.len() < 0x10000);
+    let [index, index_2, values] = write_root_trie(&root_ce32s);
+    let ends_in_pool = [&[][..], &values, &mappings].map(|part| {
+        pool.bytes.extend(part);
+        pool.bytes.resize(pool.bytes.len().next_multiple_of(4), 0);
+        pool.bytes.len()
+    });
 
     let (mut all_changes, mut all_layers) = (Vec::new(), Vec::<Vec<Vec<u8>>>::new());
     let mut tailorings = BTreeMap::new();
@@ -780,27 +788,22 @@ pub(crate) fn pack<'a>(root_file: &[u8], files: &[&'a [u8]]) -> Packed<'a> {
         tailorings.insert(*file, packed);
     }
     assert!(all_changes.len() < MAX_TRIES);
+    assert!(pool.bytes.len() <= 2 << (u32::BITS - INDEX_SHIFT));
     assert!(next_index_2 <= trie::INDEX_2_LENGTH);
 
-    let [index, index_2, values] = write_root_trie(&root_ce32s);
     let mut header = split_header(root_file).0;
     header[12..16].copy_from_slice(&DATA_FORMAT);
-    let parts = [
-        root.scripts,
-        root.fast_latin,
-        &index,
-        &index_2,
-        &values,
-        &mappings,
-        &pool.bytes,
-    ];
     let mut fields = vec![root.options];
     let mut bytes = Vec::new();
+    let offset = |length: usize| (4 * (1 + Root::PARTS) + length) as u32;
+    let parts: [_; Root::PARTS_BEFORE_POOL] = [root.scripts, root.fast_latin, &index, &index_2];
     for part in parts {
         bytes.extend(part);
         bytes.resize(bytes.len().next_multiple_of(4), 0);
-        fields.push((4 * (1 + Root::PARTS) + bytes.len()) as u32);
+        fields.push(offset(bytes.len()));
     }
+    fields.extend(ends_in_pool.map(|end| offset(bytes.len() + end)));
+    bytes.extend(&pool.bytes);
     let after_header = [
         fields.into_iter().flat_map(u32::to_le_bytes).collect(),
         bytes,

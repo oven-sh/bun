@@ -29731,6 +29731,37 @@ import.s\u006furce("./a");
       expect(exitCode).toBe(1);
     });
 
+    // tsc decodes a byte that isn't UTF-8 as U+FFFD, and tells it from a U+FFFD in the text by its length of 1.
+    test("a U+FFFD in a character class is a character, and a byte that isn't UTF-8 is not", async () => {
+      const fffd = "\uFFFD";
+      using dir = project({
+        "a.ts": String.raw`export const last = [/[\uFFF9-${fffd}]/, /[\uFFF9-${fffd}]/u, /[\uFFF9-${fffd}]/v];
+export const first = [/[${fffd}-\uFFFF]/, /[${fffd}-\uFFFF]/u, /[${fffd}-\uFFFF]/v];
+export const unordered = [/[${fffd}-\u1000]/, /[${fffd}-\u1000]/u, /[${fffd}-\u1000]/v, /[\uFFFF-${fffd}]/];
+`,
+      });
+      // Latin-1 writes U+0080 as the single byte 0x80, which isn't UTF-8.
+      writeFileSync(
+        join(String(dir), "b.ts"),
+        String.raw`export const none = /[\uFFF9-${"\x80"}]/;
+export const unicode = /[\uFFF9-${"\x80"}]/u;
+export const sets = /[\uFFF9-${"\x80"}]/v;
+`,
+        "latin1",
+      );
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,29): error TS1517: Range out of order in character class.
+        a.ts(3,43): error TS1517: Range out of order in character class.
+        a.ts(3,58): error TS1517: Range out of order in character class.
+        a.ts(3,73): error TS1517: Range out of order in character class.
+        b.ts(1,23): error TS1517: Range out of order in character class.
+        b.ts(2,33): error TS1516: A character class range must not be bounded by another character class.
+        b.ts(3,30): error TS1516: A character class range must not be bounded by another character class."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reads package.json as strict JSON, and uses the last of two duplicate keys", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "module": "nodenext", "target": "esnext", "types": [], "skipLibCheck": true}, "files": ["a.ts"]}`,

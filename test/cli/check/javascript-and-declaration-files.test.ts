@@ -16,7 +16,7 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1.
 test.concurrent.each<[string, Record<string, unknown>, Record<string, string>, string[]]>([
   [
     "a module's global in declaration files",
@@ -138,6 +138,9 @@ export class C extends Uint8Array { constructor() { super(1); this.a = undefined
       "main.js(7,63) TS7008",
     ],
   ],
+  // TypeScript 7.0.2 reports TS7008 only in `C`: there the error needs something that reads the type of the property,
+  // and under `exactOptionalPropertyTypes` an assignment of `undefined` does. 7.1 asks for the type of every property
+  // that a constructor declares.
   [
     "null and undefined assigned under exactOptionalPropertyTypes",
     { exactOptionalPropertyTypes: true },
@@ -156,7 +159,14 @@ q.a = undefined;
 q.a = 1;
 `,
     },
-    ["base.ts(5,1) TS2412", "base.ts(6,1) TS2412", "main.js(4,27) TS7008"],
+    [
+      "base.ts(5,1) TS2412",
+      "base.ts(6,1) TS2412",
+      "main.js(2,27) TS7008",
+      "main.js(2,42) TS7008",
+      "main.js(3,49) TS7008",
+      "main.js(4,27) TS7008",
+    ],
   ],
   [
     "names of an augmentation that can't merge with the module's",
@@ -221,6 +231,7 @@ export { other };
     },
     ["a.ts(3,14) TS2322", "c.ts(2,14) TS2322"],
   ],
+  // TypeScript 7.0.2 reports TS7012 for the `@overload` of `twice`, which has no `@returns`. 7.1 reports TS7010.
   [
     "overloads beside another declaration of the name",
     {},
@@ -240,7 +251,7 @@ export {};
 `,
     },
     [
-      "main.js(1,6) TS7012",
+      "main.js(1,6) TS7010",
       "main.js(2,17) TS2323",
       "main.js(2,17) TS2393",
       "main.js(3,17) TS2323",
@@ -292,6 +303,7 @@ export function both() { return 1; }
     },
     ["main.js(1,5) TS2395", "main.js(6,17) TS2395"],
   ],
+  // TypeScript 7.0.2 reports TS7012 for the `@overload` of `n`, which has no `@returns`. 7.1 reports TS7010.
   [
     "overloads that a class and its implementation don't go with",
     {},
@@ -331,7 +343,7 @@ export class A {
       "main.js(10,10) TS2814",
       "main.js(11,7) TS2813",
       "main.js(14,7) TS2394",
-      "main.js(23,8) TS7012",
+      "main.js(23,8) TS7010",
       "main.js(25,8) TS2394",
     ],
   ],

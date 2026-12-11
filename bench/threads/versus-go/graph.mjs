@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { counter, input, size, startClock, stopClock, sum } from "./lib/harness.mjs";
 import { pop, push } from "./lib/heap.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { threadPerCore } from "./lib/threads.mjs";
 
 function readGraph() {

@@ -1,6 +1,6 @@
 // 16 tasks each return a binary tree of depth `size`. Then one thread walks them all.
 import { elapsed, extra, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { startPool } from "./lib/pool.mjs";
+import { startPool } from "#pool";
 import { threadPerItem } from "./lib/threads.mjs";
 
 const build = depth => (depth ? { left: build(depth - 1), right: build(depth - 1) } : { left: null, right: null });

@@ -166,6 +166,8 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* With LIBUS_LISTEN_REUSE_PORT, on Linux: see accept_turns.c. */
+    LIBUS_LISTEN_TAKE_TURNS = 512,
 };
 
 /* Library types publicly available */
@@ -389,6 +391,8 @@ struct us_listen_socket_t *us_socket_group_listen_fd(us_socket_group_r group,
     LIBUS_SOCKET_DESCRIPTOR fd, int backlog, int options, int socket_ext_size, int *error)
     __attribute__((nonnull(1, 8)));  /* ssl_ctx nullable */
 void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* Before a graceful close: opens the connections that it was handed. on_open must not close it. */
+void us_listen_socket_stop_taking_turns(struct us_listen_socket_t *ls) nonnull_fn_decl;
 
 /* SNI: the names outlive us_listen_socket_close() for the connections already
  * accepted. ssl_ctx is up_ref'd. The last registration of a name replaces the
@@ -577,6 +581,10 @@ void *us_socket_session_sink(us_socket_r s);
 
 /* Returns a new event loop with user data extension */
 struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+
+/* With epoll. It cannot fail, because it takes its descriptors with its first poll, or when it is opened. */
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+int us_loop_try_open(us_loop_r loop);
 
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;

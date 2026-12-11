@@ -463,6 +463,11 @@ impl ServerConfig {
             bun_uws_sys::LIBUS_LISTEN_EXCLUSIVE_PORT
         };
 
+        // `close()` of node:http ends a connection that has not been read yet, which those it was handed would be.
+        if self.reuse_port && bun_jsc::js_threads::enabled() && !self.is_node_http_server {
+            out |= bun_uws_sys::LIBUS_LISTEN_TAKE_TURNS;
+        }
+
         if self.ipv6_only {
             out |= bun_uws_sys::LIBUS_SOCKET_IPV6_ONLY;
         }

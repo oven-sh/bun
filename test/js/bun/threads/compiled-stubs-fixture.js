@@ -299,6 +299,27 @@ const cases = {
     }).join();
   },
 
+  methodsOfRestrictedReceivers() {
+    for (const [make, call] of [
+      [() => new Map(), o => o.get(1)],
+      [() => new Set(), o => o.has(1)],
+      [() => [1], o => o.push(1)],
+      [() => [1], o => o.pop()],
+    ]) {
+      const restricted = hidden(Thread.restrict(make()));
+      new Thread(() => {
+        for (let i = 0; i < 10; i++) call(hidden(make()));
+        let name;
+        try {
+          call(restricted);
+        } catch (error) {
+          name = error.name;
+        }
+        same(name, "ConcurrentAccessError");
+      }).join();
+    }
+  },
+
   atomicsOnIntegers() {
     const start = 2 ** 31 - 30;
     const count = o => {
@@ -535,6 +556,223 @@ const cases = {
     }
     Atomics.store(box, "isDone", 1);
     reader.join();
+  },
+
+  assignedFieldsAreListedInOrder() {
+    const make = i => (i < 0 ? { arrived: 0, a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 } : { arrived: 0 });
+    const source = hidden(JSON.parse('{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"x0":1,"x1":1,"x2":1}'));
+    const fields = hidden(JSON.parse('{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1}'));
+    const objects = lockstep(
+      i => {
+        const o = make(i);
+        if (scale < 0) o.a = o.b = o.c = o.d = o.e = o.f = o.g = o.h = 0;
+        return o;
+      },
+      (o, i) => (meet(o), Object.assign(o, i & 1 ? source : fields)),
+      o => {
+        meet(o);
+        for (let k = 0; k < 40; k++) {
+          if ("x0" in o) same(o.h, 1);
+          if (o.c === 1) same(Object.keys(o)[2], "b");
+        }
+        o.other = 1;
+      },
+    );
+    objects.forEach((o, i) => same(Object.keys(o).length, i & 1 ? 13 : 10));
+  },
+
+  sourcesOfCopiesChange() {
+    const names = ["a", "b", "c", "d", ...Array.from({ length: 8 }, (_, i) => "extra" + i)];
+    const check = copy => {
+      const keys = Object.keys(copy).filter(key => names.includes(key));
+      const first = names.indexOf(keys[0]);
+      keys.forEach((key, k) => same(key, names[first + k]));
+      for (const name of names) same(copy[name], keys.includes(name) ? name : undefined);
+    };
+    const ways = [
+      o => ({ ...o }),
+      o => ({ ...o, last: 1 }),
+      o => ({ first: 1, ...o }),
+      o => Object.assign({}, o),
+      ({ arrived, ...rest }) => rest,
+    ];
+    const record = () => {
+      const o = { arrived: 0 };
+      if (scale < 0) o.a = o.b = o.c = o.d = "";
+      return o;
+    };
+    for (const way of ways) {
+      lockstep(
+        i => (i & 256 ? record() : structuredClone({ arrived: 0 })),
+        o => {
+          meet(o);
+          const copies = [];
+          for (let k = 0; k < 12; k++) copies.push(way(o));
+          copies.forEach(check);
+        },
+        o => {
+          meet(o);
+          for (const name of names) o[name] = name;
+          delete o.a;
+        },
+      );
+    }
+  },
+
+  // The compiler knows the layouts here.
+  sourcesOfCopiesInLineChange() {
+    const box = { whole: { u: 0, v: "v", w: "w" }, losing: { p: 0, q: "q", r: "r" }, isDone: 0 };
+    const reader = new Thread(() => {
+      while (!Atomics.load(box, "isDone")) {
+        const whole = hidden({ ...box.whole });
+        oneOf(Object.keys(whole).join(), "u,v,w", "u,v,w,added");
+        oneOf(whole.v, "v", 0.5);
+        oneOf(Object.values(box.whole)[1], "v", 0.5);
+        for (let k = 0; k < 20; k++) {
+          const { p, ...rest } = box.losing;
+          same(rest.r, "r");
+          same(rest.q, "q" in rest ? "q" : undefined);
+        }
+      }
+    });
+    for (let i = 0; i < 100_000 * scale; i++) {
+      const whole = (box.whole = { u: i, v: "v", w: "w" });
+      const losing = (box.losing = { p: i, q: "q", r: "r" });
+      whole.v = 0.5;
+      Reflect.set(whole, "add" + (scale > 0 ? "ed" : ""), 1);
+      delete losing.q;
+    }
+    Atomics.store(box, "isDone", 1);
+    reader.join();
+  },
+
+  // Each heir has a structure of its own, so no cache has the answer.
+  placeOfUncachedReadIsReused() {
+    const names = Array.from({ length: 12 }, (_, i) => "name" + i);
+    lockstep(
+      i => {
+        const o = i & 1 ? { arrived: 0 } : structuredClone({ arrived: 0 });
+        for (const name of names) o[name] = name;
+        return o;
+      },
+      o => {
+        const trap = new Proxy({}, o);
+        meet(o);
+        for (let k = 0; k < 4; k++) {
+          for (const name of names) oneOf(o[name], name, undefined);
+          same(Object.hasOwn(o, "arrived"), true);
+          same(trap.x, undefined);
+        }
+      },
+      (o, i) => {
+        meet(o);
+        for (const name of names) {
+          delete o[name];
+          o[name + "_" + i] = "other";
+        }
+      },
+    );
+  },
+
+  trapIsReplacedByOtherProperty() {
+    const get = hidden("g") + "et";
+    const box = { proxy: hidden({}), isDone: 0 };
+    const reader = new Thread(() => {
+      while (!Atomics.load(box, "isDone")) oneOf(box.proxy.x, "trap", undefined);
+    });
+    for (let i = 0; i < 60_000 * scale; i++) {
+      const handler = { unused: i };
+      handler[get] = () => "trap";
+      box.proxy = new Proxy({}, handler);
+      for (let k = i & 15; k--;) Atomics.load(box, "isDone");
+      delete handler[get];
+      handler[get + "Other"] = () => "other";
+    }
+    Atomics.store(box, "isDone", 1);
+    reader.join();
+  },
+
+  keyOrdersAreAddedWhileRead() {
+    const names = ["k0", "k1", "k2", "k3", "k4", "k5"];
+    const fill = seed => {
+      for (let i = 0; i < 2000 * scale; i++) {
+        const o = {};
+        if (scale < 0) o.k0 = o.k1 = o.k2 = o.k3 = o.k4 = o.k5 = 0;
+        const left = [...names];
+        const order = [];
+        for (let code = i * seed; left.length; code = Math.floor(code / (left.length + 1))) {
+          order.push(...left.splice(code % left.length, 1));
+          o[order.at(-1)] = i;
+          same(Reflect.ownKeys(hidden(o)).join(), order.join());
+        }
+      }
+    };
+    for (const thread of [1, 7, 11].map(seed => new Thread(fill, seed))) thread.join();
+  },
+
+  substringsAreFoundWhileTableChanges() {
+    const text = Array.from({ length: 64 }, (_, i) => "a rather long word " + (100 + i)).join("");
+    const word = i => text.slice(i * 22, i * 22 + 22);
+    const box = { map: new Map(), isDone: 0 };
+    const writer = new Thread(() => {
+      for (let i = 0; !Atomics.load(box, "isDone"); i++) {
+        const { map } = box;
+        map.set(word(8 + (i % 56)), -1);
+        map.delete(word(8 + ((i + 50) % 56)));
+      }
+    });
+    try {
+      for (let round = 0; round < 1000 * scale; round++) {
+        const map = new Map();
+        for (let i = 0; i < 8; i++) map.set(word(i), i);
+        box.map = map;
+        for (let i = 0; i < 256; i++) {
+          if (i % 64 < 8) same(map.get(word(i % 64)), i % 64);
+          else oneOf(map.get(word(i % 64)), -1, undefined);
+        }
+      }
+    } finally {
+      Atomics.store(box, "isDone", 1);
+    }
+    writer.join();
+  },
+
+  weakTablesAreReadWhileRehashed() {
+    const keys = Array.from({ length: 96 }, (_, i) => ({ i }));
+    const { get } = hidden(WeakMap.prototype);
+    const read = tables => {
+      const { map, set } = tables;
+      for (let i = 0; i < 400; i++) {
+        same(map.get(keys[0]), 0);
+        same(Reflect.apply(get.bind(map), null, [keys[0]]), 0);
+        same(set.has(keys[0]), true);
+        const key = keys[i % 96];
+        if (key.i < 32 && map.has(key)) same(map.get(key), key.i);
+        else oneOf(map.get(key), key.i, undefined);
+      }
+    };
+    const write =
+      half =>
+      ({ map, set }) => {
+        for (let k = half; k < 400; k += 2) {
+          const key = keys[k < 32 ? k : 32 + (k % 64)];
+          map.set(key, key.i);
+          set.add(key);
+          if (k >= 32) same(map.delete(key) && set.delete(key), true);
+        }
+      };
+    const all = lockstep(
+      () => ({ map: new WeakMap([[keys[0], 0]]), set: new WeakSet([keys[0]]) }),
+      read,
+      write(0),
+      write(1),
+    );
+    for (const { map, set } of all) {
+      for (const key of keys) {
+        same(map.get(key), key.i < 32 ? key.i : undefined);
+        same(set.has(key), key.i < 32);
+      }
+    }
   },
 
   // The loop comes back with a newer table than the one of this thread's last step.

@@ -520,6 +520,7 @@ mod _impl {
     }
 
     pub(crate) fn get_priority(cx: &mut JsScope<'_>, pid: i32) -> JsResult<i32> {
+        bun_jsc::js_threads::keep_vms_on_their_threads();
         get_process_priority_impl(pid)
             .map_err(|errno| throw_priority_error(cx.global(), errno, "uv_os_getpriority"))
     }
@@ -973,6 +974,7 @@ mod _impl {
     }
 
     pub(crate) fn set_priority(cx: &mut JsScope<'_>, pid: i32, priority: i32) -> JsResult<()> {
+        bun_jsc::js_threads::keep_vms_on_their_threads();
         let global = cx.global();
         let errno = set_process_priority_impl(pid, priority);
         if errno == bun_sys::E::SUCCESS {

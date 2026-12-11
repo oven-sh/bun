@@ -14,6 +14,7 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
+use bun_core::js_threads::SeatId;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_io as Async;
 use bun_ptr::VecCellExt as _;
@@ -96,7 +97,7 @@ pub struct EventLoop {
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
     /// embedded loop, a private one for a spawnSync loop. Set by
     /// `ensure_waker` / `with_uws_loop`.
-    uws_loop: Cell<Option<&'static uws::Loop>>,
+    pub(crate) uws_loop: Cell<Option<&'static uws::Loop>>,
 
     pub(crate) entered_event_loop_count: Cell<isize>,
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
@@ -230,22 +231,21 @@ impl Stopped {
 
 /// Keeps the event loop of this thread's VM alive while it is active.
 #[derive(Default)]
-pub struct EventLoopKeepAlive(Cell<bool>, PhantomData<*const ()>);
+pub struct EventLoopKeepAlive(Cell<Option<SeatId>>, PhantomData<*const ()>);
 
 impl EventLoopKeepAlive {
     pub fn is_active(&self) -> bool {
-        self.0.get()
+        self.0.get().is_some()
     }
 
     pub fn set_active(&self, is_active: bool) {
-        if self.0.replace(is_active) == is_active {
+        if self.is_active() == is_active {
             return;
         }
         let event_loop = VirtualMachine::get().event_loop();
-        if is_active {
-            event_loop.ref_keep_alive();
-        } else {
-            event_loop.unref_keep_alive();
+        match self.0.replace(is_active.then(SeatId::current)) {
+            None => event_loop.ref_keep_alive(),
+            Some(seat) => seat.visit(move || event_loop.unref_keep_alive()),
         }
     }
 }
@@ -1425,4 +1425,43 @@ bun_io::link_impl_EventLoopCtx! {
 #[bun_core::define_linked(bun_event_loop)]
 pub(crate) fn __bun_js_event_loop_current() -> *mut () {
     VirtualMachine::get().event_loop_ptr()
+}
+
+/// Those of an [`EventLoop`] while another Thread has it.
+pub(crate) struct QueuesOfThread {
+    tasks: Cell<Queue>,
+    immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    yield_tasks: Cell<Vec<Task>>,
+    owes_checkpoint: Cell<bool>,
+}
+
+impl Default for QueuesOfThread {
+    fn default() -> Self {
+        Self {
+            tasks: Cell::new(Queue::init()),
+            immediate_tasks: Cell::default(),
+            yield_tasks: Cell::default(),
+            owes_checkpoint: Cell::default(),
+        }
+    }
+}
+
+impl EventLoop {
+    pub(crate) fn swap_queues(&self, other: &QueuesOfThread) {
+        // SAFETY: no borrow of either lasts across a call.
+        unsafe { core::ptr::swap(self.tasks.get(), other.tasks.as_ptr()) };
+        self.immediate_tasks.swap(&other.immediate_tasks);
+        self.yield_tasks.swap(&other.yield_tasks);
+        self.owes_checkpoint.swap(&other.owes_checkpoint);
+    }
+
+    pub(crate) fn take_queues(&self, other: &QueuesOfThread) {
+        let mut tasks = other.tasks.replace(Queue::init());
+        for task in core::iter::from_fn(|| tasks.read_item()).chain(other.yield_tasks.take()) {
+            self.enqueue_task(task);
+        }
+        let mut immediates = self.immediate_tasks.take();
+        immediates.append(&mut other.immediate_tasks.take());
+        self.immediate_tasks.set(immediates);
+    }
 }

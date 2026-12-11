@@ -16,6 +16,7 @@ struct QueuedOutput : ThreadSafeRefCounted<QueuedOutput> {
 
     Vector<char> bytes;
     RefPtr<const BunVmHandleRef> writer;
+    const void* addressee { nullptr };
     size_t written { 0 };
     int error { 0 };
     std::atomic<bool> isDone { false };

@@ -1,8 +1,10 @@
 //! Timer subsystem: setTimeout/setInterval/setImmediate scheduling and the
 //! event-loop timer heap.
 
+use bun_core::js_threads::SeatId;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
+use bun_jsc::js_threads::seats;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
@@ -290,6 +292,8 @@ pub(crate) struct All {
     first_id_of_hot_run: Cell<u64>,
     pub(crate) thread_id: std::thread::ThreadId,
     pub(crate) timers: TimerHeap,
+    /// The seat of each node that is in the heap of any but the first.
+    seats: core::cell::RefCell<bun_collections::HashMap<usize, SeatId>>,
     pub(crate) active_timer_count: Cell<i32>,
     /// Whether we have emitted a warning for passing a negative timeout duration
     pub(crate) warned_negative_number: Cell<bool>,
@@ -310,7 +314,63 @@ pub(crate) struct All {
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
+/// Those of [`All`] while another Thread has the VM.
+#[derive(Default)]
+pub(crate) struct TimersOfThread {
+    timers: TimerHeap,
+    active_timer_count: Cell<i32>,
+    immediate_ref_count: Cell<i32>,
+    delayed_at_ms: Cell<Option<i64>>,
+    zero_delay_is_due_when_idle: Cell<bool>,
+}
+
 impl All {
+    pub(crate) fn swap(&self, other: &TimersOfThread) {
+        self.timers.0.swap(&other.timers.0);
+        self.active_timer_count.swap(&other.active_timer_count);
+        self.immediate_ref_count.swap(&other.immediate_ref_count);
+        self.delayed_at_ms.swap(&other.delayed_at_ms);
+        (self.zero_delay_is_due_when_idle).swap(&other.zero_delay_is_due_when_idle);
+    }
+
+    #[cold]
+    fn note_seat(&self, node: *const EventLoopTimer) {
+        self.seats
+            .borrow_mut()
+            .insert(node.addr(), SeatId::current());
+    }
+
+    #[cold]
+    fn take_seat(&self, node: *const EventLoopTimer) -> SeatId {
+        self.seats
+            .borrow_mut()
+            .remove(&node.addr())
+            .unwrap_or_default()
+    }
+
+    /// A timer that another Thread of the VM has set stays that Thread's.
+    #[cold]
+    fn try_update_in_its_seat(
+        &self,
+        node: &EventLoopTimer,
+        timer: *const EventLoopTimer,
+        time: &Timespec,
+    ) -> bool {
+        let seat = self
+            .seats
+            .borrow()
+            .get(&timer.addr())
+            .copied()
+            .unwrap_or_default();
+        let is_foreign = node.state.get() == EventLoopTimerState::ACTIVE
+            && seat != SeatId::current()
+            && seats::is_claimed(seat);
+        if is_foreign {
+            seat.visit(|| self.update(timer, time));
+        }
+        is_foreign
+    }
+
     pub(crate) fn epoch_of_program_timers(&self) -> u32 {
         if self.timers.peek().is_some() && self.timers.has_program_timer() {
             return (self.epoch.get() << 1) | 1;
@@ -332,6 +392,7 @@ impl All {
             warned_negative_number: Cell::new(false),
             warned_not_number: Cell::new(false),
             zero_delay_is_due_when_idle: Cell::new(false),
+            seats: Default::default(),
             epoch: Cell::new(0),
             delayed_at_ms: Cell::new(None),
             immediate_ref_count: Cell::new(0),
@@ -386,6 +447,9 @@ impl All {
         } else {
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };
+            if seats::are_several() {
+                self.note_seat(timer);
+            }
             node.state.set(EventLoopTimerState::ACTIVE);
             self.delay_next_drain();
         }
@@ -409,6 +473,10 @@ impl All {
             return;
         }
         match timer.clock.get() {
+            Clock::Real if seats::are_several() => {
+                // SAFETY: it is in the heap of that seat.
+                (self.take_seat(timer)).visit(|| unsafe { self.timers.remove(timer) });
+            }
             // SAFETY: linked, in the heap of its clock.
             Clock::Real => unsafe { self.timers.remove(timer) },
             // SAFETY: as above.
@@ -423,6 +491,9 @@ impl All {
     pub(crate) fn update(&self, timer: *const EventLoopTimer, time: &Timespec) {
         // SAFETY: caller guarantees `timer` is a valid live EventLoopTimer.
         let node = unsafe { &*timer };
+        if seats::are_several() && self.try_update_in_its_seat(node, timer, time) {
+            return;
+        }
         self.remove(node);
         node.next.set(*time);
         self.insert(timer);
@@ -508,7 +579,8 @@ impl All {
 
         let maybe_now: &mut Option<Timespec> = now_out;
 
-        let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
+        let wtf_next = (self.drain_due_wtf_timers(maybe_now, vm))
+            .filter(|next| !(vm.is_js_thread() && seats::try_leave_to_any_seat(vm, next)));
 
         let reg_next = self.timers.peek().map(|first| {
             // SAFETY: `peek` returns a live heap node.
@@ -585,6 +657,9 @@ impl All {
             }
             drain.is_past_delay = true;
             self.delayed_at_ms.set(None);
+        }
+        if seats::are_several() {
+            self.take_seat(first);
         }
         self.timers.delete_min()
     }

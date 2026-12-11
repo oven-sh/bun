@@ -165,7 +165,7 @@ impl Table {
         }
     }
 
-    /// In no particular order.
+    /// In insertion order. A name that gets another symbol keeps its place.
     fn iter(&self) -> impl Iterator<Item = (&Atom, &SymbolId)> {
         self.entries().iter().map(|entry| (&entry.0, &entry.1))
     }
@@ -2465,20 +2465,7 @@ impl<'f, 's> Binder<'f, 's> {
             .entries
             .reserve_exact(self.tables.iter().map(|table| table.len()).sum());
         for table in &self.tables {
-            let start = self.b.entries.len();
-            let mut is_sorted = true;
-            let mut previous = SymbolId(0);
-            for &entry in table.entries() {
-                is_sorted &= previous <= entry.1;
-                previous = entry.1;
-                self.b.entries.push(entry);
-            }
-            // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
-            // on the order in which a hash map yields its entries.
-            if !is_sorted {
-                self.b.entries[start..].sort_short_by_number(|e| e.1);
-            }
-            debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
+            self.b.entries.extend_from_slice(table.entries());
             self.b.tables.push(self.b.entries.len() as u32);
         }
         fill_name_slots(&self.b.tables, &self.b.entries, &mut self.b.name_slots);

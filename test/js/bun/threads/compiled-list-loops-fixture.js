@@ -136,23 +136,50 @@ function scaleInto(result, factors, i) {
 function waitForFactor(result, factors, i) {
   for (let k = 0; k < 2 ** 40; k++) if ((result[k & 7] = factors[i] * 0.5) > 0) break;
 }
-function countPairs(list, count) {
-  for (let i = 0; i < count; i += 2) {
-    list[i] = list[i] * 1 + 0.5;
-    list[i + 1] += 0.5;
-  }
-}
 function countAt(list, count, distance) {
   for (let i = 0; i < count; i++) {
     list[i] = list[i] * 1 + 0.5;
     list[i + distance] += 0.5;
   }
 }
+function pushScaled(list) {
+  const result = [];
+  for (let i = 0; i < list.length; i++) result.push(list[i] * 2.5);
+  return result;
+}
+function storeFlipped(list) {
+  const result = [];
+  for (let i = 0; i < list.length; i++) result[i] = list[i] ^ 5;
+  return result;
+}
+function packCharacters(text) {
+  const words = [];
+  for (let i = 0; i < text.length; i++) words[i >>> 2] |= text.charCodeAt(i) << (24 - (i % 4) * 8);
+  return words;
+}
+function pushOntoPublished(list, box) {
+  const result = [];
+  box.list = result;
+  for (let i = 0; i < list.length; i++) result.push(list[i] | 0);
+  return result;
+}
+function storeIntoPublished(list, box) {
+  const result = [];
+  box.list = result;
+  for (let i = 0; i < list.length; i++) result[i] |= list[i];
+  return result;
+}
+function addToPublished(list, box) {
+  const result = [0, 0];
+  box.list = result;
+  for (let i = 0; i < list.length; i++) result[i & 1] = (result[i & 1] + list[i]) | 0;
+  return result;
+}
 const overSeveralLists = {
+  fillLiterals: (a, b) => [pushScaled(a), storeFlipped(a), packCharacters(show(b))],
   addDigits: (a, b) => addDigits(holderOf(a), holderOf(b), 4),
   multiplyInto: (a, b) => multiplyInto(a, b.slice(0, 2), b.slice(0, 2)),
   scaleInto: (a, b) => scaleInto(a, b, 1),
-  countPairs: a => countPairs(a, 4),
   countAt: (a, b) => countAt(a, 3, b.length & 1),
 };
 
@@ -209,12 +236,11 @@ const cases = {
   },
   storesToDoublesAreKept() {
     race({
-      make: () => doubles(48),
+      make: round => doubles(round & 8 ? 48 : 3000),
       use(list, uses) {
-        for (let i = 0; i < 48; i++) {
-          same(list[i], uses);
-          list[i] = identity(uses + 1);
-        }
+        for (let i = 0; i < 48; i++) same(list[i], uses);
+        // A read would wait for the other thread.
+        for (let i = 0; i < 48 * 16; i++) list[i >> 4] = identity(uses + 1);
       },
       disturb: reshape,
     });
@@ -254,16 +280,22 @@ const cases = {
   // An insertion leaves holes while it has the lock, and a shift moves the lengths to where an element was.
   readOfOwnerFindsOnlyElements() {
     const read = opaque((list, key) => list[key]);
+    const changes = [
+      list => (list.shift(), list.unshift(7, 7), list.shift()),
+      list => list.push(list.shift()),
+      list => (list.splice(0, 0, 7, 7), list.splice(2, 2)),
+      list => (list.unshift(7, 7, 7, 7, 7), (list.length -= 5)),
+    ];
     race({
-      make: round => (round & 1 ? shifted(integers(200, 7)) : integers(100, 7)),
+      make: round => (round & 4 ? integers(round & 8 ? 100 : 4, 7) : shifted(integers(200, 7))),
       use(list) {
         for (let i = 0; i < 64; i++) same(read(list, i & 1), 7);
       },
-      disturb(list) {
-        for (let i = 0; i < 40; i++) {
-          list.shift();
-          list.unshift(7, 7);
-          list.shift();
+      disturb(list, round) {
+        for (let i = 0; i < 500; i++) {
+          changes[round & 3](list);
+          // Or the reader would spend its time waiting for the lock.
+          for (let j = (i % 100) * 8; j > 0; j--) Atomics.load(word, 96);
         }
       },
     });
@@ -319,14 +351,49 @@ const cases = {
       disturb: factors => (factors[3] = 1),
     });
   },
+  copiesHoldOnlyElements() {
+    race({
+      make: round => (round & 8 ? doubles : integers)(round & 16 ? 5000 : 40, 2),
+      use(list) {
+        for (const element of opaque(pushScaled(list)))
+          same(element === 5 || element === 1.25 || element !== element, true);
+        for (const element of opaque(storeFlipped(list))) same(element === 7 || element === 5, true);
+      },
+      disturb(list, round) {
+        const length = list.length;
+        for (let i = 0; i < 20; i++) {
+          list.length = round % 7;
+          list.push(...integers(Math.min(length, 100), 2));
+        }
+        reshape(list, round);
+      },
+    });
+  },
+  publishedLiteralLosesNoStore() {
+    const ones = integers(20_000, 1);
+    for (const fill of [pushOntoPublished, storeIntoPublished, addToPublished]) {
+      race({
+        make: () => ({ list: [] }),
+        use(box) {
+          const list = fill(ones, box);
+          same(list.length < 100 ? list[0] + list[1] : list.filter(element => element === 1).length, ones.length);
+        },
+        disturb(box, round) {
+          for (let i = 0; i < 100_000 && !box.list.length; i++);
+          box.list.push(round & 1 ? 0.5 : "text", "and", "more");
+        },
+      });
+    }
+  },
   // The hole sends a turn to the generic copy, behind its first store.
   storeIsNeverTakenBack() {
+    const one = doubles(1, 1);
     race({
       make: () => doubles(2),
       use(list) {
         list.length = 1;
         list.length = 2;
-        countPairs(list, 2);
+        multiplyInto(list, one, one);
       },
       disturb(list) {
         for (let i = 0, last = 0; i < 2000; i++) {
@@ -335,7 +402,7 @@ const cases = {
           last = seen;
         }
       },
-      check: (list, uses) => same(list[0], uses / 2),
+      check: (list, uses) => same(list[0], uses),
     });
   },
   sortOfTextsLosesNoElement() {

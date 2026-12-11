@@ -43,6 +43,8 @@ describe.each([
     "loopOverPropertiesLosesNoStore",
     "loopSeesOtherProperty",
     "loopSeesOtherFactor",
+    "copiesHoldOnlyElements",
+    "publishedLiteralLosesNoStore",
     "storeIsNeverTakenBack",
     "sortOfTextsLosesNoElement",
     "sortOfNumbersStoresOnlyElements",
@@ -51,3 +53,40 @@ describe.each([
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+test("a call of a method that is assigned to a prototype is compiled once", async () => {
+  const source = (calls: number) => `
+    function Counter() {
+      this.count = 0;
+    }
+    function install(step) {
+      Counter.prototype.add = function (n) {
+        return (this.count += n * step);
+      };
+    }
+    install(2);
+    install(1);
+    Counter.prototype.addAll = function () {
+      ${Array.from({ length: calls }, (_, i) => `if (this.count >= 0) this.add(${i + 1});`).join("\n")}
+      return this.count;
+    };
+    globalThis.Counter = Counter;
+    function count() {
+      const counter = new Counter();
+      for (let i = 0; i < 100; i++) counter.addAll();
+      return counter.count;
+    }
+    console.log(new Thread(count).join());
+  `;
+  using dir = tempDir("threads-assigned-methods", { "1.js": source(1), "20.js": source(20) });
+  const [few, many] = await Promise.all(
+    [1, 20].map(async calls => {
+      const executable = join(String(dir), `${calls}.exe`);
+      const flags = ["--aot-testing=ShareEverything", "--outfile", executable];
+      expect(await run(bunExe(), "compile", ...flags, join(String(dir), `${calls}.js`))).toMatchObject({ exitCode: 0 });
+      expect(await run(executable)).toEqual({ stdout: `${50 * calls * (calls + 1)}\n`, stderr: "", exitCode: 0 });
+      return Bun.file(executable).size;
+    }),
+  );
+  expect(many - few).toBeLessThan(256 * 1024);
+}, 120_000);

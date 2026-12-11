@@ -572,6 +572,8 @@ impl Build<'_> {
                         .application
                         .left_out
                         .holds_every_load_by_unknown_name),
+            rereads_files_with_threads: self.uses_js_threads()
+                && loaded.contents.run.loads.reads_files_from_disk(),
         };
         let known = (loaded.known_library_regions)();
         find_reached_runtime_code(&reach_input, known, &self.parallel_runner())

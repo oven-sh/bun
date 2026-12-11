@@ -8046,7 +8046,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// assignment. `u32::MAX` is `math.MaxInt32`.
     ///
     /// tsc also walks a function below a node that no walk enters, such as the function in
-    /// `class C extends mix(function () {})`, if it gets there before it has walked an enclosing
+    /// `enum E { A = (function () {})() }`, if it gets there before it has walked an enclosing
     /// function. That depends on the order of the checks, and isn't done here.
     fn last_assignment_pos(&self, file: FileId, symbol: SymbolId) -> u32 {
         let known = &self.flow_memo.last_assignment_positions;

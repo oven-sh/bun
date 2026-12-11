@@ -31104,6 +31104,55 @@ export function ownParameterIsNotNarrowedOutside(key: string | null) {
       expect(exitCode).toBe(1);
     });
 
+    // `markNodeAssignments` goes into what a class extends or implements and into the operand of `f<T>`. It skips an
+    // interface as a whole.
+    test("an assignment below `f<T>`, or in what a class extends or implements, ends the narrowing in a closure", async () => {
+      using dir = project({
+        "a.ts": `declare function id<T>(value: T): T;
+declare function mix(callback: () => void): new () => object;
+interface I {}
+export function instantiated(x: string | number) {
+  if (typeof x === "string") {
+    const length = () => x.length;
+    return [length, (x = 1, id)<string>];
+  }
+}
+export function implemented(x: string | number) {
+  if (typeof x === "string") {
+    const length = () => x.length;
+    class C implements (x = 1, I) {}
+    return [length, C];
+  }
+}
+export function nested(x: string | number) {
+  if (typeof x === "string") {
+    const length = () => x.length;
+    return [length, class extends mix(() => { x = 1; }) {}];
+  }
+}
+export function inInterface(x: string | number) {
+  if (typeof x === "string") {
+    const length = () => x.length;
+    interface J extends (x = 1, I) {}
+    return (j: J) => [length, j];
+  }
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,28): error TS2339: Property 'length' does not exist on type 'string | number'.
+          Property 'length' does not exist on type 'number'.
+        a.ts(12,28): error TS2339: Property 'length' does not exist on type 'string | number'.
+          Property 'length' does not exist on type 'number'.
+        a.ts(13,24): error TS2500: A class can only implement an identifier/qualified-name with optional type arguments.
+        a.ts(19,28): error TS2339: Property 'length' does not exist on type 'string | number'.
+          Property 'length' does not exist on type 'number'.
+        a.ts(26,25): error TS2499: An interface can only extend an identifier/qualified-name with optional type arguments."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7022 for a generic call argument asserted to a mapped type that includes what's being declared", async () => {
       using dir = project({
         "a.ts": `export {};

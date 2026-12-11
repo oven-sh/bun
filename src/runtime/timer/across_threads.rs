@@ -61,6 +61,11 @@ impl SharedState {
     }
 
     #[inline]
+    pub(super) fn has_requests(&self) -> bool {
+        self.requests.load(Ordering::Relaxed) != 0
+    }
+
+    #[inline]
     pub(super) fn has(&self, request: Request) -> bool {
         self.requests.load(Ordering::Relaxed) & request as u8 != 0
     }

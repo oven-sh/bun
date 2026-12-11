@@ -694,6 +694,7 @@ pub mod ast {
 
     pub struct CompoundAtom<'arena> {
         pub atoms: &'arena [SimpleAtom<'arena>],
+        /// The word has `{`, `,` and `}`. Brace expansion reads it, and so does the expansion of a `~` after the first atom.
         pub(crate) brace_expansion_hint: bool,
         pub(crate) glob_hint: bool,
     }
@@ -1522,6 +1523,14 @@ impl<'bump> Parser<'bump> {
                             break;
                         }
                     }
+                    Token::Tilde => {
+                        let _ = self.expect(TokenTag::Tilde);
+                        atoms.push(ast::SimpleAtom::Tilde);
+                        if next_delimits {
+                            let _ = self.r#match(TokenTag::Delimit);
+                            break;
+                        }
+                    }
                     Token::BraceBegin => {
                         has_brace_open = true;
                         let _ = self.expect(TokenTag::BraceBegin);
@@ -1580,14 +1589,8 @@ impl<'bump> Parser<'bump> {
                     | Token::DoubleQuotedText(txtrng)
                     | Token::Text(txtrng) => {
                         let _ = self.advance();
-                        let mut txt = self.text(txtrng);
-                        if peeked.tag() == TokenTag::Text && !txt.is_empty() && txt[0] == b'~' {
-                            txt = &txt[1..];
-                            atoms.push(ast::SimpleAtom::Tilde);
-                            if !txt.is_empty() {
-                                atoms.push(ast::SimpleAtom::Text(txt));
-                            }
-                        } else if txt.is_empty()
+                        let txt = self.text(txtrng);
+                        if txt.is_empty()
                             && (peeked.tag() == TokenTag::SingleQuotedText
                                 || peeked.tag() == TokenTag::DoubleQuotedText)
                         {
@@ -1960,6 +1963,7 @@ pub enum TokenTag {
     Redirect,
     Asterisk,
     DoubleAsterisk,
+    Tilde,
     Semicolon,
     Newline,
     BraceBegin,
@@ -1999,6 +2003,8 @@ pub enum Token {
     /// `*`
     Asterisk,
     DoubleAsterisk,
+    /// An unquoted `~` that can start a word: tilde expansion. Every other `~` is text.
+    Tilde,
 
     /// ;
     Semicolon,
@@ -2069,6 +2075,7 @@ impl Token {
             Token::Redirect(_) => b"`>`",
             Token::Asterisk => b"`*`",
             Token::DoubleAsterisk => b"`**`",
+            Token::Tilde => b"`~`",
             Token::Semicolon => b"`;`",
             Token::Newline => b"`\\n`",
             Token::BraceBegin => b"`{`",
@@ -2169,6 +2176,53 @@ enum AddDelimiter {
     AfterWord,
 }
 
+/// What a token is to the word around it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    /// Text, a quoted string, `$VAR`, `$(...)`, `*` or `~`.
+    Part,
+    /// `{`, `,` or `}`: a part of a word, and brace expansion can start a word after it.
+    BracePunct,
+    /// An operator, a delimiter, or the start of a substitution.
+    Boundary,
+}
+
+impl TokenTag {
+    fn word_class(self) -> WordClass {
+        match self {
+            TokenTag::Var
+            | TokenTag::VarArgv
+            | TokenTag::Text
+            | TokenTag::SingleQuotedText
+            | TokenTag::DoubleQuotedText
+            | TokenTag::CmdSubstEnd
+            | TokenTag::Asterisk
+            | TokenTag::Tilde => WordClass::Part,
+
+            TokenTag::BraceBegin | TokenTag::Comma | TokenTag::BraceEnd => WordClass::BracePunct,
+
+            // `**` is a part of a word that whitespace does not end: https://github.com/oven-sh/bun/issues/18656
+            TokenTag::DoubleAsterisk
+            | TokenTag::Pipe
+            | TokenTag::DoublePipe
+            | TokenTag::Ampersand
+            | TokenTag::DoubleAmpersand
+            | TokenTag::Redirect
+            | TokenTag::Semicolon
+            | TokenTag::Newline
+            | TokenTag::CmdSubstBegin
+            | TokenTag::CmdSubstQuoted
+            | TokenTag::OpenParen
+            | TokenTag::CloseParen
+            | TokenTag::JSObjRef
+            | TokenTag::DoubleBracketOpen
+            | TokenTag::DoubleBracketClose
+            | TokenTag::Delimit
+            | TokenTag::Eof => WordClass::Boundary,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BacktrackSnapshot<'src, const ENCODING: StringEncoding> {
     chars: ShellCharIter<'src, ENCODING>,
@@ -2187,6 +2241,9 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     /// Keeps track of the end of a "word", indexes into the string pool (`buf`),
     /// anytime characters are added to the string pool this needs to be updated
     pub(crate) j: u32,
+
+    /// The offset of the last unquoted `~` that can start a word. `break_word` makes it a `Tilde` token when the pending text starts there.
+    pub(crate) tilde_at: Option<u32>,
 
     pub(crate) strpool: bun_alloc::ArenaVec<'bump, u8>,
     pub(crate) tokens: bun_alloc::ArenaVec<'bump, Token>,
@@ -2224,6 +2281,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             js_string_ranges: bun_alloc::ArenaVec::new_in(bump),
             word_start: 0,
             j: 0,
+            tilde_at: None,
             delimit_quote: false,
             in_subshell: None,
             subshell_depth: 0,
@@ -2271,6 +2329,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             subshell_depth: self.subshell_depth + 1,
             word_start: self.word_start,
             j: self.j,
+            tilde_at: self.tilde_at,
             delimit_quote: false,
             string_refs: self.string_refs,
             jsobjs_len: self.jsobjs_len,
@@ -2605,6 +2664,20 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             self.tokens.push(Token::BraceEnd);
                             fell_through = true;
                         }
+                        // tilde expansion
+                        c if c == u32::from(b'~') => {
+                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'~' as usize));
+                            if self.chars.state == CharState::Normal
+                                && self.word_start == self.j
+                                && !self
+                                    .tokens
+                                    .last()
+                                    .is_some_and(|tok| tok.tag().word_class() == WordClass::Part)
+                            {
+                                self.tilde_at = Some(self.j);
+                            }
+                            break 'escaped;
+                        }
                         // Command substitution
                         c if c == u32::from(b'`') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'`' as usize));
@@ -2621,6 +2694,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 self.tokens.push(Token::CmdSubstEnd);
                                 return Ok(());
                             } else {
+                                // An interpolated value is data: it does not join the first word of the substitution.
+                                if self
+                                    .js_string_ranges
+                                    .last()
+                                    .is_some_and(|range| range.end > self.word_start)
+                                {
+                                    self.break_word(AddDelimiter::No)?;
+                                }
                                 self.eat_subshell(SubShellKind::Backtick)?;
                             }
                             fell_through = true;
@@ -2944,50 +3025,30 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
     }
 
     fn break_word(&mut self, add_delimiter: AddDelimiter) -> Result<(), LexerError> {
-        let start: u32 = self.word_start;
+        let mut start: u32 = self.word_start;
         let end: u32 = self.j;
         if start != end || self.is_immediately_escaped_quote() {
-            let tok: Token = match self.chars.state {
-                CharState::Normal => Token::Text(TextRange { start, end }),
-                CharState::Single => Token::SingleQuotedText(TextRange { start, end }),
-                CharState::Double => Token::DoubleQuotedText(TextRange { start, end }),
-            };
-            self.tokens.push(tok);
+            let tilde = self.tilde_at == Some(start);
+            if tilde {
+                self.tokens.push(Token::Tilde);
+                start += 1;
+            }
+            if !tilde || start != end {
+                let tok: Token = match self.chars.state {
+                    CharState::Normal => Token::Text(TextRange { start, end }),
+                    CharState::Single => Token::SingleQuotedText(TextRange { start, end }),
+                    CharState::Double => Token::DoubleQuotedText(TextRange { start, end }),
+                };
+                self.tokens.push(tok);
+            }
             if add_delimiter != AddDelimiter::No {
                 self.tokens.push(Token::Delimit);
             }
         } else if add_delimiter == AddDelimiter::AfterWord
-            && !self.tokens.is_empty()
-            && match self.tokens[self.tokens.len() - 1].tag() {
-                TokenTag::Var
-                | TokenTag::VarArgv
-                | TokenTag::Text
-                | TokenTag::SingleQuotedText
-                | TokenTag::DoubleQuotedText
-                | TokenTag::BraceBegin
-                | TokenTag::Comma
-                | TokenTag::BraceEnd
-                | TokenTag::CmdSubstEnd
-                | TokenTag::Asterisk => true,
-
-                TokenTag::Pipe
-                | TokenTag::DoublePipe
-                | TokenTag::Ampersand
-                | TokenTag::DoubleAmpersand
-                | TokenTag::Redirect
-                | TokenTag::DoubleAsterisk
-                | TokenTag::Semicolon
-                | TokenTag::Newline
-                | TokenTag::CmdSubstBegin
-                | TokenTag::CmdSubstQuoted
-                | TokenTag::OpenParen
-                | TokenTag::CloseParen
-                | TokenTag::JSObjRef
-                | TokenTag::DoubleBracketOpen
-                | TokenTag::DoubleBracketClose
-                | TokenTag::Delimit
-                | TokenTag::Eof => false,
-            }
+            && self
+                .tokens
+                .last()
+                .is_some_and(|tok| tok.tag().word_class() != WordClass::Boundary)
         {
             self.tokens.push(Token::Delimit);
             self.delimit_quote = false;
@@ -3192,18 +3253,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         let start = self.j;
         self.append_string_to_str_pool(bunstr)?;
         self.js_string_ranges.push(TextRange { start, end: self.j });
-        // Interpolated values are data, not shell syntax. If the value would
-        // begin its Text token with `~`, flush it as a quoted-text token so the
-        // parser does not re-interpret it as tilde expansion. Values that
-        // cannot be misread stay coalesced with the surrounding word so that
-        // literal source text after the interpolation (e.g. `${name}~bak`)
-        // keeps its meaning.
-        if self.chars.state == CharState::Normal && self.strpool.get(start as usize) == Some(&b'~')
-        {
-            self.tokens
-                .push(Token::DoubleQuotedText(TextRange { start, end: self.j }));
-            self.word_start = self.j;
-        }
         Ok(())
     }
 

@@ -789,6 +789,120 @@ describe("bunshell", () => {
         .runAsTest("cmd subst as last atom");
     });
 
+    // As in sh, only an unquoted `~` at the start of a word is the home directory.
+    describe("only an unquoted tilde at the start of a word", () => {
+      const env = { ...bunEnv, HOME: "/home/user", USERPROFILE: "/home/user" };
+
+      TestBuilder.command`echo \~ "\~" '~' ~`
+        .env(env)
+        .stdout("~ \\~ ~ /home/user\n")
+        .runAsTest("a backslash or a quote makes the tilde text");
+
+      const cases: [script: string, stdout: string][] = [
+        // A backslash quotes the tilde. So do quotes.
+        [String.raw`echo \~/x \~\/x a \~ b`, "~/x ~/x a ~ b"],
+        [String.raw`echo \~$UNSET "a"\~ {\~,b}`, "~ a~ ~ b"],
+        [String.raw`echo $(echo \~)`, "~"],
+        [String.raw`[[ \~ == "~" ]] && echo same`, "same"],
+        [`echo '~' '~/x' "~" "~/x"`, "~ ~/x ~ ~/x"],
+        // A tilde after another part of its word does not start the word.
+        [`echo "x"~ a"b"~/x ""~ ''~/x`, "x~ ab~/x ~ ~/x"],
+        [`echo $UNSET~ $UNSET~/x $(echo x)~`, "~ ~/x x~"],
+        [`SHA=abc123 && echo $SHA~1 $SHA~{1,2}`, "abc123~1 abc123~1 abc123~2"],
+        [`A="x"~ && echo $A`, "x~"],
+        [`echo {a,b}"x"~ {a,b}'x'~ {a,b}$UNSET~ {a,b}$(echo z)~ {a,b}$~`, "ax~ bx~ ax~ bx~ a~ b~ az~ bz~ a$~ b$~"],
+        // A script with a non-ASCII character uses the other instance of the lexer.
+        [String.raw`echo \~ "é"~ $(echo é)~ ~/é`, "~ é~ é~ /home/user/é"],
+        // `{`, `,` and `}` that make no brace expansion are text.
+        [`echo a,~ {~ {~} }~`, "a,~ {~ {~} }~"],
+        [`echo ~/a,~/b --ignore=a,~/b`, "/home/user/a,~/b --ignore=a,~/b"],
+        // No word of a brace expansion starts with the tilde when the word has a part before its first `{`.
+        [`echo x{~,y} file{,~} ""{~,x} --d={~,x} host:{~/a,~/b}`, "x~ xy file file~ ~ x --d=~ --d=x host:~/a host:~/b"],
+        [`echo --ignore=a,~/b,{x} --exclude={a},~/b`, "--ignore=a,~/b,{x} --exclude={a},~/b"],
+        [`echo ~{~,a} ~/x{~,y}`, "~~ ~a /home/user/x~ /home/user/xy"],
+        // A brace expansion that starts the word makes words, and a tilde can start each of them.
+        [
+          `echo {~,a} {a,~} {~/a,~/b} {,}~`,
+          "/home/user a a /home/user /home/user/a /home/user/b /home/user /home/user",
+        ],
+        [`echo ~{a,b} ~/{a,b}`, "~a ~b /home/user/a /home/user/b"],
+        // A tilde at the start of a word is the home directory, also when another tilde follows in the word.
+        [`echo ~/a~ ~/~ ~a~`, "/home/user/a~ /home/user/~ ~a~"],
+        [`[[ ~ == /home/user ]] && echo same`, "same"],
+        [`echo $(echo ~) && (echo ~) && echo ~|cat`, "/home/user\n/home/user\n/home/user"],
+        // A tilde that follows an escaped one, or a character, was never the home directory.
+        [String.raw`echo \~~ \~nobody x\~ ~\~`, "~~ ~nobody x~ ~~"],
+        [String.raw`A=\~ && echo $A`, "~"],
+      ];
+      for (const [script, stdout] of cases) {
+        TestBuilder.command`${{ raw: script }}`
+          .env(env)
+          .stdout(stdout + "\n")
+          .runAsTest(script);
+      }
+
+      // Not fixed yet. Each row has what bash prints, and what Bun Shell prints now.
+      const known: [script: string, bash: string, now: string][] = [
+        // Tilde expansion runs before brace expansion.
+        [
+          `echo {a,b}~ {HEAD,main}~1 {a,}~`,
+          "a~ b~ HEAD~1 main~1 a~ /home/user",
+          "a/home/user b/home/user HEAD/home/user1 main/home/user1 a/home/user /home/user",
+        ],
+        [`echo {~x,y} {~},a`, "~x y {~},a", "/home/userx y {/home/user},a"],
+        // Text before a backtick is lexed into the substitution: https://github.com/oven-sh/bun/pull/38479
+        ["echo ~/d/`echo z`/", "/home/user/d/z/", "/, after `command not found: /home/user/d/echo`"],
+      ];
+      for (const [script, bash, now] of known) {
+        TestBuilder.command`${{ raw: script }}`
+          .env(env)
+          .stdout(bash + "\n")
+          .todo(`prints ${now}`)
+          .runAsTest(script);
+      }
+
+      TestBuilder.command`echo *~`
+        .ensureTempDir()
+        .file("notes.txt", "")
+        .file("notes.txt~", "")
+        .env(env)
+        .stdout("notes.txt~\n")
+        .runAsTest("a glob that ends in a tilde");
+
+      // `**` does not end its word before a space (https://github.com/oven-sh/bun/issues/18656), so `** ~` is one glob.
+      TestBuilder.command`echo ** ~`
+        .ensureTempDir()
+        .file("notes.txt~", "")
+        .env(env)
+        .exitCode(1)
+        .stderr("bun: no matches found: **/home/user\n")
+        .runAsTest("a tilde after `**` and a space is the home directory, not text");
+
+      {
+        const builder = TestBuilder.command`rm -rf \~ "$UNSET"{~,.bak} && echo new > \~`
+          .ensureTempDir()
+          .directory("home")
+          .file("home/keep", "keep")
+          .file("~", "old");
+        const home = join(builder.getTempDir(), "home").replaceAll("\\", "/");
+        builder
+          .env({ ...bunEnv, HOME: home, USERPROFILE: home })
+          .fileEquals("~", "new\n")
+          .fileEquals("home/keep", "keep")
+          .runAsTest("rm -rf and a redirect use the file named ~, not the home directory");
+      }
+
+      {
+        const builder = TestBuilder.command`echo hi >~/f && cat <~/f`.ensureTempDir();
+        const home = builder.getTempDir().replaceAll("\\", "/");
+        builder
+          .env({ ...bunEnv, HOME: home, USERPROFILE: home })
+          .stdout("hi\n")
+          .fileEquals("f", "hi\n")
+          .runAsTest("a tilde directly after a redirect operator");
+      }
+    });
+
     describe("interpolated values", async () => {
       // A `~` that comes from an interpolated value is data, not syntax.
       TestBuilder.command`echo ${"~"}/x`.stdout("~/x\n").runAsTest("interpolated tilde stays literal");
@@ -798,6 +912,21 @@ describe("bunshell", () => {
       TestBuilder.command`echo ${"a b"}~bak`
         .stdout("a b~bak\n")
         .runAsTest("backup-suffix idiom after interpolated value");
+      TestBuilder.command`echo ${"~"}~bak ${""}~bak ${"~"}{~,a}`
+        .stdout("~~bak ~bak ~~ ~a\n")
+        .runAsTest("literal tilde after an interpolated tilde or an empty value");
+      {
+        const builder = TestBuilder.command`[[ -d ${"~"}]] && echo yes`.ensureTempDir().directory("~");
+        // No directory is at this path, so only the directory named `~` gives `yes`.
+        const home = join(builder.getTempDir(), "no-home").replaceAll("\\", "/");
+        builder
+          .env({ ...bunEnv, HOME: home, USERPROFILE: home })
+          .stdout("yes\n")
+          .runAsTest("interpolated tilde directly before ]]");
+      }
+      TestBuilder.command`echo ${"~x"}${{ raw: "`echo z`" }} ${"a b"}${{ raw: "`echo z`" }}`
+        .stdout("~xz a bz\n")
+        .runAsTest("interpolated value directly before a backtick substitution");
     });
   });
 

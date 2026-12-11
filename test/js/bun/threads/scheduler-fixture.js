@@ -113,6 +113,17 @@ const sourcesOfEvents = {
 
 const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
 
+// Returns a function that throws unless it is called on this carrier.
+function expectThisCarrier() {
+  if (isLinux) {
+    const expected = kernelThread();
+    return () => assert.strictEqual(kernelThread(), expected);
+  }
+  // An empty function, which belongs to the VM that has instantiated it.
+  const code = Buffer.from("0061736d0100000001040160000003020100070501016600000a040102000b", "hex");
+  return new WebAssembly.Instance(new WebAssembly.Module(code)).exports.f;
+}
+
 // With lending, the main thread's VM ends up on another kernel thread. Says whether it has.
 function tryToMoveMainThread() {
   const spin = time => {
@@ -324,9 +335,9 @@ const cases = {
 
   async "a Thread starts when a server has one carrier and a blocked Thread the other"() {
     const [isBlocked, isListening] = [barrier(2), barrier(2)];
-    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, placeOfBlocked: 0, url: "" };
+    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, expectCarrierOfBlocked: null, url: "" };
     const blocked = new Thread(() => {
-      state.placeOfBlocked = kernelThread();
+      state.expectCarrierOfBlocked = expectThisCarrier();
       isBlocked();
       Atomics.wait(state, "isOver", 0);
     });
@@ -346,12 +357,12 @@ const cases = {
       await server.stop(true);
     });
     Atomics.wait(state, "isSpinning", 0);
-    const placeOfEnded = await new Thread(kernelThread).asyncJoin();
+    const misplaced = await new Thread(() => state.expectCarrierOfBlocked()).asyncJoin().catch(error => error);
     Atomics.store(state, "shouldServe", 1);
     isListening();
     try {
       // With lending, the kernel's thread does not tell the carrier.
-      if (!process.env.BUN_JSC_useJSThreadLending) assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      if (!process.env.BUN_JSC_useJSThreadLending) assert.ifError(misplaced);
       assert.strictEqual(await (await fetch(state.url)).text(), "up");
       assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
     } finally {

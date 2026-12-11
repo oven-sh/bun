@@ -34344,6 +34344,38 @@ export const results: never = [infer1(1), infer2({ a: 1 })];
       expect(exitCode).toBe(1);
     });
 
+    // `U<"a", P>` is true for `"a"`, and TypeScript goes on with `I<P>` in a loop. What it defers there is a new type
+    // for every instantiation that it began with. Only what `I<P>` itself is instantiated to is stored for `I`.
+    test("a conditional type deferred after a tail call is a type of its own for each instantiation that leads to it", async () => {
+      using dir = project({
+        "a.ts": `type I<P> = P extends string ? 1 : 2;
+type U<T, P> = T extends string ? I<P> : never;
+type Two<T, P> = { a: T extends string ? I<P> : never; b: T extends string ? I<P> : 0 };
+export function f<P>(two: Two<"x", P>) {
+  type Local<T> = T extends string ? I<P> : never;
+  const sameCall: U<"a", P> | U<"a", P> = "s";
+  const twoCalls: U<"a", P> | U<"b", P> = "s";
+  const noTailCall: U<"a", P> | I<P> = "s";
+  const members: U<"a" | "b", P> = "s";
+  const memberOfTwoUnions: U<"a" | "b", P> | U<"a" | "c", P> = "s";
+  const twoRoots: typeof two.a | typeof two.b = "s";
+  const sameArguments: Local<"a"> | Local<"b"> | I<P> = "s";
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,9): error TS2322: Type '"s"' is not assignable to type 'I<P>'.
+        a.ts(7,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P>'.
+        a.ts(8,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P>'.
+        a.ts(9,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P>'.
+        a.ts(10,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P> | I<P> | I<P>'.
+        a.ts(11,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P>'.
+        a.ts(12,9): error TS2322: Type '"s"' is not assignable to type 'I<P> | I<P> | I<P>'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // Declarations are emitted even after syntax errors. `app` parses the .d.ts files that `lib` emits.
     test("emits an export declaration whose module specifier is missing or parenthesized", async () => {
       const globals =

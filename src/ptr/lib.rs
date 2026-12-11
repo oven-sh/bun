@@ -7,6 +7,7 @@
 // Tests lock std's Mutex: bun_threading depends on this crate.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 #![warn(unused_must_use)]
+#![feature(derive_coerce_pointee)]
 //! The `ptr` module contains smart pointer types that are used throughout Bun.
 //!
 //! Per PORTING.md §Pointers, most consumers of `bun.ptr.*` map directly to std
@@ -34,7 +35,7 @@ mod aliasable_box;
 pub use aliasable_box::AliasableBox;
 
 mod intrusive_ptr;
-pub use intrusive_ptr::{IntrusivePtr, Unique};
+pub use intrusive_ptr::{IntrusivePtr, Unique, UniqueMut};
 
 pub mod weak_ptr;
 
@@ -141,22 +142,6 @@ impl<T: ?Sized> BackRef<T, Mut> {
         )
     }
 
-    /// Mutably borrow the pointee.
-    ///
-    /// # Safety
-    /// Caller must guarantee no other `&` or `&mut` to the pointee is live for
-    /// the returned borrow's duration (same uniqueness rule as
-    /// `NonNull::as_mut`). The `BackRef` invariant guarantees liveness and
-    /// alignment but *not* exclusivity — that is a per-call-site obligation.
-    #[inline]
-    pub unsafe fn get_mut(&mut self) -> &mut T {
-        // SAFETY: caller guarantees exclusivity; BackRef invariant guarantees
-        // liveness/alignment; `Mut` records write provenance.
-        unsafe { self.0.as_mut() }
-    }
-}
-
-impl<T: ?Sized> BackRef<T, Mut> {
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
         self.0.as_ptr()

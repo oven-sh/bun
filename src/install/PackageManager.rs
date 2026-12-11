@@ -554,11 +554,8 @@ pub struct PackageManager {
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
-    // The HTTP thread takes the requests of both batches in their boxes.
-    #[expect(clippy::vec_box)]
-    pub(crate) network_tarball_batch: Vec<Box<http::AsyncHTTP<'static>>>,
-    #[expect(clippy::vec_box)]
-    pub(crate) network_resolve_batch: Vec<Box<http::AsyncHTTP<'static>>>,
+    pub(crate) network_tarball_batch: Vec<http::ReadyRequest>,
+    pub(crate) network_resolve_batch: Vec<http::ReadyRequest>,
     pub(crate) network_task_fifo: NetworkQueue,
     pub(crate) retry_queue: crate::retry_timer::RetryQueue,
     /// Joins `task_batch` in `flush_dependency_queue`.
@@ -1020,15 +1017,8 @@ impl PackageManager {
         Ok(())
     }
 
-    pub fn http_proxy(&self, url: &URL<'_>) -> Option<URL<'static>> {
-        // `env_mut()` yields an unbounded `&'a Loader` (process-lifetime
-        // singleton), so the returned `URL<'_>` borrows for `'static`.
-        self.env_mut().get_http_proxy_for(url)
-    }
-
-    /// The proxy settings in the environment. They are passed along with `http_proxy` so that a
-    /// redirect uses the proxy that applies to its own URL.
-    pub(crate) fn proxy_settings(&self) -> Option<Box<http::ProxySettings>> {
+    /// The proxy settings in the environment.
+    pub(crate) fn proxy_settings(&self) -> Option<http::ProxySettings<'static>> {
         http::ProxySettings::from_env(self.env())
     }
 
@@ -1054,14 +1044,12 @@ impl PackageManager {
         headers_buf: &'a [u8],
         body: &'a [u8],
     ) -> Box<http::AsyncHTTP<'a>> {
-        let http_proxy = self.http_proxy(&url);
         let mut req = http::AsyncHTTP::init_sync(
             method,
             url,
             headers,
             headers_buf,
             body,
-            http_proxy,
             self.proxy_settings(),
             http::FetchRedirect::Follow,
         );

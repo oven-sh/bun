@@ -11,6 +11,7 @@ use bun_ptr::{IntrusivePtr as _, Unique};
 use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
+use crate::network_task::Streaming;
 use crate::npm;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
@@ -382,7 +383,7 @@ pub(crate) fn run_tasks(
                     {
                         task.retried += 1;
                         let armed = retry_timer::arm(manager, task.retried, &task.response);
-                        // `notify` keeps the metadata it finds here if the next attempt gets none.
+                        // Otherwise `on_finish` reuses this metadata if the next attempt receives none.
                         task.response = Default::default();
 
                         if manager.options.log_level.is_verbose() {
@@ -586,7 +587,7 @@ pub(crate) fn run_tasks(
                 // Task, except when the connection failed mid-body:
                 // `TarballStream::finish()` then un-commits and sends the
                 // NetworkTask back here to be retried like any failed download.
-                debug_assert!(!task.streaming_committed);
+                debug_assert!(!matches!(task.streaming, Streaming::Committed(_)));
 
                 let (download_failed, retry) =
                     download_outcome(&task.response, manager.options.runtime_auto_install);
@@ -648,7 +649,7 @@ pub(crate) fn run_tasks(
                         extract.name.slice(),
                         &extract.resolution,
                         err,
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
@@ -694,7 +695,7 @@ pub(crate) fn run_tasks(
                             405..=499 => crate::Error::TarballHTTP4xx,
                             _ => crate::Error::TarballHTTP5xx,
                         },
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
@@ -851,7 +852,7 @@ pub(crate) fn run_tasks(
                     let err = task.err.unwrap_or(crate::Error::TarballFailedToExtract);
 
                     let fail_url: &[u8] = match source {
-                        Task::TarballSource::Network(Some(network)) => &network.url_buf,
+                        Task::TarballSource::Network(Some(network)) => network.url(),
                         Task::TarballSource::Network(None) | Task::TarballSource::Local { .. } => {
                             tarball.url.slice()
                         }
@@ -1583,11 +1584,8 @@ pub fn generate_network_task_for_tarball(
         // main thread: `preallocated_resolve_tasks` is not thread-safe,
         // and the streaming extractor needs a stable `Task` pointer so
         // it can push the result onto `resolve_tasks` when it finishes.
-        let extract_task =
-            enqueue::create_extract_task_for_streaming(this, &network_task).into_raw();
-        network_task.streaming_extract_task = extract_task;
-        network_task.tarball_stream =
-            Some(TarballStream::init(extract_task, network_task.as_ptr()));
+        let extract_task = enqueue::create_extract_task_for_streaming(this, &network_task);
+        network_task.streaming = Streaming::Ready(TarballStream::init(extract_task));
     }
 
     Ok(Some(network_task))

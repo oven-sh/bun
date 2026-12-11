@@ -726,7 +726,7 @@ Arguments, results, `capability` and `throws` are those of a function. The gener
 The struct, the _payload_, is stored **inside** the JS object, the _wrapper_, so the
 two have one lifetime and one allocation. It is dropped when the object is
 collected. `Drop` gets no capability, so it cannot touch the JS heap, and no Rust
-runs on the GC's threads, except [`estimated_size`](#memory).
+runs on the GC's threads, except [`estimated_size` and `memory_cost`](#memory).
 
 If a timer, another thread or a C library can still point at the struct after its JS object
 is collected, make the class [`refCounted`](#refcounted).

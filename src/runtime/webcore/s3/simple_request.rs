@@ -6,11 +6,12 @@ use bun_event_loop::ConcurrentTask::ConcurrentTask;
 use bun_event_loop::{BoxedTask, Task, TaskTag, Taskable, task_tag};
 use bun_http::async_http::Options as HttpOptions;
 use bun_http::{
-    AsyncHTTP, FetchRedirect, HTTPClientResult, HTTPClientResultCallback, Headers, Method,
+    AsyncHTTP, FetchRedirect, FinishedRequest, HTTPClientResult, HTTPThread, Headers, Method,
+    ProxySettings, Signals, headers, signals,
 };
 use bun_io::JsKeepAlive;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::{AliasableBox, RefPtr, Unique, UniqueMut};
 use bun_s3_signing::acl::ACL;
 use bun_s3_signing::credentials::{S3Credentials, SignOptions, SignResult};
 use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error, get_sign_error_code_and_message};
@@ -77,29 +78,74 @@ pub(crate) enum S3ListObjectsResult<'a> {
 }
 
 pub(crate) struct S3HttpSimpleTask {
-    pub(crate) async_http_id: u64,
-    /// Held while the request is out on the HTTP thread: how it delivers the
-    /// response, and what makes the VM wait for it.
-    pub(crate) http_ticket: Option<bun_jsc::Ticket>,
-    pub(crate) sign_result: SignResult,
-    pub(crate) headers: Headers,
-    /// Taken by `on_response`.
-    pub callback: Option<Callback>,
-    pub(crate) response_buffer: MutableString,
-    pub(crate) result: HTTPClientResult<'static>,
-    pub(crate) concurrent_task: ConcurrentTask,
-    /// The resolved proxy, empty for none. Owned: an env-derived slice can be
-    /// freed by a process.env.HTTP_PROXY write while the HTTP thread is in flight.
-    pub(crate) proxy_url: Box<[u8]>,
-    /// A copy for the HTTP thread to read. Empty for `Callback::Sink`, which has its own.
-    pub(crate) body: Box<[u8]>,
-    pub(crate) _keep_alive: JsKeepAlive,
+    async_http_id: u64,
+    request: SignedRequest,
     /// The HTTP client's abort flag: set when the request's context stops so a
     /// request still queued or in flight fails promptly and comes back.
-    pub(crate) signal_store: bun_http::signals::Store,
-    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
+    signal_store: signals::Store,
+    /// Taken by `on_response`.
+    callback: Option<Callback>,
+    http_state: HttpThreadState,
+    concurrent_task: ConcurrentTask,
+    /// A copy for the HTTP thread to read. Empty for `Callback::Sink`, which has its own.
+    body: Box<[u8]>,
+    _keep_alive: JsKeepAlive,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// The context of the script that asked (the handle forgets it when the context stops).
-    pub(crate) context: bun_jsc::ContextId,
+    context: bun_jsc::ContextId,
+}
+
+/// The strings that the HTTP request borrows from its task.
+pub(crate) struct SignedRequest {
+    sign_result: SignResult,
+    headers_buf: Box<[u8]>,
+    /// Empty for none. Owned: a write to process.env.HTTP_PROXY can free an env-derived slice during the request.
+    proxy_url: Box<[u8]>,
+}
+
+/// Owned by the HTTP thread until `post`.
+#[derive(Default)]
+struct HttpThreadState {
+    /// Posts the response to the JS thread and makes VM teardown wait.
+    ticket: Option<bun_jsc::Ticket>,
+    body: MutableString,
+    result: HTTPClientResult<'static>,
+}
+
+impl SignedRequest {
+    pub(crate) fn new(sign_result: SignResult, headers_buf: Vec<u8>, proxy: Option<&[u8]>) -> Self {
+        Self {
+            proxy_url: resolve_proxy(proxy, &sign_result.url),
+            sign_result,
+            headers_buf: headers_buf.into(),
+        }
+    }
+
+    pub(crate) fn to_async_http<'a>(
+        &'a self,
+        method: Method,
+        headers: headers::EntryList,
+        body: &'a [u8],
+        signals: Signals<'a>,
+    ) -> Box<AsyncHTTP<'a>> {
+        let vm = VirtualMachine::get();
+        AsyncHTTP::init(
+            method,
+            URL::parse(&self.sign_result.url).into(),
+            headers,
+            (&*self.headers_buf).into(),
+            body,
+            FetchRedirect::Follow,
+            HttpOptions {
+                proxy_settings: ProxySettings::fixed(&self.proxy_url),
+                verbose: Some(vm.get_verbose_fetch()),
+                reject_unauthorized: Some(vm.get_tls_reject_unauthorized()),
+                tls_props: crate::socket::http_client_defaults(vm),
+                signals: Some(signals),
+                ..Default::default()
+            },
+        )
+    }
 }
 
 bun_jsc::impl_abort_handle_owner!(S3HttpSimpleTask, abort_handle, |this, _cause| {
@@ -107,7 +153,7 @@ bun_jsc::impl_abort_handle_owner!(S3HttpSimpleTask, abort_handle, |this, _cause|
     // run).
     unsafe {
         (*this).signal_store.aborted.store(true, Ordering::Relaxed);
-        bun_http::HTTPThread::schedule_shutdown((*this).async_http_id);
+        HTTPThread::schedule_shutdown((*this).async_http_id);
     }
 });
 
@@ -233,23 +279,16 @@ enum ErrorType {
 }
 
 impl S3HttpSimpleTask {
-    const HOLDS_TICKET: &str = "S3 request on the HTTP thread holds a ticket";
-
-    // bun.TrivialNew(@This()) — heap-allocate; pointer crosses thread boundary via http callback
-    pub(crate) fn new(init: Self) -> *mut Self {
-        bun_core::heap::into_raw(Box::new(init))
-    }
-
     fn error_with_body(&self, callback: Callback, error_type: ErrorType) -> bun_jsc::JsResult<()> {
         let mut code: &[u8] = b"UnknownError";
         let mut message: &[u8] = b"an unexpected error has occurred";
         let mut has_error_code = false;
         let parsed;
-        if let Some(err) = self.result.fail {
+        if let Some(err) = self.http_state.result.fail {
             code = err.name().as_bytes();
             has_error_code = true;
         } else {
-            let bytes = self.response_buffer.list.as_slice();
+            let bytes = self.http_state.body.list.as_slice();
             if !bytes.is_empty() {
                 message = bytes;
                 parsed = xml_response::parse_error(bytes);
@@ -287,7 +326,7 @@ impl S3HttpSimpleTask {
         }
         let mut code: &[u8] = b"UnknownError";
         let mut message: &[u8] = b"an unexpected error has occurred";
-        let bytes = self.response_buffer.list.as_slice();
+        let bytes = self.http_state.body.list.as_slice();
         if !bytes.is_empty() {
             message = bytes;
         }
@@ -309,11 +348,11 @@ impl S3HttpSimpleTask {
         let mut this = self.into_box();
 
         let callback = this.callback.take().expect("a request is answered once");
-        if !this.result.is_success() {
+        if !this.http_state.result.is_success() {
             return this.error_with_body(callback, ErrorType::Failure);
         }
-        debug_assert!(this.result.metadata.is_some());
-        let response = this.result.metadata.as_ref().unwrap();
+        debug_assert!(this.http_state.result.metadata.is_some());
+        let response = this.http_state.result.metadata.as_ref().unwrap();
         match (callback, response.status_code()) {
             (Callback::Stat(callback), 200) => callback(S3StatResult::Success(S3StatSuccess {
                 etag: response.header(b"etag").unwrap_or(b""),
@@ -326,7 +365,7 @@ impl S3HttpSimpleTask {
             })),
             (Callback::Delete(callback), 200 | 204) => callback(S3DeleteResult::Success),
             (Callback::ListObjects(callback), 200) => {
-                let body = this.response_buffer.list.as_slice();
+                let body = this.http_state.body.list.as_slice();
                 let result = match list_objects::parse_s3_list_objects_result(body) {
                     Some(listing) => S3ListObjectsResult::Success(Box::new(listing)),
                     // Half a listing is worse than none: S3 emits keys with control characters as is.
@@ -339,7 +378,7 @@ impl S3HttpSimpleTask {
             }
             (Callback::Upload(callback), 200) => callback(S3UploadResult::Success),
             (Callback::Download(callback), 200 | 204 | 206) => {
-                let body = core::mem::take(&mut this.response_buffer);
+                let body = core::mem::take(&mut this.http_state.body);
                 callback(S3DownloadResult::Success(S3DownloadSuccess { body }))
             }
             // 404: the store no longer has the upload, which is what an abort is for.
@@ -348,17 +387,17 @@ impl S3HttpSimpleTask {
                 sink.on_reply(request, Ok(b""))
             }
             (Callback::Sink(sink, Request::Create), 200 | 204 | 206) => {
-                let id = xml_response::parse_upload_id(&this.response_buffer.list);
+                let id = xml_response::parse_upload_id(&this.http_state.body.list);
                 sink.on_reply(Request::Create, Ok(&id.unwrap_or_default()))
             }
             (Callback::Sink(sink, Request::Create), 404)
-                if xml_response::parse_error(&this.response_buffer.list)
+                if xml_response::parse_error(&this.http_state.body.list)
                     .is_none_or(|error| error.code.is_none()) =>
             {
                 sink.on_reply(Request::Create, Err(NO_UPLOAD_ID))
             }
             (Callback::Sink(sink, request @ (Request::Part(..) | Request::Commit(..))), status) => {
-                let parsed = xml_response::parse_error(&this.response_buffer.list);
+                let parsed = xml_response::parse_error(&this.http_state.body.list);
                 let etag = match request {
                     Request::Part(..) => response.header(b"etag"),
                     _ => Some(&b""[..]),
@@ -386,63 +425,44 @@ impl S3HttpSimpleTask {
             },
         }
     }
+}
 
-    fn stage_http_result(&mut self, mut result: HTTPClientResult<'_>) {
+impl HttpThreadState {
+    fn post(mut self: Unique<Self>) {
+        // Taken first: the JS thread may free the task as soon as it is queued.
+        let ticket = self.ticket.take().expect("a request is answered once");
+        // SAFETY: `self` is a field of the task from `into_raw` in `send`, and its node is not queued.
+        let update = unsafe {
+            let task = bun_core::from_field_ptr!(S3HttpSimpleTask, http_state, self.into_raw());
+            let owner = AliasableBox::from_non_null(NonNull::new_unchecked(task));
+            let node = &raw mut (*task).concurrent_task;
+            ConcurrentTask::in_place(node, Task::new::<S3HttpSimpleTask>(owner))
+        };
+        ticket.post(update);
+    }
+}
+
+impl bun_http::RequestOwner for HttpThreadState {
+    fn on_progress(mut self: UniqueMut<'_, Self>, mut result: HTTPClientResult<'_>) {
         let previous_metadata = self.result.metadata.take();
-        result.body_into(&mut self.response_buffer.list);
+        result.body_into(&mut self.body.list);
         self.result = result.without_borrowed_body();
         if self.result.metadata.is_none() {
             self.result.metadata = previous_metadata;
         }
     }
 
-    /// this is the AsyncHTTP callback and is always called from the HTTPThread
-    ///
-    /// # Safety
-    /// `this` must be a live heap pointer produced by `S3HttpSimpleTask::new` and exclusively
-    /// owned by the HTTP thread for the duration of this call.
-    pub(crate) fn http_callback(
-        this: *mut Self,
-        finished: Option<bun_http::FinishedRequest>,
-        result: HTTPClientResult<'_>,
-    ) {
-        drop(finished);
-        let is_done = !result.has_more;
-        // SAFETY: `this` was produced by `S3HttpSimpleTask::new` and is exclusively owned
-        // by the HTTP thread until the handoff below; this borrow is scoped to the call.
-        unsafe { (*this).stage_http_result(result) };
-        if is_done {
-            // SAFETY: as above, and this is the last result.
-            unsafe { Self::post(this) };
-        }
+    fn on_finish(mut self: Unique<Self>, request: FinishedRequest, result: HTTPClientResult<'_>) {
+        drop(request);
+        self.reborrow().on_progress(result);
+        self.post();
     }
 
-    /// SAFETY: `this` came from a `Box`, and the HTTP thread is done with it.
-    unsafe fn post(this: *mut Self) {
-        // SAFETY: fn contract. The ticket is moved out first: the JS thread may free `this` the
-        // moment it is queued.
-        unsafe {
-            let ticket = (*this).http_ticket.take().expect(Self::HOLDS_TICKET);
-            let task = Task::new::<Self>(AliasableBox::from_non_null(NonNull::new_unchecked(this)));
-            let node = &raw mut (*this).concurrent_task;
-            ticket.post(ConcurrentTask::in_place(node, task));
-        }
-    }
-
-    /// `HTTPClientResultCallback::release_at_shutdown`: the exiting main
-    /// thread parked the HTTP thread, which will not call back; hand the
-    /// request back as failed so its VM's wait ends and the JS thread frees it.
-    ///
-    /// # Safety
-    /// `this` is the live task registered with the callback; HTTP thread parked.
-    pub(crate) unsafe fn release_at_shutdown(this: *mut ()) {
-        let this = this.cast::<Self>();
-        // SAFETY: fn contract — nothing else touches the task now.
-        unsafe {
-            (*this).result.fail = Some(bun_http::Error::Aborted);
-            (*this).result.has_more = false;
-            Self::post(this);
-        }
+    /// Posts the request as failed, so its VM's wait ends and the JS thread frees it.
+    fn on_shutdown(mut self: Unique<Self>) {
+        self.result.fail = Some(bun_http::Error::Aborted);
+        self.result.has_more = false;
+        self.post();
     }
 }
 
@@ -489,7 +509,7 @@ impl<'a> Default for Options<'a> {
 /// `proxy_url`, `None` reads the environment like `fetch()` does (the variable
 /// for `url`'s scheme, unless `NO_PROXY` exempts the host), `Some("")` connects
 /// directly, and `Some(href)` is that proxy. JS thread only.
-pub(crate) fn resolve_proxy(proxy_url: Option<&[u8]>, url: &[u8]) -> Box<[u8]> {
+fn resolve_proxy(proxy_url: Option<&[u8]>, url: &[u8]) -> Box<[u8]> {
     match proxy_url {
         Some(href) => Box::from(href),
         None => VirtualMachine::get()
@@ -557,73 +577,58 @@ pub(crate) fn execute_simple_s3_request(
 
     let headers = result.headers(options.range.as_deref(), options.content_type);
 
-    let proxy_url = resolve_proxy(options.proxy_url, &result.url);
-    let task_ptr = S3HttpSimpleTask::new(S3HttpSimpleTask {
-        async_http_id: 0,
-        sign_result: result,
-        callback: Some(callback),
-        headers,
-        http_ticket: None,
-        response_buffer: MutableString::default(),
-        result: HTTPClientResult::default(),
-        concurrent_task: ConcurrentTask::default(),
-        proxy_url,
-        body: Box::<[u8]>::from(options.body),
-        _keep_alive: JsKeepAlive::active(),
-        signal_store: Default::default(),
-        abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpSimpleTask>(),
-        context: Default::default(),
-    });
-    // SAFETY: `task_ptr` is a freshly heap-allocated pointer, and `task` is not used once
-    // `task_ptr` is dereferenced. `'static`: `url`, `headers_buf`, `body` and
-    // `http_proxy` borrow heap buffers that `*task` owns and never writes again. They are stored in
-    // an `AsyncHTTP<'static>` that the HTTP thread reads, and remain valid until
-    // `on_response` runs.
-    let task: &'static mut S3HttpSimpleTask = unsafe { &mut *task_ptr };
-    let url = URL::parse(&task.sign_result.url);
-    let headers_buf: &'static [u8] = task.headers.buf.as_slice();
-    let body: &'static [u8] = match &task.callback {
-        Some(Callback::Sink(_, request)) => request.body(),
-        _ => &task.body,
-    };
-    let http_proxy = if !task.proxy_url.is_empty() {
-        Some(URL::parse(&task.proxy_url))
-    } else {
-        None
-    };
-    let vm = VirtualMachine::get();
-    let verbose = vm.get_verbose_fetch();
-    let reject_unauthorized = vm.get_tls_reject_unauthorized();
-    let async_http = AsyncHTTP::init(
+    send(
+        context,
         options.method,
-        url,
-        task.headers.entries.clone().expect("OOM"),
-        headers_buf,
-        body,
-        HTTPClientResultCallback::new_with_release::<S3HttpSimpleTask>(
-            task_ptr,
-            S3HttpSimpleTask::http_callback,
-            S3HttpSimpleTask::release_at_shutdown,
-        ),
-        FetchRedirect::Follow,
-        HttpOptions {
-            http_proxy,
-            verbose: Some(verbose),
-            reject_unauthorized: Some(reject_unauthorized),
-            tls_props: crate::socket::http_client_defaults(vm),
-            signals: Some(task.signal_store.to()),
-            ..Default::default()
-        },
+        result,
+        headers,
+        options.proxy_url,
+        Box::from(options.body),
+        callback,
     );
-    task.async_http_id = async_http.client.async_http_id;
-    // queue http request
+    Ok(())
+}
+
+pub(crate) fn send(
+    context: &bun_jsc::ScriptExecutionContext,
+    method: Method,
+    sign_result: SignResult,
+    headers: Headers,
+    proxy: Option<&[u8]>,
+    body: Box<[u8]>,
+    callback: Callback,
+) {
+    let mut task = AliasableBox::new(S3HttpSimpleTask {
+        async_http_id: 0,
+        request: SignedRequest::new(sign_result, headers.buf, proxy),
+        signal_store: Default::default(),
+        callback: Some(callback),
+        http_state: HttpThreadState::default(),
+        concurrent_task: ConcurrentTask::default(),
+        body,
+        _keep_alive: JsKeepAlive::active(),
+        abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpSimpleTask>(),
+        context: context.id(),
+    });
+    let this = task.as_ptr();
+    // SAFETY: only `on_response` moves or frees these fields, and `http` is dropped before `post`.
+    let (request, body, signals): (&'static SignedRequest, &'static [u8], _) = unsafe {
+        let body = match &(*this).callback {
+            Some(Callback::Sink(_, request)) => request.body(),
+            _ => &(*this).body,
+        };
+        (&(*this).request, body, (*this).signal_store.to())
+    };
+    let http = request.to_async_http(method, headers.entries, body, signals);
+    task.async_http_id = http.client.async_http_id;
     bun_http::http_thread::init(&Default::default());
     // Out on the HTTP thread until its final callback: its context aborts it
     // when it stops, and the VM waits for it (the ticket).
-    task.http_ticket = Some(VirtualMachine::get().ticket());
-    task.context = context.id();
-    // SAFETY: the task is heap-allocated and drops its handle with itself.
-    unsafe { bun_jsc::AbortHandle::arm_owner(task_ptr, context) };
-    bun_http::HTTPThread::schedule([async_http]);
-    Ok(())
+    task.http_state.ticket = Some(VirtualMachine::get().ticket());
+    // SAFETY: the abort handle is dropped with the task, and this thread does not access `http_state` until `post`.
+    let http_state = unsafe {
+        bun_jsc::AbortHandle::arm_owner(task.into_raw(), context);
+        Unique::from_raw(&raw mut (*this).http_state)
+    };
+    HTTPThread::schedule([http.with_owner(http_state)]);
 }

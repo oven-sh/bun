@@ -72,7 +72,7 @@ pub struct InternalState<'a> {
     /// (`ENOTFOUND`, ...) with `syscall`/`hostname`, matching `node:dns`.
     pub(crate) dns_error: i32,
     /// Owned copy of the hostname the failed lookup was for
-    /// (`connected_url.hostname`: the proxy's when one is configured, else
+    /// (`connected_url().hostname`: the proxy's when one is configured, else
     /// the post-redirect target). Captured on the HTTP thread at the failure
     /// so the JS side never dereferences the client's borrowed URL buffers.
     pub(crate) dns_hostname: Option<Box<[u8]>>,

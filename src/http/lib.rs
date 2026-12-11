@@ -39,6 +39,8 @@ pub mod init_error;
 pub mod internal_state;
 #[path = "ProxyTunnel.rs"]
 pub mod proxy_tunnel;
+#[path = "RequestOwner.rs"]
+mod request_owner;
 #[path = "RequestTrace.rs"]
 pub mod request_trace;
 #[path = "SendFile.rs"]
@@ -65,6 +67,7 @@ pub use http_thread::HttpThread as HTTPThread;
 pub use http_thread::shutdown_for_exit;
 pub use internal_state::InternalState;
 pub use proxy_tunnel::ProxyTunnel;
+pub use request_owner::{ReadyRequest, RequestOwner};
 pub use send_file::SendFile;
 pub use signals::Signals;
 pub use thread_safe_stream_buffer::ThreadSafeStreamBuffer;
@@ -179,7 +182,7 @@ pub use bun_http_types::{ETag, MimeType};
 // ═══════════════════════════════════════════════════════════════════════
 
 use bun_http_types::FetchRedirect::CommonAbortReason;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefPtr, Unique};
 use core::ops::ControlFlow::{self, Break, Continue};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::TryReserveError;
@@ -620,100 +623,54 @@ impl<'a> HTTPClientResult<'a> {
 /// Passed with the last result (`!has_more`). It can be scheduled again, without a body if it gave that up (`left_transport`).
 pub type FinishedRequest = Box<AsyncHTTP<'static>>;
 
-pub type HTTPClientResultCallbackFunction =
-    fn(*mut (), Option<FinishedRequest>, HTTPClientResult<'_>);
-
-#[derive(Copy, Clone)]
-pub struct HTTPClientResultCallback {
-    pub(crate) ctx: *mut (),
-    pub(crate) function: HTTPClientResultCallbackFunction,
-    /// Optional shutdown-time release for `ctx`. Called from
-    /// `HttpThread::dealloc_in_flight_for_exit` (HTTP thread, after the JS
-    /// thread has set `SHUTDOWN_REQUESTED`) for every request still in
-    /// `in_flight` so the owner can release whatever ref it took for the
-    /// in-flight callback. Must be HTTP-thread-safe (no JSC, no JS-thread
-    /// allocator); the JS thread is parked in `shutdown_for_exit` waiting
-    /// for the ack. `None` ⇒ no-op (the default for callers whose `ctx`
-    /// is process-lifetime or whose code path never reaches `global_exit`).
-    pub(crate) release_at_shutdown: Option<unsafe fn(*mut ())>,
-}
-
-impl HTTPClientResultCallback {
-    pub(crate) fn run(self, finished: Option<FinishedRequest>, result: HTTPClientResult<'_>) {
-        (self.function)(self.ctx, finished, result);
-    }
-
-    // Type-erases a typed callback behind a raw context pointer.
-    pub fn new<T>(
-        this: *mut T,
-        callback: fn(*mut T, Option<FinishedRequest>, HTTPClientResult<'_>),
-    ) -> Self {
-        Self {
-            ctx: this.cast::<()>(),
-            // SAFETY: fn-pointer cast over *mut T → *mut () first arg; same
-            // calling convention, the receiver casts `ctx` back before use.
-            function: unsafe {
-                bun_ptr::cast_fn_ptr::<
-                    fn(*mut T, Option<FinishedRequest>, HTTPClientResult<'_>),
-                    HTTPClientResultCallbackFunction,
-                >(callback)
-            },
-            release_at_shutdown: None,
-        }
-    }
-
-    pub fn new_with_release<T>(
-        this: *mut T,
-        callback: fn(*mut T, Option<FinishedRequest>, HTTPClientResult<'_>),
-        release: unsafe fn(*mut ()),
-    ) -> Self {
-        let mut cb = Self::new(this, callback);
-        cb.release_at_shutdown = Some(release);
-        cb
-    }
-}
-
 // ───────────────────────────── HTTPClient struct ─────────────────────────────
 // The heavy `impl HTTPClient` (socket dispatch / state machine) remains
 // gated below until the missing
 // `bun_uws::NewSocketHandler` methods (`ext`/`timeout`/`raw_write`/`flush`/
 // `shutdown`/…) land.
 
-use bun_url::URL;
 pub use bun_url::strip_ipv6_brackets;
+use bun_url::{ParsedURL, URL};
 use core::ptr::NonNull;
+use std::borrow::Cow;
 
-/// Owned copies of the proxy environment captured at request creation so the
+/// The proxy configuration captured at request creation so the
 /// HTTP thread can re-resolve `HTTPClient::http_proxy` per redirect hop.
 /// curl / Node's undici `EnvHttpProxyAgent` both re-run the no_proxy match
 /// and the http/https proxy choice against each redirected URL.
-pub struct ProxySettings {
-    http_proxy: Box<[u8]>,
-    https_proxy: Box<[u8]>,
-    no_proxy: Box<[u8]>,
+pub struct ProxySettings<'a> {
+    /// Owned: `http_proxy`, `https_proxy` and `no_proxy`, concatenated. Borrowed: the proxy of every hop.
+    buf: Cow<'a, [u8]>,
+    https_proxy_start: usize,
+    no_proxy_start: usize,
 }
 
-impl ProxySettings {
+impl<'a> ProxySettings<'a> {
     /// Returns `None` when neither proxy is set: no re-evaluation is needed.
-    fn new(
-        http_proxy: Option<&[u8]>,
-        https_proxy: Option<&[u8]>,
-        no_proxy: &[u8],
-    ) -> Option<Box<Self>> {
+    fn new(http_proxy: Option<&[u8]>, https_proxy: Option<&[u8]>, no_proxy: &[u8]) -> Option<Self> {
         let http_proxy = http_proxy.unwrap_or(b"");
         let https_proxy = https_proxy.unwrap_or(b"");
         if http_proxy.is_empty() && https_proxy.is_empty() {
             return None;
         }
-        Some(Box::new(Self {
-            http_proxy: http_proxy.into(),
-            https_proxy: https_proxy.into(),
-            no_proxy: no_proxy.into(),
-        }))
+        Some(Self {
+            buf: [http_proxy, https_proxy, no_proxy].concat().into(),
+            https_proxy_start: http_proxy.len(),
+            no_proxy_start: http_proxy.len() + https_proxy.len(),
+        })
+    }
+
+    /// Uses the proxy `href` for every hop.
+    pub fn fixed(href: &'a [u8]) -> Option<Self> {
+        (!href.is_empty()).then_some(Self {
+            buf: href.into(),
+            https_proxy_start: 0,
+            no_proxy_start: 0,
+        })
     }
 
     /// Capture `http_proxy` / `https_proxy` / `all_proxy` / `no_proxy` from the process env.
-    pub fn from_env(env: &bun_dotenv::Loader) -> Option<Box<Self>> {
+    pub fn from_env(env: &bun_dotenv::Loader) -> Option<Self> {
         let [http, https] = env.proxy_env_for_both_schemes();
         if http.is_none() && https.is_none() {
             return None;
@@ -727,7 +684,7 @@ impl ProxySettings {
         proxy_href: &[u8],
         env: &bun_dotenv::Loader,
         respect_no_proxy: bool,
-    ) -> Option<Box<Self>> {
+    ) -> Option<Self> {
         let no_proxy: &[u8] = if respect_no_proxy {
             env.no_proxy_list()
         } else {
@@ -735,21 +692,49 @@ impl ProxySettings {
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
+}
 
-    /// Proxy href to use for `url`, or `None` for a direct connection.
-    pub fn resolve(&self, url: &URL<'_>) -> Option<&[u8]> {
-        let href: &[u8] = if url.is_http() {
-            &self.http_proxy
+pub(crate) struct Proxy<'a> {
+    /// The current hop's proxy; an empty `href` means none. `buf` is the owned `ProxySettings::buf`, or empty.
+    current: ParsedURL<'a>,
+    https_proxy_start: usize,
+    no_proxy_start: usize,
+}
+
+impl<'a> Proxy<'a> {
+    pub(crate) fn new(settings: ProxySettings<'a>) -> Self {
+        Self {
+            current: match settings.buf {
+                Cow::Borrowed(href) => URL::parse_single_reader(href).into(),
+                Cow::Owned(buf) => ParsedURL::unparsed(buf),
+            },
+            https_proxy_start: settings.https_proxy_start,
+            no_proxy_start: settings.no_proxy_start,
+        }
+    }
+
+    /// Selects the proxy for `url`. Returns whether it changed.
+    fn resolve(&mut self, url: &URL<'_>) -> bool {
+        let (proxies, no_proxy) = self.current.buf().split_at(self.no_proxy_start);
+        if proxies.is_empty() {
+            return false;
+        }
+        let mut href = if url.is_http() {
+            0..self.https_proxy_start
         } else {
-            &self.https_proxy
+            self.https_proxy_start..proxies.len()
         };
-        if href.is_empty() {
-            return None;
+        if !href.is_empty()
+            && bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
+        {
+            href = 0..0;
         }
-        if bun_dotenv::no_proxy::matches(&self.no_proxy, url.hostname, url.get_port_auto()) {
-            return None;
+        if proxies[href.clone()] == *self.current.get().href {
+            return false;
         }
-        Some(href)
+        self.current
+            .parse_with(|buf| URL::parse_single_reader(&buf[href]));
+        true
     }
 }
 
@@ -771,20 +756,20 @@ pub(crate) enum Carrier {
 // TODO: reduce the size of this struct
 // Many of these fields can be moved to a packed struct and use less space
 //
-// Lifetime `'a` ties every borrowed input — `url`, `http_proxy`, `header_buf`,
-// `if_modified_since`, `unix_socket_path`, `progress`, and the borrowed
+// Lifetime `'a` ties every borrowed input — URLs, `header_buf`, `unix_socket_path`, `progress`, and the
 // `HTTPRequestBody::Bytes` payload — to the caller's storage. The original port erased these to `'static`
 // and lifetime-erased at every call site; threading the lifetime removes that hazard.
 pub struct HTTPClient<'a> {
-    pub(crate) result_callback: HTTPClientResultCallback,
+    pub(crate) owner: Unique<dyn RequestOwner>,
     pub async_http_id: u64,
     /// Counted in `ACTIVE_REQUESTS_COUNT`.
     pub(crate) holds_slot: bool,
     pub(crate) method: MethodRef,
     pub(crate) header_entries: headers::EntryList,
-    pub(crate) header_buf: &'a [u8],
-    pub(crate) url: URL<'a>,
-    pub(crate) connected_url: URL<'a>,
+    pub(crate) header_buf: Cow<'a, [u8]>,
+    pub(crate) url: ParsedURL<'a>,
+    /// The URL that a redirect has replaced, until `follow_redirect`, which runs after the socket's release.
+    pub(crate) prev_url: Option<ParsedURL<'a>>,
     // allocator param dropped — global mimalloc
     pub verbose: HTTPVerboseLevel,
     pub remaining_redirect_count: i8,
@@ -794,16 +779,12 @@ pub struct HTTPClient<'a> {
     /// `MAX_H2_RETRIES`.
     pub(crate) h2_retries: u8,
     pub(crate) redirect_type: FetchRedirect,
-    pub(crate) redirect: Vec<u8>,
-    /// The previous hop's `redirect` buffer, parked by `handle_response_metadata`
-    /// when it overwrites `redirect`. `connected_url` may still borrow from it
-    /// until `begin_redirect`, after the socket's release, so it is freed there rather
-    /// than at the assignment site. Also freed in `Drop` for error paths.
-    pub(crate) prev_redirect: Vec<u8>,
     /// Exclusive: the HTTP thread updates it.
     pub progress: Option<&'a mut bun_core::Progress::Progress>,
 
     pub flags: Flags,
+    /// Delivers the body in chunks even without `Signals::body_receive_mode`.
+    pub is_streaming_response_body: bool,
 
     /// Per-request override of the global [`IDLE_TIMEOUT_SECONDS`], set from
     /// `fetch(url, { timeout: <ms> })`. `None` = use the global default.
@@ -817,13 +798,10 @@ pub struct HTTPClient<'a> {
 
     /// Some HTTP servers (such as npm) report Last-Modified times but ignore If-Modified-Since.
     /// This is a workaround for that.
-    pub if_modified_since: &'a [u8],
+    pub if_modified_since: StringPointer,
 
-    pub(crate) http_proxy: Option<URL<'a>>,
-    /// Captured proxy env (http_proxy / https_proxy / no_proxy) so redirects
-    /// can re-resolve `http_proxy` against each hop's URL on the HTTP thread.
-    /// `None` means the initial `http_proxy` is used for every hop.
-    pub(crate) proxy_settings: Option<Box<ProxySettings>>,
+    /// The current hop's proxy, and the settings that reselect it per redirect.
+    pub(crate) proxy: Option<Proxy<'a>>,
     pub(crate) proxy_headers: Option<Headers>,
     pub(crate) proxy_authorization: Option<Vec<u8>>,
     /// Set while this request is tunneling through an HTTP proxy (CONNECT);
@@ -835,7 +813,7 @@ pub struct HTTPClient<'a> {
     /// is known or the connect fails. Backref into the owning
     /// `HTTPContext.pending_h2_connects` Vec — not an owned Box.
     pub(crate) pending_h2: Option<NonNull<h2::PendingConnect>>,
-    pub(crate) signals: Signals,
+    pub(crate) signals: Signals<'a>,
     pub(crate) unix_socket_path: &'a [u8],
     /// `fetch({ compress })` — when set, the body is compressed lazily at
     /// write time (h1: `send_initial_request_payload`; h2/h3: at attach) so
@@ -1113,7 +1091,7 @@ use bun_http_types::ETag::HeaderEntryColumns;
 /// header is an HTTP field only and never selects the TLS peer identity.
 pub(crate) fn get_tls_hostname<'c>(client: &'c HTTPClient<'_>, allow_proxy_url: bool) -> &'c [u8] {
     if allow_proxy_url {
-        if let Some(proxy) = &client.http_proxy {
+        if let Some(proxy) = client.http_proxy() {
             return strip_ipv6_brackets(proxy.hostname);
         }
     }
@@ -1124,7 +1102,7 @@ pub(crate) fn get_tls_hostname<'c>(client: &'c HTTPClient<'_>, allow_proxy_url: 
     {
         return strip_ipv6_brackets(server_name);
     }
-    strip_ipv6_brackets(client.url.hostname)
+    strip_ipv6_brackets(client.url.get().hostname)
 }
 
 // ── support types ───────────────────────────────────────────────────────
@@ -1181,16 +1159,17 @@ fn write_proxy_auth_and_headers(
 }
 
 fn write_proxy_connect(writer: &mut Vec<u8>, client: &HTTPClient) {
-    let port: &[u8] = if client.url.get_port().is_some() {
-        client.url.port
-    } else if client.url.is_https() {
+    let url = client.url.get();
+    let port: &[u8] = if url.get_port().is_some() {
+        url.port
+    } else if url.is_https() {
         b"443"
     } else {
         b"80"
     };
     write_connect_request(
         writer,
-        client.url.hostname,
+        url.hostname,
         port,
         client.proxy_authorization.as_deref(),
         client.proxy_headers.as_ref(),
@@ -1232,18 +1211,19 @@ pub fn write_connect_request(
 }
 
 fn write_proxy_request(writer: &mut Vec<u8>, request: &Request<'_>, client: &HTTPClient) {
+    let url = client.url.get();
     writer.extend_from_slice(request.method);
     // will always be http:// here, https:// needs CONNECT tunnel
     writer.extend_from_slice(b" http://");
-    writer.extend_from_slice(client.url.hostname);
+    writer.extend_from_slice(url.hostname);
     // Only include the port in the absolute-form request URI when the
     // original URL had an explicit port. RFC 7230 §5.3.2 treats the default
     // port as redundant, and writing `:80`/`:443` here breaks proxies that
     // do strict Host/authority matching (e.g. Charles, mitmproxy). Matches
     // curl and Node.js `http.request` behavior.
-    if client.url.get_port().is_some() {
+    if url.get_port().is_some() {
         writer.extend_from_slice(b":");
-        writer.extend_from_slice(client.url.port);
+        writer.extend_from_slice(url.port);
     }
     writer.extend_from_slice(request.path);
     writer.extend_from_slice(b" HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\n");
@@ -1595,7 +1575,7 @@ impl<'a> HTTPClient<'a> {
     /// How this request authenticates the peer of its outer socket on a fresh
     /// handshake (an HTTPS proxy's own certificate always takes the native path).
     pub(crate) fn socket_verification(&self) -> PeerVerification {
-        if self.http_proxy.is_some() {
+        if self.http_proxy().is_some() {
             if self.flags.reject_unauthorized {
                 PeerVerification::Native
             } else {
@@ -1611,7 +1591,7 @@ impl<'a> HTTPClient<'a> {
         let native = self.socket_verification() == PeerVerification::Native;
         boringssl::server_identity(
             ssl,
-            native.then(|| get_tls_hostname(self, self.http_proxy.is_some())),
+            native.then(|| get_tls_hostname(self, self.http_proxy().is_some())),
         )
     }
 
@@ -1626,7 +1606,7 @@ impl<'a> HTTPClient<'a> {
     /// `connected_url`: a redirect releases after `url` has moved on.
     pub(crate) fn unix_tls_hostname<const IS_SSL: bool>(&self) -> &[u8] {
         if IS_SSL && !self.unix_socket_path.is_empty() {
-            self.connected_url.hostname
+            self.connected_url().hostname
         } else {
             b""
         }
@@ -1661,7 +1641,7 @@ impl<'a> HTTPClient<'a> {
                     // (Node semantics). For the HTTPS proxy's own handshake, use
                     // the native SAN check — a pinning callback written for the
                     // target would reject the proxy's certificate.
-                    let is_proxy_certificate = allow_proxy_url && self.http_proxy.is_some();
+                    let is_proxy_certificate = allow_proxy_url && self.http_proxy().is_some();
                     if !is_proxy_certificate && self.signals.get(signals::Field::CertErrors) {
                         // clone the relevant data
                         let cert = Box::<[u8]>::from(&*x509.to_der().expect("i2d_X509"));
@@ -1731,14 +1711,14 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         if cfg!(debug_assertions) {
-            if let Some(proxy) = &self.http_proxy {
+            if let Some(proxy) = self.http_proxy() {
                 debug_assert!(IS_SSL == proxy.is_https());
             } else {
-                debug_assert!(IS_SSL == self.url.is_https());
+                debug_assert!(IS_SSL == self.url.get().is_https());
             }
         }
         self.set_socket::<IS_SSL>(socket);
-        bun_core::scoped_log!(fetch, "Connected {} \n", BStr::new(self.url.href));
+        bun_core::scoped_log!(fetch, "Connected {} \n", BStr::new(self.url.get().href));
 
         // Arm the idle timer immediately so a stalled TLS handshake (server
         // accepts TCP but never answers ClientHello, or a NAT/middlebox silently
@@ -1781,7 +1761,7 @@ impl<'a> HTTPClient<'a> {
             if let Some(ssl) = socket.get_native_handle() {
                 // SAFETY: a TLS socket's handle is its `SSL`; it has just opened, and nothing in this block closes it.
                 let ssl = unsafe { &*ssl.cast::<boringssl::c::SSL>() };
-                let raw_hostname = get_tls_hostname(self, self.http_proxy.is_some());
+                let raw_hostname = get_tls_hostname(self, self.http_proxy().is_some());
 
                 // Build a NUL-terminated SNI string only when the hostname is not an
                 // IP literal (RFC 6066 forbids IP SNI). ALPN/SCT/OCSP must still be
@@ -1813,7 +1793,7 @@ impl<'a> HTTPClient<'a> {
                     .get()
                     .filter(|_| crate::session_cache::eligible(self))
                 {
-                    let want_tunnel = self.http_proxy.is_some() && self.url.is_https();
+                    let want_tunnel = self.http_proxy().is_some() && self.url.get().is_https();
                     // SAFETY: `ssl` is pre-handshake (uSockets starts
                     // the handshake when the open callback returns); `get_ssl_ctx`
                     // returns the static `https_context` or the heap context this
@@ -1824,8 +1804,8 @@ impl<'a> HTTPClient<'a> {
                             raw_socket,
                             ssl,
                             self.get_ssl_ctx::<true>(),
-                            self.connected_url.hostname,
-                            self.connected_url.get_port_auto(),
+                            self.connected_url().hostname,
+                            self.connected_url().get_port_auto(),
                             if want_tunnel {
                                 self.proxy_auth_hash()
                             } else {
@@ -1890,7 +1870,7 @@ impl<'a> HTTPClient<'a> {
         if self.flags.forced_protocol == Some(Protocol::Http1_1) {
             return false;
         }
-        if self.http_proxy.is_some() {
+        if self.http_proxy().is_some() {
             return false;
         }
         if self.flags.is_preconnect_only {
@@ -1939,7 +1919,7 @@ impl<'a> HTTPClient<'a> {
         ) {
             return false;
         }
-        if self.http_proxy.is_some() {
+        if self.http_proxy().is_some() {
             return false;
         }
         if self.flags.is_preconnect_only {
@@ -1988,7 +1968,11 @@ impl<'a> HTTPClient<'a> {
             // SAFETY: the socket is open, and `ssl` is used for this one comparison.
             let ssl = unsafe { socket.ssl_mut() };
             if ssl.is_some_and(|ssl| ssl.alpn_selected() == b"h2") {
-                bun_core::scoped_log!(fetch, "ALPN negotiated h2 {}", BStr::new(self.url.href));
+                bun_core::scoped_log!(
+                    fetch,
+                    "ALPN negotiated h2 {}",
+                    BStr::new(self.url.get().href)
+                );
                 // This arm needs HttpSocket<true>, but the const-generic isn't
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
@@ -2045,7 +2029,7 @@ impl<'a> HTTPClient<'a> {
     }
 
     pub(crate) fn on_close(&mut self, end: TransportEnd) -> ControlFlow<NextStep> {
-        bun_core::scoped_log!(fetch, "Closed  {}\n", BStr::new(self.url.href));
+        bun_core::scoped_log!(fetch, "Closed  {}\n", BStr::new(self.url.get().href));
 
         if self.signals.get(signals::Field::Aborted) {
             return self.fail(crate::Error::Aborted);
@@ -2084,7 +2068,7 @@ impl<'a> HTTPClient<'a> {
         if self.state.flags.receive_paused {
             return Continue(());
         }
-        bun_core::scoped_log!(fetch, "Timeout  {}\n", BStr::new(self.url.href));
+        bun_core::scoped_log!(fetch, "Timeout  {}\n", BStr::new(self.url.get().href));
         GenHttpContext::<IS_SSL>::terminate_socket(socket);
         self.fail(crate::Error::Timeout)
     }
@@ -2109,16 +2093,14 @@ impl<'a> HTTPClient<'a> {
         bun_core::scoped_log!(
             fetch,
             "onConnectError  {} dns_error={}\n",
-            BStr::new(self.url.href),
+            BStr::new(self.url.get().href),
             dns_error
         );
         if dns_error != 0 {
             self.state.dns_error = dns_error;
-            // `connected_url.hostname` is the exact name the connect resolved
-            // (the proxy's when one is set, else the post-redirect `url`), set
-            // by `HttpThread::dial` and valid for the connect attempt.
+            // The name that the connect resolved: the proxy's when one is set, else that of the post-redirect `url`.
             // Copy it: the JS side outlives this client's borrowed URL buffers.
-            self.state.dns_hostname = Some(self.connected_url.hostname.into());
+            self.state.dns_hostname = Some(self.connected_url().hostname.into());
             return self.fail(crate::Error::DNSResolveFailed);
         }
         self.state.connect_errno = uws::SocketGroup::errno(connect_errno);
@@ -2270,9 +2252,29 @@ impl<'a> HTTPClient<'a> {
         self.custom_ssl_ctx = Some(ctx);
     }
 
-    pub(crate) fn header_str(&self, ptr: StringPointer) -> &'a [u8] {
-        // Reborrow at `'a` so the returned slice doesn't tie up `&self`.
-        let buf: &'a [u8] = self.header_buf;
+    pub(crate) fn http_proxy(&self) -> Option<&URL<'_>> {
+        let proxy = self.proxy.as_ref()?.current.get();
+        (!proxy.href.is_empty()).then_some(proxy)
+    }
+
+    /// The URL that the socket is connected to.
+    pub(crate) fn connected_url(&self) -> &URL<'_> {
+        self.http_proxy()
+            .unwrap_or_else(|| self.prev_url.as_ref().unwrap_or(&self.url).get())
+    }
+
+    fn redirect_to(&mut self, url: ParsedURL<'a>) -> RedirectHop {
+        let hop = RedirectHop::between(self.url.get(), url.get());
+        debug_assert!(self.prev_url.is_none());
+        self.prev_url = Some(core::mem::replace(&mut self.url, url));
+        hop
+    }
+
+    pub(crate) fn header_str(&self, ptr: StringPointer) -> &[u8] {
+        Self::str_in(&self.header_buf, ptr)
+    }
+
+    fn str_in(buf: &[u8], ptr: StringPointer) -> &[u8] {
         let end = (ptr.offset as usize).wrapping_add(ptr.length as usize);
         // Match `Headers::as_str`: return empty on a desynced `header_entries`
         // / `header_buf` rather than slice-panicking on the HTTP thread.
@@ -2289,10 +2291,12 @@ impl<'a> HTTPClient<'a> {
         &buf[ptr.offset as usize..end]
     }
 
-    pub(crate) fn build_request<'r>(&mut self, buffer: &'r mut RequestBuffer<'r>) -> Request<'r>
-    where
-        'a: 'r,
-    {
+    pub(crate) fn build_request<'r>(
+        &'r mut self,
+        buffer: &'r mut RequestBuffer<'r>,
+    ) -> (Request<'r>, &'r Self) {
+        let header_buf: &[u8] = &self.header_buf;
+        let header_str = |ptr| Self::str_in(header_buf, ptr);
         let header_entries = &self.header_entries;
         let header_names = header_entries.items_name();
         let header_values = header_entries.items_value();
@@ -2317,18 +2321,18 @@ impl<'a> HTTPClient<'a> {
         let mut original_content_length: Option<&[u8]> = None;
 
         for (i, head) in header_names.iter().enumerate() {
-            let name = self.header_str(*head);
+            let name = header_str(*head);
 
             // Skip host and connection header
             // we manage those
             match KNOWN_HEADERS.get_ascii_case_insensitive(name) {
                 Some(KnownHeader::ContentLength) => {
-                    original_content_length = Some(self.header_str(header_values[i]));
+                    original_content_length = Some(header_str(header_values[i]));
                     continue;
                 }
                 Some(KnownHeader::Connection) => {
                     override_connection_header = true;
-                    match connection_header_keep_alive(self.header_str(header_values[i])) {
+                    match connection_header_keep_alive(header_str(header_values[i])) {
                         Some(false) => {
                             self.flags.disable_keepalive = true;
                         }
@@ -2336,8 +2340,8 @@ impl<'a> HTTPClient<'a> {
                     }
                 }
                 Some(KnownHeader::IfModifiedSince) => {
-                    if self.flags.force_last_modified && self.if_modified_since.is_empty() {
-                        self.if_modified_since = self.header_str(header_values[i]);
+                    if self.flags.force_last_modified && self.if_modified_since.length == 0 {
+                        self.if_modified_since = header_values[i];
                     }
                 }
                 Some(KnownHeader::Host) => {
@@ -2359,7 +2363,7 @@ impl<'a> HTTPClient<'a> {
                 _ => {}
             }
 
-            append(Header::new(name, self.header_str(header_values[i])));
+            append(Header::new(name, header_str(header_values[i])));
         }
 
         if !override_connection_header && !self.flags.disable_keepalive && !self.bypasses_pool() {
@@ -2375,7 +2379,7 @@ impl<'a> HTTPClient<'a> {
         }
 
         if !override_host_header {
-            append(Header::new(HOST_HEADER_NAME, self.url.host));
+            append(Header::new(HOST_HEADER_NAME, self.url.get().host));
         }
 
         if !override_accept_encoding && !self.flags.disable_decompression {
@@ -2397,7 +2401,7 @@ impl<'a> HTTPClient<'a> {
                 } else if self.flags.upgrade_state == HTTPUpgradeState::None {
                     append(match framing.transfer_encoding {
                         Some(value) => {
-                            Header::new(CHUNKED_ENCODED_HEADER.name(), self.header_str(value))
+                            Header::new(CHUNKED_ENCODED_HEADER.name(), header_str(value))
                         }
                         None => CHUNKED_ENCODED_HEADER,
                     });
@@ -2413,18 +2417,18 @@ impl<'a> HTTPClient<'a> {
         }
 
         let request = Request {
-            method: self.method_name(),
-            path: self.url.pathname,
+            method: Self::method_name(self.method, header_buf),
+            path: self.url.get().pathname,
             headers: if fits_inline { inline } else { overflow },
         };
-        self.trace_head(&request);
-        request
+        Self::trace_head(&mut self.tracing, &request, self.flags.protocol);
+        (request, self)
     }
 
-    pub(crate) fn method_name(&self) -> &'a [u8] {
-        match self.method {
+    pub(crate) fn method_name(method: MethodRef, header_buf: &[u8]) -> &[u8] {
+        match method {
             MethodRef::Known(method) => method.as_str().as_bytes(),
-            MethodRef::Token(token) => self.header_str(token),
+            MethodRef::Token(token) => Self::str_in(header_buf, token),
         }
     }
 
@@ -2457,13 +2461,9 @@ impl<'a> HTTPClient<'a> {
         debug_assert!(self.redirect_type == FetchRedirect::Follow);
 
         // With `unix` the URL's authority is a placeholder, so a same-origin hop stays on the socket.
-        if !is_same_origin_url(&self.connected_url, &self.url) {
+        if !is_same_origin_url(self.connected_url(), self.url.get()) {
             self.unix_socket_path = b"";
         }
-        self.connected_url = URL::default();
-        // connected_url was the last borrower of the previous hop's URL buffer
-        // (handleResponseMetadata already repointed this.url at the new one).
-        self.prev_redirect = Vec::new();
 
         // TODO: should this check be before decrementing the redirect count?
         // the current logic will allow one less redirect than requested
@@ -2504,42 +2504,29 @@ impl<'a> HTTPClient<'a> {
     /// this, a redirect into a `no_proxy`-exempt host would still be sent via
     /// the proxy, and a redirect out of one would bypass it.
     fn reevaluate_proxy_for_redirect(&mut self) {
-        let Some(settings) = self.proxy_settings.as_deref() else {
-            return;
-        };
-        let new_href = settings.resolve(&self.url);
-        let current = self.http_proxy.as_ref().map(|p| p.href).unwrap_or(b"");
-        if new_href.unwrap_or(b"") == current {
-            return;
+        if self.resolve_proxy() {
+            self.proxy_authorization = self.http_proxy().and_then(async_http::basic_authorization);
         }
-        match new_href {
-            None => {
-                self.http_proxy = None;
-                self.proxy_authorization = None;
-            }
-            Some(href) => {
-                // SAFETY: self-borrow. `href` points into `self.proxy_settings`'s
-                // boxed storage, which lives as long as `self` (>= `'a`).
-                let proxy: URL<'a> = unsafe { URL::parse_single_reader(href).erase_lifetime() };
-                self.proxy_authorization = async_http::basic_authorization(&proxy);
-                self.http_proxy = Some(proxy);
-            }
-        }
+    }
+
+    /// Must not be called between `dial` and the release of the socket: `connected_url` is the pool key.
+    pub(crate) fn resolve_proxy(&mut self) -> bool {
+        (self.proxy.as_mut()).is_some_and(|proxy| proxy.resolve(self.url.get()))
     }
 
     /// **Not thread safe while request is in-flight**
     pub(crate) fn is_https(&self) -> bool {
-        if let Some(proxy) = &self.http_proxy {
+        if let Some(proxy) = self.http_proxy() {
             return proxy.is_https();
         }
-        self.url.is_https()
+        self.url.get().is_https()
     }
 
     /// [`InFlightRequest::connect`] sends it.
     pub(crate) fn begin_attempt(&mut self, body: HTTPRequestBody<'a>) {
         self.state = InternalState::init(body);
         if self.flags.pool_bypass != PoolBypass::Off {
-            self.flags.pool_bypass = if self.url.is_https() {
+            self.flags.pool_bypass = if self.url.get().is_https() {
                 PoolBypass::ThisHop
             } else {
                 PoolBypass::NotThisHop
@@ -2566,7 +2553,7 @@ impl InFlightRequest {
         }
 
         // No byte of the URL can end the request line, a field, or the C string the hostname is dialed as.
-        if (self.url.href.iter()).any(|&byte| byte <= 0x20 || byte == 0x7f) {
+        if (self.url.get().href.iter()).any(|&byte| byte <= 0x20 || byte == 0x7f) {
             return self.fail(crate::Error::InvalidURL);
         }
 
@@ -2590,7 +2577,7 @@ impl InFlightRequest {
             // consults the cache for the new origin.
             if self.flags.forced_protocol != Some(Protocol::Http3) && self.can_try_h3_alt_svc() {
                 if let Some(alt_port) =
-                    h3::alt_svc::lookup(self.url.hostname, self.url.get_port_auto())
+                    h3::alt_svc::lookup(self.url.get().hostname, self.url.get().get_port_auto())
                 {
                     if let Some(ctx) = h3::ClientContext::get_or_create() {
                         match h3::ClientContext::as_mut(ctx).connect(self, alt_port) {
@@ -2625,7 +2612,7 @@ impl InFlightRequest {
             if !IS_SSL {
                 return self.fail(crate::Error::HTTP3Unsupported);
             }
-            if self.http_proxy.is_some() || !self.unix_socket_path.is_empty() {
+            if self.http_proxy().is_some() || !self.unix_socket_path.is_empty() {
                 return self.fail(crate::Error::HTTP3Unsupported);
             }
             if self.has_tls_options_unsupported_by_h3() {
@@ -2634,7 +2621,7 @@ impl InFlightRequest {
             let Some(ctx) = h3::ClientContext::get_or_create() else {
                 return self.fail(crate::Error::HTTP3Unsupported);
             };
-            let port = self.url.get_port_auto();
+            let port = self.url.get().get_port_auto();
             if let Err((unsent, err)) = h3::ClientContext::as_mut(ctx).connect(self, port) {
                 unsent.fail(err);
             }
@@ -2645,7 +2632,9 @@ impl InFlightRequest {
     }
 
     pub(crate) fn follow_redirect(mut self) {
-        match self.begin_redirect() {
+        let result = self.begin_redirect();
+        self.release_prev_url();
+        match result {
             Ok(()) => self.start_next_hop(),
             Err(err) => self.fail(err),
         }
@@ -2831,10 +2820,10 @@ impl<'a> HTTPClient<'a> {
             let writer = &mut temporary_send_buffer; // Vec<u8> impls bun_io::Write
 
             let mut buffer = RequestBuffer::default();
-            let request = self.build_request(&mut buffer);
+            let (request, this) = self.build_request(&mut buffer);
 
-            if self.http_proxy.is_some() {
-                if self.url.is_https() {
+            if this.http_proxy().is_some() {
+                if this.url.get().is_https() {
                     bun_core::scoped_log!(fetch, "start proxy tunneling (https proxy)");
                     // DO the tunneling!
                     self.flags.proxy_tunneling = true;
@@ -2842,7 +2831,7 @@ impl<'a> HTTPClient<'a> {
                 } else {
                     bun_core::scoped_log!(fetch, "start proxy request (http proxy)");
                     // HTTP do not need tunneling with CONNECT just a slightly different version of the request
-                    write_proxy_request(writer, &request, self);
+                    write_proxy_request(writer, &request, this);
                 }
             } else {
                 bun_core::scoped_log!(fetch, "normal request");
@@ -2891,14 +2880,14 @@ impl<'a> HTTPClient<'a> {
 
         if has_sent_headers && self.verbose != HTTPVerboseLevel::None {
             let mut buffer = RequestBuffer::default();
-            let request = self.build_request(&mut buffer);
+            let (request, this) = self.build_request(&mut buffer);
             print_request(
                 Protocol::Http1_1,
                 &request,
-                self.url.href,
-                !self.flags.reject_unauthorized,
-                self.request_body(),
-                self.verbose == HTTPVerboseLevel::Curl,
+                this.url.get().href,
+                !this.flags.reject_unauthorized,
+                this.request_body(),
+                this.verbose == HTTPVerboseLevel::Curl,
             );
         }
 
@@ -2927,7 +2916,7 @@ impl<'a> HTTPClient<'a> {
     /// Keeps the [`RequestBuffer`] out of `on_writable`'s frame.
     #[inline(never)]
     fn write_tunneled_request(&mut self, writer: &mut Vec<u8>) {
-        write_request(writer, &self.build_request(&mut RequestBuffer::default()));
+        write_request(writer, &self.build_request(&mut RequestBuffer::default()).0);
     }
 
     /// From the producer of this request's stream body; a no-op once that body was dropped.
@@ -3026,7 +3015,7 @@ impl<'a> HTTPClient<'a> {
             return Continue(());
         };
         let mut locked = stream_buffer.lock();
-        let was_empty = locked.buffer.is_empty();
+        let was_empty = locked.is_empty();
         if was_empty && ended {
             // nothing is buffered and the stream is done so we just release and detach
             //
@@ -3047,7 +3036,7 @@ impl<'a> HTTPClient<'a> {
 
         // to simplify things here the buffer contains the raw data we just need to flush to the socket it
         let sent_len = &mut self.state.request_sent_len;
-        let buffer = &mut locked.buffer;
+        let buffer = &mut *locked;
         let result = match &self.proxy_tunnel {
             None => Self::write_to_stream_using_buffer::<IS_SSL>(sent_len, socket, buffer),
             Some(_) if socket.is_closed() || socket.is_shutdown() => {
@@ -3089,8 +3078,8 @@ impl<'a> HTTPClient<'a> {
                 }
             } else {
                 // only report drain if we send everything and previous we had something to send
-                if !was_empty {
-                    locked.report_drain();
+                if !was_empty && locked.is_empty() {
+                    self.owner.reborrow().on_drain();
                 }
                 // release the buffer so main thread can use it to send more data
                 drop(locked);
@@ -3482,7 +3471,7 @@ impl<'a> HTTPClient<'a> {
             max_headers: 1000,
             max_interim_len: usize::MAX,
             // For `store_metadata`.
-            spare_capacity: self.url.href.len(),
+            spare_capacity: self.url.get().href.len(),
         };
 
         // The end of the previous response can arrive after this request went out: a repeated last chunk, an empty line.
@@ -3739,13 +3728,14 @@ impl<'a> HTTPClient<'a> {
     }
 
     pub(crate) fn store_metadata(&mut self, mut response: Response) {
+        let href = self.url.get().href;
         let buf = &mut response.headers.buf;
         let url = StringPointer {
             offset: buf.len() as u32,
-            length: self.url.href.len() as u32,
+            length: href.len() as u32,
         };
-        buf.reserve_exact(self.url.href.len());
-        buf.extend_from_slice(self.url.href);
+        buf.reserve_exact(href.len());
+        buf.extend_from_slice(href);
         self.state.metadata = Some(HTTPResponseMetadata { response, url });
     }
 
@@ -3770,8 +3760,7 @@ impl<'a> HTTPClient<'a> {
     /// Otherwise the consumer takes `decoded_body` itself, with the last result.
     #[inline]
     fn streams_response_body(&self) -> bool {
-        self.signals.get(signals::Field::ResponseBodyStreaming)
-            || self.signals.body_receive_mode.is_some()
+        self.is_streaming_response_body || self.signals.body_receive_mode.is_some()
     }
 
     /// `fetch()` and S3. The CLI's requests, which nothing aborts, decode what arrives in one go.
@@ -3944,7 +3933,7 @@ impl<'a> HTTPClient<'a> {
         result.body = decoded_body.list.as_slice();
         result.fail = None;
         result.has_more = true;
-        self.result_callback.run(None, result);
+        self.owner.reborrow().on_progress(result);
         if decoded_body.list.capacity() <= DECODED_BODY_RETAIN_CAP {
             decoded_body.list.clear();
             self.state.decoded_body = decoded_body;
@@ -4004,17 +3993,17 @@ impl<'a> HTTPClient<'a> {
                 socket,
                 self.flags.did_have_handshaking_error && !self.flags.reject_unauthorized,
                 self.pooled_socket_verification(),
-                self.connected_url.hostname,
-                self.connected_url.get_port_auto(),
+                self.connected_url().hostname,
+                self.connected_url().get_port_auto(),
                 self.tls_props.as_ref(),
                 tunnel,
                 if had_tunnel {
-                    self.url.hostname
+                    self.url.get().hostname
                 } else {
                     self.unix_tls_hostname::<IS_SSL>()
                 },
                 if had_tunnel {
-                    self.url.get_port_auto()
+                    self.url.get().get_port_auto()
                 } else {
                     0
                 },
@@ -4038,14 +4027,14 @@ impl<'a> HTTPClient<'a> {
         &mut self,
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
-        bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.href));
+        bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.get().href));
         let ctx = self.get_ssl_ctx::<IS_SSL>();
         Self::ssl_ctx_mut(ctx).release_socket(
             socket,
             self.flags.did_have_handshaking_error && !self.flags.reject_unauthorized,
             self.pooled_socket_verification(),
-            self.url.hostname,
-            self.url.get_port_auto(),
+            self.url.get().hostname,
+            self.url.get().get_port_auto(),
             self.tls_props.as_ref(),
             None,
             b"",
@@ -4177,7 +4166,7 @@ impl<'a> HTTPClient<'a> {
             "handleResponseBodyFromSinglePacket {}",
             self.state.total_body_received
         );
-        Self::trace_received_chunk(self.tracing.as_deref(), incoming_data);
+        Self::trace_received_chunk(self.tracing.as_deref(), &mut self.owner, incoming_data);
         if !self.drop_abandoned_body() {
             if self.state.encoding.is_compressed() {
                 self.state.decompress_bytes(
@@ -4215,7 +4204,7 @@ impl<'a> HTTPClient<'a> {
             incoming_data
         };
 
-        Self::trace_received_chunk(self.tracing.as_deref(), remainder);
+        Self::trace_received_chunk(self.tracing.as_deref(), &mut self.owner, remainder);
         let buffer = self.state.get_body_buffer();
         if buffer.list.is_empty() && incoming_data.len() < PREALLOCATE_MAX {
             let _ = buffer.list.try_reserve_exact(incoming_data.len());
@@ -4263,7 +4252,11 @@ impl<'a> HTTPClient<'a> {
         let body = &mut body_buf.list;
         let len_before = body.len();
         let decoded = decoder.decode(incoming_data, body);
-        Self::trace_received_chunk(self.tracing.as_deref(), &body[len_before..]);
+        Self::trace_received_chunk(
+            self.tracing.as_deref(),
+            &mut self.owner,
+            &body[len_before..],
+        );
         if is_small {
             // The consumer may keep the allocation, which has room for the framing too.
             body.shrink_to_fit();
@@ -4410,8 +4403,8 @@ impl<'a> HTTPClient<'a> {
                     pretend_304 = self.flags.force_last_modified
                         && response.status_code > 199
                         && response.status_code < 300
-                        && !self.if_modified_since.is_empty()
-                        && self.if_modified_since == header.value();
+                        && self.if_modified_since.length != 0
+                        && self.header_str(self.if_modified_since) == header.value();
                 }
                 Some(KnownHeader::AltSvc) => {
                     // Record regardless of *this* request's shape — a future
@@ -4423,8 +4416,8 @@ impl<'a> HTTPClient<'a> {
                         && h3_alt_svc_enabled()
                     {
                         h3::alt_svc::record(
-                            self.url.hostname,
-                            self.url.get_port_auto(),
+                            self.url.get().hostname,
+                            self.url.get().get_port_auto(),
                             header.value(),
                         );
                     }
@@ -4538,26 +4531,18 @@ impl<'a> HTTPClient<'a> {
                     return Err(crate::Error::RequestBodyNotReusable);
                 }
                 // https://fetch.spec.whatwg.org/#concept-response-location-url: the URL parser decides, with the current URL as its base.
-                let original_url = self.url.clone();
                 let new_url = bun_url::join_without_fragment(
-                    &StringView::borrow_utf8(original_url.href),
+                    &StringView::borrow_utf8(self.url.get().href),
                     &StringView::borrow_utf8(location),
                 );
                 if new_url.is_empty() {
                     return Err(crate::Error::RedirectURLInvalid);
                 }
-                let new_url = new_url.to_owned_slice();
-                let parsed_url = URL::parse(&new_url);
-                if !parsed_url.has_http_like_protocol() {
+                let new_url = ParsedURL::parse(new_url.to_owned_slice());
+                if !new_url.get().has_http_like_protocol() {
                     return Err(crate::Error::UnsupportedRedirectProtocol);
                 }
-                // SAFETY: self-borrow — `new_url` is moved into `self.redirect`
-                // below, which lives as long as `self` (≥ `'a`).
-                self.url = unsafe { parsed_url.erase_lifetime() };
-                let hop = RedirectHop::between(&original_url, &self.url);
-                // `connected_url` borrows the previous hop's buffer until the socket is released.
-                debug_assert!(self.prev_redirect.is_empty());
-                self.prev_redirect = core::mem::replace(&mut self.redirect, new_url);
+                let hop = self.redirect_to(new_url);
 
                 // If one of the following is true
                 // - internalResponse's status is 301 or 302 and request's method is `POST`

@@ -1122,6 +1122,39 @@ import { } from "./m3";
     }
   });
 
+  // The type of `b` leads to `$`, whose own request the call of `scope` hides, so `$` is resolved a second time in there.
+  // The call takes the signature of that second resolution, which read `b` while its type was being inferred: `unknown`.
+  // A check that finds only some of what another one stored about this would infer `b` from outside.
+  test("infers a call from its resolution inside one of its own arguments on every thread count", async () => {
+    const users = [1, 2, 3, 4];
+    using dir = project({
+      "scope.ts": `type Resolve<T> = T extends () => infer R ? R : T;
+type Validate<D> = { [K in keyof D]: D[K] extends () => infer R ? () => R : D[K] };
+interface Scope<D> { type<K extends keyof D>(k: K): Resolve<D[K]> }
+declare function scope<const D>(def: Validate<D>): Scope<D>;
+export const $ = scope({ a: 1, b: () => $.type("a") });
+`,
+      ...Object.fromEntries(
+        users.map(n => [
+          `user${n}.ts`,
+          `import { $ } from "./scope";\nexport const s${n}: never = $;\nexport const b${n}: never = $.type("b");\n`,
+        ]),
+      ),
+    });
+    const threads = [1, 2, 2, 2, 2, 8, 8, 8, 8];
+    for (const { stdout, exitCode } of await Promise.all(threads.map(n => check(dir, ["--threads", String(n)])))) {
+      expect(stdout).toBe(
+        users
+          .flatMap(n => [
+            `user${n}.ts(2,14): error TS2322: Type 'Scope<{ a: 1; b: unknown; }>' is not assignable to type 'never'.`,
+            `user${n}.ts(3,14): error TS2322: Type 'unknown' is not assignable to type 'never'.`,
+          ])
+          .join("\n"),
+      );
+      expect(exitCode).toBe(1);
+    }
+  });
+
   // An error message prints a type, which infers a return type, which reports an error whose message prints a type, and so
   // on. TypeScript discards an error that is created two messages deep. A missing property is reported at the end of the
   // file's check, when nothing is being printed.

@@ -2444,6 +2444,8 @@ console.log("caught", caught, made > 0);
       inPart(test.skipIf(!isLinux || isASAN))(
         `a program catches the failure of ${made} off a receiver of which nothing is known`,
         async () => {
+          // With --hardened-malloc=on, the holes between the strings are of no use to the serializer, so the first clone may be the one that fails.
+          const fewestMade = hasHardenedMalloc && made.startsWith("structuredClone") ? 0 : 1;
           using folder = tempDir("aot-heap-limit", {
             "program.ts": `const world: any = globalThis;
 world.heldOfThisTest = { source: ${source}, Maker: ArrayBuffer, clone: structuredClone };
@@ -2467,7 +2469,7 @@ try {
 } catch (error) {
   caught = error instanceof RangeError ? "RangeError" : String(error);
 }
-console.log(caught, made > 0, places > 0, small.length, taken.length);
+console.log(caught, made >= ${fewestMade}, places > 0, small.length, taken.length);
 `,
           });
           await build(String(folder));

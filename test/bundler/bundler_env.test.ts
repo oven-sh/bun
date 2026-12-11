@@ -101,6 +101,91 @@ for (let backend of ["api", "cli"] as const) {
       });
 
     if (backend === "cli")
+      itBundled("env/inline-bun-env", {
+        env: {
+          FOO: "bar",
+          BAZ: "123",
+        },
+        backend: backend,
+        dotenv: "inline",
+        files: {
+          "/a.js": `
+        console.log(Bun.env.FOO);
+        console.log(Bun.env.BAZ);
+      `,
+        },
+        run: {
+          env: {
+            FOO: "barz",
+            BAZ: "123z",
+          },
+          stdout: "bar\n123\n",
+        },
+      });
+
+    itBundled("env/inline-system-bun-env", {
+      env: {
+        [systemKey]: systemValue,
+      },
+      backend: backend,
+      dotenv: "inline",
+      files: {
+        "/a.js": `
+        console.log(Bun.env.${systemKey});
+      `,
+      },
+      run: {
+        env: {
+          [systemKey]: "the run-time value, which inlining should have replaced",
+        },
+        stdout: systemValue + "\n",
+      },
+    });
+
+    itBundled("env/disable-bun-env", {
+      env: {
+        FOO: "bar",
+        BAZ: "123",
+      },
+      backend: backend,
+      dotenv: "disable",
+      files: {
+        "/a.js": `
+        console.log(Bun.env.FOO);
+        console.log(Bun.env.BAZ);
+      `,
+      },
+      run: {
+        stdout: "undefined\nundefined\n",
+      },
+    });
+
+    if (backend === "cli")
+      itBundled("env/pattern-matching-bun-env", {
+        env: {
+          PUBLIC_FOO: "public_value",
+          PUBLIC_BAR: "another_public",
+          PRIVATE_SECRET: "secret_value",
+        },
+        dotenv: "PUBLIC_*",
+        backend: backend,
+        files: {
+          "/a.js": `
+        console.log(Bun.env.PUBLIC_FOO);
+        console.log(Bun.env.PUBLIC_BAR);
+        console.log(Bun.env.PRIVATE_SECRET);
+      `,
+        },
+        run: {
+          env: {
+            PUBLIC_FOO: "BAD_FOO",
+            PUBLIC_BAR: "BAD_BAR",
+          },
+          stdout: "public_value\nanother_public\nundefined\n",
+        },
+      });
+
+    if (backend === "cli")
       // Test nested environment variable references
       itBundled("nested-refs", {
         env: {
@@ -164,6 +249,32 @@ test("Bun.build inlines the env values from when it was called", async () => {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
   expect(stdout).toContain(`console.log(${JSON.stringify(atCall)})`);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});
+
+test("Bun.build with prefix env inlines Bun.env", async () => {
+  using dir = tempDir("bun-build-bun-env-prefix", {
+    "entry.ts": "console.log(Bun.env.PUBLIC_TEST, Bun.env.PRIVATE_TEST);",
+    "build-fixture.ts": /* ts */ `
+      const result = await Bun.build({
+        entrypoints: ["./entry.ts"],
+        env: "PUBLIC_*",
+      });
+      process.stdout.write(await result.outputs[0].text());
+    `,
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build-fixture.ts"],
+    env: { ...bunEnv, PUBLIC_TEST: "hello", PRIVATE_TEST: "secret" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect(stdout).toContain(`console.log("hello", Bun.env.PRIVATE_TEST)`);
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
 });

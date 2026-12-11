@@ -538,6 +538,13 @@ fn is_property_of(child: &[Name<'_>], parent: &[Name<'_>]) -> bool {
     })
 }
 
+/// The name test of `parseChildParameterOrPropertyTag`: a `@param` or `@property` named `child`
+/// stays in the tag named `parent` if its name is missing (`ast.NodeIsMissing`) or is a property
+/// of `parent`.
+fn is_child_of(child: &[Name<'_>], parent: &[Name<'_>]) -> bool {
+    matches!(child, [only] if only.is_missing()) || is_property_of(child, parent)
+}
+
 /// `isObjectOrObjectArrayTypeReference(node.Type())`
 fn is_object_or_object_array(type_expression: TypeExpr) -> bool {
     type_expression
@@ -1458,7 +1465,7 @@ impl<'a, 's> Reader<'a, 's> {
         let mut comment: Box<[u8]> = Box::default();
         // Otherwise the caller rewinds. jsdoc.go keeps reading, and tries each following tag as a
         // child of this one.
-        if parent.is_none_or(|parent| is_property_of(&name, parent)) {
+        if parent.is_none_or(|parent| is_child_of(&name, parent)) {
             let indent_text = self.skip_whitespace_or_asterisk();
             if is_name_first {
                 type_expression = self.try_parse_type_expression();
@@ -1825,7 +1832,8 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// `parseChildParameterOrPropertyTag`, plus its callers' `rewind` if there's no child tag.
-    /// `name` is the name of the tag that a `@param` or `@property` has to name a property of.
+    /// `name` is the name of the tag that a `@param` or `@property` has to be a child of, see
+    /// `is_child_of`.
     fn parse_child_parameter_or_property_tag(
         &mut self,
         target: u8,
@@ -1873,7 +1881,7 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let child = child.filter(|child| match (&child.kind, name) {
             (TagKind::Param(child) | TagKind::Property(child), Some(name)) => {
-                is_property_of(&child.name, name)
+                is_child_of(&child.name, name)
             }
             _ => true,
         });

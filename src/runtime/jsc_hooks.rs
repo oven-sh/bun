@@ -276,8 +276,11 @@ fn ssl_ctx_cache_get_or_create(
 // HOST_EXPORT(Bun__JSThreads__releaseEmptyPools, c)
 pub(crate) fn release_empty_pools(vm: &VirtualMachine) {
     use bun_jsc::js_threads::runner::release_pages_if_empty;
-    release_pages_if_empty(&vm.transpiler_store.store);
-    release_pages_if_empty(&runtime_state().body_value_pool);
+    // SAFETY: each has a `Box` of its own.
+    unsafe {
+        release_pages_if_empty(&vm.transpiler_store.store);
+        release_pages_if_empty(&runtime_state().body_value_pool);
+    }
 }
 
 /// Timer state + body hive-allocator + debugger configuration — everything

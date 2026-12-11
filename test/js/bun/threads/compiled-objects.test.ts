@@ -44,6 +44,8 @@ describe.each([
     "propertiesOfClosures",
     "methodsOfLiteralsHaveOneIdentity",
     "atomics",
+    "atomicsOnEachKindOfValue",
+    "atomicsEndAtFreezeOrDelete",
     "atomicsKeepPlainStores",
     "restrict",
   ])("%s", async name => {

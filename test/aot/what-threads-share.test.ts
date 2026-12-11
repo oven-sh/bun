@@ -789,6 +789,10 @@ describe.concurrent("it is found to be shared", () => {
     ),
     "a property of a built-in method of an untracked object": hidden(`${unknown("[]")}.at.list = list`, `[].at.list`),
     "a property of a class of the host": hidden(`${unknown("URL")}.list = list`, `URL.list`),
+    "a property of a built-in that an untracked function is called on": hidden(
+      `Reflect.apply(${unknown("function () { this.mine = list; }")}, Math, [])`,
+      `Math.mine`,
+    ),
     "a prototype that a generator function gets under a computed name": hidden(
       `function* g() {} g["PROTOTYPE".toLowerCase()] = { list }`,
       `g().list`,

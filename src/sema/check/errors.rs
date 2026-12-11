@@ -480,6 +480,11 @@ impl Checker<'_, '_> {
             if self.expected == Requested::All {
                 self.emit_resolver_links = Default::default();
                 if !self.files().is_earlier_output(file) {
+                    // `emitJSFile` comes before `emitDeclarationFile`, also for a file that isn't checked.
+                    if self.emits_first() {
+                        self.inline_const_enums(file);
+                        self.reported.clear();
+                    }
                     declaration = self.get_declaration_diagnostics(file);
                 }
             }

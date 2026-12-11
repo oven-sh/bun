@@ -1934,7 +1934,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(i) = (0..elems.len())
             .find(|&i| is_spread(i) && (elems[i].is_never() || self.is_union(elems[i])))
         {
-            // A type that's too complex to represent is treated as an array.
+            // A union that's too complex to distribute is normalized as one element.
             let spread: Vec<TypeId> = (0..elems.len())
                 .filter(|&j| is_spread(j))
                 .map(|j| elems[j])
@@ -1961,21 +1961,16 @@ impl<'p, 's> Checker<'p, 's> {
                 out_flags.push(ElemFlags::REST.with_label(flag.labeled_declaration()));
                 continue;
             }
-            // A generic element is left as is: `TypeFlagsInstantiableNonPrimitive`,
-            // `isGenericMappedType`.
-            let stays_variadic = match self.data(elem) {
-                TypeData::TypeParam(..)
-                | TypeData::ThisParam(_)
-                | TypeData::Marker(_)
-                | TypeData::IndexedAccess { .. }
-                | TypeData::Cond { .. }
-                | TypeData::Substitution { .. } => true,
-                TypeData::Anon {
-                    origin: Origin::Mapped(..),
-                    ..
-                } => self.is_generic(elem),
-                _ => false,
+            // A generic element is left as is. `someContainedType`: a union or an intersection is
+            // generic if one of its members is.
+            let contained: &[TypeId] = match self.data(elem) {
+                TypeData::Union(parts) | TypeData::Intersection(parts) => &parts[..],
+                _ => std::slice::from_ref(&elem),
             };
+            let stays_variadic = contained.iter().any(|&member| {
+                self.flags(member) & tf::INSTANTIABLE_NON_PRIMITIVE != 0
+                    || self.is_generic_mapped_type(member)
+            });
             if stays_variadic {
                 out_elems.push(elem);
                 out_flags.push(flag);

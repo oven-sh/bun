@@ -13,6 +13,7 @@ const cases = Object.entries({
   "the first match behind a synchronization point": ["6,9,11,6,0,3"],
   "more RegExps than recent entries": ["true,true"],
   "a RegExp that is neither global nor sticky": ["1,1,1,1,5,5,1,1,1,1,5,1"],
+  "a literal that is given to a method of a string or of an object": [",0,3,6,9,6/6/9,6/6/9"],
   "matches before the first thread": [6, 9, 9],
   "threads that are preempted": [0, 1, 2, 3, 4, 5],
   "other values, collection and freezing": ["cc", 8, true, 8, false],

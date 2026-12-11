@@ -300,7 +300,8 @@ impl Checker<'_, '_> {
     }
 
     /// `checkImportCallExpression` and `checkCallExpression`: with `rewriteRelativeImportExtensions`, a specifier that
-    /// isn't a string literal is rewritten when the program runs.
+    /// isn't a string literal is rewritten when the program runs, unless
+    /// `disableDynamicImportExtensionRewriting` turns that off.
     fn emit_helpers_of_computed_specifiers(
         &self,
         file: FileId,
@@ -308,7 +309,10 @@ impl Checker<'_, '_> {
         checked: &[(ExprId, (u32, u32))],
         requests: &mut Vec<Request>,
     ) {
-        if !self.files().options.rewrite_relative_import_extensions {
+        let options = &self.files().options;
+        if !options.rewrite_relative_import_extensions
+            || options.disable_dynamic_import_extension_rewriting
+        {
             return;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));

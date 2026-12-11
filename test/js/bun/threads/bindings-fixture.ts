@@ -1,10 +1,15 @@
 import { cc } from "bun:ffi";
+import { estimateShallowMemoryUsageOf, profile } from "bun:jsc";
 import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { openSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
+import { ReadStream } from "node:tty";
 import { MIMEType, isDeepStrictEqual } from "node:util";
 import vm from "node:vm";
 
@@ -457,6 +462,66 @@ const cases: Record<string, () => unknown> = {
     await Promise.all([writer.write(1), writer.write(2), writer.write(3), writer.close()]);
     await Promise.all(threads);
     assert.deepEqual(writtenOn, [0, 0, 0]);
+  },
+
+  "require() of a Node-API addon"() {
+    writeFileSync("addon.node", "");
+    race(() => assert.throws(() => createRequire(resolve("a.js"))("./addon.node"), ConcurrentAccessError));
+  },
+
+  "FormData.from() of bytes that change"() {
+    const bytes = Buffer.alloc(1 << 14, "a");
+    whileChanging(
+      step => bytes.fill(step % 2 ? "\u20aca" : "\u00e9aa"),
+      () => assert.equal([...(FormData as any).from(bytes)].length, 1),
+    );
+  },
+
+  "new Blob() of parts that change"() {
+    const parts: any[] = [new Uint8Array(1 << 16), "a"];
+    const detaching = { toString: () => (parts[0].buffer.detached || parts[0].buffer.transfer(0), "a") };
+    whileChanging(
+      step => (step % 2 ? (parts[1] = step % 4 === 1 ? "a" : new Blob(["a"])) : (parts[0] = new Uint8Array(1 << 16))),
+      () => assert.equal(new Blob(parts).size, (1 << 16) + 1),
+    );
+    parts[1] = detaching;
+    assert.equal(new Blob(parts).size, (1 << 16) + 1);
+    assert.equal(new Blob(["a", , "b"] as any).size, 2);
+  },
+
+  "estimateShallowMemoryUsageOf() of what another thread uses"() {
+    const [timeline, state] = [performance, { isDone: false }];
+    const thread = new Thread(() => {
+      for (let step = 0; step < STEPS * 10; step++) estimateShallowMemoryUsageOf(timeline);
+      Atomics.store(state, "isDone", true);
+    });
+    for (let step = 0; !Atomics.load(state, "isDone"); step++) {
+      step % 30 ? timeline.mark("mark " + step) : timeline.clearMarks();
+    }
+    thread.join();
+  },
+
+  async "profile() of a promise that another thread settles"() {
+    const [good, bad] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const results = Promise.allSettled([profile(() => good.promise), profile(() => bad.promise)]);
+    new Thread(() => (good.resolve(), bad.reject("reason"))).join();
+    const [fulfilled, rejected] = (await results) as any[];
+    assert.deepEqual([typeof fulfilled.value.functions, rejected.reason], ["string", "reason"]);
+  },
+
+  "setRawMode() of a pty"() {
+    const fd = openSync("/dev/ptmx", "r+");
+    const settings = () => Bun.spawnSync(["stty", "-g"], { stdin: fd }).stdout.toString();
+    const [stream, before] = [new ReadStream(fd), settings()];
+    stream.setRawMode(true);
+    assert.notEqual(settings(), before);
+    repeat(() => stream.setRawMode(true).setRawMode(false));
+    assert.equal(settings(), before);
+  },
+
+  "the console of a node:vm context"() {
+    const context = vm.createContext({});
+    race(() => vm.runInContext("console.log(1), console.count()", context));
   },
 
   "node:vm"() {

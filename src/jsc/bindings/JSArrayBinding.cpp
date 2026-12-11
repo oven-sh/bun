@@ -154,6 +154,22 @@ extern "C" EncodedJSValue JSC__JSArray__tryCreateOfImmediates(JSGlobalObject* gl
     }));
 }
 
+extern "C" EncodedJSValue Bun__JSArray__tryCopyWithoutHoles(EncodedJSValue value, JSGlobalObject* globalObject)
+{
+    if (!isJSArray(JSValue::decode(value)))
+        return {};
+    JSArray* source = asArray(JSValue::decode(value));
+    CellLocker locker { source };
+    if (!hasContiguous(source->indexingType()) || !source->canDoFastIndexedAccess())
+        return {};
+    return JSValue::encode(tryCreateArray(globalObject, source->indexingType(), source->length(), [&](std::span<uint64_t> elements) {
+        for (size_t i = 0; i < elements.size(); ++i) {
+            JSValue element = source->butterfly()->contiguous().at(source, i).get();
+            elements[i] = JSValue::encode(element ? element : jsUndefined());
+        }
+    }));
+}
+
 extern "C" EncodedJSValue JSC__JSArray__tryCopy(JSArray* source, JSGlobalObject* globalObject)
 {
     CellLocker locker { source };

@@ -344,6 +344,7 @@ extern "C" bool Bun__AOT__programUsesThreads();
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
 extern "C" bool Bun__JSThreads__areRequested();
+extern "C" bool Bun__JSThreads__areRefused();
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -467,6 +468,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                     if (runsCompiledCode && !isOptionThatCompiledCodeTakesFromEnvironment(env + 8)) [[unlikely]]
                         onCrash({ env, strcspn(env, "=") });
 #endif
+                    // Skipped and not set back afterwards, because setting it turns the JIT off.
+                    if (Bun__JSThreads__areRefused() && StringView::fromLatin1(env + 8).startsWithIgnoringASCIICase("useJSThreads="_s))
+                        continue;
                     if (!JSC::Options::setOption(env + 8)) [[unlikely]] {
                         onCrash({ env, strlen(env) });
                     }

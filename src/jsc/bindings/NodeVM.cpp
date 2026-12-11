@@ -5,6 +5,7 @@
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
 #include "SharedNative.h"
+#include <JavaScriptCore/ConsoleClient.h>
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
@@ -1028,6 +1029,10 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
+
+    // It is the inspector's, which is for one thread, and no inspector connects to a context.
+    if (JSC::threadsEnabled())
+        setConsoleClient(nullptr);
 
     // microtaskMode: "afterEvaluate" — give this context its own microtask
     // queue, like Node's contextify own_microtask_queue. Microtasks enqueued

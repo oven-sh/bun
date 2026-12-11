@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+static REFUSED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BLOCKING: OnceLock<BlockingHooks> = OnceLock::new();
 
@@ -15,7 +16,17 @@ pub fn request() {
 }
 
 pub fn is_requested() -> bool {
-    REQUESTED.load(Ordering::Relaxed)
+    REQUESTED.load(Ordering::Relaxed) && !is_refused()
+}
+
+/// No threads, whatever is requested or `BUN_JSC_useJSThreads` says. Has no effect once
+/// JavaScriptCore is initialized.
+pub fn refuse() {
+    REFUSED.store(true, Ordering::Relaxed);
+}
+
+pub fn is_refused() -> bool {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 /// `JSC::threadsEnabled()`. False until JavaScriptCore is initialized, and constant from then on.

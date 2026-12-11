@@ -1343,8 +1343,9 @@ impl FFI {
                     .filter_map(|function| function.state.take())
                     .for_each(TCC::OwnedState::leak);
             });
+        } else {
+            self.dylib.set(None);
         }
-        self.dylib.set(None);
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
         let has_napi_env = self
             .functions

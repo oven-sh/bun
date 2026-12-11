@@ -70,6 +70,7 @@ options! {
     PurgeHolesMinInterval = 58, "purge_holes_min_interval", Number, 100;
     PurgeHolesLargeFloor = 60, "purge_holes_large_floor", KiB, 4096;
     PurgeHolesLargeFloorEpochs = 61, "purge_holes_large_floor_epochs", Number, 256;
+    HugePagesFrom = 62, "huge_pages_from", KiB, 0;
 }
 
 const OTHER_NAMES: [(&str, Opt); 6] = [
@@ -87,6 +88,7 @@ const ALLOWED_IN_LOCKED_ENVIRONMENT: &[&str] = &[
     "mimalloc_arena_eager_commit",
     "mimalloc_arena_purge_mult",
     "mimalloc_arena_reserve",
+    "mimalloc_huge_pages_from",
     "mimalloc_minimal_purge_size",
     "mimalloc_purge_decommits",
     "mimalloc_purge_delay",
@@ -137,6 +139,11 @@ impl Opt {
 
     pub fn set(self, value: isize) {
         self.set_from(Source::Program, value);
+    }
+
+    /// Unless the environment or the program has set it.
+    pub fn set_default(self, value: isize) {
+        self.set_from(Source::Default, value);
     }
 }
 

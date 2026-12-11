@@ -709,8 +709,8 @@ pub struct Options {
     /// `GetSuggestionDiagnostics` are reported as well. Not a TypeScript option: its tests use
     /// `@captureSuggestions`.
     pub captures_suggestions: bool,
-    /// Each file is emitted before it is checked. Not a TypeScript option: its tests read types and
-    /// symbols from such a program.
+    /// `Emit` comes before the check: every file is transformed, the last one first, and then they are
+    /// checked. Not a TypeScript option: its tests read types and symbols from such a program.
     pub emits_first: bool,
     /// `GetCurrentDirectory`
     pub current_directory: Vec<u8>,

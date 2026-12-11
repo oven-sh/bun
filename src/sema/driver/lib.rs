@@ -5796,6 +5796,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
         }
     }
+    // What `Program.Emit` transforms before any file is checked (`Options::emits_first`), in program order.
+    let transformed: Vec<FileId> = (type_checked.iter().copied())
+        .filter(|&file| checker.is_transformed_before_check(file))
+        .collect();
     checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
@@ -7097,6 +7101,30 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             );
         }
     };
+    // `Program.Emit` of a program that emits before it's checked: see `Checker::transform_before_check`. A single file
+    // that is also the first to be checked is transformed right before its check anyway.
+    let transform_before_check = || {
+        let is_alone_and_first = transformed.len() == 1 && transformed.first() == to_check.first();
+        if transformed.is_empty() || is_alone_and_first {
+            return;
+        }
+        const ROUND: u32 = (1 << 30) + (1 << 28);
+        host.parallel(1, &|_| {
+            let reading = bun_sema::program::ReadingTask::begin();
+            let mut checker = new_checker(wanted, None);
+            checker.begin_task(first_round + ROUND, 0);
+            checker.see_commits(true);
+            if file_work.is_none() && request.after_file.is_none() {
+                checker.keep_bodies_private();
+            }
+            checker.set_first_in_order(true, true);
+            checker.transform_before_check(&transformed);
+            checker.commit_after_file(true);
+            checker.end_task_after_commits();
+            checker.end();
+            drop(reading);
+        });
+    };
     let run_all_rounds = |expected: Requested| {
         enter_cycles_of_earlier_passes();
         let all: Vec<usize> = (0..to_check.len()).collect();
@@ -7249,6 +7277,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 break 'stages;
             }
         }
+        transform_before_check();
         for type_checked in [true, false] {
             check_files(wanted, type_checked);
             per_file_lists.append(&mut found.lock());

@@ -68,6 +68,9 @@ impl Constant {
     }
 }
 
+/// Not in upstream: what is folded is printed at each use, and each `s += s` doubles it. A longer string stays a variable.
+const MAX_FOLDED_STRING_LEN: usize = 4096;
+
 /// Map of known constant values. Iteration order does not affect correctness —
 /// this map is only used for lookups.
 type Constants = IdMap<IdentifierId, Constant>;
@@ -600,6 +603,9 @@ fn evaluate_instruction(
 
                 result.extend_from_slice(quasis[quasi_index].cooked.unwrap().slice());
                 quasi_index += 1;
+                if result.len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
             }
 
             let loc = *loc;
@@ -612,6 +618,14 @@ fn evaluate_instruction(
         }
         InstructionValue::LoadLocal { place, .. } => {
             let constant = read(constants, place)?.clone();
+            if let Constant::Primitive {
+                value: PrimitiveValue::String(s),
+                ..
+            } = &constant
+                && s.estring().len() > MAX_FOLDED_STRING_LEN
+            {
+                return None;
+            }
             // Replace the LoadLocal with the constant value (including the constant's original loc)
             instr.value = constant.clone().into_instruction_value();
             Some(constant)
@@ -859,6 +873,9 @@ fn evaluate_binary_op(
                 FloatValue::new(l.value() + r.value()),
             )),
             (PrimitiveValue::String(l), PrimitiveValue::String(r)) => {
+                if l.estring().len() + r.estring().len() > MAX_FOLDED_STRING_LEN {
+                    return None;
+                }
                 match (l.as_bytes(), r.as_bytes()) {
                     (Some(lb), Some(rb)) => {
                         let mut joined = Vec::with_capacity(lb.len() + rb.len());

@@ -2743,7 +2743,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return Node::new(entity_name.text, POSTFIX);
         }
         if is_type_of {
-            return Node::new(cat!(b"typeof ", entity_name.text), TYPE_OPERATOR);
+            let text = cat!(b"typeof ", entity_name.text, type_arguments);
+            return Node::new(text, TYPE_OPERATOR);
         }
         let text = cat!(entity_name.text, type_arguments);
         Node {

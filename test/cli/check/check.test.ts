@@ -12317,6 +12317,27 @@ export function good<R extends typeof Res<Msg>>() { type X = NeedsNumber<R>; ret
       expect(exitCode).toBe(1);
     });
 
+    // The type of the literal is printed at the literal, where the name after `typeof` needs its namespace.
+    test("keeps the type arguments of `typeof f<T>` where the name is printed with its namespace", async () => {
+      using dir = project({
+        "a.ts": `namespace N {
+  export declare function f<T>(value: T): T;
+  export declare class C<T> { value: T; }
+  export declare const g: typeof f<string>;
+  export declare const c: typeof C<number>;
+}
+export const a: number = { g: N.g };
+export const b: number = { c: N.c, list: [N.g] };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,14): error TS2322: Type '{ g: typeof N.f<string>; }' is not assignable to type 'number'.
+        a.ts(8,14): error TS2322: Type '{ c: typeof N.C<number>; list: (typeof N.f<string>)[]; }' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("compares the type arguments of an `extends` clause with the constraint as written", async () => {
       using dir = project({
         "a.ts": `declare class Emitter { on(event: string): this; }

@@ -1420,7 +1420,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `parseSuperExpression`, at the `<` after `obj`. Returns `super` with its type arguments, and true if an argument
-    /// list or a member access follows them.
+    /// list or a member access follows them. Before a template, returns the tagged template and true.
     #[cold]
     #[inline(never)]
     fn type_arguments_of_super(&mut self, start: u32, obj: ExprId) -> (ExprId, bool) {
@@ -1430,9 +1430,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let Some(type_args) = self.try_type_arguments_in_expression(true) else {
             return (obj, false);
         };
+        // `isTemplateStartOfTaggedTemplate`: the tag is `super.` with a missing name, and both end where `super` ends.
+        // The type arguments are the tagged template's, and only the missing access is reported.
+        let is_template = matches!(self.token(), T::NoSubstitutionTemplate | T::TemplateHead);
+        if is_template && !self.options.dialect.typescript_5 {
+            self.error_at_token(1034, &[]);
+            let name = (known::empty, after_super);
+            let kind = self.f.dot((obj, Chain::No), name, after_super);
+            let access = self.add_expr(kind, start, after_super);
+            return (self.tagged_template(start, access, type_args, false), true);
+        }
         self.error(2754, (after_super, self.prev_end()), &[]);
         match self.token() {
-            // `isTemplateStartOfTaggedTemplate`: the type arguments aren't stored in any node.
+            // TypeScript 5 reports the type arguments before a template too, and stores them in no node.
             T::NoSubstitutionTemplate | T::TemplateHead => {
                 let template = self.pos();
                 let mut errors = self.f.diagnostics.split_off(reported);

@@ -213,6 +213,46 @@ func main() {
 		started, each := time.Since(first).Milliseconds(), (rss()-before)/float64(count)
 		group.Wait()
 		fmt.Printf("%.2f KB; start %d ms, all %d ms\n", each, started, time.Since(first).Milliseconds())
+	case "graph":
+		const width, layers = 32, 64
+		work := size(26)
+		measure("ms", func() int {
+			done, results := channels(width*layers, 0), make([]int, width*layers)
+			start(len(done), func(i int) {
+				sum := 0
+				for k := 0; k < 3 && i >= width; k++ {
+					input := i - i%width - width + (i*7+k*11)%width
+					<-done[input]
+					sum += results[input]
+				}
+				results[i] = (sum + fib(work)) % 1009
+				close(done[i])
+			}).Wait()
+			return 1
+		})
+	case "phases":
+		count, rounds := runtime.GOMAXPROCS(0), size(2000)
+		measure("ms", func() int {
+			condition, arrived := sync.NewCond(new(sync.Mutex)), 0
+			start(count, func(int) {
+				data := make([]int32, 160_000)
+				for round := 1; round <= rounds; round++ {
+					for i, at := 0, 0; i < 20_000; i++ {
+						at = (at + 7919*16) % 160_000
+						data[at] += int32(i)
+					}
+					condition.L.Lock()
+					if arrived++; arrived == round*count {
+						condition.Broadcast()
+					}
+					for arrived < round*count {
+						condition.Wait()
+					}
+					condition.L.Unlock()
+				}
+			}).Wait()
+			return 1
+		})
 	case "park":
 		count, before, last := size(1e6), rss(), time.Now()
 		lap := func() int64 { passed := time.Since(last); last = time.Now(); return passed.Milliseconds() }

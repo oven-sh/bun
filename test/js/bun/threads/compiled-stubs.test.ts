@@ -40,6 +40,8 @@ describe.each([
     "lastIndexOfRegExpThatIsRestrictedLater",
     "wordsOfViews",
     "ownPropertyTestAsValue",
+    "sourceOfSpreadRunsCode",
+    "runsOfHolesAreJoined",
     "atomicsOnIntegers",
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",

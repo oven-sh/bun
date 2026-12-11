@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -12,7 +12,7 @@ const oneCarrier = {
   BUN_JSC_jsThreadTimeSlice: "50",
 };
 const eightCarriers = { BUN_JSC_jsThreadCarriers: "8" };
-const lending = { BUN_JSC_useJSThreadLending: "1" };
+const moving = { BUN_JSC_useJSThreadMigration: "1", BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_UNDER_TEST: bunExe(), ...env }, stderr: "pipe" });
@@ -31,6 +31,7 @@ const cases = [
   "each Thread gets its own events",
   "a Thread ends without the others, and closes only its own",
   "a Thread clears the timer of another",
+  "timers keep their order while other Threads clear and collect them",
   "a request handler waits for the socket of another Thread",
   "many Threads with timers",
   "readFileSync() waits for another Thread",
@@ -73,6 +74,18 @@ function testCases(command: () => string[], takesAnyOption = true) {
     const cmd = ["sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...command(), name];
     expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
+  test.concurrent.skipIf(process.platform !== "linux").each(["each stack ends in a guard"])(
+    "%s",
+    passesWith(oneCarrier),
+  );
+  test.concurrent.each(["a Thread spins until the one that it has woken has run"])(
+    "one core: %s",
+    passesWith({ WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadTimeSlice: "1000000000" }),
+  );
+  test.concurrent.skipIf(process.platform !== "linux").each(["native threads keep their affinity"])(
+    "%s",
+    passesWith(eightCarriers),
+  );
   // Each Thread takes three, so they run out at each step in turn.
   test.concurrent.skipIf(isWindows).each([128, 129, 130])(
     "Threads listen until none of %d descriptors is left",
@@ -92,7 +105,6 @@ function testCases(command: () => string[], takesAnyOption = true) {
     // With this time slice no Thread is overdue, which would add the third carrier too early.
     const twoCarriers = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadTimeSlice: "1000000" };
     test.concurrent.each(names)("%s", passesWith(twoCarriers));
-    test.concurrent.if(takesAnyOption).each(names)("lending: %s", passesWith({ ...twoCarriers, ...lending }));
   });
 
   describe.if(takesAnyOption)("injected failures", () => {
@@ -114,13 +126,9 @@ function testCases(command: () => string[], takesAnyOption = true) {
     );
   });
 
-  describe.if(takesAnyOption)("lending", () => {
-    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));
-    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...lending }));
-    test.concurrent.skipIf(isWindows).each(["the main thread stays where it is"])(
-      "with a preloaded library: %s",
-      name => passesWith({ ...eightCarriers, ...lending, LD_PRELOAD: libcPathForDlopen() })(name),
-    );
+  describe.if(takesAnyOption)("moving at every wait", () => {
+    test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...moving }));
+    test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
   });
 }
 

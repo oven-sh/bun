@@ -183,6 +183,15 @@ impl ImmediateObject {
     }
 
     fn cancel_from_any_thread(&self, this: JSValue) {
+        if bun_jsc::js_threads::enabled() {
+            return self.cancel_with_threads(this);
+        }
+        self.cancel();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cancel_with_threads(&self, this: JSValue) {
         if !self.shared.ask_owner(this, Request::Cancel, Self::catch_up) {
             self.cancel();
         }

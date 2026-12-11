@@ -263,6 +263,7 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
 
   this._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -332,6 +333,7 @@ Readable.ReadableState = ReadableState;
 function constructReadable(stream: $Node.Readable, highWaterMark: unknown): void {
   stream._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(stream);
   stream._readableState = createByteReadableState(highWaterMark);
 
   Stream.$call(stream, undefined);

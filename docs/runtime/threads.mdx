@@ -37,7 +37,7 @@ bun compile ./app.ts && ./app
 
 An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
 
-In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype.
+In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
@@ -242,6 +242,8 @@ for (let i = 0; i < 4; i++) {
 
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`. `Bun.redis` opens one connection for each thread that uses it.
 
+That still holds after the thread has ended. If one of its callbacks is needed then, such as the `pull()` of a body that another thread reads, Bun runs it on a new thread that can use what the ended one has created.
+
 `console` messages from different threads don't interleave. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
@@ -285,6 +287,8 @@ const users = new Thread(() => {
 ```
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
+
+A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores.
 
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 

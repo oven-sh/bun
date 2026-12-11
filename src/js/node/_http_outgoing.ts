@@ -146,6 +146,7 @@ function isContentDispositionField(s) {
 
 function OutgoingMessage(options) {
   Stream.$call(this, options);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).

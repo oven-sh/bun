@@ -17,7 +17,30 @@ enum class Threads : uint8_t {
 JSC_THREADS_CALL bool belongsToAnotherThreadSlow(const JSC::JSCell*);
 JSC_THREADS_CALL JSC::JSCell* forThisThreadSlow(JSC::JSCell*);
 
-// A cell belongs to the thread that allocated it, which is also the one that destroys it.
+// Each cell that becomes the current Thread's comes by here. Returns what names the owner: see js_threads/owners.rs.
+uint64_t becomeOwner(JSC::VM&);
+uint64_t becomeOwnerThatTakesTasks(JSC::VM&);
+
+struct Owner {
+    JSC::VM& vm;
+    // 0 stands for every Thread of the VM.
+    uint64_t id;
+};
+Owner ownerOf(const JSC::JSCell*);
+// For a cell of the engine. Does nothing if it has an owner, as all that the main thread has allocated do.
+Owner takeOwnership(JSC::JSGlobalObject*, JSC::JSCell*);
+bool isCurrentThread(JSC::VM&, Owner);
+
+// The cells of a heap are destroyed by whichever Thread has its VM.
+JSC_THREADS_CALL bool isInHeapOfAnotherVMSlow(const JSC::JSCell*);
+ALWAYS_INLINE bool isInHeapOfAnotherVM(const JSC::JSCell* cell)
+{
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return isInHeapOfAnotherVMSlow(cell);
+    return false;
+}
+
+// An instance of one of Bun's classes belongs to the Thread that allocated it.
 ALWAYS_INLINE bool belongsToAnotherThread(const JSC::JSCell* cell)
 {
     if (JSC::threadsEnabled()) [[unlikely]]

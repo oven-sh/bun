@@ -6,11 +6,14 @@ use core::ptr::NonNull;
 use core::sync::atomic::AtomicU8;
 
 pub use bun_core::js_threads::{Blocking, enabled};
-pub use runner::{Group, PostedFunction, owner_of, post, post_to_owner, post_to_root};
+pub use owners::Owner;
+pub use runner::{Group, PostedFunction, post, post_to_owner, post_to_root};
 pub use shared_cell::SharedCell;
 
 #[path = "js_threads/loader.rs"]
 mod loader;
+#[path = "js_threads/owners.rs"]
+pub(crate) mod owners;
 #[path = "js_threads/runner.rs"]
 pub mod runner;
 #[path = "js_threads/seats.rs"]
@@ -26,14 +29,13 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
     safe fn Bun__JSThreads__sharesVM() -> bool;
-    safe fn Bun__JSThreads__keepVMsOnTheirThreads();
+    safe fn Bun__JSThreads__keepCurrentThreadOnVM();
     fn Bun__JSThreads__runElsewhere(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
     fn Bun__JSThreads__unlockWord(word: NonNull<AtomicU8>);
-    safe fn Bun__JSThreads__isInHeapOfThisThread(value: JSValue) -> bool;
     safe fn Bun__JSThreads__keepToThisThread(global: &JSGlobalObject, function: JSValue)
     -> JSValue;
     safe fn Bun__JSThreads__createConcurrentAccessError(
@@ -110,9 +112,9 @@ pub unsafe fn blocking_elsewhere<R>(f: impl FnOnce() -> R) -> R {
 
 /// In front of whatever depends on which thread the kernel takes this one to be.
 #[inline]
-pub fn keep_vms_on_their_threads() {
+pub fn keep_current_thread_on_vm() {
     if enabled() {
-        Bun__JSThreads__keepVMsOnTheirThreads();
+        Bun__JSThreads__keepCurrentThreadOnVM();
     }
 }
 
@@ -220,12 +222,6 @@ impl SharedStateLock {
 thread_local! {
     /// How many runs of the shell are on the current Thread's stack. Only counted with debug assertions.
     pub static DEBUG_SHELL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-}
-
-/// Whether this native thread allocated the cell, and so will finalize it. True for what is not a cell.
-#[inline]
-pub fn is_in_heap_of_this_thread(value: JSValue) -> bool {
-    !enabled() || Bun__JSThreads__isInHeapOfThisThread(value)
 }
 
 /// For a new function that uses this thread's native state, and that a promise reaction can call:

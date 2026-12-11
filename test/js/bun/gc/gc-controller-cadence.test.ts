@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isCI, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { join } from "path";
 
@@ -670,5 +670,35 @@ describe("short-lived typed arrays and ArrayBuffers", () => {
     const { full, total } = await collectionsIn(loopBody);
     expect(full).toBeLessThanOrEqual(2);
     expect(total).toBeGreaterThan(10);
+  });
+});
+
+describe.skipIf(!existsSync("/proc/self/io"))("the collector reads the footprint of the process", () => {
+  async function readsIn50Collections(threshold: string) {
+    const script = `
+      const reads = () => Number(/syscr: (\\d+)/.exec(require("fs").readFileSync("/proc/self/io", "utf8"))[1]);
+      const { edenGC } = require("bun:jsc");
+      const before = reads();
+      for (let i = 0; i < 50; i++) edenGC();
+      console.log(reads() - before);
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_JSC_criticalGCMemoryThreshold: threshold },
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ stdout, exitCode }).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), exitCode: 0 });
+    return Number(stdout);
+  }
+
+  test.concurrent("seldom, far below the critical threshold", async () => {
+    const start = performance.now();
+    const reads = await readsIn50Collections("0.999");
+    // Every 30 ms for a gigabyte of room.
+    expect(reads).toBeLessThan(10 + (performance.now() - start) / 30);
+  });
+
+  test.concurrent("in every collection, above it", async () => {
+    expect(await readsIn50Collections("0.000000001")).toBeGreaterThanOrEqual(50);
   });
 });

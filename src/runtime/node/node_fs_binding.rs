@@ -26,12 +26,36 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     may_wait_for_peer: bool,
     dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
+    #[cold]
+    #[inline(never)]
+    fn with_threads<R: FsReturn, A: FsArgument>(
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+        may_wait_for_peer: bool,
+        dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
+    ) -> JsResult<JSValue> {
+        parse_and_dispatch::<R, A, true>(cx, args, may_wait_for_peer, dispatch)
+    }
+
+    if js_threads::enabled() {
+        return with_threads(cx, args, may_wait_for_peer, dispatch);
+    }
+    parse_and_dispatch::<R, A, false>(cx, args, may_wait_for_peer, dispatch)
+}
+
+#[inline(always)]
+fn parse_and_dispatch<R: FsReturn, A: FsArgument, const THREADS: bool>(
+    cx: &mut JsScope<'_>,
+    args: &[JsLocal<'_>],
+    may_wait_for_peer: bool,
+    dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
+) -> JsResult<JSValue> {
     let global = cx.global();
     let vm = global.bun_vm();
     let arguments = JsLocal::to_js_slice(args);
     let mut slice = ArgumentsSlice::init(vm, arguments);
     // Other threads run script during the call, so buffers are pinned as they are for the thread pool.
-    let pins_buffers = js_threads::enabled() && lends_buffer(arguments);
+    let pins_buffers = THREADS && lends_buffer(arguments);
     slice.will_be_async = pins_buffers;
     let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
     if pins_buffers && let Some(err) = slice.deferred_error.take() {
@@ -39,16 +63,13 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     }
 
     move_waiting_descriptors();
-    let result = if may_wait_for_peer && js_threads::shares_vm() {
+    let result = if !THREADS {
+        dispatch_here(vm, |node_fs| dispatch(node_fs, &args))
+    } else if may_wait_for_peer && js_threads::shares_vm() {
         // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
         unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default(), &args)) }
     } else {
-        js_threads::blocking(|| {
-            crate::jsc_hooks::with_node_fs(vm, |node_fs| {
-                node_fs.vm = Some(vm);
-                dispatch(node_fs, &args)
-            })
-        })
+        js_threads::blocking(|| dispatch_here(vm, |node_fs| dispatch(node_fs, &args)))
     };
     match result {
         Err(err) => Err(global.throw_value(err.to_js(global))),
@@ -59,6 +80,14 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
             res.fs_to_js(global)
         }
     }
+}
+
+#[inline(always)]
+fn dispatch_here<R>(vm: &'static VirtualMachine, dispatch: impl FnOnce(&mut NodeFS) -> R) -> R {
+    crate::jsc_hooks::with_node_fs(vm, |node_fs| {
+        node_fs.vm = Some(vm);
+        dispatch(node_fs)
+    })
 }
 
 fn lends_buffer(arguments: &[JSValue]) -> bool {

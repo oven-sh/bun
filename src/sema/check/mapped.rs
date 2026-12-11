@@ -2454,7 +2454,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getHomomorphicTypeVariable`: the `T` of a mapped type whose constraint type is `keyof T`,
-    /// regardless of its syntax.
+    /// regardless of its syntax. In the true branch of `keyof T extends X ? .. : ..`, the constraint
+    /// type is a substitution type over `keyof T`.
     pub(super) fn homomorphic_type_variable(
         &mut self,
         file: FileId,
@@ -2462,6 +2463,7 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
     ) -> Option<TypeId> {
         let constraint = self.mapped_constraint(file, node, mapper);
+        let constraint = self.actual_type_variable(constraint);
         let TypeData::Keyof(target) = *self.data(constraint) else {
             return None;
         };

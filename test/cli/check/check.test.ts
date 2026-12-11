@@ -11965,6 +11965,34 @@ export const r: A1<[Z, Z]> = [{ v: 1 }, { v: 1 }];
       expect(exitCode).toBe(0);
     });
 
+    test("treats a mapped type over `keyof T` in the true branch of `keyof T extends X` like one outside of it", async () => {
+      using dir = project({
+        "a.ts": `type Boxes<T> = keyof T extends infer Keys ? { [K in keyof T]: { box: T[K] } } : never;
+type Same<T> = keyof T extends PropertyKey ? { [K in keyof T]: T[K] } : never;
+declare function tuple<T, U>(x: Same<T> | U): U;
+function apparent<T extends unknown[]>(boxes: Boxes<T>, same: keyof T extends PropertyKey ? { [K in keyof T]: [T[K]] } : never) {
+  const lengths: never = [boxes.length, same.length];
+  const first: never = same[0];
+}
+export const a: never = null! as Boxes<number>;
+export const b: never = null! as Boxes<[1, 2]>;
+export const c: never = null! as Boxes<readonly string[] | { a?: 1 } | undefined>;
+export const d: never = tuple([1, "a"]);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(5,9): error TS2322: Type 'number[]' is not assignable to type 'never'.
+        a.ts(6,9): error TS2322: Type '[unknown]' is not assignable to type 'never'.
+        a.ts(8,14): error TS2322: Type 'number' is not assignable to type 'never'.
+        a.ts(9,14): error TS2322: Type '[{ box: 1; }, { box: 2; }]' is not assignable to type 'never'.
+        a.ts(10,14): error TS2322: Type 'readonly { box: string; }[] | { a?: { box: 1 | undefined; } | undefined; } | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(11,14): error TS2322: Type '[number, string]' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("compares a type with the apparent type of a mapped type over `NoInfer<T[]>`", async () => {
       using dir = project({
         "a.ts": `type Same<T extends unknown[]> = { [K in keyof T]: T[K] };

@@ -5040,7 +5040,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.has_primitive_flag(value_ty)
                 && self.flags(value_ty) & tf::UNIQUE_ES_SYMBOL == 0
                 && self.is_uniform_union_type(ty)
-                && self.each_union_contains(&[ty], value_ty)
+                && self.union_contains_type(ty, value_ty)
             {
                 return value_ty;
             }

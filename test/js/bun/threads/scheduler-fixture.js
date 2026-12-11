@@ -340,6 +340,45 @@ const cases = {
     });
   },
 
+  async "a Thread starts when a server has one carrier and a blocked Thread the other"() {
+    const [isBlocked, isListening] = [barrier(2), barrier(2)];
+    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, placeOfBlocked: 0, url: "" };
+    const blocked = new Thread(() => {
+      state.placeOfBlocked = kernelThread();
+      isBlocked();
+      Atomics.wait(state, "isOver", 0);
+    });
+    isBlocked();
+    const listener = new Thread(async () => {
+      Atomics.store(state, "isSpinning", 1);
+      Atomics.notify(state, "isSpinning");
+      while (!Atomics.load(state, "shouldServe"));
+      let server;
+      try {
+        server = Bun.serve({ port: 0, fetch: () => new Response("up") });
+        state.url = server.url.href;
+      } finally {
+        isListening();
+      }
+      await Atomics.waitAsync(state, "isOver", 0).value;
+      await server.stop(true);
+    });
+    Atomics.wait(state, "isSpinning", 0);
+    const placeOfEnded = await new Thread(kernelThread).asyncJoin();
+    Atomics.store(state, "shouldServe", 1);
+    isListening();
+    try {
+      // With lending, the kernel's thread does not tell the carrier.
+      if (!process.env.BUN_JSC_useJSThreadLending) assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      assert.strictEqual(await (await fetch(state.url)).text(), "up");
+      assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
+    } finally {
+      Atomics.store(state, "isOver", 1);
+      Atomics.notify(state, "isOver");
+      await Promise.all(joinAll([blocked, listener]));
+    }
+  },
+
   async "many Threads with timers"() {
     const state = { started: 0 };
     const threads = many(5000, async () => {

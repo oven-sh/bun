@@ -673,6 +673,7 @@ export function storedPrograms(
         text: extension === "js" && !/^(import|export)\b/m.test(text) ? scriptMarker + text : text,
         extension,
         notes: relative(root, path),
+        ...(/^\/\/ Env: BUN_JSC_useJSThreads=1$/m.test(stored) && { ...withThreads, needsOwnBuild: true as const }),
       };
     }
   };
@@ -811,6 +812,14 @@ const productSource =
         }
       : undefined;
   };
+const slimEveryLayout = { flags: ["--aot-testing=SlimEveryLayout"] };
+const withThreads = { plainEnvironment: { BUN_JSC_useJSThreads: "1" } };
+const builtAlone =
+  (source: Source, settings: Pick<Program, "flags" | "plainEnvironment">): Source =>
+  (seed, runner) => {
+    const program = source(seed, runner);
+    return program && { ...program, ...settings, needsOwnBuild: true };
+  };
 const always = () => true;
 const never = () => false;
 const oddSeeds = (seed: number) => seed % 2 === 1;
@@ -852,6 +861,13 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
   if (shuffled) sources["stored-programs-shuffled"] = shuffled;
   const hot = storedPrograms(programsRoot, "stored-programs-in-hot-loop", (seed, count) => seed % count, inHotLoop);
   if (hot) sources["stored-programs-in-hot-loop"] = hot;
+  const linked = storedPrograms(
+    programsRoot,
+    "objects-given-a-link",
+    (seed, count) => new Random(seed).below(count),
+    (text, extension) => require("./objects-given-a-link.ts").withLinks(text, extension),
+  );
+  if (linked) sources["objects-given-a-link"] = builtAlone(linked, slimEveryLayout);
   const pairs = allocationUsePairs();
   if (pairs) sources["allocation-use-pairs"] = pairs;
   for (const name of [
@@ -938,8 +954,15 @@ async function singleFileSources(programsRoot: string, rejected: Set<string>): P
     "a-store-through-a-second-name-between-two-reads",
     "locals-that-change-their-kind-compared-in-loops",
     "numbers-in-either-box",
+    "integers-carried-along-a-text",
   ])
     sources[name] = productSource(name, generateOf(name), oddSeeds);
+  for (const [name, isTyped, settings] of [
+    ["slim-objects", oddSeeds, slimEveryLayout],
+    ["slim-objects-on-threads", oddSeeds, { ...slimEveryLayout, ...withThreads }],
+    ["results-of-threads", never, withThreads],
+  ] as const)
+    sources[name] = builtAlone(productSource(name, generateOf(name), isTyped), settings);
   sources["computed-key-stores-with-mutations"] = productSource(
     "computed-key-stores-with-mutations",
     generateOf("computed-key-stores-with-mutations"),

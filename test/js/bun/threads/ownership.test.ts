@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "ownership-fixture.js");
@@ -42,7 +42,7 @@ describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads"
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;
-  const executable = () => join(String(dir), "ownership");
+  const executable = () => join(String(dir), isWindows ? "ownership.exe" : "ownership");
 
   beforeAll(async () => {
     dir = tempDir("threads-ownership", {});

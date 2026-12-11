@@ -11,6 +11,13 @@ const cases = [
   "readWhileShrinking",
   "readWhileConverting",
   "readWhileBecomingExotic",
+  "pushDoubles",
+  "storeDoublesWhileConverting",
+  "callbacksWhileChanging",
+  "moveElements",
+  "searchWhileMoving",
+  "loopOverOwnList",
+  "shortLoopsWhileGrowing",
   "collections",
   "walkWhileRehashing",
   "sharedIterators",
@@ -28,6 +35,7 @@ async function run(...cmd: string[]) {
 describe.each([
   ["as written", []],
   ["with proof checks", ["--aot-harden=proof-checks"]],
+  ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("shared arrays and collections, compiled %s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;

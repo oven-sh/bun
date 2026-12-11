@@ -9,6 +9,8 @@ const cases = Object.entries({
   "a thread sees its own stores": ["6,6,9"],
   "a RegExp that the compiler knows": ["bb 6cc 9dd11", "0,3,3,6,6,9", "3,3,6,9,0"],
   "other values, collection and freezing": ["cc", 8, true, 8, false],
+  "many RegExps, some of which die": ["true,true"],
+  "freezing while another thread stores": 0,
   "synchronization points": [Array(9).fill("3,1").join(" ")],
   "a loop that changes threads at each await": [numbers, true],
   "an async generator that another thread has resumed": 6,

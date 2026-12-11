@@ -60,10 +60,15 @@ void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
     Bun__JSThreads__postToOwner(RefPtr { WebCore::clientData(owner.vm)->vmHandle }.leakRef(), owner.id, new WebCore::EventLoopTask(WTF::move(task)));
 }
 
+extern "C" WebCore::EventLoopTask* Bun__JSThreads__createEmptyTask()
+{
+    return new WebCore::EventLoopTask([](WebCore::ScriptExecutionContext&) {});
+}
+
 extern "C" void Bun__JSThreads__wakeOwnerWhenReadable(JSC::VM* vm, uint64_t owner, int descriptor)
 {
     JSC::ThreadScheduler::callWhenReadable(descriptor, [handle = RefPtr { WebCore::clientData(*vm)->vmHandle }, owner]() mutable {
-        Bun__JSThreads__postToOwner(handle.leakRef(), owner, new WebCore::EventLoopTask([](WebCore::ScriptExecutionContext&) {}));
+        Bun__JSThreads__postToOwner(handle.leakRef(), owner, Bun__JSThreads__createEmptyTask());
     });
 }
 

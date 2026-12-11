@@ -71,6 +71,11 @@
       "Root"
     ]
   },
+  "src/jsc/js_threads/seats.rs": {
+    "unsafe impl Send": [
+      "InboxState"
+    ]
+  },
   "src/jsc/js_threads/shared_cell.rs": {
     "unsafe impl Send": [
       "SharedCell"

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
+import { devNull } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { Duplex, PassThrough, Readable, Writable } from "node:stream";
 import zlib from "node:zlib";
@@ -23,6 +24,8 @@ function barrier(count) {
 }
 
 const onThread = run => new Thread(run).asyncJoin();
+const isWindows = process.platform === "win32";
+const spawnShortChild = () => Bun.spawn(isWindows ? ["cmd", "/c", "exit"] : ["true"]);
 const ignore = () => {};
 const quiet = emitter => emitter.on("error", ignore);
 
@@ -93,7 +96,7 @@ const keptToOneThread = {
   "MessagePort": [() => new MessageChannel().port1, it => it.postMessage(0)],
   "HTMLRewriter": [() => new HTMLRewriter(), it => it.on("a", {})],
   "Server": [() => Bun.serve({ port: 0, fetch: ignore }), it => it.unref()],
-  "Subprocess": [() => Bun.spawn(["true"]), it => it.kill()],
+  "Subprocess": [spawnShortChild, it => it.kill()],
   "ReadableStream": [() => new ReadableStream(), it => it.getReader()],
   "ReadableStreamDefaultReader": [() => new ReadableStream().getReader(), it => it.releaseLock()],
   "WritableStream": [() => new WritableStream(), it => it.getWriter()],
@@ -102,8 +105,8 @@ const keptToOneThread = {
   "Writable": [() => new Writable({ write: ignore }), it => it.write("text")],
   "PassThrough": [() => new PassThrough(), it => it.end()],
   "Gzip": [() => zlib.createGzip(), it => it.destroy()],
-  "ReadStream": [() => fs.createReadStream("/dev/null"), it => it.destroy()],
-  "Utf8Stream": [() => new fs.Utf8Stream({ dest: "/dev/null", sync: true }), it => it.end()],
+  "ReadStream": [() => fs.createReadStream(devNull), it => it.destroy()],
+  "Utf8Stream": [() => new fs.Utf8Stream({ dest: devNull, sync: true }), it => it.end()],
   "net.Socket": [() => new net.Socket(), it => it.destroy()],
   "net.Server": [() => listening(net.createServer()), it => it.close(), ignore],
   "http.Server": [() => listening(http.createServer()), it => it.close(), ignore],
@@ -296,13 +299,13 @@ const cases = {
       const state = { left: 4 };
       const start = () => {
         const own = new PassThrough();
-        const child = spawn("cat").on("close", () => (own.end(), Atomics.sub(state, "left", 1)));
+        const child = spawn(...(isWindows ? ["ping", ["-n", "100", "127.0.0.1"]] : ["sleep", ["100"]])).on("close", () => (own.end(), Atomics.sub(state, "left", 1)));
         for (const each of [child, ...child.stdio]) each.unref?.();
         return child.pid;
       };
       const pids = [];
       for (let i = 0; i < 4; i++) pids.push(await onThread(start));
-      await onThread(() => Bun.spawn(["kill", ...pids.map(String)], { stderr: "ignore" }).exited);
+      await onThread(() => (pids.forEach(pid => process.kill(pid)), spawnShortChild().exited));
       while (state.left) await Bun.sleep(1);
     }),
 

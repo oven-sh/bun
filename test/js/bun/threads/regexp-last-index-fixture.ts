@@ -115,6 +115,47 @@ const cases: Record<string, () => unknown> = {
     return [found, value, writable, new Thread(() => regExp.lastIndex).join(), Reflect.set(regExp, "lastIndex", 0)];
   },
 
+  "many RegExps, some of which die"() {
+    startOtherThread();
+    return repeat(() => {
+      const regExps = Array.from({ length: 200 }, () => new RegExp(pattern, "y"));
+      regExps.forEach((regExp, i) => ((regExp.lastIndex = 3 * (i % 3)), regExp.test(text)));
+      meanwhile(() => regExps.forEach(regExp => (regExp.lastIndex = 1)));
+      const areKept = regExps.every((regExp, i) => regExp.lastIndex === 3 * (i % 3) + 3);
+      regExps.fill(word);
+      Bun.gc(true);
+      for (let i = 0; i < 2000; i++) regExps[i] = new RegExp(pattern, "y");
+      return [regExps.every(regExp => regExp.lastIndex === 0), areKept];
+    });
+  },
+
+  "freezing while another thread stores"() {
+    const box = { regExp: new RegExp(pattern, "y"), refused: 0 };
+    const rounds = 300;
+    const thread = new Thread(() => {
+      for (let round = 0, last; round < rounds; round++) {
+        while (box.regExp === last);
+        const regExp = (last = box.regExp);
+        try {
+          for (let i = 1; ; i++) regExp.lastIndex = i;
+        } catch {
+          Atomics.add(box, "refused", 1);
+        }
+      }
+    });
+    let changes = 0;
+    for (let round = 0; round < rounds; round++) {
+      const { regExp } = box;
+      while (regExp.lastIndex < 10);
+      const { lastIndex } = Object.defineProperty(regExp, "lastIndex", { writable: false });
+      while (Atomics.load(box, "refused") === round);
+      if (regExp.lastIndex !== lastIndex) changes++;
+      box.regExp = new RegExp(pattern, "y");
+    }
+    thread.join();
+    return changes;
+  },
+
   async "synchronization points"() {
     startOtherThread();
     const lock = new Lock();

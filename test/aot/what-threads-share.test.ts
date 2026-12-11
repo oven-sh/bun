@@ -204,6 +204,71 @@ describe.concurrent("nothing else is shared", () => {
       }
       [0, 2].map(i => new Thread(work, sums.subarray(i))).forEach(thread => thread.join());
       console.log(sums.join() === "45,0,45,0");`,
+    "beside evaluated text, which cannot start a thread unseen": `
+      const log = [];
+      const lists = Array.from({ length: 2 }, (_, i) => new Array(2).fill(i));
+      log.push(new Thread(() => lists[1][1]).join());
+      try {
+        new Function("f", "new Thr".concat("ead(f).join()"))(() => log.push("started"));
+      } catch (error) {
+        log.push(error.name);
+      }
+      console.log(log.join() === "1,TypeError");`,
+    "reads that fill caches, by many threads at once": `
+      class Point {
+        #hidden = [1];
+        static origin = { x: 0 };
+        constructor(x) { this.x = x; this.y = x + 0.5; }
+        get sum() { return this.x + this.y + this.#hidden[0]; }
+      }
+      function make(n) {
+        const ints = [], doubles = [], holes = new Array(8), byName = {}, byNumber = new Map(), byText = new Map(), byObject = new Map();
+        for (let i = 0; i < 3 + (n % 40); i++) {
+          ints.push(i);
+          doubles.push(i / 2);
+          byName["k" + i] = i;
+          byNumber.set(i * 3, i);
+          byText.set("a rather long key, number " + i, i);
+          byObject.set(new Point(i), i);
+        }
+        holes[3] = n;
+        byNumber.delete(3);
+        delete byName.k1;
+        const key = new Point(n);
+        return { ints, doubles, holes, byName, byNumber, byText, byObject, key, set: new Set(ints), empty: new Map(), emptySet: new Set(), weak: new WeakMap([[key, n]]),
+          literal: [1, 2, 3], tree: { list: [{ a: 1 }], b: "b" }, parsed: JSON.parse('{"p":[1,{"q":2}]}'), date: new Date(n * 1e9), bytes: new Uint8Array(ints), add: x => x + n };
+      }
+      function scale(list) {
+        let sum = 0.5;
+        for (let i = 0; i < list.length; i++) sum += list[i] * 1.5;
+        return sum;
+      }
+      function read(it) {
+        let sum = scale(it.ints) + scale(it.doubles) + scale(it.literal) + it.add(1) + it.key.sum + Point.origin.x;
+        for (const map of [it.byNumber, it.byText, it.byObject, it.empty]) {
+          for (const key of map.keys()) sum += map.get(key);
+          map.forEach(value => (sum += value));
+          sum += [...map].length + new Map(map).size + map.has(0.5) + map.has("x") + map.has(it) + map.values().next().done;
+        }
+        for (const set of [it.set, it.emptySet]) for (const value of set.union(set)) sum += value + set.has(value) + Array.from(set).length;
+        for (const list of [it.ints, it.doubles, it.holes, it.literal])
+          sum += list.slice().push({}) + [...list].push(0.5) + list.concat(list).length + list.toSorted().indexOf(2) + list.join().length + list.map(x => x).length + (Math.max(...list) || 0);
+        for (const object of [it.byName, it.tree, it.parsed, it.key]) {
+          for (const name in object) sum += name.length + Object.hasOwn(object, name);
+          sum += Object.keys({ ...object }).length + Object.entries(object).length + JSON.stringify(object).length + ("x" in Object.create(object));
+        }
+        return sum + it.byName["k" + 2] + it.weak.get(it.key) + it.date.getUTCMonth() + it.date.getDay() + it.bytes.subarray(1).buffer.byteLength + new WeakSet([it]).has(it);
+      }
+      const count = 500;
+      const items = Array.from({ length: count }, (_, n) => make(n));
+      const arrived = new Int32Array(count);
+      const threads = [0, 1, 2].map(() => new Thread(() => items.map((item, n) => {
+        Atomics.add(arrived, n, 1);
+        for (let spins = 0; spins < 20000 && Atomics.load(arrived, n) < 3; spins++);
+        return read(item);
+      }).join()));
+      const expected = Array.from({ length: count }, (_, n) => read(make(n))).join();
+      console.log(threads.every(thread => thread.join() === expected) && !expected.includes("NaN"));`,
     "writes behind the store that publishes": `
       const box = { list: null };
       function publish(list) {
@@ -394,6 +459,38 @@ describe.concurrent("it is found to be shared", () => {
         log.push(1) // shared
       ).join();
       console.log(log.length === 1); // shared`,
+    "a thread that evaluated text starts with the constructor that it is given": `
+      const log = [];
+      new Thread(() => {}).join();
+      new Function("T", "f", "new T(f).join()".trim())(Thread, () =>
+        log.push(1)); // shared
+      console.log(log.length === 1); // shared`,
+    "a function of threads that evaluated text starts with other arguments": `
+      const log = [];
+      const work = list =>
+        list.push(1); // shared
+      new Thread(work, []).join();
+      new Function("f", "list", "new Thr".concat("ead(f, list).join()"))(work, log);
+      console.log(log.length === 1); // shared`,
+    "a method that a thread gives to its own regular expression": `
+      const log = [];
+      new Thread(() => {
+        const pattern = /a/;
+        pattern.exec = () => (
+          log.push(1), null); // shared
+        pattern.test("a");
+      }).join();
+      console.log(log.length === 1); // shared`,
+    "one of more objects than are told apart": `
+      const box = { value: null };
+      new Thread(() => {
+        const all = [${"Object(), ".repeat(600)}];
+        const last = (() => (() => [])())();
+        all[600] = last;
+        box.value = all;
+        last.push(1); // shared
+      }).join();
+      console.log(box.value[600].length === 1); // shared`,
     "a write in a later turn of the loop that starts threads": `
       const list = [];
       const start = () => new Thread(() =>

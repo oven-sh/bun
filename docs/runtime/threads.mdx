@@ -23,7 +23,9 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
-An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`.
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
+
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. The compiler doesn't track values through `node:` modules, proxies, `globalThis`, `eval` and most Bun APIs. Once a thread uses one of those, everything that any thread passes to them counts as shared.
 
 For types, add this line to one file of your project:
 

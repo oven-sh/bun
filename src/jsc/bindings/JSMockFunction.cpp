@@ -41,6 +41,7 @@
 #include "AsyncContextFrame.h"
 #include "ErrorCode.h"
 #include "headers.h"
+#include "SharedNative.h"
 
 BUN_DECLARE_HOST_FUNCTION(JSMock__jsNow);
 BUN_DECLARE_HOST_FUNCTION(JSMock__jsSetSystemTime);
@@ -2935,6 +2936,8 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalO
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (Bun::throwIfSpawnedThread(globalObject, "Fake timers"_s))
+        return {};
     JSValue argument0 = callframe->argument(0);
 
     // JSGlobalObject::overridenDateNow's "no override" sentinel is NaN (see

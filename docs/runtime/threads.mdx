@@ -316,7 +316,7 @@ createServer(async (req, res) => {
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
 
-`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.
+`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
 
 ## Limits
 

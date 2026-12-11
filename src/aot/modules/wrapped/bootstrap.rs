@@ -14,6 +14,7 @@ use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, FnBody, FnId, FnKind, MemberKey, PatKind, PropId,
     PropKey, PropKind, Span, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
+use bun_sema::import_sites::is_exported;
 use bun_sema::util::FxHashMap;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
@@ -437,10 +438,12 @@ impl Finder<'_, '_> {
         let marks: SmallVec<[Atom; 2]> = marks.collect::<Option<_>>()?;
         let module_object = self.read_module_object(function, value, key, &marks);
         let is_own_name = bound.declared_symbol(Decl::Fn(function)).some() == Some(require);
-        let is_stable = [require, modules, cache]
-            .iter()
-            .all(|&symbol| bound.is_stable_binding(symbol) && !bound.is_visible_to_eval(symbol));
-        (is_own_name && is_stable && modules != cache).then_some(Parts {
+        let is_only_seen_here = [require, modules, cache].iter().all(|&symbol| {
+            bound.is_stable_binding(symbol)
+                && !bound.is_visible_to_eval(symbol)
+                && !is_exported(hir, bound, symbol)
+        });
+        (is_own_name && is_only_seen_here && modules != cache).then_some(Parts {
             require,
             modules,
             cache,

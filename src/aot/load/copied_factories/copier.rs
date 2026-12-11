@@ -92,7 +92,9 @@ impl FunctionCopier<'_> {
             }
             kind => kind,
         };
-        self.push(written, kind)
+        let copy = self.push(written, kind);
+        self.file.expr_flags[copy.idx()] |= ExprFlags::PASSED_LITERAL;
+        copy
     }
 
     pub(super) fn expression(&mut self, written: ExprId) -> Copied<ExprId> {

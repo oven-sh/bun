@@ -255,11 +255,12 @@ pub(crate) fn lookup(origin_host: &[u8], origin_port: u16) -> Option<u16> {
     let k = key(&mut buf, origin_host, origin_port);
     let rec = *cache().get(k)?;
     let now = timestamp();
-    if now >= rec.expires_at {
-        cache().remove(k);
+    // Before the expiry, so that a broken alternative that is advertised again stays broken.
+    if now < rec.broken_until {
         return None;
     }
-    if now < rec.broken_until {
+    if now >= rec.expires_at {
+        cache().remove(k);
         return None;
     }
     Some(rec.h3_port)

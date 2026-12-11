@@ -22,11 +22,46 @@ use std::borrow::Cow;
 
 type Bytes<'a> = Cow<'a, [u8]>;
 
+/// The number of spaces and tabs that `line` starts with. Another kind of whitespace can be several bytes long.
+fn indentation(line: &[u8]) -> usize {
+    (line.iter())
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count()
+}
+
+/// Tells which lines of some code are indented. Those in a template literal aren't, because that would change it.
+#[derive(Default)]
+struct TemplateTracker {
+    depth: u32,
+    is_in_fence: bool,
+    /// True in a fenced block in another language than JavaScript, where a backtick means something else.
+    is_in_other_language: bool,
+}
+
+impl TemplateTracker {
+    /// True if the next line, `line`, doesn't start in a template literal.
+    fn is_outside(&mut self, line: &[u8]) -> bool {
+        let text = strings::trim_unicode_whitespace(line);
+        if let Some(language) = text.strip_prefix(b"```") {
+            self.depth = 0;
+            self.is_in_fence = !self.is_in_fence;
+            self.is_in_other_language = self.is_in_fence && !is_js_ts_lang(language);
+            return true;
+        }
+        if self.is_in_other_language {
+            return true;
+        }
+        let is_outside = self.depth == 0;
+        self.depth = update_template_depth(line, self.depth);
+        is_outside
+    }
+}
+
 /// Returns `text` without the indentation that all its lines share, removing at most `base_indent` columns.
 fn dedent_lines(text: &[u8], base_indent: usize) -> Vec<u8> {
     let min_indent = lines(text)
         .filter(|line| !strings::is_all_unicode_whitespace(line))
-        .map(|line| line.len() - strings::trim_unicode_whitespace_start(line).len())
+        .map(indentation)
         .chain(std::iter::once(base_indent))
         .min()
         .unwrap_or(0);
@@ -48,21 +83,11 @@ fn dedent_lines(text: &[u8], base_indent: usize) -> Vec<u8> {
 /// Returns `code` without the indentation that all its lines share. The lines in a template literal don't count, and stay
 /// as they are: [`JsdocFormatter::push_formatted_code_lines`] doesn't indent them.
 fn dedent_code(code: &[u8]) -> Vec<u8> {
-    let mut template_depth = 0;
+    let mut tracker = TemplateTracker::default();
     let lines_with_indent: Vec<(&[u8], Option<usize>)> = lines(code)
         .map(|line| {
-            let text = strings::trim_unicode_whitespace_start(line);
-            let is_fence = text.starts_with(b"```");
-            let is_outside = is_fence || template_depth == 0;
-            template_depth = if is_fence {
-                0
-            } else {
-                update_template_depth(line, template_depth)
-            };
-            (
-                line,
-                (is_outside && !text.is_empty()).then_some(line.len() - text.len()),
-            )
+            let counts = tracker.is_outside(line) && !strings::is_all_unicode_whitespace(line);
+            (line, counts.then(|| indentation(line)))
         })
         .collect();
     let indent = lines_with_indent.iter().filter_map(|it| it.1).min();
@@ -95,7 +120,7 @@ pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
     };
     let shared = lines(rest)
         .filter(|line| !strings::is_all_unicode_whitespace(line))
-        .map(|line| line.len() - strings::trim_unicode_whitespace_start(line).len())
+        .map(indentation)
         .min();
     // If all the lines are indented by this much, they're a block of code. Otherwise they line up with the first.
     let indent = match shared == Some(continuation + 4) {
@@ -190,20 +215,14 @@ impl JsdocFormatter<'_> {
 
     /// Pushes the lines of formatted code. Lines inside a template literal aren't indented.
     fn push_formatted_code_lines(&mut self, code: &[u8], indent: &[u8]) {
-        let mut template_depth = 0;
+        let mut tracker = TemplateTracker::default();
         for line in lines(code) {
-            // Text and several fenced blocks, which the fence around this doesn't know about.
-            let is_fence = strings::trim_unicode_whitespace_start(line).starts_with(b"```");
+            let is_outside = tracker.is_outside(line);
             let out = self.content_lines.begin_line();
-            if !line.is_empty() && (template_depth == 0 || is_fence) {
+            if !line.is_empty() && is_outside {
                 out.extend_from_slice(indent);
             }
             out.extend_from_slice(line);
-            if is_fence {
-                template_depth = 0;
-                continue;
-            }
-            template_depth = update_template_depth(line, template_depth);
         }
     }
 
@@ -266,14 +285,20 @@ impl JsdocFormatter<'_> {
         let effective_width = self.wrap_width.saturating_sub(self.code_indent_width());
         self.content_lines.push([indent, lang_line].concat());
         if !inner_code.is_empty() {
-            let formatted = match is_js_ts_lang(strings::trim_unicode_whitespace(&lang_line[3..])) {
-                true => format_embedded_js(inner_code, effective_width, self.format_options),
-                false => None,
-            };
-            match formatted {
-                Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
+            if !is_js_ts_lang(strings::trim_unicode_whitespace(&lang_line[3..])) {
                 // The indentation can be part of the language.
-                None => self.push_formatted_code_lines(inner_code, indent),
+                for line in lines(inner_code) {
+                    let out = self.content_lines.begin_line();
+                    if !line.is_empty() {
+                        out.extend_from_slice(indent);
+                    }
+                    out.extend_from_slice(line);
+                }
+            } else {
+                match format_embedded_js(inner_code, effective_width, self.format_options) {
+                    Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
+                    None => self.push_raw_code_lines(inner_code, indent),
+                }
             }
         }
         self.content_lines.push([indent, closing_fence].concat());

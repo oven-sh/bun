@@ -693,6 +693,59 @@ function f() {}
 }
 `,
     ],
+    [
+      "a comment in an object is as wide as one outside it",
+      `module.exports = {
+  /** One two three four five six seven eight nine ten eleven twelve thirteen fou */
+  a: 1,
+};
+`,
+      `module.exports = {
+  /** One two three four five six seven eight nine ten eleven twelve thirteen fou */
+  a: 1,
+};
+`,
+    ],
+    [
+      "a backtick in another language isn't the start of a template literal",
+      `/**
+ * @example
+ *   \`\`\`yaml
+ *   a: \`
+ *   b:
+ *     c: 1
+ *   \`\`\`
+ */
+function f() {}
+`,
+      `/**
+ * @example
+ *   \`\`\`yaml
+ *   a: \`
+ *   b:
+ *     c: 1
+ *   \`\`\`
+ */
+function f() {}
+`,
+    ],
+    [
+      "code that's indented by an ideographic space stays in one piece",
+      `/**
+ * @example
+ *　a(;
+ *   b(;
+ */
+function f() {}
+`,
+      `/**
+ * @example
+ *   a(;
+ *   b(;
+ */
+function f() {}
+`,
+    ],
   ])("%s", async (_, input, output) => {
     const [first, second] = await Promise.all([
       format({ "a.js": input }, ["--jsdoc", "--print-width=80", "a.js"]),
@@ -701,6 +754,23 @@ function f() {}
     expect(first.files["a.js"]).toBe(output);
     expect(second.files["a.js"]).toBe(output);
     expect(first.exitCode).toBe(0);
+  });
+
+  test("a comment that gets several lines doesn't separate a modifier from its name", async () => {
+    const input = `class A {
+  readonly /** One two three four five six seven eight nine ten eleven twelve thirteen fourteen. */ a = 1;
+}
+`;
+    const output = `class A {
+  /**
+   * One two three four five six seven eight nine ten eleven twelve thirteen
+   * fourteen.
+   */ readonly a = 1;
+}
+`;
+    const result = await format({ "a.ts": input, "b.ts": output }, ["--jsdoc", "--print-width=80"]);
+    expect(result.files).toEqual({ "a.ts": output, "b.ts": output });
+    expect(result.exitCode).toBe(0);
   });
 
   test.each([

@@ -6482,7 +6482,7 @@ module.exports = {};
         "a.js",
         { ".oxfmtrc.json": `{ "jsdoc": {} }` },
         nested("", "{", "/**\n * @param {x} b x\n * @param {x} a y\n */\nfunction f(a, b) {}", "}", "", 300),
-        "a78549a9394497bf5f8ec95622265c3a7e3044bb",
+        "62761749a223371de1cf4a834bb49ebbb179bfb6",
       ],
       [
         "150 nested unions",

@@ -195,14 +195,12 @@ impl Tracker {
                 }
                 Tag::StartIndent => self.state.indentation += 1,
                 Tag::EndIndent => self.state.indentation = self.state.indentation.saturating_sub(1),
-                Tag::StartIndentIfGroupBreaks(_) => self.state.indentation += 1,
-                Tag::EndIndentIfGroupBreaks(_) => {
-                    self.state.indentation = self.state.indentation.saturating_sub(1)
-                }
                 Tag::StartAlign(_) => self.state.alignments += 1,
                 Tag::EndAlign => self.state.alignments = self.state.alignments.saturating_sub(1),
                 // These only affect indentation, or nothing at all.
                 Tag::StartDedent(_)
+                | Tag::StartIndentIfGroupBreaks(_)
+                | Tag::EndIndentIfGroupBreaks(_)
                 | Tag::EndDedent(_)
                 | Tag::StartFill
                 | Tag::EndFill
@@ -218,7 +216,8 @@ impl Tracker {
     /// it break. `None` in content that's written somewhere else later, because it can be indented there.
     pub(crate) fn indentation(&self, indent_width: u32) -> Option<u32> {
         let is_captured = self.frames.iter().any(|it| it.kind == FrameKind::Skipped);
-        // Nearly all alignments are by two columns.
+        // Nearly all alignments are by two columns. An object at the right of a `=` is in an indentation that depends on
+        // a group, but the group only breaks if the object's `{` isn't on the line of the `=`.
         (!is_captured).then(|| {
             let state = &self.state;
             (state.indentation.saturating_mul(indent_width)).saturating_add(state.alignments * 2)

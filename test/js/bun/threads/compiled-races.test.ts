@@ -9,17 +9,17 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
-async function compileAndRun(text: string, ...args: string[]) {
+async function compileAndRun(text: string, args: string[] = [], flags: string[] = []) {
   using dir = tempDir("threads-compiled-races", { "races.js": text });
   const executable = join(String(dir), isWindows ? "races.exe" : "races");
   const source = join(String(dir), "races.js");
-  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(bunExe(), "compile", ...flags, source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
   return await run(executable, ...args);
 }
 
 test("random operations race", async () => {
   const seeds = Array.from({ length: 24 }, (_, index) => index + 1);
-  const { stderr, exitCode } = await compileAndRun(generateRaces(kindNames, seeds), "500");
+  const { stderr, exitCode } = await compileAndRun(generateRaces(kindNames, seeds), ["500"]);
   const lastRound = stderr.slice(stderr.lastIndexOf("seed "));
   expect(lastRound).toMatch(/^seed 24,.*(\n {4}.*)+\n$/);
   expect(exitCode).toBe(0);
@@ -41,3 +41,123 @@ test("threads read the stacks of errors that another has made", async () => {
   `);
   expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+const onFourThreads = `const onFourThreads = body => [0, 1, 2, 3].map(id => new Thread(body, id)).map(thread => thread.join());`;
+
+// A program of its own: once a thread runs code that the analysis does not follow, the whole library counts as shared.
+test.concurrent(
+  "the helpers of the compiler step shared iterators",
+  async () => {
+    const result = await compileAndRun(`${onFourThreads}
+    function* count() { for (let i = 0; i < 9; i++) yield i; }
+    const holder = [count(), new Set()];
+    let wrong = 0;
+    onFourThreads(() => {
+      for (let i = 0; i < 100_000; i++) {
+        try {
+          const taken = [...holder[0]];
+          for (let j = 1; j < taken.length; j++) if (!(taken[j] > taken[j - 1])) wrong++;
+        } catch (error) {
+          if (!(error instanceof TypeError)) wrong++;
+        }
+        holder[0] = count();
+        const set = holder[1];
+        set.add({ mark: 7 });
+        for (const member of set) {
+          if (member.mark !== 7) wrong++;
+          set.delete(member);
+        }
+      }
+    });
+    console.log(wrong);
+  `);
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "an assignment gives the value that it has stored",
+  async () => {
+    const result = await compileAndRun(`${onFourThreads}
+    let last, cached;
+    const make = id => ({ id });
+    console.log(onFourThreads(id => {
+      let wrong = 0;
+      for (let i = 0; i < 1_000_000; i++) {
+        if ((last = make(id)).id !== id || (cached ??= make(id)) === undefined) wrong++;
+        cached = undefined;
+      }
+      return wrong;
+    }).join());
+  `);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "proof checks allow a shared field to change between two reads",
+  async () => {
+    const program = `${onFourThreads}
+    // Lets an object of the layout escape, so that a read tests the slot first.
+    const other = { value: {} };
+    Reflect.set(other, "value", {});
+    const holder = { value: new Map() };
+    console.log(onFourThreads(id => {
+      const first = holder.value.size;
+      for (let i = 0; i < 300_000; i++) {
+        const map = holder.value;
+        map.set(1, 1);
+        globalThis.unknown?.();
+        if (i % 3 === 0) holder.value = new Map();
+      }
+      return first < 2;
+    }).join());
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "true,true,true,true\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "proof checks test the order of keys inside a shared operation",
+  async () => {
+    const program = `
+    const seen = [];
+    const describe = box => "" + box.size;
+    function Base(size) { this.size = size; seen.push(describe(this)); }
+    function Box(size) { Base.call(this, size); this.lid = 1; }
+    function make() { for (const size of [0, 1, 9]) describe(new Box(size)); }
+    make();
+    new Thread(make).join();
+    console.log(seen.join());
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "0,1,9,0,1,9\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads ask for the texts of functions",
+  async () => {
+    const result = await compileAndRun(`${onFourThreads}
+    const functions = [${Array.from({ length: 1000 }, (_, i) => `function f${i}() { return ${i}; }`)}];
+    const gate = { arrivals: 0 };
+    console.log(onFourThreads(id => {
+      let wrong = 0;
+      for (let round = 1; round <= 5; round++) {
+        Atomics.add(gate, "arrivals", 1);
+        while (Atomics.load(gate, "arrivals") < 4 * round);
+        wrong += functions.filter((fn, i) => !String(fn).startsWith("function f" + i + "(")).length;
+        if (!id) Bun.gc(true);
+      }
+      return wrong;
+    }).join());
+  `);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

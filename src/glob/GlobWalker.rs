@@ -219,6 +219,8 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     pub(crate) absolute: bool,
 
     pub(crate) cwd: Box<[u8]>,
+    /// From `bind_root`: the absolute path that the walk opens in place of `cwd`. Errors still show `cwd`.
+    bound_root: Option<ZBox>,
     pub(crate) follow_symlinks: bool,
     /// Without `follow_symlinks`: a link that a component other than `**` matches is followed, not only one that is named.
     follow_matched_symlinks: bool,
@@ -398,7 +400,15 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         if root_path.len() >= MAX_PATH_BYTES {
             return Ok(Err(name_too_long(root_path)));
         }
-        let cwd_fd = match A::open(&Path::from(root_path))? {
+        let opened = match self.walker.bound_root.take() {
+            Some(bound) => match A::open(&bound)? {
+                // A directory above the working directory that the process cannot search: `cwd` opens without going through it.
+                Err(err) if err.get_errno() == E::EACCES => A::open(&Path::from(root_path))?,
+                opened => opened,
+            },
+            None => A::open(&Path::from(root_path))?,
+        };
+        let cwd_fd = match opened {
             Err(err) => return Ok(Err(err.with_path(root_path))),
             Ok(fd) => fd,
         };
@@ -1190,6 +1200,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
+            bound_root: None,
             pattern: Box::from(pattern),
             dot,
             absolute,
@@ -1227,6 +1238,29 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         }
 
         Ok(Ok(this))
+    }
+
+    /// For a walk that another thread starts: a `process.chdir()` can come before it opens a relative `cwd`.
+    pub fn bind_root(&mut self) {
+        if bun_paths::is_absolute(&self.pattern) || bun_paths::is_fully_qualified(&self.cwd) {
+            return;
+        }
+        let mut buf = bun_paths::path_buffer_pool::get();
+        // Without a path for the working directory, or with one too long to join, the walk opens `cwd` as it is.
+        let Ok(working_directory) = Syscall::getcwd_z(&mut buf) else {
+            return;
+        };
+        // `D:a` on Windows starts at the directory that drive `D:` has, which is known for the working directory's drive alone.
+        let volume = bun_paths::volume(&self.cwd);
+        if !volume.is_empty() && !volume.eq_ignore_ascii_case(bun_paths::volume(working_directory))
+        {
+            return;
+        }
+        // `resolve` takes a leading `..` out of the text. The working directory can be gone when the walk starts.
+        let bound = Path::resolve(&[working_directory.as_bytes(), &self.cwd]);
+        if bound.len() < MAX_PATH_BYTES {
+            self.bound_root = Some(bound.to_zbox());
+        }
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {

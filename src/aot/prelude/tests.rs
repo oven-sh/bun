@@ -49,6 +49,7 @@ fn files_are_listed_once() {
         "iterator-consumers.ts",
         "rejected-imports.ts",
         "test-files.ts",
+        "threads.ts",
         "written-lists.ts",
     ];
     assert_eq!(names, expected);

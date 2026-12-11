@@ -21,6 +21,8 @@ const cases = [
   "state of a Thread",
   "preemption",
   "many blocked Threads",
+  "each Thread ends its own holds",
+  "a bound function with many arguments blocks",
   "a child does not wait for its parent's timer",
   "an event loop lets a blocked Thread of its VM go on",
   "each Thread gets its own events",
@@ -37,6 +39,7 @@ const cases = [
   "os.setPriority() changes that of the main thread",
   "the timeout of node:vm ends only its own Thread's script",
   "each Thread hears of an abort and of its own garbage",
+  "a wait below native code for a Thread of the same stack",
   "waits below native code for Threads whose frames have been copied",
   "a Lock has waiters below native code and others",
   "a Thread with an event loop is the holder of its asyncHold()",
@@ -49,6 +52,12 @@ function testCases(command: () => string[]) {
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("no lending: %s", passesWith({ ...eightCarriers, BUN_JSC_useJSThreadLending: "0" }));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
+  test.concurrent.each([
+    "state of a Thread",
+    "preemption",
+    "each Thread ends its own holds",
+    "a bound function with many arguments blocks",
+  ])("frames are copied at every switch: %s", passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksPerCarrier: "1" }));
   test.concurrent("with a preloaded library: the main thread stays where it is", () =>
     passesWith({ ...eightCarriers, LD_PRELOAD: libcPathForDlopen() })("the main thread stays where it is"),
   );

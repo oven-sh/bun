@@ -507,6 +507,32 @@ const cases = {
     );
   },
 
+  elementsAreOverwrittenWhileJoined() {
+    const words = ["a", "b".repeat(40), "\u1234\u1234", "1"];
+    const values = [...words, 1, { toString: () => "a" }];
+    const lists = [3, 12, 60].map(length => Array.from({ length }, () => words[0]));
+    const numbers = Array.from({ length: 12 }, (_, i) => (i ? 1 : undefined));
+    const cyclic = hide([1]);
+    cyclic.push(cyclic);
+    const withOwnIterator = Object.assign([1, 2], { [Symbol.iterator]: () => [3].values() });
+    const read = round => {
+      const list = lists[round % 3];
+      for (const word of list.join(":").split(":")) check(words.includes(word), true);
+      for (const value of new Set(list)) check(values.includes(value), true);
+      check(new Uint8Array(numbers).lastIndexOf(0), 0);
+      check(cyclic.join(":"), "1:");
+      check(new Set(withOwnIterator).size, 1);
+    };
+    // A loop like this one holds the list under a shared lock.
+    const overwrite = list => {
+      for (let i = 0; i < 6000; i++) list[2] = values[i % 6];
+    };
+    race(read, read, read, round => {
+      overwrite(lists[round % 3]);
+      numbers[11] = round & 1 ? "1" : 1;
+    });
+  },
+
   sparseElementsAreRehashed() {
     const added = Array.from({ length: 100 }, (_, i) => 200000 + 1000 * i);
     meet(

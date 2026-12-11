@@ -51,6 +51,7 @@ describe.each([
     "storesWhileStorageGrows",
     "bothAddProperties",
     "elementsOfLiteralGrow",
+    "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });

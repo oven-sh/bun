@@ -6217,7 +6217,7 @@ impl<'p, 's> Checker<'p, 's> {
         // binder adds a declaration to the symbol of that name where it can, and so does
         // `bindThisPropertyAssignment`.
         if has_repeated_name || hir.is_js && self.bound(file).symbol_of_expr(e).is_some() {
-            self.get_named_members(&mut shape.props, |_| true, &[]);
+            self.get_named_members(&mut shape.props);
         }
         shape.index = self.index_infos_of_object_literal(file, props, context.in_const_context);
         // "Expando object literals have empty properties but filled exports"

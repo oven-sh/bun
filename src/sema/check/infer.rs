@@ -1436,7 +1436,7 @@ impl<'p, 's> Checker<'p, 's> {
                 shape.props.push(literal_prop);
             }
         }
-        self.get_named_members(&mut shape.props, |_| true, &[]);
+        self.get_named_members(&mut shape.props);
         if ty == TypeId::STRING {
             shape
                 .index

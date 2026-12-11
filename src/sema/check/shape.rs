@@ -4,10 +4,10 @@ use super::instantiate::PropInstantiation;
 use super::relate::Ternary;
 use super::shortcuts::task_fact;
 use super::*;
-use crate::atom::is_reserved_member_name;
+use crate::atom::{is_reserved_member_name, private_name_without_class};
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::table::Handle;
-use crate::util::{PositionSet, SharedSort, in_order_of_decimal_text};
+use crate::util::{PositionSet, SharedSort};
 use bun_collections::index_sort;
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
@@ -3691,15 +3691,43 @@ impl<'p, 's> Checker<'p, 's> {
         if has_declared_names {
             self.declared_names.pop();
         }
-        // `getNamedMembers`: the members declared here, then the inherited ones, each in the order
-        // of `compareSymbols`.
-        let ranges = if own < b.shape.props.len() {
-            self.ranges_of_declarations(sym)
-        } else {
-            Vec::new()
-        };
-        self.get_named_members(&mut b.shape.props, |i| i < own, &ranges);
+        // `createMemberLayout`: the members declared here in the order of `declaredMembers`, then those of each base
+        // type in the order of its list.
+        self.put_in_order_of_member_table(sym, &mut b.shape.props[..own]);
+        b.shape.props.shrink_to_fit();
         b.shape
+    }
+
+    /// Puts `props`, the named members that the class or interface `sym` declares, in the order of
+    /// `getMembersOfSymbol(sym)`: the early-bound ones as `symbol.Members` has them, then the late-bound ones
+    /// (`combineSymbolTables`), which are in the order of `lateSymbols` already.
+    fn put_in_order_of_member_table(&self, sym: Sym, props: &mut [Prop<'s>]) {
+        if props.len() < 2 {
+            return;
+        }
+        let (files, atoms) = (self.files(), self.atoms());
+        let container = files.canonical(sym);
+        let mut ranks: SmallVec<[(bool, u32); 16]> = SmallVec::with_capacity(props.len());
+        for (at, prop) in props.iter().enumerate() {
+            // The table has `#x` under the name that the binder gave it.
+            let declared_as = match atoms.is_private_name(prop.name) {
+                true => atoms.lookup(private_name_without_class(atoms.bytes(prop.name))),
+                false => Some(prop.name),
+            };
+            let position = declared_as.and_then(|name| files.position_of_member(container, name));
+            ranks.push(match position {
+                Some(position) => (false, position as u32),
+                None => (true, at as u32),
+            });
+        }
+        if ranks.is_sorted() {
+            return;
+        }
+        let mut order = index_sort::identity(ranks.len());
+        index_sort::sort_indices(&mut order, &mut |x, y| {
+            ranks[x as usize].cmp(&ranks[y as usize])
+        });
+        index_sort::apply_permutation_in_place(props, &mut order);
     }
 
     /// Adds an entry for `sym` to `declared_names`, unless no member of its instance side has a dynamic name.
@@ -3755,29 +3783,18 @@ impl<'p, 's> Checker<'p, 's> {
         Some(found)
     }
 
-    /// `getNamedMembers`: sorts `props` into the order in which TypeScript stores a resolved type's
-    /// properties. Properties contained in the declarations of the class or interface come first,
-    /// then the rest, each in `compareSymbols` order: by position of the first declaration, with
-    /// those without a declaration last, then by name. `is_contained` returns true if the property
-    /// at an index is known to be contained. The others are tested with `isDeclarationContainedBy`
-    /// and `ranges`. For a type that isn't a class or interface, every property is contained.
-    pub(super) fn get_named_members(
-        &mut self,
-        props: &mut ArenaVec<'s, Prop<'s>>,
-        is_contained: impl Fn(usize) -> bool,
-        ranges: &[(u32, u32)],
-    ) {
+    /// `getNamedMembers`: sorts `props` into the order in which TypeScript stores the properties of a resolved type that
+    /// has no member layout. That is `compareSymbols` order: by position of the first declaration, with those without
+    /// a declaration last, then by name.
+    pub(super) fn get_named_members(&mut self, props: &mut ArenaVec<'s, Prop<'s>>) {
         if props.len() < 2 {
             return;
         }
         let atoms = &self.atoms();
         let mut keys = Vec::with_capacity(props.len());
-        for (i, prop) in props.iter().enumerate() {
-            let is_outside =
-                !is_contained(i) && !self.is_within_ranges_of_declarations(prop, ranges);
+        for prop in props.iter() {
             let (is_undeclared, declaration_position) = self.order_of_property(prop);
             keys.push((
-                is_outside,
                 is_undeclared,
                 declaration_position,
                 atoms.bytes(prop.name),
@@ -3792,53 +3809,6 @@ impl<'p, 's> Checker<'p, 's> {
             keys[x as usize].cmp(&keys[y as usize])
         });
         index_sort::apply_permutation_in_place(props.as_mut_slice(), &mut order);
-    }
-
-    /// `Loc` of each declaration of the class or interface `sym`, including those of a namespace that's merged with it.
-    fn ranges_of_declarations(&self, sym: Sym) -> Vec<(u32, u32)> {
-        let mut ranges = Vec::new();
-        for (file, decl) in self.files().decls_of(sym) {
-            match (decl, self.files().loc_of_declaration(file, decl)) {
-                (_, Some(loc)) => ranges.push((loc.pos, loc.end)),
-                (Decl::Class(class), None) => ranges.push((
-                    self.end_of_token_before(file, self.hir(file)[class].start),
-                    self.end_of_class(file, class),
-                )),
-                _ => {}
-            }
-        }
-        ranges
-    }
-
-    /// `isDeclarationContainedBy`: true if `prop`'s `symbol.ValueDeclaration` lies within one of `ranges`. Only
-    /// positions are compared, regardless of which files they're in.
-    fn is_within_ranges_of_declarations(&self, prop: &Prop, ranges: &[(u32, u32)]) -> bool {
-        let is_near = |pos: u32| ranges.iter().any(|&(from, to)| from <= pos && pos < to);
-        let (start, end) = match self.value_declaration_of_prop(prop) {
-            Some((file, Decl::ParameterProperty(parameter))) => {
-                let pos = self.hir(file)[parameter].pos;
-                if !is_near(pos) {
-                    return false;
-                }
-                (
-                    self.hir(file)[parameter].loc.pos,
-                    self.end_of_param(file, parameter),
-                )
-            }
-            Some((file, Decl::Member(member))) => {
-                if !is_near(self.hir(file)[member].name_pos) {
-                    return false;
-                }
-                let loc = self.hir(file)[member].loc;
-                (loc.pos, loc.end)
-            }
-            Some((file, decl)) => match self.files().loc_of_declaration(file, decl) {
-                Some(loc) => (loc.pos, loc.end),
-                None => return false,
-            },
-            None => return false,
-        };
-        ranges.iter().any(|&(from, to)| from <= start && end <= to)
     }
 
     /// `declareSymbolEx`: a class or interface whose name conflicts is listed with the symbol that
@@ -4869,9 +4839,6 @@ impl<'p, 's> Checker<'p, 's> {
             return Shape::new_in(self.arena);
         }
         let mut b = Builder::new_in(self.arena);
-        // Argument for `get_named_members`. Only the static side of a class has a container.
-        let mut contained = [0..usize::MAX, 0..0];
-        let mut ranges = Vec::new();
         match origin {
             Origin::TypeLiteral(file, node) => {
                 if let TypeNodeKind::Object(members) = self.hir(file)[node].kind {
@@ -4975,7 +4942,6 @@ impl<'p, 's> Checker<'p, 's> {
                     Some(_) => {}
                     None => b.remove(known::prototype),
                 }
-                let own = b.shape.props.len();
                 // `declare function C(): T` next to `declare class C`.
                 if self.files().flags(sym).contains(SymFlags::FUNCTION) {
                     b.shape.call = self.sigs_of_function_declarations(sym);
@@ -4990,12 +4956,7 @@ impl<'p, 's> Checker<'p, 's> {
                         name_type: TypeId::UNRESOLVED,
                     });
                 }
-                let exports_from = b.shape.props.len();
                 self.add_namespace_exports(&mut b, sym);
-                // The static members, and the exports of a merged namespace, but not a `prototype`
-                // without a declaration.
-                contained = [0..own, exports_from..b.shape.props.len()];
-                ranges = self.ranges_of_declarations(sym);
                 let at = self.anonymous_members_in_place.len();
                 if is_whole {
                     let entry = (origin, MembersInPlace::Exports, self.stack.len());
@@ -5098,7 +5059,7 @@ impl<'p, 's> Checker<'p, 's> {
                         name_type: TypeId::UNRESOLVED,
                     });
                 }
-                self.get_named_members(&mut b.shape.props, |_| true, &[]);
+                self.get_named_members(&mut b.shape.props);
                 if !is_whole {
                     return b.shape;
                 }
@@ -5147,11 +5108,6 @@ impl<'p, 's> Checker<'p, 's> {
                 ..
             } => {
                 let ty = self.type_of_symbol(module);
-                // The symbol that `cloneTypeAsModuleType` creates has the flags and the declarations of `module`.
-                if (self.files().flags(module)).intersects(SymFlags::CLASS | SymFlags::INTERFACE) {
-                    contained = [0..0, 0..0];
-                    ranges = self.ranges_of_declarations(module);
-                }
                 // `getSpreadType(ty, { default })` only if `isValidSpreadType(ty)`. It begins with
                 // `tryMergeUnionOfObjectTypeAndEmptyObject`.
                 let spreads = !is_default_only && (!with_default || self.is_valid_spread_type(ty));
@@ -5258,8 +5214,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Origin::Mapped(..) => {}
         }
-        let is_contained = |i: usize| contained.iter().any(|range| range.contains(&i));
-        self.get_named_members(&mut b.shape.props, is_contained, &ranges);
+        self.get_named_members(&mut b.shape.props);
         b.shape
     }
 
@@ -5376,7 +5331,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.add_namespace_exports(&mut b, owner);
         self.add_late_bound_expandos(&mut b, owner);
         if b.shape.props.len() > before {
-            self.get_named_members(&mut b.shape.props, |_| true, &[]);
+            self.get_named_members(&mut b.shape.props);
         }
         b.shape
     }
@@ -5508,7 +5463,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `createTupleTargetType`, and the members `resolveObjectTypeMembers` inherits from `Array`,
-    /// in which `this` is the tuple, or the type that represents it.
+    /// in which `this` is the tuple, or the type that represents it. They follow the tuple's own (`createMemberLayout`).
     fn build_tuple_shape(
         &mut self,
         this: TypeId,
@@ -5518,22 +5473,16 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Shape<'s> {
         let mut b = Builder::new_in(self.arena);
         let fixed = Self::fixed_length(flags);
-        let is_optional = |i: usize| flags[i].contains(ElemFlags::OPTIONAL);
-        let mut elements: SmallVec<[(TypeId, Atom); 8]> = SmallVec::with_capacity(fixed);
+        // `declaredMembers`: "0", "1", .. in the order of the elements, then "length".
         for i in 0..fixed {
-            let ty = if is_optional(i) {
+            let optional = flags[i].contains(ElemFlags::OPTIONAL);
+            let ty = if optional {
                 self.optional_property(elems[i])
             } else {
                 elems[i]
             };
-            elements.push((ty, self.number_name(i as f64)));
-        }
-        // `getNamedMembers` sorts the members without a declaration by name: "0", "1", "10", "2", .., "length".
-        for i in in_order_of_decimal_text(fixed) {
-            let optional = is_optional(i);
-            let (ty, name) = elements[i];
             b.add(Prop {
-                name,
+                name: self.number_name(i as f64),
                 // `getLiteralTypeFromProperty`: synthesized without a declaration or a `nameType`,
                 // it is keyed by the string "0".
                 flags: PropFlags::STRING_NAME
@@ -5566,10 +5515,7 @@ impl<'p, 's> Checker<'p, 's> {
         });
         let array = self.tuple_base_type(elems, flags, readonly);
         let heir = matches!(self.data(array), TypeData::Ref { .. }).then_some(this);
-        let own = b.shape.props.len();
         self.inherit(&mut b, array, heir);
-        // `getNamedMembers`: members without a declaration come last. The inherited ones are in order.
-        b.shape.props.rotate_left(own);
         b.shape
     }
 
@@ -6504,7 +6450,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        self.get_named_members(&mut b.shape.props, |_| true, &[]);
+        self.get_named_members(&mut b.shape.props);
         // `getIndexInfoWithReadonly`
         if left == TypeId::EMPTY_OBJECT {
             for info in self.structured(r).index_infos() {

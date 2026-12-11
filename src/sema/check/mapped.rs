@@ -3597,7 +3597,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        self.get_named_members(&mut shape.props, |_| true, &[]);
+        self.get_named_members(&mut shape.props);
         shape
     }
 

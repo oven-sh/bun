@@ -568,6 +568,15 @@ pub fn written_name(name: &[u8]) -> &[u8] {
         [..bun_core::strings::index_of_char_usize(private_name, b'@').unwrap_or(private_name.len())]
 }
 
+/// The name under which the binder declares a private name: `\xFE#x`, without the class that a name stored as
+/// `\xFE#x@<class>` has. Returns any other name unchanged.
+pub fn private_name_without_class(name: &[u8]) -> &[u8] {
+    if !matches!(name, [0xFE, b'#', ..]) {
+        return name;
+    }
+    &name[..bun_core::strings::index_of_char_usize(name, b'@').unwrap_or(name.len())]
+}
+
 /// Per-thread cache of recently seen names, with the text stored inline. A file repeats the same
 /// few names, and a lookup in the shared table touches three distant memory locations.
 struct Recent {

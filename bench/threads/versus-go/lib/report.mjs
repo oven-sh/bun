@@ -9,30 +9,36 @@ function summarize(runs) {
   if (runs.some(run => run.error)) return { text: "FAILED" };
   if (runs[0].unsupported) return { text: "unsupported" };
   const quiet = runs.filter(run => !isDisturbed(run));
-  const used = quiet.length ? quiet : runs;
-  const times = used.map(run => run.ms);
-  const range = used.length > 1 ? ` (${number(Math.min(...times))}-${number(Math.max(...times))})` : "";
+  const isQuiet = quiet.length >= Math.min(3, runs.length);
+  const counted = (isQuiet ? quiet : runs).toSorted((a, b) => a.ms - b.ms);
+  const times = counted.map(run => run.ms);
+  const used = isQuiet ? counted : [counted[0]];
+  const ms = median(used.map(run => run.ms));
+  const range = times.length > 1 ? ` (${number(times[0])}-${number(times.at(-1))})` : "";
   return {
-    text: number(median(times)) + (quiet.length ? "" : "*") + range,
+    text: number(ms) + (isQuiet ? "" : "*") + range,
     isReliable: quiet.length >= 3,
-    ms: median(times),
-    fastest: Math.min(...times),
-    slowest: Math.max(...times),
+    mustScale: runs[0].mustScale && runs[0].cores >= 4,
+    ms,
+    fastest: times[0],
+    slowest: times.at(-1),
     cpu: median(used.map(run => run.user + run.system)),
-    rss: median(used.map(run => run.rss)),
-    rssFile: median(used.map(run => run.rssFile)),
+    rss: median(counted.map(run => run.rss)),
+    rssFile: median(counted.map(run => run.rssFile)),
     available: median(used.map(run => run.available)),
   };
 }
 
 /** The time of `js` over that of the faster Go, its memory over that of the smaller Go, and who won. */
-function compare(js, ...rivals) {
+function compare(js, serial, ...rivals) {
   const go = rivals.filter(cell => cell?.ms);
   if (!js || go.length === 0) return ["-", "-", "-"];
   if (!js.ms) return ["-", "-", "lost"];
   const least = key => Math.min(...go.map(cell => cell[key]));
   let verdict = "within noise";
   if (js.fastest > least("slowest")) verdict = "lost";
+  else if (js.mustScale && !serial?.ms) verdict = "needs the serial variant";
+  else if (js.mustScale && serial.ms < 2 * js.ms) verdict = "lost: not parallel";
   else if (js.rss >= least("rss")) verdict = "lost on memory";
   else if (js.slowest < least("fastest")) verdict = "WON";
   const isReliable = [js, ...rivals].every(cell => cell?.isReliable);
@@ -65,7 +71,7 @@ export function printReport(runs) {
       rows.map(([name, cells]) => [
         name,
         ...cells.map(cell => cell?.text ?? "-"),
-        ...compare(cells[2], cells[0], cells[1]),
+        ...compare(cells[2], cell(name, "serial", 1), cells[0], cells[1]),
       ]),
     );
     const speedup = (name, parallel, i) => ratio(cell(name, serialOf[variants[i]], 1)?.ms, parallel?.ms);
@@ -101,7 +107,8 @@ export function printReport(runs) {
   const loads = runs.map(run => run.load);
   console.log(
     `- Load average ${number(median(loads))} (${number(Math.min(...loads))}-${number(Math.max(...loads))}).`,
-    `Other processes disturbed ${runs.filter(isDisturbed).length} of ${runs.length} runs. Those only count where there was no other (*).`,
+    `Other processes disturbed ${runs.filter(isDisturbed).length} of ${runs.length} runs.`,
+    "A time is the median of the undisturbed runs, or the fastest run (*) where there were too few.",
     "A verdict with ? has fewer than three undisturbed runs of JS or of either Go.",
   );
 }

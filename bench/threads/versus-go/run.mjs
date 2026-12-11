@@ -32,11 +32,11 @@ const rows = [
   { name: "prettier", size: 3330, lacks: allVariants.filter(isGo) },
   { name: "trees", size: 18, isFixed: true, gogc: -1 },
   { name: "spawn", size: 64_000, lacks: serialVariants },
-  { name: "fanout-flat", program: "fanout", size: 32_768, lacks: ["workers"] },
-  { name: "fanout-tree", program: "fanout", size: 65_536, option: "tree", lacks: ["workers"] },
+  { name: "fanout-flat", program: "fanout", size: 32_768, lacks: ["workers"], mustScale: true },
+  { name: "fanout-tree", program: "fanout", size: 65_536, option: "tree", lacks: ["workers"], mustScale: true },
   { name: "ping", size: 64_000, lacks: serialVariants },
-  { name: "handoff-16", program: "handoff", size: 16_384, option: "16,12000", lacks: ["workers"] },
-  { name: "handoff-256", program: "handoff", size: 131_072, option: "256,1200", lacks: ["workers"] },
+  { name: "handoff-16", program: "handoff", size: 16_384, option: "16,12000", lacks: ["workers"], mustScale: true },
+  { name: "handoff-256", program: "handoff", size: 131_072, option: "256,1200", lacks: ["workers"], mustScale: true },
 ].map(row => ({ program: row.name, option: "", lacks: [], gogc: 400, ...row }));
 
 const { values, positionals } = parseArgs({
@@ -295,7 +295,7 @@ for (const [program, group] of Map.groupBy(chosen, row => row.program)) {
     const runCell = async (cell, round, ranked) => {
       const error = compileErrors.get(cell.variant);
       const result = error ? { error } : await measure(row, { ...cell, round }, ranked);
-      const run = { name: row.name, ...cell, ...result, load: loadavg()[0], setup };
+      const run = { name: row.name, mustScale: row.mustScale, ...cell, ...result, load: loadavg()[0], setup };
       if ("checksum" in run && run.checksum !== (first ??= run).checksum)
         run.error = `the checksum is ${run.checksum}, and that of ${first.variant} is ${first.checksum}`;
       runs.push(run);

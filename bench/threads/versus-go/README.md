@@ -41,8 +41,11 @@ bun run.mjs --corpus=path/to/vscode --bun=path/to/bun --cores=16 parse tasks
 - The serial versions run on one core, and the JavaScript has no threads built
   in. A speedup is over the serial version in the same language, so slower code
   gets a better speedup for the same overhead.
+- In `trees`, tuned Go allocates a parent before its children, so its walk reads
+  memory in order. The others allocate the children first.
 - `spawn` and `ping` do no work, and are fastest on one core. `fanout` and
-  `handoff` do work that is equally fast in both languages, and need the cores.
+  `handoff` do work that is equally fast in both languages. From four cores up,
+  they are only won at twice the speed of the serial version or more.
 - Threads win a row if their slowest run beats the fastest run of either Go,
   with less memory than both.
 

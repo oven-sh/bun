@@ -11420,6 +11420,38 @@ impl<'s> Files<'s> {
         mode: ResolutionMode,
         attributes: &[ImportAttribute],
     ) -> Option<Sym> {
+        let is_empty = attributes.is_empty();
+        self.module_of_specifier_where(file, spec, mode, is_empty, &mut |pattern| {
+            ambient_patterns::is_assignable(attributes, pattern.attributes)
+        })
+    }
+
+    /// `resolveExternalModule`, where `importAttributesType` is a type that only the checker knows, the one of `with`
+    /// in the options of `import()`: `is_empty` is `isEmptyObjectType` of it, and `is_assignable_to` says whether it's
+    /// assignable to `getTypeOfModuleImportAttributes` of a pattern ambient module.
+    pub fn module_of_specifier_with_type(
+        &self,
+        file: FileId,
+        spec: Atom,
+        mode: ResolutionMode,
+        is_empty: bool,
+        is_assignable_to: &mut dyn FnMut(Sym) -> bool,
+    ) -> Option<Sym> {
+        self.module_of_specifier_where(file, spec, mode, is_empty, &mut |pattern| {
+            is_assignable_to(self.canonical(pattern.symbol))
+        })
+    }
+
+    /// `resolveExternalModule`. `is_empty` is `isEmptyObjectType(importAttributesType)`, and `is_assignable` is
+    /// `isTypeAssignableTo(importAttributesType, moduleAttributesType)` for a pattern ambient module.
+    fn module_of_specifier_where(
+        &self,
+        file: FileId,
+        spec: Atom,
+        mode: ResolutionMode,
+        is_empty: bool,
+        is_assignable: &mut dyn FnMut(&AmbientPattern<'s>) -> bool,
+    ) -> Option<Sym> {
         // The specifier isn't a string literal (1141). No ambient pattern may match it.
         if spec.is_none() {
             return None;
@@ -11447,11 +11479,12 @@ impl<'s> Files<'s> {
             });
         // `tryResolvePatternAmbientModule`: "If a resolved symbol from regular module resolution exists and we have an
         // empty import attributes type, we prefer the resolved symbol."
-        if resolved.is_some() && attributes.is_empty() && !is_made_by_loader {
+        if resolved.is_some() && is_empty && !is_made_by_loader {
             return resolved;
         }
         cold_path();
-        self.pattern_ambient_module(spec, attributes).or(resolved)
+        self.pattern_ambient_module(spec, is_assignable)
+            .or(resolved)
     }
 
     /// `resolveExternalModuleName(node, node.ModuleSpecifier(), ..)` for an import declaration of `file`.

@@ -982,14 +982,14 @@ impl Checker<'_, '_> {
         if let Some(without_prefix) = text.strip_prefix(b"@types/") {
             self.error_at(at, 6137, &[Arg::Bytes(without_prefix), Arg::Atom(spec)]);
         }
-        let attributes = match site.import_call_options {
-            Some(options) => self.attributes_of_import_call(file, options),
+        let found = match site.import_call_options {
+            Some(options) => self.module_of_import_call(file, spec, mode, Some(options)),
             None => {
                 let attributes = self.hir(file).attributes_after_specifier(start);
-                files.import_attributes(file, attributes)
+                let attributes = files.import_attributes(file, attributes);
+                files.module_of_specifier_with(file, spec, mode, &attributes)
             }
         };
-        let found = files.module_of_specifier_with(file, spec, mode, &attributes);
         let target = importing.imports.get(&key);
         // A module that isn't a file comes from `tryFindAmbientModule`, or it's one of `patternAmbientModules`, which
         // are looked at after the file.

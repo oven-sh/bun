@@ -5,6 +5,9 @@
 //! are types, so both are compared as written. That's exact for what `checkGrammarImportAttributesType` allows, a
 //! required property whose type is a string literal. Of what it reports, a union of string literals and the name of a
 //! global type alias for either are understood, and nothing is assignable to any other type.
+//!
+//! The attributes of `import()` are the type of an expression. The checker relates that one itself
+//! (`Files::module_of_specifier_with_type`).
 
 use super::{FileId, Files, Sym, slice_in};
 use crate::atom::Atom;
@@ -55,7 +58,7 @@ pub struct ImportAttribute {
 pub type ImportAttributes = SmallVec<[ImportAttribute; 2]>;
 
 /// `isTypeAssignableTo(importAttributesType, moduleAttributesType)`
-fn is_assignable(import: &[ImportAttribute], module: &[ModuleAttribute]) -> bool {
+pub(super) fn is_assignable(import: &[ImportAttribute], module: &[ModuleAttribute]) -> bool {
     module.iter().all(|expected| {
         let given = import.iter().find(|given| given.name == expected.name);
         given.is_some_and(|given| given.value.is_some_and(|it| expected.values.contains(&it)))
@@ -94,9 +97,9 @@ impl<'s> Files<'s> {
         attributes
     }
 
-    /// `getTypeOfModuleImportAttributes`
-    pub fn attributes_of_module(&self, module: Sym) -> &'s [ModuleAttribute<'s>] {
-        // `core.Find(symbol.Declarations(), ast.IsModuleWithStringLiteralName)`
+    /// The type literal that `getTypeOfModuleImportAttributes` takes the type from, and its file: the one after `with`
+    /// in `core.Find(symbol.Declarations(), ast.IsModuleWithStringLiteralName)`.
+    pub fn attributes_type_literal_of_module(&self, module: Sym) -> Option<(FileId, TypeNodeId)> {
         let declarations = self.decls_of(module);
         let declared = declarations.iter().find_map(|&(file, it)| match it {
             Decl::Module(m) if matches!(self.hir(file)[m].name, ModuleName::String(_)) => {
@@ -104,7 +107,12 @@ impl<'s> Files<'s> {
             }
             _ => None,
         });
-        let Some((file, attributes)) = declared.filter(|it| it.1.is_some()) else {
+        declared.filter(|it| it.1.is_some())
+    }
+
+    /// `getTypeOfModuleImportAttributes`
+    pub fn attributes_of_module(&self, module: Sym) -> &'s [ModuleAttribute<'s>] {
+        let Some((file, attributes)) = self.attributes_type_literal_of_module(module) else {
             return &[];
         };
         let (mut patterns, module) = (self.ambient_patterns.iter(), self.canonical(module));
@@ -264,28 +272,29 @@ impl<'s> Files<'s> {
     }
 
     /// `tryResolvePatternAmbientModule`, when `resolvedSymbol` isn't the answer: the pattern ambient module that
-    /// `spec` resolves to when it's imported with `attributes`.
+    /// `spec` resolves to. `is_assignable` is `isTypeAssignableTo(importAttributesType, moduleAttributesType)` for a
+    /// pattern.
     pub(super) fn pattern_ambient_module(
         &self,
         spec: Atom,
-        attributes: &[ImportAttribute],
+        is_assignable: &mut dyn FnMut(&AmbientPattern<'s>) -> bool,
     ) -> Option<Sym> {
         let text = self.atoms.bytes(spec);
-        let is_candidate = |at: &u32| {
+        let mut is_candidate = |at: &u32| {
             let pattern = &self.ambient_patterns[*at as usize];
             text.len() >= pattern.prefix.len() + pattern.suffix.len()
                 && text.starts_with(pattern.prefix)
                 && text.ends_with(pattern.suffix)
-                && is_assignable(attributes, pattern.attributes)
+                && is_assignable(pattern)
         };
         let mut candidates: SmallVec<[u32; 4]> = match self.ambient_patterns_by_end.split_last() {
             Some((ending_with_the_star, by_end)) => {
                 let same_ending = text.last().map_or(&[][..], |&end| by_end[usize::from(end)]);
                 let may_match = same_ending.iter().chain(*ending_with_the_star).copied();
-                may_match.filter(is_candidate).collect()
+                may_match.filter(&mut is_candidate).collect()
             }
             None => (0..self.ambient_patterns.len() as u32)
-                .filter(is_candidate)
+                .filter(&mut is_candidate)
                 .collect(),
         };
         let attributes_of = |at: u32| self.ambient_patterns[at as usize].attributes;

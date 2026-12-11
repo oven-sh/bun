@@ -10,7 +10,6 @@ use super::infer::Inference;
 use super::shape::{Access, Found, FoundProperty, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
-use crate::program::{ImportAttribute, ImportAttributes};
 use crate::util::SharedSort;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
@@ -2750,13 +2749,11 @@ impl<'p, 's> Checker<'p, 's> {
         let module = match hir[specifier].kind {
             // `resolveExternalModuleName`: `IsStringLiteralLike(moduleReferenceExpression)`
             ExprKind::String(text) if !is_parenthesized(hir, specifier) => {
-                let attributes = match hir[e].kind {
-                    ExprKind::ImportCall { args, .. } if args.len() > 1 => {
-                        self.attributes_of_import_call(file, hir.id_at(args, 1))
-                    }
-                    _ => ImportAttributes::new(),
+                let options = match hir[e].kind {
+                    ExprKind::ImportCall { args, .. } => hir.ids(args).nth(1),
+                    _ => None,
                 };
-                files.module_of_specifier_with(file, text, mode, &attributes)
+                self.module_of_import_call(file, text, mode, options)
             }
             _ => None,
         };
@@ -2815,30 +2812,32 @@ impl<'p, 's> Checker<'p, 's> {
         self.create_promise_return_type(node, true, ty)
     }
 
-    /// `getTypeOfPropertyOfType(checkExpressionCached(options), "with")`, where `options` is the second argument of
-    /// `import()`.
-    pub(super) fn attributes_of_import_call(
+    /// `resolveExternalModule` for the specifier `spec` of an `import()` of `file`, resolved in `mode`. `options` is the
+    /// second argument, and `importAttributesType` is `getTypeOfPropertyOfType(checkExpressionCached(options), "with")`.
+    pub(super) fn module_of_import_call(
         &mut self,
         file: FileId,
-        options: ExprId,
-    ) -> ImportAttributes {
-        let options_type = self.type_of_expr(file, options);
-        let Some(attributes_type) = self.type_of_property_of_type(options_type, known::with) else {
-            return ImportAttributes::new();
+        spec: Atom,
+        mode: ResolutionMode,
+        options: Option<ExprId>,
+    ) -> Option<Sym> {
+        let files = self.files();
+        let attributes = options.and_then(|options| {
+            let options_type = self.type_of_expr(file, options);
+            self.type_of_property_of_type(options_type, known::with)
+        });
+        let Some(attributes) = attributes else {
+            return files.module_of_specifier_as(file, spec, mode);
         };
-        let mut attributes = ImportAttributes::new();
-        for property in self.properties_of_type(attributes_type) {
-            let value = self.type_of_prop(property, MapperId::IDENTITY);
-            let value = match *self.data(value) {
-                TypeData::StringLit { value, .. } => Some(value),
-                _ => None,
+        let is_empty = self.is_empty_object_type(attributes);
+        files.module_of_specifier_with_type(file, spec, mode, is_empty, &mut |module| {
+            // `getTypeOfModuleImportAttributes`
+            let expected = match files.attributes_type_literal_of_module(module) {
+                Some((file, type_literal)) => self.type_from_node(file, type_literal),
+                None => TypeId::EMPTY_OBJECT,
             };
-            attributes.push(ImportAttribute {
-                name: property.name,
-                value,
-            });
-        }
-        attributes
+            self.is_assignable(attributes, expected)
+        })
     }
 
     // ───────────────────────────── names ─────────────────────────────

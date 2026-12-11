@@ -53,7 +53,8 @@ function show(value) {
     const shown = range(Math.min(value.length, 12)).map(i => (i in value ? show(value[i]) : "hole"));
     return `[${shown};${value.length > 12 ? value.length + show(value[value.length - 1]) : ""}]`;
   }
-  if (Object(value) !== value) return typeof value === "string" ? `"${value}"` : Object.is(value, -0) ? "-0" : String(value);
+  if (Object(value) !== value)
+    return typeof value === "string" ? `"${value}"` : Object.is(value, -0) ? "-0" : String(value);
   return typeof value === "function" ? "function" : `{${Object.keys(value).map(key => key + ":" + show(value[key]))}}`;
 }
 
@@ -77,7 +78,8 @@ function table(makers, uses) {
     Bun.gc(true);
     return [useAll(makeAll()), useAll(makeAll()), useAll(old), useAll(foreign)];
   }).join();
-  for (const other of others) first.forEach((row, i) => check(`${row}` === `${other[i]}`, `${i}: ${row} != ${other[i]}`));
+  for (const other of others)
+    first.forEach((row, i) => check(`${row}` === `${other[i]}`, `${i}: ${row} != ${other[i]}`));
   console.log(first.map((row, i) => i + " " + row.join(" ")).join("\n"));
 }
 
@@ -150,7 +152,8 @@ function useListInRace(lengths, ...uses) {
 
 function shareIterator(make) {
   const drain = iterator => collect(opaque(iterator));
-  const verify = (_, parts) => check(parts.flat().length === 500 && new Set(parts.flat()).size === 500, parts.flat().length);
+  const verify = (_, parts) =>
+    check(parts.flat().length === 500 && new Set(parts.flat()).size === 500, parts.flat().length);
   inRounds(() => make(range(500)), verify, drain, drain);
 }
 
@@ -206,7 +209,8 @@ const cases = {
         },
       ]),
       x => collect(after(x.values(), () => x.add?.("early") ?? x.push("early"))),
-      x => collect(x.values(), count => count < 20 && (x.add?.("n" + count) ?? x.push?.(count) ?? x.set("n" + count, 1))),
+      x =>
+        collect(x.values(), count => count < 20 && (x.add?.("n" + count) ?? x.push?.(count) ?? x.set("n" + count, 1))),
       x => collect(x.values(), count => x.delete?.(count) ?? x.pop()),
       x => collect(x.values(), () => x.buffer?.transfer() ?? x.clear()),
       x => after([], seen => x.forEach((value, key) => seen.push([value, key]))),
@@ -249,7 +253,15 @@ const cases = {
       x => [x.test(((x.exec = () => ({})), "z"))],
       x => [x.indexOf("a"), x.includes(3), x.lastIndexOf("a"), x.at(-1), x.concat(x), x.concat("s", 1), x.join("+")],
       x => [x.join(((x.join = null), "+"))],
-      x => [x.shift(), x.unshift(0.5), x.splice(1, 1, "s"), x.reverse(), x.sort(), x.sort((a, b) => (a < b) - (a > b)), x.fill(1, 2)],
+      x => [
+        x.shift(),
+        x.unshift(0.5),
+        x.splice(1, 1, "s"),
+        x.reverse(),
+        x.sort(),
+        x.sort((a, b) => (a < b) - (a > b)),
+        x.fill(1, 2),
+      ],
       x => [x.unshift(Object.freeze(x).length)],
       x => [x.getTime(), x.getUTCFullYear(), x.getUTCDay()],
       x => [x.subarray(1), x.set([9], 1), x],
@@ -257,6 +269,9 @@ const cases = {
       x => [x.setUint16(1, 258), x.getUint32(0, true)],
       x => [x.get("a"), x.clear(), x.has("a")],
       x => [x.bind(null, 1)(2)],
+      x =>
+        typeof x === "function" ||
+        x instanceof Date || [x.toString(), opaque(!x).toString(), opaque(-0).toString(), opaque(2n).toString()],
       x => typeof x === "function" || [Object.isFrozen(x), Object.isExtensible(x), Object.isFrozen(Object.freeze(x))],
       x => x.plain && [Object.setPrototypeOf(x, All.prototype) instanceof All, Object.setPrototypeOf(x, null).toString],
       x => x.plain && Object.setPrototypeOf(Object.preventExtensions(x), All.prototype),
@@ -268,7 +283,14 @@ const cases = {
       x = 0;
       y = 0;
     }
-    const texts = ["{}", '{"x":1}', '{"y":1,"x":"s"}', '{"x":1,"p":2,"q":3,"y":4}', '{"p":1,"x":2,"q":3}', '{"1":1,"x":2}'];
+    const texts = [
+      "{}",
+      '{"x":1}',
+      '{"y":1,"x":"s"}',
+      '{"x":1,"p":2,"q":3,"y":4}',
+      '{"p":1,"x":2,"q":3}',
+      '{"1":1,"x":2}',
+    ];
     const makers = [
       ...texts.map(text => () => JSON.parse(text)),
       () => ({ x: 1.5, late: "l", p: null, y: undefined }),
@@ -289,18 +311,41 @@ const cases = {
       x => Object.assign(opaque({ y: 0, d: 2 }), x),
       x => Object.assign(opaque(new Point()), x),
       x => Object.assign(Object.assign(opaque(new Point()), JSON.parse('{"q":0}')), x),
-      x => Object.assign(after(new Point(), point => x === "st" && (point.late = 1)), x),
+      x =>
+        Object.assign(
+          after(new Point(), point => x === "st" && (point.late = 1)),
+          x,
+        ),
       x => Object.assign(Object.freeze(new Point()), x),
       x => Object.assign(x, x, new Point()),
+      x => Object.assign(Object.create(null), new Point(), x, { y: 7 }),
       x => ({ x: 0, y: "default", ...x }),
-      x => new Map([["k", x], [x, 1], ["k", 2.5]]).size + show([...new Map(Object.entries(x))]),
+      x =>
+        new Map([
+          ["k", x],
+          [x, 1],
+          ["k", 2.5],
+        ]).size + show([...new Map(Object.entries(x))]),
     ]);
   },
 
   restrictedObjectsRefuse() {
     const uses = hidden([
-      [() => range(6), x => opaque(all(...x)), x => opaque(all(0, ...x)), x => all.apply(null, x), x => Reflect.construct(All, x)],
-      [() => range(6), x => [...x], ([a, b, c, d, e]) => e, x => collect([].values.call(x)), x => [x.join("")], x => [x.shift()]],
+      [
+        () => range(6),
+        x => opaque(all(...x)),
+        x => opaque(all(0, ...x)),
+        x => all.apply(null, x),
+        x => Reflect.construct(All, x),
+      ],
+      [
+        () => range(6),
+        x => [...x],
+        ([a, b, c, d, e]) => e,
+        x => collect([].values.call(x)),
+        x => [x.join("")],
+        x => [x.shift()],
+      ],
       [() => new Set([1]), x => [...x], ([a]) => a, x => [x.delete(1)], x => [x.clear()]],
       [() => new Date(0), x => [x.getTime()]],
       [() => /a/, x => [x.test("a")]],
@@ -323,26 +368,40 @@ const cases = {
   },
 
   overflowLetsGoOfList() {
-    const list = hidden(range(50));
-    const recursions = hidden([() => 1 + recursions[0](...list), () => 1 + recursions[1](0, ...list)]);
+    // A list that is used often gets a tag, and is then not locked.
+    const lists = hidden(range(2000).map(() => new Array(60).fill(0)));
+    const next = hidden(depth => lists[depth % lists.length]);
+    let depth = 0;
+    const recursions = hidden([
+      () => 1 + recursions[0](...next(depth++)),
+      () => 1 + recursions[1](0, ...next(depth++)),
+    ]);
     for (const recurse of recursions) {
-      new Thread(() => {
+      const overflow = () => {
         try {
           recurse();
         } catch (error) {
-          check(error instanceof RangeError, error);
+          return error.name;
         }
-      }).join();
-      list.reverse();
+      };
+      check(new Thread(overflow).join() === "RangeError", "no overflow");
+      for (const list of lists) list.reverse();
     }
   },
 
   callTakesListAtOneMoment: () => useListInRace([4, 60], list => opaque(all(...list))),
   callWithWordsTakesListAtOneMoment: () => useListInRace([3, 60], list => all(0, ...list).slice(1)),
   constructionTakesListAtOneMoment: () => useListInRace([3], list => Reflect.construct(All, list).values),
-  spreadTakesListAtOneMoment: () => useListInRace([4, 24], list => [...list], list => Array.from(list)),
+  spreadTakesListAtOneMoment: () =>
+    useListInRace(
+      [4, 24],
+      list => [...list],
+      list => Array.from(list),
+    ),
   destructuringSeesNoHalfConvertedList() {
-    useListInRace([8, 60], ([a, b, c, d, e, f, g, h]) => [a, b, c, d, e, f, g, h].map(value => (/^s?\d+(\.5)?$/.test(value) ? 1 : undefined)));
+    useListInRace([8, 60], ([a, b, c, d, e, f, g, h]) =>
+      [a, b, c, d, e, f, g, h].map(value => (/^s?\d+(\.5)?$/.test(value) ? 1 : undefined)),
+    );
   },
 
   spreadTakesSetAtOneMoment() {
@@ -374,29 +433,40 @@ const cases = {
   mapIteratorGivesEachOnce: () => shareIterator(list => new Map(list.entries()).values()),
 
   walkDoesNotEndWhereTableGrows() {
-    const box = { set: new Set([0]) };
+    const members = range(10).map(number => ({ number }));
+    const box = { set: new Set(members) };
     const walk = i => {
       let count = 0;
-      if (i & 1) for (const member of opaque(box.set.values())) check(member === count++, member);
-      else box.set.forEach(member => check(member === count++, member));
-      check(count > 0, "the walk has ended in front of an entry");
+      if (i & 1) for (const member of opaque(box.set.values())) check(member.number === count++, count);
+      else box.set.forEach(member => check(member.number === count++, count));
+      check(count >= 4, "the walk has ended in front of an entry");
     };
     const grow = () => {
-      const set = new Set().add(0);
+      const set = new Set();
+      for (let k = 0; k < 4; k++) set.add(members[k]);
       set.forEach(opaque);
       box.set = set;
-      for (let k = 1; k < 20; k++) set.add(k);
+      // A thread whose cells are taken too often locks them.
+      for (const end = performance.now() + 2; performance.now() < end;);
+      for (let k = 4; k < 10; k++) set.add(members[k]);
     };
-    race(grow, walk, walk, walk);
+    race(grow, walk, walk);
   },
 
   firstWalkKeepsTableFromCompacting() {
-    inRounds(
-      () => after(new Set(range(40)), set => range(10).forEach(i => set.delete(10 + i))),
-      (_, [, seen]) => check(seen.filter(member => member < 40).length === 30 && new Set(seen).size === seen.length, seen),
-      set => range(200).forEach(i => set.add(100 + i).delete(100 + i)),
-      set => collect(opaque(set.values())),
-    );
+    for (const walk of hidden([
+      (set, visit) => set.forEach(visit),
+      (set, visit) => collect(opaque(set.values()), visit),
+    ])) {
+      const set = hidden(new Set(range(40)));
+      const churn = () => {
+        for (let i = 0; i < 15; i++) set.delete(i);
+        for (let i = 100; i < 300; i++) set.add(i).delete(i);
+      };
+      let count = 0;
+      walk(set, () => ++count === 20 && new Thread(churn).join());
+      check(count === 40, count);
+    }
   },
 
   keyIsDeletedOnce() {
@@ -413,7 +483,8 @@ const cases = {
   freezingKeepsAddedProperty() {
     forEachOfMany(
       () => opaque({ frozenSoon: 1 }),
-      (object, count, isAdded) => check(Object.isFrozen(object) && count === 1 + isAdded && "added" in object === isAdded, [count, isAdded]),
+      (object, count, isAdded) =>
+        check(Object.isFrozen(object) && count === 1 + isAdded && "added" in object === isAdded, [count, isAdded]),
       object => Object.keys(Object.freeze(object)).length,
       object => Reflect.set(object, opaque("added"), 1),
     );
@@ -436,14 +507,16 @@ const cases = {
         return ++this.#count;
       }
     }
-    const names = range(40).map(i => "p" + i);
+    // The next property needs new storage.
+    const make = () => Object.assign(new Counter(), { a: 0, b: 0 });
+    make().increment();
     inRounds(
-      () => new Counter(),
-      counter => check(counter.increment() === 501, "a store is lost"),
+      make,
+      counter => check(counter.increment() === 201, "a store is lost"),
       counter => {
-        for (let i = 0; i < 500; i++) counter.increment();
+        for (let i = 0; i < 200; i++) counter.increment();
       },
-      counter => names.forEach(name => (counter[name] = 1)),
+      counter => (counter.d = 1),
     );
   },
 };

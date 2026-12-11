@@ -25,11 +25,17 @@ describe.each([
 
   afterAll(() => dir[Symbol.dispose]());
 
-  test.each(["tableOfSpreads", "tableOfIterators", "tableOfMethods", "tableOfAssignments"])("%s is as in the interpreter", async name => {
-    const [compiled, interpreted] = await Promise.all([run(executable, name), run(bunExe(), "--useJSThreads", fixture, name)]);
-    expect(interpreted).toEqual({ stdout: expect.stringContaining(name), stderr: "", exitCode: 0 });
-    expect(compiled).toEqual(interpreted);
-  });
+  test.each(["tableOfSpreads", "tableOfIterators", "tableOfMethods", "tableOfAssignments"])(
+    "%s is as in the interpreter",
+    async name => {
+      const [compiled, interpreted] = await Promise.all([
+        run(executable, name),
+        run(bunExe(), "--useJSThreads", fixture, name),
+      ]);
+      expect(interpreted).toEqual({ stdout: expect.stringContaining(name), stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(interpreted);
+    },
+  );
 
   test.each([
     "restrictedObjectsRefuse",

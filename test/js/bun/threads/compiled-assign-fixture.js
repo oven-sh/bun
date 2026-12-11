@@ -68,19 +68,41 @@ const cases = {
   },
 
   newNamesAppearBetweenTheirFields() {
-    const sources = ['{"one":1,"two":1,"three":1,"four":1}', '{"two":1,"one":1,"three":1,"four":1}'].map(text => JSON.parse(text));
+    const sources = ['{"one":1,"two":1,"three":1,"four":1}', '{"two":1,"one":1,"three":1,"four":1}'].map(text =>
+      JSON.parse(text),
+    );
     const orders = sources.map(source => Object.keys(source));
     const box = { target: { number: 0, one: 0, four: 0 } };
-    const read = () => {
+    const tests = [
+      (object, name) => name in object,
+      (object, name) => Object.hasOwn(object, name),
+      (object, name) => object[name],
+      (object, name) => Object.keys(object).includes(name),
+    ];
+    const read = turn => {
       const target = box.target;
-      const has = name => (name === "one" ? target.one : name === "four" ? target.four : name in target);
+      const has = name =>
+        name === "one" ? target.one : name === "four" ? target.four : tests[(turn >> 12) & 3](target, name);
       let hasLater = false;
-      for (let i = 4; i--; ) {
+      for (let i = 4; i--;) {
         if (has(orders[target.number][i])) hasLater = true;
         else if (hasLater) throw new Error(orders[target.number][i] + " came late");
       }
     };
     race(i => Object.assign((box.target = { number: i & 1, one: 0, four: 0 }), sources[i & 1]), read, read);
+  },
+
+  fieldsAreCreatedInOrder() {
+    const source = JSON.parse('{"start":1,"middle":1,"end":1}');
+    const make = () => ({ kind: 0 });
+    const box = { target: make() };
+    box.target.start = box.target.middle = box.target.end = 1;
+    const read = turn => {
+      const target = box.target;
+      if (target.end && !("start" in target && target.middle && (turn & 255 || Object.keys(target).length === 4)))
+        throw new Error("the last field came first");
+    };
+    race(() => Object.assign((box.target = make()), source), read, read);
   },
 
   targetIsPublishedByBuiltInMethod() {

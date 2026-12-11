@@ -52,33 +52,14 @@ if (name === "unfinishedCopyLeavesNoField") {
       source.declined = i & 3 ? "text" : (undefined as any);
       for (let k = i & 511; k && !state.isDone; k--);
       delete (source as any).option;
+      source.declined = "later";
     },
     i => {
       // @ts-expect-error The source may not have it.
       const copy = { option: "default", own: i, ...source };
       if (copy.option !== "set" && copy.option !== "default") throw new Error("the default is lost");
+      if (copy.option === "set" && copy.declined === "later") throw new Error("the copy is of two moments");
       if (copy.declined === "") throw new Error("wrong value");
-      kept[i & 1] = copy;
-    },
-  );
-} else if (name === "unfinishedCopyPutsBackDefault") {
-  const sibling: { own: number; choice: string; denied: string } = { own: 1, choice: "set", denied: "text" };
-  kept.push(sibling);
-  const make = () => ({ choice: "set", denied: "text" });
-  let source = make();
-  race(
-    i => {
-      source = make();
-      source.denied = i & 3 ? "text" : (undefined as any);
-      for (let k = i & 511; k && !state.isDone; k--);
-      delete (source as any).choice;
-      (source as any)[name] = 1;
-    },
-    i => {
-      // @ts-expect-error The source may not have it.
-      const copy = { choice: "default", own: i, ...source };
-      if (copy.choice === "set" && Object.keys(copy).length > 3) throw new Error("the copy has the keys of two moments");
-      if (copy.denied === "") throw new Error("wrong value");
       kept[i & 1] = copy;
     },
   );

@@ -5889,6 +5889,7 @@ int main(void) {
 //// 333
 #include <signal.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static void leave(int s) { _exit(3); }
@@ -5900,6 +5901,8 @@ __attribute__((noinline)) static int around(unsigned n) { return ping(n) + 1; }
 #define IN_CHILD(call) \
   if (fork() == 0) { \
     static char stack[65536]; \
+    struct rlimit limit; \
+    getrlimit(RLIMIT_STACK, &limit), limit.rlim_cur = 2 << 20, setrlimit(RLIMIT_STACK, &limit); \
     sigaltstack(&(stack_t){.ss_sp = stack, .ss_size = sizeof stack}, 0); \
     struct sigaction action = {.sa_handler = leave, .sa_flags = SA_ONSTACK}; \
     sigaction(SIGSEGV, &action, 0), sigaction(SIGBUS, &action, 0); \
@@ -6492,3 +6495,142 @@ typedef int v16 __attribute__((vector_size(64)));
 v16 g;
 __attribute__((noinline)) int at(void) { g[1] += 10; return 1; }
 int main(void) { v16 l = {0}; g[at()] += 1; l[at()] = 5; int r = g[at()]; printf("%d %d %d\n", g[1], l[1], r); }
+//// windows x64: traps that _controlfp enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { _controlfp(0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows: an inline memcpy serves the copies of structures
+//// abc 7 1
+typedef unsigned long long size_t;
+int printf(const char *, ...);
+__declspec(noinline) static void copy_bytes(volatile char *d, const char *s, size_t n) { while (n--) *d++ = *s++; }
+int calls;
+__inline void *memcpy(void *d, const void *s, size_t n) { calls++; copy_bytes(d, s, n); return d; }
+struct big { char b[4000]; } x, y;
+__declspec(noinline) void assign(struct big *to, struct big *from) { *to = *from; }
+int main(void) { char a[4]; copy_bytes(a, "abc", 4); x.b[3999] = 7; assign(&y, &x); printf("%s %d %d\n", a, y.b[3999], calls); }
+//// windows: effects come ahead of an exception in the other operand
+//// 1 1 1 1 1 0
+#include <stdio.h>
+__declspec(noinline) int f(int *p) { int stage = 0; __try { return (stage = 1) + *p; } __except (1) { return stage; } }
+__declspec(noinline) int g(int *p, int c) { int stage = 0; __try { return (stage = 1) + (c ? *p : 0); } __except (1) { return stage; } }
+__declspec(noinline) int h(int *p) { int stage = 0; __try { return stage++ - ({ *p; }); } __except (1) { return stage; } }
+__declspec(noinline) int two(int a, int b) { return a + b; }
+__declspec(noinline) int i(int *p) { int stage = 0; __try { return (stage = 1) + (p[0] + p[1]); } __except (1) { return stage; } }
+__declspec(noinline) int j(int *p) { int stage = 0; __try { return two(stage = 1, p[0] + p[1]); } __except (1) { return stage; } }
+__declspec(noinline) int k(int *p, int c) { int stage = 0; __try { return *p + (c ? stage = 1 : 0); } __except (1) { return stage; } }
+int main(int c, char **v) { printf("%d %d %d %d %d %d\n", f(0), g(0, c), h(0), i(0), j(0), k(0, c)); }
+//// windows: what has been put aside ahead of setjmp is still there
+//// 93
+#include <setjmp.h>
+#include <stdio.h>
+jmp_buf env; int base = 100; long long g1 = 11, g2 = 22;
+__declspec(noinline) long long id(long long x) { return x; }
+__declspec(noinline) void thrower(void) { longjmp(env, 7); }
+__declspec(noinline) int k(void) { volatile int done = 0; int r = base - setjmp(env); if (!done) { done = 1; g2 = g1 - id(g2); thrower(); } return r; }
+int main(void) { printf("%d\n", k()); }
+//// windows x64: traps that _controlfp_s enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { unsigned now; _controlfp_s(&now, 0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that _control87 enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { _control87(0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that _set_controlfp enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { _set_controlfp(0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that a pointer to _controlfp enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+unsigned (*volatile set)(unsigned, unsigned) = _controlfp;
+__declspec(noinline) void enable(void) { set(0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that _controlfp in parentheses enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { (*_controlfp)(0, _EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); _controlfp(_MCW_EM, _MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that control87 enables
+//// 300
+#include <float.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+__declspec(noinline) void enable(void) { control87(0, EM_ZERODIVIDE); }
+int main(int c, char **v) { _clearfp(), enable(); int result = sum(c, c - 1, 300); control87(MCW_EM, MCW_EM); printf("%d\n", result); }
+//// windows x64: traps that the program enables by hand
+//// 300
+#include <fenv.h>
+#include <stdio.h>
+__declspec(noinline) double sum(double x, double y, int n) {
+  double s = 0;
+  for (int i = 0; i < n; i++) if (y != 0) s += x / y; else s += 1;
+  return s;
+}
+fenv_t former;
+__declspec(noinline) void enable(void) { fenv_t e; fegetenv(&e), former = e, e._Fe_ctl &= ~(_EM_ZERODIVIDE * 0x01010001), fesetenv(&e); }
+int main(int c, char **v) { feclearexcept(FE_ALL_EXCEPT), enable(); int result = sum(c, c - 1, 300); fesetenv(&former); printf("%d\n", result); }
+//// all: fmaf in an initializer rounds once
+//// 1 1 1
+#include <stdio.h>
+static float f[] = {__builtin_fmaf(0x1.001p0f, 0x1.001p0f, 0x1p-80f), __builtin_fmaf(3, 0x1.000002p0f, -0x1p-80f), __builtin_fmaf(0x1.001p0f, 0x1.001p0f, 0)};
+int main(void) { printf("%d %d %d\n", f[0] == 0x1.002002p0f, f[1] == 0x1.800002p1f, f[2] == 0x1.002p0f); }
+//// glibc: functions at their limits and for other types in initializers
+//// 7.02224e+305 6.32404e-322 -1074 -1073 5 1 5 2 2 3 2 2 2 -1 1 2 3 2 2
+#define _GNU_SOURCE
+#include <math.h>
+#include <stdio.h>
+static double d[] = {ldexp(0x1p-1074, 2090), ldexp(0x1p1023, -2090), logb(0x1p-1074), ilogb(-0x3p-1074), fmal(1, 2, 3), fmal(0x1.8p20L, 0x1.8p20L, 1) - 0x1.2p41L, fmaf32(1, 2, 3), sqrtf64(4), floorf32x(2.5), ceilf64x(2.5),
+  fabsf64x(-2), fabsf32(-2), fabsf128(-2), copysignf32(1, -1), truncf64(1.5), lroundf32(1.5), ilogbf64(8), roundf32x(1.5), roundevenf64(2.5)};
+int main(void) { for (int i = 0; i < sizeof d / sizeof *d; i++) printf("%g ", d[i]); puts(""); }
+//// posix: fmaf without a prototype in an initializer
+//// 1
+#include <stdio.h>
+float fmaf();
+static float f = fmaf(0.1, 10.0, -1.0);
+int main(void) { printf("%d\n", f == 0x1p-26f); }

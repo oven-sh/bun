@@ -3066,6 +3066,9 @@ impl Tu {
                         _ => self.undeclared(name),
                     };
                 }
+                if self.tok.k() != LP {
+                    self.note_if_pointer_may_enable_traps(id);
+                }
                 let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
                 let it = &mut self.g.link.syms[g];
                 it.may_move &= self.depth == 0;

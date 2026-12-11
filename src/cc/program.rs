@@ -1066,12 +1066,18 @@ impl Tu {
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         self.check_what_has_been_assumed()?;
-        let masks: [&[u8]; 4] = [b"FE_NOMASK_ENV", b"__mxcsr", b"__control", b"__fpcr"];
+        let masks: [&[u8]; 5] = [
+            b"FE_NOMASK_ENV",
+            b"__mxcsr",
+            b"__control",
+            b"__fpcr",
+            b"_Fe_ctl",
+        ];
         let names_masks = self.is_mentioned_by_program(b"fenv.h", &masks);
         let may_enable_traps = names_masks
             || self.is_mentioned_beside(b"fenv.h", b"feenableexcept")
             || (self.g.options.target.follows_microsoft()
-                && self.is_mentioned_by_program(b"", &[b"_controlfp", b"_control87"]));
+                && self.is_mentioned_by_program(b"", &[b"controlfp", b"control87"]));
         self.g.has_traps |= self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
         if may_enable_traps
             || self.g.declares_bound

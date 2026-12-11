@@ -483,6 +483,13 @@ impl LongDouble {
         };
         LongDouble::new(format, is_negative, product)
     }
+    pub(crate) fn exact_product(self, other: LongDouble) -> Option<LongDouble> {
+        let digits =
+            |it: LongDouble| (it.mantissa.unbounded_shr(it.mantissa.trailing_zeros())).bit_width();
+        let (it, is_zero) = (self.mul(other), self.mantissa == 0 || other.mantissa == 0);
+        let fits = digits(self) + digits(other) <= self.format.precision && it.top << 1 != 0;
+        (it.is_finite() && (fits || is_zero)).then_some(it)
+    }
     pub(crate) fn div(self, other: LongDouble) -> LongDouble {
         const BITS: i32 = 120;
         let (format, is_negative) = (self.format, self.is_negative() != other.is_negative());

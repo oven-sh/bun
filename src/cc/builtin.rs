@@ -1,6 +1,6 @@
 use crate::expr::*;
 use crate::features::{FMA, SSE4_1};
-use crate::float::LongDouble;
+use crate::float::{Format, LongDouble};
 use crate::inline::each_child;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
@@ -152,11 +152,15 @@ pub(crate) static LIBC: &[(&str, u8)] = &[
     ("_controlfp_s", L_SETS_CONTROL_WORD),
     ("_control87", L_SETS_CONTROL_WORD),
     ("__control87_2", L_SETS_CONTROL_WORD),
+    ("_set_controlfp", L_SETS_CONTROL_WORD),
     ("feholdexcept", L_LOOKS_AT_EXCEPTIONS),
     ("_clearfp", L_LOOKS_AT_EXCEPTIONS),
 ];
 fn exponent_of(x: f64) -> Option<f64> {
-    (x.is_normal()).then(|| (x.to_bits() >> 52 & 2047) as f64 - 1023.0)
+    match x.abs().to_bits() {
+        bits if x.is_subnormal() => Some(bits.ilog2() as f64 - 1074.0),
+        bits => x.is_normal().then_some((bits >> 52) as f64 - 1023.0),
+    }
 }
 pub(crate) fn returns_twice(name: &[u8]) -> bool {
     let bare = name.strip_prefix(b"_").unwrap_or(name);
@@ -182,6 +186,20 @@ static FAMILIES: &str = " acos:dd acosh:dd asin:dd asinh:dd atan:dd atanh:dd cbr
     atan2:ddd copysign:ddd drem:ddd fdim:ddd fmax:ddd fmaximum:ddd fmaximum_num:ddd fmin:ddd fminimum:ddd fminimum_num:ddd fmod:ddd hypot:ddd nextafter:ddd pow:ddd remainder:ddd scalb:ddd \
     fma:dddd frexp:ddp modf:ddp remquo:dddp ldexp:ddi scalbn:ddi scalbln:ddl nexttoward:ddD jn:did yn:did sincos:vdpp ilogb:id finite:id isinf:id isnan:id lrint:ld lround:ld llrint:Ld llround:Ld \
     cabs:dx carg:dx cimag:dx creal:dx cacos:xx cacosh:xx casin:xx casinh:xx catan:xx catanh:xx ccos:xx ccosh:xx cexp:xx clog:xx clog10:xx conj:xx cproj:xx csin:xx csinh:xx csqrt:xx ctan:xx ctanh:xx cpow:xxx ";
+
+/// `f32::mul_add` would bring along instructions that not every processor has.
+fn product_plus(x: f32, y: f32, z: f32) -> f32 {
+    let (x, y) = (x as f64 * y as f64, z as f64);
+    let sum = x + y;
+    let lost = (x - (sum - (sum - x))) + (y - (sum - x));
+    // What is odd can be rounded once more.
+    let sum = match sum.to_bits() & 1 {
+        0 if lost > 0.0 => sum.next_up(),
+        0 if lost < 0.0 => sum.next_down(),
+        _ => sum,
+    };
+    sum as f32
+}
 
 impl Tu {
     pub(crate) fn is_builtin(&mut self, id: u32) -> bool {
@@ -581,6 +599,10 @@ impl Tu {
         };
         Ok(self.compatible(e.ty, result).then_some(e))
     }
+    /// With whatever arguments.
+    pub(crate) fn note_if_pointer_may_enable_traps(&mut self, id: u32) {
+        self.g.has_traps |= self.idents[id].special == L_SETS_CONTROL_WORD;
+    }
     #[cold]
     fn note_whether_traps_are_enabled(&mut self, id: u32, base: u32) {
         const MASKS: i64 = 0x8001f;
@@ -862,20 +884,24 @@ impl Tu {
     }
     #[cold]
     fn value_of_function_of_long_double(&mut self, name: &[u8], base: u32, mt: u8) -> Option<u32> {
-        let name = (name.strip_suffix(b"f128")).or_else(|| name.strip_suffix(b"l"))?;
+        let suffixes: [&[u8]; 3] = [b"f128", b"f64x", b"l"];
+        let name = suffixes.iter().find_map(|it| name.strip_suffix(*it))?;
         let args = self.args.slice(base, self.args.n()).as_chunks().0;
         let (&[first, _], &[last, _]) = (args.first()?, args.last()?);
+        let second = args.get(1).map_or(0, |it| it[0]);
         let known = |me: &mut Self, n: u32| me.known_long_double(n).or_else(|| me.known_quad(n));
         let (x, y) = (known(self, first)?, known(self, last));
         let order = y.and_then(|y| x.compare(y));
         let value = match name {
             b"sqrt" => x.square_root()?,
+            b"fabs" => x.abs(),
             b"trunc" => x.without_fraction(),
             b"floor" => x.floor(),
             b"ceil" => x.neg().floor().neg(),
             b"round" | b"lround" | b"llround" => x.nearest_integer(false),
             b"rint" | b"nearbyint" | b"roundeven" | b"lrint" | b"llrint" => x.nearest_integer(true),
             b"copysign" => x.with_sign_of(y?),
+            b"fma" => x.exact_product(known(self, second)?)?.add(y?),
             b"fmax" if order?.is_ge() => x,
             b"fmin" if order?.is_le() => x,
             b"fmax" | b"fmin" => y?,
@@ -948,7 +974,8 @@ impl Tu {
             return None;
         };
         let x = (self.nd(n).op == FCONST && mt <= I64).then(|| self.fval(n))?;
-        let value = match name.strip_suffix(b"f").unwrap_or(name) {
+        let suffixes: [&[u8]; 5] = [b"f", b"f32", b"f64", b"f32x", b""];
+        let value = match suffixes.iter().find_map(|it| name.strip_suffix(*it))? {
             b"iround" | b"lround" | b"llround" => x.round(),
             b"irint" | b"lrint" | b"llrint" => x.round_ties_even(),
             b"ilogb" => exponent_of(x)?,
@@ -977,10 +1004,12 @@ impl Tu {
         };
         let args = self.args.slice(base, self.args.n()).as_chunks().0.iter();
         let args: Vec<f64> = args.map(number).collect::<Option<_>>()?;
-        let name = match mt {
-            F32 => self.name(callee.aux).strip_suffix(b"f")?,
-            _ => self.name(callee.aux),
+        let name = self.name(callee.aux);
+        let suffixes: &[&[u8]] = match mt {
+            F32 => &[b"f32", b"f"],
+            _ => &[b"f64", b"f32x", b""],
         };
+        let name = suffixes.iter().find_map(|it| name.strip_suffix(*it))?;
         let value = match (name, &args[..]) {
             (b"acos", [x]) => x.acos(),
             (b"acosh", [x]) => x.acosh(),
@@ -989,6 +1018,13 @@ impl Tu {
             (b"atan", [x]) => x.atan(),
             (b"atanh", [x]) => x.atanh(),
             (b"cbrt", [x]) => x.cbrt(),
+            (b"ceil", [x]) => x.ceil(),
+            (b"copysign", &[x, y]) => x.copysign(y),
+            (b"fabs", [x]) => x.abs(),
+            (b"floor", [x]) => x.floor(),
+            (b"round", [x]) => x.round(),
+            (b"roundeven", [x]) => x.round_ties_even(),
+            (b"trunc", [x]) => x.trunc(),
             (b"cos", [x]) => x.cos(),
             (b"cosh", [x]) => x.cosh(),
             (b"exp", [x]) => x.exp(),
@@ -1013,13 +1049,13 @@ impl Tu {
             (b"fmod", &[x, y]) => x % y,
             (b"hypot", &[x, y]) => x.hypot(y),
             (b"ldexp" | b"scalbn" | b"scalbln", &[x, y]) => {
-                let scaled =
-                    |x: f64, y: f64| x * (y / 2.0).ceil().exp2() * (y / 2.0).floor().exp2();
-                Some(scaled(x, y)).filter(|&it| scaled(it, -y) == x)?
+                let wide = |it: f64| LongDouble::from_f64(Format::QUADRUPLE, it);
+                let scaled = wide(x).scaled(y.clamp(-4000.0, 4000.0) as i32);
+                Some(scaled.to_f64()).filter(|&it| wide(it) == scaled)?
             }
             (b"pow", &[x, y]) => x.powf(y),
             (b"fma", &[x, y, z]) if mt == F64 => x.mul_add(y, z),
-            (b"fma", &[x, y, z]) => (x as f32).mul_add(y as f32, z as f32) as f64,
+            (b"fma", &[x, y, z]) => product_plus(x as f32, y as f32, z as f32) as f64,
             (b"logb", &[x]) => exponent_of(x)?,
             (b"nextafter", &[x, y]) => match (mt, x.partial_cmp(&y)?) {
                 (_, Ordering::Equal) => y,

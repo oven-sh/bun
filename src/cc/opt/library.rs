@@ -75,7 +75,7 @@ const ALL: &[&str] = &[
     "*k0x (p)v pthread_exit",
     "s feclearexcept fegetenv fegetexceptflag fegetround feholdexcept feraiseexcept fesetenv fesetexceptflag fesetround",
     "s fetestexcept feupdateenv feenableexcept fedisableexcept _controlfp _controlfp_s _control87 _statusfp _clearfp",
-    "s fegetmode fesetmode fesetexcept fetestexceptflag fegetexcept _fpreset fpsetround fpgetround",
+    "s fegetmode fesetmode fesetexcept fetestexceptflag fegetexcept _fpreset fpsetround fpgetround _set_controlfp __control87_2",
 ];
 
 /// In a shape, which has four bits for the type of the result and for that of each argument.

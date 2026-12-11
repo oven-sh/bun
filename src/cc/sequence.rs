@@ -53,7 +53,7 @@ const WITHIN_REACH_OF_CALLS: u64 = 1 << 63;
 const MEMORY: u64 = 1 << 62;
 /// What is volatile reads and writes it.
 const ORDER: u64 = 1 << 61;
-/// Whatever has an effect writes it. Calls and statements read it: they may not go on to what follows.
+/// Whatever has an effect writes it. What may not go on to what follows reads it.
 const PROGRESS: u64 = 1 << 60;
 const BITS_OF_VARIABLES: u32 = 60;
 
@@ -163,6 +163,8 @@ impl Tu {
     pub(crate) fn use_of(&self, n: u32) -> Use {
         let mut it = Use::default();
         self.add_uses(n, &mut 64, &mut it);
+        let may_be_caught = self.f.flags & FN_TRY != 0 && self.nd(n).fl & F_TRAP != 0;
+        it.reads |= may_be_caught as u64 * PROGRESS;
         it.writes |= (it.writes != 0) as u64 * PROGRESS;
         it
     }
@@ -173,10 +175,10 @@ impl Tu {
         }
         it
     }
-    fn use_between(&self, start: Moment, end: Moment) -> Use {
+    fn use_between(&self, from: Moment, to: Moment) -> Use {
         let (mut it, mut steps) = (Use::default(), 64);
-        it.changes((start.acts != end.acts) as u64 * (WITHIN_REACH_OF_CALLS | ORDER));
-        for s in self.ir.stmts.slice(start.stmts, end.stmts) {
+        it.changes((from.acts != to.acts) as u64 * (WITHIN_REACH_OF_CALLS | ORDER));
+        for s in self.ir.stmts.slice(from.stmts, to.stmts) {
             match s.op {
                 _ if steps == 0 => return Use::ALL,
                 S_EVAL | S_BRT | S_BRF => self.add_uses(s.a, &mut steps, &mut it),
@@ -184,7 +186,7 @@ impl Tu {
                 _ => return Use::ALL,
             }
         }
-        it.reads |= (start != end) as u64 * PROGRESS;
+        it.reads |= (from != to) as u64 * PROGRESS;
         it.writes |= (it.writes != 0) as u64 * PROGRESS;
         it
     }

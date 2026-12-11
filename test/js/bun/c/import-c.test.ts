@@ -23,6 +23,8 @@ const otherProcessor =
 const executable = isWindows ? "./out.exe" : "./out";
 
 async function spawn(cmd: string[], cwd: string, env = {}) {
+  // What recurses deeply has to notice, and the stack may have no limit.
+  if (isLinux) cmd = ["sh", "-c", 'ulimit -S -s 8192; exec "$@"', "sh", ...cmd];
   await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return {

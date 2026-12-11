@@ -5949,6 +5949,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         true => Requested::Types,
         false => Requested::All,
     };
+    // Only the walk of a file notes where tsgo creates a cloned type parameter, and a checker that is renewed forgets it.
+    program.order_clones_as_created(file_work.is_none() && wanted == Requested::All);
     let has_little_memory = has_little_memory();
     let new_checker = |expected: Requested, spare| {
         let mut checker = boxed_checker(spare);

@@ -27246,6 +27246,52 @@ export const r8 = un(cond ? box : wrap); export const s8: never = r8;
       expect(exitCode).toBe(1);
     });
 
+    // tsc creates the type parameter of `box.m` where it first looks at the signatures of that type: at a call of it, and
+    // where it is an argument or an initializer that is compared by its signatures. The one created first comes first.
+    test("orders generic methods of two instantiations in a union by where each is first called or compared", async () => {
+      using dir = project({
+        "a.ts": `interface Called<U> { m<T>(x: T): [T, U] }
+interface Passed<U> { m<T>(x: T): [T, U] }
+interface Assigned<U> { m<T>(x: T): [T, U] }
+interface Logged<U> { m<T>(x: T): [T, U] }
+interface Named<U> { m<T>(x: T): [T, U] }
+declare function call<A, R>(f: (x: A) => R): (x: A) => R;
+declare function on(f: (x: number) => unknown): void;
+declare function log(...values: unknown[]): void;
+declare const c: boolean;
+declare const called: { s: Called<string>; n: Called<number> };
+declare const passed: { s: Passed<string>; n: Passed<number>; b: Passed<boolean> };
+declare const assigned: { s: Assigned<string>; n: Assigned<number> };
+declare const logged: { s: Logged<string>; n: Logged<number> };
+declare const named: { s: Named<string>; n: Named<number> };
+called.n.m(1);
+export const r1: never = c ? call(called.s.m) : call(called.n.m);
+call(passed.n.m);
+on(passed.b.m);
+export const r2: never = [call(passed.s.m), call(passed.b.m), call(passed.n.m)];
+const f: (x: number) => unknown = assigned.n.m;
+export const r3: never = c ? call(assigned.s.m) : call(assigned.n.m);
+log(logged.n.m);
+export const r4: never = c ? call(logged.s.m) : call(logged.n.m);
+const g = named.n.m;
+export const r5: never = c ? call(named.s.m) : call(named.n.m);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(16,14): error TS2322: Type '(<T>(x: T) => [T, number]) | (<T>(x: T) => [T, string])' is not assignable to type 'never'.
+          Type '<T>(x: T) => [T, number]' is not assignable to type 'never'.
+        a.ts(19,14): error TS2322: Type '((<T>(x: T) => [T, number]) | (<T>(x: T) => [T, boolean]) | (<T>(x: T) => [T, string]))[]' is not assignable to type 'never'.
+        a.ts(21,14): error TS2322: Type '(<T>(x: T) => [T, number]) | (<T>(x: T) => [T, string])' is not assignable to type 'never'.
+          Type '<T>(x: T) => [T, number]' is not assignable to type 'never'.
+        a.ts(23,14): error TS2322: Type '(<T>(x: T) => [T, string]) | (<T>(x: T) => [T, number])' is not assignable to type 'never'.
+          Type '<T>(x: T) => [T, string]' is not assignable to type 'never'.
+        a.ts(25,14): error TS2322: Type '(<T>(x: T) => [T, string]) | (<T>(x: T) => [T, number])' is not assignable to type 'never'.
+          Type '<T>(x: T) => [T, string]' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("checks a class that extends a union of constructors, and reports TS2507 if the union includes null", async () => {
       using dir = project({
         "a.ts": `declare class C { p: number } declare class E { q: string }

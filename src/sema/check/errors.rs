@@ -134,6 +134,32 @@ impl Program<'_> {
         }
     }
 
+    /// Call before the first task. `orders`: every file is checked in full, in the order of `Files::rank_of_file`, by
+    /// this program alone. Then its tasks order the clones of a type parameter as tsgo creates them, see
+    /// `Checker::place_created`. Otherwise by what they are, which needs no file to be checked.
+    pub fn order_clones_as_created(&self, orders: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.orders_clones_as_created.store(orders, ordering);
+    }
+
+    /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
+    pub(super) fn note_clones_created(
+        &self,
+        clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>,
+    ) {
+        if clones.is_empty() {
+            return;
+        }
+        let mut created = self.clones_created.lock();
+        for (clone, (place, _)) in clones.drain() {
+            // Only the task that created it has a task-local one.
+            if !clone.is_local() {
+                let first = created.entry(clone).or_insert(place);
+                *first = place.min(*first);
+            }
+        }
+    }
+
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
     /// leaves one error per declaration of which every import is unused.
     fn retract_unused_imports(&self, mut unused: Vec<UnusedImport>, out: &mut Vec<Reported>) {
@@ -423,6 +449,8 @@ impl Checker<'_, '_> {
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
+        self.signatures_resolved_by_walk = 0;
+        self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
         self.aliases_of_properties.0 = FileId(u32::MAX);

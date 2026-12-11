@@ -136,6 +136,10 @@ pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
 
+/// A point in the check of a program: the rank of the file that is visited (`Files::rank_of_file`), then a number that
+/// grows with its walk. It's odd where `Checker::note_signatures_resolved` notes a type, and even between two such places.
+type PlaceInCheck = (u32, u32);
+
 /// The state of the checker at a `before_check_in_flow_loop` call.
 #[derive(Copy, Clone)]
 pub(super) struct CheckInFlowLoop {
@@ -390,6 +394,11 @@ pub struct Program<'s> {
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
+    /// Where the check of a file that is checked for good first resolved the signatures of a cloned type parameter's
+    /// function type, or first compared the clone with another one: the lowest place. See `Checker::place_created`.
+    clones_created: Guarded<FxHashMap<TypeId, PlaceInCheck>>,
+    /// See `Program::order_clones_as_created`.
+    orders_clones_as_created: std::sync::atomic::AtomicBool,
     /// The nodes that the checks of later files than theirs have deferred, with the number of the first commit that did. See
     /// `Checker::nodes_of_later_visits_found_earlier`.
     nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, FxHashMap<ExprId, u32>>>,
@@ -855,6 +864,8 @@ impl<'s> Program<'s> {
             errors_met_by_earlier_files: Default::default(),
             declarations_left: Default::default(),
             unions_awaited: Default::default(),
+            clones_created: Default::default(),
+            orders_clones_as_created: Default::default(),
             auto_array_type,
             package_names_of_linked_files: Default::default(),
             exporting_modules: Default::default(),
@@ -979,6 +990,7 @@ impl<'s> Program<'s> {
         *self.errors_met_by_earlier_files.get_mut() = FxHashMap::default();
         self.declarations_left.get_mut().clear();
         *self.unions_awaited.get_mut() = FxHashMap::default();
+        *self.clones_created.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
         *self.circular_constraint_origins_of_transforms.get_mut() = Vec::new();
         *self.late_bound_tables.get_mut() = Vec::new();
@@ -1437,6 +1449,9 @@ impl<'s> Program<'s> {
             nodes_deferred_in_earlier_files: Default::default(),
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
+            clones_created: Default::default(),
+            signatures_resolved_by_walk: 0,
+            function_types_resolved_by_walk: Default::default(),
             unions_with_lost_members: 0,
             work_at_last_error: 0,
             alias_targets_reported: Default::default(),
@@ -2747,6 +2762,13 @@ pub struct Checker<'p, 's> {
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.
     unions_awaited: FxHashMap<TypeId, u32>,
+    /// What the task adds to `Program::clones_created` with the commit that follows a file. True for a place that
+    /// `place_created` has returned, which never changes after that.
+    clones_created: std::cell::RefCell<FxHashMap<TypeId, (PlaceInCheck, bool)>>,
+    /// The number of types that `note_signatures_resolved` has noted in the walk of the visited file.
+    signatures_resolved_by_walk: u32,
+    /// The function types among them.
+    function_types_resolved_by_walk: crate::util::FxHashSet<TypeId>,
     /// The number of unions with a member that can't be awaited that were awaited.
     unions_with_lost_members: u32,
     /// `work` at the last error since the last commit. `files_with_errors` has the files of the frames in progress then.

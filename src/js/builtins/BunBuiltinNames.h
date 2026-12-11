@@ -41,6 +41,7 @@ using namespace JSC;
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
+    macro(asyncContextOfThisThread) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \

@@ -235,6 +235,14 @@ export default b.declarations(
       mutability: "AlwaysLocked",
       createdOnFirstRead: { capability: "none", uses: { this: [b.returnedFrom(asyncContextCell)] } },
     }),
+    // What the compiler makes of `$asyncContext` with threads. Which thread runs the code is external state: an `await` can change it.
+    asyncContextOfThisThread: {
+      returns: b.object,
+      capability: "none",
+      uses: { this: [b.returnedFrom(asyncContextCell)] },
+      reads: ["ExternalState"],
+      implementation: b.hostCall,
+    },
     createCommonJSModule: createsModuleObject,
     // Its code says what it does.
     createFIFO: b.otherwiseBy(b.compiled("builtins/Fifo", "createFIFO")),
@@ -328,4 +336,5 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   }),
+  b.extend("%PrivateGlobals%.asyncContextOfThisThread", { marks: ["NeedsThreads", "MayBeAbsent"] }),
 );

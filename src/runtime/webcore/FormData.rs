@@ -356,10 +356,6 @@ pub(crate) fn for_each_multipart_entry<C>(
                                     field_value = &field_value[..i];
                                     break;
                                 }
-                                b'\\' => {
-                                    i += (field_value.len() > i + 1 && field_value[i + 1] == b'"')
-                                        as usize;
-                                }
                                 // the spec requires a end quote, but some browsers don't send it
                                 _ => {}
                             }

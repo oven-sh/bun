@@ -459,6 +459,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   valgrind: "boolean",
   fuzzilli: "boolean",
   fuzzilliCompilerOnly: "boolean",
+  localCollection: "boolean",
   hardened: "boolean",
   requireMdwe: "boolean",
   lockEnvironment: "boolean",

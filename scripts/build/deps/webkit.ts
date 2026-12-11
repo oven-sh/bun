@@ -383,6 +383,7 @@ const rows: Row[] = [
   // WebKitFeatures.cmake exposes it where it is off, which is everywhere but Apple. PlatformEnable.h turns it on for macOS.
   ["ENABLE_LIB_JSC_TOOLS", c => (c.darwin ? undefined : 0)],
   ["ENABLE_LLVM_PROFILE_GENERATION", 0],
+  ["ENABLE_LOCAL_COLLECTION", c => on(c.localCollection)],
   ["ENABLE_MAC_GESTURE_EVENTS", 0],
   ["ENABLE_MALLOC_HEAP_BREAKDOWN", 0],
   ["ENABLE_MATHML", 1],

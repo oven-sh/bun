@@ -393,7 +393,7 @@ await Promise.all(
       const command = options.interpret ? [process.execPath, "--useJSThreads", "main.mjs"] : [join(cwd, "main.exe")];
       const result = build.exitCode ? build : await run(cwd, 10_000, ...command);
       const failure =
-        /(sharing check failed|internal compiler error|PUBLICATION: (edge|root|weak|hint|use|late)[:,]).*/.exec(
+        /(sharing check failed|internal compiler error|Publication can only be tracked|PUBLICATION: (edge|root|weak|hint|use|late)[:,]).*/.exec(
           result.stderr,
         )?.[0] ??
         (result.hasCrashed && "crashed");

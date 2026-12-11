@@ -164,6 +164,8 @@ export interface Config {
   fuzzilli: boolean;
   /** With `fuzzilli`: only the ahead-of-time compiler reports coverage (scripts/build/fuzzilli-compiler-coverage.txt). */
   fuzzilliCompilerOnly: boolean;
+  /** ENABLE_LOCAL_COLLECTION, a prototype in which each `Thread` collects its own garbage. Defaults to `assertions`. */
+  localCollection: boolean;
   /**
    * Compile everything with `hardeningFlags` (flags.ts), JSC included: selects the `-hardened` WebKit prebuilt.
    * The link makes a position-independent executable with full RELRO, eager binding and code in pages of its own.
@@ -469,6 +471,7 @@ export interface PartialConfig {
   valgrind?: boolean;
   fuzzilli?: boolean;
   fuzzilliCompilerOnly?: boolean;
+  localCollection?: boolean;
   hardened?: boolean;
   requireMdwe?: boolean;
   lockEnvironment?: boolean;
@@ -1232,6 +1235,11 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     "hardened=true requires a Linux x64 glibc release build without asan, assertions or fuzzilli, or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
+  const localCollection = partial.localCollection ?? assertions;
+  assert(
+    localCollection === assertions || webkit === "local",
+    "localCollection can only differ from assertions with webkit=local",
+  );
   assert(
     (partial.webAssembly ?? true) || webkit === "local" || (hardened && lto),
     "webAssembly=false requires hardened=true and lto=true, or webkit=local",
@@ -1536,6 +1544,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     debugInfo,
     linkerMap: partial.linkerMap ?? true,
     fuzzilliCompilerOnly: partial.fuzzilliCompilerOnly ?? false,
+    localCollection,
     ci,
     buildkite,
     webkit,
@@ -1905,6 +1914,7 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.debugInfo !== defaultDebugInfo(cfg)) features.push(`debug-info:${cfg.debugInfo}`);
   if (!cfg.linkerMap) features.push("linker-map:off");
   if (cfg.valgrind) features.push("valgrind");
+  if (cfg.localCollection !== cfg.assertions) features.push(`local-collection:${cfg.localCollection ? "on" : "off"}`);
   if (cfg.fuzzilli) features.push(cfg.fuzzilliCompilerOnly ? "fuzzilli:compiler-only" : "fuzzilli");
   if (cfg.hardened) features.push("hardened");
   if (cfg.requireMdwe !== cfg.hardened) features.push("require-mdwe:off");

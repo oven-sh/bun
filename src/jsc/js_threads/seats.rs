@@ -25,7 +25,7 @@ use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::webcore::DomContext;
 
 unsafe extern "C" {
-    safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: i32, seconds: f64) -> bool;
+    safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: isize, seconds: f64) -> bool;
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
@@ -100,18 +100,39 @@ struct Poller {
     /// Of clients and for IPC. The VM's first loop has those of `RareData`.
     groups: Option<(SocketGroups, SocketGroup)>,
     /// One can be registered again at any time.
+    #[cfg(not(windows))]
     had_file_poll: Cell<bool>,
 }
 
 impl Poller {
-    fn is_in_use(&self) -> bool {
+    #[cfg(not(windows))]
+    fn has_idle_polls(&self) -> bool {
         self.had_file_poll
             .update(|had| had | bun_core::js_threads::DID_MAKE_FILE_POLL.take());
-        // A reference counts as both.
-        self.loop_.poll_count() != self.loop_.active_count().cast_signed()
-            || !self.loop_.internal_loop_data.head().is_null()
-            || self.had_file_poll.get()
+        self.had_file_poll.get()
     }
+
+    /// A handle stays with the port that it has been bound to.
+    #[cfg(windows)]
+    fn has_idle_polls(&self) -> bool {
+        self.loop_.port().is_in_use()
+    }
+
+    fn is_in_use(&self) -> bool {
+        // A reference counts as both.
+        self.has_idle_polls()
+            || self.loop_.poll_count() != self.loop_.active_count().cast_signed()
+            || !self.loop_.internal_loop_data.head().is_null()
+    }
+}
+
+/// Changes when something is tied to the loop that does not count among its polls yet.
+#[inline]
+pub(super) fn count_idle_polls() -> usize {
+    #[cfg(windows)]
+    return seats().poller.get().loop_.port().user_count();
+    #[cfg(not(windows))]
+    return usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get());
 }
 
 #[derive(Default)]
@@ -135,6 +156,7 @@ struct Seats {
     pollers: RefCell<Vec<&'static Poller>>,
     free_pollers: RefCell<Vec<&'static Poller>>,
     poller: Cell<&'static Poller>,
+    #[cfg(not(windows))]
     suspended_dispatches: Cell<u32>,
 }
 
@@ -167,6 +189,7 @@ impl Seats {
         let poller = Box::leak(Box::new(Poller {
             loop_,
             groups: Some((SocketGroups::new(), SocketGroup::default())),
+            #[cfg(not(windows))]
             had_file_poll: Cell::new(false),
         }));
         self.pollers.borrow_mut().push(poller);
@@ -178,6 +201,7 @@ impl Seats {
         vm.event_loop().apply_concurrent_ref_delta();
         poller.loop_.unref_count(vm.take_pending_unref());
         if self.polls() {
+            #[cfg(not(windows))]
             (self.suspended_dispatches).update(|n| n + u32::from(poller.loop_.is_dispatching()));
         } else {
             from.refs.set(poller.loop_.active.take());
@@ -196,6 +220,7 @@ impl Seats {
 
         let poller = match to.poller.get() {
             Some(own) => {
+                #[cfg(not(windows))]
                 (self.suspended_dispatches).update(|n| n - u32::from(own.loop_.is_dispatching()));
                 own
             }
@@ -222,6 +247,7 @@ pub(super) fn create(vm: &VirtualMachine) {
     let poller = &*Box::leak(Box::new(Poller {
         loop_: Loop::get(),
         groups: None,
+        #[cfg(not(windows))]
         had_file_poll: Cell::new(false),
     }));
     vm.inbox.set(Some(&seat.inbox));
@@ -232,6 +258,7 @@ pub(super) fn create(vm: &VirtualMachine) {
         pollers: RefCell::new(vec![poller]),
         free_pollers: RefCell::default(),
         poller: Cell::new(poller),
+        #[cfg(not(windows))]
         suspended_dispatches: Cell::new(0),
     }))));
 }
@@ -383,6 +410,16 @@ pub fn visit(id: SeatId, f: &mut dyn FnMut()) {
     seat.inbox.add_keep_alive(0);
 }
 
+/// Calls `f` with each other seat that has a uSockets loop in the VM.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn visit_others_that_poll(f: &mut dyn FnMut()) {
+    for seat in (0..).map_while(|index| seat_with(SeatId::from_index(index))) {
+        if seat.id != SeatId::current() && seat.poller.get().is_some() {
+            visit(seat.id, f);
+        }
+    }
+}
+
 pub fn is_claimed(id: SeatId) -> bool {
     seat_with(id).is_some_and(|seat| seat.is_claimed.get())
 }
@@ -416,15 +453,55 @@ pub(crate) fn socket_groups() -> Option<&'static (SocketGroups, SocketGroup)> {
 }
 
 /// Another Thread is in the middle of a list of ready polls, which may have any that has been closed.
+#[cfg(not(windows))]
 pub(crate) fn is_dispatch_suspended() -> bool {
     (SEATS.get()).is_some_and(|seats| seats.suspended_dispatches.get() > 0)
 }
 
-fn wait(vm: &VirtualMachine, descriptor: i32, timeout: Option<&Timespec>) -> bool {
+fn wait(vm: &VirtualMachine, descriptor: isize, timeout: Option<&Timespec>) -> bool {
     let seconds = timeout.map_or(f64::INFINITY, |it| it.sec as f64 + it.nsec as f64 / 1e9);
     with_thread_set_aside(vm, || {
         Bun__JSThreads__waitForEvents(vm.jsc_vm(), descriptor, seconds)
     })
+}
+
+#[cfg(not(windows))]
+fn wait_for_loop(vm: &VirtualMachine, loop_: &Loop, timeout: Option<&Timespec>) -> bool {
+    wait(vm, loop_.fd() as isize, timeout)
+}
+
+#[cfg(windows)]
+fn wait_for_loop(vm: &VirtualMachine, loop_: &Loop, timeout: Option<&Timespec>) -> bool {
+    let until_due = loop_.port().next_due_ns().map(|due_ns| {
+        let now = Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+        Timespec::EPOCH.add_ms(due_ns.saturating_sub(now.ns()).div_ceil(1_000_000) as i64)
+    });
+    let timeout = timeout
+        .into_iter()
+        .chain(&until_due)
+        .min_by_key(|it| it.ns());
+    wait(
+        vm,
+        ptr::from_ref(loop_).expose_provenance().cast_signed(),
+        timeout,
+    )
+}
+
+/// # Safety
+/// The mailbox stays alive until `Bun__JSThreads__stopWatchingLoop`.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__tryWatchLoop(loop_: &Loop, mailbox: NonNull<c_void>) -> bool {
+    let address = mailbox.expose_provenance();
+    // SAFETY: fn contract. Any thread may ring it.
+    let ring = move || unsafe { Bun__JSThreads__ring(NonNull::with_exposed_provenance(address)) };
+    loop_.port().try_watch(ring)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__stopWatchingLoop(loop_: &Loop) {
+    loop_.port().stop_watching();
 }
 
 /// Or a timer of the engine would wake every Thread of the VM.
@@ -471,15 +548,16 @@ extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Time
     if ptr::eq(loop_, &raw const **seats.poller.get().loop_) {
         super::runner::will_use_event_loop();
         seats.claim_poller();
+        #[cfg(not(windows))]
         if !loop_.try_open() {
             let_others_run(vm);
             return true;
         }
-        return has_news() || wait(vm, loop_.fd(), timeout);
+        return has_news() || wait_for_loop(vm, loop_, timeout);
     }
     let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;
     let own = of_spawn_sync.take();
-    let did_wait = wait(vm, loop_.fd(), timeout);
+    let did_wait = wait_for_loop(vm, loop_, timeout);
     of_spawn_sync.set(own);
     did_wait
 }

@@ -107,6 +107,10 @@ extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
 extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*);
 extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
+#if OS(WINDOWS)
+extern "C" bool Bun__JSThreads__tryWatchLoop(void* loop, JSC::ThreadMailbox*);
+extern "C" void Bun__JSThreads__stopWatchingLoop(void* loop);
+#endif
 extern "C" uint32_t Bun__JSThreads__newContextIdentifier();
 extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
 extern "C" WTF::StackBounds* Bun__StackCheck__bounds();
@@ -247,6 +251,11 @@ class ThreadHost final : public ThreadScheduler::Client {
     void* claimEventLoop(VM&, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox); }
     void switchToEventLoop(VM&, void* seat) final { Bun__JSThreads__switchToEventLoop(seat); }
 
+#if OS(WINDOWS)
+    bool tryWatch(intptr_t loop, ThreadMailbox& mailbox) final { return Bun__JSThreads__tryWatchLoop(std::bit_cast<void*>(loop), &mailbox); }
+    void stopWatching(intptr_t loop) final { Bun__JSThreads__stopWatchingLoop(std::bit_cast<void*>(loop)); }
+#endif
+
     static void destroyOtherContexts(JSGlobalObject* globalObject)
     {
         for (auto& context : std::exchange(stateOfThisThread->otherContexts, {})) {
@@ -364,7 +373,7 @@ extern "C" void Bun__JSThreads__switchContext(VM* vm, uint32_t from, uint32_t to
         state.context = WebCore::ScriptExecutionContext::createForRealm(WebCore::clientData(*vm)->defaultGlobalObject, Bun__JSThreads__newContextIdentifier());
 }
 
-extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, int descriptor, double seconds)
+extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, double seconds)
 {
     return ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
 }

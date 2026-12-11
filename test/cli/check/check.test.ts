@@ -25239,6 +25239,168 @@ export const p3: 0 = q[s];
       expect(exitCode).toBe(1);
     });
 
+    // `resolveUnionTypeMembers` has no guard. A read of the union inside it resolves the union again, from what its
+    // members have by then: `P` has no index signature yet. The resolution around it sets the members when it ends.
+    // In `interface_first.ts` the check of `P` resolves `P` first, and the union only once, inside that.
+    test("a union that is read while its members are resolved is resolved again", async () => {
+      using dir = project({
+        "access_first.ts": `declare const u: A | P, s: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+interface P { [k: string]: typeof x }
+const x = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+        "interface_first.ts": `declare const u: A | P, s: string;
+interface A { a: number; [k: string]: number }
+interface P { [k: string]: typeof x }
+export const first = u[s];
+const x = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+        "type_literal.ts": `declare const u: A | L, s: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+type L = { [k: string]: typeof x };
+const x = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+        "argument.ts": `declare function id<T>(value: T): T;
+declare const u: A | P, s: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+interface P { [k: string]: typeof x }
+const x = id(u[s]);
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+        "two_accesses.ts": `declare const u: A | P, s: string, t: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+interface P { [k: string]: typeof x }
+const x = [u[s], u[t]];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+        "two_interfaces.ts": `declare const u: A | P | Q, s: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+interface P { [k: string]: typeof x }
+interface Q { [k: string]: typeof y }
+const x = u[s];
+const y = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+export const p4: never = y;
+`,
+        "call.ts": `declare const u: A | P;
+export const first = u();
+interface A { a: number; (): number; [k: string]: number }
+interface P { (): string; [k: string]: typeof x }
+const x = u();
+export const p1: never = first;
+export const p2: never = u["k"];
+export const p3: never = x;
+`,
+        "base_type.ts": `declare const u: A | P, s: string;
+export const first = u[s];
+interface A { a: number; [k: string]: number }
+interface B<T> { b: T }
+interface P extends B<typeof w> { [k: string]: typeof x }
+const x = u[s];
+const w = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+export const p4: never = w;
+`,
+        "classes.ts": `declare const u: A<string> | P<string>, s: string;
+export const first = u[s];
+class A<T> { a!: T; [k: string]: T | number }
+class P<T> { [k: string]: typeof x | T }
+const x = u[s];
+export const p1: never = first;
+export const p2: never = u[s];
+export const p3: never = x;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "access_first.ts(5,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        access_first.ts(6,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        access_first.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        access_first.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        argument.ts(6,14): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        argument.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        argument.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        argument.ts(9,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        base_type.ts(5,11): error TS2310: Type 'P' recursively references itself as a base type.
+        base_type.ts(6,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        base_type.ts(7,7): error TS7022: 'w' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        base_type.ts(7,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        base_type.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        base_type.ts(9,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        base_type.ts(10,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        base_type.ts(11,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        call.ts(6,14): error TS2322: Type 'string | number' is not assignable to type 'never'.
+          Type 'string' is not assignable to type 'never'.
+        call.ts(7,14): error TS2322: Type 'string | number' is not assignable to type 'never'.
+          Type 'string' is not assignable to type 'never'.
+        call.ts(8,14): error TS2322: Type 'string | number' is not assignable to type 'never'.
+          Type 'string' is not assignable to type 'never'.
+        classes.ts(5,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A<string> | P<string>'.
+          No index signature with a parameter of type 'string' was found on type 'A<string> | P<string>'.
+        classes.ts(6,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        classes.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        classes.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        interface_first.ts(4,22): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        interface_first.ts(5,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        interface_first.ts(6,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        interface_first.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        interface_first.ts(7,26): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        interface_first.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        two_accesses.ts(5,12): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        two_accesses.ts(5,18): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P'.
+          No index signature with a parameter of type 'string' was found on type 'A | P'.
+        two_accesses.ts(6,14): error TS2322: Type 'number | any[]' is not assignable to type 'never'.
+          Type 'number' is not assignable to type 'never'.
+        two_accesses.ts(7,14): error TS2322: Type 'number | any[]' is not assignable to type 'never'.
+          Type 'number' is not assignable to type 'never'.
+        two_accesses.ts(8,14): error TS2322: Type 'any[]' is not assignable to type 'never'.
+        two_interfaces.ts(6,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P | Q'.
+          No index signature with a parameter of type 'string' was found on type 'A | P | Q'.
+        two_interfaces.ts(7,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | P | Q'.
+          No index signature with a parameter of type 'string' was found on type 'A | P | Q'.
+        two_interfaces.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        two_interfaces.ts(9,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        two_interfaces.ts(10,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        two_interfaces.ts(11,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        type_literal.ts(5,11): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type 'A | L'.
+          No index signature with a parameter of type 'string' was found on type 'A | L'.
+        type_literal.ts(6,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        type_literal.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.
+        type_literal.ts(8,14): error TS2322: Type 'any' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("relates a mapped type over a type parameter that extends an array or a tuple to an intersection", async () => {
       using dir = project({
         "a.ts": `type Writable<T> = { -readonly [P in keyof T]: T[P] };

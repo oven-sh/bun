@@ -1240,6 +1240,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call this only when no value returned by `members` is live.
     pub(super) fn release_provisional_shapes(&mut self) {
         debug_assert!(self.stack.is_empty());
+        debug_assert!(self.union_members_set_in_the_meantime.is_empty());
         self.provisional_shapes.clear();
     }
 
@@ -1320,10 +1321,8 @@ impl<'p, 's> Checker<'p, 's> {
         // base types found so far.
         // Nor for a mapped type. `resolveMappedTypeMembers` starts with empty members, "such that recursive references
         // see an empty object type". Whatever was computed from them stays as it is.
-        // Nor for a union. `resolveUnionTypeMembers` has no guard either, and resolves the signatures and the index
-        // signatures again from what the members of the union have at that point.
         // Nor when the early-bound members are in place.
-        if (self.are_base_types_in_progress(key) || self.is_mapped_type(key) || self.is_union(key))
+        if (self.are_base_types_in_progress(key) || self.is_mapped_type(key))
             && self.stack[self.resolution_start..].contains(&Query::Shape(key))
             || binding == MemberBinding::Late && self.is_late_binding(key)
         {
@@ -10139,15 +10138,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !matches!(self.data(ty), TypeData::Union(_)) {
             return self.structured_members(ty);
         }
-        // A request while the union is being resolved resolves it again, with the index signatures
-        // its constituents have at that point.
-        Some(self.resolve_union_type_members(ty, |c| {
-            let parts = c.parts(ty);
-            Shape {
-                index: vec_from_iter_in(c.union_index_infos(parts), c.arena),
-                ..Shape::new_in(c.arena)
-            }
-        }))
+        Some(self.resolve_union_type_members(ty))
     }
 
     /// `getApplicableIndexInfoForName`
@@ -10289,33 +10280,63 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `resolveUnionTypeMembers`: the call signatures, the construct signatures and the index
     /// signatures of the union `ty` are resolved together, by the first request for any of them.
-    /// For `meanwhile`, see `shape_memo_or`.
-    fn resolve_union_type_members(
-        &mut self,
-        ty: TypeId,
-        meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
-    ) -> Members<'p> {
-        let built = self.shape_memo_or(
-            ty,
-            |c| {
-                if let Some(grown) = c.members_of_grown_union(ty) {
-                    return grown;
-                }
-                // `t.Types()` are in the order of `CompareTypes`.
-                let parts = c.parts(ty);
-                Shape {
-                    call: vec_from_iter_in(c.signatures_of_union(parts, false), c.arena),
-                    construct: vec_from_iter_in(c.signatures_of_union(parts, true), c.arena),
-                    index: vec_from_iter_in(c.union_index_infos(parts), c.arena),
-                    ..Shape::new_in(c.arena)
-                }
-            },
-            meanwhile,
-        );
+    fn resolve_union_type_members(&mut self, ty: TypeId) -> Members<'p> {
+        if let Some(members) = self.resolved_union_type_members(ty) {
+            return members;
+        }
+        let resolved = match self.union_type_members_in_the_meantime(ty) {
+            Some(resolved) => resolved,
+            None => {
+                let built = self.shape_memo(ty, |c| {
+                    let shape = c.union_type_members(ty);
+                    // `setStructuredTypeMembers` replaces what a request in the meantime has set.
+                    c.union_members_set_in_the_meantime.retain(|it| it.0 != ty);
+                    shape
+                });
+                built.resolved
+            }
+        };
         Members {
-            resolved: built.resolved,
+            resolved,
             mapper: MapperId::IDENTITY,
         }
+    }
+
+    /// What `resolveUnionTypeMembers` sets for the union `ty`.
+    fn union_type_members(&mut self, ty: TypeId) -> Shape<'s> {
+        if let Some(grown) = self.members_of_grown_union(ty) {
+            return grown;
+        }
+        // `t.Types()` are in the order of `CompareTypes`.
+        let parts = self.parts(ty);
+        Shape {
+            call: vec_from_iter_in(self.signatures_of_union(parts, false), self.arena),
+            construct: vec_from_iter_in(self.signatures_of_union(parts, true), self.arena),
+            index: vec_from_iter_in(self.union_index_infos(parts), self.arena),
+            ..Shape::new_in(self.arena)
+        }
+    }
+
+    /// `resolveUnionTypeMembers` has no guard and calls `setStructuredTypeMembers` at the end. A request for the members
+    /// of `ty` in the meantime resolves them again, from what its constituents have by then, and the next request finds
+    /// what that one has set. `None` if no call is in progress.
+    fn union_type_members_in_the_meantime(&mut self, ty: TypeId) -> Option<&'p Resolved<'p>> {
+        let mut set = self.union_members_set_in_the_meantime.iter();
+        let set = set.find(|it| it.0 == ty).map(|it| it.1);
+        if set.is_none() && !self.is_in_flight(Query::Shape(ty)) {
+            return None;
+        }
+        self.note_members_in_place_of(ty);
+        if set.is_some() {
+            return set;
+        }
+        let shape = self.union_type_members(ty);
+        let resolved = self.provisional_shape(shape).resolved;
+        // It replaces what a request inside this one has set.
+        self.union_members_set_in_the_meantime
+            .retain(|it| it.0 != ty);
+        self.union_members_set_in_the_meantime.push((ty, resolved));
+        Some(resolved)
     }
 
     /// What `resolveUnionTypeMembers` sets for a union that has grown by a member (`Growth`), made of what it has set for
@@ -10419,7 +10440,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveUnionTypeMembers`: cached per union. Combining the signatures of many members is
         // quadratic in them.
         if !is_own_apparent_type && self.is_union(ty) {
-            let members = self.resolve_union_type_members(ty, |c| Shape::new_in(c.arena));
+            let members = self.resolve_union_type_members(ty);
             let shape = members.shape();
             return match construct {
                 true => (&shape.construct[..], MapperId::IDENTITY),

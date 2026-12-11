@@ -213,6 +213,9 @@ describe("Bun.Image", () => {
     expect(await outcome(new Bun.Image(path))).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
     expect(await outcome(file.image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
     expect(await outcome(file.slice(0, cornersPng.length).image())).toBe("png");
+    // Only the slice counts for a body too.
+    expect(() => new Response(file.slice(1, 1 + cornersPng.length).image())).toThrow("Image: unrecognised format");
+    expect(() => new Response(file.image())).toThrow("Image: input exceeds maxPixels limit");
     const fd = openSync(path, "r");
     try {
       expect(await outcome(Bun.file(fd).image())).toBe("ERR_IMAGE_TOO_MANY_PIXELS");
@@ -223,6 +226,85 @@ describe("Bun.Image", () => {
     truncateSync(path, cornersPng.length);
     expect(await outcome(file.image())).toBe("png");
     expect(file.size).toBe(cornersPng.length);
+  });
+
+  describe.concurrent("Bun.file() input", () => {
+    const shape = async (bytes: Uint8Array) => {
+      const { format, width, height } = await new Bun.Image(bytes).metadata();
+      return `${format} ${width}x${height}`;
+    };
+
+    test("each terminal does what had been asked for when it was called", async () => {
+      using dir = tempDir("image-file-snapshot", { "src.png": gradientPng });
+      const img = Bun.file(join(String(dir), "src.png"))
+        .image()
+        .png();
+      const small = img.resize(2, 3).bytes();
+      const jpeg = img.resize(5, 6).jpeg().bytes();
+      const placeholder = img.placeholder();
+      const written = img
+        .resize(7, 8)
+        .rotate(90)
+        .write(join(String(dir), "out.jpg"));
+      img.resize(1, 1).webp();
+      await Promise.all([small, jpeg, placeholder, written]);
+      expect([await shape(await small), await shape(await jpeg)]).toEqual(["png 2x3", "jpeg 5x6"]);
+      expect(await shape(await Bun.file(join(String(dir), "out.jpg")).bytes())).toBe("jpeg 7x8");
+      expect(await shape(await img.bytes())).toBe("webp 1x1");
+    });
+
+    test("a slice as a body is that slice", async () => {
+      const pictures = [gradientPng, cmykJpeg, cornersPng];
+      const [a, b] = pictures.map(it => it.length);
+      using dir = tempDir("image-file-slice", { "three.bin": Buffer.concat(pictures) });
+      const file = Bun.file(join(String(dir), "three.bin"));
+      const body = async (slice: Blob) => shape(await new Response(slice.image()).bytes());
+      expect(await body(file)).toBe("png 16x16");
+      expect(await body(file.slice(a))).toBe("jpeg 64x64");
+      expect(await body(file.slice(a, a + b))).toBe("jpeg 64x64");
+      expect(await body(file.slice(a + b))).toBe("png 4x3");
+      expect(() => new Response(file.slice(a + b + 10_000).image())).toThrow("Image: unrecognised format");
+      // It ends where the slice does.
+      expect(() => new Response(file.slice(a + b, a + b + 30).image())).toThrow("Image: decode failed");
+
+      // The body is not the last that the image is used for.
+      const img = file.slice(a + b).image();
+      const pending = img.metadata();
+      new Response(img);
+      const metadata = { width: 4, height: 3, format: "png" };
+      expect([await pending, await img.metadata()]).toEqual([metadata, metadata]);
+      expect(await shape(await img.webp().bytes())).toBe("webp 4x3");
+    });
+  });
+
+  test("the error of a body has the code that the one of a terminal has", async () => {
+    const codeOf = (error: any) => error.code;
+    for (const [image, code] of [
+      [() => new Bun.Image(Buffer.from("not an image")), "ERR_IMAGE_UNKNOWN_FORMAT"],
+      [() => new Bun.Image(cornersPng.subarray(0, 40)), "ERR_IMAGE_DECODE_FAILED"],
+      [() => new Bun.Image(cornersPng, { maxPixels: 1 }), "ERR_IMAGE_TOO_MANY_PIXELS"],
+    ] as const) {
+      let thrown;
+      try {
+        new Response(image());
+      } catch (error) {
+        thrown = codeOf(error);
+      }
+      expect(thrown).toBe(code);
+      expect(await image().bytes().catch(codeOf)).toBe(code);
+    }
+  });
+
+  test("an empty buffer is not a detached one", async () => {
+    for (const empty of [
+      new Uint8Array(0),
+      new ArrayBuffer(0),
+      Buffer.alloc(0),
+      new Uint8Array(new ArrayBuffer(8), 8),
+    ]) {
+      await expect(new Bun.Image(empty).bytes()).rejects.toThrow(/unrecognised format/);
+      expect(() => new Response(new Bun.Image(empty))).toThrow(/unrecognised format/);
+    }
   });
 
   // Store-backed Blob sources are read at terminal time through the Blob's

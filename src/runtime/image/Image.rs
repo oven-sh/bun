@@ -14,7 +14,7 @@ use core::mem;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
-use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult};
+use crate::webcore::blob::{MAX_SIZE, ReadBytesHandler, ReadBytesResult};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::ZBox;
 use bun_core::base64;
@@ -106,6 +106,8 @@ pub(crate) enum Source {
     Owned(Vec<u8>),
     /// Owned, NUL-terminated. Read on the worker thread.
     Path(ZBox),
+    /// The same for a `Bun.file(path).slice()` that has been a body.
+    PathSlice(ZBox, FileSlice),
     /// `Bun.file()`, `Bun.s3()`, an fd-backed Blob — anything whose bytes
     /// don't exist until read. We hold a Strong on the JS Blob and, at
     /// terminal time, just call its own `.bytes()` (whatever that means for
@@ -129,6 +131,31 @@ unsafe extern "C" {
         out_ptr: &mut *const u8,
         out_len: &mut usize,
     ) -> i32;
+}
+
+/// Which bytes of a file an image is in.
+#[derive(Clone, Copy)]
+pub(crate) struct FileSlice {
+    offset: u64,
+    size: u64,
+}
+
+impl FileSlice {
+    fn len(self, file_size: u64) -> u64 {
+        file_size.saturating_sub(self.offset).min(self.size)
+    }
+
+    fn read(self, file: &sys::File, file_size: u64) -> sys::Result<Vec<u8>> {
+        let len = usize::try_from(self.len(file_size)).expect("int cast");
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| sys::Error::oom())?;
+        bytes.resize(len, 0);
+        let read = file.pread_all(&mut bytes, self.offset)?;
+        bytes.truncate(read);
+        Ok(bytes)
+    }
 }
 
 #[repr(u8)]
@@ -294,7 +321,7 @@ impl Image {
         match self.source.get() {
             Source::JsBuffer | Source::Blob(_) => 0,
             Source::Owned(b) => b.len(),
-            Source::Path(p) => p.len(),
+            Source::Path(p) | Source::PathSlice(p, _) => p.len(),
         }
     }
 }
@@ -655,6 +682,14 @@ fn reject_error(global: &JSGlobalObject, e: codecs::Error) -> JSValue {
     error_with_code(global, error_code(e), error_message(e))
 }
 
+fn detached_error(global: &JSGlobalObject) -> JSValue {
+    error_with_code(
+        global,
+        zstr!("ERR_INVALID_STATE"),
+        zstr!("Image: source ArrayBuffer was detached"),
+    )
+}
+
 fn error_with_code(global: &JSGlobalObject, code: &'static ZStr, msg: &'static ZStr) -> JSValue {
     let err = EncodedSlice::utf8(msg.as_bytes()).to_error_instance(global);
     let code_js = bun_core::String::static_(code.as_bytes())
@@ -708,7 +743,7 @@ impl Image {
                     // tryCreate(span()) + allocate a butterfly.
                     1 => {
                         if len == 0 {
-                            Err(PinError::Detached)
+                            Ok((Input::default(), Pin::NONE))
                         } else {
                             // SAFETY: classifier guarantees `ptr[0..len]` is
                             // valid for the duration of this call (JS thread).
@@ -729,7 +764,7 @@ impl Image {
                             if kind == 2 {
                                 v.unpin_array_buffer();
                             }
-                            Err(PinError::Detached)
+                            Ok((Input::default(), Pin::NONE))
                         } else {
                             // SAFETY: pinned until the returned `Pin` drops (with the job's
                             // Js side, or the sync caller's scope).
@@ -758,6 +793,14 @@ impl Image {
             Source::Path(p) => Ok((
                 Input {
                     path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
+                    ..Default::default()
+                },
+                Pin::NONE,
+            )),
+            Source::PathSlice(p, slice) => Ok((
+                Input {
+                    path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
+                    slice: Some(*slice),
                     ..Default::default()
                 },
                 Pin::NONE,
@@ -893,7 +936,7 @@ impl Image {
                 view.as_ref().map(ArrayBuffer::byte_slice)
             }
             Source::Owned(b) => Some(b.as_slice()),
-            Source::Path(_) | Source::Blob(_) => None,
+            Source::Path(_) | Source::PathSlice(..) | Source::Blob(_) => None,
         };
         if let Some(buf) = bytes {
             match codecs::probe(buf, self.max_pixels) {
@@ -1088,15 +1131,17 @@ impl Image {
         deliver: Deliver,
     ) -> JsResult<JSValue> {
         let pending = PendingTask::new(self, this_value, cx.global());
+        let pipeline = self.pipeline.get();
         if matches!(self.source.get(), Source::Blob(_)) {
-            return BlobReadChain::start(self, cx, pending, kind, deliver);
+            return BlobReadChain::start(self, cx, pending, pipeline, kind, deliver);
         }
-        Self::schedule_pipeline(cx, pending, kind, deliver)
+        Self::schedule_pipeline(cx, pending, pipeline, kind, deliver)
     }
 
     fn schedule_pipeline(
         cx: &bun_jsc::JsThread<'_>,
         pending: PendingTask,
+        pipeline: Pipeline,
         kind: Kind,
         deliver: Deliver,
     ) -> JsResult<JSValue> {
@@ -1105,19 +1150,14 @@ impl Image {
             Ok(i) => i,
             Err(PinError::Detached) => {
                 drop(deliver);
-                return Ok(JSPromise::rejected_promise(
-                    cx.global(),
-                    error_with_code(
-                        cx.global(),
-                        zstr!("ERR_INVALID_STATE"),
-                        zstr!("Image: source ArrayBuffer was detached"),
-                    ),
-                )
-                .as_value(cx.global()));
+                return Ok(
+                    JSPromise::rejected_promise(cx.global(), detached_error(cx.global()))
+                        .as_value(cx.global()),
+                );
             }
         };
         let work = PipelineTask {
-            pipeline: this.pipeline.get(),
+            pipeline,
             input,
             kind,
             max_pixels: this.max_pixels,
@@ -1173,8 +1213,16 @@ impl Image {
                 if let blob_store::Data::File(file) = &store.data {
                     if let PathOrFileDescriptor::Path(path) = &file.pathlike {
                         let p = ZBox::from_bytes(path.slice());
+                        let (offset, size) = (blob.offset.get(), blob.size.get());
+                        // A size alone may be that of the file. An offset far behind the end of any file is
+                        // `slice(-n)` of one whose size is not known yet.
+                        let is_slice = (1..=MAX_SIZE / 2).contains(&offset);
                         // `Source::Blob`'s `Strong` Drop releases the JS ref.
-                        self.source.set(Source::Path(p));
+                        self.source.set(if is_slice {
+                            Source::PathSlice(p, FileSlice { offset, size })
+                        } else {
+                            Source::Path(p)
+                        });
                     } else {
                         return Err(global.throw(format_args!("{REFUSE}")));
                     }
@@ -1188,7 +1236,7 @@ impl Image {
         let (input, _pin) = match self.pin_for_task(this_value, global) {
             Ok(i) => i,
             Err(PinError::Detached) => {
-                return Err(global.throw(format_args!("Image: source ArrayBuffer was detached")));
+                return Err(global.throw_value(detached_error(global)));
             }
         };
         // `_pin` unpins at scope exit, after `run()` is done with the bytes.
@@ -1211,10 +1259,7 @@ impl Image {
                 self.last_height.set(i32::try_from(h).expect("int cast"));
                 Ok((out, format.mime()))
             }
-            TaskResult::Err(e) => Err(global.throw(format_args!(
-                "{}",
-                bstr::BStr::new(error_message(e).as_bytes())
-            ))),
+            TaskResult::Err(e) => Err(global.throw_value(reject_error(global, e))),
             // Preserve errno/path/syscall instead of flattening to DecodeFailed.
             TaskResult::IoErr(e) => Err(global.throw_value(e.to_js(global))),
             TaskResult::Meta { .. } => unreachable!(),
@@ -1236,6 +1281,8 @@ struct BlobReadChain {
     global: bun_ptr::BackRef<JSGlobalObject>,
     /// The context of the script that asked: the task the read is followed by is that script's.
     context: jsc::ContextId,
+    /// As it was when the terminal was called.
+    pipeline: Pipeline,
     kind: Kind,
     deliver: Deliver,
     outer: jsc::JSPromiseStrong,
@@ -1247,6 +1294,7 @@ impl BlobReadChain {
         image: &Image,
         cx: &bun_jsc::JsThread<'_>,
         pending: PendingTask,
+        pipeline: Pipeline,
         kind: Kind,
         deliver: Deliver,
     ) -> JsResult<JSValue> {
@@ -1273,6 +1321,7 @@ impl BlobReadChain {
             image: pending,
             global: bun_ptr::BackRef::new(cx.global()),
             context: cx.context().id(),
+            pipeline,
             kind,
             deliver,
             outer: jsc::JSPromiseStrong::init(cx.global()),
@@ -1288,6 +1337,7 @@ impl BlobReadChain {
     fn on_read_bytes_impl(self, r: ReadBytesResult) -> JsResult<()> {
         let global = self.global.get();
         let mut outer = self.outer;
+        let pipeline = self.pipeline;
         let kind = self.kind;
         let deliver = self.deliver;
 
@@ -1315,7 +1365,7 @@ impl BlobReadChain {
                 } else {
                     drop(bytes);
                 }
-                let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
+                let inner = Image::schedule_pipeline(&cx, self.image, pipeline, kind, deliver);
                 outer.settle(global, inner)
             }
             ReadBytesResult::Err(e) => {
@@ -1423,6 +1473,8 @@ pub(crate) struct Input {
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
     // held via BACKREF for the task's lifetime, same as `bytes` above.
     path: Option<*const ZStr>,
+    /// Of the file at `path`.
+    slice: Option<FileSlice>,
     /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
     copied: Option<Vec<u8>>,
 }
@@ -1432,6 +1484,7 @@ impl Default for Input {
         Self {
             bytes: bun_ptr::RawSlice::EMPTY,
             path: None,
+            slice: None,
             copied: None,
         }
     }
@@ -1536,11 +1589,17 @@ impl PipelineTask {
                 });
                 return;
             }
-            if u64::try_from(st.st_size.max(0)).expect("int cast") > MAX_INPUT_FILE_BYTES {
+            let file_size = u64::try_from(st.st_size.max(0)).expect("int cast");
+            let slice = self.input.slice;
+            if slice.map_or(file_size, |it| it.len(file_size)) > MAX_INPUT_FILE_BYTES {
                 self.result = TaskResult::Err(codecs::Error::TooManyPixels);
                 return;
             }
-            match file.read_to_end() {
+            let read = match slice {
+                Some(slice) => slice.read(&file, file_size),
+                None => file.read_to_end(),
+            };
+            match read {
                 Ok(bytes) => owned_file = Some(bytes),
                 Err(e) => {
                     self.result = TaskResult::IoErr(e.with_path(p.as_bytes()));

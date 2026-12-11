@@ -49,7 +49,11 @@ struct InboxState {
     polled_loop: Option<&'static ThreadLoop>,
 }
 
-// SAFETY: the mailbox and the loop are only woken, which any thread may do.
+// SAFETY: another thread only wakes the mailbox or the loop, and holds the lock meanwhile.
+// - It gets here through `Shared::deliver_to` or `add_keep_alive_of`, with a `Ticket` or an `Access` of this VM.
+//   `close_and_wait` waits for those and admits no more, and only then are the loops and the inbox freed.
+// - The mailbox ends earlier, with its Thread. A Thread that has put it here cannot end but through
+//   `run_until_thread_ends`, which takes it out under the lock.
 unsafe impl Send for InboxState {}
 
 impl Inbox {
@@ -266,6 +270,7 @@ pub(super) fn create(vm: &VirtualMachine) {
 /// From here on the VM has one event loop.
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     let seats = seats();
+    debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
     let (last, first) = (seats.current.get(), seats.all.borrow()[0]);
     if !ptr::eq(last, first) {
         seats.switch_to(vm, first);

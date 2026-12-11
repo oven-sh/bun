@@ -95,7 +95,7 @@ impl FileLowering<'_, '_, '_, '_> {
         part: PrivateStatePart,
     ) -> Variable {
         let (declared, initialization) = match part {
-            PrivateStatePart::Collection => {
+            PrivateStatePart::Collection | PrivateStatePart::Ticket => {
                 (DeclaredType::untyped(), VariableInitialization::Undefined)
             }
             PrivateStatePart::Token => {

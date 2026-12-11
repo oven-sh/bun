@@ -4423,7 +4423,9 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                         may_repeat = false;
                     }
-                    self.resolve_spread_symbols_in(member, is_widening);
+                    if !self.has_invalid_name(file, p) {
+                        self.resolve_spread_symbols_in(member, is_widening);
+                    }
                 }
             }
             TypeData::Synth(shape) => {
@@ -4495,7 +4497,7 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         let prop = &hir[p];
         match prop.kind {
-            PropKind::Init | PropKind::Shorthand => {
+            PropKind::Init | PropKind::Shorthand if !self.has_invalid_name(file, p) => {
                 let member = self.type_of_literal_prop(file, p);
                 self.resolve_spread_symbols_in(member, is_widening);
             }

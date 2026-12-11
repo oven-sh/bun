@@ -340,12 +340,6 @@ JSObject* currentModuleGraphFrame(Zig::GlobalObject* globalObject)
     return enteredWith;
 }
 
-// VirtualMachine::current_context (only asked once a graph has been made).
-extern "C" void* Bun__currentGraphContext(JSGlobalObject* globalObject)
-{
-    return defaultGlobalObject(globalObject)->currentScriptExecutionContext()->bunContext();
-}
-
 // The frame's properties, in the order async_hooks.ts's Frame declares them, at fixed offsets.
 enum ModuleGraphFrameOffset : PropertyOffset { FrameStorage,
     FrameValue,
@@ -505,15 +499,10 @@ ModuleGraphContextScope::ModuleGraphContextScope(Zig::GlobalObject* globalObject
         m_globalObject = globalObject;
 }
 
-ModuleGraphContextScope::ModuleGraphContextScope(WebCore::ScriptExecutionContext& context)
+ModuleGraphContextScope::ModuleGraphContextScope(Zig::GlobalObject* globalObject)
+    : m_globalObject(globalObject)
+    , m_previous(enterContext(globalObject, nullptr))
 {
-    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(context.jsGlobalObject());
-    if (auto* graph = dynamicDowncast<JSModuleGraph>(context.moduleGraph()))
-        m_previous = enterContext(globalObject, graph);
-    else if (!context.isForModuleGraph() && globalObject && globalObject->hasModuleGraphs())
-        m_previous = enterContext(globalObject, nullptr);
-    if (m_previous)
-        m_globalObject = globalObject;
 }
 
 static void leaveModuleGraphContext(Zig::GlobalObject* globalObject, JSValue previous)
@@ -524,33 +513,8 @@ static void leaveModuleGraphContext(Zig::GlobalObject* globalObject, JSValue pre
 
 ModuleGraphContextScope::~ModuleGraphContextScope()
 {
-    if (m_globalObject)
+    if (m_previous)
         leaveModuleGraphContext(m_globalObject, m_previous);
-}
-
-// VirtualMachine::enter_context: native code about to run a completion of something a graph's script
-// started. Returns the async context to restore.
-// `gone`: the graph was collected (its context is about to stop). Empty: nothing to do.
-// `entered` is the realm whose async context was changed, which is where it is restored: a graph
-// outlives the realm `bun test --isolate` retired, and the VM's global is the next file's by then.
-extern "C" EncodedJSValue Bun__ModuleGraph__enterContext(WebCore::ScriptExecutionContext* context, bool* gone, JSGlobalObject** entered)
-{
-    auto* graph = dynamicDowncast<JSModuleGraph>(context->moduleGraph());
-    *gone = !graph;
-    if (!graph)
-        return JSValue::encode(JSValue());
-    *entered = context->jsGlobalObject();
-    return JSValue::encode(enterContext(uncheckedDowncast<Zig::GlobalObject>(*entered), graph));
-}
-
-extern "C" EncodedJSValue Bun__ModuleGraph__enterRootContext(JSGlobalObject* lexicalGlobalObject)
-{
-    return JSValue::encode(enterContext(defaultGlobalObject(lexicalGlobalObject), nullptr));
-}
-
-extern "C" void Bun__ModuleGraph__leaveContext(JSGlobalObject* lexicalGlobalObject, EncodedJSValue previous)
-{
-    leaveModuleGraphContext(defaultGlobalObject(lexicalGlobalObject), JSValue::decode(previous));
 }
 
 // VirtualMachine::leave_entered_contexts. Returns the async context to restore. Empty: nothing to do.
@@ -603,11 +567,11 @@ JSModuleGraph::JSModuleGraph(VM& vm, Structure* structure, Ref<WebCore::ScriptEx
 
 JSModuleGraph* JSModuleGraph::create(VM& vm, Zig::GlobalObject* globalObject, Structure* structure, JSModuleLoader* loader, unsigned overlayShape, JSObject* onError, JSModuleGraph* maker)
 {
-    Ref context = WebCore::ScriptExecutionContext::createForModuleGraph(*globalObject->scriptExecutionContext());
+    Ref context = globalObject->scriptExecutionContext()->createForModuleGraph();
     // Made in a graph's context it is that graph's, like everything else opened there: disposed
     // with it, and its maker for errors.
     if (maker)
-        maker->context().ownGraphContext(context.get());
+        maker->context().ownGraphContext(globalObject, context.get());
     auto* cell = new (NotNull, allocateCell<JSModuleGraph>(vm)) JSModuleGraph(vm, structure, WTF::move(context), loader, overlayShape, onError, maker);
     cell->finishCreation(vm, globalObject);
     return cell;
@@ -626,7 +590,7 @@ void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
     ASSERT(inherits(info()));
     m_requireMap.set(vm, this, JSMap::create(vm, globalObject->mapStructure()));
     setOverlaySlot(vm, overlay(), moduleGraphSlotName(vm), this);
-    m_context->setModuleGraph(this);
+    m_context->setModuleGraph(globalObject, this);
     // The graph's context travels with the async context: the top-level code of the graph's
     // modules runs in it however their evaluation is reached, and run() enters it.
     auto* zigGlobal = defaultGlobalObject(globalObject);
@@ -724,30 +688,25 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
 // usual; onError stays for its errors.
 void JSModuleGraph::dispose(Zig::GlobalObject* globalObject)
 {
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!disposed())
-        m_loader->clearAll();
+    clearRegistry();
     // Everything the graph's script opened goes: servers, sockets, timers, in-flight requests,
     // child processes, workers.
-    m_context->stop();
+    m_context->stop(globalObject);
+    clearRequireCache(globalObject);
+}
+
+void JSModuleGraph::clearRegistry()
+{
+    if (!disposed())
+        m_loader->clearAll();
+}
+
+void JSModuleGraph::clearRequireCache(Zig::GlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     m_requireMap->clear(globalObject);
     RETURN_IF_EXCEPTION(scope, );
     m_requireCache.clear();
-}
-
-void disposeModuleGraphOfContext(WebCore::ScriptExecutionContext& context)
-{
-    auto* graph = dynamicDowncast<JSModuleGraph>(context.moduleGraph());
-    if (!graph) {
-        context.stop();
-        return;
-    }
-    auto* globalObject = defaultGlobalObject(graph->globalObject());
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
-    graph->dispose(globalObject);
-    // (Emptying its require map can run a getter; the graph being disposed has nobody to tell.)
-    (void)scope.tryClearException();
 }
 
 // ─── bun test --isolate=modules ───────────────────────────────────────────────
@@ -1043,3 +1002,58 @@ void initJSModuleGraphClassStructure(LazyClassStructure::Initializer& init)
 }
 
 } // namespace Bun
+
+extern "C" void Bun__closeSQLiteDatabasesOfGraphContext(WebCore::ScriptExecutionContextIdentifier);
+extern "C" void Bun__closeNodeSqliteDatabasesOfGraphContext(WebCore::ScriptExecutionContextIdentifier);
+
+namespace WebCore {
+
+using namespace JSC;
+
+ScriptExecutionContext& ScriptExecutionContext::ofRealm(JSGlobalObject* globalObject)
+{
+    return *defaultGlobalObject(globalObject)->scriptExecutionContext();
+}
+
+ScriptExecutionContext& ScriptExecutionContext::current(JSGlobalObject* globalObject)
+{
+    return *defaultGlobalObject(globalObject)->currentScriptExecutionContext();
+}
+
+bool ScriptExecutionContext::isRealmRetired(JSGlobalObject* globalObject)
+{
+    return Bun::isRetiredTestIsolationRealm(globalObject);
+}
+
+JSValue ScriptExecutionContext::enterModuleGraph(JSGlobalObject* globalObject, JSValue graph)
+{
+    return Bun::enterContext(defaultGlobalObject(globalObject), graph ? downcast<Bun::JSModuleGraph>(graph) : nullptr);
+}
+
+void ScriptExecutionContext::leaveModuleGraph(JSGlobalObject* globalObject, JSValue previous)
+{
+    Bun::leaveModuleGraphContext(defaultGlobalObject(globalObject), previous);
+}
+
+void ScriptExecutionContext::clearRegistryOfModuleGraph(JSGlobalObject*, JSValue graph)
+{
+    downcast<Bun::JSModuleGraph>(graph)->clearRegistry();
+}
+
+void ScriptExecutionContext::clearRequireCacheOfModuleGraph(JSGlobalObject*, JSValue value)
+{
+    auto* graph = downcast<Bun::JSModuleGraph>(value);
+    auto* globalObject = defaultGlobalObject(graph->globalObject());
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    graph->clearRequireCache(globalObject);
+    // (Emptying its require map can run a getter; the graph being disposed has nobody to tell.)
+    (void)scope.tryClearException();
+}
+
+void ScriptExecutionContext::closeDatabasesOfModuleGraph(uint32_t identifier)
+{
+    callRemovable<Bun::Feature::Sqlite, RemovedFeatureStub::ReturnDefault, Bun__closeSQLiteDatabasesOfGraphContext>(identifier);
+    callRemovable<Bun::Feature::Sqlite, RemovedFeatureStub::ReturnDefault, Bun__closeNodeSqliteDatabasesOfGraphContext>(identifier);
+}
+
+}

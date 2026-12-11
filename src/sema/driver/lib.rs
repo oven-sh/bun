@@ -5801,7 +5801,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
     }
     // What `Program.Emit` transforms before any file is checked (`Options::emits_first`), in program order.
-    let mut transformed: Vec<FileId> = (type_checked.iter().copied())
+    let mut transformed: Vec<FileId> = (type_checked.iter().chain(&only_emitted).copied())
         .filter(|&file| checker.is_transformed_before_check(file))
         .collect();
     transformed.shared_sort_by_key(|&file| program.files.index_in_program(file));

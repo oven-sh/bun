@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/sharing-check.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-program-has-threads-if-it-uses-them.test.ts": {
     "default": 9000,
     "asan": 36000

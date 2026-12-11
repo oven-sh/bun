@@ -30655,6 +30655,38 @@ export const a = @dec(import("./b")) 1;
       expect(exitCode).toBe(1);
     });
 
+    // A syntax error in a comment of a JavaScript file doesn't stop the check, so this shows what the checker finds
+    // behind the decorators: an identifier as the operand of `delete` and of `as const`, and as a parameter. The
+    // `@dec as any` in parentheses starts at its `as`.
+    test("the checker finds a missing identifier behind decorators that no class follows", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+          files: ["a.js"],
+        }),
+        "a.js": `/** @type {any} */
+var dec;
+/** @type {{ [[delete @dec, delete (@dec as any), @dec as const, @dec => 1]]: 1 }} */
+export var a;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(3,14): error TS1170: A computed property name in a type literal must refer to an expression whose type is a literal type or a 'unique symbol' type.
+        a.js(3,14): error TS2464: A computed property name must be of type 'string', 'number', 'symbol', or 'any'.
+        a.js(3,27): error TS1102: 'delete' cannot be called on an identifier in strict mode.
+        a.js(3,27): error TS1109: Expression expected.
+        a.js(3,27): error TS2703: The operand of a 'delete' operator must be a property reference.
+        a.js(3,41): error TS1109: Expression expected.
+        a.js(3,42): error TS2703: The operand of a 'delete' operator must be a property reference.
+        a.js(3,55): error TS1109: Expression expected.
+        a.js(3,55): error TS1355: A 'const' assertion can only be applied to references to enum members, or string, number, boolean, array, or object literals.
+        a.js(3,70): error TS1109: Expression expected.
+        a.js(3,70): error TS7006: Parameter '(Missing)' implicitly has an 'any' type."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // tsc decodes a byte that isn't UTF-8 as U+FFFD, and tells it from a U+FFFD in the text by its length of 1.
     test("a U+FFFD in a character class is a character, and a byte that isn't UTF-8 is not", async () => {
       const fffd = "\uFFFD";

@@ -288,7 +288,14 @@ pub fn find_type_ranges_beside_what_is_laid(
     };
     let mut replaced: Vec<ReplacedText> = replaced.into_iter().filter(is_kept).collect();
     replaced.sort_by_number(|part| (part.start, part.end));
-    replaced.dedup_by_key(|part| (part.start, part.end));
+    replaced.dedup_by(|later, kept| {
+        let is_same_place = (later.start, later.end) == (kept.start, kept.end);
+        // What only keeps two tokens apart does not take the place of a parenthesis.
+        if is_same_place && matches!((&*kept.text, &*later.text), (b" " | b";", b"(")) {
+            kept.text = [&*kept.text, &*later.text].concat().into();
+        }
+        is_same_place
+    });
     let added = replaced.iter().filter_map(|part| {
         let added = (part.text.len() as u32).checked_sub(part.end - part.start)?;
         (added > 0).then_some((part.end, part.end, added))

@@ -515,18 +515,24 @@ impl<'s> Task<'s> {
         }
     }
 
-    /// Like `close_cycle`, for a ring that reports nothing from where the task entered it. A task that's trusted about it
-    /// goes on as if there were no ring.
+    /// Like `close_cycle`, for a ring that reports nothing from where the task entered it. Its members are `stack[from..]`
+    /// of the checker.
+    ///
+    /// What the members get still depends on that entry: the evaluation inside the ring assigns first, so a call has the
+    /// signature that its resolution in there found. A task that's trusted about the ring keeps its results like those of
+    /// a cycle, so that no other task hits some of them and evaluates the rest from outside the ring.
     pub(super) fn enter_ring_silently(
         &self,
         is_reachable_only_by_importers: impl FnOnce() -> bool,
+        from: usize,
         members: impl Iterator<Item = u64>,
     ) {
-        if !self.was_discarded()
-            && !self.is_first_in_order.get()
-            && !self.is_trusted
-            && !(self.is_first_in_component.get() && is_reachable_only_by_importers())
-        {
+        if self.was_discarded() {
+            return;
+        }
+        if self.is_first(is_reachable_only_by_importers) {
+            self.keep_results_of_cycle(from);
+        } else {
             self.cycle_members.borrow_mut().extend(members);
             self.discard_until_recheck();
         }

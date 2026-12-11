@@ -75,6 +75,15 @@ export const disconnect = b.fn({
   capability: "heap",
   throws: true,
 });
+/** For `node:dgram`, where the address is link-local: `{ address, family, port }` as Node.js prints it, with the zone. `undefined` when the read fails. */
+const zonedName = {
+  args: { socket: UDPSocket },
+  returns: b.any.returning("object", "undefined"),
+  capability: "js",
+  throws: true,
+} as const;
+export const getSockName = b.fn(zonedName);
+export const getPeerName = b.fn(zonedName);
 export const bufferSize = b.fn({
   args: { socket: UDPSocket, size: b.i32.wrap, isRecv: b.bool },
   returns: b.i32,

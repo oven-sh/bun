@@ -35,7 +35,7 @@ answers can depend on what it was asked before:
 | ------------- | -------------------------------------------------------------------------------------------- | --------------- |
 | `default`     | checks the files in the order of the program                                                 | the same        |
 | `reverse`     | checks one file at a time, the last one first                                                | as `default`    |
-| `isolated`    | checks each file in a program of its own, which has checked no other file                    | as `default`    |
+| `isolated`    | checks each file in a program of its own, which has checked no other file                    | as `default`, but nothing is emitted before the check |
 | `typesfirst`  | first asks for the type, symbol, contextual type and signature of every expression and name  | as `default`    |
 | `editorfirst` | first asks what an editor asks: signature help at every argument, inlay hints, hover         | as `default`    |
 

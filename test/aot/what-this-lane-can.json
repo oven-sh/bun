@@ -15,7 +15,8 @@
     "python3": true,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": true
   },
   "linux-aarch64": {
     "AOT builtin table": true,
@@ -33,7 +34,8 @@
     "python3": true,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": true
   },
   "linux-x64-asan": {
     "AOT builtin table": true,
@@ -51,7 +53,8 @@
     "python3": true,
     "canary build": true,
     "bun test runs files in name order": false,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": true
   },
   "linux-x64-hardened": {
     "AOT builtin table": null,
@@ -69,7 +72,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   },
   "linux-x64-musl": {
     "AOT builtin table": null,
@@ -87,7 +91,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   },
   "linux-aarch64-musl": {
     "AOT builtin table": null,
@@ -105,7 +110,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   },
   "darwin-aarch64": {
     "AOT builtin table": null,
@@ -123,7 +129,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": true
   },
   "darwin-x64": {
     "AOT builtin table": null,
@@ -141,7 +148,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   },
   "windows-x64": {
     "AOT builtin table": null,
@@ -159,7 +167,8 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   },
   "windows-aarch64": {
     "AOT builtin table": null,
@@ -177,6 +186,7 @@
     "python3": null,
     "canary build": true,
     "bun test runs files in name order": null,
-    "non-root user": null
+    "non-root user": null,
+    "Node.js 24.2 or newer": null
   }
 }

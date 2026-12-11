@@ -100,6 +100,26 @@ const expect = (actual, expected) => {
   return 1;
 };
 
+function stages() {
+  const [made, taken] = [new Slot(), new Slot()];
+  const producer = new Thread(() => {
+    let sum = 0;
+    for (let i = 0; i < 1000; i++) {
+      made.put();
+      sum += fib(25);
+      taken.take();
+    }
+    return sum;
+  });
+  let sum = 0;
+  for (let i = 0; i < 1000; i++) {
+    made.take();
+    taken.put();
+    sum += fib(25);
+  }
+  return sum + producer.join();
+}
+
 function parkAll(count, work) {
   const gate = { waiting: 0, open: 0 };
   const run = i => {
@@ -168,6 +188,19 @@ switch (process.argv[2]) {
     break;
   case "ping":
     time(() => joinAll(many(size(1), players).flatMap(play => [new Thread(play, 0), new Thread(play, 1)])));
+    break;
+  case "ping-child":
+    time(() =>
+      onThread(() => {
+        const play = players();
+        const other = new Thread(play, 1);
+        return play(0) + other.join();
+      }),
+    );
+    break;
+  // The spawner waits for its child at once, and then both have work.
+  case "stages":
+    time(() => expect(onThread(stages), 2000 * 75025), "ms");
     break;
   case "ring":
     time(() => ring(size(1000)));

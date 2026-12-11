@@ -929,7 +929,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
             if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, timeout)) {
                 loop_.tick_with_timeout(timeout, now_ns);
             }
-        } else {
+        } else if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, Some(&timespec))) {
             loop_.tick_without_idle();
         }
     }

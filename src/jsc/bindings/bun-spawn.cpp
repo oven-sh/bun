@@ -23,6 +23,13 @@
 
 extern char** environ;
 
+#if OS(DARWIN)
+// BunAOTRuntime.cpp
+namespace Bun {
+void setCellCageIsInherited(bool);
+}
+#endif
+
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
@@ -561,7 +568,15 @@ extern "C" ssize_t posix_spawn_bun(
 #else
     // On macOS, we must use fork() because vfork() is more strictly enforced.
     // This code path should only be used for PTY spawns on macOS.
+#if OS(DARWIN)
+    // The child needs no JavaScript object, and macOS would take no page of a cage back that was part of a fork.
+    Bun::setCellCageIsInherited(false);
+#endif
     child = fork();
+#if OS(DARWIN)
+    if (child != 0)
+        Bun::setCellCageIsInherited(true);
+#endif
     if (child == 0) {
         // Close read end in child
         close(errpipe[0]);

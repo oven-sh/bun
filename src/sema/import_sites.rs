@@ -17,6 +17,7 @@ mod touched_exports;
 mod wrapper_variables;
 mod written_arms;
 
+pub use alternatives::is_escaped_in_url;
 pub use call_sites::{
     MockWordsInText, RequireCall, RequireCallForm, WORDS_THAT_MOCK_LOOKS_FOR_IN_FACTORY,
     does_import_meta_resolve_ask_resolver, ends_in_call_that_reads_frame_of_caller,

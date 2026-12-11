@@ -123,6 +123,7 @@ impl Heap {
             }
         }
         let shard = SHARDS.take()?;
+        shard.slices_filled.set(0);
         let _guard = self.lock.lock();
         shard.next_of_heap.set(self.others.get());
         self.others.set(Some(shard));
@@ -136,22 +137,13 @@ impl Heap {
         }
     }
 
-    /// Releases this thread's empty pages.
-    pub(crate) fn collect(&'static self, force: bool) {
-        let me = os::tls::get();
-        if me.is_started() {
-            me.read_inbox();
-            self.find_shard(me).inspect(|shard| shard.collect(force));
-            me.spares.release_all();
-        }
-    }
-
     /// Makes orphans of the pages of an ending thread, unless the heap ended first.
     pub(crate) fn abandon(&'static self, shard: &'static Shard, thread: &'static Thread) {
         let guard = self.lock.lock();
         if !(shard.heap.is(self) && shard.thread.is(thread)) {
             return;
         }
+        crate::free::list_put_off(shard);
         thread.detach(shard, &orphans::abandon_for_good);
         let mut link = &self.others;
         while let Some(other) = link.get() {
@@ -166,7 +158,7 @@ impl Heap {
 
     fn orphan_pages(&self) -> impl Iterator<Item = &'static Page> {
         let rings = (self.orphans.rings.iter()).take_while(|_| self.orphans.were_any.get());
-        rings.flat_map(|ring| ring.iter())
+        rings.flatten().flat_map(|ring| ring.iter())
     }
 
     /// Frees every block. The main heap is never destroyed.

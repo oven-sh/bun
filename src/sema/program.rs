@@ -14,6 +14,7 @@ mod code_order;
 mod code_test_host;
 mod code_types;
 mod code_walk;
+mod earlier_outputs;
 mod explain_files;
 mod late_parse;
 mod projects;
@@ -24,6 +25,7 @@ pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
 pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_without_type};
 pub use self::code_load::CompileInputs;
+pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
 pub(crate) use self::retire::{forget_blocks_of, free_after_tasks};
 pub use self::trim::Reparser;
@@ -831,6 +833,7 @@ pub struct Files<'s> {
     merged_members: ArenaHashMap<'s, Sym, SymbolMap<'s>>,
     /// The files that declare one of `rejected_merges`. Filled by `link`.
     files_with_rejected_merges: ArenaHashSet<'s, FileId>,
+    earlier_outputs: ArenaHashSet<'s, FileId>,
     /// `symbol.Parent` of a transient symbol, where `mergeSymbolTable` has set it to a symbol of
     /// another file.
     parents_in_other_files: ArenaHashMap<'s, Sym, Sym>,
@@ -6915,6 +6918,9 @@ impl<'s> Files<'s> {
         let files_with_unresolved_reexports: Guarded<FxHashSet<FileId>> =
             Guarded::new(Default::default());
         let has_type_only_stars = AtomicBool::new(false);
+        // `Checker::file_of_own_package` finds a file that no import resolves to.
+        let may_be_imported_by_name =
+            options.emits_declarations && !options.build_files.inputs.is_empty();
         let summaries: Vec<Guarded<Option<ModuleSummary<'s>>>> =
             (0..count).map(|_| Guarded::new(None)).collect();
         steps.end("files that stay, with their new numbers");
@@ -7018,6 +7024,7 @@ impl<'s> Files<'s> {
             // which look for such a file (`Checker::is_export_of_file_checked_before`).
             let may_be_leaf = module.adds_no_globals
                 && !is_alternative_container
+                && !may_be_imported_by_name
                 && bound.export_stars.is_empty();
             let is_type_only = |&(_, star): &(SymbolId, StmtId)| {
                 matches!(
@@ -7381,6 +7388,7 @@ impl<'s> Files<'s> {
             rejected_merges: ArenaVec::new_in(arena),
             augmentations_of_non_modules: ArenaVec::new_in(arena),
             files_with_rejected_merges: set_in(arena),
+            earlier_outputs: set_in(arena),
             circular_at_merge: ArenaVec::new_in(arena),
             export_collisions_at_merge: ArenaVec::new_in(arena),
             resolved_at_merge: ArenaVec::new_in(arena),
@@ -7475,6 +7483,7 @@ impl<'s> Files<'s> {
                 pending.extend(&summary.targets[..summary.targets_of_declarations]);
             }
         }
+        files.set_earlier_outputs_aside(host, &mut declaring);
         steps.end("errors of the program, order of declarations");
         host.parallel_while(side_jobs.len(), &|at| side_jobs[at](), &mut || {
             let last_resort = match options.declarations_of_last_resort.is_empty() {
@@ -9724,6 +9733,7 @@ impl<'s> Files<'s> {
         options.no_check
             || options.skip_lib_check && facts.kind == FileKind::Declaration
             || options.skip_default_lib_check && module.is_lib
+            || self.is_earlier_output(file)
             || !(facts.check_directive)
                 .unwrap_or_else(|| !facts.is_js || options.check_js != Some(false))
     }

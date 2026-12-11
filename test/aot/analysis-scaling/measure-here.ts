@@ -61,6 +61,7 @@ export function sayOnce(line: string) {
 
 export type Measured = {
   instructions?: number;
+  processorMicroseconds?: number;
   /** On Linux never less than the most that this process has had resident: see `measureCommandWithMemory` of ./measure-check.ts. */
   peakBytes: number;
   stdout: string;
@@ -135,6 +136,7 @@ export async function measureHere(
     instructions: isDarwin
       ? Number(/(\d+)\s+instructions retired/.exec(stderr)?.[1]) || undefined
       : readInstructions?.(),
+    processorMicroseconds: Number(child.resourceUsage()!.cpuTime.total),
     peakBytes: isDarwin ? Number(/(\d+)\s+maximum resident set size/.exec(stderr)?.[1]) : child.resourceUsage()!.maxRSS,
     stdout,
     stderr,

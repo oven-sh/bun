@@ -60,13 +60,10 @@ export async function measureCommand(
   killAfter = killAfterMilliseconds,
   env: Record<string, string | undefined> = bunEnv,
   expectedExitCode = 0,
-): Promise<{ instructions?: number; stdout: string; stderr: string }> {
-  const { instructions, stdout, stderr } = accepted(
-    command,
-    expectedExitCode,
-    await measureHere(cwd, command, killAfter, env),
-  );
-  return { instructions, stdout, stderr };
+): Promise<Pick<Measured, "instructions" | "processorMicroseconds" | "stdout" | "stderr">> {
+  const run = await measureHere(cwd, command, killAfter, env);
+  const { instructions, stdout, stderr } = accepted(command, expectedExitCode, run);
+  return { instructions, processorMicroseconds: run.processorMicroseconds, stdout, stderr };
 }
 
 /** What `/usr/bin/time -l` prints at the end of a process, so far. A thread's part is added when it leaves its processor, so none may be running. */

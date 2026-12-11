@@ -552,14 +552,14 @@ describe.concurrent("literals", () => {
         const run = f => { try { return String(f()); } catch (error) { return error.name; } };
         console.log(String(f0[0]));
         for (const [f] of [${functions.map((_, i) => `f${i + 1}`)}]) console.log(run(f), run((0, eval)(String(f))));
-        try { run.missing(run.never ? -(true ? 1m : 0) : -1m); } catch (error) { console.log(error.message); }
+        try { run.missing(run.never ? -(true ? -1m : 0) : -1m); } catch (error) { console.log(error.message); }
       `,
     };
     const expected = (text: string) => ({
       stdout: [
         text,
         ...Object.values(expressions).map(result => `${result} ${result}`),
-        "run.missing is not a function. (In 'run.missing(run.never ? -(0, 1m) : -1m)', 'run.missing' is undefined)",
+        "run.missing is not a function. (In 'run.missing(run.never ? -(0, -1m) : -1m)', 'run.missing' is undefined)",
         "",
       ].join("\n"),
       stderr: "",

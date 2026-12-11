@@ -5,22 +5,27 @@ const { FixedQueue } = require("internal/fixed_queue");
 type ListenerList = $Node.Listener[] & { warned?: boolean };
 type Listeners = $Node.Listener | ListenerList | undefined;
 
-function reset(emitter: any): void {
+// These read and store the same properties of an emitter, in the same order, as node:events does without threads: a Proxy can tell.
+
+function reset(emitter: any): any {
+  const events = (emitter._events = Object.$create(null));
   emitter._eventsCount = 0;
-  emitter._events = Object.$create(null);
+  return events;
 }
 
-function deleteKey(emitter: any, type: any): void {
-  if (--emitter._eventsCount === 0) reset(emitter);
-  else delete emitter._events[type];
-}
-
-/** Answers the list of `type`, if it has more than one listener now. */
-function add(emitter: any, type: any, listener: $Node.Listener, prepend: boolean): ListenerList | undefined {
+/** Answers the list of `type` if it has more than one listener now, or false if "newListener" has to be emitted first. */
+function add(
+  emitter: any,
+  type: any,
+  listener: $Node.Listener,
+  prepend: boolean,
+  isAnnounced: boolean,
+): ListenerList | undefined | false {
   lock(emitter);
   try {
-    if (!emitter._events) reset(emitter);
-    const events = emitter._events;
+    let events = emitter._events;
+    if (!events) events = reset(emitter);
+    else if (!isAnnounced && events.newListener !== undefined) return false;
     const existing: Listeners = events[type];
     if (existing === undefined) {
       events[type] = listener;
@@ -40,20 +45,26 @@ function add(emitter: any, type: any, listener: $Node.Listener, prepend: boolean
   }
 }
 
-/** Answers what the "removeListener" event is about, if the listener was there. */
-function remove(emitter: any, type: any, listener: $Node.Listener, keepsKey: boolean): Function | undefined {
+/** Answers the listener for which "removeListener" has to be emitted, if it has to. */
+function remove(
+  emitter: any,
+  type: any,
+  listener: $Node.Listener,
+  keepsKeys: (emitter: any) => unknown,
+): Function | undefined {
   lock(emitter);
   try {
     const events = emitter._events;
+    if (events === undefined) return undefined;
     const existing: Listeners = events[type];
     if (existing === undefined) return undefined;
     if (typeof existing === "function") {
       if (existing !== listener && existing.listener !== listener) return undefined;
-      if (keepsKey) {
-        emitter._eventsCount--;
-        events[type] = undefined;
-      } else deleteKey(emitter, type);
-      return existing.listener ?? listener;
+      emitter._eventsCount--;
+      if (keepsKeys(emitter)) events[type] = undefined;
+      else if (emitter._eventsCount === 0) emitter._events = Object.$create(null);
+      else delete events[type];
+      return events.removeListener !== undefined ? (existing.listener ?? listener) : undefined;
     }
     let position = existing.length - 1;
     while (position >= 0 && existing[position] !== listener && existing[position].listener !== listener) position--;
@@ -62,17 +73,33 @@ function remove(emitter: any, type: any, listener: $Node.Listener, keepsKey: boo
     for (let i = 0; i < existing.length; i++) if (i !== position) $arrayPush(list, existing[i]);
     if (existing.warned) list.warned = true;
     events[type] = list.length === 1 ? list[0] : list;
-    return listener.listener ?? listener;
+    return events.removeListener !== undefined ? (listener.listener ?? listener) : undefined;
   } finally {
     unlock(emitter);
   }
 }
 
-function removeAll(emitter: any, ofEveryType: boolean, type: any): void {
+/** Null if it has removed them. Otherwise `_events`, which is undefined or has a listener for "removeListener". */
+function removeAllUnheard(emitter: any, ofEveryType: boolean, type: any): any {
   lock(emitter);
   try {
+    const events = emitter._events;
+    if (events === undefined || events.removeListener !== undefined) return events;
     if (ofEveryType) reset(emitter);
-    else if (emitter._events[type] !== undefined) deleteKey(emitter, type);
+    else if (events[type] !== undefined) {
+      if (--emitter._eventsCount === 0) emitter._events = Object.$create(null);
+      else delete events[type];
+    }
+    return null;
+  } finally {
+    unlock(emitter);
+  }
+}
+
+function clear(emitter: any): void {
+  lock(emitter);
+  try {
+    reset(emitter);
   } finally {
     unlock(emitter);
   }
@@ -165,4 +192,4 @@ class EventQueue {
   }
 }
 
-export default { add, remove, removeAll, EventQueue };
+export default { add, remove, removeAllUnheard, clear, EventQueue };

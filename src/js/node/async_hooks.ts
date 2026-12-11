@@ -346,8 +346,9 @@ class AsyncLocalStorage<T = any> {
     // nodes; see Frame.masked.
     var top = get();
     if (top !== undefined && lookup(top, this) !== undefined) {
-      if (USES_THREADS) require("internal/threads").exclusively(() => mask(top!, this));
-      else mask(top, this);
+      if (USES_THREADS) return require("internal/threads").exclusively(() => mask(top!, this));
+      top.masked = mergeMasks(top.masked, [this]);
+      frameMutations++;
     }
   }
 
@@ -585,7 +586,10 @@ function createHook(hook: HookCallbacks) {
       if (enabledInit !== undefined) {
         const hooks = require("internal/async_hooks_tick").tickInitHooks;
         if (USES_THREADS) require("internal/threads").exclusively(() => removeTickInitHook(hooks, enabledInit));
-        else removeTickInitHook(hooks, enabledInit);
+        else {
+          const idx = hooks.indexOf(enabledInit);
+          if (idx !== -1) hooks.splice(idx, 1);
+        }
         enabledInit = undefined;
       }
       if (this[kHookEnabled]) {

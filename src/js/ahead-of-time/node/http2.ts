@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dc89db507dd8a48355755bf21658a58b0950d9a251b5374be2d480212d286f5.
+// Written against that file with the SHA-256 3666a00c4c44f198130237504f755f3db370953f8a0d62fb0574ac68d5393b34.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5074,6 +5074,15 @@ function sessionBytesWritten(session: Http2Session | null) {
   const socket = session?.[bunHTTP2Socket];
   return socket ? socketBytesWritten(socket) : 0;
 }
+let sessionHasPendingWrite = false;
+function checkStreamWritePending(stream: Http2Stream) {
+  if (stream.writableLength > 0) sessionHasPendingWrite = true;
+}
+function hasPendingWrite(parser: { forEachStream(callback: (stream: Http2Stream) => void): void }) {
+  let found = false;
+  parser.forEachStream(stream => void (found ||= stream.writableLength > 0));
+  return found;
+}
 // node setStreamTimeout (lib/internal/stream_base_commons.js): a session or stream owns an unref'd idle
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs: number, callback: (() => void) | undefined, session, onExpired) {
@@ -5147,15 +5156,19 @@ function sessionTimerExpired(session: Http2Session) {
       session[kTimeout]?.refresh();
       return;
     }
-    let hasPendingWrite = false;
-    parser.forEachStream((stream: Http2Stream) => {
-      if (stream.writableLength > 0) hasPendingWrite = true;
-    });
+    if (!USES_THREADS) {
+      sessionHasPendingWrite = false;
+      parser.forEachStream(checkStreamWritePending);
+    }
     // Bytes still queued natively (flow-control or socket backpressure). A change since the
     // previous expiry means the pending writes are draining (or growing) — not an idle session.
     const nativeBuffered = parser.bufferSize();
     const previousBuffered = session[kTimeoutBytesSnapshot] ?? 0;
-    if (hasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
+    if (
+      (USES_THREADS ? hasPendingWrite(parser) : sessionHasPendingWrite) ||
+      nativeBuffered > 0 ||
+      previousBuffered > 0
+    ) {
       if (nativeBuffered !== previousBuffered) {
         session[kTimeoutBytesSnapshot] = nativeBuffered;
         session[kTimeout]?.refresh();

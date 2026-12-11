@@ -27,7 +27,7 @@ const receivers = [
   Heir,
   globalThis,
 ];
-const control = { stop: false, readers: 0 };
+const control = { stop: false, readers: 0, turns: 0 };
 
 function check(found) {
   if (found !== undefined && found() !== 1) throw new Error("not a member");
@@ -41,11 +41,17 @@ function read(key) {
       check(receiver[key]);
       if ((receiver.member?.() ?? 1) !== 1) throw new Error("not a member");
     }
+    control.turns++;
     check(declared.member);
     check(globalThis.member);
     if (!["function", "undefined"].includes(typeof member)) throw new Error("not a member");
   }
   return "ok";
+}
+
+function letReadersFillCaches() {
+  const until = control.turns + 20;
+  for (let spins = 0; spins < 300000 && control.turns < until; spins++);
 }
 
 const threads = [new Thread(read, "member"), new Thread(read, "member")];
@@ -54,17 +60,15 @@ for (let round = 0; round < 8; round++) {
   for (const holder of holders) {
     holder.member = () => 1;
     holder["more" + round] = "wrong";
+    letReadersFillCaches();
     Object.defineProperty(holder, "member", { get: () => () => 1, configurable: true });
+    letReadersFillCaches();
     Object.defineProperty(holder, "member", { value: () => 1, writable: true });
+    letReadersFillCaches();
     delete holder.member;
     holder["in its place" + round] = "wrong";
     holder.member = () => 1;
   }
-}
-for (let round = 0; round < 40; round++) {
-  Object.defineProperty(extended, "member", { get: () => () => 1 });
-  Object.defineProperty(extended, "member", { value: () => 1 });
-  for (let i = 0; i < 20000 && !control.stop; i++);
 }
 control.stop = true;
 console.log(threads.map(thread => thread.join()).join());

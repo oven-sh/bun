@@ -385,6 +385,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.f.parens.last().is_some_and(|last| last.0 == e)
     }
 
+    /// `ast.NodeIsMissing` for `e`, which was just parsed: true if it's a missing identifier. The one in `()` isn't,
+    /// because a `ParenthesizedExpression` has a width.
+    pub(crate) fn is_missing(&self, e: ExprId) -> bool {
+        let kind = self.f.exprs.get(e.idx()).map(|it| it.kind);
+        matches!(kind, Some(ExprKind::Missing)) && !self.is_parenthesized(e)
+    }
+
     /// `IsLeftHandSideExpression` for `e`, which was just parsed and is followed by an assignment operator. Sets
     /// `rare::ODD_TARGET` unless it's a plain name or member.
     fn is_left_hand_side(&mut self, e: ExprId) -> bool {
@@ -783,6 +790,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let token = self.token();
             let new_precedence = token.binary_precedence();
             if !should_consume_binary_operator(token, precedence) {
+                return left;
+            }
+            // Since TypeScript 7.1 an escaped keyword after a line break is no operator: `a = 1 \n \u0069n`. After a
+            // missing operand it stays one, which gets the parser past it. `has_escape` is stale at a punctuator.
+            if self.recovers()
+                && token.is_identifier_or_keyword()
+                && self.lx.has_escape
+                && self.newline_before()
+                && !self.options.dialect.typescript_5
+                && !self.is_missing(left)
+            {
                 return left;
             }
             match token {

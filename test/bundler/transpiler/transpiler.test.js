@@ -3929,6 +3929,114 @@ console.log(resolve.length)
       expectPrintedNoTrim("for (const {a} of y) ;", "for (const { a } of y)\n  ;\n");
     });
 
+    // The initializer becomes a statement in front of the loop. "continue b" is valid only
+    // while "b" is on the loop itself, not on a block that holds the two statements.
+    it("the label of a for-in loop with an initializer stays on the loop", () => {
+      expectPrintedNoTrim(
+        "b: for (var x = 1 in y) { continue b }",
+        "x = 1;\nb:\n  for (x in y) {\n    continue b;\n  }\nvar x;\n",
+      );
+      expectPrintedNoTrim(
+        "b: for (var x = 1 in y) { break b }",
+        "x = 1;\nb:\n  for (x in y) {\n    break b;\n  }\nvar x;\n",
+      );
+      expectPrintedNoTrim(
+        "b: for (var x = 1 in y) for (var z in y) { continue b }",
+        "x = 1;\nb:\n  for (x in y)\n    for (z in y) {\n      continue b;\n    }\nvar z;\nvar x;\n",
+      );
+      expectPrintedNoTrim(
+        "function f() { b: for (var x = 1 in y) { continue b } }",
+        "function f() {\n  x = 1;\n  b:\n    for (var x in y) {\n      continue b;\n    }\n}\n",
+      );
+
+      // Every label of a chain stays on the loop
+      expectPrintedNoTrim(
+        "a: b: for (var x = 1 in y) { continue b }",
+        "x = 1;\na:\n  b:\n    for (x in y) {\n      continue b;\n    }\nvar x;\n",
+      );
+      expectPrintedNoTrim(
+        "a: b: for (var x = 1 in y) { break a }",
+        "x = 1;\na:\n  b:\n    for (x in y) {\n      break a;\n    }\nvar x;\n",
+      );
+
+      // Where one statement is expected, the block goes around the label
+      expectPrintedNoTrim(
+        "if (c) b: for (var x = 1 in y) { continue b }",
+        "if (c) {\n  x = 1;\n  b:\n    for (x in y) {\n      continue b;\n    }\n}\nvar x;\n",
+      );
+      expectPrintedNoTrim(
+        "while (c) b: for (var x = 1 in y) { continue b }",
+        "while (c) {\n  x = 1;\n  b:\n    for (x in y) {\n      continue b;\n    }\n}\nvar x;\n",
+      );
+
+      expectPrintedMin_(
+        "b: for (var x = 1 in y) { continue b }",
+        "x = 1;\nb:\n  for (x in y)\n    continue b;\nvar x;\n",
+      );
+    });
+
+    it("a labelled for-in loop with an initializer runs", async () => {
+      const src = `
+        var o = { p: 1, q: 2 }, seen, out = [];
+
+        seen = [];
+        b: for (var x = 1 in o) { seen.push(x); continue b; }
+        out.push("continue: " + seen);
+
+        seen = [];
+        b: for (var x = 1 in o) { seen.push(x); break b; }
+        out.push("break: " + seen);
+
+        seen = [];
+        b: for (var x = 1 in o) { for (var y in o) { seen.push(x + y); continue b; } }
+        out.push("nested continue: " + seen);
+
+        seen = [];
+        a: b: for (var x = 1 in o) { seen.push(x); continue b; }
+        out.push("chain continue: " + seen);
+
+        seen = [];
+        a: b: for (var x = 1 in o) { seen.push(x); break a; }
+        out.push("chain break: " + seen);
+
+        seen = [];
+        if (o) b: for (var x = 1 in o) { seen.push(x); continue b; }
+        out.push("if: " + seen);
+
+        // The initializer runs first, and it runs when the object has no keys.
+        seen = [];
+        b: for (var z = (seen.push("initializer"), 1) in (seen.push("object"), {})) { continue b; }
+        out.push("order: " + seen + ", z = " + z);
+
+        function inFunction() {
+          var seen = [];
+          b: for (var k = 1 in o) { seen.push(k); continue b; }
+          return seen;
+        }
+        out.push("function: " + inFunction());
+
+        console.log(out.join("\\n"));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", src],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(stdout.trim().split("\n")).toEqual([
+        "continue: p,q",
+        "break: p",
+        "nested continue: pp,qp",
+        "chain continue: p,q",
+        "chain break: p",
+        "if: p,q",
+        "order: initializer,object, z = 1",
+        "function: p,q",
+      ]);
+      expect(exitCode).toBe(0);
+    });
+
     it("regexp", () => {
       expectPrinted("/x/g", "/x/g");
       expectPrinted("/x/i", "/x/i");
@@ -5888,6 +5996,66 @@ it.concurrent("doesn't crash on a deeply nested import() or require() of a long 
         }
       }
     }
+    console.log("ok");
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout: "ok\n",
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
+// A loop is not visited once the stack has run out. Its label then has no loop to take.
+it.concurrent("reports the stack overflow when the stack runs out between a label and its loop", async () => {
+  const script = `
+    const OVERFLOW = "Maximum call stack size exceeded";
+    const transpiler = new Bun.Transpiler({ loader: "js" });
+    const error = source => {
+      try {
+        transpiler.scan(source);
+      } catch (e) {
+        return e instanceof AggregateError ? e.errors[0] : e;
+      }
+    };
+    // Most of the depth is "if": the visit pass needs more stack for one than the parse pass does.
+    const ifs = count => Buffer.alloc(count * 5, "if(x)").toString();
+    const overflows = depth => error(ifs(depth) + ";")?.message === OVERFLOW;
+    // The depth limit differs between builds. Double the depth until the transpiler throws, then bisect.
+    let shallow = 0;
+    let deep = 128;
+    while (!overflows(deep)) {
+      shallow = deep;
+      if ((deep *= 2) > 1 << 20) throw new Error("no stack overflow at a depth of " + shallow);
+    }
+    while (deep - shallow > 1) {
+      const middle = (shallow + deep) >> 1;
+      if (overflows(middle)) deep = middle;
+      else shallow = middle;
+    }
+    // A few levels before the limit, the stack runs out in the loops. One more label in front moves
+    // that place by the distance between a label and its statement.
+    let found = false;
+    for (let labels = 0; labels < 64 && !found; labels++) {
+      let source = ifs(Math.max(shallow - 8, 0));
+      for (let i = 0; i < labels; i++) source += "p" + i + ":";
+      for (let i = 0; i < 128; i++) source += "l" + i + ":while(x)";
+      const e = error(source + ";");
+      if (e?.message !== OVERFLOW) throw e ?? new Error("no overflow");
+      // The parse pass reads the ")" only if it did not run out of stack itself.
+      if (error(source + ")")?.message === OVERFLOW) throw new Error("the parse pass ran out of stack");
+      // The error is at the loop when the label was visited and its loop was not.
+      found = source.startsWith("while(", e.position.offset);
+    }
+    if (!found) throw new Error("the stack never ran out between a label and its loop");
     console.log("ok");
   `;
   await using proc = Bun.spawn({

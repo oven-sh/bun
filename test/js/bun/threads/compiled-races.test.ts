@@ -224,6 +224,38 @@ test.concurrent.each([
   120_000,
 );
 
+test.concurrent(
+  "proof checks read an object that is returned field by field",
+  async () => {
+    const program = `
+      class Row {
+        constructor(size) { this.size = size; this.data = new Float64Array(size); }
+      }
+      function make(size) {
+        const row = new Row(size);
+        for (let i = 0; i < size; i++) row.data[i] = i;
+        return row;
+      }
+      function run() {
+        let sum = 0;
+        for (let size = 1; size < 100; size++) sum += make(size).data[size - 1] + make(size + 1).size;
+        return sum;
+      }
+      const kept = [new Row(1)];
+      kept[0].data = new Float64Array(2);
+      console.log(new Thread(run).join(), kept[0].data.length);
+    `;
+    using dir = tempDir("threads-returned-fields", { "main.js": program });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const flags = ["--aot-testing=ShareEverything", "--aot-harden=proof-checks", "--explain=statistics"];
+    const build = await run(bunExe(), "compile", ...flags, join(String(dir), "main.js"), "--outfile", executable);
+    expect(build.stdout + build.stderr).toMatch(/\bScalarizedCalls\W+[1-9]/);
+    expect(build.exitCode).toBe(0);
+    expect(await run(executable)).toEqual({ stdout: "9900 2\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 // Link assumes that these operations do not race, and runs again if the sharing analysis says that they can.
 describe.concurrent("what Link assumes of races", () => {
   async function build(text: string, ...flags: string[]) {

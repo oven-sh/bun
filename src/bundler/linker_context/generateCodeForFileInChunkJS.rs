@@ -247,6 +247,20 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
     let parts_live = &c.graph.parts_live[source_index];
 
+    // The `require` variable of the file has its value before anything in the wrapper runs.
+    // An unwrapped file has the declaration in a part of its own.
+    if flags.wrap != WrapKind::None
+        && let Some(require_ref) = c.live_own_require_ref(source_index as u32, ast.flags)
+    {
+        let declaration = c.own_require_declaration(temp_arena, require_ref);
+        match flags.wrap {
+            // Hoisted out of the closure, like the file's `var` declarations: in an import
+            // cycle another file can call a function of this file before the closure runs.
+            WrapKind::Esm => stmts.append(StmtListWhich::OutsideWrapperPrefix, declaration),
+            _ => stmts.inside_wrapper_prefix.append_directive(declaration),
+        }
+    }
+
     if namespace_export_part_index >= part_range.part_index_begin
         && namespace_export_part_index < part_range.part_index_end
         && parts_live.is_set(namespace_export_part_index as usize)

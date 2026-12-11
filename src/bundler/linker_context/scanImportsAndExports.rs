@@ -572,6 +572,12 @@ pub(crate) fn scan_imports_and_exports(
                     this.graph.meta.items_lifted_setter_param_mut()[source_index] = param;
                 }
 
+                if this.graph.ast.items_flags()[source_index]
+                    .contains(AstFlags::ASSIGNS_REQUIRE_REF)
+                {
+                    this.give_file_its_own_require(source_index_.get(), flag.wrap)?;
+                }
+
                 // Create the wrapper part for wrapped files. This is needed by a later step.
                 this.create_wrapper_for_file(
                     flag.wrap,

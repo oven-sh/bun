@@ -84,6 +84,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
 
     /// We may need to refer to the CommonJS "module" symbol for exports
     pub(crate) unbound_module_ref: Ref,
+    /// The `require` of a cjs output module, once a file owns a `require` of its own.
+    pub(crate) unbound_require_ref: Ref,
 
     /// We may need to refer to the "__promiseAll" runtime symbol
     pub(crate) promise_all_runtime_ref: Ref,
@@ -330,6 +332,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             cjs_runtime_ref: runtime_export(b"__commonJS").expect("infallible: runtime export"),
             esm_runtime_ref: runtime_export(b"__esm").expect("infallible: runtime export"),
             unbound_module_ref: Ref::NONE,
+            unbound_require_ref: Ref::NONE,
             promise_all_runtime_ref: runtime_export(b"__promiseAll")
                 .expect("infallible: runtime export"),
             // Browser runtime only (`RUNTIME_PRELOAD_BROWSER`).
@@ -1714,6 +1717,12 @@ impl<'a> LinkerContext<'_, 'a> {
             ..Default::default()
         }];
 
+        let bundle_require_ref = match self.options.output_format {
+            Format::Cjs => None, // use unbounded global
+            _ => runtime_require_ref,
+        };
+        let own_require_ref = self.live_own_require_ref(source_index.get(), ast.flags);
+
         let print_options = js_printer::Options {
             bundling: true,
             // TODO: IIFE
@@ -1754,10 +1763,8 @@ impl<'a> LinkerContext<'_, 'a> {
             } else {
                 Ref::NONE
             },
-            require_ref: match self.options.output_format {
-                Format::Cjs => None, // use unbounded global
-                _ => runtime_require_ref,
-            },
+            require_ref: own_require_ref.or(bundle_require_ref),
+            bundle_require_ref: own_require_ref.map(|_| bundle_require_ref),
             require_or_import_meta_source: Some(self),
             line_offset_tables: Some(
                 &self.graph.files.items_line_offset_table()[source_index.get() as usize],
@@ -2647,6 +2654,146 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         } else {
             ScanCssImportsResult::Ok
         }
+    }
+
+    /// Node gives each CommonJS module its own `require`, so a store into it stays in that
+    /// module. For a file with `ASSIGNS_REQUIRE_REF` this makes `require` a variable that a
+    /// new part declares, and every other file keeps the bundle's `require`.
+    pub(crate) fn give_file_its_own_require(
+        &mut self,
+        source_index: crate::IndexInt,
+        wrap: WrapKind,
+    ) -> Result<(), AllocError> {
+        let id = source_index as usize;
+        let output_format = self.options.output_format;
+        let target = self.graph.ast.items_target()[id];
+        // For a browser `require` is a global that scripts share.
+        let owns = target.is_server_side()
+            && match output_format {
+                Format::Esm => true,
+                // Node's documentation of single executable applications has the entry point
+                // of a bundle assign `require` for the whole bundle, so that store stays one
+                // into the `require` of the output module.
+                Format::Cjs => {
+                    target != Target::Node
+                        || !self.graph.files.items_entry_point_kind()[id].is_entry_point()
+                }
+                Format::Iife | Format::InternalBakeDev => false,
+            };
+        if !owns {
+            return Ok(());
+        }
+
+        let require_ref = self.graph.own_require_ref(source_index);
+        let require = self.graph.symbols.get_mut(require_ref).unwrap();
+        // The declaration reads the `require` of the output module, so it needs another name.
+        debug_assert!(!require.must_not_be_renamed());
+        require.kind = bun_ast::symbol::Kind::Hoisted;
+        self.graph.ast.items_flags_mut()[id].insert(AstFlags::OWNS_REQUIRE_REF);
+        if output_format == Format::Cjs && !self.unbound_require_ref.is_valid() {
+            self.unbound_require_ref = self.graph.generate_new_symbol(
+                Index::RUNTIME.get(),
+                bun_ast::symbol::Kind::Unbound,
+                b"require",
+            );
+        }
+
+        // A wrapped file prints the declaration at a fixed place of its wrapper
+        // (`generate_code_for_file_in_chunk_js`), so its part is empty.
+        let stmts = if wrap == WrapKind::None {
+            let arena = self.graph.arena();
+            let declaration = self.own_require_declaration(arena, require_ref);
+            bun_ast::StoreSlice::new_mut(arena.alloc_slice_fill_with(1, |_| declaration))
+        } else {
+            bun_ast::StoreSlice::EMPTY
+        };
+        let part_index = self.graph.add_part_to_file(
+            source_index,
+            Part {
+                stmts,
+                declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
+                    ref_: require_ref,
+                    is_top_level: true,
+                }])?,
+                can_be_removed_if_unused: true,
+                force_tree_shaking: true,
+                ..Default::default()
+            },
+        )?;
+        if output_format != Format::Cjs {
+            self.graph.generate_runtime_symbol_import_and_use(
+                source_index,
+                Index::part(part_index),
+                b"__require",
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The `require` variable of a file with `OWNS_REQUIRE_REF`, where a live part needs its
+    /// declaration. No live part stores into it elsewhere, and the file reads the bundle's.
+    pub(crate) fn live_own_require_ref(&self, source_index: u32, flags: AstFlags) -> Option<Ref> {
+        if !flags.contains(AstFlags::OWNS_REQUIRE_REF) {
+            return None;
+        }
+        let part = self.graph.own_require_part(source_index);
+        self.graph.parts_live[source_index as usize]
+            .is_set(part as usize)
+            .then(|| self.graph.own_require_ref(source_index))
+    }
+
+    /// `var require2 = __require;` for a file with `OWNS_REQUIRE_REF`.
+    pub(crate) fn own_require_declaration(&self, arena: &Bump, require_ref: Ref) -> Stmt {
+        let loc = Loc::EMPTY;
+        let value = if self.options.output_format == Format::Cjs {
+            // A cjs bundle can run where no `require` exists, so `typeof` guards the read.
+            let require = Expr::init_identifier(self.unbound_require_ref, loc);
+            let type_of = Expr::allocate(
+                arena,
+                E::Unary {
+                    op: bun_ast::OpCode::UnTypeof,
+                    value: require,
+                    flags: E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER,
+                },
+                loc,
+            );
+            let test = Expr::allocate(
+                arena,
+                E::Binary {
+                    op: bun_ast::OpCode::BinStrictEq,
+                    left: type_of,
+                    right: Expr::allocate(arena, E::EString::from_static(b"undefined"), loc),
+                },
+                loc,
+            );
+            Expr::allocate(
+                arena,
+                E::If {
+                    test,
+                    yes: Expr::allocate(arena, E::Undefined {}, loc),
+                    no: require,
+                },
+                loc,
+            )
+        } else {
+            Expr::init_identifier(self.graph.runtime_function(b"__require"), loc)
+        };
+        Stmt::allocate(
+            arena,
+            S::Local {
+                decls: G::DeclList::from_slice(&[G::Decl {
+                    binding: Binding::alloc(
+                        arena,
+                        bun_ast::b::Identifier { r#ref: require_ref },
+                        loc,
+                    ),
+                    value: Some(value),
+                }]),
+                ..Default::default()
+            },
+            loc,
+        )
     }
 
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped

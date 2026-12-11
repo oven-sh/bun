@@ -1731,7 +1731,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     // s() lives in the impl block above (deduped).
 
-    fn take_scope_uses(&mut self) -> js_ast::ast_result::ScopeUseList {
+    fn take_scope_uses(&mut self, assigns_require_ref: bool) -> js_ast::ast_result::ScopeUseList {
         use js_ast::ast_result::{ScopeUseList, ScopeUseSpan};
         if !self.track_scope_uses {
             return ScopeUseList::default();
@@ -1749,6 +1749,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `module.exports`.
         spans.push(file(self.exports_ref.inner_index()));
         spans.push(file(self.module_ref.inner_index()));
+        // The linker may make `require` a variable of this file. No use of it was recorded
+        // while it was an unbound global.
+        if assigns_require_ref {
+            spans.push(file(self.require_ref.inner_index()));
+        }
         // The parser may print a temporary or helper it generated in a deeper
         // scope than it referenced it in; not so its generated import items.
         fn generated(symbols: &[Symbol], scope: &Scope, spans: &mut Vec<ScopeUseSpan>) {
@@ -8922,7 +8927,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let ts_enums = self.compute_ts_enums_map(arena)?;
 
         let char_freq = self.compute_character_frequency().map(bun_alloc::ast_box);
-        let scope_uses = self.take_scope_uses();
+        let assigns_require_ref = self.options.bundle && {
+            let require = &self.symbols[self.require_ref.inner_index() as usize];
+            require.has_been_assigned_to()
+                && !require.must_not_be_renamed()
+                && !self.module_scope().contains_direct_eval
+        };
+        let scope_uses = self.take_scope_uses(assigns_require_ref);
 
         // Scope is not `Clone` (Vec/HashMap members), so move it out and leave
         // a default behind. `to_ast` is terminal.
@@ -8999,6 +9010,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
+            assigns_require_ref,
             commonjs_module_exports_assigned_deoptimized: self
                 .commonjs_module_exports_assigned_deoptimized,
             top_level_await_keyword: self.top_level_await_keyword,

@@ -7,6 +7,7 @@ use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use crate::bundled_ast::Flags as AstFlags;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -1390,6 +1391,7 @@ struct ChunkLayout<'a, 'ctx> {
     part_ranges: Vec<PartRange>,
     parts_prefix: Vec<PartRange>,
     /// A namespace object exists before any file runs: these print ahead of `part_ranges`.
+    /// So does the `require` variable of a file with `OWNS_REQUIRE_REF`.
     namespace_objects: Vec<PartRange>,
     chunk_index: u32,
 }
@@ -1441,6 +1443,9 @@ impl ChunkLayout<'_, '_> {
         if can_be_split {
             let parts_live = &self.c.graph.parts_live[source_index as usize];
             let end = if leaves { parts.len() as u32 } else { run.end };
+            let own_require_part = self.c.graph.ast.items_flags()[source_index as usize]
+                .contains(AstFlags::OWNS_REQUIRE_REF)
+                .then(|| self.c.graph.own_require_part(source_index));
             for part_index in run.begin..end {
                 let is_namespace_export = part_index == bun_ast::NAMESPACE_EXPORT_PART_INDEX;
                 if parts_live.is_set(part_index as usize)
@@ -1451,9 +1456,10 @@ impl ChunkLayout<'_, '_> {
                 {
                     let is_runtime = source_index == Index::RUNTIME.value();
                     // The part is empty in the dev server format, which takes one range per file.
-                    if is_namespace_export
+                    if (is_namespace_export
                         && !is_runtime
-                        && !parts[part_index as usize].stmts.slice().is_empty()
+                        && !parts[part_index as usize].stmts.slice().is_empty())
+                        || own_require_part == Some(part_index)
                     {
                         self.namespace_objects.push(PartRange {
                             source_index: Index::init(source_index),

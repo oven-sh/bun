@@ -1474,6 +1474,30 @@ fn is_unsupported(compiler: &[(Vec<u8>, Json)]) -> bool {
         || matches!(get("alwaysStrict"), Some(Json::Bool(false)))
 }
 
+/// `checkOrders`: the order in which the harness asks the checker about the files of a test.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CheckOrder {
+    Default,
+    Reverse,
+    Isolated,
+    TypesFirst,
+    EditorFirst,
+}
+
+impl CheckOrder {
+    /// `parseHarnessOption`. Returns `None` for an order that typescript-go doesn't have.
+    fn parse(value: Option<&String>) -> Option<CheckOrder> {
+        Some(match value.map(|it| it.to_lowercase()).as_deref() {
+            None | Some("default") => CheckOrder::Default,
+            Some("reverse") => CheckOrder::Reverse,
+            Some("isolated") => CheckOrder::Isolated,
+            Some("typesfirst") => CheckOrder::TypesFirst,
+            Some("editorfirst") => CheckOrder::EditorFirst,
+            Some(_) => return None,
+        })
+    }
+}
+
 /// The extra output that `run_one` produces besides the errors.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Also {
@@ -1573,6 +1597,8 @@ fn run_one(
     declaration_files: Option<&(Vec<Unit>, Vec<Unit>)>,
 ) -> Option<Ran> {
     let Parsed { mut units, links } = units_of(code, path);
+    // `t.Fatalf`
+    let order = CheckOrder::parse(settings.get("checkorder"))?;
     let cwd = absolute(
         settings.get("currentdirectory").map_or("", |s| s.as_str()),
         SRC,
@@ -2010,7 +2036,8 @@ fn run_one(
             pre.options.trace_resolution = false;
             let pre = check(pre, None);
             let mut project = parsed_command_line();
-            project.options.emits_first = true;
+            // `emitInOrder`: an isolated `postProgram` emits nothing. Each file is emitted by a program of its own.
+            project.options.emits_first = order != CheckOrder::Isolated;
             let traces_resolution = project.options.trace_resolution;
             let after_file = match also {
                 Also::TypesAndSymbols => Some(&write_types as AfterFile),

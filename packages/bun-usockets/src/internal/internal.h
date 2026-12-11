@@ -640,7 +640,21 @@ struct us_listen_socket_t {
   unsigned char accept_paused;
   /* Another process can accept on this socket too: it was sent over IPC or adopted from a descriptor (bsd_accept_socket). */
   unsigned char shared;
+#ifdef LIBUS_USE_EPOLL
+  struct us_accept_turns_t *turns;
+#endif
 };
+
+/* Takes the descriptor. The socket can be closed already, or NULL. */
+struct us_socket_t *us_internal_open_accepted_socket(struct us_listen_socket_t *listen_socket, LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr);
+
+#ifdef LIBUS_USE_EPOLL
+void us_internal_accept_turns_join(struct us_listen_socket_t *listener, int options);
+void us_internal_accept_turns_leave(struct us_listen_socket_t *listener);
+/* Returns whether another listener has taken the descriptor. */
+int us_internal_accept_turns_pass_on(struct us_accept_turns_t *turns, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t now_ns);
+void us_internal_accept_turns_open_inbox(struct us_loop_t *loop);
+#endif
 
 void us_internal_socket_group_link_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);
 void us_internal_socket_group_unlink_connecting_socket(us_socket_group_r group, struct us_connecting_socket_t *c);

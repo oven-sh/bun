@@ -166,6 +166,8 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* With LIBUS_LISTEN_REUSE_PORT, on Linux: see accept_turns.c. */
+    LIBUS_LISTEN_TAKE_TURNS = 512,
 };
 
 /* Library types publicly available */

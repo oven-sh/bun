@@ -463,6 +463,10 @@ impl ServerConfig {
             bun_uws_sys::LIBUS_LISTEN_EXCLUSIVE_PORT
         };
 
+        if self.reuse_port && bun_jsc::js_threads::enabled() {
+            out |= bun_uws_sys::LIBUS_LISTEN_TAKE_TURNS;
+        }
+
         if self.ipv6_only {
             out |= bun_uws_sys::LIBUS_SOCKET_IPV6_ONLY;
         }

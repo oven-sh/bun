@@ -365,6 +365,9 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
     ls->shared = 0;
+#ifdef LIBUS_USE_EPOLL
+    ls->turns = NULL;
+#endif
 
     /* Link into the group so close_all() / test-isolation can find it. */
     ls->next = group->head_listen_sockets;
@@ -393,6 +396,10 @@ struct us_listen_socket_t *us_socket_group_listen(struct us_socket_group_t *grou
     if (options & LIBUS_LISTEN_DEFER_ACCEPT) {
         ls->deferred_accept = bsd_set_defer_accept(us_poll_fd(p));
     }
+
+#ifdef LIBUS_USE_EPOLL
+    if (options & LIBUS_LISTEN_TAKE_TURNS) us_internal_accept_turns_join(ls, options);
+#endif
 
     return ls;
 }
@@ -469,6 +476,9 @@ void us_listen_socket_close(struct us_listen_socket_t *ls) {
         us_poll_stop((struct us_poll_t *) s, loop);
         bsd_close_socket(us_poll_fd((struct us_poll_t *) s));
 
+#ifdef LIBUS_USE_EPOLL
+        if (ls->turns) us_internal_accept_turns_leave(ls);
+#endif
         us_internal_listen_socket_ssl_free(ls);
 
         /* Unlink from group->head_listen_sockets (singly-linked). */

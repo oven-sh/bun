@@ -8,7 +8,7 @@
 use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
-use crate::bind::{Parent, PatParent, ScopeId, SymbolId};
+use crate::bind::{PatParent, ScopeId, SymbolId};
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -323,7 +323,6 @@ impl Checker<'_, '_> {
             };
             if is_valid_type_only_alias_use_site(hir, hir.node(e))
                 || self.is_never_checked(hir[e].pos)
-                || self.is_left_of_misplaced_export(file, e, sym)
             {
                 continue;
             }
@@ -337,22 +336,6 @@ impl Checker<'_, '_> {
                 symbol.name,
             );
         }
-    }
-
-    /// True if `e` is `a` in `export = a.b` or `export default a.b` in a function or block, and the alias `a` is
-    /// `unknownSymbol`. `resolveEntityName` returns that for `a.b`, so `a.b` isn't checked.
-    fn is_left_of_misplaced_export(&mut self, file: FileId, e: ExprId, alias: Sym) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let mut whole = e;
-        while let Parent::Expr(parent) = bound.parent_of_expr(whole)
-            && matches!(hir[parent].kind, ExprKind::Dot { obj, .. } if obj == whole)
-        {
-            whole = parent;
-        }
-        let is_misplaced = matches!(bound.parent_of_expr(whole), Parent::Stmt(s)
-            if matches!(hir[s].kind, StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_))
-                && !matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)));
-        whole != e && is_misplaced && self.flags_of_alias_target(alias).is_none()
     }
 }
 

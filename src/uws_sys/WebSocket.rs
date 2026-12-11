@@ -177,14 +177,16 @@ pub struct WebSockets {
     contexts: RefCell<Vec<Rc<WebSocketUpgradeContext>>>,
     topics: RefCell<Topics<&'static AnyWebSocket>>,
     shared: OnceCell<&'static SharedDeflate>,
+    /// Has its tick handler. The current loop can be that of another Thread when it is dropped.
+    loop_: OnceCell<&'static Loop>,
     /// Pinned because the loop, the app and the contexts store pointers to this struct.
     _pin: PhantomPinned,
 }
 
 impl Drop for WebSockets {
     fn drop(&mut self) {
-        if !self.contexts.get_mut().is_empty() {
-            c::uws_loop_remove_tick_handler(ptr::from_mut(self).cast());
+        if let Some(loop_) = self.loop_.take() {
+            c::uws_loop_remove_tick_handler(loop_, ptr::from_mut(self).cast());
         }
     }
 }
@@ -195,6 +197,7 @@ impl WebSockets {
             contexts: RefCell::default(),
             topics: RefCell::default(),
             shared: OnceCell::new(),
+            loop_: OnceCell::new(),
             _pin: PhantomPinned,
         })
     }
@@ -220,10 +223,12 @@ impl WebSockets {
             this.topics.borrow_mut().drain_all();
         }
 
+        let loop_ = *self.loop_.get_or_init(|| {
+            let loop_ = Loop::get();
+            c::uws_loop_add_tick_handler(loop_, ptr::from_ref(self).cast(), drain);
+            loop_
+        });
         let mut contexts = self.contexts.borrow_mut();
-        if contexts.is_empty() {
-            c::uws_loop_add_tick_handler(ptr::from_ref(self).cast(), drain);
-        }
         let index = contexts.iter().position(|context| {
             context.key == key && (!key.is_null() || context.behavior.get() == behavior)
         });
@@ -241,7 +246,7 @@ impl WebSockets {
             let vtable = unsafe { &*ptr::from_ref(&VTABLE).cast() };
             // SAFETY: `contexts` keeps `context` alive for as long as the app has sockets. Only an upgrade adds
             // sockets to the group, so the handlers only receive `AnyWebSocket`s.
-            unsafe { context.group.init(Loop::get(), Some(vtable), owner) };
+            unsafe { context.group.init(loop_, Some(vtable), owner) };
             contexts.push(context);
             contexts.len() - 1
         });
@@ -1197,10 +1202,11 @@ mod c {
 
     unsafe extern "C" {
         pub(super) safe fn uws_loop_add_tick_handler(
+            loop_: &Loop,
             key: *const c_void,
             handler: extern "C" fn(*const c_void),
         );
-        pub(super) safe fn uws_loop_remove_tick_handler(key: *const c_void);
+        pub(super) safe fn uws_loop_remove_tick_handler(loop_: &Loop, key: *const c_void);
         pub(super) safe fn uws_loop_shared_deflate() -> *const c_void;
         pub(super) fn uws_res_destroy_for_upgrade(ssl: c_int, socket: &us_socket_t);
         pub(super) safe fn uws_res_end_upgrade_headers(res: &Http1Response);

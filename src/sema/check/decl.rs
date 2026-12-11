@@ -4249,20 +4249,14 @@ impl<'p, 's> Checker<'p, 's> {
             self.error_at(at, 2315, &[Arg::Sym(sym)]);
             return None;
         }
-        // `missingAugmentsTag`, `IsExpressionWithTypeArguments`
-        let is_heritage_element = is_js
+        // `missingAugmentsTag`: `isJs && ast.IsExpressionWithTypeArguments(node)`. The class name of an `@implements`
+        // tag is a type reference.
+        let missing_augments_tag = is_js
             && match node {
-                Ok(node) => {
-                    let mut lists = hir.classes.iter().map(|c| c.implements);
-                    lists.any(|list| hir.ids(list).any(|t| t == node))
-                        || hir
-                            .interfaces
-                            .iter()
-                            .any(|x| hir.ids(x.extends).any(|t| t == node))
-                }
+                Ok(node) => hir.kind(hir.node(node)) == Kind::ExpressionWithTypeArguments,
                 Err(_) => true,
             };
-        let code = match (least == most, is_heritage_element) {
+        let code = match (least == most, missing_augments_tag) {
             (true, false) => 2314,
             (false, false) => 2707,
             (true, true) => 8026,
@@ -4282,6 +4276,20 @@ impl<'p, 's> Checker<'p, 's> {
         is_js.then_some(most)
     }
 
+    /// `isHeritageTypeReference` for a type reference in a JSDoc comment: true if `node` is the class name of an
+    /// `@implements`, `@augments` or `@extends` tag. The binder gives those the scope of their class.
+    fn is_heritage_type_reference(&self, file: FileId, node: TypeNodeId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let scope = bound.type_scope[node.idx()];
+        match scope.is_some().then(|| bound.scopes[scope.idx()].kind) {
+            Some(ScopeKind::Class(class)) => {
+                hir.ids(hir[class].implements).any(|it| it == node)
+                    || (hir.augments_tags_of(class).iter()).any(|tag| tag.class_name == node)
+            }
+            _ => false,
+        }
+    }
+
     /// `getIntendedTypeFromJSDocTypeReference`
     pub(super) fn get_intended_type_from_jsdoc_type_reference(
         &mut self,
@@ -4292,7 +4300,10 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Ref { name, args } = hir[node].kind else {
             return None;
         };
-        if name.len() != 1 || !hir.is_in_jsdoc(hir[node].pos) {
+        if name.len() != 1
+            || !hir.is_in_jsdoc(hir[node].pos)
+            || self.is_heritage_type_reference(file, node)
+        {
             return None;
         }
         let name = hir[name.at(0)].text;

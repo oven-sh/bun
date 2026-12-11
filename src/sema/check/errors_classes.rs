@@ -118,8 +118,7 @@ impl<'p> Checker<'p, '_> {
         let hir = self.hir(file);
         let extends = hir[c].extends;
         for tag in hir.augments_tags_of(c) {
-            // It's an `ExpressionWithTypeArguments`, so `getIntendedTypeFromJSDocTypeReference` doesn't apply.
-            let tagged = self.get_type_reference_type(file, tag.class_name);
+            let tagged = self.type_from_node(file, tag.class_name);
             let TypeNodeKind::Ref { name, .. } = hir[tag.class_name].kind else {
                 continue;
             };

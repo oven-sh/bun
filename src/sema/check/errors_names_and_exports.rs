@@ -151,8 +151,7 @@ impl Checker<'_, '_> {
                 }
                 return;
             }
-            // After `implements`, and after an interface's `extends`, the names form a property access, not a
-            // `QualifiedName`.
+            // In a heritage clause, names with a `?.` between them form a property access, not a `QualifiedName`.
             if hir.kind(hir.node(names)) == Kind::QualifiedName {
                 if expected.intersects(SymFlags::TYPE) {
                     let texts: smallvec::SmallVec<[Atom; 8]> = hir.texts(names).collect();

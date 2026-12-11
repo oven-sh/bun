@@ -27423,6 +27423,82 @@ const k2d = /** @type {const} */ (/** @satisfies {Missing} */ (1));
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript parses the class name of an `@implements` or `@extends` tag as a type reference, like a name after
+    // `implements`.
+    test("JSDoc: the class name of `@implements` and of `@extends` is a type reference", async () => {
+      using dir = project({
+        "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true, "allowJs": true, "checkJs": true, "noUnusedLocals": true}}`,
+        "ns.d.ts": `declare namespace ns { const value: number; interface I { x: number } }
+declare function callable(): void;
+interface callable { x: number }
+`,
+        "a.js": `// A builtin name is the global interface, or a class of that name.
+/** @implements {Number} */
+export class N {}
+class Boolean { value = true; }
+/** @implements {Boolean} */
+export class B { value = false; }
+/** @implements {Object<string, number>} */
+export class O {}
+// A qualified name that is a value, and one whose left side is a type.
+/** @implements {ns.value} */
+export class V {}
+/** @implements {ns.I.x} */
+export class X {}
+// No member of the enclosing class is suggested.
+export class Outer {
+  static Foo = 1;
+  bar = 2;
+  m() {
+    /** @implements {Foo} */
+    class Inner {}
+    /** @implements {bar} */
+    class Inner2 {}
+    return [Inner, Inner2];
+  }
+}
+// The name in the tag is a use of the function in the body of the first statement.
+if (callable) {
+  /** @implements {callable} */
+  class Used { x = 1; }
+  console.log(Used);
+}
+if (callable) {
+  class Unused { x = 1; }
+  console.log(Unused);
+}
+// The variable that the first name of a value resolves to is read.
+export function implemented() {
+  const ns = { value: 1 };
+  /** @implements {ns.value} */
+  class C {}
+  return C;
+}
+export function extended() {
+  const ns = { value: 1 };
+  /** @extends {ns.value} */
+  class D extends Outer {}
+  return D;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(3,14): error TS2420: Class 'N' incorrectly implements interface 'Number'.
+          Type 'N' is missing the following properties from type 'Number': toFixed, toExponential, toPrecision
+        a.js(7,18): error TS2315: Type 'Object' is not generic.
+        a.js(10,18): error TS2749: 'ns.value' refers to a value, but is being used as a type here. Did you mean 'typeof ns.value'?
+        a.js(12,23): error TS2713: Cannot access 'I.x' because 'I' is a type, but not a namespace. Did you mean to retrieve the type of the property 'x' in 'I' with 'I["x"]'?
+        a.js(19,22): error TS2304: Cannot find name 'Foo'.
+        a.js(21,22): error TS2304: Cannot find name 'bar'.
+        a.js(32,5): error TS2774: This condition will always return true since this function is always defined. Did you mean to call it instead?
+        a.js(39,20): error TS2749: 'ns.value' refers to a value, but is being used as a type here. Did you mean 'typeof ns.value'?
+        a.js(45,17): error TS2749: 'ns.value' refers to a value, but is being used as a type here. Did you mean 'typeof ns.value'?
+        a.js(45,20): error TS8023: JSDoc '@extends value' does not match the 'extends Outer' clause."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2502 for a `this` parameter typed `typeof this` or `typeof this.k`", async () => {
       using dir = project({
         "a.ts": `declare const any0: any;

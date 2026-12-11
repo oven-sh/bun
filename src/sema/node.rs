@@ -250,8 +250,8 @@ parts! {
     NameLiteral = 19,
     /// `Namespace` of a `JsxNamespacedName`. It belongs to the HIR node of the tag name, or of the attribute.
     Namespace = 20,
-    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in a heritage clause. It
-    /// belongs to the HIR node of that name.
+    /// The `QualifiedName` that ends with a name, which is a `PropertyAccessExpression` in an
+    /// `ExpressionWithTypeArguments`. It belongs to the HIR node of that name.
     Qualified = 21,
     /// The literal of a `LiteralType`; the `SymbolKeyword` of `unique symbol`.
     Literal = 22,
@@ -2515,12 +2515,15 @@ impl<'s> File<'s> {
                 Keyword::Intrinsic => Kind::IntrinsicKeyword,
             },
             // `parseTypeHeritageClauseElement`, `isValidHeritageTypeReferenceExpression`: an element of a heritage clause
-            // is a type reference, unless its name has a `?.` or it's from an `@implements` tag.
+            // is a type reference, unless its name has a `?.`. The class name of an `@implements` tag never has one
+            // (`parseJSDocHeritageTypeReference`). The name is tested first, because the parent needs the file's table
+            // of parents.
             TypeNodeKind::Ref { name, .. }
-                if matches!(
-                    self.parent(node).part(),
-                    Some(Part::Extends | Part::Implements)
-                ) && (self.is_optional_chain(name) || self.is_in_jsdoc(self[t].pos)) =>
+                if self.is_optional_chain(name)
+                    && matches!(
+                        self.parent(node).part(),
+                        Some(Part::Extends | Part::Implements)
+                    ) =>
             {
                 Kind::ExpressionWithTypeArguments
             }

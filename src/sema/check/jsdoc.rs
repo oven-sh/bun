@@ -218,8 +218,7 @@ pub(super) fn closing_bracket_after(text: &[u8], from: usize) -> u32 {
 }
 
 /// From `parseTag`. True if the parser for the tag `name` consumes any `{` that follows the name, as
-/// `parseJSDocTypeExpression`, `parseExpressionWithTypeArgumentsForAugments` and
-/// `tryParseImportClause` do.
+/// `parseJSDocTypeExpression`, `parseJSDocHeritageTypeReference` and `tryParseImportClause` do.
 fn jsdoc_tag_takes_brace(name: &[u8]) -> bool {
     matches!(
         name,
@@ -1591,7 +1590,7 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        let class_name = self.parse_expression_with_type_arguments_for_augments();
+        let class_name = self.parse_jsdoc_heritage_type_reference();
         self.parse_trailing_tag_comments(start, self.scanner.full_start, margin, indent_text);
         TagKind::Implements(class_name)
     }
@@ -1604,7 +1603,7 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        let class_name = self.parse_expression_with_type_arguments_for_augments();
+        let class_name = self.parse_jsdoc_heritage_type_reference();
         self.parse_trailing_tag_comments(start, self.scanner.full_start, margin, indent_text);
         TagKind::Augments(class_name, tag_name.text.clone())
     }
@@ -1640,10 +1639,9 @@ impl<'a, 's> Reader<'a, 's> {
         kind
     }
 
-    /// `parseExpressionWithTypeArgumentsForAugments`
-    fn parse_expression_with_type_arguments_for_augments(&mut self) -> ClassName<'a> {
+    /// `parseJSDocHeritageTypeReference`
+    fn parse_jsdoc_heritage_type_reference(&mut self) -> ClassName<'a> {
         let used_brace = self.parse_optional(JSDocToken::OpenBrace);
-        // `parsePropertyAccessEntityNameExpression`
         let mut name = vec![self.parse_jsdoc_identifier_name(Some(1003))];
         while self.parse_optional(JSDocToken::Dot) {
             name.push(self.parse_jsdoc_identifier_name(Some(1003)));
@@ -2436,7 +2434,7 @@ pub mod syntax {
         pub entry: JSDocScannerState,
     }
 
-    /// The `ExpressionWithTypeArguments` of `@implements`, `@augments` and `@extends`.
+    /// The `TypeReference` of `@implements`, `@augments` and `@extends`.
     pub struct ClassName<'a> {
         /// `a.b.c`
         pub name: Vec<Name<'a>>,

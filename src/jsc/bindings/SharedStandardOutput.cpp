@@ -88,7 +88,7 @@ private:
                 m_didChange.notifyAll();
             }
             output->isDone = true;
-            Bun__VmHandle__postTask(output->writer.get(), new WebCore::EventLoopTask([fd] {
+            Bun__VmHandle__postTask(output->writer.get(), new WebCore::EventLoopTask([fd](WebCore::ScriptExecutionContext&) {
                 settleQueuedOutput(*JSC::VMGroup::currentVM(), fd);
             }));
         }

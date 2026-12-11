@@ -1551,7 +1551,9 @@ pub enum NameKind {
     ComputedString,
     /// `[0]`
     ComputedNumber,
-    /// The name of a JSX attribute: `a`, `a-b`, `a:b`. A spread attribute has this kind too.
+    /// The name of a JSX attribute: `a`, `a-b`, `a:b`. A missing identifier has no text, also on either side of the
+    /// `:`, and `parseJsxIdentifierName` makes one of a `#name`: the name of `#a` is empty, and that of `a:#b` is
+    /// `a:`. A spread attribute has this kind too.
     Jsx,
 }
 
@@ -1562,8 +1564,9 @@ pub struct Prop {
     pub key: PropKey,
     pub name_kind: NameKind,
     pub value: ExprId,
+    /// Position of the name. A JSX attribute's name that is a missing identifier is where the `#name` before it ends.
     pub pos: u32,
-    /// Position of its first token: a modifier, `get`, `set`, `*`, `...`, or `pos`.
+    /// Position of its first token: a modifier, `get`, `set`, `*`, `...`, that `#name`, or `pos`.
     pub start: u32,
     /// `node.End()`. 0 if the parser didn't record it.
     pub end: u32,
@@ -1579,7 +1582,7 @@ pub fn is_intrinsic_jsx_name(name: &[u8]) -> bool {
 #[derive(Copy, Clone, Debug)]
 pub struct Jsx {
     /// `TagName` of the opening element. `NONE` for a fragment. A name that isn't an identifier outside JSX is a
-    /// `String`: `a-b`, `a:b`.
+    /// `String`: `a-b`, `a:b`. In a `String` with a `:`, a missing identifier has no text, as in `NameKind::Jsx`.
     pub tag: ExprId,
     /// `TagName` of the `JsxClosingElement`. `NONE` for `<tag />` and for a fragment. A missing
     /// expression if the name or the whole tag is missing. After a syntax error the two names may

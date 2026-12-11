@@ -635,13 +635,25 @@ pub(crate) fn jsx_identifier_end(text: &[u8], mut at: usize) -> usize {
     }
 }
 
-/// `jsx_identifier_end`, plus the `:name` of `parseJsxAttributeName` and `parseJsxTagName`.
+/// The end of what `parseJsxIdentifierName` consumes at `at`: a JSX identifier, or a `#name`, which leaves a missing
+/// identifier where it ends. A `#!` isn't a token of that kind. Returns `at` if it consumes nothing.
+pub(crate) fn jsx_identifier_name_end(text: &[u8], at: usize) -> usize {
+    match (text.get(at), text.get(at + 1)) {
+        (Some(b'#'), Some(b'!')) => at,
+        // No name follows the `#`.
+        (Some(b'#'), Some(b'0'..=b'9')) => at + 1,
+        (Some(b'#'), _) => identifier_end(text, at + 1),
+        _ => jsx_identifier_end(text, at),
+    }
+}
+
+/// `jsx_identifier_name_end`, plus the `:name` of `parseJsxAttributeName` and `parseJsxTagName`.
 fn jsx_name_end(text: &[u8], at: usize) -> usize {
-    let end = jsx_identifier_end(text, at);
+    let end = jsx_identifier_name_end(text, at);
     let colon = skip_trivia(text, end);
     if text.get(colon) == Some(&b':') {
         let name = skip_trivia(text, colon + 1);
-        let name_end = jsx_identifier_end(text, name);
+        let name_end = jsx_identifier_name_end(text, name);
         // The name after the `:` may be missing.
         return if name_end > name { name_end } else { colon + 1 };
     }
@@ -1377,6 +1389,8 @@ impl<'s> Checker<'_, 's> {
     pub(super) fn end_of_jsx_attr_name(&self, file: FileId, p: PropId) -> u32 {
         let hir = self.hir(file);
         match hir.props.get(p.idx()) {
+            // A missing identifier, whatever follows it.
+            Some(prop) if prop.key == PropKey::Name(known::empty) => prop.pos,
             Some(prop) => jsx_name_end(&hir.text, prop.pos as usize) as u32,
             None => 0,
         }
@@ -1764,9 +1778,10 @@ impl Checker<'_, '_> {
                 _ => 0,
             },
             NodeData::Paren(p) => hir.parens[p.idx()].2,
-            NodeData::Part(Part::Namespace | Part::LocalName, _) => {
-                jsx_identifier_end(&hir.text, hir.start(node) as usize) as u32
-            }
+            NodeData::Part(Part::Namespace | Part::LocalName, _) => match hir.is_missing(node) {
+                true => hir.start(node),
+                false => jsx_identifier_end(&hir.text, hir.start(node) as usize) as u32,
+            },
             NodeData::Part(Part::ImportClause, row) => match hir.data(row) {
                 NodeData::Stmt(s) => match hir[s].kind {
                     StmtKind::Import(i) => hir[i].clause_end,

@@ -72,6 +72,10 @@ function testCases(command: () => string[], takesAnyOption = true) {
     const cmd = ["sh", "-c", `ulimit -d ${limit} && exec "$@"`, "sh", ...command(), name];
     expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
+  test.concurrent.skipIf(process.platform !== "linux").each(["each stack ends in a guard"])(
+    "%s",
+    passesWith(oneCarrier),
+  );
   // Each Thread takes three, so they run out at each step in turn.
   test.concurrent.each([128, 129, 130])("Threads listen until none of %d descriptors is left", async limit => {
     const cmd = ["sh", "-c", `ulimit -n ${limit} && exec "$@"`, "sh", ...command()];

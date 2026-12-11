@@ -480,6 +480,33 @@ const cases = {
     assert.deepStrictEqual(joinAll(threads), [780, 780, 780, 780]);
   },
 
+  "each stack ends in a guard"() {
+    const memory = fs.openSync("/proc/self/mem");
+    function readHere(descriptor, size, position) {
+      const buffer = Buffer.alloc(size);
+      return buffer.toString("latin1", 0, fs.readSync(descriptor, buffer, 0, size, position));
+    }
+    function hasGuard() {
+      const descriptor = fs.openSync("/proc/thread-self/syscall");
+      const stackPointer = Number(readHere(descriptor, 256, 0).split(" ").at(-2));
+      fs.closeSync(descriptor);
+      const end = stackPointer - 8 * 2 ** 20;
+      for (const [, address] of fs.readFileSync("/proc/self/maps", "latin1").matchAll(/-(\w+) ---p/g))
+        if (parseInt(address, 16) > end && parseInt(address, 16) < stackPointer) return true;
+      try {
+        for (let address = stackPointer; address > end; address -= 2 ** 16) readHere(memory, 1, address);
+      } catch (error) {
+        return error.code === "EIO";
+      }
+      return false;
+    }
+    // The last one waits until it is alone, or a helper would read for it.
+    const [started, meet] = [barrier(101), barrier(101)];
+    const others = many(100, () => JSON.parse("0", () => (started(), meet())));
+    started();
+    assert(new Thread(() => JSON.parse("0", () => (meet(), joinAll(others), hasGuard()))).join());
+  },
+
   "a wait below native code for a Thread of the same stack"() {
     const [first, second] = [barrier(2), barrier(2)];
     const plain = new Thread(() => (first(), Bun.sleepSync(5), second()));

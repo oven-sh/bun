@@ -15,6 +15,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 
 namespace Bun::Bindgen {
@@ -23,6 +24,7 @@ extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
 
 uint64_t becomeOwner(JSC::VM& vm)
 {
+    JSC::ThreadScheduler::keepCurrentThreadOnVM(vm);
     return Bun__JSThreads__ownerOfSeat() ?: JSC::JSThread::currentID(vm);
 }
 

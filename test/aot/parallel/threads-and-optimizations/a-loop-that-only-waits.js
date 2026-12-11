@@ -79,6 +79,16 @@ race(
   () => (options.last = true),
 );
 
+function worker() {}
+worker.stop = false;
+race(
+  "a property of a function",
+  () => {
+    while (!worker.stop);
+  },
+  () => (worker.stop = true),
+);
+
 class Gate {
   isOpen() {
     return false;

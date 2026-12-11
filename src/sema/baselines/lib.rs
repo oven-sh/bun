@@ -1967,7 +1967,7 @@ fn run_one(
     type AfterFile<'a> =
         &'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, bun_sema::program::FileId) + Sync);
     // The baselines of these orders are those of one schedule, so none of the others is tried.
-    let has_own_schedule = order == CheckOrder::Isolated;
+    let has_own_schedule = matches!(order, CheckOrder::Reverse | CheckOrder::Isolated);
     let check = |project: Project, after_file: Option<AfterFile>| {
         let request = Request {
             compiler_options: &[],
@@ -2083,6 +2083,12 @@ fn run_one(
             bun_sema_driver::sort_and_deduplicate(&mut whole.diagnostics);
             whole
         };
+    // `getCheckerDiagnostics`, for `reverse`: the files are checked one at a time, the last one first. `emitInOrder`
+    // emits them in that order too, as `Emit` does in every order.
+    let visits = match order {
+        CheckOrder::Reverse => bun_sema::resolve::Visits::LastFileFirst,
+        _ => bun_sema::resolve::Visits::EveryFile,
+    };
     // `compileFilesWithHost`: `preProgram` is only checked. `postProgram` emits first, and the
     // types and symbols are read from it.
     let mut trace = None;
@@ -2099,6 +2105,7 @@ fn run_one(
             let mut project = project;
             project.options.emits_first = true;
             project.options.trace_resolution = false;
+            project.options.visits = visits;
             check(project, Some(&write_dts))
         }
         // typescript-go neither emits nor checks the `postProgram` of an isolated test. Here it's checked without
@@ -2130,9 +2137,11 @@ fn run_one(
             // `preCompilerOptions.TraceResolution = core.TSFalse`
             let mut pre = project;
             pre.options.trace_resolution = false;
+            pre.options.visits = visits.clone();
             let pre = check(pre, None);
             let mut project = parsed_command_line();
             project.options.emits_first = true;
+            project.options.visits = visits;
             let traces_resolution = project.options.trace_resolution;
             let after_file = match also {
                 Also::TypesAndSymbols => Some(&write_types as AfterFile),

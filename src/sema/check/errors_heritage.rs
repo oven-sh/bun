@@ -884,8 +884,7 @@ impl Checker<'_, '_> {
         {
             let mut later = 0;
             for &(f, declaration) in self.files().decls_of(sym).iter().skip(count) {
-                if self.position_in_program_order(f, 0) <= self.position_in_program_order(first, 0)
-                {
+                if self.position_in_check_order(f) <= self.position_in_check_order(first) {
                     later = 0;
                     break;
                 }

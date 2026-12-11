@@ -964,8 +964,15 @@ pub struct Files<'s> {
     /// The file order in which declarations of one symbol in several files are considered: it
     /// determines the order of overloads.
     pub order: &'s [FileId],
-    /// The index of each file in `order`, indexed by `FileId`.
+    /// The position of each file in the order in which the files are checked, indexed by `FileId`. That's its index in
+    /// `order`, unless `Options::visits` asks for another order.
     ranks: &'s [u32],
+    /// The files in the order in which they are checked.
+    #[cfg(feature = "baselines")]
+    visit_order: &'s [FileId],
+    /// The index of each file in `order`, indexed by `FileId`.
+    #[cfg(feature = "baselines")]
+    program_ranks: &'s [u32],
     /// `global_type` of every name below `known::sym_iterator`, indexed by atom number.
     global_types: &'s [GlobalType],
     /// Errors in what the options refer to, not attributable to any file.
@@ -8011,6 +8018,10 @@ impl<'s> Files<'s> {
             memo,
             order: &[],
             ranks: &[],
+            #[cfg(feature = "baselines")]
+            visit_order: &[],
+            #[cfg(feature = "baselines")]
+            program_ranks: &[],
             components: Components::EMPTY,
             global_types: &[],
             arrays_have_numeric_members: false,
@@ -8036,6 +8047,10 @@ impl<'s> Files<'s> {
         };
         let order: &'s [FileId] = slice_in(&files.declaration_order(&starts, &summaries), arena);
         files.order = order;
+        #[cfg(feature = "baselines")]
+        {
+            files.visit_order = order;
+        }
         if options.trace_resolution {
             log.extend(
                 lib_resolutions
@@ -8049,6 +8064,10 @@ impl<'s> Files<'s> {
             ranks[file.idx()] = rank as u32;
         }
         files.ranks = ranks;
+        #[cfg(feature = "baselines")]
+        {
+            files.program_ranks = files.ranks;
+        }
         // While this thread merges the symbols, other threads do the work that needs neither the symbols nor this
         // thread.
         let components: Guarded<Option<Components<'s>>> = Guarded::new(None);
@@ -8161,7 +8180,28 @@ impl<'s> Files<'s> {
             .into_iter()
             .filter_map(|name| files.global_type_symbol(name))
             .any(|array| files.members_in_table(array).iter().any(begins_with_digit));
+        #[cfg(feature = "baselines")]
+        files.set_visit_order(arena);
         files
+    }
+
+    /// Applies `Options::visits`: `reverse` and `isolated` of TypeScript's tests check the files in another order than
+    /// that of the program, or one of them alone.
+    #[cfg(feature = "baselines")]
+    fn set_visit_order(&mut self, arena: &'s Arena) {
+        let visited: Vec<FileId> = match &self.options.visits {
+            crate::resolve::Visits::EveryFile => return,
+            crate::resolve::Visits::LastFileFirst => self.order.iter().rev().copied().collect(),
+            crate::resolve::Visits::Only(name) => {
+                let is_named = |file: &FileId| self.module(*file).file_name() == &name[..];
+                self.order.iter().copied().filter(is_named).collect()
+            }
+        };
+        let ranks = arena.alloc_slice_fill_copy(self.modules.len(), u32::MAX);
+        for (rank, &file) in visited.iter().enumerate() {
+            ranks[file.idx()] = rank as u32;
+        }
+        (self.visit_order, self.ranks) = (slice_in(&visited, arena), ranks);
     }
 
     /// Loads the seeds of `prefetch` and every file that can be predicted from them to be in the
@@ -9306,9 +9346,37 @@ impl<'s> Files<'s> {
         self.modules[file.idx()].is_closed
     }
 
-    /// `fileIndexMap`: the index of `file` among the files of the program, which `compareNodes` uses.
+    /// The position of `file` in the order in which the files are checked. That's the order of the program, unless
+    /// `Options::visits` asks for another one. `u32::MAX` for a file that is never checked.
     #[inline]
     pub fn rank_of_file(&self, file: FileId) -> u32 {
+        self.ranks[file.idx()]
+    }
+
+    /// False if `Options::visits` asks for another order than that of the program, or for one file alone.
+    #[inline]
+    pub fn is_checked_in_program_order(&self) -> bool {
+        #[cfg(feature = "baselines")]
+        return self.options.visits == crate::resolve::Visits::EveryFile;
+        #[cfg(not(feature = "baselines"))]
+        true
+    }
+
+    /// The files in the order in which they are checked. `rank_of_file` is a file's index in it.
+    #[inline]
+    pub fn visit_order(&self) -> &'s [FileId] {
+        #[cfg(feature = "baselines")]
+        return self.visit_order;
+        #[cfg(not(feature = "baselines"))]
+        self.order
+    }
+
+    /// `fileIndexMap`: the index of `file` among the files of the program, which `compareNodes` uses.
+    #[inline]
+    pub fn index_in_program(&self, file: FileId) -> u32 {
+        #[cfg(feature = "baselines")]
+        return self.program_ranks[file.idx()];
+        #[cfg(not(feature = "baselines"))]
         self.ranks[file.idx()]
     }
 

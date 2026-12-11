@@ -995,7 +995,7 @@ impl Checker<'_, '_> {
         let module = Some(files.sym(cx.file, module));
         let until = files.rank_of_file(cx.file) as usize;
         files
-            .order
+            .visit_order()
             .iter()
             .take(until.saturating_add(1))
             .any(|&other| {

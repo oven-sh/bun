@@ -5688,8 +5688,8 @@ fn check_named_files(
     if lists_files_only {
         to_check.clear();
     }
-    // Program order (`program.files`): an imported file precedes its importers. A file's position in `to_check` is its
-    // index.
+    // The order in which the files are checked (`Files::rank_of_file`). In program order an imported file precedes its
+    // importers. A file's position in `to_check` is its index.
     let rank = |f: FileId| program.files.rank_of_file(f);
     to_check.shared_sort_by_key(|&f| rank(f));
     #[cfg(feature = "baselines")]
@@ -5801,9 +5801,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
     }
     // What `Program.Emit` transforms before any file is checked (`Options::emits_first`), in program order.
-    let transformed: Vec<FileId> = (type_checked.iter().copied())
+    let mut transformed: Vec<FileId> = (type_checked.iter().copied())
         .filter(|&file| checker.is_transformed_before_check(file))
         .collect();
+    transformed.shared_sort_by_key(|&file| program.files.index_in_program(file));
     checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
@@ -7138,6 +7139,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             // begins a `ReadingTask` before its first lookup and drops it after its last, and no lookup calls `repin`.
             // No other checker of `program` runs meanwhile.
             unsafe { session.set_readers_are_tasks() };
+        }
+        // What TypeScript's tests expect of another order than the program's is what one checker reports that visits
+        // the files in that order. So one trusted task checks them all.
+        #[cfg(feature = "baselines")]
+        if !program.files.is_checked_in_program_order() {
+            run_tasks(1, &all, expected, true);
+            return session.clear_readers_are_tasks();
         }
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());

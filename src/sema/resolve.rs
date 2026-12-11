@@ -689,6 +689,8 @@ pub enum Visits {
     /// Every file, in the order of the program.
     #[default]
     EveryFile,
+    /// `reverse`: every file, the last one of the program first.
+    LastFileFirst,
     /// `isolated`: only the file with this name.
     Only(Vec<u8>),
 }

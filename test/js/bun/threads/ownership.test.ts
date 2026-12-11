@@ -24,16 +24,20 @@ const cases = [
   "what a Thread has written is flushed by that Thread",
   "a child process exits after its Thread has ended",
   "a download is aborted when its Thread ends",
+  "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
 ];
 
+const envOfCase: Record<string, object> = {
+  "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
 function testCases(command: () => string[]) {
   describe.each([
     ["one carrier", { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }],
     ["eight carriers", { BUN_JSC_jsThreadCarriers: "8" }],
   ])("%s", (_, env) => {
     test.concurrent.each(cases)("%s", async name => {
-      expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+      const result = await run([...command(), name], { ...env, ...envOfCase[name] });
+      expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
     });
   });
 }

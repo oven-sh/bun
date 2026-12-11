@@ -320,6 +320,21 @@ const cases = {
     });
   },
 
+  async "the listener of a Thread that has ended waits for a stack"() {
+    const [controller, state] = [new AbortController(), { started: 0, failed: 0, isDone: 0, wasCalled: false }];
+    await onThread(() => controller.signal.addEventListener("abort", () => (state.wasCalled = true)));
+    const block = () => (state.started++, Atomics.wait(state, "isDone", 0));
+    for (let count = 1; count < 12 && !state.failed; count++) {
+      onThread(block).catch(() => state.failed++);
+      while (state.started + state.failed < count) await Bun.sleep(1);
+    }
+    controller.abort();
+    await Bun.sleep(30);
+    Atomics.store(state, "isDone", 1);
+    Atomics.notify(state, "isDone");
+    while (!state.wasCalled) await Bun.sleep(1);
+  },
+
   async "Threads that have used a signal leave nothing behind"() {
     const { signal } = new AbortController();
     const use = () => (signal.addEventListener("abort", ignore), signal.removeEventListener("abort", ignore));

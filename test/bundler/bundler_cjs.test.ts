@@ -2175,34 +2175,77 @@ describe("bundler", () => {
     });
   }
 
-  // Beside such an entry point `/loader.cjs` has its own variable: its store is
-  // a top-level statement, so what it reads before that is the `require` from
-  // when it loads, as without the variable. Its store does not reach
-  // `/other.cjs`, which reads the one that the entry point assigned.
-  itBundled("cjs/require_assignment_in_cjs_entry_point_for_node_beside_a_loader", {
+  // Beside such an entry point `/loader.cjs` has its own variable: its closure
+  // always stores into `require`, so what it reads before that is the
+  // `require` from when it loads, as without the variable. Its store does not
+  // reach `/other.cjs`, which reads the one that the entry point assigned.
+  // Without tree shaking the minifier joins the statements of `/loader.cjs`
+  // into `before = require("ext"), require = ..., module.exports = before`.
+  for (const [statements, options] of [
+    ["apart", {}],
+    ["joined", { backend: "api", treeShaking: false, minifySyntax: true }],
+  ] as const) {
+    itBundled(`cjs/require_assignment_in_cjs_entry_point_for_node_beside_a_loader_statements_${statements}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          const { createRequire } = require("node:module");
+          require = createRequire(__filename);
+          console.log(JSON.stringify([require("./loader.cjs"), require("./other.cjs")()]));
+        `,
+        "/loader.cjs": /* js */ `
+          let before;
+          before = require("ext");
+          require = require("node:module").createRequire("/nonexistent/dir/file.js");
+          module.exports = before;
+        `,
+        "/other.cjs": /* js */ `
+          module.exports = () => require("ext");
+        `,
+        "/run.js": runWithBuiltinsOnly,
+      },
+      runtimeFiles: {
+        "/node_modules/ext/index.js": /* js */ `module.exports = "ext ok";`,
+      },
+      external: ["ext"],
+      target: "node",
+      format: "cjs",
+      ...options,
+      run: { file: "/run.js", runtime: "node", stdout: '["ext ok","ext ok"]' },
+    });
+  }
+
+  // Only the output file of `/sea.js` has an entry point that assigns
+  // `require`. In the output file of `/worker.js` a file has its own variable
+  // as in any other bundle.
+  itBundled("cjs/require_assignment_in_cjs_entry_point_for_node_of_another_output_file", {
     files: {
-      "/entry.cjs": /* js */ `
+      "/sea.js": /* js */ `
         const { createRequire } = require("node:module");
         require = createRequire(__filename);
-        console.log(JSON.stringify([require("./loader.cjs"), require("./other.cjs")()]));
+        console.log(require("./other.cjs")());
       `,
-      "/loader.cjs": /* js */ `
-        const before = require("ext");
-        require = require("node:module").createRequire("/nonexistent/dir/file.js");
-        module.exports = before;
+      "/worker.js": /* js */ `
+        const later = require("./later.cjs");
+        later.assign();
+        console.log(JSON.stringify({ later: later.read(), other: require("./other.cjs")() }));
       `,
-      "/other.cjs": /* js */ `
-        module.exports = () => require("ext");
+      "/later.cjs": /* js */ `
+        const id = x => x;
+        exports.assign = () => {
+          require = name => "stub " + name;
+        };
+        exports.read = () => require(id("a"));
       `,
-      "/run.js": runWithBuiltinsOnly,
+      "/other.cjs": readsPath,
     },
-    runtimeFiles: {
-      "/node_modules/ext/index.js": /* js */ `module.exports = "ext ok";`,
-    },
-    external: ["ext"],
+    entryPoints: ["/sea.js", "/worker.js"],
     target: "node",
     format: "cjs",
-    run: { file: "/run.js", runtime: "node", stdout: '["ext ok","ext ok"]' },
+    outdir: "/out",
+    run: [
+      { file: "/out/worker.js", runtime: "node", stdout: '{"later":"stub a","other":"function"}' },
+      { file: "/out/sea.js", runtime: "node", stdout: "function" },
+    ],
   });
 
   // The store of `/later.cjs` is in a function and the store of `/later.mjs`

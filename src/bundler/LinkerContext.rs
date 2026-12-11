@@ -2731,9 +2731,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// Node's documentation of single executable applications has the entry point of a bundle
     /// assign `require` for the whole bundle, so in cjs output for node that store stays one
     /// into the `require` of the output module. The file's own variable holds the value from
-    /// when the file loads. Beside such an entry point a file has one only if that is also the
-    /// last moment it reads the module's `require`: its own store is a top-level statement of
-    /// its CommonJS closure.
+    /// when the file loads. In the output file of such an entry point a file has one only if
+    /// that is also the last moment it reads the module's `require`: its CommonJS closure
+    /// always stores into `require` when it runs.
     fn owns_require_beside_node_cjs_entry_point(
         &self,
         source_index: crate::IndexInt,
@@ -2743,31 +2743,78 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         if entry_point_kinds[source_index as usize].is_entry_point() {
             return false;
         }
-        let ast_flags = self.graph.ast.items_flags();
-        let targets = self.graph.ast.items_target();
-        let an_entry_point_assigns =
-            self.graph
-                .entry_points
-                .items_source_index()
-                .iter()
-                .any(|&entry| {
-                    ast_flags[entry as usize].contains(AstFlags::ASSIGNS_REQUIRE_REF)
-                        && targets[entry as usize] == Target::Node
-                });
-        if !an_entry_point_assigns {
+        if !self.is_in_output_of_entry_point_that_assigns_require(source_index) {
             return true;
         }
-        let is_store = |stmt: &Stmt| {
-            matches!(stmt.data, bun_ast::StmtData::SExpr(expr)
-                if matches!(expr.value.data, bun_ast::ExprData::EBinary(binary)
-                    if binary.op == bun_ast::OpCode::BinAssign
-                        && matches!(binary.left.data, bun_ast::ExprData::ERequireCallTarget)))
+        // Statements that the parser merged (`a(), require = b`, `if (require = b, c)`) count.
+        fn stores(expr: &Expr) -> bool {
+            match expr.data {
+                bun_ast::ExprData::EBinary(binary) => match binary.op {
+                    bun_ast::OpCode::BinComma => stores(&binary.left) || stores(&binary.right),
+                    bun_ast::OpCode::BinAssign => {
+                        matches!(binary.left.data, bun_ast::ExprData::ERequireCallTarget)
+                            || stores(&binary.right)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        let always_stores = |stmt: &Stmt| match stmt.data {
+            bun_ast::StmtData::SExpr(expr) => stores(&expr.value),
+            bun_ast::StmtData::SIf(if_) => stores(&if_.test),
+            bun_ast::StmtData::SSwitch(switch) => stores(&switch.test),
+            bun_ast::StmtData::SThrow(throw) => stores(&throw.value),
+            bun_ast::StmtData::SReturn(return_) => return_.value.as_ref().is_some_and(stores),
+            _ => false,
         };
         wrap == WrapKind::Cjs
             && self.graph.ast.items_parts()[source_index as usize]
                 .as_slice()
                 .iter()
-                .any(|part| part.stmts.slice().iter().any(is_store))
+                .any(|part| part.stmts.slice().iter().any(always_stores))
+    }
+
+    /// cjs output has no code splitting: the output file of an entry point holds every file
+    /// that the entry point reaches.
+    fn is_in_output_of_entry_point_that_assigns_require(
+        &self,
+        source_index: crate::IndexInt,
+    ) -> bool {
+        let ast_flags = self.graph.ast.items_flags();
+        let targets = self.graph.ast.items_target();
+        let import_records = self.graph.ast.items_import_records();
+        let mut stack: Vec<u32> = self
+            .graph
+            .entry_points
+            .items_source_index()
+            .iter()
+            .copied()
+            .filter(|&entry| {
+                ast_flags[entry as usize].contains(AstFlags::ASSIGNS_REQUIRE_REF)
+                    && targets[entry as usize] == Target::Node
+            })
+            .collect();
+        if stack.is_empty() {
+            return false;
+        }
+        let mut seen = vec![false; import_records.len()];
+        while let Some(file) = stack.pop() {
+            if file == source_index {
+                return true;
+            }
+            if core::mem::replace(&mut seen[file as usize], true) {
+                continue;
+            }
+            for record in import_records[file as usize].as_slice() {
+                if record.source_index.is_valid()
+                    && (record.source_index.get() as usize) < seen.len()
+                {
+                    stack.push(record.source_index.get());
+                }
+            }
+        }
+        false
     }
 
     /// The `require` variable of a file with `OWNS_REQUIRE_REF`, where a live part needs its

@@ -221,10 +221,11 @@ const cases: Record<string, () => unknown> = {
   "a literal that is given to a method of a string or of an object"() {
     startOtherThread();
     const method = (regExp: RegExp) => [{ index: scan(regExp).join("/") }];
-    const receivers: any[] = [text, { matchAll: method, replaceAll: method }];
+    const receivers: any[] = JSON.parse(JSON.stringify([text, {}]));
+    for (const name of ["match", "replace"]) receivers[1][name + "All"] = method;
     return repeat(() =>
       receivers.flatMap(receiver => {
-        const found = [receiver.replaceAll(/\w+ ?/g, String(receivers.length))[0].index];
+        const found = [receiver.replaceAll(/\w+ ?/g, "-")[0].index];
         for (const match of receiver.matchAll(/\w+ ?/g)) found.push(match.index);
         return found;
       }),

@@ -225,23 +225,38 @@ const cases = {
     });
   },
 
+  "a RegExp turns out to be plain text after it was copied"() {
+    // A long pattern with a quantifier is not analyzed before its first match.
+    const source = "beta" + "z{0}".repeat(20 + process.argv.length);
+    const box = { pattern: new RegExp(source), step: 0 };
+    const thread = new Thread(() => {
+      same(box.pattern.source, source, "source");
+      for (box.step = 1; box.step < 2;);
+      return narrow.replace(box.pattern, "+");
+    });
+    while (!box.step);
+    same(box.pattern.test(narrow), true, "first match");
+    box.step = 2;
+    same(thread.join(), narrow.replace("beta", "+"), "replaced");
+  },
+
   "fields leave their slots while JSON is written"() {
-    const make = id => ({ id, padding: "x".repeat(2000), moved: id ? "here" : null });
-    // A field that may be deleted is redefined without stopping the other threads.
-    const drop = record => delete record.moved;
-    const makeAll = () => Array.from({ length: 4 }, (_, id) => make(id));
-    const expected = JSON.stringify(makeAll());
+    const padding = Buffer.alloc(1500, "x").toString();
+    const makeAll = () => Array.from({ length: 4 }, () => ({ early: words[0], padding, late: words[6] }));
     const box = { records: makeAll(), written: 0 };
-    inThreads(3, id => {
-      while (box.written < 2000 * scale) {
+    inThreads(2, id => {
+      while (box.written < 5000 * scale) {
         if (id) {
-          same(JSON.stringify(box.records, id === 1 ? null : (_, value) => value) === expected, true, "all fields");
-          if (id === 1) box.written++;
+          for (const record of JSON.parse(JSON.stringify(box.records)))
+            same("early" in record && !("late" in record), false, "keys that the record never had");
+          box.written++;
           continue;
         }
-        const records = (box.records = [...makeAll()]);
-        drop((box.dropped = make(1)));
-        for (let i = 3; i; i--) Object.defineProperty(records[i], "moved", { writable: false });
+        const records = (box.records = makeAll());
+        for (let i = 3; i; i--) {
+          delete records[i].early;
+          delete records[i].late;
+        }
       }
     });
   },

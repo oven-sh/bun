@@ -727,6 +727,7 @@ error: Hello World`,
 
   // One file under the pragma per row: what the module loader does with it, and what the bundler does.
   // The loader calls the value of the file's last statement, so it runs more texts than `bun build` writes.
+  // `await` in the wrapper has no row: bun/BunCjsFileRefused-TopLevelAwait holds what the bundler does with it.
   describe.concurrent("bun/BunCjsFile shapes", () => {
     const source = `module.exports = { v: 42 };`;
     const json = '{"v":42}';
@@ -809,11 +810,6 @@ error: Hello World`,
       ],
       "the wrapper called": [() => bunCjsWrapper(source).trimEnd() + "();\n", "throws", codeAfterBunCjsWrapper],
       "no wrapper": [() => `// @bun @bun-cjs\n${source}\n`, "throws", notTheBunCjsWrapper],
-      "`await` in the wrapper": [
-        () => bunCjsWrapper(`module.exports = { v: await 42 };`),
-        "throws",
-        awaitInBunCjsWrapper,
-      ],
       "an import statement in the wrapper": [
         () => bunCjsWrapper(`import fs from "node:fs"; ${source}`),
         "throws",

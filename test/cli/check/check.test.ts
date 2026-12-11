@@ -20526,6 +20526,37 @@ export class R4 { readonly set m(v: number) {} u() { this.m = 2; } }
       expect(exitCode).toBe(1);
     });
 
+    test("reports TS1029 for `declare` after `abstract` before the other errors of that `declare`", async () => {
+      using dir = project({
+        "a.ts": `// TS1029 wins over what \`declare\` gets without the \`abstract\`: TS1031 (m, g), TS1243 (a), TS1040 (B.p), TS1038 (C), TS1030 (D).
+export abstract class A {
+  abstract declare p: number;
+  abstract declare m(): void;
+  abstract declare get g(): number;
+  abstract accessor declare a: number;
+}
+export abstract class B extends A {
+  abstract override declare p: number;
+}
+declare namespace N { abstract declare class C {} }
+abstract declare declare class D {}
+declare abstract declare class E {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,12): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(4,12): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(5,12): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(6,21): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(9,21): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(11,32): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(12,10): error TS1029: 'declare' modifier must precede 'abstract' modifier.
+        a.ts(13,18): error TS1030: 'declare' modifier already seen."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS1003 for `typeof` followed by a type assertion in a type", async () => {
       using dir = project({
         "a.ts": `export class C1 { m = 1; u() { let a: typeof (<C1>this).m; } }

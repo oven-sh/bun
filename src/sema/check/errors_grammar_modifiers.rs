@@ -673,6 +673,8 @@ impl Checker<'_, '_> {
             } else if modifier == Flags::AMBIENT {
                 if seen.contains(Flags::AMBIENT) {
                     return error(1030, [text, ""]);
+                } else if let Some(later) = follows(&[Flags::ABSTRACT]) {
+                    return must_precede(later);
                 } else if seen.contains(Flags::ASYNC) {
                     return error(1040, ["async", ""]);
                 } else if seen.contains(Flags::OVERRIDE) {

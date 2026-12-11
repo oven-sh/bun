@@ -143,6 +143,12 @@ await s3file.write(pdfData, {
   contentDisposition: 'attachment; filename="report.pdf"',
 });
 
+// Write with cache control (how long browsers and CDNs cache the object)
+await s3file.write(bundle, {
+  type: "text/javascript",
+  cacheControl: "public, max-age=31536000, immutable",
+});
+
 // Write using a writer (streaming)
 const writer = s3file.writer({ type: "application/json" });
 writer.write("Hello");
@@ -151,6 +157,21 @@ await writer.end();
 
 // Write using Bun.write
 await Bun.write(s3file, "Hello World!");
+```
+
+To store the same `Cache-Control` header with each upload, set `cacheControl` on the client or on the file. The value of a write wins over the value of the file, and the value of the file wins over the value of the client.
+
+```ts s3.ts icon="/icons/typescript.svg"
+const assets = new S3Client({
+  bucket: "assets",
+  cacheControl: "public, max-age=3600",
+});
+
+// Uses the default of the client
+await assets.write("logo.png", logo);
+
+// Uses its own value
+await assets.write("index.html", html, { cacheControl: "no-cache" });
 ```
 
 ### Working with large files (streams)

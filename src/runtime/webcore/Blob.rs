@@ -1068,13 +1068,7 @@ impl BlobExt for Blob {
                 readable_stream,
                 cx,
                 aws_options.options,
-                aws_options.acl,
-                aws_options.storage_class,
-                self.content_type_or_mime_type(),
-                // SAFETY: option-wrapped raw `*const [u8]` borrowed back; the
-                // backing storage is owned by `aws_options` which outlives this call.
-                aws_options.content_disposition.as_deref(),
-                aws_options.content_encoding.as_deref(),
+                &aws_options.put_headers(self.content_type_or_mime_type()),
                 None,
                 aws_options.request_payer,
                 None,
@@ -1142,30 +1136,19 @@ impl BlobExt for Blob {
                     set_content_type_from_js(global_this, self, content_type)?;
                 }
 
-                let content_disposition_str: Option<Utf8Bytes> =
-                    match options.get_truthy(global_this, "contentDisposition")? {
-                        Some(v) if !v.is_string() => {
-                            return Err(global_this.throw_invalid_argument_type(
-                                "write",
-                                "options.contentDisposition",
-                                "string",
-                            ));
-                        }
-                        Some(v) => Some(v.to_utf8(global_this)?),
-                        None => None,
-                    };
-                let content_encoding_str: Option<Utf8Bytes> =
-                    match options.get_truthy(global_this, "contentEncoding")? {
-                        Some(v) if !v.is_string() => {
-                            return Err(global_this.throw_invalid_argument_type(
-                                "write",
-                                "options.contentEncoding",
-                                "string",
-                            ));
-                        }
-                        Some(v) => Some(v.to_utf8(global_this)?),
-                        None => None,
-                    };
+                // These two keep the error of `writer()`. The parse below reads their values.
+                for (name, argument) in [
+                    ("contentDisposition", "options.contentDisposition"),
+                    ("contentEncoding", "options.contentEncoding"),
+                ] {
+                    if let Some(value) = options.get_truthy(global_this, name)?
+                        && !value.is_string()
+                    {
+                        return Err(
+                            global_this.throw_invalid_argument_type("write", argument, "string")
+                        );
+                    }
+                }
 
                 let credentials_with_options =
                     s3.get_credentials_with_options(Some(options), global_this)?;
@@ -1175,23 +1158,29 @@ impl BlobExt for Blob {
                     path,
                     &cx,
                     credentials_with_options.options,
-                    self.content_type_or_mime_type(),
-                    content_disposition_str.as_ref().map(|s| s.slice()),
-                    content_encoding_str.as_ref().map(|s| s.slice()),
-                    credentials_with_options.storage_class,
+                    &bun_s3_signing::PutHeaders {
+                        // A writer does not send `acl`.
+                        acl: None,
+                        ..credentials_with_options.put_headers(self.content_type_or_mime_type())
+                    },
                     credentials_with_options.request_payer,
                 );
             }
 
+            // Without options, a writer takes the header defaults of the file and no other stored option.
             return crate::webcore::s3::client::writable_stream(
                 s3.get_credentials().clone(),
                 path,
                 &cx,
                 Default::default(),
-                self.content_type_or_mime_type(),
-                None,
-                None,
-                None,
+                &bun_s3_signing::PutHeaders {
+                    content_type: self.content_type_or_mime_type(),
+                    cache_control: s3
+                        .header_defaults
+                        .as_deref()
+                        .and_then(|defaults| defaults.cache_control.as_deref()),
+                    ..Default::default()
+                },
                 s3.request_payer,
             );
         }
@@ -3084,11 +3073,7 @@ fn write_file_with_empty_source_to_destination(
                 cx.context(),
                 s3.path(),
                 b"",
-                destination_blob.content_type_or_mime_type(),
-                aws_options.content_disposition.as_deref(),
-                aws_options.content_encoding.as_deref(),
-                aws_options.acl,
-                aws_options.storage_class,
+                &aws_options.put_headers(destination_blob.content_type_or_mime_type()),
                 aws_options.request_payer,
                 Box::new(move |result| match result {
                     S3UploadResult::Success => promise.resolve(&global, JSValue::js_number(0.0)),
@@ -3226,11 +3211,7 @@ pub(crate) fn write_file_with_source_destination(
                             stream,
                             cx,
                             aws_options.options,
-                            aws_options.acl,
-                            aws_options.storage_class,
-                            destination_blob.content_type_or_mime_type(),
-                            aws_options.content_disposition.as_deref(),
-                            aws_options.content_encoding.as_deref(),
+                            &aws_options.put_headers(destination_blob.content_type_or_mime_type()),
                             None,
                             aws_options.request_payer,
                             None,
@@ -3255,11 +3236,7 @@ pub(crate) fn write_file_with_source_destination(
                         cx.context(),
                         s3.path(),
                         bytes,
-                        destination_blob.content_type_or_mime_type(),
-                        aws_options.content_disposition.as_deref(),
-                        aws_options.content_encoding.as_deref(),
-                        aws_options.acl,
-                        aws_options.storage_class,
+                        &aws_options.put_headers(destination_blob.content_type_or_mime_type()),
                         aws_options.request_payer,
                         Box::new(move |result| match result {
                             S3UploadResult::Success => {
@@ -3299,11 +3276,7 @@ pub(crate) fn write_file_with_source_destination(
                         stream,
                         cx,
                         s3.options,
-                        aws_options.acl,
-                        aws_options.storage_class,
-                        destination_blob.content_type_or_mime_type(),
-                        aws_options.content_disposition.as_deref(),
-                        aws_options.content_encoding.as_deref(),
+                        &aws_options.put_headers(destination_blob.content_type_or_mime_type()),
                         None,
                         aws_options.request_payer,
                         None,
@@ -3588,11 +3561,8 @@ pub(crate) fn write_file_internal(
                                 readable,
                                 cx,
                                 aws_options.options,
-                                aws_options.acl,
-                                aws_options.storage_class,
-                                destination_blob.content_type_or_mime_type(),
-                                aws_options.content_disposition.as_deref(),
-                                aws_options.content_encoding.as_deref(),
+                                &aws_options
+                                    .put_headers(destination_blob.content_type_or_mime_type()),
                                 None,
                                 aws_options.request_payer,
                                 None,

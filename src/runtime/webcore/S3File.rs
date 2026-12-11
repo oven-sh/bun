@@ -9,6 +9,8 @@ use bun_http::Method;
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
 use bun_ptr::RefPtr;
+use bun_s3_signing::PutHeaderDefaults;
+use std::sync::Arc;
 
 // Local front for `bun_core::pretty_fmt!` that accepts a runtime / const-
 // generic bool. The proc-macro only matches `true`/`false` literals, so
@@ -143,7 +145,12 @@ pub(crate) fn resolve_s3_blob(
                 return Err(global.throw_invalid_arguments(format_args!("{error_message}")));
             }
             // The clone owns a copy of a buffer's bytes; `path` unpins at scope exit.
-            let blob = construct_s3_file_internal_store(global, path.path().clone(), options)?;
+            let blob = construct_s3_file_internal_store(
+                global,
+                path.path().clone(),
+                options,
+                StoredHeaders::Inherited,
+            )?;
             Ok(Box::new(blob))
         }
         PathOrBlob::Blob(blob) => Ok(blob),
@@ -160,10 +167,20 @@ pub(crate) fn s3_blob_from_js(
     resolve_s3_blob(global, options, path_or_blob, error_message)
 }
 
+/// The header defaults that a new S3 file stores.
+#[derive(Clone, Copy)]
+pub(crate) enum StoredHeaders {
+    /// The values of `options`, else what the file inherits. For `file()`.
+    Merged,
+    /// Only what the file inherits. For the file of one call, which reads `options` again itself.
+    Inherited,
+}
+
 fn construct_s3_file_internal_store(
     global: &JSGlobalObject,
     path: PathLike<'static>,
     options: Option<JSValue>,
+    stored_headers: StoredHeaders,
 ) -> JsResult<Blob> {
     // get credentials from env — `Transpiler::env_mut` is the safe accessor
     // for the process-singleton dotenv loader (set during init).
@@ -175,7 +192,13 @@ fn construct_s3_file_internal_store(
             .env_mut()
             .get_s3_credentials(),
     );
-    construct_s3_file_with_s3_credentials(global, path, options, &existing_credentials)
+    construct_s3_file_with_s3_credentials(
+        global,
+        path,
+        options,
+        &existing_credentials,
+        stored_headers,
+    )
 }
 
 /// if the credentials have changed, we need to clone it, if not we can just ref/deref it
@@ -188,6 +211,8 @@ pub(crate) fn construct_s3_file_with_s3_credentials_and_options(
     default_acl: Option<s3::ACL>,
     default_storage_class: Option<s3::StorageClass>,
     default_request_payer: bool,
+    default_headers: Option<&Arc<PutHeaderDefaults>>,
+    stored_headers: StoredHeaders,
 ) -> JsResult<Blob> {
     let mut aws_options = <s3::S3Credentials>::get_credentials_with_options(
         default_credentials,
@@ -198,6 +223,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials_and_options(
         default_request_payer,
         global,
     )?;
+    aws_options.inherited = default_headers.cloned();
 
     let credentials = if aws_options.changed_credentials {
         std::mem::take(&mut aws_options.credentials)
@@ -205,7 +231,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials_and_options(
         default_credentials.clone()
     };
     let store = blob::Store::init_s3(path, None, credentials).expect("oom");
-    finish_s3_blob(global, store, &aws_options, options)
+    finish_s3_blob(global, store, &aws_options, options, stored_headers)
 }
 
 pub(crate) fn construct_s3_file_with_s3_credentials(
@@ -213,6 +239,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials(
     path: PathLike<'static>,
     options: Option<JSValue>,
     existing_credentials: &s3::S3Credentials,
+    stored_headers: StoredHeaders,
 ) -> JsResult<Blob> {
     let mut aws_options = <s3::S3Credentials>::get_credentials_with_options(
         existing_credentials,
@@ -225,7 +252,7 @@ pub(crate) fn construct_s3_file_with_s3_credentials(
     )?;
     let credentials = std::mem::take(&mut aws_options.credentials);
     let store = blob::Store::init_s3(path, None, credentials).expect("oom");
-    finish_s3_blob(global, store, &aws_options, options)
+    finish_s3_blob(global, store, &aws_options, options, stored_headers)
 }
 
 /// Shared constructor epilogue: copies the parsed per-request settings onto
@@ -236,12 +263,17 @@ fn finish_s3_blob(
     mut store: Box<Store>,
     aws_options: &s3::S3CredentialsWithOptions,
     options: Option<JSValue>,
+    stored_headers: StoredHeaders,
 ) -> JsResult<Blob> {
     let s3 = store.data.as_s3_mut();
     s3.options = aws_options.options;
     s3.acl = aws_options.acl;
     s3.storage_class = aws_options.storage_class;
     s3.request_payer = aws_options.request_payer;
+    s3.header_defaults = match stored_headers {
+        StoredHeaders::Merged => PutHeaderDefaults::merged(aws_options),
+        StoredHeaders::Inherited => aws_options.inherited.clone(),
+    };
 
     let blob = Blob::init_with_store(store.into(), global);
     if let Some(opts) = options {
@@ -444,6 +476,8 @@ pub(crate) fn get_presign_url_from(
             content_hash: None,
             content_md5: None,
             search_params: None,
+            // A presigned URL signs only `host`: it names no header of the request that uses it.
+            cache_control: None,
             content_encoding: None,
         },
         Some(bun_s3_signing::SignQueryOptions { expires }),
@@ -495,7 +529,10 @@ pub(crate) fn construct_internal_js(
     path: PathLike<'static>,
     options: Option<JSValue>,
 ) -> JsResult<JSValue> {
-    Ok(construct_s3_file_internal_store(global, path, options)?.into_js(global))
+    Ok(
+        construct_s3_file_internal_store(global, path, options, StoredHeaders::Merged)?
+            .into_js(global),
+    )
 }
 
 pub(crate) fn to_js_unchecked(

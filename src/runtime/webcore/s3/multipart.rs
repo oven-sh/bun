@@ -10,7 +10,7 @@ use bun_jsc::{GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSValue, Js
 use bun_ptr::RefPtr;
 use bun_s3_signing::error::S3Error;
 use bun_s3_signing::upload::{Request, Step, Upload};
-use bun_s3_signing::{ACL, MultiPartUploadOptions, S3Credentials, StorageClass};
+use bun_s3_signing::{MultiPartUploadOptions, PutHeadersOwned, S3Credentials};
 use bun_sys as sys;
 
 use crate::webcore::BlobSizeType;
@@ -54,11 +54,7 @@ pub(crate) struct Target {
     pub(crate) path: Box<[u8]>,
     /// As `Options::proxy_url`.
     pub(crate) proxy: Option<Box<[u8]>>,
-    pub(crate) content_type: Option<Box<[u8]>>,
-    pub(crate) content_disposition: Option<Box<[u8]>>,
-    pub(crate) content_encoding: Option<Box<[u8]>>,
-    pub(crate) acl: Option<ACL>,
-    pub(crate) storage_class: Option<StorageClass>,
+    pub(crate) headers: PutHeadersOwned,
     pub(crate) request_payer: bool,
 }
 
@@ -157,11 +153,7 @@ impl NetworkSink {
             ..Default::default()
         };
         if let Request::Put(_) | Request::Create = request {
-            options.content_type = target.content_type.as_deref();
-            options.content_disposition = target.content_disposition.as_deref();
-            options.content_encoding = target.content_encoding.as_deref();
-            options.acl = target.acl;
-            options.storage_class = target.storage_class;
+            options.headers = target.headers.borrow();
         }
         let context = match request {
             // The store bills the parts, so this goes out for a context that stopped too.

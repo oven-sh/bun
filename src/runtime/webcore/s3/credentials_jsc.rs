@@ -48,6 +48,29 @@ pub(crate) fn get_truthy_string_utf8(
     Ok(Some(str.into_utf8()))
 }
 
+/// `opts.{key}` as the value of a header that the upload signs: [`get_truthy_string_utf8`], then
+/// no CR, LF or NUL, and no whitespace at the ends. A value of only whitespace is no value.
+fn get_header_value_utf8(
+    opts: JSValue,
+    global: &JSGlobalObject,
+    key: &str,
+) -> JsResult<Option<bun_core::Utf8Bytes<'static>>> {
+    let Some(utf8) = get_truthy_string_utf8(opts, global, key.as_bytes(), true)? else {
+        return Ok(None);
+    };
+    if contains_newline_or_nul(utf8.slice()) {
+        return Err(global.throw_invalid_arguments(format_args!(
+            "{key} must not contain newline characters (CR/LF) or null bytes"
+        )));
+    }
+    let value = strings::trim(utf8.slice(), b" \t");
+    Ok(match value.len() {
+        0 => None,
+        len if len == utf8.slice().len() => Some(utf8),
+        _ => Some(bun_core::Utf8Bytes::Owned(value.to_vec())),
+    })
+}
+
 const ACL_ONE_OF: &str = "\"private\", \"public-read\", \"public-read-write\", \"aws-exec-read\", \
 \"authenticated-read\", \"bucket-owner-read\", \"bucket-owner-full-control\", \"log-delivery-write\"";
 
@@ -224,15 +247,12 @@ pub(crate) fn get_credentials_with_options(
                 new_credentials.storage_class = Some(storage_class);
             }
 
-            if let Some(utf8) =
-                get_truthy_string_utf8(opts, global_object, b"contentDisposition", true)?
-            {
-                if contains_newline_or_nul(utf8.slice()) {
-                    return Err(global_object.throw_invalid_arguments(format_args!(
-                        "contentDisposition must not contain newline characters (CR/LF) or null bytes"
-                    )));
-                }
-                new_credentials.content_disposition = Some(utf8);
+            if let Some(value) = get_header_value_utf8(opts, global_object, "cacheControl")? {
+                new_credentials.cache_control = Some(value);
+            }
+
+            if let Some(value) = get_header_value_utf8(opts, global_object, "contentDisposition")? {
+                new_credentials.content_disposition = Some(value);
             }
 
             if let Some(utf8) = get_truthy_string_utf8(opts, global_object, b"type", true)? {
@@ -244,15 +264,8 @@ pub(crate) fn get_credentials_with_options(
                 new_credentials.content_type = Some(utf8);
             }
 
-            if let Some(utf8) =
-                get_truthy_string_utf8(opts, global_object, b"contentEncoding", true)?
-            {
-                if contains_newline_or_nul(utf8.slice()) {
-                    return Err(global_object.throw_invalid_arguments(format_args!(
-                        "contentEncoding must not contain newline characters (CR/LF) or null bytes"
-                    )));
-                }
-                new_credentials.content_encoding = Some(utf8);
+            if let Some(value) = get_header_value_utf8(opts, global_object, "contentEncoding")? {
+                new_credentials.content_encoding = Some(value);
             }
 
             if let Some(request_payer) = opts.get_boolean_strict(global_object, "requestPayer")? {
@@ -265,7 +278,7 @@ pub(crate) fn get_credentials_with_options(
 
 /// What [`get_credentials_with_options`] would read now, for a write that begins later.
 pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResult<JSValue> {
-    const NAMES: [&str; 17] = [
+    const NAMES: [&str; 18] = [
         "accessKeyId",
         "secretAccessKey",
         "region",
@@ -279,6 +292,7 @@ pub(crate) fn copy_options(options: JSValue, global: &JSGlobalObject) -> JsResul
         "retry",
         "acl",
         "storageClass",
+        "cacheControl",
         "contentDisposition",
         "type",
         "contentEncoding",

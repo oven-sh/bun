@@ -475,6 +475,56 @@ for (let credentials of allCredentials) {
               }
             });
 
+            it("should be able to set cache-control", async () => {
+              await using tmpfile = await tmp();
+              {
+                const s3file = bucket.file(tmpfile.name, options!);
+                await s3file.write("Hello Bun!", { cacheControl: "public, max-age=3600" });
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("public, max-age=3600");
+              }
+              {
+                await bucket.write(tmpfile.name, "Hello Bun!", { ...options, cacheControl: "no-store" });
+                const response = await fetch(bucket.file(tmpfile.name, options!).presign());
+                expect(response.headers.get("cache-control")).toBe("no-store");
+              }
+              {
+                const s3file = bucket.file(tmpfile.name, { ...options, cacheControl: "max-age=60" });
+                await s3file.write("Hello Bun!");
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("max-age=60");
+              }
+              {
+                // The server signs the value without the whitespace at its ends.
+                const s3file = bucket.file(tmpfile.name, options!);
+                await s3file.write("Hello Bun!", { cacheControl: " \tno-cache " });
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("no-cache");
+              }
+              {
+                // The server signs each run of whitespace inside a value as one space.
+                const s3file = bucket.file(tmpfile.name, options!);
+                await s3file.write("Hello Bun!", {
+                  cacheControl: "public,  max-age=60",
+                  contentDisposition: ' attachment;  filename="a  b.txt" ',
+                });
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("public,  max-age=60");
+                expect(response.headers.get("content-disposition")).toBe('attachment;  filename="a  b.txt"');
+              }
+            });
+            it("should be able to set cache-control in writer", async () => {
+              await using tmpfile = await tmp();
+              {
+                const s3file = bucket.file(tmpfile.name, options!);
+                const writer = s3file.writer({ cacheControl: "public, max-age=31536000, immutable" });
+                writer.write("Hello Bun!!");
+                await writer.end();
+                const response = await fetch(s3file.presign());
+                expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+              }
+            });
+
             it("should be able to upload large files using bucket.write + readable Request", async () => {
               await using tmpfile = await tmp();
               {

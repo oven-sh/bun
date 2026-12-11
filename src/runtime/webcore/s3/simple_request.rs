@@ -11,10 +11,8 @@ use bun_http::{
 use bun_io::JsKeepAlive;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::{AliasableBox, RefPtr};
-use bun_s3_signing::acl::ACL;
-use bun_s3_signing::credentials::{S3Credentials, SignOptions, SignResult};
+use bun_s3_signing::credentials::{PutHeaders, S3Credentials, SignOptions, SignResult};
 use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error, get_sign_error_code_and_message};
-use bun_s3_signing::storage_class::StorageClass;
 use bun_s3_signing::upload::{NO_UPLOAD_ID, Request};
 use bun_url::URL;
 
@@ -451,9 +449,8 @@ pub(crate) struct Options<'a> {
     pub path: &'a [u8],
     pub method: Method,
     pub(crate) search_params: Option<&'a [u8]>,
-    pub(crate) content_type: Option<&'a [u8]>,
-    pub(crate) content_disposition: Option<&'a [u8]>,
-    pub(crate) content_encoding: Option<&'a [u8]>,
+    /// Set for a PutObject and a CreateMultipartUpload only.
+    pub(crate) headers: PutHeaders<'a>,
 
     // http request options
     pub(crate) body: &'a [u8],
@@ -461,8 +458,6 @@ pub(crate) struct Options<'a> {
     pub(crate) proxy_url: Option<&'a [u8]>,
     /// Owned; ownership transfers to the spawned task (or is dropped on sign error).
     pub(crate) range: Option<Box<[u8]>>,
-    pub(crate) acl: Option<ACL>,
-    pub(crate) storage_class: Option<StorageClass>,
     pub(crate) request_payer: bool,
 }
 
@@ -472,14 +467,10 @@ impl<'a> Default for Options<'a> {
             path: b"",
             method: Method::GET,
             search_params: None,
-            content_type: None,
-            content_disposition: None,
-            content_encoding: None,
+            headers: PutHeaders::default(),
             body: b"",
             proxy_url: None,
             range: None,
-            acl: None,
-            storage_class: None,
             request_payer: false,
         }
     }
@@ -534,10 +525,11 @@ pub(crate) fn execute_simple_s3_request(
             path: options.path,
             method: options.method,
             search_params: options.search_params,
-            content_disposition: options.content_disposition,
-            content_encoding: options.content_encoding,
-            acl: options.acl,
-            storage_class: options.storage_class,
+            cache_control: options.headers.cache_control,
+            content_disposition: options.headers.content_disposition,
+            content_encoding: options.headers.content_encoding,
+            acl: options.headers.acl,
+            storage_class: options.headers.storage_class,
             request_payer: options.request_payer,
             content_hash: None,
             content_md5: None,
@@ -555,7 +547,7 @@ pub(crate) fn execute_simple_s3_request(
         }
     };
 
-    let headers = result.headers(options.range.as_deref(), options.content_type);
+    let headers = result.headers(options.range.as_deref(), options.headers.content_type);
 
     let proxy_url = resolve_proxy(options.proxy_url, &result.url);
     let task_ptr = S3HttpSimpleTask::new(S3HttpSimpleTask {

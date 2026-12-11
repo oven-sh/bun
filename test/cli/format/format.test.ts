@@ -1528,6 +1528,14 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("formats a Flow function type with an object as its only parameter", async () => {
+    // The parameter has no name. That was an overflow in a build with assertions.
+    const files = { "a.js": "// @flow\ntype F = ({a: 1}) => void;\ntype G = ({| a: 1 |}) => void;\n" };
+    const result = await format(files, [], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe("// @flow\ntype F = ({ a: 1 }) => void;\ntype G = ({| a: 1 |}) => void;\n");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

@@ -219,7 +219,9 @@ impl Checker<'_, '_> {
         use Kind::*;
         let (hir, bound) = (self.hir(file), self.bound(file));
         let kind = hir.kind(node);
-        if kind.is_type_node() || kind == ExpressionWithTypeArguments {
+        // A heritage element that isn't a name is stored as a type, and `checkTypeReferenceNode` never checks its
+        // expression.
+        if kind.is_type_node() || matches!(hir.data(node), NodeData::Type(_)) {
             return false;
         }
         let expression = match hir.data(node) {

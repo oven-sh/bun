@@ -141,7 +141,7 @@ describe.concurrent.skipIf(!isLinux)("threads that serve one port", () => {
   });
 });
 
-test("WebSockets stay on the server's event loop when another Thread of its VM adds them", async () => {
+test("WebSockets stay on the server's event loop when another Thread of its VM tries to add them", async () => {
   const messages = await run(
     `
     const state = { port: 0 };
@@ -152,7 +152,12 @@ test("WebSockets stay on the server's event loop when another Thread of its VM a
         open: socket => socket.subscribe("topic"),
         message: (socket, message) => message === "sent" ? socket.send(message) : server.publish("topic", message),
       };
-      new Thread(() => server.reload({ fetch, websocket })).join();
+      try {
+        new Thread(() => server.reload({ fetch, websocket })).join();
+      } catch (error) {
+        state.refusal = error.name;
+        server.reload({ fetch, websocket });
+      }
       state.port = server.port;
       Atomics.notify(state, "port");
     });
@@ -160,11 +165,11 @@ test("WebSockets stay on the server's event loop when another Thread of its VM a
     const socket = new WebSocket("ws://127.0.0.1:" + state.port);
     await once(socket, "open");
     const echo = async message => (socket.send(message), (await once(socket, "message"))[0].data);
-    return [await echo("sent"), await echo("published")];
+    return [state.refusal, await echo("sent"), await echo("published")];
     `,
     { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
   );
-  expect(messages).toEqual(["sent", "published"]);
+  expect(messages).toEqual(["ConcurrentAccessError", "sent", "published"]);
 });
 
 test("requests that have been answered do not count as old memory", async () => {

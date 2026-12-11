@@ -522,10 +522,81 @@ function fillCage(map) {
   return ends[0] + ends[1] + ends[2];
 }
 
+// In each round one other thread uses new tables, which lie where those of earlier rounds did.
+function staysUnstriped(threads, make, use) {
+  const state = { turn: -1, tables: null };
+  const pass = turn => Atomics.store(state, "turn", turn);
+  // Threads that slept would share a VM.
+  const waitFor = turn => {
+    while (Atomics.load(state, "turn") !== turn);
+  };
+  onThreads(threads + 1, index => {
+    for (let round = 0; round < 6; round++) {
+      if (index === threads) {
+        state.tables = Array.from({ length: 4 }, () => make(round));
+        Bun.gc(true);
+        (pass(round), waitFor(-1));
+        same(numberOfStripedTables(), 0);
+      } else if (index === round % threads) (waitFor(round), state.tables.forEach(use), pass(-1));
+    }
+  });
+}
+
+const casesWithDefaults = {
+  deadTablesLeaveNoContention() {
+    const use = table => {
+      for (let key = 0n; key < 40n; key++) {
+        for (let i = 0n; i < 300n; i++) same(table.get(key + i), undefined);
+        table.set(key, 0);
+      }
+    };
+    staysUnstriped(3, () => new Map([[-1, 0]]), use);
+  },
+
+  deadTablesLeaveNoSoughtStrings() {
+    const entries = Array.from({ length: 10000 }, (_, i) => ["k" + i, i]);
+    const use = table => {
+      if (table.size === 1) table.set(1n, 0);
+      else for (let pass = 0; pass < 4; pass++) for (const [key, value] of entries) same(table.get(key), value);
+    };
+    staysUnstriped(1, round => new Map(entries.slice(round < 2 ? 0 : -1)), use);
+  },
+};
+
 // For a small BUN_JSC_markedBlockCageSizeInMB.
 const casesWithoutMemory = {
   insertionThrows() {
     fillCage(striped(new Map()));
+  },
+
+  // The one that is cleared or iterated is still striped when the cage is full.
+  stripedMapsAreSettled() {
+    const [cleared, iterated] = [striped(new Map()), striped(new Map())];
+    const withBoth = numberOfStripedTables();
+    onThreads(2, index => {
+      for (let key = index; key < 200_000; key += 2) (cleared.set(key, key), iterated.set(key, key));
+    });
+    same(withBoth >= 2 && numberOfStripedTables() >= withBoth, true);
+    const ballast = { last: null };
+    let count = 0;
+    let left = 0;
+    try {
+      for (;;) ballast.last = [ballast.last, new Array(200).fill(0)];
+    } catch (error) {
+      same(error instanceof RangeError, true);
+      try {
+        for (const _ of iterated.keys()) count++;
+        cleared.clear();
+      } catch (error) {
+        // There need not be room for the empty table.
+        same(error instanceof RangeError, true);
+        left = 200_000;
+      } finally {
+        while (ballast.last) (same(ballast.last[1].length, 200), (ballast.last = ballast.last[0]));
+      }
+    }
+    same(count, 200_000);
+    same(cleared.size, left);
   },
 
   fullMapCanBeRead() {
@@ -537,6 +608,6 @@ const casesWithoutMemory = {
 };
 
 for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[2]] : Object.keys(cases)) {
-  (cases[name] ?? casesWithoutMemory[name])();
+  (cases[name] ?? casesWithDefaults[name] ?? casesWithoutMemory[name])();
   console.log(name);
 }

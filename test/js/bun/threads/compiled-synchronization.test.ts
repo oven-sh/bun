@@ -102,6 +102,10 @@ describe.each([
       expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
     });
 
+    test.each(["deadTablesLeaveNoContention", "deadTablesLeaveNoSoughtStrings"])("%s", async name => {
+      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+    });
+
     test("come of many lookups of short strings, at the next write", async () => {
       const name = "soughtStringsStripeAtNextWrite";
       expect(await run([executable(), name], { BUN_JSC_useJSThreadMigration: "0" })).toEqual(printing(name + "\n"));
@@ -114,6 +118,7 @@ describe.each([
 
     test.each([
       ["insertionThrows", eagerly],
+      ["stripedMapsAreSettled", eagerly],
       ["fullMapCanBeRead", {}],
     ])("in a small cage: %s", async (name, options) => {
       const env = { ...options, BUN_JSC_markedBlockCageSizeInMB: "128" };

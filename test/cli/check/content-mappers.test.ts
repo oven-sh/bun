@@ -356,7 +356,8 @@ tsconfig.json(1,${(await columnOf(dir, `"x":0`)) + 4}): error m3: bad x`,
     });
 
     test("are replaced by those in tsconfig.json", async () => {
-      expect(await run({ outputExtensions: { ".vue": ".mjs" } })).toBe(needsRewrite(".mjs"));
+      const otherFormat = `App.vue(4,9): error TS18125: The content mapper 'm' returned virtual extension '.ts', whose module format does not match declaration output 'App.d.mts'.`;
+      expect(await run({ outputExtensions: { ".vue": ".mjs" } })).toBe(`${otherFormat}\n${needsRewrite(".mjs")}`);
     });
 
     test.each([null, {}])("are turned off by %j in tsconfig.json", async outputExtensions => {

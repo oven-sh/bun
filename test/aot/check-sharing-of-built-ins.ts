@@ -80,6 +80,32 @@ const recipes: Call[] = [
   ["node:zlib.gzipSync('a', $0)", spy()],
   ["node:url.parse('http://a/?b=c', true)"],
   ["node:assert.deepStrictEqual($0, [1])", "[2]"],
+  ...`appendFileSync('b',$0) writeFileSync('b',$0) writeSync(1,$0) readSync(node:fs.openSync('a'),$0)`
+    .split(" ")
+    .map(call => [`node:fs.${call}`, "new Uint8Array(1)"]),
+  ...`access('a') chmod('a',0o644) copyFile('a','b') link('a','c') lstat('a',$0) lutimes('a',1,1) mkdir('d',$0) mkdtemp('d',$0)
+    readFile('a',$0) readdir('.',$0) readlink('a',$0) realpath('a',$0) rename('a','b') stat('a',$0) symlink('a','c') truncate('a')
+    unlink('a') utimes('a',1,1)`
+    .split(/\s+/)
+    .flatMap(call => [`node:fs/promises.${call}`, `node:fs.${call.replace("(", "Sync(")}`])
+    .map(call => [call, spy()]),
+  ...`closeSync fdatasyncSync fstatSync fsyncSync ftruncateSync`
+    .split(" ")
+    .map(name => [`node:fs.${name}(node:fs.openSync($0, 'r+'))`, "Buffer.from('a')"]),
+  ...`path.basename path.dirname path.extname path.isAbsolute path.normalize path.parse path.resolve url.domainToASCII
+    url.fileURLToPath util.stripVTControlCharacters util.toUSVString zlib.crc32`
+    .split(/\s+/)
+    .flatMap(name => [spy(), '"file:///a"'].map(operand => [`node:${name}($0)`, operand])),
+  ...`os.availableParallelism os.homedir os.loadavg os.networkInterfaces os.tmpdir crypto.getCiphers crypto.getCurves
+    crypto.getHashes crypto.randomUUID`
+    .split(/\s+/)
+    .map(name => [`node:${name}()`]),
+  ["node:crypto.hash('sha1', $0, $1)", "new Uint8Array(1)", spy()],
+  ["node:crypto.pbkdf2Sync($0, $0, 1, 1, 'sha1')", "new Uint8Array(1)"],
+  ["node:crypto.randomInt(2, $0)", callback],
+  ["node:stream.Readable.from($0).map($1).toArray()", "[[]]", callback],
+  ["node:fs.createReadStream('a', $0).toArray()", spy()],
+  ["new Promise(done => node:http.get($0, it => it.on('data', $1).on('end', done)))", `${server}.url.href`, callback],
   ["new node:events.EventEmitter().on('a', $0).emit('a', $1)", callback, "[]"],
 ];
 
@@ -205,6 +231,8 @@ process
 const only = new RegExp(options.only);
 const programs: [string, string][] = [];
 for (const recipe of recipes.filter(([call]) => only.test(call))) {
+  // A server would keep its thread alive.
+  if (!recipe.join().includes(server)) programs.push([recipe[0], programOf([onThread(recipe), onThread(recipe)])]);
   for (const form of [withOperandsOfMain, besideThread]) programs.push([recipe[0], programOf([form(recipe)])]);
 }
 for (const entry of table.entries) {

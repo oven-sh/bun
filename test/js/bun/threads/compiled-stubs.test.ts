@@ -46,6 +46,8 @@ describe.each([
     "publishedTargetIsAssignedInOrder",
     "assignedFieldsAreListedInOrder",
     "sourcesOfCopiesChange",
+    "smallWeakMapIsRehashedInPlace",
+    "namedPropertiesOfArrayAreOverwritten",
     "sourcesOfCopiesInLineChange",
     "placeOfUncachedReadIsReused",
     "trapIsReplacedByOtherProperty",

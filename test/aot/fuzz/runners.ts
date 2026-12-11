@@ -815,7 +815,7 @@ ${table}if (isMainThread) {
           [this.options.reference ?? this.bun, "./main.js", String(index)],
           folder,
           this.options.runSeconds,
-          undefined,
+          programs[index].plainEnvironment,
           this.options.memory,
           true,
         ),

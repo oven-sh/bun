@@ -1,4 +1,5 @@
 // Fields of every width lie in front of and behind the rotated one.
+// Under: --aot-testing=SlimEveryLayout: a program without threads has no slim layouts otherwise
 class TreeNode {
   left: TreeNode | null = null;
   right: TreeNode | null = null;

@@ -209,8 +209,10 @@ static void us_quic_driver_leave(us_quic_driver_t *d) {
 }
 
 void us_quic_driver_process(us_quic_driver_t *d) {
-    if (!us_quic_driver_enter(d)) return;
+    if (d->processing) return;
+    /* Also for a driver with no engine, which a bound node:quic endpoint can be: its pass returns 0 for as long as this is set. */
     d->pending = 0;
+    if (!us_quic_driver_enter(d)) return;
     for (size_t i = 0; i < d->engines.size(); i++) lsquic_engine_process_conns(d->engines[i].get());
     us_quic_driver_leave(d);
 }

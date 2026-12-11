@@ -1320,6 +1320,43 @@ describe.concurrent("the event loop", () => {
     `;
     expect(await run(body)).toEqual(promptly);
   });
+
+  // Each of these leaves an endpoint that is bound and has no lsquic engine.
+  test.each([
+    [
+      "a listen() that rejects",
+      `const outcome = await listen(() => {}, { sni: { "*": { keys: [key], certs: notPem } } }).then(() => "listening", error => error.code);`,
+      "ERR_INVALID_STATE",
+    ],
+    [
+      "a connect() that rejects",
+      `const outcome = await connect(nobody, { alpn: "quic-test", keys: [key], certs: notPem }).then(() => "connected", error => error.code);`,
+      "ERR_INVALID_STATE",
+    ],
+    [
+      "a connect() that probes for a version",
+      `const probe = await dial(nobody, { version: 0x1a2a3a4a });
+       probe.opened.catch(() => {});
+       const outcome = "probing";`,
+      "probing",
+    ],
+  ])("is idle after %s", async (_, setup, outcome) => {
+    const body = `
+      const notPem = [Buffer.from("not a certificate")];
+      ${setup}
+      // A loop that spins burns every window. A garbage collection burns one.
+      let leastShare = Infinity;
+      for (let window = 0; window < 5 && leastShare >= 0.5; window++) {
+        const before = process.cpuUsage(), started = performance.now();
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const { user, system } = process.cpuUsage(before);
+        leastShare = Math.min(leastShare, (user + system) / 1000 / (performance.now() - started));
+      }
+      console.log(outcome, leastShare < 0.5 ? "idle" : "busy");
+      process.exit(0);
+    `;
+    expect(await run(body)).toEqual({ stdout: `${outcome} idle`, stderr: "", exitCode: 0 });
+  });
 });
 
 describe.skipIf(isWindows)("endpoint UDP socket options", () => {

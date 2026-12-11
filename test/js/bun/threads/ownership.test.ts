@@ -28,6 +28,7 @@ const cases = [
   "a body that a Thread has claimed is not read behind its back",
   "each Thread samples the delay of its own event loop",
   "the Date header advances while the Thread of another server is blocked",
+  "a read of a body whose owner joins the reader is rejected",
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",

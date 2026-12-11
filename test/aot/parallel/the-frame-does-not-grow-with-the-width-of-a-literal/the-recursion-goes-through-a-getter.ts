@@ -1,3 +1,6 @@
+// A literal of 300 computed values ends with a value that is read off a getter, and the getter makes the next such literal: 4000 of them, each waiting for the one below it. None of the 300 values may wait in the frame of `copy` meanwhile.
+// The output is stored: plain Bun gets this deep only where its JIT takes `copy` over in time. Its interpreter calls a getter through C++: under AddressSanitizer that is 3.4 KB of stack a level, which ends near 1400 levels, and on a busy machine the JIT comes too late.
+// A depth that the interpreter reaches would not do: a frame that held the 300 values fits 3400 levels deep.
 const deep = +process.argv[2] || 4000;
 const base = deep % 97;
 class Chain { left: number; constructor(left: number) { this.left = left; } get deeper(): Row | null { return this.left === 0 ? null : copy(new Chain(this.left - 1)); } }
@@ -6,3 +9,6 @@ function copy(c: Chain): Row | null { return { f0: (c.left + 0) | 0, f1: (c.left
 const made = copy(new Chain(deep));
 let count = 0, sum = 0; for (let at = made; at; at = at.next) { count++; sum += at.f0 + at.f299; }
 console.log("SAID", count, sum);
+/* Output:
+SAID 4001 17200299
+*/

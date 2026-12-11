@@ -643,7 +643,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let text = self.atoms().bytes(prop.name);
         let (file, (key, name_kind)) = match &prop.source {
-            PropSource::Symbol(sym) => match self.files().value_declaration(*sym) {
+            PropSource::Symbol(sym) => match self.declaration_naming_property(*sym, prop.name) {
                 Some((file, Decl::Member(member))) => {
                     let hir = self.hir(file);
                     (file, hir.key_of(hir.node(member)))
@@ -669,8 +669,9 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => return self.key_type_of_name(prop.name),
             },
             PropSource::Literal(file, literal_prop) => {
-                let literal_prop = &self.hir(*file)[*literal_prop];
-                (*file, (literal_prop.key, literal_prop.name_kind))
+                let named_by = self.member_naming_literal_property(*file, *literal_prop);
+                let named_by = &self.hir(*file)[named_by];
+                (*file, (named_by.key, named_by.name_kind))
             }
             PropSource::Type(_)
                 if self.is_tuple(owner) && text.first().is_some_and(|c| c.is_ascii_digit()) =>
@@ -720,6 +721,35 @@ impl<'p, 's> Checker<'p, 's> {
             });
         }
         self.key_type_of_name(prop.name)
+    }
+
+    /// The declaration that `getLiteralTypeFromProperty` reads the name of `sym` from: `symbol.ValueDeclaration`, or
+    /// for a late-bound symbol the declaration whose name is `links.nameType`. A `name` that a `unique symbol` gives
+    /// has the same name type in every declaration.
+    fn declaration_naming_property(&mut self, sym: Sym, name: Atom) -> Option<(FileId, Decl)> {
+        if self.files().symbol(sym).name == known::computed
+            && !self.atoms().is_symbol_name(name)
+            && let Some(&(file, first)) = self.files().decls_of(sym).first()
+            && let Some(declaration) = self.declaration_naming_late_bound_symbol(file, first)
+        {
+            return Some(declaration);
+        }
+        self.files().value_declaration(sym)
+    }
+
+    /// `declaration_naming_property` for the member `p` of an object literal. An accessor keeps its symbol, which is
+    /// late-bound if its name is computed. Any other member gets a new symbol that its own name names
+    /// (`checkObjectLiteral`).
+    fn member_naming_literal_property(&mut self, file: FileId, p: PropId) -> PropId {
+        let hir = self.hir(file);
+        if matches!(hir[p].kind, PropKind::Getter | PropKind::Setter)
+            && matches!(hir[p].key, PropKey::Computed(e) if is_dynamic_name(hir, e))
+            && let Some((_, Decl::Property(last))) =
+                self.declaration_naming_late_bound_symbol(file, Decl::Property(p))
+        {
+            return last;
+        }
+        p
     }
 
     /// Returns `Prop::name_type` for a symbol created from `prop`, a property of `owner`.

@@ -330,6 +330,19 @@ const cases = {
     await together(run, run, run, run);
   },
 
+  "a Thread collects the WebSocket server of another"() {
+    joinAll(
+      many(6, async () => {
+        using lasting = Bun.serve({ port: 0, fetch() {} });
+        for (let i = 0; i < 4; i++) {
+          await Bun.serve({ port: 0, fetch() {}, websocket: { message() {} } }).stop(true);
+          await Bun.sleep(1);
+          Bun.gc(true);
+        }
+      }),
+    );
+  },
+
   async "a request handler waits for the socket of another Thread"() {
     await together(async () => {
       using server = Bun.serve({

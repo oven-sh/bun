@@ -32,6 +32,7 @@ const cases = [
   "a Thread ends without the others, and closes only its own",
   "a Thread clears the timer of another",
   "timers keep their order while other Threads clear and collect them",
+  "a Thread collects the WebSocket server of another",
   "a request handler waits for the socket of another Thread",
   "many Threads with timers",
   "readFileSync() waits for another Thread",

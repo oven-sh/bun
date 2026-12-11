@@ -3055,6 +3055,13 @@ describe("a malformed HTTP/3 header block", () => {
       "two :path": [...all, [":path", "/admin"]],
       ":status": [...all, [":status", "200"]],
       "an unknown pseudo-header": [...all, [":unknown", "x"]],
+      "an empty host": [...without(":authority"), ["host", ""]] as Pairs,
+      "extended CONNECT with a host": [
+        ...(without(":method", ":authority") as Pairs),
+        [":method", "CONNECT"],
+        [":protocol", "websocket"],
+        ["host", "localhost"],
+      ],
       ":protocol without CONNECT": [...all, [":protocol", "websocket"]],
       "a pseudo-header after a field": [["x-first", "1"], ...all],
       "an uppercase name": [...all, ["X-Upper", "1"]],

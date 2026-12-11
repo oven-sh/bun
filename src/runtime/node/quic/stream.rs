@@ -1285,7 +1285,7 @@ impl FieldSection {
                 continue;
             }
             has_regular = true;
-            has_host |= name == b"host";
+            has_host |= name == b"host" && !value.is_empty();
             if fields::is_connection_specific(name)
                 || (name == b"te" && !value.eq_ignore_ascii_case(b"trailers"))
             {
@@ -1301,7 +1301,7 @@ impl FieldSection {
                 const REQUIRED: u8 = METHOD | SCHEME | PATH;
                 seen & REQUIRED != REQUIRED
                     || (seen & AUTHORITY == 0 && !has_host)
-                    || (seen & PROTOCOL != 0 && !is_connect)
+                    || (seen & PROTOCOL != 0 && (seen & AUTHORITY == 0 || !is_connect))
             }
         }
     }

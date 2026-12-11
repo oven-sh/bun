@@ -23,18 +23,18 @@ struct ExportName {
     /// `name.Text()`
     text: Vec<u8>,
     is_identifier: bool,
-    /// True for a string literal that the transformer makes from a number or a template: the printer escapes its
-    /// characters that aren't ASCII.
-    is_new_literal: bool,
+    /// The text of a string literal of the file, which the printer copies. `None` for a string literal that the
+    /// transformer makes from a number or a template: the printer escapes its characters that aren't ASCII.
+    written: Option<Vec<u8>>,
 }
 
 impl ExportName {
     /// The name as the printer emits it.
     fn printed_name(&self) -> Vec<u8> {
-        if self.is_identifier {
-            self.text.clone()
-        } else {
-            super::super::print::quoted(&self.text, b'"', self.is_new_literal)
+        match &self.written {
+            _ if self.is_identifier => self.text.clone(),
+            Some(written) => written.clone(),
+            None => super::super::print::quoted(&self.text, b'"', true),
         }
     }
 
@@ -92,7 +92,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         ExprKind::Dot { name, .. } => ExportName {
                             text: self.name(name).to_vec(),
                             is_identifier: true,
-                            is_new_literal: false,
+                            written: None,
                         },
                         ExprKind::Index { index, .. } => {
                             self.name_expression_preferring_identifier(index)
@@ -136,10 +136,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let is_identifier = !is_numeric
             && bun_core::lexer::is_identifier(&text)
             && (!KEYWORDS.contains(&text) || text == b"default");
+        let written = match hir.kind(hir.node(e)) {
+            Kind::StringLiteral => Some(self.c.get_text_of_node(file, hir.node(e)).to_vec()),
+            _ => None,
+        };
         ExportName {
             text,
             is_identifier,
-            is_new_literal: hir.kind(hir.node(e)) != Kind::StringLiteral,
+            written: written.filter(|written| !written.is_empty()),
         }
     }
 

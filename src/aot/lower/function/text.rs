@@ -7,7 +7,7 @@ use bun_sema::erasure::{
 };
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{
-    BinOp, ExprId, ExprKind, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
+    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
     find_transpiled_mark, start_of,
 };
 use bun_sema::module_format::list_this_of_file;
@@ -268,6 +268,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         if !ranges.is_empty() || reparses {
             let mut texts = Vec::new();
+            let ends = EndsOfTexts::new(hir);
             let embeds_sources = self.inputs.options.embeds_function_source;
             let written_by_loader = hir.functions_written_by_loader.iter();
             let written_by_loader: FxHashMap<FnId, SourceRange> = written_by_loader
@@ -294,7 +295,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 texts.push((text.start, text.end));
                 SourceRange {
                     start: ranges.map_start(text.start),
-                    end: ranges.map_end(text.end),
+                    end: ends.map(&ranges, text.start, text.end),
                 }
             });
             if let Some(changes) = changes {
@@ -435,6 +436,30 @@ impl FileLowering<'_, '_, '_, '_> {
                 end: expression.end,
                 text: text.into_boxed_slice(),
             });
+        }
+    }
+}
+
+/// What is written right behind a function is part of its text only if it ends the body of an arrow: `() => (<T>{})`.
+pub(super) struct EndsOfTexts {
+    starts_of_arrows_without_braces: FxHashSet<u32>,
+}
+
+impl EndsOfTexts {
+    pub(super) fn new(hir: &File<'_>) -> EndsOfTexts {
+        let without_braces = hir
+            .fns
+            .iter()
+            .filter(|it| matches!(it.body, FnBody::Expr(_)));
+        EndsOfTexts {
+            starts_of_arrows_without_braces: without_braces.map(|it| it.text_start).collect(),
+        }
+    }
+
+    pub(super) fn map(&self, ranges: &TypeRanges, start: u32, end: u32) -> u32 {
+        match self.starts_of_arrows_without_braces.contains(&start) {
+            true => ranges.map_end(end),
+            false => ranges.map_offset(end),
         }
     }
 }

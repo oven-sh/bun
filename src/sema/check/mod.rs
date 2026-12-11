@@ -196,6 +196,8 @@ struct InitializerCheckedInside {
     /// `resolvedReturnType` of the signatures whose return type the check was the first to ask for.
     return_types: Vec<((FileId, FnId), TypeId)>,
     reported: Vec<Reported>,
+    /// `links.resolvedType` of the initializer.
+    ty: TypeId,
 }
 
 /// Calls `$each!` with the names of the `Buffered` fields of `Program`. A table whose entries
@@ -3584,7 +3586,7 @@ pub struct Checker<'p, 's> {
     /// The `??` or `??=` that `syntactic_nullishness` last answered for, and the answer.
     last_nullishness: ((FileId, ExprId), u8),
     /// The initializers that a circular resolution of their variable was the first to check with `checkExpressionCached`,
-    /// to `any`, while an outer resolution was in `getQuickTypeOfExpression`, with the index of that frame and what the
+    /// while an outer resolution was in `getQuickTypeOfExpression`, with the index of that frame, the type and what the
     /// check reported. See `type_of_declaration_initializer_ex`.
     initializers_checked_inside: Vec<InitializerCheckedInside>,
     /// The calls in `resolved_meanwhile` that no candidate accepts and whose signature `pickLongestCandidateSignature`

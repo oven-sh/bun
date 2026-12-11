@@ -3279,9 +3279,10 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.enter(Query::Expr(file, e))
             {
                 self.reported.extend(checked_inside.reported);
+                let ty = checked_inside.ty;
                 match self.leave(Query::Expr(file, e)) {
                     Ok(stored) => {
-                        (self.p.expr_types).rewrite(&self.task, (file, e), TypeId::ANY, stored);
+                        (self.p.expr_types).rewrite(&self.task, (file, e), ty, stored);
                         for (key, ty) in checked_inside.return_types {
                             (self.p.fn_return_types).insert(&self.task, key, (ty, false), stored);
                         }
@@ -3298,11 +3299,10 @@ impl<'p, 's> Checker<'p, 's> {
                         }
                     }
                     Err(open) => {
-                        let any = u64::from(TypeId::ANY.0);
-                        self.cache_provisionally(Query::Expr(file, e), any, open);
+                        self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     }
                 }
-                return TypeId::ANY;
+                return ty;
             }
         }
         let Some(check_mode) = check_mode else {

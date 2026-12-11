@@ -1590,7 +1590,12 @@ impl PipelineTask {
         // can be over-shrunk and then upscaled, throwing away detail.
         // (flip/flop are pure mirrors that never change w/h, so the hint
         //  stays valid through them.)
-        let hint: codecs::DecodeHint = if let Some(r) = self.pipeline.resize {
+        // A placeholder is of the source, so it is decoded in full.
+        let resize = match self.kind {
+            Kind::Encode(_) => self.pipeline.resize,
+            Kind::Metadata | Kind::Placeholder => None,
+        };
+        let hint: codecs::DecodeHint = if let Some(r) = resize {
             let mut tw = r.w;
             // r.h==0 means "preserve aspect" — constrain on width only.
             let mut th = if r.h != 0 { r.h } else { r.w };

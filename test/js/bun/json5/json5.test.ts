@@ -906,6 +906,39 @@ describe("stringify", () => {
     expect(JSON5.stringify({ a: 1, b: 2 }, null, 2)).toEqual("{\n  a: 1,\n  b: 2,\n}");
     expect(JSON5.stringify([1, 2, 3], null, 2)).toEqual("[\n  1,\n  2,\n  3,\n]");
   });
+
+  // The `//` lines under each console.log() call of the @example are the output it documents.
+  test("the @example in the bun-types JSDoc prints what its comments say", async () => {
+    const dts = await Bun.file(join(import.meta.dir, "../../../../packages/bun-types/bun.d.ts")).text();
+    const namespace = dts.indexOf("\n  namespace JSON5 {\n");
+    expect(namespace).not.toBe(-1);
+    const declaration = dts.indexOf("\n    export function stringify(", namespace);
+    expect(declaration).not.toBe(-1);
+    const jsdoc = dts.slice(dts.lastIndexOf("/**", declaration), declaration).replace(/^[ \t]*\* ?/gm, "");
+    const example = /^@example\n```ts\n([\s\S]*?)\n```/m.exec(jsdoc)?.[1] ?? "";
+
+    const lines = example.split("\n");
+    const documented: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!/^console\.log\(.*\);$/.test(lines[i])) continue;
+      while (lines[i + 1]?.startsWith("//")) documented.push(lines[++i].replace(/^\/\/ ?/, ""));
+    }
+    expect(documented).not.toBeEmpty();
+
+    using dir = tempDir("json5-jsdoc-example", { "example.ts": example });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "example.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("");
+    expect(stdout).toBe(documented.map(line => line + "\n").join(""));
+    expect(exitCode).toBe(0);
+  });
 });
 
 describe("comments in all structural positions", () => {

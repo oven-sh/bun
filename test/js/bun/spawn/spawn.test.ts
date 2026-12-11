@@ -595,6 +595,61 @@ for (let [gcTick, label] of [
           expect(alive).toBeLessThan(5);
         });
 
+        it("lazy: true leaves the child blocked on a full stdout pipe until the stream is read", async () => {
+          // More than the pipe between the two processes holds on any platform
+          // (macOS has the most, about 1 MiB), so the child cannot finish
+          // unless the parent reads.
+          const SIZE = 4 * 1024 * 1024;
+          await using proc = spawn({
+            cmd: [
+              bunExe(),
+              "-e",
+              `process.stderr.write("started\\n");
+              const chunk = Buffer.alloc(65536, 97);
+              let written = 0;
+              (function write() {
+                while (written < ${SIZE}) {
+                  written += chunk.length;
+                  if (!process.stdout.write(chunk)) {
+                    process.stdout.once("drain", write);
+                    return;
+                  }
+                }
+              })();`,
+            ],
+            env: bunEnv,
+            lazy: true,
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+
+          // The access to the property alone must not start the reader.
+          const stdout = proc.stdout;
+
+          // Wait until the child runs, so that the window below measures the
+          // pipe and not the startup of the child.
+          const stderr = proc.stderr.getReader();
+          const decoder = new TextDecoder();
+          let seen = "";
+          while (!seen.includes("started\n")) {
+            const { done, value } = await stderr.read();
+            if (done) throw new Error(`the child closed stderr before it wrote "started": ${JSON.stringify(seen)}`);
+            seen += decoder.decode(value, { stream: true });
+          }
+          stderr.releaseLock();
+
+          // A reader that runs drains the pipe, and the child exits in a few
+          // milliseconds. Deadline-polled: the loop stops early if it does.
+          const deadline = Date.now() + 500;
+          while (proc.exitCode === null && Date.now() < deadline) {
+            await new Promise(resolve => setImmediate(resolve));
+          }
+          expect(proc.exitCode).toBeNull();
+
+          expect((await stdout.text()).length).toBe(SIZE);
+          expect(await proc.exited).toBe(0);
+        });
+
         it("should allow reading stdout after a few milliseconds", async () => {
           for (let i = 0; i < 50; i++) {
             const proc = Bun.spawn({

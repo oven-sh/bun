@@ -24,8 +24,8 @@ import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
-const BORINGSSL_COMMIT = "fe703e9faa3bfd22b04eb192066856557b7e015c";
-const BORINGSSL_SHA256 = "af0783932c9a65d5ee3c3c2ecaf06cfd6006a5d135046c5dc26e34139e37250b";
+const BORINGSSL_COMMIT = "3b0ec9f1c48faf732ff266a876053a503da3cb2d";
+const BORINGSSL_SHA256 = "93ea7767b03f92a8ce1abab9c7c6b03750652ac8bb2efc6e84924b5a358cf1c5";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -42,6 +42,7 @@ export const boringssl: Dependency = {
     "patches/boringssl/ip-name-constraints.patch",
     "patches/boringssl/credentials-inherit-sigalgs.patch",
     "patches/boringssl/record-buffer-allocator.patch",
+    "patches/boringssl/psk-cipher-aliases.patch",
   ],
 
   build: cfg => {

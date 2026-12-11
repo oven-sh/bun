@@ -26,6 +26,7 @@ describe.each([
 
   test.each([
     "pushesAreNotLost",
+    "lateFieldIsStoredTwice",
     "eachElementIsPoppedOnce",
     "storesOfOwnerSurviveGrowthAndConversion",
     "readersSeeWholeSteps",

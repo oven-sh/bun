@@ -63,6 +63,22 @@ const cases = {
       },
     );
   },
+  lateFieldIsStoredTwice() {
+    const made = [];
+    together(() =>
+      JSON.parse('[{"line":1},{"line":2,"source":"a"},{"line":3,"source":"b","name":"n"}]').forEach(mapping => {
+        const copy = { generated: { line: mapping.line } };
+        if (mapping.source != null) {
+          copy.source = mapping.source;
+          if (scale != mapping.line) copy.source = encodeURIComponent("/" + copy.source);
+          copy.original = { line: mapping.line };
+          if (mapping.name != null) copy.name = mapping.name;
+        }
+        made.push(copy);
+      }),
+    );
+    same(made.map(copy => copy.source?.at(-1)).join(), ",a,b");
+  },
   eachElementIsPoppedOnce() {
     intrude(
       1000,

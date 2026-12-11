@@ -575,8 +575,10 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
                 let ty = self.c.type_of_expr(file, obj);
                 self.get_property_of_type(ty, name)
             }
-            // `resolveExternalModuleName`
-            ExprKind::ImportCall { args, phase } if hir.id_at(args, 0) == e => {
+            // `resolveExternalModuleName`. A literal in parentheses isn't the call's own argument.
+            ExprKind::ImportCall { args, phase }
+                if hir.id_at(args, 0) == e && !is_parenthesized(hir, e) =>
+            {
                 let ExprKind::String(text) = hir[e].kind else {
                     return None;
                 };

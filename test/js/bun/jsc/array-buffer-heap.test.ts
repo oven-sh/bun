@@ -381,7 +381,13 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
       worker.terminate();
       for (let i = 0; i < 3_000_000; i++) held[0] = Math.imul(i, held.length) ^ held[0];
 
-      const mappings = require("fs").readFileSync("/proc/self/maps", "utf8").trim().split("\\n")
+      // Other threads map and unmap, so the count has to be the same on both sides of the read.
+      let counted, maps;
+      do {
+        counted = heapStats().mimalloc.reserved;
+        maps = require("fs").readFileSync("/proc/self/maps", "utf8");
+      } while (!Bun.deepEquals(counted, heapStats().mimalloc.reserved));
+      const mappings = maps.trim().split("\\n")
         .map(line => {
           const [range, access, , , , name = ""] = line.split(/ +/);
           const [start, end] = range.split("-").map(address => parseInt(address, 16));
@@ -397,7 +403,7 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         namedOrExecutableOrShared: [...new Set(mappings.map(({ kind }) => kind))].filter(kind => kind !== "rw-p" && kind !== "---p"),
         notMultiplesOf256KB: ranges.filter(({ start, end }) => (end - start) % 2 ** 18).length,
         someButLessThan64GB: mapped > 0 && mapped < 2 ** 36,
-        moreThanIsCounted: mapped > heapStats().mimalloc.reserved.current,
+        moreThanIsCounted: mapped > counted.current,
         structureLiesThere: (address => address >= ${firstWindow} && address < ${endOfWindows})(parseInt(/Structure (0x[0-9a-f]+)/.exec(describe({}))[1], 16)),
         moved: dedicatedByteRange.domainsOfAllocators().adoptedBlocksMoved,
       }));

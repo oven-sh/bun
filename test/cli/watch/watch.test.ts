@@ -20,10 +20,6 @@ import { inspect } from "node:util";
 
 let watchee: Subprocess;
 
-// `bun --watch <file>` runs the file in a child process. With `-e`, `--check` or `--aot`, and in `bun test`, the
-// process starts itself again.
-const inPlace = (file: string) => ["-e", `require("./${file}")`];
-
 function stdoutWaiter(proc: Subprocess<"ignore", "pipe", any>) {
   const reader = proc.stdout.getReader();
   const decoder = new TextDecoder();
@@ -65,10 +61,12 @@ for (const dir of ["dir", "©️"]) {
       stdin: "ignore",
     });
 
-    const { waitFor } = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
-    while (i < 10) {
-      await waitFor(`${i} ${cwd}\n`);
-      save(path, source(++i));
+    for await (const line of watchee.stdout as ReadableStream<Uint8Array>) {
+      if (i == 10) break;
+      var str = new TextDecoder().decode(line);
+      expect(str).toContain(`${i} ${cwd}`);
+      i++;
+      save(path, source(i));
     }
     rmSync(path);
   }, 10000);
@@ -105,7 +103,7 @@ setInterval(() => {}, 1000);
     const path = join(cwd, "exiter.js");
     watchee = spawn({
       cwd,
-      cmd: [bunExe(), "--watch", ...inPlace("exiter.js")],
+      cmd: [bunExe(), "--watch", "exiter.js"],
       env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
@@ -165,7 +163,7 @@ for (;;) spawnThreadsForTesting(1000, fd, 2);
     const path = join(cwd, "spinner.js");
     const proc = spawn({
       cwd,
-      cmd: [bunExe(), "--watch", "--no-clear-screen", ...inPlace("spinner.js")],
+      cmd: [bunExe(), "--watch", "--no-clear-screen", "spinner.js"],
       env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
@@ -275,10 +273,7 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), vo
     "watchee.js": "console.log('unreachable');\n",
   });
   const shimPath = await compileShim(String(dir));
-  const { stdout, stderr, exitCode } = await runWatcheeWithShim(String(dir), shimPath, [
-    "--watch",
-    ...inPlace("watchee.js"),
-  ]);
+  const { stdout, stderr, exitCode } = await runWatcheeWithShim(String(dir), shimPath, ["--watch", "watchee.js"]);
 
   // The .expect("spawn FileWatcher thread") panic inside start() must be gone;
   // the error now reaches the caller, which reports it by errno name.
@@ -303,7 +298,7 @@ int inotify_init1(int flags) {
     "watchee.js": "console.log('unreachable');\n",
   });
   const shimPath = await compileShim(String(dir));
-  expect(await runWatcheeWithShim(String(dir), shimPath, ["--watch", ...inPlace("watchee.js")])).toEqual({
+  expect(await runWatcheeWithShim(String(dir), shimPath, ["--watch", "watchee.js"])).toEqual({
     stdout: "",
     stderr: "error: Failed to enable File Watcher: EMFILE\n",
     exitCode: 1,
@@ -319,7 +314,7 @@ it.skipIf(isWindows)("--watch reports an error when its executable was deleted",
   copyFileSync(bunExe(), exe);
   const proc = spawn({
     // The flag skips a debug build's slow crash symbolication.
-    cmd: [exe, "--debug-crash-handler-use-trace-string", "--watch", ...inPlace("entry.js")],
+    cmd: [exe, "--debug-crash-handler-use-trace-string", "--watch", "entry.js"],
     cwd: join(String(dir), "app"),
     env: bunEnv,
     stdout: "pipe",
@@ -351,7 +346,7 @@ it.skipIf(!isWindows)("--watch reports an error when its executable was renamed"
     const exe = join(String(dir), basename(bunExe()));
     copyFileSync(bunExe(), exe);
     await using proc = spawn({
-      cmd: [exe, "--watch", ...inPlace("entry.js")],
+      cmd: [exe, "--watch", "entry.js"],
       cwd: join(String(dir), "app"),
       env: bunEnv,
       stdout: "pipe",
@@ -397,7 +392,7 @@ for (const [how, statement] of [
         `,
       });
       const proc = (watchee = spawn({
-        cmd: [bunExe(), "--watch", "--no-clear-screen", ...inPlace("script.js")],
+        cmd: [bunExe(), "--watch", "--no-clear-screen", "script.js"],
         cwd: String(dir),
         env: bunEnv,
         stdout: "pipe",
@@ -429,7 +424,7 @@ for (const [how, statement] of [
         `,
       });
       const proc = (watchee = spawn({
-        cmd: [bunExe(), "--watch", "--no-clear-screen", ...inPlace("script.js")],
+        cmd: [bunExe(), "--watch", "--no-clear-screen", "script.js"],
         cwd: String(dir),
         env: bunEnv,
         stdout: "pipe",
@@ -455,7 +450,7 @@ it.skipIf(isWindows)("a SIGTERM whose listener has run does not stop the next re
     `,
   });
   const proc = (watchee = spawn({
-    cmd: [bunExe(), "--watch", "--watch-kill-signal", "SIGINT", "--no-clear-screen", ...inPlace("script.js")],
+    cmd: [bunExe(), "--watch", "--watch-kill-signal", "SIGINT", "--no-clear-screen", "script.js"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
@@ -488,7 +483,7 @@ for (const killSignal of ["SIGINT", "SIGTERM"]) {
           `,
         });
         const proc = (watchee = spawn({
-          cmd: [bunExe(), "--watch", "--watch-kill-signal", killSignal, "--no-clear-screen", ...inPlace("script.js")],
+          cmd: [bunExe(), "--watch", "--watch-kill-signal", killSignal, "--no-clear-screen", "script.js"],
           cwd: String(dir),
           env: bunEnv,
           stdout: "pipe",
@@ -533,7 +528,7 @@ it("--watch forces a restart when the kill-signal listener thread is stuck in sy
   });
 
   watchee = spawn({
-    cmd: [bunExe(), "--watch", ...inPlace("busy.js")],
+    cmd: [bunExe(), "--watch", "busy.js"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
@@ -574,7 +569,7 @@ it("--watch forces a restart when the kill-signal handler itself never returns",
   });
 
   watchee = spawn({
-    cmd: [bunExe(), "--watch", ...inPlace("busy.js")],
+    cmd: [bunExe(), "--watch", "busy.js"],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
@@ -616,7 +611,7 @@ it("--watch forced restart clears the terminal when colors are enabled", async (
   // stderr is piped, not inherited: the clear sequence below would otherwise
   // wipe the terminal running the test suite.
   const proc = spawn({
-    cmd: [bunExe(), "--watch", ...inPlace("busy.js")],
+    cmd: [bunExe(), "--watch", "busy.js"],
     cwd: String(dir),
     env,
     stdout: "pipe",
@@ -659,7 +654,7 @@ it("NODE_COMPILE_CACHE persists across a --watch reload", async () => {
   const cacheDir = join(String(dir), ".cc");
 
   watchee = spawn({
-    cmd: [bunExe(), "--watch", ...inPlace("app.js")],
+    cmd: [bunExe(), "--watch", "app.js"],
     cwd: String(dir),
     env: { ...bunEnv, NODE_COMPILE_CACHE: cacheDir },
     stdout: "pipe",
@@ -685,16 +680,16 @@ it("NODE_COMPILE_CACHE persists across a --watch reload", async () => {
 // NODE_CHANNEL_FD survives in environ across execve; the fd it names must
 // survive too, so the reloaded image re-attaches to a live socket instead
 // of a closed one and the parent keeps receiving 'message' events.
-it.skipIf(isWindows).each([[["app.js"]], [inPlace("app.js")]])(
-  "IPC to the parent survives a --watch reload (%j)",
-  async args => {
+it.skipIf(isWindows)(
+  "IPC to the parent survives a --watch reload",
+  async () => {
     using dir = tempDir("watch-ipc-reload", {
       "app.js": `process.send?.("iter first"); setInterval(() => {}, 1000);`,
     });
 
     const messages: string[] = [];
     watchee = spawn({
-      cmd: [bunExe(), "--watch", ...args],
+      cmd: [bunExe(), "--watch", "app.js"],
       cwd: String(dir),
       env: bunEnv,
       stdout: "inherit",
@@ -756,7 +751,6 @@ function openPaths(pid: number): string[] {
 // of them (#42702).
 for (const [mode, args] of [
   ["--watch", ["--watch", "--no-clear-screen", "main.ts"]],
-  ["--watch -e", ["--watch", "--no-clear-screen", ...inPlace("main.ts")]],
   ["--hot", ["--hot", "--no-clear-screen", "main.ts"]],
   ["test --watch", ["test", "--watch", "main.test.ts"]],
 ] as const) {
@@ -850,7 +844,7 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
     const cwd = realpathSync(String(dir));
     watchee = spawn({
       cwd,
-      cmd: [bunExe(), "--watch", "--no-clear-screen", ...inPlace("main.ts")],
+      cmd: [bunExe(), "--watch", "--no-clear-screen", "main.ts"],
       env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
@@ -880,7 +874,7 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
   const cwd = realpathSync(String(dir));
   watchee = spawn({
     cwd,
-    cmd: [bunExe(), "--watch", "--no-clear-screen", ...inPlace("main.ts")],
+    cmd: [bunExe(), "--watch", "--no-clear-screen", "main.ts"],
     env: bunEnv,
     stdout: "pipe",
     stderr: "inherit",
@@ -904,12 +898,66 @@ it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXE
   });
 });
 
-describe.concurrent("bun --watch <file> runs the file in a child process", () => {
+// On Windows, a manager process starts it again.
+it.skipIf(isWindows).each([[["--watch"]], [["run", "--watch"]], [["--watch", "--watch-preserve-output"]]])(
+  "bun %j runs the file in its own process",
+  async flags => {
+    const source = (run: number) => `console.log("run ${run}:", process.pid); setInterval(() => {}, 1e6);`;
+    using dir = tempDir("watch-one-process", { "main.js": source(1) });
+    const proc = (watchee = spawn({
+      cmd: [bunExe(), ...flags, "main.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    }));
+    const { waitFor, output } = stdoutWaiter(proc);
+    await waitFor("\n");
+    save(join(String(dir), "main.js"), source(2));
+    await waitFor("run 2: ");
+    expect(output()).toStartWith(`run 1: ${proc.pid}\nrun 2: `);
+  },
+);
+
+it.skipIf(!isWindows)("a file change after a handled Ctrl+C restarts the program", async () => {
+  // A CI agent starts tests with Ctrl+C ignored, which children inherit.
+  const { symbols } = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
+  expect(symbols.SetConsoleCtrlHandler(null, 0)).not.toBe(0);
+  using dir = tempDir("watch-change-after-control-c", {
+    "main.js": `
+      const fs = require("node:fs");
+      if (fs.existsSync("handled.txt")) process.exit(42);
+      const signature = { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } };
+      const { symbols } = require("bun:ffi").dlopen("kernel32.dll", signature);
+      process.on("SIGINT", () => {
+        fs.writeFileSync("handled.txt", "");
+        // Nothing shows when the manager has seen Ctrl+C, so the change comes a while later, and until it is seen.
+        setInterval(() => fs.appendFileSync(__filename, ";"), 500);
+      });
+      setInterval(() => {}, 1e6);
+      symbols.GenerateConsoleCtrlEvent(0, 0);
+    `,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "--watch", "main.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    terminal: { data() {} },
+  });
+  const exited = await proc.exited;
+  proc.terminal?.close();
+  expect(exited).toBe(42);
+});
+
+describe.concurrent("the watch mode of Node.js runs the file in a child process", () => {
+  // Like a link named node, this asks for it. `bun --watch` alone does not.
+  const nodeWatchEnv = { ...bunEnv, NODE_OPTIONS: "--watch" };
   function watch(dir: string, args: string[], env: Record<string, string | undefined> = {}) {
     const proc = spawn({
       cmd: [bunExe(), ...args],
       cwd: dir,
-      env: { ...bunEnv, ...env },
+      env: { ...nodeWatchEnv, ...env },
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",
@@ -925,6 +973,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     };
   }
   const waiting = "Waiting for file changes before restarting...\n";
+  const unasked = { NODE_OPTIONS: undefined };
 
   it.skipIf(isWindows)("restarts for a file that changes before the watcher has heard of it", async () => {
     using dir = tempDir("watch-early-change", {
@@ -969,7 +1018,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
       "c.json": JSON.stringify({ nodeOptions: { title: "from-file" }, watch: { watch: true } }),
       "main.js": `console.log(process.title, process.execArgv.join());`,
     });
-    await using bun = watch(String(dir), ["--watch", "--config-file=c.json", "main.js"]);
+    await using bun = watch(String(dir), ["--watch", "--config-file=c.json", "main.js"], unasked);
     await bun.waitFor(waiting);
     expect(bun.output()).toStartWith("from-file --title=from-file\n");
   });
@@ -1152,7 +1201,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
           const env = { ...process.env, NODE_OPTIONS: process.execArgv.map(it => JSON.stringify(it)).join(" ") };
           console.log("status", require("child_process").spawnSync(process.execPath, ["leaf.js"], { env }).status);`,
       });
-      await using bun = watch(String(dir), args);
+      await using bun = watch(String(dir), args, unasked);
       await bun.waitFor("status 0\n");
     },
   );
@@ -1233,13 +1282,17 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     },
   );
 
-  it.skipIf(!isLinux)("Ctrl+C reaches the program once", async () => {
+  it.skipIf(isWindows).each([
+    ["Ctrl+C reaches the program once", 1, (proc: Subprocess) => proc.terminal!.write("\x03")],
+    ["a SIGINT for the watcher reaches the program once", 1, (proc: Subprocess) => proc.kill("SIGINT")],
+    ["a second SIGINT for the watcher reaches the program too", 2, (proc: Subprocess) => proc.kill("SIGINT")],
+  ])("%s", async (_, times, interrupt) => {
     using dir = tempDir("watch-control-c", {
       "main.js": `
         let count = 0;
         // The watcher hands signals on in order, so a second SIGINT would come before this SIGTERM.
         const watcher = process.ppid === ${process.pid} ? process.pid : process.ppid;
-        process.on("SIGINT", () => ++count === 1 && process.kill(watcher, "SIGTERM"));
+        process.on("SIGINT", () => ++count <= ${times} && process.kill(watcher, count < ${times} ? "SIGINT" : "SIGTERM"));
         process.on("SIGTERM", () => process.exit(40 + count));
         setInterval(() => {}, 1e6);
         console.log("ready");
@@ -1250,13 +1303,13 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     await using proc = spawn({
       cmd: [bunExe(), "--watch", "main.js"],
       cwd: String(dir),
-      env: bunEnv,
+      env: nodeWatchEnv,
       terminal: { data: (_, chunk) => void ((output += Buffer.from(chunk)).includes("ready") && ready.resolve()) },
     });
     await Promise.race([ready.promise, proc.exited]);
     expect(output).toContain("ready");
-    proc.terminal!.write("\x03");
-    expect(await proc.exited).toBe(41);
+    interrupt(proc);
+    expect(await proc.exited).toBe(40 + times);
   });
 
   it.skipIf(!isWindows).each([
@@ -1285,7 +1338,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     await using proc = spawn({
       cmd: [bunExe(), "--watch", "main.js"],
       cwd: String(dir),
-      env: bunEnv,
+      env: nodeWatchEnv,
       terminal: { data() {} },
     });
     const exited = await proc.exited;
@@ -1316,7 +1369,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
       "options.env": `NODE_OPTIONS="${options}"`,
     });
     await using fromVariable = watch(String(dir), ["main.js"], { NODE_OPTIONS: options });
-    await using fromFile = watch(String(dir), ["--env-file=options.env", "main.js"]);
+    await using fromFile = watch(String(dir), ["--env-file=options.env", "main.js"], unasked);
     for (const bun of [fromVariable, fromFile]) {
       await bun.waitFor(waiting);
       expect(bun.output()).toStartWith("ran\nCompleted");
@@ -1333,7 +1386,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     await using proc = spawn({
       cmd: ["sh", "-c", `exec "$0" --watch main.js 3<three 5<five`, bunExe()],
       cwd: String(dir),
-      env: bunEnv,
+      env: nodeWatchEnv,
       stdio: ["ignore", "pipe", "inherit"],
     });
     try {
@@ -1352,7 +1405,7 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
       "main.js": `console.log("read", require("fs").readFileSync("data/a.txt", "utf8"));`,
       "data/a.txt": "1",
     });
-    await using bun = watch(String(dir), ["run", "--watch-path=data", "main.js"]);
+    await using bun = watch(String(dir), ["run", "--watch-path=data", "main.js"], unasked);
     await bun.waitFor("read 1\n");
     await bun.write("data/a.txt", "2");
     await bun.waitFor("read 2\n");

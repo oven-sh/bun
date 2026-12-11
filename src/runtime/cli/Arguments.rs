@@ -1847,7 +1847,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 bun_core::set_auto_reload_on_crash(true);
             }
         }
-        ctx.debug.no_clear_screen = args.flag(b"--no-clear-screen");
+        ctx.debug.no_clear_screen =
+            args.flag(b"--no-clear-screen") || has_node_flag("--watch-preserve-output");
         ctx.debug.watch_flag = watches && !node_runner;
         ctx.debug.watch_kill_signal_arg = args.option(b"--watch-kill-signal").map(Into::into);
 

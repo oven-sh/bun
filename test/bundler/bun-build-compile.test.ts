@@ -1753,7 +1753,12 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
                 stdout: "pipe",
                 stderr: "pipe",
               });
-              const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+              const [stdout, stderr, exitCode] = await Promise.all([
+                proc.stdout.text(),
+                proc.stderr.text(),
+                proc.exited,
+              ]);
+              expect(existsSync(join(dir, name)), `ended by ${proc.signalCode ?? exitCode}: ${stderr}`).toBe(true);
               const lines = (await Bun.file(join(dir, name)).text()).split("\n");
               return { stdout, exitCode, decoded: lines.filter(line => line.startsWith("F ")).length };
             };
@@ -1766,6 +1771,18 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
           60_000,
         );
 
+        test.concurrent("a file that cannot be written is reported before the signal", async () => {
+          await using proc = Bun.spawn({
+            cmd: [join(built, exe("app")), "SIGTERM"],
+            env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: join(built, "missing", "app.order") },
+            stdout: "ignore",
+            stderr: "pipe",
+          });
+          const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
+          expect(stderr).toContain("failed to write the bytecode order file");
+          expect(proc.signalCode).toBe("SIGTERM");
+        });
+
         describe.each(["SIGINT", "SIGTERM"] as const)("%s", signal => {
           // "on a terminal": Bun then has a handler of its own for the signal (it restores the terminal and lets the
           // signal end the process), which is where a recording is usually made from.
@@ -1775,15 +1792,18 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
               const dir = built;
               const out = join(dir, `${signal}-${how.replaceAll(" ", "-")}.order`);
               const onTerminal = how.endsWith("on a terminal");
+              let printed = "";
+              const data = (_: unknown, chunk: Uint8Array) => void (printed += Buffer.from(chunk));
               await using proc = Bun.spawn({
                 cmd: [join(dir, exe("app")), signal, how],
                 env: { ...bunEnv, BUN_BYTECODE_ORDER_OUT: out },
-                ...(onTerminal ? { terminal: { data() {} } } : { stdout: "pipe", stderr: "pipe" }),
+                ...(onTerminal ? { terminal: { data } } : { stdout: "pipe", stderr: "pipe" }),
               });
               if (onTerminal) await proc.exited;
-              else await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+              else [, printed] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
               proc.terminal?.close();
               expect(proc.signalCode).toBe(signal);
+              expect(existsSync(out), `it printed: ${printed}`).toBe(true);
               const lines = (await Bun.file(out).text()).split("\n");
               expect(lines[0]).toBe("v3");
               expect(lines.filter(line => line.startsWith("F ")).length).toBeGreaterThan(0);

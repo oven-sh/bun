@@ -1106,9 +1106,15 @@ pub(crate) fn add_optional_env_files(env_files: &mut Vec<Box<[u8]>>) {
 #[cold]
 pub(crate) fn only_node_asks_to_watch() -> bool {
     removable_body!(NodeOptions, ReturnDefault, {
-        Options(preset()).flag("--watch")
-            || process().list("--watch-path").next().is_some()
-            || process().flag("--watch-preserve-output")
+        needs_watch_mode_of_node() || process().flag("--watch-preserve-output")
+    })
+}
+
+/// A process that starts itself again knows no `--watch-path`, and would hand `NODE_OPTIONS=--watch` to its children.
+#[cold]
+pub(crate) fn needs_watch_mode_of_node() -> bool {
+    removable_body!(NodeOptions, ReturnDefault, {
+        Options(preset()).flag("--watch") || process().list("--watch-path").next().is_some()
     })
 }
 

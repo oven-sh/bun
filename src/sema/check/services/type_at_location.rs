@@ -449,17 +449,24 @@ impl<'p, 's> Checker<'p, 's> {
         p: PropId,
     ) -> TypeId {
         // `checkShorthandPropertyAssignment(declaration, true)`: for `{ a = 1 }` the name is
-        // checked.
+        // checked. `checkObjectLiteral` checks the `1` instead, unless the literal is a pattern.
         let hir = self.hir(file);
-        if hir[p].kind == PropKind::Shorthand
-            && let ExprKind::Assign { target, .. } = hir[hir[p].value].kind
-        {
-            return self.type_of_expr(file, target);
+        let name = match hir[p].kind {
+            PropKind::Shorthand => match hir[hir[p].value].kind {
+                ExprKind::Assign { target, .. } => Some(target),
+                _ => None,
+            },
+            _ => None,
+        };
+        if name.is_none() {
+            self.type_of_literal_prop(file, p);
         }
-        self.type_of_literal_prop(file, p);
         let mode_outside = std::mem::replace(&mut self.mode_of_recheck, CheckMode::empty());
         let outer = self.begin_recheck();
-        let ty = self.check_literal_member(file, p);
+        let ty = match name {
+            Some(name) => self.type_of_literal_prop_checking(file, p, name),
+            None => self.check_literal_member(file, p),
+        };
         self.end_recheck(outer);
         self.mode_of_recheck = mode_outside;
         ty

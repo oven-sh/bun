@@ -503,6 +503,20 @@ pub fn CreateEventW() -> Result<OwnedHandle, Win32Error> {
     OwnedHandle::try_from(event).map_err(|_| Win32Error::get())
 }
 
+/// `object_name` is a full NT object name.
+pub fn NtOpenEvent(object_name: &[u16], desired_access: DWORD) -> Result<OwnedHandle, NTSTATUS> {
+    let mut handle: HANDLE = ptr::null_mut();
+    let rc = nt::with_object_attributes(None, Some(object_name), |attributes| {
+        // SAFETY: both pointers are valid for the call.
+        unsafe { ntdll::NtOpenEvent(&raw mut handle, desired_access, attributes) }
+    });
+    if !NT_SUCCESS(rc) {
+        return Err(rc);
+    }
+    // SAFETY: an out-param that success fills with a new handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
 pub fn set_event(event: &OwnedHandle) {
     kernel32::SetEvent(event.as_raw_handle());
 }

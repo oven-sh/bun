@@ -1012,6 +1012,9 @@ export const memoryPressurePsiFilter: (armed: string, ...polls: string[]) => boo
   "psiFilter",
 );
 
+// Makes the installed watcher wait on two event HANDLEs in place of the kernel's. false off Windows.
+export const memoryPressureWatchEvents = $bindgen("memory_pressure.bind.ts", "watchEvents");
+
 export const getEventLoopStats: () => {
   activeTasks: number;
   tasks: number;

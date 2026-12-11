@@ -741,6 +741,11 @@ pub mod ntdll {
             ShareAccess: ULONG,
             OpenOptions: ULONG,
         ) -> NTSTATUS;
+        pub fn NtOpenEvent(
+            EventHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        ) -> NTSTATUS;
         pub fn NtCreateNamedPipeFile(
             FileHandle: *mut HANDLE,
             DesiredAccess: ACCESS_MASK,

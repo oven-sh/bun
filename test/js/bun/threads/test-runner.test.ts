@@ -111,11 +111,15 @@ test.concurrent.each(Object.entries(compiledRuns))(
 
 const threads = [0, 1, 2, 3];
 const rounds = Array.from({ length: 16 }, (_, round) => round);
+// Spinning makes the threads leave together. It is bounded, or each thread that has no core would cost the others a whole time slice.
 const meet = `
   const arrived = new Int32Array(new SharedArrayBuffer(400));
   globalThis.meet = step => {
     Atomics.add(arrived, step, 1);
-    while (Atomics.load(arrived, step) < ${threads.length});
+    const endOfSpinning = Date.now() + 10;
+    for (let spins = 1, seen; (seen = Atomics.load(arrived, step)) < ${threads.length}; spins++) {
+      if (spins % 10_000 === 0 && Date.now() > endOfSpinning) Atomics.wait(arrived, step, seen, 1);
+    }
   };
 `;
 

@@ -46,6 +46,39 @@ test.concurrent.each(cases)("%s", async (name, expected) => {
   expect(await run([executable, name])).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
 });
 
+// A program of its own: warnings go straight to the descriptor only while nothing has made process.stderr.
+test.concurrent(
+  "threads print their first warnings together, each in one piece",
+  async () => {
+    using dir = tempDir("threads-first-warning", {
+      "main.js": `
+        const gate = { waiting: 4 };
+        async function warn(letter) {
+          process.nextTick(() => {
+            for (Atomics.sub(gate, "waiting", 1); Atomics.load(gate, "waiting"); );
+          });
+          process.emitWarning(Buffer.alloc(2_000_000, letter).toString());
+          await new Promise(setImmediate);
+        }
+        for (const thread of [..."ABCD"].map(letter => new Thread(warn, letter))) thread.join();`,
+    });
+    const program = join(String(dir), "program.exe");
+    const build = await run([bunExe(), "compile", join(String(dir), "main.js"), "--outfile", program]);
+    expect(build).toMatchObject({ exitCode: 0 });
+    const { stderr, exitCode } = await run([program]);
+    const lines = stderr
+      .replace(/A{9,}|B{9,}|C{9,}|D{9,}/g, letters => `${letters.length} ${letters[0]}`)
+      .replace(/^\(node:\d+\) |^\(Use .*\n/gm, "")
+      .trim()
+      .split("\n");
+    expect({ lines: lines.sort(), exitCode }).toEqual({
+      lines: [..."ABCD"].map(letter => `Warning: 2000000 ${letter}`),
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
 test.concurrent("the VMs of all threads are destroyed", async () => {
   expect(await run([executable, "module variables are shared"], { BUN_DESTRUCT_VM_ON_EXIT: "1" })).toEqual({
     stdout: "4000",

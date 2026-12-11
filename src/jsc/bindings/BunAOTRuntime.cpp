@@ -35,6 +35,9 @@
 #if ENABLE(AOT) && OS(LINUX)
 #include <unistd.h>
 #endif
+#if OS(DARWIN)
+#include <mach/mach.h>
+#endif
 
 #if ENABLE(AOT)
 static_assert(sizeof(JSC::AOT::Wire::ImageVerdict) == sizeof(uint32_t));
@@ -98,15 +101,53 @@ void initializeCellCage()
         exitForCageError(result.error());
 }
 
-void requireCellCage()
+static constinit thread_local bool threadCreatesVMs = false;
+static constinit thread_local JSC::Heap* heapInCage = nullptr;
+
+#if ENABLE(AOT)
+// Asks for a collection at the next allocation that may run one. Failing this one instead would end the process where none may.
+static bool collectSoon()
 {
+    if (heapInCage)
+        heapInCage->cage().didFindNoRoomWithoutCollecting();
+    // JSCWarmUpCage stands down when it is refused, and then its VM's thread gets here.
+    return threadCreatesVMs;
+}
+#endif
+
+void willCreateVM()
+{
+    threadCreatesVMs = true;
+}
+
+void leaveCellCage()
+{
+    heapInCage = nullptr;
+}
+
+#if OS(DARWIN)
+// All of the range at once: macOS also ignores MADV_FREE_REUSABLE in a mapping that was split.
+void setCellCageIsInherited(bool isInherited)
+{
+    if (!heapInCage || !JSC::MarkedBlockCage::isRequired())
+        return;
+    auto& cage = heapInCage->cage();
+    vm_inherit(mach_task_self(), cage.start(), cage.size(), isInherited ? VM_INHERIT_COPY : VM_INHERIT_NONE);
+}
+#endif
+
+void requireCellCage(JSC::VM& vm)
+{
+    // Also for a Worker that runs without the image.
+    heapInCage = &vm.heap;
 #if ENABLE(AOT)
     const JSC::AOT::Image* image = JSC::AOT::Image::current();
     if (!image || image->header().options.useWideReferences())
         return;
     if (auto result = JSC::MarkedBlockCage::require(); !result)
         exitForCageError(result.error());
-    mi_let_exclusive_arenas_fail();
+    static constexpr auto onLowMemory = &collectSoon;
+    mi_let_exclusive_arenas_fail(&onLowMemory);
 #endif
 }
 

@@ -48,6 +48,7 @@ struct Dest {
     base: u32, // or the node with the address
     covered: i64,
     end: i64,
+    first_level: u32,
     room: i64,
     /// In bits: nothing has been written from there on.
     high: i64,
@@ -142,10 +143,22 @@ impl Tu {
             self.g.link.write(p, &v.to_bytes());
             return Ok(());
         }
-        let (size, (d, addend)) = (MT_SIZE[mt as usize] as u32, self.without_addend(n));
+        // The upper bytes stay zero.
+        let (mut size, mut inner) = (MT_SIZE[mt as usize] as u32, n);
+        while let it = self.nd(inner)
+            && matches!(it.op, TRUNC | EXT | SEXT | ZEXT)
+        {
+            match (it.op, it.x) {
+                (ZEXT, _) => size = size.min(4),
+                (EXT, U8 | U16) => size = size.min(MT_SIZE[it.x as usize] as u32),
+                _ => {}
+            }
+            inner = it.a;
+        }
+        let (d, addend) = self.without_addend(inner);
         let is_label = |n| self.nd(n).op == LABELADDR;
         let note = match d.op {
-            LABELADDR if mt == I64 => Some([p, d.a, 0]),
+            LABELADDR if size == 8 => Some([p, d.a, 0]),
             SUB if is_label(d.a) && is_label(d.b) => {
                 Some([p, self.nd(d.a).a, self.nd(d.b).a | size << 24])
             }
@@ -209,13 +222,13 @@ impl Tu {
         if from >= (BYTES_OF_PROGRAM as i64 - size) as u64 {
             return self.err("bad initializer");
         }
-        let since = match self.last_literal {
-            (g, since) if g == d.a => since,
-            _ if l.syms[d.a].fl & G_CONSTANT != 0 => l.noted(),
-            _ => Noted::default(),
+        let noted = match self.last_literal {
+            (g, since) if g == d.a => [since, l.noted()],
+            _ if l.syms[d.a].fl & G_CONSTANT != 0 => [l.noted(); 2],
+            _ => l.notes_of(d.a),
         };
         let from = from as u32;
-        let mut notes = Notes::new(from..from + size as u32, since);
+        let mut notes = Notes::between(from..from + size as u32, noted);
         l.replicate(from, to, size as usize, &mut notes);
         Ok(())
     }
@@ -251,8 +264,8 @@ impl Tu {
         )?;
         if d.has_been_at(off) {
             d.revisits = true;
-            if t.size > 0 && (d.at != 0 || t.mt == AGG) {
-                self.clear(d, off, t.size);
+            if t.size != 0 && (d.at != 0 || t.mt == AGG) {
+                self.clear(d, off, self.bytes_so_far(d, ty, off));
             }
         }
         let is_string = self.is_char_array(ty, e);
@@ -403,7 +416,8 @@ impl Tu {
     fn designate_member(&mut self, name: u32) -> bool {
         let l = *self.levels.last();
         let t = *self.t(l.ty);
-        for i in 0..t.n {
+        let next = l.i.min(t.n as i64) as u32;
+        for i in (next..t.n).chain(0..next) {
             let m = self.members[t.first + i];
             self.levels.last().i = i as i64;
             if m.name == name {
@@ -483,6 +497,18 @@ impl Tu {
             (self.g.link).clear(d.at + off as u32, size as usize, &mut d.notes);
         }
     }
+    /// A flexible member has none unless nothing follows it.
+    fn bytes_so_far(&self, d: &Dest, ty: Ty, off: i64) -> i64 {
+        let is_last = |l: &Level| match self.t(l.ty) {
+            t if t.kind == KSTRUCT => l.i + 1 == t.n as i64,
+            t => t.kind == KUNION || (l.ty, l.off) == (ty, off),
+        };
+        let levels = self.levels.slice(d.first_level, self.levels.n());
+        match self.t(ty).size {
+            ..0 => levels.iter().all(is_last) as i64 * (d.end - off),
+            size => size,
+        }
+    }
     fn initializer(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member) -> Res<i64> {
         self.check_depth()?;
         if self.tok.k() != LC {
@@ -512,9 +538,9 @@ impl Tu {
             self.end_braces_of_scalar()?;
             return Ok(0);
         }
-        if d.has_been_at(off) && t.size > 0 {
+        if d.has_been_at(off) && t.size != 0 {
             d.revisits = true;
-            self.clear(d, off, t.size);
+            self.clear(d, off, self.bytes_so_far(d, ty, off));
         }
         let base = self.levels.add(Level { ty, off, i: 0 });
         let mut len = 0;
@@ -578,6 +604,7 @@ impl Tu {
                         || k >= KSOFT
                         || self.is_char_array(ety, e)
                         || (k == KARRAY
+                            && self.g.options.target.is_linux()
                             && self.is_array_like(ety, e)
                             && self.hold_the_same(ety, e.ty))
                         || (k == KVECTOR && e.k != E_COND && self.is_vector(e.ty))
@@ -694,7 +721,11 @@ impl Tu {
     fn end_braces_of_scalar(&mut self) -> Res {
         let mark = self.mark();
         while self.eat(lex::COMMA)? && self.tok.k() != RC {
-            self.assignment()?;
+            if self.tok.k() == LC {
+                self.skip_braces()?;
+            } else {
+                self.assignment()?;
+            }
             self.rewind(mark);
         }
         self.expect(RC)
@@ -849,10 +880,12 @@ impl Tu {
             l.place_aside(g);
         } else if open && is_new {
             l.place(g, 0, align as u64, depth, holds);
+            l.growing = area_of((l.syms[g].addr - l.base) as u32);
         } else if open || !l.place_unless_placed(g, t.size as u64, align as u64, depth, holds) {
             return self.err(DOES_NOT_FIT);
         }
         self.check_linking()?;
+        let first_level = self.levels.n();
         let l = &mut self.g.link;
         let (at, noted) = ((l.syms[g].addr - l.base) as u32, l.noted());
         l.back(at, l.syms[g].size);
@@ -861,6 +894,7 @@ impl Tu {
             base: 0,
             covered: 0,
             end: t.size,
+            first_level,
             room: l.room_at(l.syms[g].addr),
             high: 0,
             revisits: false,
@@ -926,6 +960,7 @@ impl Tu {
             base: l.n,
             covered: 0,
             end: t.size,
+            first_level: self.levels.n(),
             room: 1 << 30,
             high: 0,
             revisits: false,

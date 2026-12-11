@@ -705,7 +705,7 @@ impl Tu {
                         self.want_what_is_named_in(g)?;
                         held.insert(g, None);
                     }
-                    None => self.compile_late(g)?,
+                    None => self.compile_what_is_refused(g)?,
                 }
             } else if !jobs.is_empty() {
                 let is_first = !core::mem::replace(&mut self.g.tier.has_optimized, true);
@@ -772,6 +772,7 @@ impl Tu {
     }
     fn compile_what_is_refused(&mut self, g: u32) -> Res {
         self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
+        self.g.link.syms[g].fl &= !G_DEFINED;
         self.compile_late(g)
     }
     fn want_what_is_named_in(&mut self, g: u32) -> Res {

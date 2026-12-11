@@ -116,12 +116,14 @@ pub(crate) struct Label {
     array: u32,
 }
 /// What leaving a block has to do: restore the stack pointer or call a function.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub(crate) struct Unwind {
     func: u32,
     what: u32,
     /// Of both, if there is more to the call than to pass an address.
     types: Option<[Ty; 2]>,
+    /// That `cleanup` has given.
+    name: u32,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Body {
@@ -152,7 +154,7 @@ pub(crate) struct Body {
     pub(crate) statics: u32,
     /// Of a copy: the one that has the static objects.
     pub(crate) original: u32,
-    pub(crate) section: Section,
+    pub(crate) sections: [Section; 2],
     /// Its number in `heads`, from 1 on.
     pub(crate) head: u32,
     /// Of an inline definition: the copy that its unit calls, for another may define the name differently.
@@ -200,7 +202,7 @@ impl Body {
         templates: [0; 2],
         statics: 0,
         original: 0,
-        section: Section::Other,
+        sections: [Section::Other; 2],
         head: 0,
         for_calls: 0,
         counter: 0,
@@ -234,7 +236,7 @@ pub(crate) struct Reading {
     limits: (u32, u32, u32, [u32; 2]),
     file: (u32, i32, u32, pp::Presumed),
     levels_left: u32,
-    pragmas: (u32, Vec<[u32; 2]>, Section),
+    pragmas: (u32, Vec<[u32; 2]>, [Section; 2], Vec<(usize, u32, Section)>),
     is_type_of_member: bool,
     was_expanded: bool,
     counts: (u32, u32, u32, u32, u32, u32, u16),
@@ -513,8 +515,10 @@ impl Tu {
     pub(crate) fn save_stack(&mut self) {
         self.f.flags |= FN_VLA;
         let what = self.variable_with_stack_pointer();
-        let (func, types) = (0, None);
-        self.unwind.push(Unwind { func, what, types });
+        self.unwind.push(Unwind {
+            what,
+            ..Unwind::default()
+        });
     }
     /// The variable with the stack pointer ahead of the last array of variable length in scope.
     fn newest_array(&self, from: u32) -> u32 {
@@ -552,8 +556,20 @@ impl Tu {
         if d.fl & SF_INLINE_ONLY != 0 {
             self.offer_inline_definition(func, d.body, true);
         }
-        self.unwind.push(Unwind { func, what, types });
+        self.unwind.push(Unwind {
+            func,
+            what,
+            types,
+            name,
+        });
         Ok(())
+    }
+    pub(crate) fn cleanup_of(&self, variable: u32) -> Option<u32> {
+        let is_it = |it: &&Unwind| {
+            it.name != 0 && (self.nd(it.what).op, self.nd(it.what).a) == (LADDR, variable)
+        };
+        let of_function = self.unwind.slice(self.f.unwind_base, self.unwind.n());
+        of_function.iter().find(is_it).map(|it| it.name)
     }
     /// A jump to a label that is yet to come passes through what the blocks that it leaves have to do.
     #[cold]
@@ -800,6 +816,9 @@ impl Tu {
     }
     #[inline(always)]
     fn in_scope(&mut self, read: fn(&mut Self) -> Res) -> Res {
+        if self.g.options.is_c90 && self.tok.k() != K_FOR {
+            return read(self);
+        }
         let syms = self.syms.n();
         self.enter_scope()?;
         read(self)?;
@@ -1252,7 +1271,7 @@ impl Tu {
         let mut cleanup = Unwind {
             func: self.mk(LABELADDR, I64, 0x10, 0, finally, 0, 0),
             what: self.iconst(I32, 1),
-            types: None,
+            ..Unwind::default()
         };
         self.unwind.push(cleanup);
         (self.f.leave, self.f.leave_depth) = (leave, depth + 1);
@@ -1639,6 +1658,7 @@ impl Tu {
             return self.err_about("the function returns the incomplete type", ft.base);
         }
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
+        let alignments = self.alignments_in_bodies.len();
         self.enter_scope()?;
         if ft.nall != 0 && !self.declared_among_parameters.is_empty() {
             self.declare_what_parameters_have(ft.first);
@@ -1750,7 +1770,7 @@ impl Tu {
             }
             let v = self.room_for_parameter(p);
             let s = self.declare(p.name, SY_AGG, p.ty, v);
-            self.syms[s].val = t.align as i64;
+            self.syms[s].body = t.align.trailing_zeros() + 1;
             match passed {
                 None => self.args.extend(&[v, 0, 0, AGG as u32]),
                 Some(Passed::InRegisters(abi)) => {
@@ -1827,6 +1847,7 @@ impl Tu {
             }
         }
         self.gotos.truncate(gotos);
+        self.alignments_in_bodies.truncate(alignments);
         self.take_from_frame(0)?;
         if self.ir.alias.n() > 4096 {
             self.ir.shorten_chains_of_labels();
@@ -1906,30 +1927,36 @@ impl Tu {
         self.with_pragmas_in_body(sym, |tu| tu.define_function(sym, ty, storage, at))?;
         self.next()
     }
+    pub(crate) fn is_inline_as_in_gnu89(&self, at: &Attr) -> bool {
+        at.fl & A_GNU_INLINE != 0 || self.g.options.has_inline_of_gnu89()
+    }
+    /// The definition is not for other units.
+    pub(crate) fn is_inline_only(&self, sym: u32, storage: u8, at: &Attr) -> bool {
+        let s = &self.syms[sym];
+        at.fl & A_INLINE != 0
+            && s.fl & SF_STATIC == 0
+            && match self.is_inline_as_in_gnu89(at) {
+                true => storage == K_EXTERN && !self.inline_without_extern.contains(&s.ident),
+                false => s.fl & SF_SAW_EXTERN == 0 || self.g.options.target.follows_microsoft(),
+            }
+    }
     /// Up to the `}`.
     fn define_function(&mut self, mut sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         if at.fl & A_NAKED != 0 {
             self.f.flags |= FN_NAKED | FN_NO_TIER;
             self.syms[sym].fl |= SF_NOINLINE;
-        } else if self.t(ty).fl & TF_AS_ON_WINDOWS != 0 {
+        } else if self.t(ty).fl & TF_AS_ON_WINDOWS != 0 && !self.is_inline_only(sym, storage, at) {
             sym = self.behind_bridge_from_windows(sym, ty, at)?;
         }
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
-        let (o, gnu89) = (self.g.tuning, self.g.options.has_inline_of_gnu89());
         // What other translation units cannot see is compiled if it is used.
-        let gnu = at.fl & A_GNU_INLINE != 0 || gnu89;
-        if inline
-            && s.fl & SF_STATIC == 0
-            && if gnu {
-                storage == K_EXTERN
-            } else {
-                s.fl & SF_SAW_EXTERN == 0 || self.g.options.target.follows_microsoft()
-            }
-        {
+        let (o, gnu) = (self.g.tuning, self.is_inline_as_in_gnu89(at));
+        if self.is_inline_only(sym, storage, at) {
             if gnu
                 && (self.f.flags & FN_ASM != 0
-                    || s.fl & SF_NOINLINE != 0
+                    || s.fl & (SF_NOINLINE | SF_WEAK) != 0
+                    || self.t(ty).fl & TF_AS_ON_WINDOWS != 0
                     || (self.idents[s.ident].special >= LIBC0
                         && self.dir >= self.g.first_system_dir))
             {
@@ -1952,9 +1979,8 @@ impl Tu {
         }
         let is_only_for_calls = gnu && self.syms[sym].fl & SF_INLINE_ONLY != 0;
         let may_pack = s.fl & SF_ALWAYS_INLINE != 0 && self.t(ty).fl & TF_VARIADIC != 0;
-        let on_demand = ((inline || may_pack)
-            && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
-            && at.fl & A_USED == 0)
+        let on_demand = ((inline || may_pack) && s.fl & SF_STATIC != 0 && at.fl & A_USED == 0)
+            || self.syms[sym].fl & SF_INLINE_ONLY != 0
             || self.g.lazy;
         // Assembly among the parameters is there for one function, and for the baseline.
         let is_repeatable = self.f.flags & FN_ASM == 0;
@@ -1972,7 +1998,7 @@ impl Tu {
                 let g = self.gsym_of(sym);
                 self.g.link.set_body(g, b, is_inline_only);
             }
-            self.look_for_asm(b, inline);
+            self.look_for_asm(b, inline && at.fl & A_USED == 0);
             if !is_external {
                 let copy = self.g.bodies.add(self.g.bodies[b]);
                 self.g.bodies[copy].original = b;
@@ -1985,12 +2011,13 @@ impl Tu {
                     self.gsym_of(sym);
                 }
             }
-            if at.fl & A_USED != 0 {
+            if at.fl & A_USED != 0 && is_external {
                 let g = self.gsym_of(sym);
                 self.g.link.want(g);
             } else if !inline && !may_pack {
                 self.g.to_check.push(b);
             }
+            self.read_additions_to_declarations(b)?;
         } else if (o.inline_always != 0 || o.counts)
             && is_repeatable
             && self.ctxs.is_empty()
@@ -2025,10 +2052,17 @@ impl Tu {
     /// What is defined in place of a function that has to keep more registers for its callers.
     #[cold]
     fn behind_bridge_from_windows(&mut self, sym: u32, ty: Ty, at: &Attr) -> Res<u32> {
-        let (d, g) = (self.syms[sym], self.gsym_of(sym));
+        let d = self.syms[sym];
         let fl = d.fl | SF_STATIC | SF_NOINLINE;
         let inner = self.syms.add(Sym { fl, v: 0, ..d });
         self.pass_features_on(sym, inner, 0);
+        if d.v == 0 && d.fl & SF_STATIC != 0 && at.fl & A_INLINE != 0 {
+            return match self.bridges_to_build.insert(sym, inner) {
+                None => Ok(inner),
+                Some(_) => self.redefinition(d.ident),
+            };
+        }
+        let g = self.gsym_of(sym);
         if !self.g.link.defines(g) {
             let to = self.gsym_of(inner);
             self.g.link.define_as_bridge_from_windows(g, to);
@@ -2093,7 +2127,7 @@ impl Tu {
             presumed: self.presumed,
             pack: self.pack,
             pack_pushed: self.pack_pushed,
-            section: self.section,
+            sections: self.sections,
             counter: self.counter,
             ..Body::NONE
         }
@@ -2276,7 +2310,8 @@ impl Tu {
             pragmas: (
                 replace(&mut self.pack_pushed, b.pack_pushed),
                 take(&mut self.pushed),
-                replace(&mut self.section, b.section),
+                replace(&mut self.sections, b.sections),
+                take(&mut self.sections_pushed),
             ),
             is_type_of_member: take(&mut self.is_type_of_member),
             was_expanded: replace(&mut self.was_expanded, b.was_expanded),
@@ -2309,7 +2344,12 @@ impl Tu {
         self.drop_ctxs();
         self.conds.clear();
         self.frames.clear();
-        (self.pack_pushed, self.pushed, self.section) = outer.pragmas;
+        (
+            self.pack_pushed,
+            self.pushed,
+            self.sections,
+            self.sections_pushed,
+        ) = outer.pragmas;
         self.is_type_of_member = outer.is_type_of_member;
         self.was_expanded = outer.was_expanded;
         self.named.truncate(self.named_base);
@@ -2373,7 +2413,7 @@ impl Tu {
         for body in core::mem::take(&mut self.g.to_check) {
             let b = self.g.bodies[body];
             self.turn_into(b.tu);
-            if self.body_has(&b, |it| it.tok.k() == K_ASM)? {
+            if self.body_has(&b, &mut |it| it.tok.k() == K_ASM)? {
                 let g = self.gsym_of(b.sym);
                 self.g.bodies[body].state |= B_HAS_WAITED;
                 self.compile_if_skipped(g)?;
@@ -2381,7 +2421,7 @@ impl Tu {
         }
         self.finish_linking()
     }
-    pub(crate) fn body_has(&mut self, b: &Body, is_it: impl Fn(&Tu) -> bool) -> Res<bool> {
+    pub(crate) fn body_has(&mut self, b: &Body, is_it: &mut dyn FnMut(&Tu) -> bool) -> Res<bool> {
         let (outer, mut depth, mut is_found) = (self.begin_late(b)?, 1, false);
         while depth != 0 {
             self.next()?;
@@ -2390,6 +2430,47 @@ impl Tu {
         }
         self.end_late(outer);
         Ok(is_found)
+    }
+    /// Of the function that has just been skipped. They count whether or not it is used.
+    fn read_additions_to_declarations(&mut self, body: u32) -> Res {
+        let b = self.g.bodies[body];
+        let mut tokens = self.captured.slice(b.toks, self.captured.n()).iter();
+        if !tokens.any(|it| matches!(it.k(), K_ATTRIBUTE | K_EXTERN))
+            && (b.ntoks != 0 || !self.g.text.may_be_about_linkage(b.p, b.bytes))
+            || self.g.options.leaves_skipped_bodies_alone
+        {
+            return Ok(());
+        }
+        let mut additions = Additions::default();
+        self.body_has(&b, &mut |it| {
+            additions.look_at_token(it);
+            false
+        })?;
+        if additions.tokens.is_empty() {
+            return Ok(());
+        }
+        additions.tokens.push(self.tok);
+        let (toks, ntoks) = (self.captured.n(), additions.tokens.len() as u32);
+        self.captured.extend(&additions.tokens);
+        let outer = self.begin_late(&Body { toks, ntoks, ..b })?;
+        self.captured.truncate(toks);
+        self.begin_toplevel();
+        (self.f.body, self.f.is_in_body) = (body, true);
+        self.f.features = self.features_for(b.sym);
+        // They may depend on what has not been picked.
+        self.g.is_reading_additions = true;
+        self.next()?;
+        while self.tok.k() != RC {
+            let mark = self.syms.n();
+            self.enter_scope()?;
+            self.local_declaration(&Attr::default())?;
+            self.depth -= 1;
+            self.pop_syms(mark);
+        }
+        self.g.is_reading_additions = false;
+        self.alignments_in_bodies.retain(|it| it[0] != body);
+        self.end_late(outer);
+        Ok(())
     }
     /// Of a function that only makes sense within another one.
     pub(crate) fn symbols_mentioned_in(&mut self, b: &Body) -> Res<Vec<u32>> {
@@ -2422,7 +2503,7 @@ impl Tu {
             let b = &self.g.bodies[s.body];
             if s.body != 0
                 && s.fl & G_DEFINED == 0
-                && self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE == 0
+                && (self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE == 0 || s.fl & G_INIT != 0)
                 && self.check_body(s.body)? & FN_ADDS_TO_SET != 0
             {
                 self.compile_late(g)?;
@@ -2449,7 +2530,7 @@ impl Tu {
         Ok(f.flags)
     }
     pub(crate) fn translation_unit(&mut self) -> Res {
-        self.weaken_ahead();
+        self.know_ahead();
         self.next()?;
         let mark = self.intern_str(b"__bun_cc_macros_only");
         let is_at_mark = |it: &Tu| it.tok.k() == IDENT && it.tok.v() == mark;
@@ -2464,7 +2545,9 @@ impl Tu {
             }
             self.external_declaration()?;
         }
+        self.refuse_second_definitions()?;
         self.finish_tentative()?;
+        self.put_functions_into_sets();
         self.define_aliases();
         self.finish_asm_at_file_scope()
     }

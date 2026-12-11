@@ -1,7 +1,7 @@
 use crate::ir::*;
 use crate::target::Arch;
 use crate::{Res, Tu};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Index << 2 | qualifiers.
 pub(crate) type Ty = u32;
@@ -35,11 +35,14 @@ pub(crate) const BASIC_TYPES: usize = 28;
 /// The `len` of `[*]`.
 pub(crate) const LEFT_OPEN: i64 = -2;
 
+/// The `n` of an array whose elements vary in size. Otherwise it tells whether the length is known.
+const LENGTH_IS_CONSTANT: u32 = 2;
+
 pub(crate) const TF_UNSIGNED: u8 = 1;
 pub(crate) const TF_VARIADIC: u8 = 2;
 pub(crate) const TF_OLD: u8 = 4;
 pub(crate) const TF_ATOMIC: u8 = 8;
-/// `n` tells whether its constants have been listed, `nall` whether it is complete.
+/// `n` tells whether its constants have been listed. `nall` is zero until it is complete.
 pub(crate) const TF_ENUM: u8 = 16;
 /// Of a pointer.
 pub(crate) const TF_NULLPTR: u8 = 2;
@@ -270,7 +273,9 @@ impl Tu {
             let size = self.size_node(base);
             let n = self.iconst(I64, len);
             let n = self.bin(MUL, I64, size, n);
-            return Ok(self.vla_of(base, n, Some(len)));
+            let array = self.vla_of(base, n, Some(len));
+            self.tm(array).n = LENGTH_IS_CONSTANT;
+            return Ok(array);
         }
         let Some(size) = b.size.checked_mul(len) else {
             return self.err("type is too large");
@@ -355,8 +360,10 @@ impl Tu {
         }
         let atomic = self.types.add(Type { ptr: [0; 4], ..t }) << 2 | ty & 3;
         self.make_atomic(atomic);
-        if t.size < 0 {
-            self.variants_of_incomplete.push((atomic, 0));
+        if self.is_incomplete(ty) {
+            let asked = (ty >> 2 != t.origin) as u32 * t.align;
+            let variants = self.variants_of_incomplete.entry(t.origin);
+            variants.or_default().push((atomic, asked));
         }
         Ok(atomic)
     }
@@ -364,6 +371,9 @@ impl Tu {
         let follows_gcc = self.g.options.target.is_linux();
         let t = self.tm(ty);
         t.fl |= TF_ATOMIC;
+        if !follows_gcc {
+            (t.insists_on, t.size) = (0, t.size + (t.size == 0) as i64);
+        }
         if let 1..=16 = t.size {
             let size = (t.size as u32).next_power_of_two();
             if size as i64 == t.size || !follows_gcc {
@@ -373,12 +383,9 @@ impl Tu {
     }
     #[cold]
     pub(crate) fn complete_variants(&mut self, record: Ty) {
-        for (variant, align) in core::mem::take(&mut self.variants_of_incomplete) {
+        let variants = self.variants_of_incomplete.remove(&(record >> 2));
+        for (variant, align) in variants.unwrap_or_default() {
             let former = *self.t(variant);
-            if former.origin != record >> 2 {
-                self.variants_of_incomplete.push((variant, align));
-                continue;
-            }
             *self.tm(variant) = Type {
                 ptr: former.ptr,
                 ..*self.t(record)
@@ -393,6 +400,15 @@ impl Tu {
                 let t = self.tm(variant);
                 (t.align, t.insists_on) = (align, align.trailing_zeros() as u8);
             }
+        }
+    }
+    /// For GCC it is without what `aligned` has made of it.
+    #[cold]
+    pub(crate) fn main_variant(&self, ty: Ty) -> Ty {
+        let t = self.t(ty);
+        match t.kind <= KPTR && self.g.options.target.is_linux() {
+            true => t.origin << 2,
+            false => ty,
         }
     }
     /// And without qualifiers.
@@ -470,6 +486,60 @@ impl Tu {
         let mut steps = Steps::new();
         self.alike(a, b, &mut steps) && !steps.second_type_is_news
     }
+    /// It has what either says. Where they disagree, the second counts.
+    #[cold]
+    pub(crate) fn composite(&mut self, a: Ty, b: Ty) -> Ty {
+        self.composite_unless_among(&mut BTreeMap::new(), a, b)
+    }
+    fn composite_unless_among(&mut self, made: &mut BTreeMap<[Ty; 2], Ty>, a: Ty, b: Ty) -> Ty {
+        if let Some(&known) = made.get(&[a, b]) {
+            return known;
+        }
+        let new = self.make_composite(made, a, b);
+        made.insert([a, b], new);
+        new
+    }
+    fn make_composite(&mut self, made: &mut BTreeMap<[Ty; 2], Ty>, a: Ty, b: Ty) -> Ty {
+        let (x, y) = (*self.t(a), *self.t(b));
+        if x.kind != y.kind {
+            let says_more = matches!((x.kind, y.kind), (KVLA, KARRAY) | (KARRAY, KVLA))
+                && (y.size < 0 || (x.kind == KARRAY && x.size >= 0));
+            return if says_more { a & !3 | b & 3 } else { b };
+        } else if self.says_all_of(b | 3, a | 3) || self.check_depth().is_err() {
+            return b;
+        } else if self.says_all_of(a | 3, b | 3) {
+            return a & !3 | b & 3;
+        }
+        let new = match x.kind {
+            KARRAY => {
+                let base = self.composite_unless_among(made, x.base, y.base);
+                return self
+                    .array_of(base, x.len.max(y.len))
+                    .map_or(b, |it| it | b & 3);
+            }
+            KFUNC if y.fl & !x.fl & TF_OLD != 0 => self.clone_type(a & !3 | b & 3),
+            KPTR if y.fl == TF_UNSIGNED => {
+                let base = self.composite_unless_among(made, x.base, y.base);
+                return self.ptr_to(base) | b & 3;
+            }
+            KPTR if y.fl & TF_ATOMIC != 0 => {
+                let pointer = self.composite_unless_among(made, x.origin << 2, y.origin << 2);
+                return self.atomic_type(pointer).map_or(b, |it| it | b & 3);
+            }
+            KPTR | KFUNC => self.clone_type(b),
+            _ => return b,
+        };
+        self.tm(new).base = self.composite_unless_among(made, x.base, y.base);
+        if x.kind == KFUNC && (x.fl | y.fl) & TF_OLD == 0 && x.n == y.n {
+            let mut all = self.params.slice(y.first, y.first + y.n).to_vec();
+            for (i, it) in (x.first..).zip(&mut all) {
+                it.ty = self.composite_unless_among(made, self.params[i].ty, it.ty);
+            }
+            self.tm(new).first = self.params.n();
+            self.params.extend(&all);
+        }
+        new
+    }
     fn alike(&self, a: Ty, b: Ty, steps: &mut Steps) -> bool {
         if a == b {
             return true;
@@ -483,8 +553,8 @@ impl Tu {
         if !steps.take() || (x.fl ^ y.fl) & TF_ATOMIC != 0 {
             return false;
         } else if let (KARRAY | KVLA, KARRAY | KVLA) = (x.kind, y.kind) {
-            let len = |it: &Type| if it.kind == KVLA { -1 } else { it.len };
-            return (len(x) < 0 || len(y) < 0 || x.len == y.len)
+            let varies = |it: &Type| it.kind == KVLA && it.n != LENGTH_IS_CONSTANT;
+            return (varies(x) || varies(y) || x.len < 0 || y.len < 0 || x.len == y.len)
                 && self.alike(x.base | a & 3, y.base | b & 3, steps);
         } else if a & 3 != b & 3 && x.kind != KFUNC {
             return false;
@@ -515,10 +585,15 @@ impl Tu {
                 }
                 are_alike
             }
+            _ if (x.fl ^ y.fl) & TF_ENUM != 0 => {
+                // The symbol of the first constant.
+                let listed_at = self.types[x.origin].nall | self.types[y.origin].nall;
+                listed_at != 0 && !self.is_hidden(listed_at)
+            }
             _ => {
-                x.fl & y.fl & TF_ENUM == 0
+                x.fl & TF_ENUM == 0
                     || x.origin == y.origin
-                    || (steps.tags_count && has_same_tag(x, y))
+                    || (steps.tags_count && has_same_tag(x, y) && x.first == y.first)
             }
         }
     }
@@ -576,11 +651,9 @@ impl Tu {
             return true;
         }
         let [ours, theirs] = [x, y].map(|it| self.members.slice(it.first, it.first + it.n));
-        ours.iter().all(|p| {
-            let place = |m: &Member| (m.name, m.off, m.bfo, m.bfw, m.is_bf);
-            let mut same_place = theirs.iter().filter(|q| place(p) == place(q));
-            same_place.any(|q| self.alike(p.ty, q.ty, steps))
-        })
+        let place = |m: &Member| (m.name, m.off, m.bfo, m.bfw, m.is_bf);
+        (ours.iter().zip(theirs))
+            .all(|(p, q)| place(p) == place(q) && self.alike(p.ty, q.ty, steps))
     }
     /// The length of an array that is computed goes into it.
     pub(crate) fn is_variably_modified(&self, mut ty: Ty) -> bool {

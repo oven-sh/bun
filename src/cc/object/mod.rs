@@ -792,7 +792,7 @@ impl Link {
                     }
                     _ if !is_weak => {
                         let s = &mut self.syms[g];
-                        (s.fl, s.firm_names) = (s.fl & !G_WEAK, u8::MAX);
+                        (s.fl, s.firmly_named_by) = (s.fl & !G_WEAK, NamedBy::Several);
                     }
                     _ if g == first_unused => self.syms[g].fl |= G_WEAK,
                     _ => {}

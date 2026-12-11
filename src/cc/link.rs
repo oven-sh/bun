@@ -42,6 +42,28 @@ pub(crate) enum Called {
     KeepingMore,
     Differently,
 }
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum NamedBy {
+    Nobody,
+    Unit(u32),
+    /// All but one have been read to their end.
+    Several,
+}
+impl NamedBy {
+    pub(crate) fn and(self, other: NamedBy) -> NamedBy {
+        match (self, other) {
+            (NamedBy::Nobody, it) | (it, NamedBy::Nobody) => it,
+            _ if self == other => self,
+            _ => NamedBy::Several,
+        }
+    }
+    pub(crate) fn but(self, unit: u32) -> NamedBy {
+        match self == NamedBy::Unit(unit) {
+            true => NamedBy::Nobody,
+            false => self,
+        }
+    }
+}
 #[derive(Copy, Clone)]
 pub(crate) struct GSym {
     name: u32,
@@ -56,11 +78,15 @@ pub(crate) struct GSym {
     pub(crate) may_move: bool,
     pub(crate) returns_twice: bool,
     pub(crate) is_common: bool,
+    pub(crate) is_constexpr: bool,
     /// By something that belongs to the program. It is only noted if there are archives.
     pub(crate) is_used: bool,
     has_filled_slot: bool,
-    /// How many declarations that are not weak name it.
-    pub(crate) firm_names: u8,
+    pub(crate) is_named_by_code: bool,
+    /// Its value.
+    pub(crate) is_known_to_initializers: bool,
+    /// Not as weak.
+    pub(crate) firmly_named_by: NamedBy,
     pub(crate) called: Called,
     pub(crate) size: u32,
     pub(crate) declared_size: u32,
@@ -71,6 +97,12 @@ pub(crate) struct GSym {
     pub(crate) fix: u32,  // the last of the displacements that wait for the address
     pub(crate) alias: u32,
     pub(crate) hash: u32,
+}
+impl GSym {
+    /// Its value.
+    pub(crate) fn is_known(&self, to_initializer: bool) -> bool {
+        self.fl & G_CONSTANT != 0 || (to_initializer && self.is_known_to_initializers)
+    }
 }
 const MB: u32 = 1 << 20;
 /// An address that is this close to an area belongs to it.
@@ -229,6 +261,7 @@ pub(crate) type Noted = [u32; 3];
 pub(crate) struct Notes {
     part: Range<u32>,
     looked_at: Noted,
+    until: Option<Noted>,
     /// The list, and the index in there.
     by_place: BTreeMap<u32, (u8, u32)>,
 }
@@ -238,7 +271,13 @@ impl Notes {
         Notes {
             part,
             looked_at: since,
-            by_place: BTreeMap::new(),
+            ..Notes::default()
+        }
+    }
+    pub(crate) fn between(part: Range<u32>, [since, until]: [Noted; 2]) -> Notes {
+        Notes {
+            until: Some(until),
+            ..Notes::new(part, since)
         }
     }
 }
@@ -288,6 +327,9 @@ pub(crate) struct Link {
     memory: Option<Box<dyn Memory>>,
     pub(crate) base: u64,
     pub(crate) top: [u32; AREAS.len()],
+    /// The area in which the last object of unknown size has been begun.
+    pub(crate) growing: usize,
+    notes_of_objects: BTreeMap<u32, [Noted; 2]>,
     pub(crate) alignments: [u32; AREAS.len()],
     /// By area. All that lies ahead of them may be in use.
     pub(crate) pieces: [Piece; AREAS.len()],
@@ -531,6 +573,7 @@ impl Link {
         }
         self.functions.clear();
         self.absolute.clear();
+        self.notes_of_objects.clear();
         self.imports.clear();
         self.new_string = None;
     }
@@ -705,7 +748,7 @@ impl Link {
     }
     fn write_sizes_of_thread_locals(&mut self) {
         while let Some([g, words]) = self.thread_locals_without_size.pop() {
-            if !self.defines(g) {
+            if !self.defines(g) && !self.may_be_null(g) {
                 let name = lossy(self.name(g));
                 self.fail(format!("undefined thread-local variable \"{name}\""));
             }
@@ -742,9 +785,12 @@ impl Link {
             may_move: false,
             returns_twice: false,
             is_common: false,
+            is_constexpr: false,
             is_used: false,
             has_filled_slot: false,
-            firm_names: 0,
+            is_named_by_code: false,
+            is_known_to_initializers: false,
+            firmly_named_by: NamedBy::Nobody,
             declared_size: 0,
             called: Called::AsUsual,
             size: 0,
@@ -827,9 +873,9 @@ impl Link {
             self.is_unknown_to_host.remove(&g);
         }
         self.table[place] = self.local(b"", false);
-        let GSym { fl, align, .. } = self.syms[gone];
-        let firm_names = (self.syms[kept].firm_names).saturating_add(self.syms[gone].firm_names);
-        self.syms[kept].firm_names = firm_names;
+        let (was @ GSym { fl, align, .. }, it) = (self.syms[gone], &mut self.syms[kept]);
+        it.firmly_named_by = it.firmly_named_by.and(was.firmly_named_by);
+        it.is_named_by_code |= was.is_named_by_code;
         (self.syms[gone].fl, self.syms[gone].alias) = (fl | G_LOCAL, kept);
         let may_be_missing = !is_defined && !self.defines(kept);
         self.syms[kept].fl |= fl & (G_POINTED_TO | (may_be_missing as u16 * G_WEAK));
@@ -924,7 +970,10 @@ impl Link {
                 piece.bytes.truncate((self.top[CODE] - piece.at) as usize);
                 CODE
             }
-            _ if depth != 0 => NESTED,
+            _ if depth != 0 => {
+                let fits = size + align <= self.end_of(NESTED) - self.top[NESTED] as u64;
+                [BSS, NESTED][(fits || self.growing == BSS) as usize]
+            }
             Holds::Constants if self.runs_here() && size < MB as u64 => CONSTANTS,
             _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
             Holds::Zeros => BSS,
@@ -956,7 +1005,9 @@ impl Link {
     }
     pub(crate) fn fetch_from_aside(&mut self, g: u32, size: u32, align: u64, notes: &mut Notes) {
         let from = (self.syms[g].addr - self.base) as u32;
-        let to = self.place_in(NESTED, g, size.max(1) as u64, align);
+        self.place(g, size.max(1) as u64, align, 1, Holds::Variables);
+        let to = (self.syms[g].addr - self.base) as u32;
+        self.back(to, size);
         self.syms[g].size = size;
         if self.error.is_none() {
             self.copy(from, to, size as usize);
@@ -1051,7 +1102,9 @@ impl Link {
         all.sort_numbers();
         for same in all.chunk_by(|a, b| a.0 == b.0) {
             let (g, size, _) = same[same.len() - 1];
-            let align = same.iter().map(|it| it.2).max().unwrap_or(1);
+            let align = same
+                .iter()
+                .fold(self.syms[g].align, |all, it| all.max(it.2));
             if !self.defines(g) || (self.syms[g].fl & G_YIELDS != 0 && !self.sealed) {
                 self.syms[g].fl &= !(G_YIELDS | G_OF_OBJECT | G_OPTIMIZED);
                 self.place(g, size, align as u64, 0, Holds::Zeros);
@@ -1099,7 +1152,7 @@ impl Link {
         self.syms[g].fl & G_WEAK != 0
     }
     pub(crate) fn is_worth_a_search(&self, g: u32) -> bool {
-        !self.may_be_null(g) || self.syms[g].firm_names != 0
+        !self.may_be_null(g) || self.syms[g].firmly_named_by != NamedBy::Nobody
     }
     #[inline(always)]
     pub(crate) fn address(&self, g: u32) -> u64 {
@@ -1191,11 +1244,27 @@ impl Link {
         [self.absolute.n(), self.pending.n(), self.labels.n()]
     }
     /// The place of one that has been noted in these bytes, and the symbol that is yet to be added. `u32::MAX` stands for a label.
-    pub(crate) fn address_among(&self, at: u32, size: u32) -> Option<(u32, u32)> {
-        let known = self.absolute.all().iter().map(|&place| (place, 0));
-        let pending = self.pending.all().iter().map(|it| (it[0], it[1]));
+    pub(crate) fn address_among(&self, g: u32, at: u32, size: u32) -> Option<(u32, u32)> {
+        let [since, until] = self.notes_of(g);
+        let known = (self.absolute.slice(since[0], until[0]).iter()).map(|&place| (place, 0));
+        let pending = (self.pending.slice(since[1], until[1]).iter()).map(|it| (it[0], it[1]));
         let labels = self.labels.all().iter().map(|it| (it[0], u32::MAX));
         (known.chain(pending).chain(labels)).find(|it| it.0 < at + size && at < it.0 + 8)
+    }
+    /// For an object that has just been initialized.
+    pub(crate) fn remember_notes(&mut self, g: u32, since: Noted) {
+        self.notes_of_objects.insert(g, [since, self.noted()]);
+    }
+    /// From where to where in the lists they are to be found.
+    pub(crate) fn notes_of(&self, g: u32) -> [Noted; 2] {
+        let [since, until] = match self.notes_of_objects.get(&g) {
+            Some(&known) => known,
+            None => [Noted::default(), self.noted()],
+        };
+        [
+            [since[0], since[1], 0],
+            [until[0], until[1], self.labels.n()],
+        ]
     }
     fn place_of_note(&mut self, (list, index): (u8, u32)) -> &mut u32 {
         match list {
@@ -1205,7 +1274,8 @@ impl Link {
         }
     }
     fn notes_in(&mut self, at: u32, size: usize, notes: &mut Notes) -> Vec<(u32, (u8, u32))> {
-        let looked_at = core::mem::replace(&mut notes.looked_at, self.noted());
+        let until = notes.until.unwrap_or_else(|| self.noted());
+        let looked_at = core::mem::replace(&mut notes.looked_at, until);
         for (list, (first, end)) in (0..).zip(looked_at.into_iter().zip(notes.looked_at)) {
             for index in first..end {
                 let place = *self.place_of_note((list, index));
@@ -1421,6 +1491,7 @@ impl Link {
         }
         self.describe_functions_of_objects();
         self.pending.clear();
+        self.notes_of_objects.clear();
         for &g in self.wanted.all() {
             self.syms[g].fl &= !G_WANTED;
         }
@@ -1492,9 +1563,12 @@ impl Tu {
         self.g.link.sets.gathers_code = true;
         for set in all.chunk_by(|a, b| a[0] == b[0]) {
             let (l, [start, end, _]) = (&mut self.g.link, set[0]);
-            let at = l.bump(CODE, 0, 16);
-            l.place_expected_bound(start, at);
             let functions = set.iter().map(|it| it[2]).filter(|&it| it != 0);
+            let align = functions
+                .clone()
+                .fold(64, |all, it| l.syms[it].align.max(all));
+            let at = l.bump(CODE, 0, align as u64);
+            l.place_expected_bound(start, at);
             if l.runs_here() {
                 functions.clone().for_each(|it| l.stub_among_code(it));
             }

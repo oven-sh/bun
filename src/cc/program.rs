@@ -1,5 +1,5 @@
 use crate::asm::is_assembly;
-use crate::decl::{Direction, When};
+use crate::decl::{Direction, Late, When};
 use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
@@ -133,8 +133,8 @@ pub struct Diagnostic {
 /// It takes longer, and is hardly ever called for.
 #[derive(Debug, Clone)]
 pub(crate) enum Remedy {
-    /// The units and the names.
-    Weaken(Vec<(u32, Vec<u8>)>),
+    KnowAhead(BTreeSet<Late>),
+    LeaveSkippedBodiesAlone,
     OptimizeToLink,
     ExpandWhatIsSkipped,
 }
@@ -260,8 +260,8 @@ pub struct Options {
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
-    /// Whose definitions come ahead of what says so, with their units.
-    pub(crate) weak_names: Vec<(u32, Vec<u8>)>,
+    pub(crate) known_ahead: BTreeSet<Late>,
+    pub(crate) leaves_skipped_bodies_alone: bool,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
 }
@@ -301,7 +301,8 @@ impl Options {
     /// False if another attempt would end the same way.
     pub fn change_after(&mut self, error: &Diagnostic) -> bool {
         match &error.remedy {
-            Some(Remedy::Weaken(names)) => self.weak_names.clone_from(names),
+            Some(Remedy::KnowAhead(all)) => self.known_ahead.clone_from(all),
+            Some(Remedy::LeaveSkippedBodiesAlone) => self.leaves_skipped_bodies_alone = true,
             Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
             Some(Remedy::ExpandWhatIsSkipped) => {
                 self.expands_what_is_skipped = true;
@@ -449,7 +450,9 @@ pub(crate) struct Global {
     pub(crate) has_wide_vectors: bool,
     assumed: Vec<(u32, Assumed)>,
     pub(crate) has_assumed_wrongly: bool,
-    pub(crate) weakened_late: Vec<(u32, Vec<u8>)>,
+    pub(crate) learned_late: BTreeSet<Late>,
+    pub(crate) has_to_start_over: bool,
+    pub(crate) is_reading_additions: bool,
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
     pub(crate) intrinsics: Option<crate::intrinsic::Index>,
@@ -709,7 +712,7 @@ impl Compiler {
             g.generators.x64.place_constants(&mut g.link);
         }
 
-        g.note_mention(tidy(&mut prelude, 0, KindOfText::Usual));
+        g.note_mention(tidy(&mut prelude, 0, KindOfText::Usual, &mut Vec::new()));
         let mut files = Vec::with_capacity(sources.len());
         for &(mut source) in sources {
             let text;
@@ -894,7 +897,7 @@ impl Compiler {
                         .host
                         .read_file(path, Sink::new(&mut now, &g.link.has_read_stream)),
                 };
-                tidy(&mut now, 0, g.options.kind_of_text(path));
+                tidy(&mut now, 0, g.options.kind_of_text(path), &mut Vec::new());
                 g.files.get(*file as usize).map(|file| file.text(&g.text))
                     == exists.then_some(&now[..])
             })
@@ -952,9 +955,10 @@ impl Tu {
                 || error.message.ends_with(" has to be constant");
             error.remedy = match is_missing {
                 _ if g.link.has_read_stream.load(Relaxed) => None,
-                _ if !g.weakened_late.is_empty() => Some(Remedy::Weaken(
-                    [&g.options.weak_names[..], &g.weakened_late].concat(),
-                )),
+                _ if g.is_reading_additions => Some(Remedy::LeaveSkippedBodiesAlone),
+                _ if !g.learned_late.is_empty() => {
+                    Some(Remedy::KnowAhead(&g.options.known_ahead | &g.learned_late))
+                }
                 true if g.options.needs_optimizer_to_link || g.optimizes_ahead() => None,
                 true => Some(Remedy::OptimizeToLink),
                 false if g.options.expands_what_is_skipped || error.path.is_empty() => None,
@@ -1015,6 +1019,7 @@ impl Tu {
         listed.chain(exported).collect()
     }
     fn link_program(self: &mut Box<Tu>) -> Res<Interface> {
+        self.require_to_have_known()?;
         self.g.link.add_given_objects();
         let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
             .map(|name| self.g.link.global(name, false))
@@ -1156,7 +1161,7 @@ impl Tu {
         }
         self.finish_linking()?;
         self.g.link.refuse_addresses_in_code();
-        self.check_linking()?;
+        self.require_to_have_known()?;
         Ok(interface)
     }
 }

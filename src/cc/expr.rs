@@ -4,7 +4,7 @@ use crate::features::{AVX, AVX512F, Features, TRAPS, WRAPS};
 use crate::float::{Format, Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
-use crate::link::{G_CONSTANT, G_DEFINED, G_HOLDS_ADDRESSES, G_WEAK, area_near};
+use crate::link::{G_DEFINED, G_HOLDS_ADDRESSES, G_WEAK, area_near};
 use crate::pp::{At, names_no_character};
 use crate::program::Assumed;
 use crate::stmt::{LastCall, Mark};
@@ -727,11 +727,15 @@ impl Tu {
             if x.op == CMP {
                 return if cc == C_NE { a } else { self.negate(a) };
             }
-            if x.op == LADDR || (x.op == GADDR && !self.g.link.may_be_null(x.a)) {
+            if matches!(x.op, LADDR | LABELADDR) || (x.op == GADDR && !self.g.link.may_be_null(x.a))
+            {
                 self.note_fold();
                 // It may yet be declared weak.
                 let is_open = x.op == GADDR && x.a != 0 && !self.g.link.defines(x.a);
                 self.f.folds = self.f.folds.wrapping_add(is_open as u32);
+                if x.op == GADDR && self.g.link.syms[x.a].fl & crate::link::G_LOCAL == 0 {
+                    self.taken_for_present.insert(x.a);
+                }
                 return self.iconst(I32, cc as i64);
             }
         }
@@ -908,7 +912,9 @@ impl Tu {
                 if (e.ty & 3 == Q_CONST || (!vol && self.may_be_literal(e.n)))
                     && let Some(n) = self.constant_at(mt, e.n)
                 {
-                    self.note_fold();
+                    if !self.g.link.syms[self.nd(e.n).a].is_constexpr {
+                        self.note_fold();
+                    }
                     return Ok(rvx(n, e.ty & !3));
                 }
                 let t = self.t(e.ty);
@@ -994,7 +1000,7 @@ impl Tu {
             return None;
         }
         let (object, size) = (l.syms[d.a], MT_SIZE[mt as usize] as usize);
-        let has_addresses = object.fl & G_CONSTANT == 0 && d.a != 0;
+        let has_addresses = !object.is_known(self.in_static != 0) && d.a != 0;
         if has_addresses
             && (self.in_static == 0
                 || object.fl & (G_HOLDS_ADDRESSES | G_WEAK) != G_HOLDS_ADDRESSES)
@@ -1013,7 +1019,7 @@ impl Tu {
         if has_addresses {
             let in_program = bits.wrapping_sub(l.base as i64);
             let was_noted = l.runs_here() && mt == I64 && area_near(in_program).is_some();
-            let found = l.address_among(at, size as u32);
+            let found = l.address_among(d.a, at, size as u32);
             if let Some((place, g)) = found.or_else(|| was_noted.then_some((at, 0))) {
                 let offset = if g == 0 { in_program } else { bits };
                 return ((place, mt) == (at, I64) && g != u32::MAX).then(|| self.gaddr(g, offset));
@@ -1473,7 +1479,9 @@ impl Tu {
         for i in 0..t.n * (t.kind == KUNION && (is_asked_for || is_transparent)) as u32 {
             let m = self.members[t.first + i];
             if self.hold_the_same(m.ty, e.ty)
-                || (is_transparent && (self.kind(e.ty) == KPTR || self.is_const(e.n)))
+                || (is_transparent
+                    && self.t(m.ty).mt < AGG
+                    && (self.kind(e.ty) == KPTR || self.is_const(e.n)))
             {
                 if self.is_outside_of_code() && self.may_initialize_static(e) {
                     return self.static_union(to, m.ty, e);
@@ -1942,17 +1950,13 @@ impl Tu {
                     true => (p | q) & 3,
                     false => self.qualifiers_of_elements(p) | self.qualifiers_of_elements(q),
                 };
-                self.ptr_to(
-                    if self.kind(q) == KVOID
-                        || self.t(p).size < 0
-                        || (self.kind(p) == KVLA && self.t(q).size > 0)
-                        || (are_functions && self.t(p).fl & TF_OLD != 0)
-                    {
-                        q
-                    } else {
-                        p
-                    } | qualifiers,
-                )
+                let to = match (self.kind(p), self.kind(q)) {
+                    (_, KVOID) => q,
+                    (KPTR | KARRAY | KVLA | KFUNC, _) if (p ^ q) & !3 != 0 => self.composite(q, p),
+                    _ if self.t(p).size < 0 => q,
+                    _ => p,
+                };
+                self.ptr_to(to | qualifiers)
             })
         } else if match (x, y) {
             (KPTR, _) => !self.is_int(b.ty),
@@ -2473,12 +2477,12 @@ impl Tu {
     fn declared_alignment(&mut self, e: Ex) -> Option<u32> {
         match e.k {
             _ if e.fl & X_NO_LVALUE != 0 => None,
+            E_VAR | E_MEM if e.bfo != 0 => Some(1 << (e.bfo - 1)),
             E_VAR => Some(self.ir.vars[e.n].align),
-            E_MEM if e.bfo != 0 => Some(1 << (e.bfo - 1)),
             E_MEM if e.aux != 0 => {
                 let s = self.syms[self.lookup(e.aux)];
                 match s.kind {
-                    SY_AGG if s.val != 0 => Some(s.val as u32),
+                    SY_AGG if s.body != 0 => Some(1 << (s.body - 1)),
                     SY_AGG => Some(self.ir.vars[s.v].align),
                     SY_VLA => (s.val != 0).then_some(s.val as u32),
                     _ => self.alignment_asked_for(s.v),
@@ -2552,7 +2556,11 @@ impl Tu {
                         } else if e.k == E_RV && self.kind(e.ty) == KPTR {
                             self.note_fold();
                         }
-                        return self.cast(e, s.ty);
+                        let t = self.t(s.ty);
+                        return match t.insists_on != 0 || t.align as i64 != t.size {
+                            true => self.cast(e, self.main_variant(s.ty)),
+                            false => self.cast(e, s.ty),
+                        };
                     }
                     self.literal_made_here(&s)?
                 } else if self.tok.k() == LC {
@@ -3064,6 +3072,7 @@ impl Tu {
             SY_VAR => Ok(Ex {
                 k: E_VAR,
                 aux: s.val as u32,
+                bfo: s.body as u8,
                 ..rvx(s.v, s.ty)
             }),
             SY_AGG => Ok(Ex {
@@ -3084,7 +3093,9 @@ impl Tu {
                     };
                 }
                 let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
-                self.g.link.syms[g].may_move &= self.depth == 0;
+                let it = &mut self.g.link.syms[g];
+                it.may_move &= self.depth == 0;
+                it.is_named_by_code |= self.depth != 0;
                 let mut e = memx(self.mk(GADDR, I64, 0, 0, g, 0, 0), s.ty);
                 if s.fl & SF_INLINE_ONLY != 0 {
                     self.offer_inline_definition(e.n, s.body, self.tok.k() == LP);
@@ -3179,7 +3190,7 @@ impl Tu {
         }
         let ty = self.new_type(KFUNC, AGG, 1, 1, T_INT);
         self.tm(ty).fl = TF_OLD;
-        let si = self.declare_global(id, ty, K_EXTERN, 0);
+        let si = self.declare_in_block(id, ty, K_EXTERN, Default::default())?;
         let g = self.gsym_of(si);
         Ok(Ex {
             aux: id,
@@ -3861,6 +3872,10 @@ impl Tu {
         Ok(if has_64_bits(v) { v as i64 } else { i64::MAX })
     }
     pub(crate) fn const_with_sign(&mut self) -> Res<i128> {
+        Ok(self.const_with_type()?.0)
+    }
+    /// A basic one.
+    pub(crate) fn const_with_type(&mut self) -> Res<(i128, Ty)> {
         let e = self.without_strictness(Self::conditional)?;
         let e = self.rv(e)?;
         if !self.is_const(e.n) || (e.k == E_PAIR && !self.is_const(e.aux)) {
@@ -3869,11 +3884,12 @@ impl Tu {
             return self.err_about("integer required, not", e.ty);
         }
         let v = self.nd(e.n).imm();
-        Ok(match (self.t(e.ty).mt, self.is_unsigned(e.ty)) {
+        let v = match (self.t(e.ty).mt, self.is_unsigned(e.ty)) {
             _ if e.k == E_PAIR => (self.nd(e.aux).imm() as i128) << 64 | v as u64 as i128,
             (I32, true) => v as u32 as i128,
             (I64, true) => v as u64 as i128,
             _ => v as i128,
-        })
+        };
+        Ok((v, (self.kind(e.ty) as Ty) << 2))
     }
 }

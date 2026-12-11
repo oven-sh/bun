@@ -12,7 +12,6 @@ use crate::expr::*;
 use crate::features::*;
 use crate::ir::*;
 use crate::lex::{self, *};
-use crate::link::G_CONSTANT;
 use crate::target::{Arch, System};
 use crate::types::*;
 use crate::*;
@@ -192,10 +191,10 @@ impl Tu {
         self
     }
 
-    fn features_asked_for(&self) -> Features {
-        match self.depth {
-            0 => self.features.now,
-            _ => self.f.features,
+    pub(crate) fn features_asked_for(&self) -> Features {
+        match self.f.is_in_body {
+            true => self.f.features,
+            false => self.features.now,
         }
     }
 
@@ -1034,7 +1033,7 @@ impl Tu {
                 let at = match address.a {
                     _ if address.op != GADDR => return None,
                     0 => l.holds_literals(offset, size).then_some(offset)?,
-                    g if l.syms[g].fl & G_CONSTANT == 0 => return None,
+                    g if !l.syms[g].is_known(self.in_static != 0) => return None,
                     g if offset.checked_add(size)? > l.syms[g].size => return None,
                     g => (l.syms[g].addr - l.base) as u32 + offset,
                 };

@@ -358,6 +358,25 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(result.exitCode).toBe(1);
   });
 
+  test
+    .skipIf(isWindows)
+    .each([
+      "char a[64]; char a[64] __attribute__((aligned(64)));",
+      "char a[64]; extern char a[] __attribute__((aligned(64)));",
+      `int a = 1; extern int a __attribute__((section("${isMacOS ? "__DATA,__data" : ".data"}")));`,
+      "void a(void) {} void a(void) __attribute__((aligned(16)));",
+      "void a(void) {} int b(void) { return a != 0; }\n#pragma weak a",
+      "static inline int b(void) { extern int a __attribute__((weak)); return !&a; } extern int a; int *c = &a;",
+    ])("one attempt is enough for %s", async text => {
+    using dir = tempDir("c-from-pipe", { "main.c": `#include "pipe.h"\nint main(void) { return 9; }` });
+    mkfifo(join(String(dir), "pipe.h"));
+    const [result] = await Promise.all([
+      spawn([bunExe(), "main.c"], String(dir)),
+      writeFile(join(String(dir), "pipe.h"), text),
+    ]);
+    expect(result).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
   test.each([
     ["defined in it", "\n#define OPEN(n) { if (n < x) { x += n;\nOPEN(1) OPEN(2) }} }}"],
     ["defined in it that ends it", "if (x) {\n#define END return 7; } return 8; } static int other(int x) {\nEND"],
@@ -1304,14 +1323,6 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
       'undefined symbol "nowhere"; could not load the library "nothing"',
     ],
-    [
-      "section that comes too late",
-      `static long a;
-       __attribute__((section("${isWindows ? "s$a" : isMacOS ? "__DATA,s" : "s"}"))) static long a = 1;
-       extern long first[] asm("${isMacOS ? "section$start$__DATA$s" : "__start_s"}");
-       int main(void) { return *first; }`,
-      "has first been defined without it",
-    ],
     ["duplicate case", "int f(int x) { switch (x) { case 1: case 0 ... 2: return 1; } }", "duplicate case value"],
     ["recursive include", '#include "main.c"', "nested too deeply"],
     ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
@@ -1403,6 +1414,10 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["huge alignment in assembly", 'asm(".p2align 63");', "bad alignment"],
     ["huge array with an initializer", "int a[64] = {}, b[4294967295] = {};", "the program is too large"],
     ["length of more than 64 bits", "char a[(__int128)1 << 64];", "type is too large"],
+    ["member whose bits cannot be counted", "struct s { char a[1ll << 62]; };", "type is too large"],
+    ["attribute ahead of an ellipsis", "int f(__attribute__((unused)) ...);", "type expected"],
+    ["__auto_type without a value", "void f(void) { __auto_type a; }", "__auto_type needs a value"],
+    ["builtin that is chosen and not called", "int a = _Generic(1, int: __builtin_clz);", "'(' expected"],
     ["negative length of more than 64 bits", "char a[5 - ((__int128)1 << 64)];", "negative array size"],
     ["enumerator of more than 64 bits", "enum : unsigned long long { a = ~0ull, b };", "does not fit the type"],
     ["deep statements", `void f(void) { ${Buffer.alloc(6 * 70_000, "if(1) ")}; }`, "nesting is too deep"],

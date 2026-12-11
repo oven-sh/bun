@@ -23,6 +23,7 @@ struct Member {
 #[derive(Default)]
 pub(crate) struct Sets {
     names: Vec<Vec<u8>>,
+    numbers: BTreeMap<Vec<u8>, usize>,
     /// By ascending place.
     members: Vec<Member>,
     /// With the symbol.
@@ -74,16 +75,27 @@ impl Link {
 
     pub(crate) fn section_named(&mut self, name: &[u8]) -> Section {
         let (section, set) = (Section::named(name), self.name_of_set(name));
-        let (Section::Other, Some(set), false) = (section, set, self.sets.are_gathered) else {
-            return section;
-        };
-        let names = &mut self.sets.names;
-        let known = names.iter().position(|it| *it == set);
-        let number = known.unwrap_or_else(|| {
-            names.push(set);
+        match (section, set, self.sets.are_gathered) {
+            (Section::Other, Some(set), false) => self.section_of_set(set),
+            _ => section,
+        }
+    }
+
+    pub(crate) fn section_of_set(&mut self, set: Vec<u8>) -> Section {
+        let Sets { names, numbers, .. } = &mut self.sets;
+        let number = *numbers.entry(set).or_insert_with_key(|set| {
+            names.push(set.clone());
             names.len() - 1
         });
-        u16::try_from(number).map_or(section, Section::OfSet)
+        let Ok(number) = u16::try_from(number) else {
+            self.fail("unsupported: so many sections".into());
+            return Section::Other;
+        };
+        Section::OfSet(number)
+    }
+
+    pub(crate) fn name_of_set_numbered(&self, set: u16) -> &[u8] {
+        &self.sets.names[set as usize]
     }
 
     fn is_known_as_set(&self, set: &[u8]) -> bool {

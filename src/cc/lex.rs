@@ -270,7 +270,9 @@ const BEHIND_FILE: &[u8] = b"\n\n/*/\n\x01*/";
 
 /// All that the program is read from.
 #[derive(Default)]
-pub(crate) struct Text(Vec<u8>);
+pub(crate) struct Text(Vec<u8>, PlacesOfLinkage);
+/// Where the files have `extern` or `__attribute__`. Sorted.
+type PlacesOfLinkage = Vec<u32>;
 impl core::ops::Deref for Text {
     type Target = [u8];
     #[inline(always)]
@@ -282,7 +284,7 @@ impl Text {
     pub(crate) fn new() -> Text {
         let mut text = Vec::with_capacity(1 << 15);
         text.resize(2 * MARGIN, 0);
-        Text(text)
+        Text(text, Vec::new())
     }
     /// Where what is added next starts.
     pub(crate) fn end(&self) -> usize {
@@ -305,9 +307,11 @@ impl Text {
         let before = self.end();
         self.0.truncate(before);
         self.0.push(b'\n');
-        let mentioned = fill(&mut self.0).then(|| tidy(&mut self.0, before + 1, kind));
+        let known = self.1.len();
+        let mentioned = fill(&mut self.0).then(|| tidy(&mut self.0, before + 1, kind, &mut self.1));
         let Some(mentioned) = mentioned.filter(|_| self.0.len() <= MOST_BYTES_OF_TEXT) else {
             self.0.truncate(before);
+            self.1.truncate(known);
             self.0.extend_from_slice(&[0; MARGIN]);
             return None;
         };
@@ -315,6 +319,10 @@ impl Text {
         self.0.extend_from_slice(BEHIND_FILE);
         self.0.extend_from_slice(&[0; 64 + MARGIN]);
         Some((before as u32 + 1, len as u32, mentioned))
+    }
+    pub(crate) fn may_be_about_linkage(&self, from: usize, len: u32) -> bool {
+        let first = self.1.partition_point(|&it| (it as usize) < from);
+        (self.1.get(first)).is_some_and(|&it| it - (from as u32) < len)
     }
 }
 
@@ -366,11 +374,11 @@ const WORDS: [(u8, &[u8], usize); 17] = [
 static RARE: Triples = Triples::new(&[
     [b"R,", b"_", b"_"],
     [b"or", b"pt", b"_"],
-    [b"$", b"es", b"nt"],
+    [b"x", b"t", b"e"],
     [b"mMxX", b"xXrR", b"cCsS"],
     [b"\0\r", b"", b""],
-    [b".", b"Ccd", b"Rt"],
-    [b"_", b"a", b"r"],
+    [b"$.", b"Ccdes", b"Rnt"],
+    [b"_", b"a", b"rt"],
     [b"\\", b" \t\r\n\x0b\x0c", b""],
 ]);
 #[derive(Copy, Clone, PartialEq)]
@@ -383,13 +391,18 @@ pub(crate) enum KindOfText {
 }
 /// Leaves no zero and no carriage return but ahead of a newline. Drops the byte order mark of a file, and leaves no line splice but of two bytes, and none in an identifier, a number, a punctuator or an escape sequence.
 /// Returns what it mentions.
-pub(crate) fn tidy(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
+pub(crate) fn tidy(
+    text: &mut Vec<u8>,
+    start: usize,
+    kind: KindOfText,
+    places: &mut PlacesOfLinkage,
+) -> u8 {
     if kind == KindOfText::OfMicrosoft
         && let Some(end) = bun_highway::index_of_char(&text[start..], 0x1a)
     {
         text.truncate(start + end);
     }
-    join_lines(text, start, kind)
+    join_lines(text, start, kind, places)
 }
 #[cold]
 fn replace_zeros_and_returns(text: &mut Vec<u8>, start: usize) {
@@ -434,7 +447,13 @@ fn meaning_of_word_around(text: &[u8], at: usize) -> u8 {
     };
     (WORDS.iter().filter(is_here)).fold(0, |all, it| all | it.0)
 }
-fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
+fn join_lines(
+    text: &mut Vec<u8>,
+    start: usize,
+    kind: KindOfText,
+    places: &mut PlacesOfLinkage,
+) -> u8 {
+    let known = places.len();
     let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
     let (mut from, mut to) = (start + 3 * has_mark as usize, start);
     let (mut seen, mut mentioned, mut has_joined) = (from, 0, false);
@@ -447,8 +466,16 @@ fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
             [0 | b'\r', ..] => {
                 text.drain(to..from);
                 replace_zeros_and_returns(text, start);
-                return join_lines(text, start, kind);
+                places.truncate(known);
+                return join_lines(text, start, kind, places);
             }
+            [b'x', b't', b'e', b'r', b'n', next, ..] | [b'_', b'a', b't', b't', b'r', next, ..]
+                if !is_id(next) || text[at..].starts_with(b"_attribute") =>
+            {
+                places.push((to + at - from) as u32);
+                continue;
+            }
+            [b'x', b't', ..] => continue,
             _ => {}
         }
         let Some(end) = end_of_splice(text, at).filter(|_| kind != KindOfText::Assembly) else {
@@ -490,7 +517,8 @@ fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
     text.drain(to..from);
     mentioned
         | if has_joined {
-            join_lines(text, start, kind)
+            places.truncate(known);
+            join_lines(text, start, kind, places)
         } else {
             0
         }

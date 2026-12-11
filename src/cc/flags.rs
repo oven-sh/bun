@@ -67,6 +67,7 @@ const UNSUPPORTED: &[&[u8]] = &[
     b"-fno-signed-bitfields",
     b"-fpatchable-function-entry=",
     b"-fpcc-struct-return",
+    b"-fplan9-extensions",
     b"-fsingle-precision-constant",
     b"-fsso-struct=big-endian",
     b"-funsigned-bitfields",

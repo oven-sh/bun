@@ -1960,6 +1960,33 @@ impl Tu {
             self.pack_pushed = pushed;
         }
     }
+    fn pragma_section(&mut self, which: usize) {
+        let (mut action, mut label, mut name) = (0, 0, None);
+        loop {
+            let t = self.lex_d();
+            match t.k() {
+                STR => break name = Some(self.unquoted(t)),
+                IDENT if action == 0 => action = self.idents[t.v()].special,
+                IDENT => label = t.v(),
+                RP | EOL => break,
+                _ => {}
+            }
+        }
+        let (now, pushed) = (&mut self.sections[which], &mut self.sections_pushed);
+        let is_meant = |it: &(usize, u32, Section)| it.0 == which && (label == 0 || it.1 == label);
+        if action == S_PUSH {
+            pushed.push((which, label, *now));
+        } else if action != S_POP {
+            *now = Section::Other;
+        } else if let Some(at) = pushed.iter().rposition(is_meant) {
+            *now = pushed[at].2;
+            let above = pushed.split_off(at);
+            pushed.extend(above.into_iter().filter(|it| it.0 != which));
+        }
+        if let Some(name) = name {
+            *now = self.g.link.section_named(&name);
+        }
+    }
     /// One that is malformed has no effect.
     fn pragma_pack(&mut self) {
         let follows_gcc = self.g.options.target.is_linux();
@@ -2061,20 +2088,8 @@ impl Tu {
                         g.link.follow_directives(&text, &g.files[file].path);
                     }
                 }
-                S_DATA_SEG | S_CONST_SEG => {
-                    self.section = Section::Other;
-                    loop {
-                        let t = self.lex_d();
-                        match t.k() {
-                            STR => {
-                                let name = self.unquoted(t);
-                                break self.section = self.g.link.section_named(&name);
-                            }
-                            RP | EOL => break,
-                            _ => {}
-                        }
-                    }
-                }
+                S_DATA_SEG => self.pragma_section(0),
+                S_CONST_SEG => self.pragma_section(1),
                 _ if self.name(t.v()) == b"STDC" => self.pragma_for_features(false, b""),
                 _ if matches!(self.name(t.v()), b"fenv_access" | b"float_control") => {
                     self.pragma_for_features(false, &[self.name(t.v()), b" "].concat());

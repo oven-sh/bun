@@ -29,6 +29,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with the small ones that it calls, and optimized on another thread while the program goes on. A running loop is taken over at its head, an interpreter at its computed `goto`. A function that lets the address of a label go anywhere but from a static table to `goto` can only have one code, so it is optimized ahead of its first call.
+- **What is said about a name counts for all its declarations** (`Said` in `decl.rs`). If it comes when something has been made of the name already, like `weak` or `section` behind a definition, the compiler starts over and knows it ahead. From a body that is skipped, such declarations are picked out at once (`Additions`), as far as its text shows `extern` or `__attribute__`.
 - **A call that is the last thing to do is a jump**, unless the callee may get at the frame or is in a library, in the baseline (`tail_calls.rs`) as in the optimizer (`opt/tails.rs`). So a program needs no more stack for not being optimized yet.
 - **JavaScript that is compiled ahead of time calls through entries** (`entries.rs`): host functions that convert the arguments and the result, written in C and compiled with the program.
 - **What is built ahead of time is relocatable** (`relocatable.rs`): the areas of a whole program, and the places that depend on where the areas end up. All functions are optimized together, on as many threads as there are cores.
@@ -89,9 +90,10 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - On Linux, shared libraries do not see what the program defines: the C library keeps to its own `malloc`, `optind` and `argp_program_version`.
 - `_Complex __int128`, enumerations of 128 bits, bit-fields across seventeen bytes, `overloadable`, `__builtin_apply`, `restrict` as a part of types, and `preserve_most` and its like for functions that other compilers' code calls.
 - Without AVX, values of `__m256` and its like that a function without `target` copies into variables. They take registers of that width.
+- Of GCC: the narrow types of values of bit-fields, the smaller alignment of arrays of atomic structures, and `-fplan9-extensions`. Of Microsoft: `__unaligned`, and `__ptr32` but for its size.
 - More than 718 MB of variables that are zero at first.
 - `-mstackrealign` and `-fstack-clash-protection`, which are ignored. `-ffast-math` does nothing but define its macros.
-- In a file that is compiled function by function: `__COUNTER__` that is made with `##`, and constructors that only the body of a function declares, or whose section has a name that a macro makes.
+- In a file that is compiled function by function: `__COUNTER__` that is made with `##`, constructors whose section has a name that a macro makes, and what a declaration in the body of a function says about a name for other functions if a macro makes all of it.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: APX, SVE and SME, `__asm { }`, addresses in 32 bits, `.insn`, `.tfloat`, `@SIZE`, numbered labels and `.pushsection` that reach from one statement with operands to another, and `.cfi_*`, which is ignored.

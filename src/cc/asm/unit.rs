@@ -1,7 +1,7 @@
 //! Assembly outside of functions, and how it finds what C declares.
 use super::constraint::Set;
 use super::{Assembler, Former, Known, Shared, Within};
-use crate::decl::{A_NAKED, Attr, SECTION_OF_RESOLVERS};
+use crate::decl::SECTION_OF_RESOLVERS;
 use crate::lex::*;
 use crate::object::{Assembled, Binding, Contents, OwnSymbol, Place};
 use crate::pp::{At, M_OBJ, directory_of};
@@ -18,7 +18,6 @@ pub(crate) struct State {
     /// For global register variables.
     pub(crate) reserved: Set,
     pub(crate) is_file_of_assembly: bool,
-    declared_naked: Vec<u32>,
     /// Names that may yet be declared `static`, and their symbols.
     undeclared: Vec<(Vec<u8>, u32)>,
     /// That of `%=` in the statement at hand, if it is more than a part of a label.
@@ -60,16 +59,6 @@ impl State {
 
     pub(crate) fn keep_changes(&mut self, from: u32) {
         self.shared.formers.truncate(from as usize);
-    }
-
-    /// A definition need not repeat it.
-    #[inline(always)]
-    pub(crate) fn note_if_naked(&mut self, name: u32, at: &mut Attr) {
-        if at.fl & A_NAKED != 0 {
-            self.declared_naked.push(name);
-        } else if self.declared_naked.contains(&name) {
-            at.fl |= A_NAKED;
-        }
     }
 }
 

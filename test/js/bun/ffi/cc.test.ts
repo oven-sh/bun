@@ -1076,6 +1076,29 @@ describe("flags", () => {
     ["-falign-functions=256", "(int)((__UINTPTR_TYPE__)f % 256)", 0],
     ["-fshort-wchar", "__WCHAR_MAX__", 65535],
     ["-fpack-struct", "sizeof(struct { char x; int y; })", 5],
+    [
+      "-fpack-struct",
+      '({ _Pragma("pack(2)") struct s { char x; int y __attribute__((aligned(8))); }; sizeof(struct s); })',
+      isLinux || isWindows ? 16 : 6,
+    ],
+    [
+      "-fpack-struct=2",
+      '({ _Pragma("pack(16)") struct s { char x; long long y; }; sizeof(struct s); })',
+      isWindows ? 10 : 16,
+    ],
+    ["-std=gnu17", "({ auto a = 1.5; sizeof a; })", 4],
+    ["-std=gnu23", "({ auto a = 1.5; sizeof a; })", 8],
+    ["-std=gnu89", "({ if (sizeof(enum { b = 2 })); b; })", 2],
+    [
+      "-std=gnu23",
+      "({ enum e { b = 1 } *p; union u { int x; char y; } *q; ({ enum e { b = 2 }; union u { char y; int x; }; _Generic(p, enum e *: 1, default: 0) + _Generic(q, union u *: 2, default: 0); }); })",
+      0,
+    ],
+    [
+      "-std=gnu23",
+      "({ enum e { b, c } *p; ({ enum e { c = 1, b = 0 }; _Generic(p, enum e *: 1, default: 0); }); })",
+      1,
+    ],
     ["-std=gnu89 -std=gnu99", "__GNUC_STDC_INLINE__", 1],
     ['-std=c11 -DR=\\"ab\\"', 'sizeof R"(c)"', 6],
     ["-fexcess-precision=16", "({ volatile _Float16 a = 2048, b = 1; (int)(a + b + b); })", 2048],
@@ -1102,6 +1125,11 @@ describe("flags", () => {
   ])("%s", (flags, expression, expected) => {
     const source = `#include <limits.h>\nstruct a { int x; }; int f(void) { return ${expression}; }`;
     expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
+  it("-fshort-enums counts among parameters", () => {
+    const source = "int g(enum { a } e) { return sizeof e; } int f(void) { return g(0); }";
+    expect(call({ "f.c": source }, () => ({ flags: "-fshort-enums" }))).toBe(isWindows ? 4 : 1);
   });
 
   it.skipIf(isArm64)("-mavx2 counts for calls from one file to another", () => {
@@ -1208,6 +1236,7 @@ describe("flags", () => {
       flags => [{ flags }, `unsupported: ${flags}`] as [{ flags: string }, string],
     ),
     [{ flags: "-finstrument-functions" }, "unsupported: -finstrument-functions"],
+    [{ flags: "-fplan9-extensions" }, "unsupported: -fplan9-extensions"],
     [{ flags: "-x c++" }, "unsupported: -x c++"],
     [{ flags: "-Wa,--32" }, "unsupported: --32"],
     [{ flags: "-Wl,--wrap=f" }, "unsupported: --wrap=f"],
@@ -1298,6 +1327,74 @@ describe("several files", () => {
     expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(1);
   });
 
+  it
+    .skipIf(!isLinux)
+    .each([
+      [
+        "a function that turns out to be weak",
+        "int g(void) { return 1; }",
+        "int g(void) { return 0; }\n#pragma weak g\nint f(void) { return g(); }",
+      ],
+      ["an object that turns out to be weak", "int g = 1;", "int g = 0;\n#pragma weak g\nint f(void) { return g; }"],
+      [
+        "what is weak in a block",
+        `int f(void) { extern int g ${weak}; int h(void) ${weak}; return g * h(); } int g = 2; int h(void) { return 2; }`,
+        "int g = 1; int h(void) { return 1; }",
+      ],
+      [
+        "a common array without a length",
+        "int g[] __attribute__((common)), behind[] __attribute__((common)); void fill(void); int f(void) { fill(); return g[0] + behind[0]; }",
+        "int g[99] __attribute__((common)); void fill(void) { for (int i = 0; i < 99; i++) g[i] = 1; }",
+      ],
+      [
+        "a common array that is aligned late",
+        "int g[99] __attribute__((common)); void fill(void) { }",
+        "int g[1] __attribute__((common)), behind[9]; extern int g[1] __attribute__((aligned(256))); int f(void) { int *volatile p = g; for (int i = 0; i < 99; i++) p[i] = 1; return g[0] + behind[0] + (long)p % 256; }",
+      ],
+      [
+        "a function whose section is up to its definition",
+        'int a __attribute__((section("s"))) = 1; int g(void) __attribute__((section("s"))); extern int __start_s[]; int f(void) { return g() * __start_s[0]; }',
+        "int g(void) { return 1; }",
+      ],
+      [
+        "an inline function that has been declared without extern",
+        "inline int g(void) __attribute__((gnu_inline)); extern inline __attribute__((gnu_inline)) int g(void) { return 1; }",
+        "int g(void); int f(void) { return g(); }",
+      ],
+      [
+        "a function of which there is an inline definition that is used",
+        "int g(void) { return 1; } int h(void) { return g(); }",
+        "int h(void); inline int g(void) __attribute__((used)); inline int g(void) { return 0; } int f(void) { return h(); }",
+      ],
+      ...(isArm64
+        ? []
+        : [
+            [
+              "an inline function with ms_abi",
+              "inline __attribute__((ms_abi)) int g(int a) { return a; } int f(void) { return g(1); }",
+              "__attribute__((ms_abi)) int g(int a) { return a; }",
+            ],
+          ]),
+    ])("share %s", (_, a, b) => {
+    expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(1);
+  });
+
+  it.skipIf(isLinux)("share a weak inline function", () => {
+    const files = {
+      "a.c": `inline ${weak} int g(void) { return 0; } int f(void) { return g(); }`,
+      "b.c": "int g(void) { return 1; }",
+    };
+    expect(call(files, () => ({}))).toBe(1);
+  });
+
+  it.each([
+    ["a function", "int g(void) { return 1; }"],
+    ["an object", "int g = 1;"],
+  ])("do not define %s twice", (_, definition) => {
+    const files = { "a.c": definition, "b.c": definition + " int f(void) { return 1; }" };
+    expect(() => call(files, () => ({}))).toThrow("redefinition of g");
+  });
+
   // For Microsoft an inline function is the same everywhere.
   it.skipIf(isWindows).each([
     ["calls", "return g();", 1],
@@ -1329,6 +1426,16 @@ describe("several files", () => {
     expect(call({ "a.c": shared + "int f(void) { return g(); }", "b.c": shared }, () => ({ flags: "-std=c89" }))).toBe(
       1,
     );
+  });
+
+  it("do not move into a section what has found its place", () => {
+    const files = {
+      "a.c": "long g;",
+      "b.c": `__attribute__((section("${isWindows ? "s$a" : isMacOS ? "__DATA,s" : "s"}"))) long g = 1;
+        extern long first[] asm("${isMacOS ? "section$start$__DATA$s" : "__start_s"}");
+        int f(void) { return *first; }`,
+    };
+    expect(() => call(files, () => ({}))).toThrow("has first been defined without it");
   });
 
   it("keep a definition that gets its label late", () => {
@@ -1875,6 +1982,17 @@ describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () 
       'int g(void); static int h(void) __attribute__((weakref("g"))); int f(void) { return (h != 0) * 100 + g(); }',
       { "c a": 122 },
     ],
+    firm: [
+      "int g(int a) { return a; }",
+      "int g(int), h(void); int f(void) { return g(1) * 10 + h(); }",
+      { "c weakens.c a": 12, "weakens.c c a": 12 },
+    ],
+    weakened: [
+      "int g(void) { return 1; }",
+      `int a(void) { int g(void); return g(); } int b(void) { int g(void); return g(); }
+       int g(void) __attribute__((weak)), (*volatile p)(void) = g; int f(void) { return p == 0; }`,
+      { "c a": 1 },
+    ],
     declares: [
       "static int n; __attribute__((constructor)) void g(void) { n++; } int h(void) { return n; }",
       "__attribute__((constructor)) void g(void); int h(void); int f(void) { return h(); }",
@@ -1978,6 +2096,7 @@ describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () 
       "libinput.so": "/* GNU ld script */\nINPUT(-l:libboth.a)\n",
       "libgroup.a": "OUTPUT_FORMAT(elf64-little)\nGROUP ( both.o AS_NEEDED ( libnamed.a ) )\n",
       "empty.c": "",
+      "weakens.c": "int g(); int h(void) { return g(2); } int g(int); int g(int) __attribute__((weak));",
       "versions.map": "V1 { global: versioned*; }; V2 { global: versioned; local: *; } V1;",
       "made/ends.c": `int puts(const char *); __attribute__((destructor)) static void end(void) { puts("end"); } int g;`,
       "made/main.c": "int g(void); int main(void) { return g(); }",
@@ -2009,7 +2128,7 @@ describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () 
     "%s: %s",
     (name, words, expected) => {
       const made = { c: name + ".c", o: name + ".o", a: `lib${name}.a`, so: `lib${name}.so` };
-      const flags = words.split(" ").map(it => (it in made ? path.join(dir, made[it]) : it));
+      const flags = words.split(" ").map(it => (it in made || it.endsWith(".c") ? path.join(dir, made[it] ?? it) : it));
       const { symbols, close } = cc({
         source: path.join(dir, "empty.c"),
         flags: ["-L" + dir, ...flags],

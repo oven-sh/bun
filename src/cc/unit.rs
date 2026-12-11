@@ -1,7 +1,7 @@
 use crate::ir::*;
 use crate::lex::*;
 use crate::pp::*;
-use crate::program::{Global, Res};
+use crate::program::{Diagnostic, Global, Res};
 use crate::target::{Convention, System};
 use crate::types::*;
 use crate::util::*;
@@ -40,7 +40,7 @@ pub(crate) struct Sym {
     pub(crate) kind: u8,
     pub(crate) fl: u8,
     pub(crate) depth: u16,
-    pub(crate) body: u32,
+    pub(crate) body: u32, // of a variable: one more than the logarithm of the alignment it has been declared with
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Param {
@@ -79,10 +79,19 @@ pub(crate) struct Tu {
     pub(crate) in_directive: bool,
     pub(crate) pack: u8,
     pub(crate) is_type_of_member: bool,
-    /// Of `#pragma data_seg`.
-    pub(crate) section: decl::Section,
-    /// By symbol, for the definition that follows.
-    pub(crate) sections_declared: BTreeMap<u32, decl::Section>,
+    /// By pragmas, for variables and for constants.
+    pub(crate) sections: [decl::Section; 2],
+    /// What holds for all further declarations of a name with linkage.
+    pub(crate) said_of: BTreeMap<u32, decl::Said>,
+    /// The symbols for the linker of names that have been declared in a block.
+    pub(crate) bound_in_blocks: BTreeMap<u32, u32>,
+    /// Code counts on their addresses not being zero.
+    pub(crate) taken_for_present: BTreeSet<u32>,
+    /// Of what another unit has defined. They are all right if they turn out to be weak.
+    pub(crate) second_definitions: Vec<(u32, Diagnostic)>,
+    pub(crate) functions_for_sets: Vec<(u16, u32)>,
+    /// But for the bodies that have been skipped.
+    pub(crate) has_been_read: bool,
     pub(crate) table_mask: u32,
     pub(crate) mac_limit: u32,
     pub(crate) hide0: u32,
@@ -156,11 +165,22 @@ pub(crate) struct Tu {
     pub(crate) convention: Convention,
     pub(crate) depth: u16,
     pub(crate) labels_behind_cleanups: Vec<u32>,
-    pub(crate) tentative: UVec<u32>,
+    pub(crate) tentative: Vec<(u32, decl::Attr)>,
+    /// Of the parameter that is being read.
+    pub(crate) qualifiers_in_brackets: u32,
+    /// Attributes from within declarators.
+    pub(crate) embedded: Vec<decl::Attr>,
+    pub(crate) inline_without_extern: BTreeSet<u32>,
+    /// When the function is used. With the symbol of what lies behind.
+    pub(crate) bridges_to_build: BTreeMap<u32, u32>,
+    /// By pragmas: which one it is, its label, and the section.
+    pub(crate) sections_pushed: Vec<(usize, u32, decl::Section)>,
     /// Tags and constants, by the first parameter.
-    pub(crate) declared_among_parameters: BTreeMap<u32, Vec<Sym>>,
+    pub(crate) declared_among_parameters: BTreeMap<u32, Vec<(Sym, Type)>>,
     /// That declarations ask for, by the symbol and the first body that knows.
     pub(crate) alignments: BTreeMap<[u32; 2], u32>,
+    /// That are being read, so far: the body, the symbol for the linker and the alignment.
+    pub(crate) alignments_in_bodies: Vec<[u32; 3]>,
 
     pub(crate) ir: Ir,
     pub(crate) f: stmt::FnState,
@@ -205,18 +225,17 @@ pub(crate) struct Tu {
     pub(crate) asm: asm::State,
     pub(crate) vectors: vector::State,
     pub(crate) intrinsics: crate::intrinsic::State,
-    /// What `#pragma weak` and `#pragma redefine_extname` have said.
-    pub(crate) weak_names: Vec<u32>,
+    /// Of `#pragma weak`.
     pub(crate) weak_aliases: Vec<[u32; 2]>,
     /// What is defined, and the name of what it stands for.
     pub(crate) aliases: Vec<[u32; 2]>,
     pub(crate) weak_references: BTreeMap<u32, u32>,
-    /// By the name of the function. None once it has been noted.
-    pub(crate) calls_announced: BTreeMap<(u32, decl::When), Option<decl::Turn>>,
+    /// By the name of the function. False once it has been noted.
+    pub(crate) calls_announced: BTreeMap<(u32, decl::When), (decl::Turn, bool)>,
     /// Among the files of the program.
     pub(crate) position: u32,
     pub(crate) external_names: Vec<[u32; 2]>,
-    pub(crate) variants_of_incomplete: Vec<(Ty, u32)>,
+    pub(crate) variants_of_incomplete: BTreeMap<u32, Vec<(Ty, u32)>>,
     pub(crate) features: features::State,
     /// The variables that lie somewhat behind their place in the frame.
     pub(crate) realigned: Vec<u32>,
@@ -259,8 +278,13 @@ impl Tu {
             sp: 0,
             in_directive: false,
             is_type_of_member: false,
-            section: decl::Section::Other,
-            sections_declared: BTreeMap::new(),
+            sections: [decl::Section::Other; 2],
+            said_of: BTreeMap::new(),
+            bound_in_blocks: BTreeMap::new(),
+            taken_for_present: BTreeSet::new(),
+            second_definitions: Vec::new(),
+            functions_for_sets: Vec::new(),
+            has_been_read: false,
             table_mask: entries - 1,
             mac_limit: u32::MAX,
             hide0: 0,
@@ -317,8 +341,14 @@ impl Tu {
             as_large_as_next: 0,
             depth: 0,
             alignments: BTreeMap::new(),
+            alignments_in_bodies: Vec::new(),
             labels_behind_cleanups: Vec::new(),
-            tentative: UVec::new(16),
+            tentative: Vec::new(),
+            qualifiers_in_brackets: 0,
+            embedded: Vec::new(),
+            inline_without_extern: BTreeSet::new(),
+            bridges_to_build: BTreeMap::new(),
+            sections_pushed: Vec::new(),
             declared_among_parameters: BTreeMap::new(),
             ir,
             f: stmt::FnState::default(),
@@ -353,14 +383,13 @@ impl Tu {
             declared_inline: Vec::new(),
             start_of_alternative: Tok::new(K_GENERIC, 0, 0),
             chosen_builtin: None,
-            weak_names: Vec::new(),
             weak_aliases: Vec::new(),
             aliases: Vec::new(),
             weak_references: BTreeMap::new(),
             calls_announced: BTreeMap::new(),
             position: 0,
             external_names: Vec::new(),
-            variants_of_incomplete: Vec::new(),
+            variants_of_incomplete: BTreeMap::new(),
             realigned: Vec::new(),
         });
         tu.g.tus.push(None);

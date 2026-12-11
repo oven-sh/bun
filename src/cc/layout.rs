@@ -1,5 +1,6 @@
 use crate::decl::{A_PACKED, Attr};
-use crate::target::Convention;
+use crate::features::{AVX, AVX512F};
+use crate::target::{Arch, Convention};
 use crate::types::*;
 use crate::util::align_up;
 use crate::{Res, Tu};
@@ -38,6 +39,8 @@ struct Cursor {
     pack: u64,
     pack_of_flags: u64,
     is_union: bool,
+    /// GCC counts such steps, and the bits behind the last one.
+    stride: u64,
     /// Of the bit-field that has begun a unit: the size of its type and its width.
     first_of_unit: Option<[u64; 2]>,
     left: u64,
@@ -88,7 +91,8 @@ impl Cursor {
             && self.pack == 0
             && spans > f.size_of_type / f.align_of_type
         {
-            self.at = align_up(self.at, f.align_of_type);
+            let whole = self.at - self.at % self.stride;
+            self.at = whole + align_up(self.at - whole, f.align_of_type);
         }
         self.take(f.width)
     }
@@ -217,6 +221,13 @@ impl Cursor {
 }
 
 impl Tu {
+    fn biggest_alignment(&self) -> u32 {
+        match (self.g.options.target.arch, self.features_asked_for()) {
+            (Arch::X64, it) if it & AVX512F != 0 => 64,
+            (Arch::X64, it) if it & AVX != 0 => 32,
+            _ => 16,
+        }
+    }
     fn add_member(&mut self, mut m: Member, bit: u64, end: u64, align: u64) -> Res {
         if end > u32::MAX as u64 {
             return self.err("type is too large");
@@ -242,6 +253,7 @@ impl Tu {
             pack: record.pack * 8,
             pack_of_flags: self.g.options.pack as u64 * 8,
             is_union: record.is_union,
+            stride: (at.align.max(self.biggest_alignment()) * 8) as u64,
             ..Cursor::default()
         };
         for i in record.base..end {
@@ -250,7 +262,7 @@ impl Tu {
                 self.require_initializable_type(m.ty)?;
             }
             let t = *self.t(m.ty);
-            let size_of_type = t.size.max(0) as u64 * 8;
+            let size_of_type = (t.size.max(0) as u64).saturating_mul(8);
             let mut f = Field {
                 width: if m.is_bf { m.bfw as u64 } else { size_of_type },
                 size_of_type,
@@ -287,7 +299,11 @@ impl Tu {
             size: align_up(size, align),
             align,
             align_of_members,
-            insists_on: if at.align != 0 { align } else { 1 },
+            insists_on: match at.align {
+                0 => 1,
+                asked if target.is_linux() => asked as u64,
+                _ => align,
+            },
         })
     }
     fn size_if_basic(&self, mut ty: Ty) -> u64 {
@@ -312,6 +328,7 @@ impl Tu {
         let most = match record.pack {
             _ if at.fl & A_PACKED != 0 => 1,
             1..=8 => record.pack,
+            _ if self.g.options.pack != 0 => self.g.options.pack as u64,
             _ => u64::MAX,
         };
         let (mut size, mut align, mut insists_on) = (0, 1, 1);

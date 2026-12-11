@@ -44,7 +44,7 @@ impl Tu {
 
     #[cold]
     fn look_for_pack(&mut self, b: &Body) -> Res<Pack> {
-        let is_used = self.body_has(b, |it| {
+        let is_used = self.body_has(b, &mut |it| {
             it.tok.k() == IDENT && it.name(it.tok.v()).starts_with(b"__builtin_va_arg_pack")
         });
         Ok(if is_used? { Pack::Used } else { Pack::NotUsed })

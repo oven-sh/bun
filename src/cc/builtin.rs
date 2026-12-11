@@ -433,7 +433,10 @@ impl Tu {
             && self.syms[declared].val != 0
             && self.kind(self.syms[declared].ty) == KFUNC)
             .then(|| self.gsym_of(declared));
-        let (charp, list) = (self.ptr_to(T_CHAR), self.adjust_parameter(self.t_valist));
+        let (charp, list) = (
+            self.ptr_to(T_CHAR),
+            self.adjust_parameter(self.t_valist).ok()?,
+        );
         let (wide, complex) = (self.ptr_to(self.t_wchar), self.complex_of(real).ok()?);
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
@@ -717,7 +720,7 @@ impl Tu {
             return Some([self.literal_at(address, 1)?, l.top[crate::link::LITERALS]]);
         }
         let start = (object.addr.wrapping_sub(l.base)) as u32;
-        let is_known = object.fl & crate::link::G_CONSTANT != 0
+        let is_known = object.is_known(self.in_static != 0)
             && (d.imm() as u64) < object.size as u64
             && self.is_outside_of_code();
         is_known.then(|| [start + d.b, start + object.size])

@@ -591,11 +591,39 @@ impl Tu {
         }
         let first = self.members[t.first];
         let it = self.t(first.ty);
-        let is_fit = matches!(it.kind, KBOOL..=KU128 | KPTR | KSTRUCT) && it.size == t.size;
+        let is_alike = |m: &Member| self.t(m.ty).size == it.size && self.t(m.ty).align <= it.align;
+        let is_fit = matches!(it.kind, KBOOL..=KU128 | KPTR | KSTRUCT)
+            && match self.g.options.target.is_linux() {
+                true => it.size == t.size && !self.only_wraps_what_is_no_integer(first.ty),
+                false => self
+                    .members
+                    .slice(t.first, t.first + t.n)
+                    .iter()
+                    .all(is_alike),
+            };
         if is_fit && !first.is_bf {
             first.ty & !3
         } else {
             ty
+        }
+    }
+    fn only_wraps_what_is_no_integer(&self, mut ty: Ty) -> bool {
+        loop {
+            let t = self.t(ty);
+            let fills = |m: &&Member| !m.is_bf && self.t(m.ty).size == t.size;
+            ty = match t.kind {
+                KSTRUCT => match self
+                    .members
+                    .slice(t.first, t.first + t.n)
+                    .iter()
+                    .find(fills)
+                {
+                    Some(it) if t.size != 0 => it.ty,
+                    _ => return false,
+                },
+                KARRAY if t.len == 1 => t.base,
+                kind => return !matches!(kind, KBOOL..=KU128 | KPTR | KARRAY | KUNION),
+            };
         }
     }
     /// On the stack. An aggregate has been classified.

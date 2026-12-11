@@ -179,7 +179,7 @@ impl Tu {
     }
     /// For other compilers some of these are names like any other.
     #[cold]
-    fn is_predefined(&mut self, name: u32) -> bool {
+    pub(crate) fn is_predefined(&mut self, name: u32) -> bool {
         self.lookup(name) <= self.last_predefined()
     }
     /// False if it is no news.
@@ -192,7 +192,7 @@ impl Tu {
                 true => Ok(true),
                 false => self.conflicting_types(name, s.ty, ty),
             },
-            former => Ok(former.is_none() || self.depth != 0),
+            former => Ok(former.is_none()),
         }
     }
     /// The types of two declarations of a name.
@@ -216,13 +216,7 @@ impl Tu {
         {
             return self.redefinition(name);
         }
-        let mut s = self.lookup(name);
-        while !matches!(self.syms[s].kind, 0 | SY_GLOBAL | SY_TLS)
-            || self.has_no_linkage(&self.syms[s])
-        {
-            s = self.visible_from(self.syms[s].prev);
-        }
-        let s = self.syms[s];
+        let s = self.visible_with_linkage(name);
         if s.kind == 0 {
             return Ok(());
         }
@@ -241,6 +235,15 @@ impl Tu {
         }
         Ok(())
     }
+    pub(crate) fn visible_with_linkage(&self, name: u32) -> Sym {
+        let mut s = self.lookup(name);
+        while !matches!(self.syms[s].kind, 0 | SY_GLOBAL | SY_TLS)
+            || self.has_no_linkage(&self.syms[s])
+        {
+            s = self.visible_from(self.syms[s].prev);
+        }
+        self.syms[s]
+    }
     /// From `void`, which GCC lets pass.
     #[cold]
     fn differ_by_implicit_int(&self, former: &Sym, ty: Ty, at: &Attr) -> bool {
@@ -252,7 +255,7 @@ impl Tu {
                 _ => false,
             }
     }
-    fn has_no_linkage(&self, s: &Sym) -> bool {
+    pub(crate) fn has_no_linkage(&self, s: &Sym) -> bool {
         s.depth != 0 && s.fl & (SF_STATIC | SF_SAW_EXTERN) == SF_STATIC
     }
     pub(crate) fn check_members(&mut self, record: Ty) -> Res {

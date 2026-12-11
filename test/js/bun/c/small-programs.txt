@@ -2777,7 +2777,7 @@ int (*resolve(void))(void) { n++; return impl; }
 int (*(*volatile saved)(void))(void) = resolve;
 __attribute__((noinline)) int same(void) { return saved == resolve; }
 int main(void) { int eq = 0; for (int i = 0; i < 300000; i++) { resolve(); eq += same(); } printf("%d %d\n", f(), eq); return 0; }
-//// linux small: a constructor that is declared in a block
+//// linux: a constructor that is declared in a block
 //// init|main 1
 #include <stdio.h>
 int (*p)(const char *) = puts;
@@ -3930,7 +3930,7 @@ int printf(const char *, ...);
 int main(void) { v = 9; printf("%d\n", v); return 0; }
 //// linux: a set gets members from the copies of a statement
 //// 3
-#include <stdio.h>
+int printf(const char *, ...), puts(const char *);
 extern int __start_set[], __stop_set[];
 int keep __attribute__((section("set"))) = 1;
 static inline __attribute__((always_inline)) void g(void) { __asm__(".pushsection set,\"aw\"\n.long 5\n.popsection"); }
@@ -3938,14 +3938,14 @@ void h(void) { g(); g(); }
 int main(void) { printf("%d\n", (int)(__stop_set - __start_set)); }
 //// linux: a set gets a member from what is always inlined
 //// 101
-#include <stdio.h>
+int printf(const char *, ...), puts(const char *);
 extern int __start_set[], __stop_set[];
 int keep __attribute__((section("set"))) = 1;
 static inline __attribute__((always_inline)) int g(void) { static int c __attribute__((section("set"), used)) = 100; return c; }
 int main(void) { int t = 0; g(); for (int *p = __start_set; p < __stop_set; p++) t += *p; printf("%d\n", t); }
 //// linux: the bounds of a set in what is always inlined
 //// 1
-#include <stdio.h>
+int printf(const char *, ...), puts(const char *);
 extern int __start_set[], __stop_set[];
 __attribute__((section("set"))) int f1(void) { return 1; }
 static inline __attribute__((always_inline)) int in(void *p) { return (int *)p >= __start_set && (int *)p < __stop_set; }
@@ -4402,3 +4402,1187 @@ int main(void) {
   printf("%d %d %x %x %d ", CLZ(a), CLZ(1ULL), SWAP(s), SWAP(a), INF(1.f) > 1e38);
   printf("%d %d %d %d %d %g\n", ENDS(1, a), ENDS(0, a), BITS(a), BITS(1), BITS(1LL), magnitude(d));
 }
+//// all: typeof leaves the parameters of an old definition alone
+//// 1000
+int printf(const char *, ...), puts(const char *);
+int a = 1000;
+int f(a) int a; { return a; }
+__typeof(f) h;
+int main(void) { long s = 0; for (int i = 0; i < 2000; i++) s += f(i & 1); printf("%ld\n", s); }
+//// linux: an alias of an old definition
+//// 5050
+int printf(const char *, ...), puts(const char *);
+int f(a, b) int a; double b; { return a + b; }
+extern __typeof(f) g __attribute__((alias("f")));
+int main(void) { int s = 0; for (int i = 0; i < 100; i++) s += g(i, 1.0); printf("%d\n", s); }
+//// linux: weak behind a tentative definition
+//// 5
+int printf(const char *, ...), puts(const char *);
+int d;
+int d __attribute__((weak)) = 5;
+int main(void) { printf("%d\n", d); }
+//// linux: weak behind a comparison with zero
+//// ok
+int printf(const char *, ...), puts(const char *);
+extern void hook(void);
+void run(void) { if (hook != 0) hook(); puts("ok"); }
+#pragma weak hook
+int main(void) { run(); }
+//// linux: weak behind a declaration in a block
+//// 1
+int printf(const char *, ...), puts(const char *);
+int f(void) { extern int x; return &x == 0; }
+extern int x __attribute__((weak));
+int main(void) { printf("%d\n", f()); }
+//// linux: weak in a block counts for other functions
+//// 1 1
+int printf(const char *, ...), puts(const char *);
+static inline int g(void) { extern int x __attribute__((weak)); return &x == 0; }
+extern int x; int f(void) { return &x == 0; }
+int main(void) { printf("%d %d\n", f(), g()); }
+//// linux: weak behind a second declaration
+//// 1
+int printf(const char *, ...), puts(const char *);
+int f();
+static inline int g(void) { return f == 0; }
+int f(int);
+#pragma weak f
+int main(void) { printf("%d\n", g()); }
+//// linux: weak behind a call without a declaration
+//// 0
+int printf(const char *, ...), puts(const char *);
+int f(int c) { return c ? h(1) : 0; }
+#pragma weak h
+int main(int c, char **v) { printf("%d\n", f(c > 5)); }
+//// linux: an alias behind a tentative definition
+//// 3
+int printf(const char *, ...), puts(const char *);
+int v = 3; int w; extern int w __attribute__((alias("v")));
+int main(void) { printf("%d\n", w); }
+//// linux: weak in a block by way of a macro
+//// 1 1 1
+int printf(const char *, ...);
+#define WEAK __attribute__((weak))
+#define IS_MISSING(x) ({ extern int x WEAK; &x == 0; })
+static inline int g(void) { return IS_MISSING(x); }
+static inline int h(void) { extern int y WEAK; return &y == 0; }
+extern int y; int f(void) { return &y == 0; }
+int main(void) { printf("%d %d %d\n", f(), g(), h()); }
+//// linux: a table of labels in a section
+//// 1 2
+int printf(const char *, ...), puts(const char *);
+int f(int n) { static void *const t[] __attribute__((section(".rodata.jump_table"))) = { &&a, &&b }; goto *t[n]; a: return 1; b: return 2; }
+int main(int c, char **v) { printf("%d %d\n", f(c > 9), f(c < 9)); }
+//// linux: a table of distances between labels in a section
+//// 1 2
+int printf(const char *, ...), puts(const char *);
+int f(int n) { static const int d[] __attribute__((section(".rodata.jump_table"))) = { &&a - &&a, &&b - &&a }; goto *(&&a + d[n]); a: return 1; b: return 2; }
+int main(int c, char **v) { printf("%d %d\n", f(c > 9), f(c < 9)); }
+//// linux: a variable in a set of an external function that is always inlined
+//// 101
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+int keep __attribute__((section("set"))) = 1;
+int g(void) __attribute__((always_inline));
+int g(void) { static int c __attribute__((section("set"), used)) = 100; return c; }
+int main(void) { int t = 0; for (int *p = __start_set; p < __stop_set; p++) t += *p; printf("%d\n", t); }
+//// posix: the type of an enumerator is that of its expression
+//// 100000000 1
+int printf(const char *, ...), puts(const char *);
+enum { A = 1ULL << 31, B = A << 1, C = 1ULL << 40, D = ~C };
+int main(void) { printf("%llx %d\n", (unsigned long long)B, D > 0); }
+//// posix: the sign and the size of an enumerator during the definition
+//// -2147483648 8 1
+int printf(const char *, ...), puts(const char *);
+enum { A = 2147483648, B = -A, C = sizeof(A), D = 0x100000000UL, E = -D > 0 };
+int main(void) { printf("%lld %d %d\n", (long long)B, (int)C, (int)E); }
+//// posix: an enumerator without a value takes the next type
+//// 1 8 0 8
+int printf(const char *, ...), puts(const char *);
+enum { A = 0x7fffffff, B, C = -B < 0, D = sizeof(B) };
+enum { E = 0xffffffff, F, G = -F < 0, H = sizeof(F) };
+int main(void) { printf("%d %d %d %d\n", (int)C, (int)D, (int)G, (int)H); }
+//// linux: a tentative array gets its length later
+//// 400 0 0
+int printf(const char *, ...), puts(const char *);
+int a[]; int guard[]; extern int a[100]; int b[];
+int main(void) { for (int i = 0; i < 100; i++) a[i] = 7; printf("%d %d %d\n", (int)sizeof a, guard[0], b[0]); }
+//// linux: tentative definitions of incomplete types in a set
+//// 1 1
+int printf(const char *, ...), puts(const char *);
+struct S x __attribute__((section("set")));
+struct S { int a; };
+struct F { int n; int a[]; } y __attribute__((section("set")));
+extern char __start_set[], __stop_set[];
+int main(void) { printf("%d %d\n", (char *)&x >= __start_set && (char *)&x < __stop_set, (char *)&y >= __start_set && (char *)&y < __stop_set); }
+//// posix: a tentative thread-local variable of an incomplete type
+//// 0
+int printf(const char *, ...), puts(const char *);
+__thread char pad = 1;
+__thread struct S x;
+struct S { _Alignas(256) int a; };
+int main(void) { pad++; __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)&x; printf("%d\n", (int)(u % 256)); }
+//// all: the composite type of arrays of pointers to functions
+//// 42
+int printf(const char *, ...), puts(const char *);
+static int f(double d) { return (int)(d * 2); }
+extern int (*tbl[])(double);
+int (*tbl[1])() = { f };
+int main(void) { printf("%d\n", tbl[0](21)); }
+//// all: the composite type of a function that returns a pointer to one
+//// 42
+int printf(const char *, ...), puts(const char *);
+static int f(double d) { return (int)(d * 2); }
+int (*get())(double);
+int (*get(void))();
+int main(void) { printf("%d\n", get()(21)); }
+int (*get(void))(double) { return f; }
+//// all: the composite type in nested blocks
+//// 42
+int printf(const char *, ...), puts(const char *);
+static int f(double d) { return (int)(d * 2); }
+int h(void) { extern int (*p)(double); { extern int (*p)(); return p(21); } }
+int (*p)(double) = f;
+int main(void) { printf("%d\n", h()); }
+//// all: the composite type takes lengths from both
+//// 16 12
+int printf(const char *, ...), puts(const char *);
+static int f(double d) { return (int)(d * 2); }
+extern int (*p[])[3];
+extern int (*p[2])[];
+int main(void) { printf("%d %d\n", (int)sizeof p, (int)sizeof *p[0]); }
+int (*p[2])[3];
+//// linux: the larger alignment of two declarations counts
+//// 64 0
+int printf(const char *, ...), puts(const char *);
+static int f(double d) { return (int)(d * 2); }
+typedef int A __attribute__((aligned(64))); char pad = 1; extern A x; int x = 1;
+int main(void) { __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)&x; printf("%d %d\n", (int)__alignof__(x), (int)(u % 64)); }
+//// all: the composite type of a conditional
+//// 4 8 8
+int printf(const char *, ...);
+int main(int n, char **v) { int (*fixed)[2] = 0, (*varies)[n] = 0, (*open)[] = 0; printf("%d %d %d\n", (int)sizeof *(n ? open : varies), (int)sizeof *(n ? varies : fixed), (int)sizeof *(n ? open : fixed)); }
+//// all: a label that the initializer of a static variable names first
+//// 2525508
+int printf(const char *, ...);
+long run(const unsigned char *p, long n) {
+  static int k = sizeof(&&b);
+  static void *t[] = { &&a, &&b, &&c };
+  long s = k, i = 0;
+  goto *t[p[0]];
+a: s += 1; if (++i == n) return s; goto *t[p[i & 3]];
+b: s += 100; if (++i == n) return s; goto *t[p[i & 3]];
+c: s += 10000; if (++i == n) return s; goto *t[p[i & 3]];
+}
+int main(void) { unsigned char p[] = { 0, 1, 2, 0 }; printf("%ld\n", run(p, 1000)); }
+//// all: a label that only the initializer of a static variable names
+//// 2525508
+int printf(const char *, ...);
+long run(const unsigned char *p, long n) {
+  static int k = sizeof(&&d);
+  static void *t[] = { &&a, &&b, &&c };
+  long s = k, i = 0;
+  goto *t[p[0]];
+d: s += 7;
+a: s += 1; if (++i == n) return s; goto *t[p[i & 3]];
+b: s += 100; if (++i == n) return s; goto *t[p[i & 3]];
+c: s += 10000; if (++i == n) return s; goto *t[p[i & 3]];
+}
+int main(void) { unsigned char p[] = { 0, 1, 2, 0 }; printf("%ld\n", run(p, 1000)); }
+//// all: a structure that the initializer of a static variable completes
+//// 1000
+int printf(const char *, ...);
+int f(int *p) { struct T; static int x = sizeof(struct T { int a, b; }); struct T t = { *p, x }; return t.a + t.b; }
+int main(void) { int x = 2, s = 0; for (int i = 0; i < 100; i++) s += f((void *)&x); printf("%d\n", s); }
+//// all: a structure from the parameters that the body completes
+//// 200
+int printf(const char *, ...);
+int f(struct T *p) { struct T { struct { int a; } s; }; return p->s.a; }
+int main(void) { int x = 2, s = 0; for (int i = 0; i < 100; i++) s += f((void *)&x); printf("%d\n", s); }
+//// all: an enumeration from the parameters that the body completes
+//// 300
+int printf(const char *, ...);
+int f(enum E *p) { enum E { A = 1 }; return *p + A; }
+int main(void) { int x = 2, s = 0; for (int i = 0; i < 100; i++) s += f((void *)&x); printf("%d\n", s); }
+//// linux: a structure from old parameters that the body completes
+//// 200
+int printf(const char *, ...);
+int f(p) struct T *p; { struct T { union { int a; }; }; return p->a; }
+int main(void) { int x = 2, s = 0; for (int i = 0; i < 100; i++) s += f((void *)&x); printf("%d\n", s); }
+//// linux: an aligned variant of a structure that the body completes
+//// 800
+int printf(const char *, ...);
+int f(struct T *p) { typedef struct T A __attribute__((aligned(1))); struct T { int a; }; struct { char c; A a; } s; return sizeof s; }
+int main(void) { int x = 2, s = 0; for (int i = 0; i < 100; i++) s += f((void *)&x); printf("%d\n", s); }
+//// posix: a transparent typedef leaves the union alone
+//// 9900
+int printf(const char *, ...), puts(const char *);
+union U { struct { float a, b; } s; long l; };
+__attribute__((noinline)) long f(union U u) { return u.l; }
+long g(long x) { union U u; u.l = x; return f(u); }
+typedef union U T __attribute__((transparent_union));
+int main(void) { long s = 0; for (int i = 0; i < 100; i++) { union U u; u.l = i; s += f(u) + g(i); } printf("%ld\n", s); }
+//// linux: short enumerations by a pragma
+//// 100
+int printf(const char *, ...), puts(const char *);
+#pragma GCC push_options
+#pragma GCC optimize("short-enums")
+int f(void) { enum E { A }; return sizeof(enum E); }
+#pragma GCC pop_options
+int main(void) { int s = 0; for (int i = 0; i < 100; i++) s += f(); printf("%d\n", s); }
+//// linux: an array of short enumerations by a pragma
+//// 625
+int printf(const char *, ...), puts(const char *);
+#pragma GCC push_options
+#pragma GCC optimize("short-enums")
+int f(int n) { enum E { A, B } e[8] = { B, A, B, A, B, A, B, B }; int s = 0; for (int i = 0; i < n; i++) s += e[i & 7]; return s; }
+#pragma GCC pop_options
+int main(void) { printf("%d\n", f(1000)); }
+//// linux: short enumerations by an attribute
+//// 1
+int printf(const char *, ...), puts(const char *);
+__attribute__((optimize("short-enums"))) int f(void) { enum E { A }; return sizeof(enum E); }
+int main(void) { printf("%d\n", f()); }
+//// posix: an enumeration is incomplete however late a function is read
+//// 503500
+int printf(const char *, ...), puts(const char *);
+enum E;
+int f(int n, enum E *p) { int s = 0; for (int i = 0; i < n; i++) { int y[__builtin_types_compatible_p(enum E, unsigned) + _Generic(p, unsigned long *: 3, default: 1)]; y[0] = i; s += y[0] + sizeof y; } return s; }
+enum E { A = 0x100000000 };
+int main(void) { printf("%d\n", f(1000, 0)); }
+//// linux: a tentative array has no length however late a function is read
+//// 507500
+int printf(const char *, ...), puts(const char *);
+int a[] __attribute__((section("set")));
+int f(int n) { int s = 0; for (int i = 0; i < n; i++) { int y[__builtin_types_compatible_p(typeof(a), int[5]) + 1]; y[0] = i; s += y[0] + sizeof y; } return s; }
+int main(void) { printf("%d\n", f(1000)); }
+//// all: noreturn within a declarator is for the function that is pointed to
+//// ok
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+void (__attribute__((noreturn)) *get(void))(void) { return 0; }
+int main(void) { get(); puts("ok"); }
+//// linux x64: ms_abi within a declarator is for the function that is pointed to
+//// 1
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+__attribute__((ms_abi)) static int ms(int a, int b) { return a - b; }
+int (*__attribute__((ms_abi)) u(int a, int b))(int, int) { return a - b == 2 ? (void *)ms : (void *)0; }
+int main(void) { void *volatile pu = u; printf("%d\n", ((void *(*)(int, int))pu)(5, 3) == ms); }
+//// linux: aligned and packed within declarators
+//// 8 2 8 2 8
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+struct A { char c; int *__attribute__((aligned(16))) *p; };
+struct B { char c; int *__attribute__((aligned(2))) p; };
+struct C { char c; int *__attribute__((packed)) p; };
+struct D { char c; int (__attribute__((aligned(2))) p); };
+struct E { char c; int (__attribute__((aligned(16))) *p); };
+int main(void) { printf("%zu %zu %zu %zu %zu\n", offsetof(struct A, p), offsetof(struct B, p), offsetof(struct C, p), offsetof(struct D, p), offsetof(struct E, p)); }
+//// linux: aligned in the name of a type
+//// 16 1 16
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+struct S { char c; __typeof__(int __attribute__((aligned(16)))) x; };
+int main(void) { printf("%zu %zu %zu\n", _Alignof(int __attribute__((aligned(16)))), __alignof__(int __attribute__((aligned(1)))), offsetof(struct S, x)); }
+//// linux: standard attributes behind a type are for the type
+//// 8 5 8 1 16 16
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+struct S { char c; int i; } [[gnu::packed]] x;
+struct T { char c; int [[gnu::aligned(1)]] i; };
+struct U { char c; int [[gnu::packed]] i; };
+struct V { char c; } [[gnu::aligned(16)]] v;
+struct W { char c; int *[[gnu::aligned(16)]] *p; };
+struct X { char c; int [[gnu::aligned(16)]] *p; };
+int main(void) { printf("%zu %zu %zu %zu %zu %zu\n", sizeof(struct S), sizeof(struct T), sizeof(struct U), sizeof(struct V), sizeof(struct W), sizeof(struct X)); }
+//// all: attributes behind a parenthesis that opens parameters
+//// 4
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typeof(int (__attribute__((vector_size(16))) int)) f;
+typedef int V __attribute__((vector_size(16)));
+int f(V v) { return v[3]; }
+int main(void) { printf("%d\n", f((V){ 1, 2, 3, 4 })); }
+//// linux: a mode behind a type is for the type
+//// 1
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef int [[gnu::mode(QI)]] *P;
+int main(void) { printf("%zu\n", sizeof *(P)0); }
+//// linux x64: ms_abi keeps a pointer atomic
+//// 1
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+__attribute__((ms_abi)) int g(int a, int b) { return a - b; }
+int (*_Atomic p)(int, int) __attribute__((ms_abi)) = g;
+int main(void) { printf("%d\n", _Generic(&p, typeof(&g) _Atomic *: 1, default: 2)); }
+//// posix x64: target in a block counts for the definition
+//// 16
+int printf(const char *, ...), puts(const char *);
+typedef float v8 __attribute__((vector_size(32)));
+void u(void) { v8 f(v8) __attribute__((target("avx"))); }
+__attribute__((noinline)) v8 f(v8 a) { return a + a; }
+__attribute__((target("avx"))) float g(v8 (*p)(v8)) { v8 a = { 1, 2, 3, 4, 5, 6, 7, 8 }; return p(a)[7]; }
+int main(void) { printf("%g\n", __builtin_cpu_supports("avx") ? g(f) : 16); }
+//// x64: naked in a block counts for the definition
+//// 7
+int printf(const char *, ...), puts(const char *);
+void u(void) { int f(void) __attribute__((naked)); }
+int f(void) { __asm__("mov $7, %eax; ret"); }
+int main(void) { printf("%d\n", f()); }
+//// all: aligned in a block counts for the definition
+//// 4096 0
+int printf(const char *, ...), puts(const char *);
+void f(void) { extern char x __attribute__((aligned(4096))); x = 1; }
+char pad = 1, pad2; char x;
+int main(void) { f(); __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)&x; printf("%d %d\n", (int)__alignof__(x), (int)(u % 4096)); }
+//// linux: aligned in a block counts for the functions behind it
+//// 65000
+int printf(const char *, ...), puts(const char *);
+char x;
+static inline void a(void) { extern char x __attribute__((aligned(64))); x++; }
+int b(int n) { char buf[__alignof__(x)]; int s = 0; __builtin_memset(buf, 1, sizeof buf); for (int i = 0; i < n; i++) s += sizeof buf + buf[i % sizeof buf]; return s; }
+void c(void) { a(); }
+int main(void) { c(); printf("%d\n", b(1000)); }
+//// linux x64: a declaration in a block keeps ms_abi
+//// 2
+int printf(const char *, ...), puts(const char *);
+int __attribute__((ms_abi)) f(int a, int b);
+int main(void) { int f(int, int); printf("%d\n", f(5, 3)); }
+int __attribute__((ms_abi)) f(int a, int b) { return a - b; }
+//// linux: a label in a block counts for other functions
+//// 3 3
+int printf(const char *, ...), puts(const char *);
+extern int x; int f(void) { extern int x __asm__("y"); return x; } int g(void) { return x; } int y = 3;
+int main(void) { printf("%d %d\n", f(), g()); }
+//// all: a static function is declared twice in a block
+//// 1
+int printf(const char *, ...), puts(const char *);
+static inline int f(void) { return 1; }
+int main(void) { int f(void); int f(void); printf("%d\n", f()); }
+//// all: a typedef in a block keeps its alignment
+//// 16
+int printf(const char *, ...), puts(const char *);
+int main(void) { typedef int W __attribute__((aligned(16))); typedef int W; printf("%d\n", (int)_Alignof(W)); }
+//// linux: a label behind an inline function that names the array
+//// 2
+int printf(const char *, ...);
+extern int a[];
+static inline int g(void) { return a[1]; }
+int a[2] __asm__("b") = { 1, 2 };
+int other[2] __asm__("a") = { 8, 9 };
+int main(void) { printf("%d\n", g()); }
+//// linux: a label behind a function that names the array
+//// 2
+int printf(const char *, ...);
+extern int a[];
+int g(void) { return a[1]; }
+int a[2] __asm__("b") = { 1, 2 };
+int other[2] __asm__("a") = { 8, 9 };
+int main(void) { printf("%d\n", g()); }
+//// linux: a label on the second declaration of a function
+//// 2
+int printf(const char *, ...);
+int f();
+static inline int g(void) { return f(1); }
+int f(int) __asm__("real_f");
+int real_f(int x) { return x + 1; }
+int main(void) { printf("%d\n", g()); }
+//// linux: a label behind a declaration in a block
+//// 5
+int printf(const char *, ...);
+int f(void) { extern int x; return x; }
+int x __asm__("y") = 5;
+int main(void) { printf("%d\n", f()); }
+//// glibc x64: returns_twice behind a call
+//// 3
+int printf(const char *, ...);
+#include <setjmp.h>
+int sj();
+jmp_buf b;
+__attribute__((noinline)) void j(void) { longjmp(b, 1); }
+__attribute__((noinline)) int id(int x) { __asm__ volatile("" : "+r"(x)); return x; }
+int g(int n) { int a = id(n), c = id(n + 1); if (sj(b)) return a + c; { int d = id(50), e = id(60); id(d + e); id(d); id(e); } j(); return 0; }
+int sj(jmp_buf);
+int sj(jmp_buf) __attribute__((returns_twice));
+__asm__(".text\n.globl sj\nsj: jmp _setjmp@PLT\n");
+int main(void) { printf("%d\n", g(1)); }
+//// linux: the section of a tentative definition that the system goes through
+//// init main
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+static void init(void) { printf("init "); }
+static void (*ctor)(void) __attribute__((section(".init_array"), used));
+static void (*ctor)(void) = init;
+int main(void) { puts("main"); }
+//// linux: the section of a tentative array
+//// 101 1
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+int a __attribute__((section("set"))) = 1;
+int t[4] __attribute__((section("set")));
+int t[4] = { 10, 20, 30, 40 };
+int main(void) { int s = 0; for (int *p = __start_set; p < __stop_set; p++) s += *p; printf("%d %d\n", s, t >= __start_set && t < __stop_set); }
+//// linux: a section and then an alignment
+//// 7 1
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+int a __attribute__((section("set"))) = 1;
+int n __attribute__((section("set"))); int n __attribute__((section("set"), aligned(64))) = 6;
+int main(void) { int s = 0; for (int *p = __start_set; p < __stop_set; p++) s += *p; printf("%d %d\n", s, &n >= __start_set && &n < __stop_set); }
+//// linux: a section on the second tentative definition
+//// 1
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+int x; int x __attribute__((section("set")));
+int main(void) { printf("%d\n", (int)(__stop_set - __start_set)); }
+//// linux x64: a comment behind the name of a section
+//// init main
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+static void init(void) { printf("init "); }
+void (*p)(void) __attribute__((section(".init_array #"))) = init;
+int main(void) { puts("main"); }
+//// linux: a smaller alignment in a set
+//// 9
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+char c1 __attribute__((section("set"))) = 1;
+long l1 __attribute__((section("set"), aligned(1))) = 2;
+int main(void) { printf("%d\n", (int)((char *)__stop_set - (char *)__start_set)); }
+//// linux: a section behind the definition
+//// 2
+int printf(const char *, ...), puts(const char *);
+extern int __start_set[], __stop_set[];
+int a __attribute__((section("set"))) = 1;
+int n = 6; extern int n __attribute__((section("set")));
+int main(void) { printf("%d\n", (int)(__stop_set - __start_set)); }
+//// linux: an alignment behind the definition
+//// 64 0 64 0
+int printf(const char *, ...), puts(const char *);
+char pad = 1; char x = 1; extern char x __attribute__((aligned(64)));
+char pad2; char y; extern char y __attribute__((aligned(64)));
+int main(void) { __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)&x, v = (__UINTPTR_TYPE__)&y; printf("%d %d %d %d\n", (int)__alignof__(x), (int)(u % 64), (int)__alignof__(y), (int)(v % 64)); }
+//// linux: the alignment of functions that are declared again
+//// 1 1
+int printf(const char *, ...), puts(const char *);
+void f(void) { }
+void f(void) __attribute__((aligned(4096)));
+void g(void) __attribute__((aligned(4096)));
+void g(void) __attribute__((aligned(8)));
+void g(void) { }
+int main(void) { __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)f, v = (__UINTPTR_TYPE__)g; printf("%d %d\n", u % 4096 == 0, v % 4096 == 0); }
+//// all: an alignment behind a use
+//// 1 0
+int printf(const char *, ...), puts(const char *);
+char pad = 1; char x; int f(void) { return x; } char x __attribute__((aligned(64))) = 1;
+int main(void) { __UINTPTR_TYPE__ volatile u = (__UINTPTR_TYPE__)&x; printf("%d %d\n", f(), (int)(u % 64)); }
+//// all: an attribute lowers the alignment of a variable
+//// 1 4
+int printf(const char *, ...), puts(const char *);
+int main(void) { int a __attribute__((aligned(1))); long c[4] __attribute__((aligned(4))); printf("%d %d\n", (int)__alignof__(a), (int)__alignof__(c)); }
+//// linux: the alignment of an alias
+//// 4096
+int printf(const char *, ...), puts(const char *);
+int a; extern int b __attribute__((alias("a"), aligned(4096)));
+int main(void) { printf("%d\n", (int)__alignof__(b)); }
+//// linux: qualifiers in the brackets of a parameter
+//// 111
+int printf(const char *, ...), puts(const char *);
+int f(int a[const 3], int b[volatile], int c[_Atomic]) {
+  return _Generic(&a, int *const *: 1, int **: 2) * 100 + _Generic(&b, int *volatile *: 1, int **: 2) * 10 + _Generic(&c, int *_Atomic *: 1, int **: 2);
+}
+int main(void) { printf("%d\n", f(0, 0, 0)); }
+//// all: an enumeration among parameters sees the ones ahead
+//// 8
+int printf(const char *, ...), puts(const char *);
+char n;
+int f(long long n, enum { A = sizeof(n) } e) { return A; }
+int main(void) { printf("%d\n", f(0, 0)); }
+//// all: attributes and structures among parameters see the ones ahead
+//// 16
+int printf(const char *, ...), puts(const char *);
+long n;
+int f(char n, int v __attribute__((vector_size(16 * sizeof(n))))) { return sizeof v; }
+int g(char n, struct { _Static_assert(sizeof(n) == 1, ""); int a; } s) { return s.a; }
+int main(void) { printf("%d\n", f(0, (int __attribute__((vector_size(16)))){ 0 })); }
+//// linux: a list of names outside of a definition says nothing
+//// 1
+int printf(const char *, ...), puts(const char *);
+int f(a, b) double a, b; { return a + b; }
+int main(void) { int (*p)(x) = f; printf("%d\n", _Generic(p, int (*)(double, double): 1, default: 2)); }
+//// linux: a list of names goes with a prototype
+//// 3
+int printf(const char *, ...), puts(const char *);
+union U { long l; }; long use(union U u) { return u.l; }
+extern long (*p)(V); long (*p)(union U) = use;
+int main(void) { printf("%ld\n", p((union U){ 3 })); }
+//// posix x64: __auto_type in a register
+//// 7
+int printf(const char *, ...), puts(const char *);
+int main(void) { long a = 7, r; register __auto_type x __asm__("r10") = a; __asm__("mov %%r10, %0" : "=r"(r) : "r"(x)); printf("%ld\n", r); }
+//// all: __auto_type and _Atomic
+//// 1
+int printf(const char *, ...), puts(const char *);
+int main(void) { _Atomic __auto_type x = 1; printf("%d\n", _Generic(&x, _Atomic int *: 1, int *: 2)); }
+//// all: a constexpr length is fixed
+//// 2 0
+int printf(const char *, ...), puts(const char *);
+int main(int c, char **v) { constexpr int n = 4; int a[n]; printf("%d %d\n", _Generic(&a, int (*)[5]: 1, int (*)[4]: 2), __builtin_types_compatible_p(__typeof__(a), int[5])); }
+//// all: a constexpr length in an assertion
+//// ok
+int printf(const char *, ...), puts(const char *);
+int main(int c, char **v) { constexpr int n = 4; int a[n]; _Static_assert(sizeof a == 16, ""); puts("ok"); }
+//// all: a jump past an array with a constexpr length
+//// 1
+int printf(const char *, ...), puts(const char *);
+int main(int c, char **v) { constexpr int n = 4; if (c) goto l; int a[n]; l: a[0] = 1; printf("%d\n", a[0]); }
+//// all: a typedef with a constexpr length is repeated
+//// ok
+int printf(const char *, ...), puts(const char *);
+int main(void) { constexpr int n = 4; typedef int A[n]; typedef int A[n]; puts("ok"); }
+//// linux: the fixed type of an enumeration has no qualifiers
+//// 1 1
+int printf(const char *, ...), puts(const char *);
+enum E : _Atomic int { A }; enum F : const volatile short { B };
+int main(void) { printf("%d %d\n", _Generic((enum E)0, int: 1, default: 2), _Generic((enum E *)0, int *: 1, default: 2)); }
+//// linux: weakref behind a use
+//// 4
+int printf(const char *, ...), puts(const char *);
+static int f(void);
+int g(void) { return f(); }
+static int f(void) __attribute__((weakref("h")));
+int h(void) { return 4; }
+int main(void) { printf("%d\n", g()); }
+//// linux: weakref and then alias
+//// 1
+int printf(const char *, ...), puts(const char *);
+static int f(void) __attribute__((weakref));
+static int f(void) __attribute__((alias("nothing")));
+int main(void) { printf("%d\n", f == 0); }
+//// linux: weakref and then a plain declaration
+//// 3
+int printf(const char *, ...), puts(const char *);
+static int f(void) __attribute__((weakref("g"))); static int f(void); int g(void) { return 3; }
+int main(void) { printf("%d\n", f()); }
+//// linux x64: what copy copies
+//// k1 k2 c2 c1 2 1 64
+int printf(const char *, ...), puts(const char *);
+int a __attribute__((section("set"))) = 1;
+int b __attribute__((copy(a))) = 2;
+extern int __start_set[], __stop_set[];
+void c(int *p) { printf("c%d ", *p); }
+__attribute__((ms_abi)) int f(int a, int b) { return a - b; }
+__attribute__((copy(f))) int g(int a, int b) { return a - b; }
+int __attribute__((ms_abi)) (*volatile gp)(int, int) = (void *)g;
+__attribute__((constructor)) void k1(void) { printf("k1 "); }
+__attribute__((copy(k1))) void k2(void) { printf("k2 "); }
+__thread int t __attribute__((aligned(64))); __thread char u __attribute__((copy(t)));
+int main(void) { { int x __attribute__((cleanup(c))) = 1; int y __attribute__((copy(x))) = 2; } printf("%d %d %d\n", (int)(__stop_set - __start_set), gp(5, 3) == 2, (int)__alignof__(u)); }
+//// linux: used on the prototype of an inline function with labels
+//// 4
+int printf(const char *, ...), puts(const char *);
+static inline int f(void) __attribute__((used));
+static inline int f(void) { __asm__(".data; zz: .long 4; .text"); return 1; }
+extern int zz;
+int main(void) { printf("%d\n", zz); }
+//// all: a flexible member that is initialized twice
+//// 0 0 5 1
+int printf(const char *, ...), puts(const char *);
+struct F { int n; int a[]; } x = { .a = { 1, 2, 3 }, .a = { [2] = 5 } };
+struct T { int n; char *s[]; } z = { .s = { "a", "b" }, .s = { [1] = "c" } };
+int main(void) { printf("%d %d %d %d\n", x.a[0], x.a[1], x.a[2], z.s[0] == 0); }
+//// linux: variants of an enumeration that is completed later
+//// 8 8 4294967296 4294967296
+int printf(const char *, ...), puts(const char *);
+enum E;
+typedef _Atomic enum E AE;
+typedef enum E BE __attribute__((aligned(16)));
+enum E { A = 0x100000000 };
+int main(void) { AE x = A; BE y = A; printf("%zu %zu %lld %lld\n", sizeof(AE), sizeof(BE), (long long)x, (long long)y); }
+//// all: _Alignas does not evaluate a length
+//// 1
+int printf(const char *, ...), puts(const char *);
+int main(void) { int n = 1; _Alignas(int[n++]) char c = 0; printf("%d\n", n + c); }
+//// all: fixed lengths of arrays of arrays of variable length
+//// 0
+int printf(const char *, ...), puts(const char *);
+int main(void) { int n = 2; printf("%d\n", __builtin_types_compatible_p(int[2][n], int[3][n])); }
+//// linux: an attribute ahead counts for more than one behind
+//// a 1
+int printf(const char *, ...), puts(const char *);
+void a(int *p) { printf("a "); } void b(int *p) { printf("b "); }
+int main(void) { { __attribute__((cleanup(a))) int x __attribute__((cleanup(b))) = 0; } __attribute__((mode(QI))) int z __attribute__((mode(HI))); printf("%zu\n", sizeof z); }
+//// all: constants in the initializers of other objects
+//// 5 2 yxyz
+int printf(const char *, ...);
+const int a __attribute__((aligned(16))) = 4; int b = a + 1; const char c = 2; double d = c;
+struct P { const char *p; }; static const struct P x = { "x" }, y = { "y" }; struct P t[] = { y, x, y }; static const char *const z = "z"; const char *w = z;
+int main(void) { printf("%d %g %s%s%s%s\n", b, d, t[0].p, t[1].p, t[2].p, w); }
+//// all: designators in any order
+//// 1235 1785
+int printf(const char *, ...);
+struct S { int a; struct { int b; union { int c; char d; }; }; int e; } s = { .e = 5, .c = 3, .a = 1, .b = 2 }, t = { .b = 2, .e = 5, .b = 7, 8, .a = 1 };
+int main(void) { printf("%d%d%d%d %d%d%d%d\n", s.a, s.b, s.c, s.e, t.a, t.b, t.c, t.e); }
+//// all: the name of a type in parentheses is declared anew
+//// 4 5
+int printf(const char *, ...), puts(const char *);
+typedef int T; struct S { int (T); };
+int main(void) { struct S s = { 4 }; int (T); T = 5; printf("%d %d\n", s.T, T); }
+//// posix: the name of a type behind _Complex is declared anew
+//// 16
+int printf(const char *, ...), puts(const char *);
+int main(void) { typedef int T; { _Complex T; T = 2; printf("%d\n", (int)sizeof T); } }
+//// linux: parameters that are announced
+//// 12
+int printf(const char *, ...), puts(const char *);
+int f(int n; int a[n], int n) { return sizeof(*(int (*)[n])a); }
+int main(void) { printf("%d\n", f(0, 3)); }
+//// linux: the length from a parameter that is announced
+//// 17
+int printf(const char *, ...);
+int f(int n; int a[n][n], int n) { return sizeof a[0] + a[1][1]; }
+int main(void) { int a[3][3] = { [1][1] = 5 }; printf("%d\n", f(a, 3)); }
+//// posix: an old definition of a function with variable arguments
+//// 5
+int printf(const char *, ...), puts(const char *);
+int f(int, ...);
+int f(a) int a; { __builtin_va_list ap; __builtin_va_start(ap, a); int r = __builtin_va_arg(ap, int); r += (int)__builtin_va_arg(ap, double); __builtin_va_end(ap); return r; }
+int main(void) { printf("%d\n", f(1, 2, 3.0)); }
+//// all: distances between labels without a sign
+//// 1 3
+int printf(const char *, ...);
+int f(int n) { static long long d = &&b - &&a; static unsigned long long u = (unsigned)(&&b - &&a), w = (unsigned short)(&&a - &&b); goto *(&&a + (n ? d : 0)); a: return u == (unsigned)d; b: return 2 + (w == (unsigned short)-d); }
+int main(void) { printf("%d %d\n", f(0), f(1)); }
+//// all: the address of a label is true
+//// 1
+int printf(const char *, ...), puts(const char *);
+int f(int n) { static _Bool k = &&b; static void *t[] = { &&a, &&b }; goto *t[n]; a: return k; b: return 2; }
+int main(void) { printf("%d\n", f(0)); }
+//// linux x64: an inline definition with ms_abi ahead of the real one
+//// 4
+int printf(const char *, ...), puts(const char *);
+extern inline __attribute__((gnu_inline, ms_abi)) int f(int a, int b) { return a - b; }
+__attribute__((ms_abi)) int f(int a, int b) { return a - b; }
+int main(void) { printf("%d\n", f(7, 3)); }
+//// linux x64: an inline function with ms_abi that nothing uses
+//// ok
+int printf(const char *, ...), puts(const char *);
+static inline __attribute__((ms_abi)) int unused(void) { extern int missing(void); return missing(); }
+int main(void) { puts("ok"); }
+//// linux x64: inline functions with ms_abi that are used
+//// 7 4
+int printf(const char *, ...);
+static inline __attribute__((ms_abi)) int later(int a, int b) { return a - b; }
+static inline int through(void) { return later(9, 2); }
+inline __attribute__((ms_abi)) int only(int a, int b) { return a - b; } extern __attribute__((ms_abi)) int only(int, int);
+int main(void) { printf("%d %d\n", through(), only(5, 1)); }
+//// linux: a weak thread-local variable that is missing
+//// 0
+int printf(const char *, ...), puts(const char *);
+extern __thread int x __attribute__((weak)); int f(int c) { return c ? x : 0; }
+int main(int c, char **v) { printf("%d\n", f(c > 5)); }
+//// posix: a pointer for a transparent union that begins with a structure
+//// 5
+int printf(const char *, ...), puts(const char *);
+union __attribute__((transparent_union)) U { struct { long a; } s; void *p; }; long f(union U u) { return u.s.a; }
+int main(void) { printf("%ld\n", f((void *)5)); }
+//// linux: the name of a section in parentheses
+//// 3
+int printf(const char *, ...), puts(const char *);
+int a __attribute__((section(("set")))) = 3;
+int main(void) { printf("%d\n", a); }
+//// all: constructor with empty parentheses
+//// 1
+int printf(const char *, ...), puts(const char *);
+int ran; __attribute__((constructor())) void k(void) { ran = 1; }
+int main(void) { printf("%d\n", ran); }
+//// all: an attribute in brackets
+//// 1
+int printf(const char *, ...), puts(const char *);
+int f(int a[__attribute__((unused)) 3]) { return 1; }
+int main(void) { printf("%d\n", f(0)); }
+//// all: braces that a scalar has no use for
+//// 1
+int printf(const char *, ...), puts(const char *);
+int x = { 1, { 2 } };
+int main(void) { printf("%d\n", x); }
+//// all: typeof_unqual of an array of variable length
+//// 1
+int printf(const char *, ...), puts(const char *);
+int main(void) { int n = 3; const int a[n]; __typeof_unqual__(a) b; b[0] = 1; printf("%d\n", b[0]); }
+//// linux: nothing but an attribute for parameters
+//// 3
+int printf(const char *, ...), puts(const char *);
+void f(__attribute__((unused))); int main(void) { f(1, 2); } void f(int a, int b) { printf("%d\n", a + b); }
+//// all: a label for an automatic variable
+//// 5
+int printf(const char *, ...), puts(const char *);
+int main(void) { int x __asm__("lab") = 5; printf("%d\n", x); }
+//// linux: a weak inline definition ahead of the real one
+//// 3
+int printf(const char *, ...), puts(const char *);
+extern inline __attribute__((gnu_inline, weak)) int g(int x) { return x + 2; } int g(int x) { return x + 2; }
+int main(void) { printf("%d\n", g(1)); }
+//// linux: a bit-field of a type that is aligned to more than 16
+//// 49 64
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef int A32 __attribute__((aligned(32))); struct S { char a[17]; A32 b : 3; char c; };
+int main(void) { printf("%d %d\n", (int)offsetof(struct S, c), (int)sizeof(struct S)); }
+//// linux: the last alignment of a type counts
+//// 4 2 8
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef int T __attribute__((aligned(16), aligned(4)));
+typedef __attribute__((aligned(2))) int V __attribute__((aligned(8)));
+struct __attribute__((aligned(32))) S { int a, b; } __attribute__((aligned(1)));
+int main(void) { printf("%zu %zu %zu\n", _Alignof(T), _Alignof(V), sizeof(struct S)); }
+//// linux: a union that cannot be transparent
+//// 1
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+union __attribute__((transparent_union)) W { struct { double d; } s; long l; };
+__attribute__((noipa)) long g(union W v) { return v.l; }
+int main(void) { printf("%d\n", ((long (*)(double, long))g)(1.0, 2) == 2); }
+//// linux arm64: the mode of what comparisons return
+//// 4
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef int cmp __attribute__((mode(__libgcc_cmp_return__)));
+int main(void) { printf("%zu\n", sizeof(cmp)); }
+//// linux: an atomic variant of an aligned one of an incomplete type
+//// 32
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef struct S A __attribute__((aligned(32))); typedef _Atomic A D; struct S { long a, b; };
+_Atomic struct U *u; struct U { char a, b; }; struct V { char c; _Atomic struct U u; };
+int main(void) { printf("%d\n", (int)_Alignof(D)); }
+//// linux: the type of a cast has no alignment of its own
+//// 8
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+typedef int T __attribute__((aligned(1))); struct S { char c; typeof((T)0) d; };
+struct B { unsigned a : 3; } s;
+int main(void) {  printf("%d\n", (int)sizeof(struct S)); }
+//// linux: copy of types and members
+//// 4 1 5
+int printf(const char *, ...), puts(const char *);
+#define offsetof __builtin_offsetof
+struct __attribute__((aligned(4))) A { long l; }; struct __attribute__((copy((struct A *)0))) B { char c; };
+struct E { _Alignas(32) char l; }; struct __attribute__((copy((struct E *)0))) F { char c; };
+struct C { char c; int i __attribute__((packed)); } *c; struct D { char c; int i __attribute__((copy(c->i))); };
+int main(void) { printf("%zu %zu %zu\n", sizeof(struct B), sizeof(struct F), sizeof(struct D)); }
+//// macos: aligned enumerations
+//// 16 8 16 32 1
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+enum __attribute__((aligned(16))) E { A }; enum F { B } __attribute__((aligned(8))); struct S { char c; enum E e; }; enum __attribute__((aligned(1))) G { C }; struct T { char c; enum G g; };
+int main(void) { pr(_Alignof(enum E)); pr(_Alignof(enum F)); pr(offsetof(struct S, e)); pr(sizeof(struct S)); pr(offsetof(struct T, g)); return 0; }
+//// windows: aligned enumerations
+//// 16 8 16 32 1
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+enum __attribute__((aligned(16))) E { A }; enum F { B } __attribute__((aligned(8))); struct S { char c; enum E e; }; enum __attribute__((aligned(1))) G { C }; struct T { char c; enum G g; };
+int main(void) { pr(_Alignof(enum E)); pr(_Alignof(enum F)); pr(offsetof(struct S, e)); pr(sizeof(struct S)); pr(offsetof(struct T, g)); return 0; }
+//// macos: atomic empty structures, and enumerations of aligned types
+//// 1 3 4
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+enum __attribute__((packed)) E; enum E { A };
+struct Z {}; struct S { char c; _Atomic(struct Z) z; char d; };
+typedef int A16 __attribute__((aligned(16))); enum H : A16 { X };
+int main(void) {  pr(sizeof(_Atomic(struct Z))); pr(sizeof(struct S)); pr(_Alignof(enum H)); return 0; }
+//// windows: enumerations of aligned types
+//// 4 4 12 4
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+enum __attribute__((packed)) E; enum E { A };
+struct Z {}; struct S { char c; _Atomic(struct Z) z; char d; };
+typedef int A16 __attribute__((aligned(16))); enum H : A16 { X };
+int main(void) { pr(sizeof(enum E)); pr(sizeof(_Atomic(struct Z))); pr(sizeof(struct S)); pr(_Alignof(enum H)); return 0; }
+//// macos: unions whose members differ are not transparent
+//// 1 3
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+union __attribute__((transparent_union)) X { struct { long long a; double b; } s; __int128 l; }; union __attribute__((transparent_union)) Y { signed char c; unsigned char d; }; union __attribute__((transparent_union)) Z { short c; char d; };
+__attribute__((noinline)) long long h(union X v) { return v.l >> 64; } __attribute__((noinline)) int k(int a, int b, int c, int d, int e, int f, int g, int i, union Y y, union Z z, char w) { return w; }
+long long (*volatile hp)(long long, long long, double) = (void *)h; int (*volatile kp)(int, int, int, int, int, int, int, int, char, long long, char) = (void *)k;
+int main(void) { pr(hp(1, 2, 1.0) == 2); pr(kp(0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3)); return 0; }
+//// macos: a literal array among elements is a pointer
+//// 0 0
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+void *c; void *q[1][2] = { (void *[2]){ &c, &c }, 0 };
+int main(void) { pr(q[0][0] == &c); pr(q[0][1] == &c); return 0; }
+//// windows: a literal array among elements is a pointer
+//// 0 0
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+void *c; void *q[1][2] = { (void *[2]){ &c, &c }, 0 };
+int main(void) { pr(q[0][0] == &c); pr(q[0][1] == &c); return 0; }
+//// windows: align ahead of a tag
+//// 1 32 16
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+__declspec(align(32)) struct I *p; struct I { char c; }; __declspec(align(32)) enum K { k }; struct Q { char c; __declspec(align(32)) struct R { char c; } *r; };
+int main(void) { pr(sizeof(struct I)); pr(_Alignof(enum K)); pr(sizeof(struct Q)); return 0; }
+//// windows: data_seg and const_seg
+//// 16
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+#pragma section("set$a", read, write)
+#pragma section("set$m", read, write)
+#pragma section("set$z", read, write)
+__declspec(allocate("set$a")) int first = 0; __declspec(allocate("set$z")) int last = 0;
+#pragma data_seg("set$m")
+int m2 = 2; const int k4 = 40;
+#pragma data_seg()
+#pragma const_seg("set$m")
+const int k5 = 5; int m6 = 600;
+#pragma const_seg()
+#pragma data_seg(push, "set$m")
+#pragma data_seg(push, id, "other$x")
+int m8 = 8000;
+#pragma data_seg(pop, id)
+int m9 = 9;
+#pragma data_seg(pop)
+const int *keep[] = { &k4, &k5 };
+int main(void) { int s = 0; for (int *p = &first + 1; p < &last; p++) s += *p; pr(s); return 0; }
+//// windows: an atomic structure is packed
+//// 1
+int printf(const char *, ...);
+static void pr(long long x) { printf("%lld ", x); }
+#define offsetof __builtin_offsetof
+struct __declspec(align(8)) A { char c; };
+#pragma pack(1)
+struct S { char c; _Atomic(struct A) a; };
+int main(void) { pr(offsetof(struct S, a)); return 0; }
+//// macos: a section on the second definition
+//// 1 1
+int printf(const char *, ...);
+static long a;
+__attribute__((section("__DATA,s"))) static long a = 1;
+extern long first[] __asm__("section$start$__DATA$s");
+int main(void) { printf("%ld %d\n", *first, first == &a); }
+//// windows: a section on the second definition
+//// 1 1
+int printf(const char *, ...);
+__attribute__((section("s$z"))) long long last = 3;
+static long long a;
+__attribute__((section("s$m"))) static long long a = 2;
+__attribute__((section("s$a"))) long long first = 1;
+int main(void) { printf("%d %d\n", &first < &a, &a < &last); }
+//// all: copy in a function that is inlined
+//// 3
+int printf(const char *, ...);
+static void done(int *p) { (void)p; }
+static inline __attribute__((always_inline)) int in(int a) { int x = a; int y __attribute__((copy(x))) = 2; return x + y; }
+int main(void) { int p __attribute__((cleanup(done))) = 1; int q __attribute__((cleanup(done))) = 1; printf("%d\n", in(p * q)); }
+//// linux: an empty flexible member in the middle
+//// 7 2
+int printf(const char *, ...);
+struct In { int n; char f[]; }; struct Out { struct In in; int after; } x = {.after = 7, .in = {.n = 1, .f = {}}};
+struct In arr[2] = {[1] = {2}, [0] = {1, {}}};
+int main(void) { printf("%d %d\n", x.after, arr[1].n); }
+//// linux: a thread-local name in a function that is not used
+//// ok
+int printf(const char *, ...);
+static inline int u(void) { extern __thread int missing __attribute__((tls_model("initial-exec"))); return missing; }
+int main(void) { printf("ok\n"); }
+//// all: an address in a function that is not used
+//// ok
+int printf(const char *, ...);
+static inline int u(void) { extern int missing __attribute__((aligned(4))); static int *p = &missing; return *p; }
+int main(void) { printf("ok\n"); }
+//// linux: a constructor in a function that is not used
+//// ok
+int printf(const char *, ...);
+static void hello(void) { printf("hello\n"); }
+static inline int u(void) { extern int missing __attribute__((weak)); static void (*p)(void) __attribute__((section(".init_array"))) = hello; return p != 0 && &missing; }
+int main(void) { printf("ok\n"); }
+//// linux: a member of a set in a function that is not used
+//// 1
+int printf(const char *, ...);
+int one __attribute__((section("myset"))) = 1; extern int __start_myset[], __stop_myset[];
+static inline int u(void) { extern int missing __attribute__((weak)); static int two __attribute__((section("myset"))) = 2; return two && &missing; }
+int main(void) { printf("%d\n", (int)(__stop_myset - __start_myset)); }
+//// linux: what is not supported in a function that is not used
+//// ok
+int printf(const char *, ...);
+static inline int u(void) { extern int missing __attribute__((weak)); int in(void) { return 1; } return in() && &missing; }
+static inline int v(void) { extern int missing __attribute__((weak)); _Decimal32 d = 1; return d && &missing; }
+int main(void) { printf("ok\n"); }
+//// linux: a label in the block of a later function
+//// 200 2
+int printf(const char *, ...);
+int A(void) { extern int x; return x; } int B(void) { extern int x __asm__("y"); return x; } int one __asm__("x") = 1, y = 2;
+int main(void) { int t = 0; for (int i = 0; i < 100; i++) t += A(); printf("%d %d\n", t, B()); }
+//// linux: the section of a function in a block
+//// 3 1
+int printf(const char *, ...);
+extern int __start_ss[], __stop_ss[]; int fn(void); int B(void) { int fn(void) __attribute__((section("ss"))); return fn(); } int fn(void) { return 3; }
+int main(void) { printf("%d %d\n", B(), __stop_ss != __start_ss); }
+//// linux: the section of a function in a function that is inlined
+//// 3 1
+int printf(const char *, ...);
+extern int __start_ss[], __stop_ss[]; int fn(void); static inline __attribute__((always_inline)) int B(void) { extern int fn(void) __attribute__((section("ss"))); return fn(); } int fn(void) { return 3; }
+int main(void) { printf("%d %d\n", B(), __stop_ss != __start_ss); }
+//// linux: a constant that is aligned late
+//// 3 0
+int printf(const char *, ...);
+extern const int k; const int k = 3; extern const int k __attribute__((aligned(16))); static int g[] = {k};
+int main(void) { printf("%d %d\n", g[0], (int)((unsigned long long)&k & 15)); }
+//// linux: a constant with an aligned type
+//// 3
+int printf(const char *, ...);
+typedef int I8 __attribute__((aligned(8))); extern const int k; extern const I8 k; const int k = 3; static int g[] = {k};
+int main(void) { printf("%d\n", g[0]); }
+//// all: a constant that is declared in blocks
+//// 3
+int printf(const char *, ...);
+int f(void) { extern const int k; { extern const int k; } return 1; } const int k = 3; static int g[] = {k};
+int main(void) { printf("%d\n", g[0] * f()); }
+//// linux: a constant that gets its section late
+//// 3
+int printf(const char *, ...);
+const int k = 3; static int g[] = {k}; extern const int k __attribute__((section("sec")));
+int main(void) { printf("%d\n", g[0]); }
+//// linux x64: bit-fields under a pragma for the target
+//// 3300
+int printf(const char *, ...);
+typedef int A32 __attribute__((aligned(32)));
+#pragma GCC push_options
+#pragma GCC target("avx")
+int f(void) { struct L { char c[20]; A32 b : 3; char d; }; return __builtin_offsetof(struct L, d); }
+#pragma GCC pop_options
+int main(void) { int t = 0; if (!__builtin_cpu_supports("avx")) t = 3300; else for (int i = 0; i < 100; i++) t += f(); printf("%d\n", t); }
+//// all: copy keeps a cleanup
+//// dones 4|done 2
+int printf(const char *, ...);
+struct S { int a; }; static void done(int *p) { printf("done %d\n", *p); } static void dones(struct S *p) { printf("dones %d\n", p->a); }
+int main(void) { int x = 1; int y __attribute__((cleanup(done), copy(x))) = 2; struct S s = {3}; struct S t __attribute__((cleanup(dones), copy(s))) = {4}; return x + y + s.a + t.a - 10; }
+//// linux: the alignment of a member of a set that has been declared
+//// 8 8
+int printf(const char *, ...);
+int c __attribute__((section("s"))) = 1; extern long v; long v __attribute__((section("s"), aligned(4))) = 2;
+int main(void) { printf("%d %d\n", (int)((char *)&v - (char *)&c), (int)__alignof__(v)); }
+//// all: a length that is a constant variable varies
+//// 1
+int printf(const char *, ...);
+int main(int m, char **v) { const int n = 3; (void)v; printf("%d\n", __builtin_types_compatible_p(int (*)[n][m], int (*)[4][m])); }
+//// linux: copy of a static variable of a function
+//// 1 5
+int printf(const char *, ...);
+int x __attribute__((section("xs"))) = 1; extern int __start_xs[], __stop_xs[];
+int main(void) { static int x = 2; static int y __attribute__((copy(x))) = 3; printf("%d %d\n", (int)(__stop_xs - __start_xs), x + y); }
+//// linux: groups of alignments
+//// 32 16 32 8 16 8
+int printf(const char *, ...);
+__attribute__((aligned(32))) int __attribute__((aligned(8))) a; int b __attribute__((aligned(16), aligned(0)));
+typedef __attribute__((aligned(32))) int __attribute__((aligned(8))) T; typedef __attribute__((aligned(8))) int __attribute__((aligned(32))) U; typedef int V __attribute__((aligned(16), aligned(0)));
+struct __attribute__((aligned(32))) __attribute__((aligned(8))) S { int a; };
+int main(void) { printf("%d %d %d %d %d %d\n", (int)__alignof__(a), (int)__alignof__(b), (int)__alignof__(T), (int)__alignof__(U), (int)__alignof__(V), (int)__alignof__(struct S)); }
+//// posix: a weak inline function
+//// 1 1
+int printf(const char *, ...);
+inline __attribute__((weak)) int f(void) { return 1; } int (*volatile p)(void) = f;
+int main(void) { printf("%d %d\n", f(), p()); }
+//// linux: _Alignas in a function that is not used
+//// 0
+int printf(const char *, ...);
+char pad = 1; static inline int f(void) { extern _Alignas(64) char v; return v; } char v = 2;
+int main(void) { printf("%d\n", (int)((unsigned long long)&v & 63)); }
+//// linux x64: a function in a block with the name of a type
+//// 4
+int printf(const char *, ...);
+typedef __attribute__((ms_abi)) int cb(int, int); int real(int a, int b) __asm__("cb"); int real(int a, int b) { return a - b; }
+int main(int c, char **v) { int cb(int, int); (void)v; printf("%d\n", cb(c + 4, 1)); }
+//// linux x64: a function in a block with the name of a type of the caller
+//// 4
+int printf(const char *, ...);
+int real(int a, int b) __asm__("cb"); int real(int a, int b) { return a - b; }
+static inline __attribute__((always_inline)) int in(int c) { int cb(int, int); return cb(c + 4, 1); }
+int main(int c, char **v) { typedef __attribute__((ms_abi)) int cb(int, int); cb *p = 0; (void)v; printf("%d\n", in(c) + (p != 0)); }
+//// linux: which attribute counts
+//// b3 a2 a1 | a4 b5 b6 b7 b8 | 2 | 32 8 16 16 16 16 32 | 16 16 16 | 4 8 4 8
+int printf(const char *, ...);
+static void a(int *p) { printf("a%d ", *p); } static void b(int *p) { printf("b%d ", *p); }
+typedef int __attribute__((mode(HI))) const __attribute__((mode(QI))) M1;
+typedef __attribute__((aligned(8))) __attribute__((aligned(32))) int A1;
+typedef __attribute__((aligned(32))) __attribute__((aligned(8))) int A2;
+typedef int *__attribute__((aligned(32))) A3 __attribute__((aligned(16)));
+typedef __attribute__((aligned(16))) int *__attribute__((aligned(32))) A4;
+typedef int (__attribute__((aligned(32))) A5) __attribute__((aligned(16)));
+typedef __attribute__((aligned(16))) int (__attribute__((aligned(32))) A6);
+typedef int (__attribute__((aligned(16))) A7) __attribute__((aligned(32)));
+struct __attribute__((aligned(16), aligned(0))) S { char c; };
+struct T { char c; } __attribute__((aligned(16), aligned(0)));
+struct U { char c; int i __attribute__((aligned(16), aligned(0))); };
+extern long v __attribute__((aligned(4))); int v1 = __alignof__(v); extern long v; int v2 = __alignof__(v);
+extern long w __attribute__((aligned(4))); extern long w __attribute__((aligned(2))); int w2 = __alignof__(w);
+extern long u; extern long u __attribute__((aligned(2))); int u2 = __alignof__(u);
+int main(void) {
+  { int x __attribute__((cleanup(a))) = 1; int y __attribute__((cleanup(b), copy(x))) = 2; int z __attribute__((copy(x), cleanup(b))) = 3; }
+  printf("| ");
+  { __attribute__((cleanup(a))) int __attribute__((cleanup(b))) x = 4; }
+  { __attribute__((cleanup(a))) __attribute__((cleanup(b))) int x = 5; }
+  { int (__attribute__((cleanup(a))) x) __attribute__((cleanup(b))) = 6; }
+  { __attribute__((cleanup(b))) int (__attribute__((cleanup(a))) x) = 7; }
+  { int x __attribute__((cleanup(a))) __attribute__((cleanup(b))) = 8; }
+  printf("| %d | %d %d %d %d %d %d %d | %d %d %d | %d %d %d %d\n", (int)sizeof(M1), (int)__alignof__(A1), (int)__alignof__(A2), (int)__alignof__(A3), (int)__alignof__(A4), (int)__alignof__(A5), (int)__alignof__(A6), (int)__alignof__(A7), (int)__alignof__(struct S), (int)__alignof__(struct T), (int)__alignof__(struct U), v1, v2, w2, u2);
+}
+//// linux: an object without a value is aligned by a declaration
+//// 0 1
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+char pad2; char buf[64]; char *p = buf; extern char buf[] __attribute__((aligned(256)));
+int main(void) { printf("%d %d\n", LOW(buf, 256), p == buf); }
+//// linux: members of a set that point to each other
+//// 2 1
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+struct n { struct n *next; }; static struct n a; static struct n b __attribute__((section("ns"))) = {&a}; static struct n a __attribute__((section("ns"))) = {&b};
+extern struct n __start_ns[], __stop_ns[];
+int main(void) { printf("%d %d\n", (int)(__stop_ns - __start_ns), a.next->next == &a); }
+//// linux: an object that is read ahead of being weak
+//// 0
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+extern int x; int get(int c) { return c ? x : 0; } extern int x __attribute__((weak));
+int main(int c, char **v) { (void)v; printf("%d\n", get(c - 1)); }
+//// posix: a weak object with a type of its function
+//// 1
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+static inline int f(int a) { typedef long T; extern T missing __attribute__((weak)); return a + (&missing != 0); }
+int main(void) { printf("%d\n", f(1)); }
+//// posix small: a weak object with the type of a parameter
+//// 1 1
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+static inline int f(int a) { extern __typeof__(a) missing __attribute__((weak)); return a + (&missing != 0); }
+extern int missing;
+int main(void) { printf("%d %d\n", f(1), &missing == 0); }
+//// posix: places of declarations in a function that is not used
+//// 1 1 1 1 1 1
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+static inline void f(int a) { switch (a) { case 1: ; extern int m1 __attribute__((weak)); l: ; extern struct { int a; } m2 __attribute__((weak)); } for (int i = 0; i < a; i++) { void m3(void) __attribute__((weak)); } a = ({ extern int m4 __attribute__((weak)); 1; }); __extension__ extern int m5 __attribute__((weak)); __attribute__((weak)) void m6(void), m7(void); }
+extern int m1, m4, m5; void m3(void), m6(void), m7(void);
+int main(void) { printf("%d %d %d %d %d %d\n", !&m1, !m3, !&m4, !&m5, !m6, !m7); }
+//// linux x64: what only looks like a declaration with linkage
+//// ok
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+static inline int f(int a) { char b[a] __attribute__((aligned(16))); __typeof__(a) __attribute__((aligned(16))) c; static int d __attribute__((section("zz"), used)); register long r __asm__("rax"); if (a) __asm__("nop"); int (*p)(void) __attribute__((aligned(16))); extern void bad(void) __attribute__((error("no"))); extern char hidden __attribute__((visibility("hidden"))); b[0] = c = d = 1; return b[0]; }
+int main(void) { printf("ok\n"); }
+//// linux: a constructor by a function that is not used
+//// again|ok
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+static void hello(void) { printf("hello\n"); }
+void again(void) { printf("again\n"); }
+static inline void f(void) { void again(void) __attribute__((constructor)); }
+int main(void) { printf("ok\n"); (void)hello; }
+//// linux: constants that have been read ahead of their values
+//// 3 3 98 3 99
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+extern const int k; int f(void) { return k; } const int k = 3; static int g[] = {k}; extern const char s[]; int h(void) { return s[1]; } const char s[] = "abc"; static int n = __builtin_strlen(s); static int c = s[2];
+int main(void) { printf("%d %d %d %d %d\n", f(), g[0], h(), n, c); }
+//// all: the composite of atomic pointers
+//// 12
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+extern int (*_Atomic p)[]; extern int (*_Atomic p)[3];
+int main(void) { printf("%d\n", (int)sizeof *p); }
+//// linux: flexible members that are set again
+//// x 1 0 y 2 3
+int printf(const char *, ...);
+#define LOW(p, n) (int)((unsigned long long)(p) & (n - 1))
+struct F { int n; char f[]; } a = {.f = "hello", .n = 1, .f = "x"}, b = {.f = {1, 2, 3}, .f = {}}, c = {.f = {1, 2, 3}, .f = {"y"}};
+union U { struct F f; int i; }; struct W { int z; struct F f; } w = {.f.n = 1, .z = 2, .f = {3, {}}};
+int main(void) { printf("%s %d %d %s %d %d\n", a.f, a.n, b.n, c.f, w.z, w.f.n); }
+//// macos: weak behind a definition
+//// 1
+int printf(const char *, ...);
+void hook(void) {} static int has = hook != 0; void hook(void) __attribute__((weak));
+int main(void) { printf("%d\n", has); }
+//// windows: weak behind a definition
+//// 1
+int printf(const char *, ...);
+void hook(void) {} static int has = hook != 0; void hook(void) __attribute__((weak));
+int main(void) { printf("%d\n", has); }
+//// macos: a typedef makes its union transparent
+//// 4
+int printf(const char *, ...);
+union U { int *a; long *b; }; typedef union U T __attribute__((transparent_union)); int f(union U u) { return *u.a; }
+int main(void) { int x = 4; printf("%d\n", f(&x)); }
+//// windows: a typedef makes its union transparent
+//// 4
+int printf(const char *, ...);
+union U { int *a; long *b; }; typedef union U T __attribute__((transparent_union)); int f(union U u) { return *u.a; }
+int main(void) { int x = 4; printf("%d\n", f(&x)); }
+//// macos: weak_import in an inner block
+//// 1
+int printf(const char *, ...);
+int main(void) { extern int missing; { extern int missing __attribute__((weak_import)); printf("%d\n", &missing == 0); } }
+//// macos: a section behind the definition of a function
+//// 0 1
+int printf(const char *, ...);
+int fn(void) { return 1; } int fn(void) __attribute__((section("__TEXT,s"))); int other(void) __attribute__((section("__TEXT,s"))); int other(void) { return 2; }
+extern char first[] __asm__("section$start$__TEXT$s");
+int main(void) { printf("%d %d\n", first == (char *)fn, first == (char *)other); }
+//// all: the composite of types that share their parts
+//// ok
+int printf(const char *, ...);
+#define NEXT(n, m) typedef void (*A##m)(A##n, A##n); typedef void (*B##m)(B##n, B##n);
+#define TEN(a, b) NEXT(a##0, a##1) NEXT(a##1, a##2) NEXT(a##2, a##3) NEXT(a##3, a##4) NEXT(a##4, a##5) NEXT(a##5, a##6) NEXT(a##6, a##7) NEXT(a##7, a##8) NEXT(a##8, a##9) NEXT(a##9, b##0)
+typedef void (*A10)(int (*)[], int (*)[2]); typedef void (*B10)(int (*)[2], int (*)[]);
+TEN(1, 2) TEN(2, 3) TEN(3, 4) TEN(4, 5)
+extern A50 x; extern B50 x;
+int main(void) { printf("ok\n"); }
+//// all: the alignment of a parameter of a function that is inlined
+//// 400
+int printf(const char *, ...);
+static inline __attribute__((always_inline)) int sum(int n, const int a[n]) { int s = __alignof__(n); for (int i = 0; i < n; i++) s += a[i]; return s; }
+static int a[2], k;
+int f(void) { char c; c = k; short d = c; return sum(2, a) + d; }
+int main(void) { int t = 0; for (int i = 0; i < 100; i++) t += f(); printf("%d\n", t); }
+//// linux: an alignment shows from its declaration on
+//// 7200 0
+int printf(const char *, ...);
+extern long v;
+int f(void) { int a = __alignof__(v); { extern long v __attribute__((aligned(32))); a += __alignof__(v); } return a + __alignof__(v); }
+_Static_assert(__alignof__(v) == 32, "");
+long v;
+int main(void) { int t = 0; for (int i = 0; i < 100; i++) t += f(); printf("%d %d\n", t, (int)((unsigned long)&v & 31)); }
+//// linux: attributes ahead of a second declarator
+//// a2
+int printf(const char *, ...);
+static void a(int *p) { printf("a%d ", *p); } static void b(int *p) { printf("b%d ", *p); }
+int main(void) { int x = 1, __attribute__((cleanup(a))) y __attribute__((cleanup(b))) = 2; return x - 1; }
+//// linux: a set of functions begins with its first one
+//// 0 1
+int printf(const char *, ...);
+int first(void) __attribute__((section("begins"))); int first(void) { return 2; }
+extern char __start_begins[];
+int a(void) { return 1; }
+int main(void) { printf("%d %d\n", (void *)__start_begins == (void *)a, __start_begins - (char *)first == 0); }
+//// posix: constants that have been named ahead of their values
+//// 1100 3
+int printf(const char *, ...);
+const int k; int f(void) { return k; } const int k = 3; static int g = k;
+extern const int j; static const int *p = &j; int h(void) { return *p; } const int j = 4; int i(void) { return j; }
+int main(void) { int t = 0; for (int n = 0; n < 100; n++) t += f() + h() + i(); printf("%d %d\n", t, g); }

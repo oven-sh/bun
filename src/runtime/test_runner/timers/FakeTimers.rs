@@ -2,13 +2,13 @@ use core::cell::Cell;
 use std::collections::VecDeque;
 
 use crate::api::cron::CronJob;
-use crate::generated_bindgen::fake_timers as generated;
 use crate::jsc::virtual_machine::VirtualMachine;
 use crate::jsc_hooks::timer_all;
 use crate::timer::{
     Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, ImmediateObject, TimeoutObject,
     TimerHeap, call_catching, discard_js_timer,
 };
+use crate::generated_bindgen::fake_timers as generated;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
@@ -160,8 +160,7 @@ impl ApiSet {
             | 1 << Api::Hrtime as u16,
     );
     /// What Vitest fakes by default. "bun:test" leaves these real, because suites written for it wait for one with fake timers on.
-    const IMMEDIATES: ApiSet =
-        ApiSet(1 << Api::SetImmediate as u16 | 1 << Api::ClearImmediate as u16);
+    const IMMEDIATES: ApiSet = ApiSet(1 << Api::SetImmediate as u16 | 1 << Api::ClearImmediate as u16);
 
     fn contains(self, api: Api) -> bool {
         self.0 & (1 << api as u16) != 0
@@ -247,12 +246,7 @@ struct Options {
 
 impl Options {
     #[optimize(size)]
-    fn from_js(
-        global: &JSGlobalObject,
-        value: JSValue,
-        flavor: Flavor,
-        faked: ApiSet,
-    ) -> JsResult<Options> {
+    fn from_js(global: &JSGlobalObject, value: JSValue, flavor: Flavor, faked: ApiSet) -> JsResult<Options> {
         let mut options = Options {
             now: None,
             faked,
@@ -624,11 +618,8 @@ impl FakeTimers {
 
     /// Stale after the next `useFakeTimers()`: each call creates new fake functions.
     pub(crate) fn is_installed(&self, function: JSValue) -> bool {
-        self.replaced.with_taken(|replaced| {
-            replaced
-                .iter()
-                .any(|replaced| replaced.fake.get() == function)
-        })
+        self.replaced
+            .with_taken(|replaced| replaced.iter().any(|replaced| replaced.fake.get() == function))
     }
 
     /// `api` is an `Api as u8`.
@@ -666,8 +657,7 @@ impl FakeTimers {
             self.active.get()
                 && (self.firing.get() > 0
                     || bun_removable_features::removable_body_behind_value!(Test, {
-                        self.drives
-                            .with_taken(|drives| drives.iter().any(|drive| drive.during_tick))
+                        self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))
                     })),
         )
     }
@@ -692,8 +682,7 @@ impl FakeTimers {
             vm.overridden_performance_now.set(Some(self.now().ns()));
             // `Date.now() == date_now_offset + performance.now()`, so the offset is
             // the fake clock's `performance.timeOrigin`.
-            vm.overridden_time_origin
-                .set(Some(self.date_now_offset.get()));
+            vm.overridden_time_origin.set(Some(self.date_now_offset.get()));
         }
     }
 
@@ -764,11 +753,9 @@ impl FakeTimers {
                     tag if tag.is_js_timer() => {
                         discard_js_timer(timer);
                     }
-                    EventLoopTimerTag::CronJob => {
-                        bun_removable_features::removable_body_behind_value!(Cron, {
-                            (*CronJob::from_timer_ptr(timer)).stop_now()
-                        })
-                    }
+                    EventLoopTimerTag::CronJob => bun_removable_features::removable_body_behind_value!(Cron, {
+                        (*CronJob::from_timer_ptr(timer)).stop_now()
+                    }),
                     tag => debug_assert!(
                         false,
                         "{} timer in the fake heap has no release path",
@@ -883,13 +870,7 @@ impl FakeTimers {
                 continue;
             }
             let replaced_now = this.replaced.with_taken(|replaced| {
-                Some(
-                    replaced
-                        .iter()
-                        .find(|replaced| replaced.api == api)?
-                        .original
-                        .get(),
-                )
+                Some(replaced.iter().find(|replaced| replaced.api == api)?.original.get())
             });
             let original = match replaced_now {
                 Some(original) => original,
@@ -974,12 +955,8 @@ impl FakeTimers {
         // SAFETY: `timer` was just popped from our heap.
         unsafe {
             match tag {
-                EventLoopTimerTag::TimeoutObject => {
-                    TimeoutObject::fire(timer, vm, Some(&mut thrown))
-                }
-                EventLoopTimerTag::ImmediateObject => {
-                    ImmediateObject::fire(timer, vm, Some(&mut thrown))
-                }
+                EventLoopTimerTag::TimeoutObject => TimeoutObject::fire(timer, vm, Some(&mut thrown)),
+                EventLoopTimerTag::ImmediateObject => ImmediateObject::fire(timer, vm, Some(&mut thrown)),
                 // An abort listener or cron job that throws is reported as uncaught, same as in the real drain.
                 _ => {
                     if let Err(err) = crate::dispatch::fire_timer(timer, &at, vm) {
@@ -1137,8 +1114,7 @@ impl FakeTimers {
 
     /// `None` if `useRealTimers()` already settled the drive.
     fn with_drive<R>(&self, id: u32, f: impl FnOnce(&mut AsyncDrive) -> R) -> Option<R> {
-        self.drives
-            .with_taken(|drives| AsyncDrive::find(drives, id).map(f))
+        self.drives.with_taken(|drives| AsyncDrive::find(drives, id).map(f))
     }
 
     fn set_drive(&self, id: u32, to: Drive, during_tick: bool) {
@@ -1159,7 +1135,9 @@ impl FakeTimers {
             }
         });
         if kept.is_none() {
-            let _ = global.bun_vm().uncaught_exception(global, thrown, false);
+            let _ = global
+                .bun_vm()
+                .uncaught_exception(global, thrown, false);
         }
     }
 
@@ -1237,8 +1215,7 @@ impl FakeTimers {
                 }
                 this.set_drive(id, Drive::Next(steps, NextStep::SameInstant), true);
                 Self::run_ticks(global)?;
-                let Some(thrown) = Self::pop_and_fire(global, WhichTimer::FirstIfDue(this.now()))?
-                else {
+                let Some(thrown) = Self::pop_and_fire(global, WhichTimer::FirstIfDue(this.now()))? else {
                     let none_left = this.is_empty();
                     return Ok(this.with_drive(id, |drive| {
                         if steps == 1 || none_left || drive.thrown.has() {
@@ -1377,7 +1354,9 @@ impl FakeTimers {
             }
         };
         if !thrown.is_empty() {
-            let _ = global.bun_vm().uncaught_exception(global, thrown, false);
+            let _ = global
+                .bun_vm()
+                .uncaught_exception(global, thrown, false);
         }
         this.post_auto_step();
         Ok(())
@@ -1551,7 +1530,9 @@ fn use_fake_timers_with_default(
             let date_now = date_now_of_script(global)?;
             options.now.unwrap_or(date_now)
         }
-        Flavor::Jest => options.now.unwrap_or_else(JSMock__getCurrentUnixTimeMs),
+        Flavor::Jest => options
+            .now
+            .unwrap_or_else(JSMock__getCurrentUnixTimeMs),
     };
     error_if_reading_globals(global)?;
     let ended = FakeTimers::install(global, &options, date_now)?;
@@ -1598,11 +1579,7 @@ pub(crate) fn advance_timers_to_next_timer(
     let global = cx.global();
     error_unless_fake_timers(global)?;
     let steps = steps_argument(global, steps, "advanceTimersToNextTimer")?;
-    rethrow(
-        global,
-        this_value,
-        FakeTimers::run_to_next_timer(global, steps),
-    )
+    rethrow(global, this_value, FakeTimers::run_to_next_timer(global, steps))
 }
 
 #[optimize(size)]
@@ -1736,12 +1713,7 @@ fn advance_timers_to_next_timer_async(
 ) -> JsResult<JSValue> {
     error_unless_fake_timers(global)?;
     let steps = steps_argument(global, steps, "advanceTimersToNextTimerAsync")?;
-    Ok(drive_async(
-        global,
-        this_value,
-        flavor,
-        Drive::Next(steps, NextStep::First),
-    ))
+    Ok(drive_async(global, this_value, flavor, Drive::Next(steps, NextStep::First)))
 }
 
 fn run_all_timers_async(
@@ -1865,21 +1837,13 @@ pub(crate) fn get_real_system_time() -> f64 {
 }
 
 const FAKE_TIMERS_FNS: &[(&str, u32, JSHostFn)] = &[
-    (
-        "useRealTimers",
-        0,
-        generated::Bun__FakeTimers__useRealTimers,
-    ),
+    ("useRealTimers", 0, generated::Bun__FakeTimers__useRealTimers),
     (
         "advanceTimersToNextTimer",
         0,
         generated::Bun__FakeTimers__advanceTimersToNextTimer,
     ),
-    (
-        "advanceTimersByTime",
-        1,
-        generated::Bun__FakeTimers__advanceTimersByTime,
-    ),
+    ("advanceTimersByTime", 1, generated::Bun__FakeTimers__advanceTimersByTime),
     (
         "advanceTimersToNextFrame",
         0,
@@ -1892,37 +1856,13 @@ const FAKE_TIMERS_FNS: &[(&str, u32, JSHostFn)] = &[
     ),
     ("runAllTimers", 0, generated::Bun__FakeTimers__runAllTimers),
     ("runAllTicks", 0, generated::Bun__FakeTimers__runAllTicks),
-    (
-        "runAllImmediates",
-        0,
-        generated::Bun__FakeTimers__runAllImmediates,
-    ),
-    (
-        "setTimerTickMode",
-        1,
-        generated::Bun__FakeTimers__setTimerTickMode,
-    ),
-    (
-        "getTimerCount",
-        0,
-        generated::Bun__FakeTimers__getTimerCount,
-    ),
-    (
-        "clearAllTimers",
-        0,
-        generated::Bun__FakeTimers__clearAllTimers,
-    ),
+    ("runAllImmediates", 0, generated::Bun__FakeTimers__runAllImmediates),
+    ("setTimerTickMode", 1, generated::Bun__FakeTimers__setTimerTickMode),
+    ("getTimerCount", 0, generated::Bun__FakeTimers__getTimerCount),
+    ("clearAllTimers", 0, generated::Bun__FakeTimers__clearAllTimers),
     ("isFakeTimers", 0, generated::Bun__FakeTimers__isFakeTimers),
-    (
-        "getMockedSystemTime",
-        0,
-        generated::Bun__FakeTimers__getMockedSystemTime,
-    ),
-    (
-        "getRealSystemTime",
-        0,
-        generated::Bun__FakeTimers__getRealSystemTime,
-    ),
+    ("getMockedSystemTime", 0, generated::Bun__FakeTimers__getMockedSystemTime),
+    ("getRealSystemTime", 0, generated::Bun__FakeTimers__getRealSystemTime),
 ];
 
 const FLAVORED_FAKE_TIMERS_FNS: &[(&str, u32, JSHostFn, JSHostFn)] = &[
@@ -1959,13 +1899,7 @@ const FLAVORED_FAKE_TIMERS_FNS: &[(&str, u32, JSHostFn, JSHostFn)] = &[
 ];
 
 pub(crate) fn put_vitest_fns(global: &JSGlobalObject, vi: JSValue) {
-    let function = JSFunction::create(
-        global,
-        "useFakeTimers",
-        generated::Bun__FakeTimers__vitestUseFakeTimers,
-        0,
-        Default::default(),
-    );
+    let function = JSFunction::create(global, "useFakeTimers", generated::Bun__FakeTimers__vitestUseFakeTimers, 0, Default::default());
     vi.put(global, b"useFakeTimers", function);
 }
 

@@ -353,8 +353,8 @@ test.concurrent(
         const reader = new Thread(() => names.map((name, i) => (meet(i), lib[name])));
         for (let i = 0; i < names.length; i++) {
           meet(i);
-          // A little later each time.
-          for (let k = 0; k < i * 4; k++) Atomics.load(turn, 0);
+          // A little later each time, at two rates: the read takes much longer with assertions.
+          for (let k = 0; k < i * (i % 2 ? 4 : 32); k++) Atomics.load(turn, 0);
           lib.assign(i);
         }
         reader.join();

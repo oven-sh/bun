@@ -1,4 +1,5 @@
 //! The counterpart of main.go. On one core, a program is its own serial version.
+mod dag;
 mod graph;
 mod parse;
 mod tasks;
@@ -26,6 +27,7 @@ fn main() {
         "parse" => parse::run(size),
         "graph" => graph::run(size, false),
         "graph-flat" => graph::run(size, true),
+        "dag" => dag::run(size),
         "http" => tasks::http(),
         "blocked" => tasks::blocked(size),
         "trees" => tasks::trees(size),

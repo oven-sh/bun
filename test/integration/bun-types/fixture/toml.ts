@@ -16,3 +16,16 @@ expectType(TOML.stringify(Symbol())).is<undefined>();
 expectType(TOML.stringify({} as { abc: string } | undefined)).is<string | undefined>();
 expectType(TOML.stringify({} as unknown)).is<string | undefined>();
 expectType(TOML.stringify({} as any)).is<string | undefined>();
+
+try {
+  TOML.parse("[a]\nb = ");
+} catch (error) {
+  const position = (error as { position?: Bun.ParseErrorPosition }).position;
+  expectType(position).is<Bun.ParseErrorPosition | undefined>();
+  if (position) {
+    expectType(position.line).is<number>();
+    expectType(position.column).is<number>();
+    expectType(position.offset).is<number>();
+    expectType(position.lineText).is<string>();
+  }
+}

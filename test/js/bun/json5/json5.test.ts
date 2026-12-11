@@ -494,7 +494,8 @@ describe("error messages", () => {
       expect.unreachable();
     } catch (e: any) {
       expect(e).toBeInstanceOf(SyntaxError);
-      expect(e.message).toContain("Unexpected token");
+      expect(e.message).toBe("JSON5 Parse error: Unexpected token");
+      expect("position" in e).toBe(false);
     }
   });
 

@@ -1,6 +1,6 @@
 import { XML } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 
 // Hand-written coverage beyond the W3C conformance suite (xml-test-suite.test.ts):
@@ -297,6 +297,10 @@ describe("well-formedness", () => {
     expect(syntaxError(`<a b/>`).message).toBe("XML Parse error: Expected '=' after the attribute name but found '/>'");
     expect(syntaxError(`<a b="<"/>`).message).toBe("XML Parse error: '<' is not allowed in attribute values");
     expect(syntaxError(`<A></a>`).message).toBe("XML Parse error: Expected closing tag </A> but found </a>");
+    // An ASCII, a Latin-1 and a UTF-16 string.
+    for (const input of ["<a></b>", "<a>\xe9</b>", "<a>\u4e2d</b>"]) {
+      expect("position" in syntaxError(input)).toBe(false);
+    }
     // A stray token is named where it stands, not scanned for what it might have started.
     expect(syntaxError(`<r/>\n'junk`).message).toBe("XML Parse error: Unexpected ''' after the root element");
     expect(syntaxError(`'<r/>`).message).toBe("XML Parse error: Expected the root element but found '''");
@@ -1036,8 +1040,9 @@ describe("XML.stringify", () => {
 
   test("deep values are a catchable error", () => {
     // Must overflow on every build: release frames are far smaller than
-    // debug/ASAN ones, so use a depth no native stack survives.
-    const depth = 1_000_000;
+    // debug/ASAN ones, so use a depth no native stack survives. A debug build
+    // overflows below 5,000 and takes seconds to build the deeper values.
+    const depth = isDebug ? 100_000 : 1_000_000;
     let deep: any = "x";
     for (let i = 0; i < depth; i++) deep = { a: deep };
     expect(() => XML.stringify(deep)).toThrow(RangeError);

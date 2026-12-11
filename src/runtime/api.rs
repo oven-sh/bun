@@ -139,9 +139,9 @@ pub(crate) use crate::api::js_bundler::BuildArtifact;
 // ─── shared scaffold for Bun.{TOML,JSONC,JSON5,YAML,XML}.parse ───────────────
 //
 // All five repeat: Arena + ASTMemoryAllocator scope + Log + Source::init_path_string. They diverge on the parse-error
-// class and the Expr→JS tail, so this helper owns ONLY the scaffold and hands `(&arena, &mut log, &source)` to a
-// per-format closure that does the format-specific parse, error match (StackOverflow / OOM / SyntaxError vs
-// log.to_js), and tail conversion.
+// type and the Expr→JS tail, so this helper owns ONLY the scaffold and hands `(&arena, &mut log, &source)` to a
+// per-format closure that does the format-specific parse, error match (StackOverflow / OOM / the log message that
+// `throw_parse_syntax_error` throws), and tail conversion.
 fn with_text_format_source<R>(
     global: &bun_jsc::JSGlobalObject,
     bytes: &[u8],
@@ -184,6 +184,52 @@ fn with_text_format_source<R>(
     let source = bun_ast::Source::init_path_string(path, bytes);
 
     f(arena, &mut log, &source)
+}
+
+/// Whether the `SyntaxError` of a text-format parser has a `position`, the place of the error in the document:
+/// `{ line, column, offset, lineText }`, `Bun.ParseErrorPosition` in bun-types.
+#[derive(Clone, Copy)]
+enum ParsePosition {
+    Attach,
+    Withhold,
+}
+
+/// Throws the `SyntaxError` of a text-format parser for `msg`, the log message that names the error. Every
+/// `Bun.<format>.parse` builds this error here, so that a format decides by name whether the position is in it.
+#[cold]
+#[inline(never)]
+fn throw_parse_syntax_error(
+    global: &bun_jsc::JSGlobalObject,
+    format: &'static str,
+    msg: &bun_ast::Msg,
+    position: ParsePosition,
+) -> bun_jsc::JsError {
+    let error = global.create_syntax_error_instance(format_args!(
+        "{format} Parse error: {}",
+        bstr::BStr::new(&msg.data.text),
+    ));
+    // `Location` has line -1 for an error with no range, and column 0 for one at the byte after a carriage return.
+    // Neither is a place in the text.
+    if matches!(position, ParsePosition::Attach)
+        && let Some(location) = &msg.data.location
+        && location.line > 0
+        && location.column > 0
+    {
+        let line_text = match bun_jsc::bun_string_jsc::create_utf8_for_js(
+            global,
+            location.line_text.as_deref().unwrap_or(b""),
+        ) {
+            Ok(line_text) => line_text,
+            Err(err) => return err,
+        };
+        let object = bun_jsc::JSValue::create_empty_object(global, 4);
+        object.put(global, b"line", bun_jsc::JSValue::from(location.line));
+        object.put(global, b"column", bun_jsc::JSValue::from(location.column));
+        object.put(global, b"offset", bun_jsc::JSValue::from(location.offset));
+        object.put(global, b"lineText", line_text);
+        error.put(global, b"position", object);
+    }
+    global.throw_value(error)
 }
 
 // ─── shared Expr → JS conversion for the text-format parsers ─────────────────

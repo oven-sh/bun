@@ -1081,6 +1081,47 @@ declare module "bun" {
   ): string;
 
   /**
+   * Where in a document a parse error is: the `position` property of the
+   * `SyntaxError` that {@link TOML.parse} and {@link JSONC.parse} throw.
+   *
+   * The property is absent when the parser has no line and column for the
+   * error, so check it before use. It is separate from the error's own `line`
+   * and `column`, which do not describe the parsed document.
+   *
+   * The fields mean what the fields of the same name mean in
+   * `BuildMessage.position`, which an `import` of the same document as a file
+   * reports. One difference: a byte order mark at the start of the input
+   * counts here.
+   *
+   * @example
+   * ```ts
+   * try {
+   *   Bun.TOML.parse("[a]\nb = ");
+   * } catch (error) {
+   *   const position = (error as { position?: Bun.ParseErrorPosition }).position;
+   *   console.log(position?.line, position?.column); // 2 4
+   * }
+   * ```
+   */
+  interface ParseErrorPosition {
+    /** The line of the error. The first line is 1. */
+    line: number;
+    /** The column of the error in its line, in UTF-16 code units. The first column is 1. */
+    column: number;
+    /**
+     * The byte offset of the error in the UTF-8 form of the input. For a
+     * string that has non-ASCII characters before the error, this is not an
+     * index into the string.
+     */
+    offset: number;
+    /**
+     * The text of the line that has the error, or a part of it when the line
+     * is long. `column` is then not an index into it.
+     */
+    lineText: string;
+  }
+
+  /**
    * TOML related APIs
    */
   namespace TOML {
@@ -1099,7 +1140,8 @@ declare module "bun" {
      * @param input The TOML document to parse, as a string or UTF-8 bytes. A `Blob` that is backed by a file, such
      * as `Bun.file()`, throws: pass `await file.text()`.
      * @returns A JavaScript object
-     * @throws {SyntaxError} If the input is not valid TOML
+     * @throws {SyntaxError} If the input is not valid TOML. Its `position` property, when present, is a
+     * {@link ParseErrorPosition}: the line and column of the error in the document.
      */
     export function parse(
       input: string | NodeJS.TypedArray | DataView<ArrayBufferLike> | ArrayBufferLike | Blob,
@@ -1393,7 +1435,8 @@ declare module "bun" {
      *
      * @param input The JSONC string to parse
      * @returns A JavaScript value
-     * @throws {SyntaxError} If the input is not valid JSONC
+     * @throws {SyntaxError} If the input is not valid JSONC. Its `position` property, when present, is a
+     * {@link ParseErrorPosition}: the line and column of the error in the document.
      *
      * @example
      * ```js

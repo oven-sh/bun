@@ -181,6 +181,55 @@ test("Bun.JSONC.parse SyntaxError names the actual error, not a preceding warnin
   expect((thrown as Error).message).not.toContain("Duplicate key");
 });
 
+test("Bun.JSONC.parse SyntaxError has the position of the error in the document", () => {
+  function thrown(input: string) {
+    let err: unknown;
+    try {
+      Bun.JSONC.parse(input);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(SyntaxError);
+    const { message, position } = err as SyntaxError & { position?: Bun.ParseErrorPosition };
+    return { message, position };
+  }
+
+  expect(thrown('{"a": }')).toEqual({
+    message: "JSONC Parse error: Unexpected }",
+    position: { line: 1, column: 7, offset: 6, lineText: '{"a": }' },
+  });
+  expect(thrown('\n\n\n{"a": }')).toEqual({
+    message: "JSONC Parse error: Unexpected }",
+    position: { line: 4, column: 7, offset: 9, lineText: '{"a": }' },
+  });
+  // The position is that of the error, not of the duplicate-key warning before it.
+  expect(thrown('{\n"a":1,\n"a":2,\n"b": }')).toEqual({
+    message: "JSONC Parse error: Unexpected }",
+    position: { line: 4, column: 6, offset: 21, lineText: '"b": }' },
+  });
+  expect(thrown('{\n  "a": 1,\n  "b": "x\n}')).toEqual({
+    message: "JSONC Parse error: Unterminated string literal",
+    position: { line: 3, column: 8, offset: 19, lineText: '  "b": "x' },
+  });
+  // `column` counts UTF-16 code units and `offset` counts UTF-8 bytes.
+  expect(thrown('{"\u{1F600}": }')).toEqual({
+    message: "JSONC Parse error: Unexpected }",
+    position: { line: 1, column: 8, offset: 9, lineText: '{"\u{1F600}": }' },
+  });
+  expect(thrown('{"a": [1,\n')).toEqual({
+    message: "JSONC Parse error: Unexpected end of file",
+    position: { line: 1, column: 10, offset: 10, lineText: '{"a": [1,' },
+  });
+  // The parser's location right after a carriage return is column 0, which is no place in the text.
+  expect(thrown('{"a": [1,\r\n')).toEqual({
+    message: "JSONC Parse error: Unexpected end of file",
+    position: undefined,
+  });
+  expect(thrown('{"a":\r}')).toEqual({ message: "JSONC Parse error: Unexpected }", position: undefined });
+  // No document, so no place in it.
+  expect(thrown("")).toEqual({ message: "JSONC Parse error: Unexpected end of input", position: undefined });
+});
+
 test("Bun.JSONC.parse rounds hexadecimal, octal and binary numbers to the nearest double", () => {
   const wrong: object[] = [];
   const cases = integersThatNeedRounding();

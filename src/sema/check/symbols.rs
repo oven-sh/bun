@@ -242,6 +242,42 @@ impl IterationUse {
     }
 }
 
+/// The global types whose type arguments are the iteration types of an iterable (`getIterationTypesOfIterableFast`).
+fn global_iterables(is_async: bool) -> [Atom; 4] {
+    match is_async {
+        true => [
+            known::AsyncIterable,
+            known::AsyncIteratorObject,
+            known::AsyncIterableIterator,
+            known::AsyncGenerator,
+        ],
+        false => [
+            known::Iterable,
+            known::IteratorObject,
+            known::IterableIterator,
+            known::Generator,
+        ],
+    }
+}
+
+/// The global types whose type arguments are the iteration types of an iterator (`getIterationTypesOfIteratorFast`).
+fn global_iterators(is_async: bool) -> [Atom; 4] {
+    match is_async {
+        true => [
+            known::AsyncIterator,
+            known::AsyncIteratorObject,
+            known::AsyncIterableIterator,
+            known::AsyncGenerator,
+        ],
+        false => [
+            known::Iterator,
+            known::IteratorObject,
+            known::IterableIterator,
+            known::Generator,
+        ],
+    }
+}
+
 /// The message of `reportTypeNotIterableError`.
 fn type_not_iterable_code(allows_async: bool) -> u32 {
     if allows_async { 2504 } else { 2488 }
@@ -4210,16 +4246,18 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // "This call also checks that the parentType is in fact an iterable or array". FOR SPEED:
         // an array or a tuple is, as the default library declares them, so the call is skipped.
-        if let Some((pattern, AccessNode::BindingName(file, _), _)) = nodes
-            && !(self.is_array_or_tuple(ty) && self.is_iterable_by_default_library(ty))
-        {
-            let pattern = (
-                file,
-                self.hir(file)[pattern].pos,
-                self.end_of_pat(file, pattern),
-            );
-            let usage = IterationUse::Destructuring;
-            self.iterated_type_or_element_type(usage, ty, TypeId::UNDEFINED, Some(pattern));
+        if let Some((pattern, AccessNode::BindingName(file, _), _)) = nodes {
+            if self.is_array_or_tuple(ty) && self.is_iterable_by_default_library(ty) {
+                self.note_iteration_asked(ty);
+            } else {
+                let pattern = (
+                    file,
+                    self.hir(file)[pattern].pos,
+                    self.end_of_pat(file, pattern),
+                );
+                let usage = IterationUse::Destructuring;
+                self.iterated_type_or_element_type(usage, ty, TypeId::UNDEFINED, Some(pattern));
+            }
         }
         // `getReducedType`: an intersection that reduces to `never` is `never`, and drops out of a
         // union.
@@ -6799,6 +6837,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(ty) {
             return Iter3::any(ty);
         }
+        self.note_iteration_asked(ty);
         let key = (ty, usage.cache_flags());
         let cached = self.iteration_types_cache.get(&key).copied();
         // Some callers compute a type without an error node where tsgo passes one, and report
@@ -6822,6 +6861,77 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         types
+    }
+
+    /// Notes that the check of the visited file asks for the iteration types of `ty`, as a `for..of` or an array pattern
+    /// does. `getIterationTypesOfIterableSlow` then asks for the type of its `[Symbol.iterator]`, which
+    /// `yield_type_by_default_library` doesn't read and `iteration_types_cache` spares the next visit. See
+    /// `is_asked_by_iteration`.
+    #[inline]
+    fn note_iteration_asked(&mut self, ty: TypeId) {
+        for &part in self.parts(ty) {
+            if self.is_object_type(part) {
+                let asked_before = self.member_types_asked.len() + self.iterations_asked.len();
+                (self.iterations_asked.entry(part)).or_insert(asked_before as u32);
+            }
+        }
+    }
+
+    /// True if `getIterationTypesOfIterableSlow` and `getIterationTypesOfIteratorSlow` ask for `method` on the way to
+    /// the iteration types of `ty`: it's the type of the `[Symbol.iterator]` of `ty`, or of the `next`, `return` or
+    /// `throw` of the iterator that it returns, unless the type arguments of that one are the iteration types.
+    pub(super) fn is_asked_by_iteration(&mut self, method: TypeId, ty: TypeId) -> bool {
+        for is_async in [true, false] {
+            let names = global_iterables(is_async);
+            if self.iteration_type_arguments(ty, names, is_async).is_some() {
+                continue;
+            }
+            let name = match is_async {
+                true => known::sym_async_iterator,
+                false => known::sym_iterator,
+            };
+            let Some((iterate, false)) = self.declared_property(ty, name) else {
+                continue;
+            };
+            if iterate == method {
+                return true;
+            }
+            // The iterator of an array is one of the library's.
+            if self.is_iterable_by_default_library(ty) {
+                continue;
+            }
+            let mut iterators = Vec::new();
+            for sig in self.signatures(iterate, false) {
+                let params = self.sig_params_with_first(sig, 0);
+                if self.min_argument_count_for(Some(sig), &params) == 0 {
+                    iterators.push(self.sig_return(sig));
+                }
+            }
+            if !iterators.is_empty() {
+                let iterator = self.intersection(&iterators);
+                if self.is_asked_of_iterator(method, iterator, is_async) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The part of `is_asked_by_iteration` for the iterator.
+    fn is_asked_of_iterator(&mut self, method: TypeId, iterator: TypeId, is_async: bool) -> bool {
+        let names = global_iterators(is_async);
+        if self.is_any(iterator)
+            || (self.iteration_type_arguments(iterator, names, is_async)).is_some()
+        {
+            return false;
+        }
+        let returns = self.atoms().intern(b"return");
+        let names = [known::next, returns, self.atoms().intern(b"throw")];
+        names.into_iter().any(|name| {
+            // An optional method is in a union with `undefined`.
+            matches!(self.declared_property(iterator, name), Some((found, is_optional))
+                if !(name == known::next && is_optional) && self.parts(found).contains(&method))
+        })
     }
 
     /// Settles the diagnostics of the requests `reported_iteration_requests[from..]`. They're
@@ -6874,12 +6984,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut diags = Vec::new();
         if asynchronous {
-            let names = [
-                known::AsyncIterable,
-                known::AsyncIteratorObject,
-                known::AsyncIterableIterator,
-                known::AsyncGenerator,
-            ];
+            let names = global_iterables(true);
             let types = self.iteration_types_of_global_reference(ty, names, true);
             if types.has_types() {
                 return if for_of {
@@ -6895,12 +7000,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if sync {
-            let names = [
-                known::Iterable,
-                known::IteratorObject,
-                known::IterableIterator,
-                known::Generator,
-            ];
+            let names = global_iterables(false);
             let mut types = self.iteration_types_of_global_reference(ty, names, false);
             if !types.has_types() {
                 types = self.iterable_types_slow(ty, false, error_node, &mut diags);
@@ -7086,12 +7186,26 @@ impl<'p, 's> Checker<'p, 's> {
         names: [Atom; 4],
         is_async: bool,
     ) -> Iter3 {
+        match self.iteration_type_arguments(ty, names, is_async) {
+            Some([y, r, n]) => self.resolved_iteration_types(y, r, n, is_async),
+            None => Iter3::default(),
+        }
+    }
+
+    /// The yield, return and next types that `iteration_types_of_global_reference` reads from the type arguments of
+    /// `ty`.
+    fn iteration_type_arguments(
+        &mut self,
+        ty: TypeId,
+        names: [Atom; 4],
+        is_async: bool,
+    ) -> Option<[TypeId; 3]> {
         if !matches!(self.data(ty), TypeData::Ref { .. }) {
-            return Iter3::default();
+            return None;
         }
         for name in names {
             if let Some(&[y, r, n]) = self.is_global_ref(ty, name, 3) {
-                return self.resolved_iteration_types(y, r, n, is_async);
+                return Some([y, r, n]);
             }
         }
         const BUILTIN: [&[u8]; 4] = [
@@ -7106,11 +7220,10 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(name) = self.atoms().lookup(name)
                 && let Some(&[y]) = self.is_global_ref(ty, name, 1)
             {
-                let r = self.builtin_iterator_return();
-                return self.resolved_iteration_types(y, r, TypeId::UNKNOWN, is_async);
+                return Some([y, self.builtin_iterator_return(), TypeId::UNKNOWN]);
             }
         }
-        Iter3::default()
+        None
     }
 
     /// `getResolvedIterationTypes`: an async iterator awaits its yield type and its return type. A
@@ -7239,21 +7352,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(ty) {
             return Iter3::any(ty);
         }
-        let names = if is_async {
-            [
-                known::AsyncIterator,
-                known::AsyncIteratorObject,
-                known::AsyncIterableIterator,
-                known::AsyncGenerator,
-            ]
-        } else {
-            [
-                known::Iterator,
-                known::IteratorObject,
-                known::IterableIterator,
-                known::Generator,
-            ]
-        };
+        let names = global_iterators(is_async);
         let types = self.iteration_types_of_global_reference(ty, names, is_async);
         if types.has_types() {
             return types;

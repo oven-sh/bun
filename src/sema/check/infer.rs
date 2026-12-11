@@ -125,6 +125,8 @@ pub(super) struct Inference {
     pub(super) level: usize,
     /// It's only the `InferenceState` of the context at `level`, which has the candidates. See `with_candidates`.
     is_state_only: bool,
+    /// It infers the type arguments of a call (`inferTypeArguments`). See `note_member_type_asked`.
+    pub(super) is_of_call: bool,
 }
 
 impl Inference {
@@ -156,6 +158,7 @@ impl Inference {
             intra_expression_inference_sites: Vec::new(),
             level: 0,
             is_state_only: false,
+            is_of_call: false,
         };
         // Built in place, because a list of two candidates is 232 bytes.
         (inference.candidates).extend(params.iter().map(|_| Candidate {
@@ -196,6 +199,7 @@ impl Inference {
             intra_expression_inference_sites,
             level,
             is_state_only,
+            is_of_call,
         } = self;
         params.clear();
         candidates.clear();
@@ -208,7 +212,7 @@ impl Inference {
         (*sig, *propagated, *return_context, *outer_return_context) = (None, None, None, None);
         (*contra, *bivariant) = (false, false);
         (*any_default, *no_default, *skipped_generic_function) = (false, false, false);
-        (*no_constraint_checks, *is_state_only) = (false, false);
+        (*no_constraint_checks, *is_state_only, *is_of_call) = (false, false, false);
         *level = 0;
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
         *expanding = 0;
@@ -808,11 +812,18 @@ impl<'p, 's> Checker<'p, 's> {
         let push = 2 * n.source_stack.len() as u32;
         n.source_stack.push((source, push + 1));
         n.target_stack.push((target, push));
+        let by_request = n.is_of_call;
+        // The target first, as with the push numbers.
+        if by_request {
+            self.note_member_type_asked(target);
+            self.note_member_type_asked(source);
+        }
         if push != 0 {
-            if self.is_deeply_nested_type(source, [&n.source_stack, &n.target_stack], true, 2) {
+            let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
+            if self.is_deeply_nested_type(source, stacks, true, 2, by_request) {
                 n.expanding |= 1;
             }
-            if self.is_deeply_nested_type(target, [&n.source_stack, &n.target_stack], false, 2) {
+            if self.is_deeply_nested_type(target, stacks, false, 2, by_request) {
                 cold_path();
                 n.expanding |= 2;
             }
@@ -2604,10 +2615,10 @@ impl<'p, 's> Checker<'p, 's> {
             std::mem::take(&mut self.reverse_mapped_source_stack),
             std::mem::take(&mut self.reverse_mapped_target_stack),
         );
-        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2) {
+        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2, false) {
             self.reverse_expanding |= 1;
         }
-        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2) {
+        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2, false) {
             self.reverse_expanding |= 2;
         }
         (

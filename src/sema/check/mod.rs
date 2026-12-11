@@ -1424,6 +1424,9 @@ impl<'s> Program<'s> {
             widening_contexts: Vec::new(),
             widened_types: spare.widened_types,
             iteration_types_cache: Default::default(),
+            member_types_asked: Default::default(),
+            iterations_asked: Default::default(),
+            has_ordered_member_types: false,
             reported_iteration_requests: Vec::new(),
             iife_resolving: Vec::new(),
             any_signature_reads: 0,
@@ -2751,6 +2754,13 @@ pub struct Checker<'p, 's> {
     /// `iterationTypesCache`, keyed by the type and `IterationUse::cache_flags`. The flag is true
     /// if tsgo has the entry too (`iterable_types`).
     iteration_types_cache: FxHashMap<(TypeId, u8), (symbols::Iter3, bool)>,
+    /// The instantiated function types that the visit of a file has asked for, each with the number of requests that
+    /// this map and `iterations_asked` had noted before. See `note_member_type_asked`.
+    member_types_asked: FxHashMap<TypeId, u32>,
+    /// The same for the types whose iteration types the visit has asked for. See `note_iteration_asked`.
+    iterations_asked: FxHashMap<TypeId, u32>,
+    /// `is_asked_no_earlier` has answered from the two during the visit.
+    has_ordered_member_types: bool,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,

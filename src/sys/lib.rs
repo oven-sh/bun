@@ -6131,6 +6131,11 @@ pub fn get_fcntl_flags(_fd: Fd) -> Maybe<FcntlInt> {
 pub fn set_nonblocking(fd: Fd) -> Maybe<()> {
     update_nonblocking(fd, true)
 }
+/// [`set_nonblocking`] in one call, for a socket that was just made and so has no other status flag.
+#[cfg(unix)]
+pub fn set_new_socket_nonblocking(fd: Fd) -> Maybe<()> {
+    fcntl(fd, Fcntl::SetFl, O::NONBLOCK as isize).map(drop)
+}
 /// GETFL → toggle O_NONBLOCK → SETFL (only if changed).
 pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
     #[cfg(unix)]

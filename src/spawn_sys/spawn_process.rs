@@ -822,7 +822,7 @@ pub fn spawn_process_posix(
                 set_spawned_stdio(&mut spawned, i, fds[0]);
 
                 if !options.sync {
-                    if let Err(e) = bun_sys::set_nonblocking(fds[0]) {
+                    if let Err(e) = bun_sys::set_new_socket_nonblocking(fds[0]) {
                         return Ok(Err(e));
                     }
                 }
@@ -902,7 +902,7 @@ pub fn spawn_process_posix(
                 extra_fds.push(ExtraPipe::OwnedFd(File::from_fd(fds[0])));
 
                 if !options.sync {
-                    if let Err(e) = bun_sys::set_nonblocking(fds[0]) {
+                    if let Err(e) = bun_sys::set_new_socket_nonblocking(fds[0]) {
                         return Ok(Err(e));
                     }
                 }

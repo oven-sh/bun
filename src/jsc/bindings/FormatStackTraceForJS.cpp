@@ -199,7 +199,7 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
 }
 
 // What a program has set `Error.prepareStackTrace` to. It may have deleted or redefined the accessor.
-static JSValue customPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject)
+JSValue customPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
     auto* errorConstructor = globalObject->m_errorStructure.constructor(globalObject);
     JSValue property = errorConstructor->getDirect(vm, WebCore::builtinNames(vm).prepareStackTracePublicName());

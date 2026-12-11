@@ -3217,6 +3217,8 @@ require("internal/shared").loaded.inspect = inspect;
 
 export default {
   inspect,
+  // While these are as they began, NodeCommandLine.cpp formats plain data by itself.
+  inspectDefaultOptions,
   format,
   formatWithOptions,
   getProxyDetails,

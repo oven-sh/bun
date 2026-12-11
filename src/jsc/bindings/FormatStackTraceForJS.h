@@ -71,6 +71,8 @@ WTF::String formatStackTrace(
     JSC::JSObject* errorInstance,
     BunPositionSpace space);
 
+JSC::JSValue customPrepareStackTrace(JSC::VM&, Zig::GlobalObject*);
+
 // JSC Host Functions - Error constructor methods
 JSC_DECLARE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace);
 bool throwIfStackCannotBeDefined(JSC::JSGlobalObject*, JSC::ThrowScope&, JSC::JSObject*);

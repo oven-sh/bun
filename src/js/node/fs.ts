@@ -164,6 +164,26 @@ interface WriteSyncErrorContext {
   code?: string;
 }
 
+// What deprecate() answers, without loading it for every program that loads node:fs.
+function deprecateStats(NativeStats: any) {
+  let warn: (() => void) | undefined;
+  function deprecated(this: unknown, ...args: unknown[]) {
+    if (!process.noDeprecation) {
+      warn ??= require("internal/util/deprecate").getDeprecationWarningEmitter(
+        "DEP0180",
+        "fs.Stats constructor is deprecated.",
+        deprecated,
+      );
+      warn();
+    }
+    return new.target ? Reflect.construct(NativeStats, args, new.target) : NativeStats.$apply(this, args);
+  }
+  Object.setPrototypeOf(deprecated, NativeStats);
+  Object.defineProperty(deprecated, "prototype", { __proto__: null, value: NativeStats.prototype, writable: true });
+  const { value } = Object.getOwnPropertyDescriptor(NativeStats, "length")!;
+  return Object.defineProperty(deprecated, "length", { __proto__: null, value }) as unknown as typeof fs.Stats;
+}
+
 var access = function access(path, mode, callback?) {
     if ($isCallable(mode)) {
       callback = mode;
@@ -766,7 +786,7 @@ var access = function access(path, mode, callback?) {
   },
   readvSync = fs.readvSync.bind(fs),
   Dirent = fs.Dirent,
-  Stats = require("internal/util/deprecate").deprecate(fs.Stats, "fs.Stats constructor is deprecated.", "DEP0180"),
+  Stats = deprecateStats(fs.Stats),
   watch = function watch(path, options, listener) {
     return require("internal/fs/watch").watch(path, options, listener);
   },

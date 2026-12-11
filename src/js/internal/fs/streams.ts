@@ -872,11 +872,14 @@ function thenIfPromise<T>(maybePromise: Promise<T> | T, cb: any) {
   }
 }
 
-function writableFromFileSink(fileSink: any) {
+function writableFromFileSink(fileSink: any, prototype: object) {
   $assert(typeof fileSink === "object", "fileSink is not an object");
   $assert(typeof fileSink.write === "function", "fileSink.write is not a function");
   $assert(typeof fileSink.end === "function", "fileSink.end is not a function");
-  const w = new WriteStream("", { $fastPath: true });
+  let w = Object.create(prototype);
+  const made: any = WriteStream.$call(w, "", { $fastPath: true });
+  // It makes another object if the program has changed what `instanceof WriteStream` says.
+  if (made !== w) w = Object.setPrototypeOf(made, prototype);
   $assert(w[kWriteStreamFastPath] === true, "fast path not enabled");
   w[kWriteStreamFastPath] = fileSink;
   w.path = undefined;

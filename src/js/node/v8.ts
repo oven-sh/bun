@@ -12,7 +12,6 @@ const {
   validateString,
 } = require("internal/validators");
 const { isDataView, isAnyArrayBuffer } = require("node:util/types");
-const jsc: typeof import("bun:jsc") = require("bun:jsc");
 interface GCEvent {
   isFullCollection: boolean;
   cost: number;
@@ -97,7 +96,7 @@ const {
   Deserializer,
   Serializer,
   deserialize: deserializeV8,
-  serialize,
+  serialize: serializeV8,
 } = require("internal/v8/serdes");
 
 // JSC manages one undivided heap, so a record carries a single space instead
@@ -225,7 +224,7 @@ function totalmem() {
 
 function getHeapStatistics() {
   const sizes = getHeapSizes();
-  const memory = jsc.memoryUsage();
+  const memory = require("bun:jsc").memoryUsage();
   const used = sizes.old + sizes.young;
 
   // These numbers need to be plausible, even if incorrect
@@ -329,6 +328,11 @@ function getCppHeapStatistics(type = "detailed") {
     detail_level: type,
   };
 }
+// Not the native function itself: among the operands of hideFromStack() it would have all of them compiled by `--aot`.
+function serialize(value) {
+  return serializeV8(value);
+}
+
 // Earlier versions of serialize() wrote the format of bun:jsc, which never starts with 0xFF, and
 // MAGIC + version + that format of [value, buffers] where there were Buffers.
 const kBufferEnvelopeMagic = [0xff, 0x42, 0x55, 0x4e, 0x01]; // 0xFF "BUN" v1
@@ -365,11 +369,13 @@ function deserialize(value) {
     return deserializeV8(value);
   }
   if (hasBufferEnvelopeMagic(view)) {
-    const envelope = jsc.deserialize(Uint8ArrayPrototypeSubarray.$call(view, kBufferEnvelopeMagic.length));
+    const envelope = require("bun:jsc").deserialize(
+      Uint8ArrayPrototypeSubarray.$call(view, kBufferEnvelopeMagic.length),
+    );
     return require("internal/serialization_buffers").restoreBuffers(envelope);
   }
   if (view[0] === 0xff) return deserializeV8(view);
-  return jsc.deserialize(value as ArrayBuffer);
+  return require("bun:jsc").deserialize(value as ArrayBuffer);
 }
 function takeCoverage() {
   require("internal/shared").v8Coverage.take?.();

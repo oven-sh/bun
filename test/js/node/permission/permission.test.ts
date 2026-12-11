@@ -739,3 +739,23 @@ test("the grants of a child name the directories of its parent, whatever its cwd
   ]);
   expect({ stdout, exitCode }).toEqual({ stdout: "true\nfalse", exitCode: 0 });
 });
+
+test.each([
+  ["dir", "true"],
+  ["secret.txt", "false"],
+])("the REPL asks for the history file that a URL names, with a grant for %s", async (grant, isWritten) => {
+  using dir = tempDir("permission-history", files);
+  const script = `
+    const { PassThrough } = require("node:stream");
+    const repl = require("node:repl").start({ input: new PassThrough(), output: new PassThrough() });
+    repl.setupHistory({
+      filePath: require("node:url").pathToFileURL("dir/history"),
+      onHistoryFileLoaded() {
+        console.log(require("node:fs").existsSync("dir/history"));
+        repl.close();
+      },
+    });`;
+  const args = ["--permission", "--allow-fs-read=*", `--allow-fs-write=${grant}`, "-e", script];
+  const { stdout, exitCode } = await run(String(dir), args);
+  expect({ stdout, exitCode }).toEqual({ stdout: isWritten, exitCode: 0 });
+});

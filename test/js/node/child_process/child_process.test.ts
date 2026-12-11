@@ -760,6 +760,20 @@ describe("spawn()", () => {
     expect(result.trim()).toBe("hello");
   });
 
+  it.concurrent.each([
+    `Object.defineProperty(WriteStream, Symbol.hasInstance, { value: o => Object.getPrototypeOf(o) === WriteStream.prototype })`,
+    `WriteStream.prototype = Object.create(WriteStream.prototype)`,
+  ])("stdin works after %s", async change => {
+    const script = `
+      const { spawn } = require("child_process");
+      const { WriteStream } = require("fs");
+      spawn(process.execPath, ["--version"]).stdin.end();
+      ${change};
+      const { stdin } = spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], { stdio: ["pipe", "inherit", "inherit"] });
+      stdin.end(typeof stdin.unref);`;
+    expect(await bunRun(["-e", script])).toSpawn("function");
+  });
+
   // The child does not read stdin until the parent tells it to over IPC, so
   // every write past the pipe buffer sits in the parent's sink when end() runs.
   it("stdin.end(cb) and 'finish' wait for the backlog to drain", async () => {

@@ -45,7 +45,7 @@ impl ZStr {
     /// Borrows `buf` up to its first NUL. `None` if it has none.
     #[inline]
     pub fn from_slice_until_nul(buf: &[u8]) -> Option<&ZStr> {
-        let len = crate::strings::index_of_char_usize(buf, 0)?;
+        let len = crate::strings::index_of_nul(buf)?;
         // SAFETY: the search found a NUL at `buf[len]`, and `buf` is borrowed as long as the result.
         Some(unsafe { Self::from_raw(buf.as_ptr(), len) })
     }

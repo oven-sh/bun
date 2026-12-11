@@ -542,7 +542,8 @@ const loaded = { __proto__: null } as unknown as {
   inspect: (value: unknown, options?: object) => string;
   Script?: { prototype: object };
   onScript?: (Script: { prototype: object }) => void;
-  textsOfHooks?: Map<string, string>;
+  /** As it was when node:util loaded. */
+  NODE_DEBUG?: string;
 };
 
 /** A thread has one CPU profiler. */

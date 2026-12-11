@@ -8,6 +8,7 @@
 #include "ErrorCode.h"
 #include "ErrorStackFrame.h"
 #include "ErrorStackTrace.h"
+#include "FormatStackTraceForJS.h"
 #include "InternalModuleRegistry.h"
 #include "ModuleHooks.h"
 #include "NodeVM.h"
@@ -133,45 +134,251 @@ static JSObject* methodsOfConsole(Zig::GlobalObject* globalObject, JSObject* con
     return asObject(methods);
 }
 
-// What util.format() answers, or null if it takes util.format() to know.
-static JSString* tryFormatPrimitives(Zig::GlobalObject* globalObject, CallFrame* callFrame, int fd)
+static bool mayHaveProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName name)
+{
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &globalObject->vm());
+    bool isFound = object->getPropertySlot(globalObject, name, slot);
+    scope.assertNoExceptionExceptTermination();
+    return isFound || slot.isTaintedByOpaqueObject();
+}
+
+// util.inspect() of plain data, with its default options and no colors, without loading it. No script runs and nothing is thrown. A null string says that it takes util.inspect() to know.
+class PlainDataInspector {
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    explicit PlainDataInspector(Zig::GlobalObject* globalObject)
+        : m_globalObject(globalObject)
+        , m_vm(globalObject->vm())
+    {
+    }
+
+    bool hasDefaultOptions()
+    {
+        JSValue module = m_globalObject->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalUtilInspect).get();
+        if (!module.isObject())
+            return true;
+        // In the order of inspectDefaultOptions, which is sealed.
+        const std::array defaults { jsBoolean(false), jsNumber(depth), jsBoolean(false), jsBoolean(true), jsBoolean(false), jsNumber(100), jsNumber(maxStringLength), jsNumber(breakLength), jsNumber(3), jsBoolean(false), jsBoolean(false), jsBoolean(false) };
+        JSValue exported = asObject(module)->getDirect(m_vm, Identifier::fromString(m_vm, "inspectDefaultOptions"_s));
+        JSObject* options = exported ? exported.getObject() : nullptr;
+        if (!options)
+            return false;
+        size_t same = 0;
+        options->structure()->forEachProperty(m_vm, [&](const PropertyTableEntry& entry) {
+            return same < defaults.size() && options->getDirect(entry.offset()) == defaults[same] && ++same;
+        });
+        return same == defaults.size();
+    }
+
+    __attribute__((minsize)) NEVER_INLINE String inspect(JSValue value, unsigned level = 0)
+    {
+        if (value.isNumber())
+            return isNegativeZero(value.asNumber()) ? "-0"_s : String::number(value.asNumber());
+        if (value.isBoolean())
+            return value.isTrue() ? "true"_s : "false"_s;
+        if (!value.isCell())
+            return value.isNull() ? "null"_s : "undefined"_s;
+        if (value.isString())
+            return quote(asString(value)->tryGetValue());
+        // A cycle ends here too.
+        if (!value.isObject() || level > depth)
+            return {};
+        JSObject* object = asObject(value);
+        auto type = object->type();
+        bool isArray = type == ArrayType && m_globalObject->isOriginalArrayStructure(object->structure()) && m_globalObject->isArrayPrototypeIteratorProtocolFastAndNonObservable();
+        bool isPlain = type == FinalObjectType && object->getPrototypeDirect() == m_globalObject->objectPrototype();
+        if (!isArray && !isPlain && (type != ErrorInstanceType || level))
+            return {};
+        if (mayHaveProperty(m_globalObject, object, m_vm.propertyNames->toStringTagSymbol) || mayHaveProperty(m_globalObject, object, WebCore::builtinNames(m_vm).inspectCustomPublicName()))
+            return {};
+
+        String base;
+        if (type == ErrorInstanceType && (base = stackOf(uncheckedDowncast<ErrorInstance>(object))).isNull())
+            return {};
+        Vector<String, 8> entries;
+        if (!(isArray ? collectElements(asArray(object), level, entries) : collectProperties(object, level, entries)))
+            return {};
+        if (entries.isEmpty())
+            return isArray ? "[]"_s : isPlain ? "{}"_s
+                                              : base;
+
+        size_t length = 2 * entries.size() + 2 * level + 11;
+        for (auto& entry : entries)
+            length += entry.length();
+        // util.inspect() stops going deeper when its text gets huge.
+        if ((m_length += length) > 1 << 24)
+            return {};
+        bool isOneLine = length <= breakLength && base.isNull();
+        auto space = isOneLine ? StringView(" "_s) : StringView("\n    "_s).left(2 * level + 1);
+        StringBuilder text { WTF::OverflowPolicy::RecordOverflow };
+        text.append(base, base.isNull() ? ""_s : " "_s, isArray ? '[' : '{');
+        for (auto& entry : entries)
+            text.append(&entry == entries.begin() ? ""_s : ","_s, space, isOneLine ? ""_s : "  "_s, entry);
+        text.append(space, isArray ? ']' : '}');
+        return text.hasOverflowed() ? String() : text.toString();
+    }
+
+private:
+    static constexpr unsigned depth = 2;
+    static constexpr unsigned breakLength = 80;
+    static constexpr unsigned maxStringLength = 10000;
+
+    static String quote(const String& text)
+    {
+        auto isEscaped = [](char16_t c) { return c < ' ' || c == '\'' || c == '\\' || (c >= 0x7f && c <= 0x9f) || U16_IS_SURROGATE(c); };
+        return text.isNull() || text.length() > maxStringLength || text.contains(isEscaped) ? String() : makeString('\'', text, '\'');
+    }
+
+    bool collectElements(JSArray* array, unsigned level, Vector<String, 8>& entries)
+    {
+        // More are laid out in columns.
+        if (array->length() > 6)
+            return false;
+        for (unsigned i = 0; i < array->length(); i++) {
+            JSValue element = array->tryGetIndexQuickly(i);
+            entries.append(element ? inspect(element, level + 1) : String());
+            if (entries.last().isNull())
+                return false;
+        }
+        return true;
+    }
+
+    bool collectProperties(JSObject* object, unsigned level, Vector<String, 8>& entries)
+    {
+        bool isKnown = !hasIndexedProperties(object->indexingType());
+        object->structure()->forEachProperty(m_vm, [&](const PropertyTableEntry& entry) {
+            PropertyName name(entry.key());
+            if (name.isPrivateName())
+                return true;
+            bool isOfError = object->type() == ErrorInstanceType;
+            if (entry.attributes() & PropertyAttribute::DontEnum)
+                return isKnown &= isOfError && name != m_vm.propertyNames->constructor;
+            if (name.isSymbol() || entry.attributes() & PropertyAttribute::AccessorOrCustomAccessorOrValue || name == m_vm.propertyNames->underscoreProto || (isOfError && (name == m_vm.propertyNames->stack || name == m_vm.propertyNames->message)))
+                return isKnown = false;
+            String key(entry.key());
+            if (key.isEmpty() || isASCIIDigit(key[0]) || key.contains([](char16_t c) { return !isASCIIAlphanumeric(c) && c != '_'; }))
+                key = quote(key);
+            String value = inspect(object->getDirect(entry.offset()), level + 1);
+            entries.append(key.isNull() || value.isNull() ? String() : tryMakeString(key, ": "_s, value));
+            return isKnown &= !entries.last().isNull();
+        });
+        return isKnown;
+    }
+
+    // Reading it makes it.
+    bool makeStack(ErrorInstance* error)
+    {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(m_vm);
+        bool hasStack = error->hasOwnProperty(m_globalObject, m_vm.propertyNames->stack);
+        if (!scope.exception()) [[likely]]
+            return hasStack;
+        (void)scope.tryClearException();
+        return false;
+    }
+
+    // Of an error of a built-in class, where formatError() would change nothing in it.
+    String stackOf(ErrorInstance* error)
+    {
+        auto& names = *m_vm.propertyNames;
+        JSObject* prototype = m_globalObject->errorStructure(error->errorType())->storedPrototypeObject();
+        if (error->getPrototypeDirect() != prototype)
+            return {};
+        auto textOf = [](JSValue value) { return value && value.isString() ? String(asString(value)->tryGetValue()) : String(); };
+        String name = textOf(prototype->getDirect(m_vm, names.name));
+        JSValue constructor = prototype->getDirect(m_vm, names.constructor);
+        if (name != errorTypeName(error->errorType()) || !constructor || !constructor.inherits<InternalFunction>() || textOf(asObject(constructor)->getDirect(m_vm, names.name)) != name || error->getDirect(m_vm, names.name))
+            return {};
+        for (auto* other : { &names.cause, &names.errors, &names.error, &names.suppressed }) {
+            if (mayHaveProperty(m_globalObject, error, *other))
+                return {};
+        }
+        String message = textOf(error->getDirect(m_vm, names.message));
+        // Making the stack runs the Error.prepareStackTrace() of the realm in which the error was made.
+        if (message.isEmpty() || error->globalObject() != m_globalObject || customPrepareStackTrace(m_vm, m_globalObject) || !makeStack(error))
+            return {};
+        String stack = textOf(error->getDirect(m_vm, names.stack));
+        if (!stack.startsWith(name))
+            return {};
+        size_t start = stack.find(message);
+        start = stack.find("\n    at"_s, start == notFound || !start ? 0 : start + message.length());
+        // Among more than ten frames those that repeat are collapsed.
+        for (unsigned frames = 0; start != notFound && frames < 10; frames++) {
+            if ((start = stack.find('\n', start + 1)) == notFound)
+                return stack;
+        }
+        return {};
+    }
+
+    Zig::GlobalObject* m_globalObject;
+    VM& m_vm;
+    size_t m_length { 0 };
+};
+
+static bool mayHaveColors(Zig::GlobalObject* globalObject, int fd)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    size_t count = callFrame->argumentCount();
-    if (count == 1 && callFrame->uncheckedArgument(0).isString()) [[likely]]
-        return asString(callFrame->uncheckedArgument(0));
-    // Then it has options that script can change, and costs nothing to load.
-    if (!globalObject->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalUtilInspect).get().isUndefined())
+    auto* process = globalObject->processObject();
+    if (bun_stdio_tty[fd] || !canBypassStream(vm, process, fd))
+        return true;
+    if (!process->isStdioStreamUnseen(vm, fd) && mayHaveProperty(globalObject, process->stdioWriteStream(vm, fd), Identifier::fromString(vm, "isTTY"_s)))
+        return true;
+    JSObject* env = globalObject->processEnvObject();
+    RETURN_IF_EXCEPTION(scope, true);
+    JSValue forceColor = env->get(globalObject, Identifier::fromString(vm, "FORCE_COLOR"_s));
+    RETURN_IF_EXCEPTION(scope, true);
+    return !forceColor.isUndefined();
+}
+
+// What util.format() answers, or null if it takes util.format() to know.
+static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject, CallFrame* callFrame, int fd)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PlainDataInspector inspector(globalObject);
+    if (!inspector.hasDefaultOptions())
         return nullptr;
 
-    bool hasOnlyStrings = true;
-    for (size_t i = 0; i < count; i++) {
-        JSValue value = callFrame->uncheckedArgument(i);
-        if (value.isCell() && !value.isString())
-            return nullptr;
-        hasOnlyStrings &= value.isCell();
-    }
-    if (!hasOnlyStrings) {
-        // Colors apply.
-        if (bun_stdio_tty[fd] || !globalObject->processObject()->isStdioStreamUnseen(vm, fd))
-            return nullptr;
-        JSObject* env = globalObject->processEnvObject();
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        JSValue forceColor = env->get(globalObject, Identifier::fromString(vm, "FORCE_COLOR"_s));
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        if (!forceColor.isUndefined())
-            return nullptr;
-    }
-
     StringBuilder text { WTF::OverflowPolicy::RecordOverflow };
-    for (size_t i = 0; i < count; i++) {
-        JSValue value = callFrame->uncheckedArgument(i);
-        String part = value.isDouble() && isNegativeZero(value.asDouble()) ? "-0"_s : value.toWTFString(globalObject);
+    size_t count = callFrame->argumentCount();
+    size_t next = 0;
+    if (count && callFrame->uncheckedArgument(0).isString()) {
+        String format = callFrame->uncheckedArgument(next++).toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        if (!i && part.contains('%'))
+        size_t start = 0;
+        for (size_t at = format.find('%'); at != notFound && at + 1 < format.length(); at = format.find('%', at + 2)) {
+            char16_t letter = format[at + 1];
+            if (letter != '%' && (next == count || !StringView("sdjOoifc"_s).contains(letter)))
+                continue;
+            text.append(StringView(format).substring(start, at - start));
+            start = at + 2;
+            if (letter == '%') {
+                text.append('%');
+                continue;
+            }
+            JSValue value = callFrame->uncheckedArgument(next++);
+            if (letter == 's' ? value.isCell() && !value.isString() : letter != 'd' || !value.isNumber())
+                return nullptr;
+            text.append(value.isString() ? value.toWTFString(globalObject) : inspector.inspect(value));
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+        text.append(StringView(format).substring(start));
+    }
+    for (bool knowsOfColors = false; next < count; next++) {
+        JSValue value = callFrame->uncheckedArgument(next);
+        if (!value.isString() && !std::exchange(knowsOfColors, true)) {
+            bool hasColors = mayHaveColors(globalObject, fd);
+            RETURN_IF_EXCEPTION(scope, nullptr);
+            if (hasColors)
+                return nullptr;
+        }
+        String part = value.isString() ? value.toWTFString(globalObject) : inspector.inspect(value);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (part.isNull())
             return nullptr;
-        text.append(i ? " "_s : ""_s, part);
+        text.append(next ? " "_s : ""_s, part);
     }
     return text.hasOverflowed() ? nullptr : jsString(vm, text.toString());
 }
@@ -184,7 +391,8 @@ static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES printLikeNode(JSGlobalObject* lex
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
     if (!globalObject->inspectable() && !globalObject->diagnosticsHook(hook) && !process->m_nodeConsoleHasOpenGroup) {
-        JSString* text = tryFormatPrimitives(globalObject, callFrame, fd);
+        bool isOneText = callFrame->argumentCount() == 1 && callFrame->uncheckedArgument(0).isString();
+        JSString* text = isOneText ? asString(callFrame->uncheckedArgument(0)) : tryFormatPlainData(globalObject, callFrame, fd);
         RETURN_IF_EXCEPTION(scope, {});
         if (text && canBypassStream(vm, process, fd)) {
             printLine(globalObject, fd, text);
@@ -505,6 +713,12 @@ extern "C" bool Bun__printFatalException(JSGlobalObject* lexicalGlobalObject, En
     arguments.append(value);
     arguments.append(JSValue::decode(frames));
     arguments.append(jsBoolean(isDecorated));
+    if (PlainDataInspector inspector(globalObject); error && !bun_stdio_tty[2] && inspector.hasDefaultOptions()) {
+        String inspected = inspector.inspect(error);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!inspected.isNull())
+            arguments.append(jsString(vm, inspected));
+    }
     JSValue result = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "textOfFatalException"_s, arguments);
     String text = scope.exception() ? String() : result.toWTFString(globalObject);
     if (scope.exception()) [[unlikely]] {

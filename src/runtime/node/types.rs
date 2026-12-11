@@ -1646,6 +1646,7 @@ bun_core::comptime_string_map! {
 /// @since v12.12.0
 pub(crate) struct Dirent {
     pub name: bun_core::String,
+    /// `DEAD`, only in a list of one directory: that of the first entry. A clone for each is two atomic operations.
     pub path: bun_core::String,
     // not publicly exposed
     pub(crate) kind: DirentKind,

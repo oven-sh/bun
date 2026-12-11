@@ -11479,3 +11479,51 @@ it.concurrent.each([
       client.request({ ":path": "/" }).on("response", ${onResponse}).on("error", () => {}).end();
     });`);
 });
+
+// No collection can free it, and the collector would count it until the next full one.
+it.concurrent("DATA that waits for the flow-control window does not count as memory of the JS heap", async () => {
+  const source = `
+    import { heapStats } from "bun:jsc";
+    import http2 from "node:http2";
+    const body = Buffer.alloc(16 << 20);
+    const server = http2.createServer().on("stream", stream => {
+      stream.respond();
+      Bun.gc(true);
+      const before = heapStats().extraMemorySize;
+      stream.end(body);
+      console.log(heapStats().extraMemorySize - before < body.length / 2);
+      process.exit(0);
+    });
+    server.listen(0, "127.0.0.1", () => http2.connect("http://127.0.0.1:" + server.address().port).request());`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("true\n");
+  expect(await proc.exited).toBe(0);
+});
+
+it.concurrent("a write callback that throws is an uncaught exception, and the stream goes on", async () => {
+  const source = `
+    import http2 from "node:http2";
+    const events = [];
+    process.on("uncaughtException", error => events.push("uncaught " + error.message));
+    const server = http2.createServer().on("stream", stream => {
+      stream.respond();
+      // Larger than the flow-control window, so that native code calls the callbacks.
+      stream.write(Buffer.alloc(200_000), () => {
+        throw new Error("boom");
+      });
+      stream.write(Buffer.alloc(200_000), () => events.push("second callback"));
+      stream.end();
+    });
+    server.listen(0, "127.0.0.1", () => {
+      let received = 0;
+      const request = http2.connect("http://127.0.0.1:" + server.address().port).request();
+      request.on("data", chunk => (received += chunk.length));
+      request.on("end", () => {
+        console.log(JSON.stringify({ received, events }));
+        process.exit(0);
+      });
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.json()).toEqual({ received: 400_000, events: ["uncaught boom", "second callback"] });
+  expect(await proc.exited).toBe(0);
+});

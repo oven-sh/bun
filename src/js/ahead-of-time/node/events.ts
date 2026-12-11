@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ae12723bc518bc4e683cc1580c4a39f3ef7895635c1f81e45f4f0225eaa9e763.
+// Written against that file with the SHA-256 aef3fae06e44cbeabd2c7610b570b9fafd8648901d11a45ce38e882f882c8b1c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -36,7 +36,6 @@ const {
   validateFunction,
   validateString,
 } = require("internal/validators");
-const { addAbortListener } = require("internal/abort_listener");
 const shared = require("internal/shared");
 const { resistStopPropagation, domainHooks } = shared;
 
@@ -1289,6 +1288,10 @@ function _getMaxListeners(emitter: { _maxListeners?: number }) {
 
 type AsyncResourceClass = typeof import("./async_hooks").default.AsyncResource;
 let AsyncResource: AsyncResourceClass | null = null;
+
+function addAbortListener(signal: AbortSignal, listener: (event?: object) => void) {
+  return require("internal/abort_listener").addAbortListener(signal, listener);
+}
 
 function getMaxListeners(emitterOrTarget: EmitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {

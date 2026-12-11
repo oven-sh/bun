@@ -1,8 +1,10 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const readline = require("node:readline");
 const v8 = require("node:v8");
 const { spawn } = require("node:child_process");
+const { PassThrough } = require("node:stream");
 const { WASI } = require("node:wasi");
 
 process.removeAllListeners("warning");
@@ -28,6 +30,11 @@ console.log("WASI", codeOf(() => new WASI({ version: "preview1" })));
 spawn(path.join(folder, "not-there")).on("error", async error => {
   console.log("spawn", error.code);
   console.log("lstat", (await lstat).size);
+  const lines = readline.createInterface({ input: new PassThrough() });
+  lines._writeToOutput = text => console.log("history", text.trim());
+  lines._refreshLine = undefined;
+  await new Promise(onHistoryFileLoaded => lines.setupHistoryManager({ filePath: "not/there", onHistoryFileLoaded }));
+  lines.close();
   process.chdir(os.tmpdir());
   fs.rmSync(folder, { recursive: true });
 });

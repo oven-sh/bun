@@ -4831,7 +4831,10 @@ pub(crate) mod ret {
             // The entries of the root come first.
             let root_path = items.first().map(|item| item.path.clone());
             let mut is_in_root = true;
-            for (i, item) in items.into_vec().into_iter().enumerate() {
+            for (i, mut item) in items.into_vec().into_iter().enumerate() {
+                if let Some(root_path) = root_path.as_ref().filter(|_| item.path.is_dead()) {
+                    item.path = root_path.clone();
+                }
                 is_in_root = is_in_root && root_path.as_ref().is_some_and(|it| it.eql(&item.path));
                 let (name, path) = (item.name.clone(), item.path.clone());
                 let dirent = item.into_js(global, None)?;
@@ -9344,7 +9347,11 @@ impl ReaddirEntry for Dirent {
     ) {
         entries.push(Dirent {
             name: entry_name(utf8_name, encoding),
-            path: dirent_path.clone(),
+            // Not recursive, so all of the entries are of one directory.
+            path: match entries.is_empty() {
+                true => dirent_path.clone(),
+                false => BunString::DEAD,
+            },
             kind,
         });
     }

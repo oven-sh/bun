@@ -8,7 +8,13 @@ const {
   validateObject,
   validateInteger,
 } = require("internal/validators");
-const { resistStopPropagation, ErrnoException, ExceptionWithHostPort, kEmptyObject } = require("internal/shared");
+const {
+  resistStopPropagation,
+  ErrnoException,
+  ExceptionWithHostPort,
+  kEmptyObject,
+  loaded,
+} = require("internal/shared");
 const { MIMEType, MIMEParams } = require("internal/util/mime");
 const { deprecate: internalDeprecate } = require("internal/util/deprecate");
 
@@ -118,7 +124,11 @@ function _exceptionWithHostPort(err: number, syscall: string, address: string, p
 
 const parseArgs = $bindgen("parse_args.bind.ts", "parseArgs");
 
-const { debuglog } = require("internal/util/debuglog");
+loaded.NODE_DEBUG = Bun.env.NODE_DEBUG ?? "";
+
+function debuglog(set: string, cb?: (fn: (...args: unknown[]) => void) => void) {
+  return require("internal/util/debuglog").debuglog(set, cb);
+}
 
 function isBoolean(arg) {
   return typeof arg === "boolean";

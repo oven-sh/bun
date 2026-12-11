@@ -32,7 +32,6 @@ const {
   validateFunction,
   validateString,
 } = require("internal/validators");
-const { addAbortListener } = require("internal/abort_listener");
 const { resistStopPropagation, domainHooks } = require("internal/shared");
 
 const types = require("node:util/types");
@@ -923,6 +922,10 @@ function _getMaxListeners(emitter) {
 }
 
 let AsyncResource: typeof import("./async_hooks").default.AsyncResource | null = null;
+
+function addAbortListener(signal, listener) {
+  return require("internal/abort_listener").addAbortListener(signal, listener);
+}
 
 function getMaxListeners(emitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {

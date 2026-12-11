@@ -119,6 +119,15 @@ const cases: Record<string, [text: string, errors: string[]]> = {
     `import { r } from "./exported";\nconst s: string = r.x.r();`,
     ["(2,7): error TS2322: Type 'number' is not assignable to type 'string'."],
   ],
+  // The same, and the other file asks while the call is still being resolved.
+  "exported-late.ts": [
+    `export type M<S> = ${M};\nexport declare function f(x: string): void;\nexport declare function f<S>(o: M<S>): M<S>;\nexport declare function id<T>(t: T): T;\nexport const r = f({ x: { q: 1, r: () => 1 }, y: { q: [${Array.from({ length: 600 }, (_, i) => `id({ a: ${i}, b: [id("h${i}"), id(${i})] })`).join(", ")}].length, r: () => 1 } });`,
+    [],
+  ],
+  "imported-early.ts": [
+    `import { r } from "./exported-late";\nconst s: string = r.x.r();`,
+    ["(2,7): error TS2322: Type 'number' is not assignable to type 'string'."],
+  ],
 };
 
 test.concurrent.each([1, 2, 8])("an argument is a new type in every inference, with %d threads", async threads => {

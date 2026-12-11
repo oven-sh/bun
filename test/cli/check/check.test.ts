@@ -4133,6 +4133,38 @@ export const name: data.Name = "";
       );
     });
 
+    // The node builder that writes a declaration file remembers what it printed for an enclosing declaration. The type
+    // of `g` was printed inside the type of `f`, where it ends at the type of `f`. It's copied from there.
+    test("copies a type that a referenced project's declaration file prints again in the same class", async () => {
+      const compilerOptions = JSON.parse(tsconfig).compilerOptions;
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ compilerOptions, files: ["b.ts"], references: [{ path: "./a" }] }),
+        "a/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...compilerOptions, noEmit: false, composite: true, outDir: "dist", rootDir: "src" },
+          include: ["src"],
+        }),
+        "a/src/x.ts": `function pair() {
+  function f() { return g; }
+  function g() { return f; }
+  return { f, g };
+}
+export class C {
+  f = pair().f;
+  g = pair().g;
+}
+`,
+        "b.ts": `import { C } from "./a/src/x";
+export const f: 1 = new C().f;
+export const g: 1 = new C().g;
+`,
+      });
+      const { stdout } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "b.ts(2,14): error TS2322: Type '() => () => any' is not assignable to type '1'.
+        b.ts(3,14): error TS2322: Type '() => any' is not assignable to type '1'."
+      `);
+    });
+
     test("a project sees declaration files emitted by earlier projects, whether it references them or not", async () => {
       const compilerOptions = {
         ...options,

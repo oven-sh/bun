@@ -866,8 +866,9 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         // The `declarationLinks` of a new `EmitResolver`: aliases that an earlier run of the transformer made visible
-        // (`addVisibleAlias`) aren't visible when this one starts.
+        // (`addVisibleAlias`) aren't visible when this one starts. Its `requestNodeBuilder` is new too.
         self.emit_resolver_links.visibility.clear();
+        self.emit_resolver_links.serialized_types = Default::default();
         // All these queries run after everything is checked, so a cycle through here isn't reported as an error. With
         // `noCheck` nothing is checked: they are the first to ask, as in TypeScript, and a cycle is one there too.
         let saved = self.relation_too_complex;
@@ -1007,6 +1008,8 @@ pub(super) struct EmitResolverLinks {
     fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     /// `specifierCache`, and the file that the specifier was generated for.
     specifiers: FxHashMap<(Sym, FileId, ResolutionMode), (Vec<u8>, Option<FileId>)>,
+    /// `links.serializedTypes` of every node, in `requestNodeBuilder`.
+    pub(super) serialized_types: super::print::SerializedTypes,
 }
 
 /// `symbolTableAliasCache`. Unlike `EmitResolverLinks`, it's the same for every file.
@@ -4975,6 +4978,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let hir = self.c.hir(self.file());
         let members = hir[c].members;
         self.set_indent(self.indent + 1);
+        // `transformClassDeclaration` and `transformClassExpressionToDeclaration` collect these before the other
+        // members. The node builder copies a type that it has printed in the class before.
+        let mut this_properties = self.collect_this_property_assignments(c);
         let mut parameter_properties: Vec<Vec<u8>> = Vec::new();
         // `GetFirstConstructorWithBody`
         let constructor = members.iter().find(|&m| {
@@ -5028,7 +5034,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         member_texts.append(&mut self.create_late_bound_index_signatures(c));
         member_texts.append(&mut parameter_properties);
-        member_texts.append(&mut self.collect_this_property_assignments(c));
+        member_texts.append(&mut this_properties);
         for m in members.iter() {
             member_texts.extend(self.visit_member(m));
         }

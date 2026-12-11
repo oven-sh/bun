@@ -546,6 +546,41 @@ pub(super) struct ResolvingObjectType<'p> {
     found: SmallVec<[&'p Prop<'p>; 2]>,
 }
 
+/// `getMemberLayoutKey`
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) struct MemberLayoutKey {
+    /// The class or interface.
+    target: Sym,
+    /// `declaredMembers.Len()`, as the number of properties: "Late binding may add new declared members".
+    declared: u32,
+    /// The instantiated base types, with `None` for a type reference.
+    bases: Box<[Option<TypeId>]>,
+    /// For the layouts of the base types that are type references: a hash of the position of each and of the names of
+    /// its properties, which are its layout.
+    layouts: u64,
+}
+
+crate::types::follow_struct!(MemberLayoutKey {
+    target,
+    declared,
+    bases,
+    layouts
+});
+
+impl crate::local::MaybeLocal for MemberLayoutKey {
+    #[inline]
+    fn is_local(&self) -> bool {
+        self.target.is_local() || self.bases.is_local()
+    }
+}
+
+impl crate::util::Windowed for MemberLayoutKey {
+    #[inline]
+    fn window(&self) -> crate::util::Window {
+        crate::util::Window::of_hash(self)
+    }
+}
+
 /// `declaredMembers` of the target of a `ResolvingObjectType`: its named members, uninstantiated.
 #[derive(Copy, Clone)]
 enum DeclaredMembers<'p> {
@@ -3365,6 +3400,18 @@ impl<'p, 's> Checker<'p, 's> {
         base: TypeId,
         this: Option<TypeId>,
     ) -> Option<(TypeId, Members<'p>)> {
+        let inherited = self.members_of_base_type(base, this)?;
+        self.add_inherited_properties(b, inherited.1);
+        Some(inherited)
+    }
+
+    /// The type whose members `base`, one of `instantiatedBaseTypes`, gives to the type that inherits, and those
+    /// members.
+    fn members_of_base_type(
+        &mut self,
+        base: TypeId,
+        this: Option<TypeId>,
+    ) -> Option<(TypeId, Members<'p>)> {
         if base == TypeId::ANY {
             return None;
         }
@@ -3381,6 +3428,11 @@ impl<'p, 's> Checker<'p, 's> {
         if self.rejects_every_query() {
             return None;
         }
+        Some((base, members))
+    }
+
+    /// Adds the properties of `members`, the members of a base type, whose names aren't present yet.
+    fn add_inherited_properties(&mut self, b: &mut Builder<'s>, members: Members<'p>) {
         let mapper = members.mapper;
         b.reserve(members.shape().props.len());
         let mut composed = Composed::new(mapper);
@@ -3391,7 +3443,6 @@ impl<'p, 's> Checker<'p, 's> {
             let prop = self.copy_for_heir(prop, mapper, &mut composed);
             b.add_new(prop);
         }
-        Some((base, members))
     }
 
     /// The signatures and the index signatures that `resolveObjectTypeMembers` inherits from `base`, one of
@@ -3437,6 +3488,159 @@ impl<'p, 's> Checker<'p, 's> {
             let value = self.instantiate(info.value, mapper);
             b.shape.index.push(IndexInfo { value, ..*info });
         }
+    }
+
+    /// True if `base`, one of `instantiatedBaseTypes`, is a type reference (`ObjectFlagsReference`): a tuple, a class, or
+    /// an interface that has a `this` type.
+    fn is_type_reference(&mut self, base: TypeId) -> bool {
+        match *self.data(base) {
+            TypeData::Ref { target, .. } => self.has_this_type(target),
+            TypeData::Tuple { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// True if `base`, one of `instantiatedBaseTypes`, is neither a class nor an interface nor a tuple: its properties
+    /// aren't those of a member layout.
+    fn has_properties_of_its_own(&self, base: TypeId) -> bool {
+        base != TypeId::ANY
+            && !matches!(
+                self.data(base),
+                TypeData::Ref { .. } | TypeData::Tuple { .. }
+            )
+    }
+
+    /// `getMemberLayout` for a reference to the class or interface `target`, whose `instantiatedBaseTypes` are `bases`:
+    /// adds the inherited properties to `b`, which has the declared ones. Returns what `members_of_base_type` returns
+    /// for each base type.
+    ///
+    /// The references with the same `MemberLayoutKey` share the layout that the first of them makes. A base type that
+    /// isn't a type reference is in the key as itself, whatever properties it has. So if its members are being resolved
+    /// when that layout is made, every such reference inherits what it has at that point: nothing of a mapped type.
+    /// A layout made inside another one for the same key lasts until the outer one is made.
+    ///
+    /// Only such a layout is stored. Any other one is the same whenever it is made.
+    fn inherit_by_member_layout(
+        &mut self,
+        b: &mut Builder<'s>,
+        target: Sym,
+        bases: &[TypeId],
+        this: Option<TypeId>,
+    ) -> SmallVec<[Option<(TypeId, Members<'p>)>; 4]> {
+        // `getMemberLayoutKey` resolves the members of the base types that are type references first.
+        let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
+        let mut others: Vec<Option<TypeId>> = Vec::with_capacity(bases.len());
+        let mut layouts = crate::util::FxHasher::default();
+        for &base in bases {
+            if !self.is_type_reference(base) {
+                inherited.push(None);
+                others.push(Some(base));
+                continue;
+            }
+            let members = self.members_of_base_type(base, this);
+            others.len().hash(&mut layouts);
+            for prop in members.iter().flat_map(|it| &it.1.shape().props) {
+                self.atoms().bytes(prop.name).hash(&mut layouts);
+            }
+            inherited.push(members);
+            others.push(None);
+        }
+        let key = MemberLayoutKey {
+            target,
+            declared: b.shape.props.len() as u32,
+            bases: others.into(),
+            layouts: layouts.finish(),
+        };
+        // A task that doesn't find the layout makes another one.
+        let mut layout = (self.p.member_layouts).get_and_hold_back_if(&self.task, &key, |_| true);
+        let is_made_here = layout.is_none();
+        let held_back = self.task.held_back();
+        for (at, &base) in bases.iter().enumerate() {
+            if key.bases[at].is_some() {
+                inherited[at] = self.members_of_base_type(base, this);
+            }
+        }
+        if is_made_here && !self.rejects_every_query() {
+            // What `createMemberLayout` has read isn't final.
+            if self.task.held_back() != held_back {
+                let made = self.create_member_layout(b, &inherited);
+                (self.p.member_layouts).rewrite(&self.task, key.clone(), made, Stored::new());
+            }
+            // Also the one that the check of another file has stored since the lookup.
+            layout = self.p.member_layouts.get(&self.task, &key);
+        }
+        let Some(layout) = layout else {
+            for &(_, members) in inherited.iter().flatten() {
+                self.add_inherited_properties(b, members);
+            }
+            return inherited;
+        };
+        // `getPropertyAt`
+        let names: SmallVec<[(Atom, usize); 16]> = self.members_of_layout(layout).collect();
+        for (at, &(_, members)) in inherited
+            .iter()
+            .enumerate()
+            .filter_map(|(at, it)| Some((at, it.as_ref()?)))
+        {
+            let mut composed = Composed::new(members.mapper);
+            for &(name, _) in names.iter().filter(|it| it.1 == at) {
+                if let Some(prop) = members.resolved.prop(name)
+                    && !b.has(name)
+                {
+                    let prop = self.copy_for_heir(prop, members.mapper, &mut composed);
+                    b.add_new(prop);
+                }
+            }
+        }
+        inherited
+    }
+
+    /// `createMemberLayout`, as `member_layouts` stores it: an object type with a property for each member that a type
+    /// with the declared properties of `b` inherits from the base types with the members `inherited`, in order. The
+    /// type of the property is the index of the base type that the member comes from.
+    fn create_member_layout(
+        &mut self,
+        b: &Builder<'s>,
+        inherited: &[Option<(TypeId, Members<'p>)>],
+    ) -> TypeId {
+        let mut layout = Builder::new_in(self.arena);
+        for (at, &(_, members)) in inherited
+            .iter()
+            .enumerate()
+            .filter_map(|(at, it)| Some((at, it.as_ref()?)))
+        {
+            let base = self.number_literal(at as f64, false);
+            for prop in &members.shape().props {
+                if b.has(prop.name) || layout.has(prop.name) {
+                    continue;
+                }
+                layout.add_new(Prop {
+                    name: prop.name,
+                    flags: PropFlags::empty(),
+                    source: PropSource::Type(base),
+                    mapper: MapperId::IDENTITY,
+                    name_type: TypeId::UNRESOLVED,
+                });
+            }
+        }
+        self.synth(layout.shape)
+    }
+
+    /// The members of a layout that `create_member_layout` returned, each with the index of its base type.
+    fn members_of_layout(&self, layout: TypeId) -> impl Iterator<Item = (Atom, usize)> + '_ {
+        let props: &[Prop] = match self.data(layout) {
+            TypeData::Synth(shape) => &shape.props,
+            _ => &[],
+        };
+        props.iter().filter_map(|prop| match prop.source {
+            PropSource::Type(base) => match *self.data(base) {
+                TypeData::NumberLit { bits, .. } => {
+                    Some((prop.name, f64::from_bits(bits) as usize))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     /// The copy of `prop` that an heir gets. `prop` is a property of a base type whose members have `mapper`. `composed`
@@ -3855,9 +4059,18 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(at) = on_stack {
             self.resolving_object_types[at].base_types = Some(instantiated.clone());
         }
+        // `getMemberLayout`: a class or interface that isn't a type reference has a layout of its own, and the layout of
+        // base types that are type references follows from theirs.
+        let shares_layout = this.is_some()
+            && resolving.is_some()
+            && (instantiated.iter()).any(|&base| self.has_properties_of_its_own(base));
         let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
-        for &base in &instantiated {
-            inherited.push(self.inherit_properties(&mut b, base, this));
+        if shares_layout {
+            inherited = self.inherit_by_member_layout(&mut b, sym, &instantiated, this);
+        } else {
+            for &base in &instantiated {
+                inherited.push(self.inherit_properties(&mut b, base, this));
+            }
         }
         for (&base, inherited) in instantiated.iter().zip(inherited) {
             self.inherit_signatures(&mut b, base, inherited);

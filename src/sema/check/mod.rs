@@ -217,7 +217,7 @@ macro_rules! buffered_fields {
             sig_type_params resolved_return_types call_signatures construct_signatures candidate_orders members
             resolved_type_arguments instantiations alias_instantiations key_properties composed outer_type_params
             declared_type_params
-            identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
+            identity_mappers identity_mappers_with_adopted base_types member_layouts context_checked relations variances
             awaited_types mapped_prop_types reverse_mapped_cache reverse_mapped_prop_types optional_properties
             intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
@@ -619,6 +619,9 @@ pub struct Program<'s> {
         &'s Session,
     >,
     base_types: ByNodeIndirect<Sym, ArenaBox<'s, [TypeId]>, buffered!(base_types), &'s Session>,
+    /// `memberLayoutCache`, for the layouts that a later request would not make the same way. See
+    /// `Checker::inherit_by_member_layout`.
+    member_layouts: ByKey<shape::MemberLayoutKey, TypeId, buffered!(member_layouts), &'s Session>,
     /// `links.resolvedSignature`. `Checker::cached_resolved_signature` reads it together with
     /// `call_return_types`, and `cache_call` writes both.
     calls: ByNode<(FileId, ExprId), Option<SigId>, buffered!(calls, of expressions), &'s Session>,
@@ -945,6 +948,7 @@ impl<'s> Program<'s> {
             identity_mappers: ByNode::new_in(&scopes, session),
             identity_mappers_with_adopted: ByNode::new_in(&scopes, session),
             base_types: ByNodeIndirect::new_in(&symbols, session),
+            member_layouts: ByKey::new_in(session),
             calls: ByNode::new_in(&exprs, session),
             call_return_types: ByNode::new_in(&exprs, session),
             deferred_nodes: ByNode::new_in(&exprs, session),

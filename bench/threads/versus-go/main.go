@@ -30,6 +30,7 @@ var programs = map[string]func(){
 	"sort": sortMain, "tasks": tasksMain, "pipeline": pipelineMain, "parse": parseMain, "wordcount": wordcountMain,
 	"cache": cacheMain, "graph": graphMain, "graph-flat": graphFlatMain, "blocked": blockedMain, "trees": treesMain,
 	"spawn": spawnMain, "ping": pingMain, "fanout": fanoutMain, "handoff": handoffMain, "probe": probeMain,
+	"dag": dagMain,
 }
 
 func main() { programs[os.Args[1]]() }

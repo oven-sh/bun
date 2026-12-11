@@ -10,7 +10,9 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
 
+use bun_collections::HashMap;
 use bun_core::Timespec;
 use bun_core::js_threads::SeatId;
 use bun_event_loop::ConcurrentTask::{OwnedConcurrentTask, Queue as ConcurrentQueue};
@@ -29,6 +31,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
+    safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
     safe fn uws_set_loop(loop_: &ThreadLoop);
 }
@@ -140,6 +143,8 @@ struct Seat {
     id: SeatId,
     inbox: Inbox,
     is_claimed: Cell<bool>,
+    /// The ID of its Thread, or of the one whose heir that is.
+    owner: Cell<u64>,
     poller: Cell<Option<&'static Poller>>,
     // These are empty while it is in the VM.
     refs: Cell<u32>,
@@ -155,6 +160,8 @@ struct Seats {
     current: Cell<&'static Seat>,
     pollers: RefCell<Vec<&'static Poller>>,
     free_pollers: RefCell<Vec<&'static Poller>>,
+    /// With what outlives its Thread, as a child process does. By owner.
+    pollers_for_heirs: RefCell<HashMap<u64, VecDeque<&'static Poller>>>,
     poller: Cell<&'static Poller>,
     #[cfg(not(windows))]
     suspended_dispatches: Cell<u32>,
@@ -196,6 +203,31 @@ impl Seats {
         poller
     }
 
+    fn take_free_poller(&self, vm: &VirtualMachine) -> &'static Poller {
+        let free = self.free_pollers.borrow_mut().pop();
+        free.unwrap_or_else(|| self.create_poller(vm))
+    }
+
+    fn install_poller(&self, vm: &VirtualMachine, poller: &'static Poller) {
+        self.poller.set(poller);
+        uws_set_loop(poller.loop_);
+        vm.event_loop_handle.set(Some(poller.loop_));
+        vm.event_loop().uws_loop.set(Some(poller.loop_));
+    }
+
+    /// Of a seat that no Thread has. Its references stay with the seat.
+    fn replace_poller(&self, vm: &VirtualMachine, new: &'static Poller) -> &'static Poller {
+        let (seat, old) = (self.current.get(), self.poller.get());
+        let refs = old.loop_.active.take();
+        old.loop_.num_polls.update(|n| n - refs.cast_signed());
+        new.loop_.num_polls.update(|n| n + refs.cast_signed());
+        new.loop_.active.update(|n| n + refs);
+        seat.poller.set(None);
+        seat.inbox.state.lock().polled_loop = None;
+        self.install_poller(vm, new);
+        old
+    }
+
     fn switch_to(&self, vm: &VirtualMachine, to: &'static Seat) {
         let (from, poller) = (self.current.get(), self.poller.get());
         vm.event_loop().apply_concurrent_ref_delta();
@@ -225,17 +257,13 @@ impl Seats {
                 own
             }
             None => {
-                let free = self.free_pollers.borrow_mut().pop();
-                let poller = free.unwrap_or_else(|| self.create_poller(vm));
-                poller.loop_.num_polls.set(to.refs.get().cast_signed());
+                let poller = self.take_free_poller(vm);
+                (poller.loop_.num_polls).update(|n| n + to.refs.get().cast_signed());
                 poller.loop_.active.set(to.refs.take());
                 poller
             }
         };
-        self.poller.set(poller);
-        uws_set_loop(poller.loop_);
-        vm.event_loop_handle.set(Some(poller.loop_));
-        vm.event_loop().uws_loop.set(Some(poller.loop_));
+        self.install_poller(vm, poller);
         self.current.set(to);
         vm.inbox.set(Some(&to.inbox));
         to.id.make_current();
@@ -251,12 +279,14 @@ pub(super) fn create(vm: &VirtualMachine) {
         had_file_poll: Cell::new(false),
     }));
     vm.inbox.set(Some(&seat.inbox));
+    (vm.event_loop().deferred_tasks.unregister_elsewhere).set(Some(unregister_deferred_task));
     SEATS.set(Some(Box::leak(Box::new(Seats {
         all: RefCell::new(vec![seat]),
         free: RefCell::default(),
         current: Cell::new(seat),
         pollers: RefCell::new(vec![poller]),
         free_pollers: RefCell::default(),
+        pollers_for_heirs: RefCell::default(),
         poller: Cell::new(poller),
         #[cfg(not(windows))]
         suspended_dispatches: Cell::new(0),
@@ -265,6 +295,7 @@ pub(super) fn create(vm: &VirtualMachine) {
 
 /// From here on the VM has one event loop.
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
+    vm.owners.close(vm);
     let seats = seats();
     let (last, first) = (seats.current.get(), seats.all.borrow()[0]);
     if !ptr::eq(last, first) {
@@ -306,15 +337,71 @@ fn close(vm: &VirtualMachine, seat: &Seat) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__JSThreads__claimEventLoop(mailbox: NonNull<c_void>) -> *const c_void {
+extern "C" fn Bun__JSThreads__claimEventLoop(
+    mailbox: NonNull<c_void>,
+    thread: u64,
+) -> *const c_void {
     let seat = seats().current.get();
     seat.is_claimed.set(true);
     seat.inbox.state.lock().mailbox = Some(mailbox);
+    if seat.owner.get() == 0 {
+        seat.owner.set(thread);
+    }
+    let vm = VirtualMachine::get();
+    vm.owners.add(vm, seat.owner.get(), &seat.inbox);
     ptr::from_ref(seat).cast()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__becomeHeir() {
+    let (vm, seats) = (VirtualMachine::get(), seats());
+    let Some(owner) = vm.owners.take_one_in_need_of_heir() else {
+        return;
+    };
+    let mut all = seats.pollers_for_heirs.borrow_mut();
+    if let Some(poller) = all.get_mut(&owner).and_then(VecDeque::pop_front) {
+        let unused = seats.replace_poller(vm, poller);
+        seats.free_pollers.borrow_mut().push(unused);
+    }
+    seats.current.get().owner.set(owner);
+    super::runner::will_use_event_loop();
+}
+
+pub(super) fn may_have_file_polls() -> bool {
+    let poller = seats().poller.get();
+    poller.is_in_use() && poller.had_file_poll.get() && poller.loop_.poll_count() > 0
+}
+
+/// The Thread of `owner` has released the seat.
+pub(super) fn leave_file_polls_to_heir(vm: &VirtualMachine, owner: u64) {
+    let seats = seats();
+    let mut all = seats.pollers_for_heirs.borrow_mut();
+    let mut pollers = all.remove(&owner).unwrap_or_default();
+    if may_have_file_polls() {
+        pollers.push_back(seats.replace_poller(vm, seats.take_free_poller(vm)));
+    }
+    for poller in &pollers {
+        Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), owner, poller.loop_.fd());
+    }
+    if !pollers.is_empty() {
+        all.insert(owner, pollers);
+    }
+}
+
+/// 0 if the current Thread has no event loop.
+// HOST_EXPORT(Bun__JSThreads__ownerOfSeat, c)
+pub fn owner() -> u64 {
+    SEATS
+        .get()
+        .map_or(0, |seats| seats.current.get().owner.get())
 }
 
 /// False if something has come, unless that is to be ignored.
 pub(super) fn try_release(despite_news: bool) -> bool {
+    (VirtualMachine::get().owners).remove_if(owner(), || try_release_inbox(despite_news))
+}
+
+fn try_release_inbox(despite_news: bool) -> bool {
     let seats = seats();
     let seat = seats.current.get();
     let mut state = seat.inbox.state.lock();
@@ -323,6 +410,7 @@ pub(super) fn try_release(despite_news: bool) -> bool {
     }
     state.mailbox = None;
     seat.is_claimed.set(false);
+    seat.owner.set(0);
     if !seats.poller.get().is_in_use() {
         state.polled_loop = None;
         seat.poller.set(None);
@@ -424,12 +512,9 @@ pub fn is_claimed(id: SeatId) -> bool {
     seat_with(id).is_some_and(|seat| seat.is_claimed.get())
 }
 
-/// Null unless another Thread has it.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__JSThreads__addresseeOfOtherSeat(index: u32) -> *const Inbox {
-    seat_with(SeatId::from_index(index))
-        .filter(|seat| seat.is_claimed.get() && seat.id != SeatId::current())
-        .map_or(ptr::null(), |seat| &raw const seat.inbox)
+/// A finalizer runs on any Thread of the VM.
+fn unregister_deferred_task(context: Option<NonNull<c_void>>) -> bool {
+    (seats().all.borrow().iter()).any(|seat| seat.queues.deferred_tasks.unregister_task(context))
 }
 
 /// Whether what that seat has opened is among what is being closed.

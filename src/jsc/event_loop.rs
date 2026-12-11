@@ -1433,6 +1433,7 @@ pub(crate) struct QueuesOfThread {
     immediate_tasks: Cell<Vec<QueuedImmediate>>,
     yield_tasks: Cell<Vec<Task>>,
     owes_checkpoint: Cell<bool>,
+    pub(crate) deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
 }
 
 impl Default for QueuesOfThread {
@@ -1442,6 +1443,7 @@ impl Default for QueuesOfThread {
             immediate_tasks: Cell::default(),
             yield_tasks: Cell::default(),
             owes_checkpoint: Cell::default(),
+            deferred_tasks: Default::default(),
         }
     }
 }
@@ -1453,6 +1455,7 @@ impl EventLoop {
         self.immediate_tasks.swap(&other.immediate_tasks);
         self.yield_tasks.swap(&other.yield_tasks);
         self.owes_checkpoint.swap(&other.owes_checkpoint);
+        self.deferred_tasks.swap(&other.deferred_tasks);
     }
 
     pub(crate) fn take_queues(&self, other: &QueuesOfThread) {

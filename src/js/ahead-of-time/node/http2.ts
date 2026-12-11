@@ -5884,6 +5884,7 @@ class ClientHttp2Session extends Http2Session {
 
   constructor(url: string | URL, options?: Http2ConnectOptions, listener?: ConnectListener) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     if (typeof options === "function") {
       listener = options;

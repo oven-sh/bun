@@ -439,6 +439,16 @@ impl VmHandle {
         self.0.post_to::<T>(self.1, task)
     }
 
+    /// As [`post`](Self::post), with `queue` to put it somewhere. The VM stays alive meanwhile.
+    pub(crate) fn post_by<T: Taskable>(
+        &self,
+        task: T::Payload,
+        queue: impl FnOnce(*const VirtualMachine, T::Payload),
+    ) -> Posted<T::Payload> {
+        self.0
+            .post_with(T::TAG, task, |task| queue(self.0.hot.vm, task))
+    }
+
     /// As [`post`](Self::post), but a loop that is asleep stays asleep until something else wakes it.
     pub fn post_without_waking<T: Taskable>(&self, task: T::Payload) -> Posted<T::Payload> {
         self.0.post_with(T::TAG, task, |task| {

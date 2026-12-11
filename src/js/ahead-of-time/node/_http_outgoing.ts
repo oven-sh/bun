@@ -285,6 +285,7 @@ function OutgoingMessage(this: $Node.OutgoingMessage, options?: $Node.OutgoingMe
   const kept = this.$exchange;
   if (kept !== undefined) http.responseRoad.spillStateReachedThrough!(this);
   Stream.$call(this, options);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).

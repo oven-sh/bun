@@ -100,12 +100,9 @@ impl Checker<'_, '_> {
         {
             self.enclosing_module_specifier = self.module_specifier_of_declaration(file, decl);
         }
-        let hir = self.hir(file);
+        // `node.Parent`
         let enclosing_declaration = Enclosing {
-            variable: match hir.data(hir.parent(node)) {
-                NodeData::VarDecl(declaration) => declaration,
-                _ => VarDeclId::NONE,
-            },
+            node: self.hir(file).parent(node),
             ..Enclosing::at_scope(file, scope)
         };
         let text = self.type_to_string_for_baseline_with(ty, Some(enclosing_declaration));

@@ -1158,11 +1158,13 @@ impl<'p> Printer<'_, 'p, '_> {
         let Some(at) = self.enclosing_declaration.filter(|at| at.file == file) else {
             return false;
         };
+        if at.is_synthesized {
+            return false;
+        }
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if at.variable.is_some() {
-            let declaration = hir.node(at.variable);
+        if at.node.is_some() {
             return hir
-                .find_ancestor(hir.node(node), |ancestor| ancestor == declaration)
+                .find_ancestor(hir.node(node), |ancestor| ancestor == at.node)
                 .is_some();
         }
         let mut scope = bound.type_scope[node.idx()];

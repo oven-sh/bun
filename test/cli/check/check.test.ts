@@ -9266,6 +9266,27 @@ export class C { static readonly S: unique symbol = Symbol("s"); }
       expect(exitCode).toBe(1);
     });
 
+    // A `unique symbol` annotation is only copied into a type that's printed for a node around the annotation. The
+    // object literals aren't around it, so its type is printed: `symbol`, because the property isn't `readonly`.
+    test("prints a `unique symbol` annotation that means `symbol` as `symbol` away from its declaration", async () => {
+      using dir = project({
+        "a.ts": `declare const x: { s: unique symbol };
+export const y: number = { ...x };
+export function f() {
+  const z: number = { ...x };
+  return z;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,20): error TS1330: A property of an interface or type literal whose type is a 'unique symbol' type must be 'readonly'.
+        a.ts(2,14): error TS2322: Type '{ s: symbol; }' is not assignable to type 'number'.
+        a.ts(4,9): error TS2322: Type '{ s: symbol; }' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("TS7053 for an index into a parameter's binding element whose default is `{}`, in a function expression", async () => {
       using dir = project({
         "a.ts": `export const f1 = ({ q = {} }, k: string) => q[k];

@@ -111,13 +111,17 @@ const cases = {
     const objects = lockstep<Late>(
       () => new Late(),
       o => {
-        for (o.a0 = 0; o.a0 < 20; ) o.a0++;
+        for (o.a0 = 0; o.a0 < 20;) o.a0++;
       },
       o => ((o.b0 = 1), (o.b1 = 1), (o.b2 = 1), (o.b3 = undefined), (o.b4 = 1), (o.b3 = 1)),
       o => ((o.c0 = 1), (o.c1 = 1), (o.c2 = 1), (o.c3 = 1), (o.c4 = 1), (o.c5 = 1), (o.c6 = 1), (o.c7 = 1)),
       o => ((o.d0 = 1), (o.d1 = 1), (o.d2 = 1), (o.d3 = 1), (o.d4 = 1), (o.d5 = 1), (o.d6 = 1), (o.d7 = 1)),
     );
-    for (const o of objects) same(Object.values(o).reduce((a, b) => a + b), 41);
+    for (const o of objects)
+      same(
+        Object.values(o).reduce((a, b) => a + b),
+        41,
+      );
   },
 
   computedKeys() {
@@ -128,8 +132,20 @@ const cases = {
         for (const key of keys) same(++o[key], 1);
       };
     });
-    for (const make of [() => ({}), () => Object.create(null), () => ordinary("{}"), () => new Map(), () => new (class {})()]) {
-      for (const o of lockstep(make, ...writers)) same(Reflect.ownKeys(o).map(key => o[key]).join(""), "1".repeat(5 * N));
+    for (const make of [
+      () => ({}),
+      () => Object.create(null),
+      () => ordinary("{}"),
+      () => new Map(),
+      () => new (class {})(),
+    ]) {
+      for (const o of lockstep(make, ...writers))
+        same(
+          Reflect.ownKeys(o)
+            .map(key => o[key])
+            .join(""),
+          "1".repeat(5 * N),
+        );
     }
   },
 
@@ -151,16 +167,37 @@ const cases = {
     }
   },
 
-  deleteField() {
+  deleteOutOfSight() {
     const link = new Link();
+    const remove = Reflect[ordinary('"deleteProperty"')];
     whileWriting(
       100,
-      () => (delete link.next, delete link.weight, (link.weight = 1.5), (link.next = link)),
+      () => (remove(link, "next"), remove(link, "weight"), (link.weight = 1.5), (link.next = link)),
       () => oneOf(link.next?.name, "link", undefined),
       () => oneOf(link.weight * 2, 3, NaN),
       () => ((link.next = link), oneOf({ ...link }.weight, 1.5, undefined)),
     );
     same(sortedKeys(link), "name,next,weight");
+  },
+
+  deleteInSight() {
+    class Job {
+      id = 0;
+      owner?: Job = this;
+      cost?: number = 1.5;
+    }
+    const job = new Job();
+    whileWriting(
+      5000,
+      i => (delete job.owner, delete job.cost, (job.cost = 1.5), (job.owner = job)),
+      () => (oneOf(job.owner?.id, 0, undefined), oneOf(job.cost * 2, 3, NaN)),
+      () => {
+        const { owner, cost } = job;
+        (oneOf(owner, job, undefined), oneOf(cost, 1.5, undefined), oneOf({ ...job }.cost, 1.5, undefined));
+      },
+      () => ((job.owner = job), (job.cost = 1.5)),
+    );
+    same(sortedKeys(job), "cost,id,owner");
   },
 
   nullishInTypedField() {
@@ -190,7 +227,9 @@ const cases = {
       o => (oneOf(o.weight + 1, 2.5, "text1"), same(o.next, o)),
       o => (o.name = "changed"),
     );
-    objects.forEach((o, i) => same(`${Object.keys(o)} ${o.weight} ${o.name}`, `weight,next,name ${i % 20 ? 1.5 : text} changed`));
+    objects.forEach((o, i) =>
+      same(`${Object.keys(o)} ${o.weight} ${o.name}`, `weight,next,name ${i % 20 ? 1.5 : text} changed`),
+    );
   },
 
   placeIsReused() {
@@ -217,13 +256,31 @@ const cases = {
     }
   },
 
+  firstCallOfGetter() {
+    const make = (i: number) => {
+      const table = ordinary('{"key":1}');
+      const key = Object.keys(table)[0];
+      const getters = [() => 1, () => table[key], () => one];
+      const one = table.key;
+      return Object.defineProperty({ table }, "value", { get: getters[i % 3] });
+    };
+    const box = [make(0)];
+    const read = () => oneOf(box[0].value, 1, undefined);
+    whileWriting(3000, i => (delete box[0].table.key, (box[0] = make(i))), read, read, read);
+  },
+
   listsOfProperties() {
     const check = (copy: object) => {
       for (const [key, value] of Object.entries(copy)) same(value, key === "id" ? 0 : key);
     };
     lockstep<Options>(
       () => ({ id: 0 }),
-      (o, i) => ((o["k" + (i % 7)] = "k" + (i % 7)), (o.label = "label"), Object.assign(o, { more: "more" }), delete o["k" + (i % 5)]),
+      (o, i) => (
+        (o["k" + (i % 7)] = "k" + (i % 7)),
+        (o.label = "label"),
+        Object.assign(o, { more: "more" }),
+        delete o["k" + (i % 5)]
+      ),
       o => (check(o), check({ ...o }), check({ other: "other", ...o })),
       o => (check(JSON.parse(JSON.stringify(o))), check(Object.assign({}, o))),
       ({ id, ...rest }) => check(rest),
@@ -237,7 +294,7 @@ const cases = {
         () => {
           let stores = 0;
           try {
-            for (;;) (counter.value = (stores + 1) | 0), stores++;
+            for (;;) ((counter.value = (stores + 1) | 0), stores++);
           } catch {}
           return stores | 0;
         },
@@ -276,7 +333,10 @@ const cases = {
       };
     const classes = Array.from({ length: N }, stamper);
     for (const make of [() => ({ id: 0 }), () => new Map()]) {
-      const objects = lockstep(make, ...classes.map(Stamp => o => (same(Stamp.has(o), false), new Stamp(o), same(Stamp.add(o), 1))));
+      const objects = lockstep(
+        make,
+        ...classes.map(Stamp => o => (same(Stamp.has(o), false), new Stamp(o), same(Stamp.add(o), 1))),
+      );
       for (const o of objects) for (const Stamp of classes) same(Stamp.add(o), 2);
     }
   },
@@ -318,7 +378,7 @@ const cases = {
           Atomics.add(shared, "overflows", 1);
           Atomics.add(shared, "big", 1n);
           Atomics.sub(shared, "extra" + scale, 1);
-          for (let next; (next = shared.head), Atomics.compareExchange(shared, "head", next, { next }) !== next; );
+          for (let next; (next = shared.head), Atomics.compareExchange(shared, "head", next, { next }) !== next;);
         }
       }),
     );
@@ -353,10 +413,14 @@ const cases = {
     });
 
     const read = (o: Link) => o.weight;
-    for (const o of [new Link(), { weight: 1.5, name: "literal" }] as Link[]) {
+    for (const o of [
+      new Link(),
+      { weight: 1.5, name: "literal" },
+      structuredClone({ weight: 1.5, name: "" }),
+    ] as Link[]) {
       const keys = Object.keys(o).join();
       same(Thread.restrict(o), o);
-      for (let i = 0; i < 50; i++) (o.weight = read(o) + 1), (o.added = i), (o[0] = i);
+      for (let i = 0; i < 50; i++) ((o.weight = read(o) + 1), (o.added = i), (o[0] = i));
       together(() => {
         for (let i = 0; i < 20; i++) {
           for (const access of [
@@ -389,6 +453,8 @@ const cases = {
             () => Object.defineProperty(o, "fresh", { get() {} }),
             () => Object.setPrototypeOf(o, null),
             () => Object.freeze(o),
+            () => Object.isFrozen(o),
+            () => Object.isExtensible(o),
             () => Object.create(o).weight,
             () => Atomics.add(o, "weight", 1),
             () => Thread.restrict(o),

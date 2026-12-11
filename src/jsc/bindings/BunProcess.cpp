@@ -112,6 +112,7 @@ extern "C" uint32_t Bun__setUmask(uint32_t);
 #define umask Bun__setUmask
 #endif
 #include "JSNextTickQueue.h"
+#include "SharedStandardOutput.h"
 #include <JavaScriptCore/VMGroup.h>
 #include "ProcessBindingUV.h"
 #include "ProcessBindingNatives.h"
@@ -1779,7 +1780,7 @@ extern "C" bool Bun__NODE_NO_WARNINGS();
 #if OS(WINDOWS)
 extern "C" bool Bun__Process__writeAllToStdio(int descriptor, const char* bytes, size_t length);
 
-static int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
+int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 {
     return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size()) ? 0 : EIO;
 }
@@ -1803,7 +1804,7 @@ static bool waitUntilWritable(int descriptor)
     return ready == 1;
 }
 
-static int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
+int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 {
     while (!bytes.empty()) {
         ssize_t written = ::write(descriptor, bytes.data(), bytes.size());
@@ -3367,23 +3368,15 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
-extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
-extern "C" void Bun__ConsoleObject__unlockStream(bool isStderr);
-
-static int writeToSharedStandardDescriptor(int fd, std::span<const char> bytes)
+static StandardOutputKind kindOfStandardOutput(JSC::VM& vm, int fd)
 {
-    // Another thread may detach the buffer while this one waits.
-    Vector<char, 512> copy;
-    if (!copy.tryAppend(bytes))
-        return ENOMEM;
-    JSC::BlockingScope blocking;
-    Bun__ConsoleObject__lockStream(fd == 2);
-    int error = writeToStandardDescriptor(fd, copy.span());
-    Bun__ConsoleObject__unlockStream(fd == 2);
-    return error;
+    BunProcessStdinFdType type = Bun__Process__getStdinFdType(Bun::vm(vm), fd);
+    if (type == BunProcessStdinFdType::file)
+        return StandardOutputKind::Synchronous;
+    return type == BunProcessStdinFdType::pipe ? StandardOutputKind::Pipe : StandardOutputKind::Socket;
 }
 
-// write(data) of a stream for which no sink could be opened, or which threads share. It takes what write() of a sink takes and answers as that does: a number, or a promise that is rejected.
+// write(data) of a stream for which no sink could be opened, or which threads share. It takes what write() of a sink takes and answers as that does: a number, or a promise.
 static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* globalObject, CallFrame* callFrame, int fd)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3391,9 +3384,13 @@ static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* g
     JSValue data = callFrame->argument(0);
     size_t length = 0;
     int error = 0;
+    JSValue resultWithThreads;
     auto write = [&](std::span<const uint8_t> bytes) {
         length = bytes.size();
-        error = JSC::threadsEnabled() ? writeToSharedStandardDescriptor(fd, byteCast<char>(bytes)) : writeToStandardDescriptor(fd, byteCast<char>(bytes));
+        if (JSC::threadsEnabled())
+            resultWithThreads = writeToSharedStandardOutput(globalObject, fd, kindOfStandardOutput(vm, fd), byteCast<char>(bytes));
+        else
+            error = writeToStandardDescriptor(fd, byteCast<char>(bytes));
     };
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(data)) {
         if (!view->isDetached())
@@ -3407,6 +3404,9 @@ static JSC::EncodedJSValue writeWithoutDescriptorOfItsOwn(JSC::JSGlobalObject* g
         write(byteCast<uint8_t>(bytes.span()));
     } else
         return Bun::throwError(globalObject, scope, data.isUndefinedOrNull() ? ErrorCode::ERR_STREAM_NULL_VALUES : ErrorCode::ERR_INVALID_ARG_TYPE, "write() expects a string, ArrayBufferView, or ArrayBuffer"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (resultWithThreads)
+        return JSValue::encode(resultWithThreads);
     if (error)
         return JSValue::encode(JSC::JSPromise::rejectedPromise(globalObject, createSystemError(globalObject, "write"_s, error)));
     return JSValue::encode(jsNumber(length));

@@ -27,7 +27,7 @@ const testsKindOfCell = {
 
 const writesToStandardDescriptor = {
   args: { data: b.any },
-  returns: b.union(b.f64, b.instance("Promise").holding({ value: b.f64, reason: b.any })).fresh,
+  returns: b.union(b.f64, b.instance("Promise")),
   capability: "heap",
   throws: true,
   uses: { data: [b.readsContents()] },

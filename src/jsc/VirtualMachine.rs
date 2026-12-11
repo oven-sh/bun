@@ -2146,7 +2146,7 @@ impl VirtualMachine {
     ///     everything registered as stoppable closed natively (servers,
     ///     listeners, sockets, watchers, subprocess/pipe/tty handles, in-flight
     ///     fetch/S3/Bun.build aborted or cancelled), socket groups and the DNS
-    ///     channel closed.
+    ///     channel closed; the realm's `Thread`s go through A and B.
     ///  B. release — OS-level cron calls, memory pressure watch,
     ///     user and GC-controller timers cancelled; child
     ///     workers joined; this VM's sqlite connections closed; **the wait**:
@@ -2167,10 +2167,6 @@ impl VirtualMachine {
     /// the exit handlers have run.
     unsafe fn teardown(&self, kind: Teardown) -> bool {
         let hooks = runtime_hooks();
-
-        if kind != Teardown::JsThread {
-            self.shut_down_js_threads();
-        }
 
         // ---- A. no more script; stop phase ------------------------------------
         // The user's last word was the exit handlers (`on_exit`, before this).
@@ -2193,6 +2189,12 @@ impl VirtualMachine {
                 second == SweepResult::Idle,
                 "a native close path registered a stoppable resource during teardown"
             );
+        }
+        // After the sweeps, since a thread can be blocked on something that they close.
+        if kind != Teardown::JsThread && self.js_thread_group().is_some() {
+            self.shut_down_js_threads();
+            // Again, for the modules that they loaded meanwhile.
+            self.forbid_script();
         }
         teardown_log!("teardown: stopped");
 
@@ -2719,6 +2721,8 @@ pub struct RuntimeHooks {
     pub stop_active_handles_for_vm_teardown: unsafe fn(vm: &VirtualMachine) -> SweepResult,
     /// Teardown only (never on a live VM): unlink every remaining EventLoopTimer.
     pub disarm_all_timers_for_vm_teardown: fn(),
+    /// The realm runs no more tasks: writes what its threads gave `process.send()`, without calling back.
+    pub send_last_messages_of_threads: fn(&VirtualMachine),
 }
 
 bun_io::link_impl_EventLoopCtx! {
@@ -4949,8 +4953,8 @@ impl VirtualMachine {
             return Ok(Ok(specifier.clone()));
         }
 
-        // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         jsc_vm.take_loader_settings();
+        // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
         if mode == ResolveMode::Esm {

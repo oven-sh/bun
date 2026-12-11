@@ -11,7 +11,7 @@ use crate::ipc::{
 };
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult, js_threads};
+use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult, Ticket, js_threads};
 use bun_ptr::Attached;
 use bun_threading::Guarded;
 
@@ -67,11 +67,26 @@ fn do_send_err(
     Err(global_object.throw_value(ex))
 }
 
-struct MessageOfThread(IPC::SendHandle);
+struct MessageOfThread {
+    data: bun_io::StreamBuffer,
+    callbacks: IPC::CallbackList,
+    _main_thread: Ticket,
+}
 
-// SAFETY: it has no handle, and any thread of the realm may unprotect its callback. Only the main
-// thread takes one out of the queue, while it runs script. What is left at teardown is never dropped.
+// SAFETY: whichever thread protects the callback, that is recorded in the main thread's heap, which
+// the ticket keeps alive. Only the main thread takes a message out of the queue.
 unsafe impl Send for MessageOfThread {}
+
+impl MessageOfThread {
+    fn send(self, ipc: Option<&SendQueue>, global: &JSGlobalObject) -> JsResult<()> {
+        let message = IPC::SendHandle {
+            data: self.data,
+            handle: None,
+            callbacks: self.callbacks,
+        };
+        SendQueue::send_serialized(ipc, global, message)
+    }
+}
 
 /// What `Thread`s have passed to `process.send()`. Only the main thread has the channel.
 static MESSAGES_OF_THREADS: Guarded<VecDeque<MessageOfThread>> = Guarded::new(VecDeque::new());
@@ -91,11 +106,11 @@ fn send_through_main_thread(
     if IPC::serialize(mode, &mut data, global, message, is_internal).is_err() {
         return SerializeAndSendResult::Failure;
     }
-    let message = MessageOfThread(IPC::SendHandle {
+    let message = MessageOfThread {
         data,
-        handle: None,
         callbacks: IPC::CallbackList::init(callback, global),
-    });
+        _main_thread: global.bun_vm().ticket_of_root(),
+    };
     MESSAGES_OF_THREADS.lock().push_back(message);
     js_threads::post_to_root(global, JSValue::UNDEFINED, |global, _| {
         send_messages_of_threads(global)
@@ -111,10 +126,35 @@ fn send_messages_of_threads(global: &JSGlobalObject) -> JsResult<()> {
     }
     let count = MESSAGES_OF_THREADS.lock().len();
     for message in (0..count).map_while(|_| MESSAGES_OF_THREADS.lock().pop_front()) {
-        let ipc = get_ipc_instance(vm).map(IPCInstance::data);
-        SendQueue::send_serialized(ipc, global, message.0)?;
+        message.send(get_ipc_instance(vm).map(IPCInstance::data), global)?;
     }
     Ok(())
+}
+
+fn take_messages_of_threads(vm: &VirtualMachine) -> VecDeque<MessageOfThread> {
+    if !js_threads::enabled() || !vm.is_main_thread.get() {
+        return VecDeque::new();
+    }
+    core::mem::take(&mut *MESSAGES_OF_THREADS.lock())
+}
+
+/// `RuntimeHooks::send_last_messages_of_threads`
+pub(crate) fn send_last_messages_of_threads(vm: &VirtualMachine) {
+    #[inline(never)]
+    fn send_all(vm: &VirtualMachine) {
+        for mut message in take_messages_of_threads(vm) {
+            let ipc = get_ipc_instance(vm).map(IPCInstance::data);
+            if ipc.is_some_and(SendQueue::is_connected) {
+                message.callbacks = IPC::CallbackList::None;
+                crate::dispatch::fold(message.send(ipc, vm.global()));
+            }
+        }
+    }
+    bun_removable_features::call_removable!(Ipc, ReturnDefault, send_all, vm);
+}
+
+pub(crate) fn release_for_vm_teardown(vm: &VirtualMachine) {
+    drop(take_messages_of_threads(vm));
 }
 
 fn note_disconnected(vm: &VirtualMachine) {

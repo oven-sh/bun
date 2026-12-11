@@ -5412,7 +5412,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         let file = self.file();
         let hir = self.c.hir(file);
-        // `typeParametersToTypeParameterDeclarations` only has those of a symbol with `SymbolFlagsFunction`.
+        // `typeParametersToTypeParameterDeclarations` has none for a member: its symbol is never a function, a class,
+        // an interface or a type alias.
         if !hir[f].type_params.is_empty()
             || hir.jsdoc_type(JsDocTypeOwner::Fn(f)).is_none()
             || !matches!(hir[f].kind, FnKind::Decl | FnKind::Expr | FnKind::Arrow)

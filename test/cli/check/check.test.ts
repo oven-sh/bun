@@ -3893,6 +3893,46 @@ export const a: number[] = [file, one, two];
       );
     });
 
+    // `SerializeTypeParametersForSignature` takes the type parameters of the symbol of the function. Those of a type
+    // alias come first, so the declaration file has `f<A, B>(x: U): U`, `g(x: U): U` and `h<U>(x: U): U`.
+    test("a JavaScript function with a `@type` tag has the type parameters of the `@typedef` of its name in the declaration file", async () => {
+      const compilerOptions = { ...JSON.parse(tsconfig).compilerOptions, allowJs: true };
+      using dir = project({
+        "tsconfig.json": JSON.stringify({ compilerOptions, files: ["b.ts"], references: [{ path: "./a" }] }),
+        "a/tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            ...compilerOptions,
+            checkJs: true,
+            noEmit: false,
+            composite: true,
+            outDir: "dist",
+            rootDir: "src",
+          },
+          include: ["src"],
+        }),
+        "a/src/x.js": `/**
+ * @template A, B
+ * @typedef {[A, B]} f
+ */
+/** @type {<U>(x: U) => U} */
+export function f(x) { return x; }
+/** @typedef {string} g */
+/** @type {<U>(x: U) => U} */
+export function g(x) { return x; }
+/** @type {<U>(x: U) => U} */
+export function h(x) { return x; }
+`,
+        "b.ts": `import { f, g, h } from "./a/src/x";\nf<1>(1);\ng<1>(1);\nh<1, 2>(1);\n`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "b.ts(2,3): error TS2558: Expected 2 type arguments, but got 1.
+        b.ts(3,3): error TS2558: Expected 0 type arguments, but got 1.
+        b.ts(4,3): error TS2558: Expected 1 type arguments, but got 2."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     const options = {
       strict: true,
       composite: true,
@@ -11109,6 +11149,45 @@ j2 = j1;
           Type '{ d: 1; }' provides no match for the signature '(x: { [D<T>.k]: 1; }): void'.
         a.ts(8,1): error TS2322: Type '{ j: 1; }' is not assignable to type '(x: { [J.k]: 1; }) => void'.
           Type '{ j: 1; }' provides no match for the signature '(x: { [J<V>.k]: 1; }): void'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // `typeParametersToTypeParameterDeclarations`: the type parameters of a type alias come before those of a function
+    // of the same name, and an import of the same name has none to hide those of the function.
+    test("a type alias that qualifies a name in the text of a signature has its type parameters", async () => {
+      using dir = project({
+        "types.ts": `export type F = string;\n`,
+        "a.ts": `import { F } from "./types";
+type A<T extends object = {}> = T[];
+namespace A { export declare const k: unique symbol; }
+function F<U>(x: U) { return x; }
+namespace F { export declare const k: unique symbol; }
+type G<T> = T[];
+function G<U>(x: U) { return x; }
+namespace G { export declare const k: unique symbol; }
+declare let a1: (x: { [A.k]: 1 }, y: { [A.k]: 2 }) => boolean;
+declare let a2: (x: { [A.k]: 1 }, y: { [A.k]: 2 }) => x is { [A.k]: 1 };
+a2 = a1;
+declare let f1: { f: 1 };
+declare let f2: (x: { [F.k]: 1 }) => void;
+f2 = f1;
+declare let g1: (x: unknown) => x is { [G.k]: 1 };
+declare let g2: (x: unknown) => x is { [G.k]: 2 };
+g2 = g1;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(11,1): error TS2322: Type '(x: { [A.k]: 1; }, y: { [A.k]: 2; }) => boolean' is not assignable to type '(x: { [A.k]: 1; }, y: { [A.k]: 2; }) => x is { [A.k]: 1; }'.
+          Signature '(x: { [A<T extends object = {}>.k]: 1; }, y: { [A.k]: 2; }): boolean' must be a type predicate.
+        a.ts(14,1): error TS2322: Type '{ f: 1; }' is not assignable to type '(x: { [F.k]: 1; }) => void'.
+          Type '{ f: 1; }' provides no match for the signature '(x: { [F<U>.k]: 1; }): void'.
+        a.ts(17,1): error TS2322: Type '(x: unknown) => x is { [G.k]: 1; }' is not assignable to type '(x: unknown) => x is { [G.k]: 2; }'.
+          Type predicate 'x is { [G<T>.k]: 1; }' is not assignable to 'x is { [G<T>.k]: 2; }'.
+            Type '{ [G.k]: 1; }' is not assignable to type '{ [G.k]: 2; }'.
+              Types of property '[G.k]' are incompatible.
+                Type '1' is not assignable to type '2'."
       `);
       expect(exitCode).toBe(1);
     });

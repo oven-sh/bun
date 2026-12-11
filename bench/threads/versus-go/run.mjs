@@ -1,14 +1,23 @@
 // See README.md.
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { cpus, loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { writeInputs } from "./lib/inputs.mjs";
 import { isDisturbed, printReport } from "./lib/report.mjs";
 
-const serialVariants = ["go-serial", "tuned-serial", "serial"];
-const allVariants = [...serialVariants, "go", "tuned", "threads", "workers"];
-const isGo = variant => /^(go|tuned)/.test(variant);
+const serialVariants = ["go-serial", "tuned-serial", "serial", "rust-serial"];
+const allVariants = [...serialVariants, "go", "tuned", "threads", "workers", "rust"];
+const isNative = variant => /^(go|tuned|rust)/.test(variant);
 
 // --quick divides a size by four unless it `isFixed`, and leaves out each row that `isControl`.
 // `gogc` is for tuned Go. It is off (-1) where most of what a program allocates stays alive.
@@ -29,7 +38,7 @@ const rows = [
   { name: "http", size: 80_000 },
   { name: "blocked-2k", program: "blocked", size: 2000, isFixed: true, gogc: -1 },
   { name: "blocked-100k", program: "blocked", size: 100_000, isFixed: true, gogc: -1 },
-  { name: "prettier", size: 3330, lacks: allVariants.filter(isGo) },
+  { name: "prettier", size: 3330, lacks: allVariants.filter(isNative) },
   { name: "trees", size: 18, isFixed: true, gogc: -1 },
   { name: "spawn", size: 64_000, lacks: serialVariants },
   { name: "fanout-flat", program: "fanout", size: 32_768, lacks: ["workers"], mustScale: true },
@@ -46,7 +55,7 @@ const { values, positionals } = parseArgs({
     "corpus": { type: "string" },
     "root": { type: "string", default: join(import.meta.dirname, "../../..") },
     "quick": { type: "boolean" },
-    "cores": { type: "string", default: "1,4,16" },
+    "cores": { type: "string" },
     "variants": { type: "string", default: allVariants.join() },
     "runs": { type: "string" },
     "retries": { type: "string", default: "0" },
@@ -80,7 +89,7 @@ const allowedCpus = /Cpus_allowed_list:\s*(\S+)/
   .split(",")
   .map(range => range.split("-").map(Number))
   .flatMap(([first, last = first]) => Array.from({ length: last - first + 1 }, (_, i) => first + i));
-const coreCounts = values.cores.split(",").map(text => positive("cores", text));
+const coreCounts = (values.cores ?? (values.quick ? "2,4" : "1,2,4,8")).split(",").map(text => positive("cores", text));
 const mostCores = Math.max(...coreCounts);
 const variants = values.variants.split(",");
 const timeout = positive("timeout") * 1000;
@@ -147,9 +156,12 @@ async function outputOf(cmd, env) {
 
 const goVersion = await outputOf(["go", "env", "GOVERSION"]);
 const goDirectory = cachePath("go", goVersion, "{*.go,go.mod}");
+const rustVersion = variants.some(name => name.startsWith("rust")) && (await outputOf(["rustc", "--version"]));
+const rustPath = cachePath("rust", rustVersion, "rust/**/*.{rs,toml,lock}");
 
 function executable(program, variant) {
-  if (!isGo(variant)) return join(directory, `${program}-${variant}`);
+  if (variant.startsWith("rust")) return rustPath;
+  if (!isNative(variant)) return join(directory, `${program}-${variant}`);
   return join(goDirectory, variant.replace("-serial", "") + (program === "http" ? "-http" : ""));
 }
 
@@ -202,7 +214,7 @@ async function measure(row, { variant, cores, round, trainee, profile }, ranked)
     Object.assign(env, { LOAD: executable("http", "go"), LOAD_CPUS: ranked.slice(cores, 2 * cores + 1).join() });
   }
   const cmd = ["taskset", "-c", own.join(), trainee ?? executable(row.program, variant)];
-  if (isGo(variant)) cmd.push(row.program, serialVariants.includes(variant) ? "serial" : "parallel");
+  if (isNative(variant)) cmd.push(row.program, serialVariants.includes(variant) ? "serial" : "parallel");
   if (values.keep && round === 1) console.error(...Object.entries(env).map(entry => entry.join("=")), ...cmd);
 
   const idleBefore = idleTimes();
@@ -256,10 +268,23 @@ async function buildGo(variant, isHttp) {
 }
 
 for (const variant of ["go", "tuned"]) for (const isHttp of [false, true]) await buildGo(variant, isHttp);
+if (rustVersion && !existsSync(rustPath)) {
+  console.error(`Building ${rustPath}`);
+  const target = join(directory, "cargo");
+  await outputOf(
+    ["cargo", "build", "--release", "--locked", "--manifest-path=rust/Cargo.toml", `--target-dir=${target}`],
+    {
+      RUSTFLAGS: process.arch === "x64" ? "-Ctarget-cpu=x86-64-v3" : "",
+    },
+  );
+  copyFileSync(join(target, "release/versus"), `${rustPath}.${process.pid}`);
+  renameSync(`${rustPath}.${process.pid}`, rustPath);
+}
 const setup = [
   `${bun} ${await outputOf([bun, "--revision"])}`,
   ...values["compile-flag"],
   goVersion + (values.gogc ? ` with --gogc=${values.gogc}` : ""),
+  rustVersion || "no Rust",
   `${allowedCpus.length} x ${cpus()[0].model}`,
   values.quick ? "quick sizes" : "full sizes",
   ...Object.entries(process.env).flatMap(entry =>
@@ -270,7 +295,7 @@ const setup = [
 const runs = [];
 for (const [program, group] of Map.groupBy(chosen, row => row.program)) {
   const wanted = allVariants.filter(variant => variants.includes(variant) && !group[0].lacks.includes(variant));
-  const compiled = wanted.filter(variant => !isGo(variant));
+  const compiled = wanted.filter(variant => !isNative(variant));
   const compileErrors = new Map(await Promise.all(compiled.map(variant => compile(program, variant))));
   // A file that was just written is mapped in larger pieces than one read from the disk, which adds about 10 MB to the RSS.
   for (const variant of values.quick ? [] : wanted.filter(variant => !compileErrors.get(variant))) {

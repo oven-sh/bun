@@ -18,7 +18,7 @@ function summarize(runs) {
   return {
     text: number(ms) + (isQuiet ? "" : "*") + range,
     isReliable: quiet.length >= 3,
-    mustScale: runs[0].mustScale && runs[0].cores >= 4,
+    neededSpeedup: runs[0].mustScale && runs[0].cores > 1 ? Math.min(2, 0.7 * runs[0].cores) : 0,
     ms,
     fastest: times[0],
     slowest: times.at(-1),
@@ -37,8 +37,8 @@ function compare(js, serial, ...rivals) {
   const least = key => Math.min(...go.map(cell => cell[key]));
   let verdict = "within noise";
   if (js.fastest > least("slowest")) verdict = "lost";
-  else if (js.mustScale && !serial?.ms) verdict = "needs the serial variant";
-  else if (js.mustScale && serial.ms < 2 * js.ms) verdict = "lost: not parallel";
+  else if (js.neededSpeedup && !serial?.ms) verdict = "needs the serial variant";
+  else if (js.neededSpeedup && serial.ms < js.neededSpeedup * js.ms) verdict = "lost: not parallel";
   else if (js.rss >= least("rss")) verdict = "lost on memory";
   else if (js.slowest < least("fastest")) verdict = "WON";
   const isReliable = [js, ...rivals].every(cell => cell?.isReliable);
@@ -57,7 +57,13 @@ export function printReport(runs) {
   const names = distinct(run => run.name);
   const cell = (name, variant, cores) =>
     summarize(runs.filter(run => run.name === name && run.variant === variant && run.cores === cores));
-  const serialOf = { go: "go-serial", tuned: "tuned-serial", threads: "serial", workers: "serial" };
+  const serialOf = {
+    go: "go-serial",
+    tuned: "tuned-serial",
+    threads: "serial",
+    workers: "serial",
+    rust: "rust-serial",
+  };
 
   function printTables(title, cores, labels) {
     const variants = Object.keys(labels);
@@ -67,10 +73,11 @@ export function printReport(runs) {
     if (rows.length === 0) return;
     printTable(
       `${title}: wall ms`,
-      ["", ...Object.values(labels), "time / best Go", "RSS / best Go", "verdict"],
+      ["", ...Object.values(labels), "time / Rust", "time / best Go", "RSS / best Go", "verdict"],
       rows.map(([name, cells]) => [
         name,
         ...cells.map(cell => cell?.text ?? "-"),
+        ratio(cells[2]?.ms, cells.at(-1)?.ms),
         ...compare(cells[2], cell(name, "serial", 1), cells[0], cells[1]),
       ]),
     );
@@ -95,8 +102,8 @@ export function printReport(runs) {
     );
   }
 
-  printTables("Serial", 1, { "go-serial": "Go", "tuned-serial": "tuned Go", "serial": "JS" });
-  const labels = { go: "Go", tuned: "tuned Go", threads: "Threads", workers: "Workers" };
+  printTables("Serial", 1, { "go-serial": "Go", "tuned-serial": "tuned Go", "serial": "JS", "rust-serial": "Rust" });
+  const labels = { go: "Go", tuned: "tuned Go", threads: "Threads", workers: "Workers", rust: "Rust" };
   for (const cores of distinct(run => run.cores).sort((a, b) => a - b))
     printTables(cores === 1 ? "1 core" : `${cores} cores`, cores, labels);
 

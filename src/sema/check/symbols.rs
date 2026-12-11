@@ -4929,7 +4929,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.get_accessor_of_kind(declarations, expected)
     }
 
-    fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
+    pub(super) fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
         let bound = self.bound(file);
         match bound.fns[func.idx()].owner {
             FnOwner::Member(m) => Some(Decl::Member(m)),

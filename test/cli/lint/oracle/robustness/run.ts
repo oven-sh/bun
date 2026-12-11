@@ -8,7 +8,12 @@ export function configOf(it: Case): [string, string] {
       files: ["**/*.{js,ts}"],
       // Only the names are needed, because typescript-eslint's rules and parser are built in.
       plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
-      languageOptions: it.file.endsWith(".ts") ? { parser: { meta: { name: "typescript-eslint/parser" } } } : {},
+      languageOptions: it.file.endsWith(".ts")
+        ? {
+            parser: { meta: { name: "typescript-eslint/parser" } },
+            parserOptions: { projectService: it.compilerOptions !== undefined },
+          }
+        : {},
       rules: it.rules,
       linterOptions: unused,
     };

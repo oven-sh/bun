@@ -4,10 +4,11 @@ use bun_lint::types::utils::{
     FunctionSignature, get_enum_types, get_enum_value_type, get_static_member_access_value,
     get_type_flags, is_number_like, is_string_like,
 };
-use bun_lint::types::{IdMap, IdSet, SyntaxKind, TsNode, Type, TypeFlags};
+use bun_lint::types::{IdMap, IdSet, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
 use bun_lint::utils::ts_utils::get_parent_function_node;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 
 /// Disallow assigning non-enum values to enum typed locations.
 pub struct NoUnsafeEnumAssignment;
@@ -38,6 +39,11 @@ const UNSAFE_ENUM_RETURN: &Message = &Message::new(
 );
 
 const MAXIMUM_DEPTH: u32 = 5;
+
+/// If this many instantiations of one type alias nest, they're infinite, like `type A<T> = [A<T[]>]`.
+const MAX_NESTED_INSTANTIATIONS: usize = 500;
+/// A type with more parts than this is infinite too.
+const MAX_PARTS: usize = 10_000;
 
 type Context<'a> = Cx<'a, NoUnsafeEnumAssignment>;
 
@@ -110,6 +116,8 @@ fn is_mismatched_enum_assignment_types<'a>(sender_type: Type<'a>, receiver_type:
 #[derive(Default)]
 struct TypeCache<'a> {
     generic_types: IdMap<Type<'a>, bool>,
+    /// Type aliases with infinitely many instantiations. They count as generic.
+    infinite_aliases: FxHashSet<TsSymbol<'a>>,
     top_level_mismatches: FxHashMap<(Type<'a>, Type<'a>), bool>,
     /// The pairs the current comparison has visited. Without it, recursive types would be visited endlessly.
     visited: FxHashSet<(Type<'a>, Type<'a>)>,
@@ -131,12 +139,22 @@ impl<'a> TypeCache<'a> {
         let mut open = Vec::new();
         let mut entered = ty;
         loop {
-            let generic = entered.has_flags(TypeFlags::INSTANTIABLE);
+            let generic = entered.has_flags(TypeFlags::INSTANTIABLE)
+                || !self.infinite_aliases.is_empty()
+                    && entered.alias_symbol().is_some_and(|it| self.infinite_aliases.contains(&it));
             self.generic_types.insert(entered, generic);
             if generic {
                 break;
             }
             open.push((entered, parts_of(entered)));
+            if open.len() % (2 * MAX_NESTED_INSTANTIATIONS) == 0 {
+                let mut instantiations: FxHashMap<TsSymbol<'a>, usize> = FxHashMap::default();
+                for alias in open.iter().filter_map(|it| it.0.alias_symbol()) {
+                    *instantiations.entry(alias).or_insert(0) += 1;
+                }
+                let infinite = instantiations.into_iter().filter(|it| it.1 >= MAX_NESTED_INSTANTIATIONS);
+                self.infinite_aliases.extend(infinite.map(|it| it.0));
+            }
             // Find the next part that isn't cached yet.
             entered = loop {
                 let Some((_, parts)) = open.last_mut() else {
@@ -267,12 +285,14 @@ fn describe_enum_types(types: &[Type]) -> Vec<u8> {
     let mut enum_names: Vec<Vec<u8>> = Vec::new();
     let mut enum_types = IdSet::new();
     let mut visited = IdSet::new();
-    let mut pending = types.to_vec();
-    while let Some(ty) = pending.pop() {
+    let mut pending = VecDeque::from(types.to_vec());
+    let mut parts = 0;
+    while let Some(ty) = pending.pop_front().filter(|_| parts < MAX_PARTS) {
         let constrained_type = get_constraint_type(ty);
         if !visited.insert(constrained_type) {
             continue;
         }
+        parts += 1;
         // `get_enum_types` returns one entry per enum member.
         let new_enum_types = get_enum_types(constrained_type)
             .into_iter()

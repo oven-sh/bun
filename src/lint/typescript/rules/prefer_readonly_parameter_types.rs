@@ -1,6 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_intersection_type, is_object_type, is_union_type};
-use bun_lint::types::utils::{self, ReadonlynessOptions, is_type_readonly, type_matches_some_specifier};
+use bun_lint::types::utils::{self, MAX_TYPE_DEPTH, ReadonlynessOptions, is_type_readonly, type_matches_some_specifier};
 use bun_lint::types::{
     CheckFlags, IdMap, IdSet, ModifierFlags, NodeFlags, SymbolFlags, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags,
 };
@@ -63,6 +63,9 @@ fn property_is_readonly(property: TsSymbol<'_>) -> bool {
 struct Recurser<'o, 'a> {
     options: &'o ReadonlynessOptions,
     seen_types: IdSet<Type<'a>>,
+    depth: u32,
+    /// True if a type turned out to be infinite. Everything counts as readonly then.
+    is_infinite: bool,
 }
 
 impl<'a> Recurser<'_, 'a> {
@@ -110,9 +113,17 @@ impl<'a> Recurser<'_, 'a> {
     }
 
     fn is_type_readonly_recurser(&mut self, ty: Type<'a>) -> bool {
-        if !bun_core::StackCheck::init().is_safe_to_recurse() {
+        self.is_infinite |= self.depth == MAX_TYPE_DEPTH;
+        if self.is_infinite {
             return true;
         }
+        self.depth += 1;
+        let result = self.is_type_readonly_at_this_depth(ty);
+        self.depth -= 1;
+        result
+    }
+
+    fn is_type_readonly_at_this_depth(&mut self, ty: Type<'a>) -> bool {
         self.seen_types.insert(ty);
         if type_matches_some_specifier(ty, &self.options.allow) {
             return true;
@@ -219,7 +230,7 @@ impl Rule for PreferReadonlyParameterTypes {
             let ty = get_parameter_type(param, is_oxlint);
             let is_mutable = *cx.state.get_or_insert_with(ty, || {
                 let is_readonly = match is_oxlint {
-                    true => Recurser { options: &self.readonlyness, seen_types: IdSet::new() }
+                    true => Recurser { options: &self.readonlyness, seen_types: IdSet::new(), depth: 0, is_infinite: false }
                         .is_type_readonly_recurser(ty),
                     false => is_type_readonly(ty, &self.readonlyness),
                 };

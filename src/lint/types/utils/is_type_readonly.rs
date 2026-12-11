@@ -1,7 +1,7 @@
 //! `isTypeReadonly.ts`
 
 use super::{
-    Names, TypeOrValueSpecifier, get_type_of_property_of_type, has_room_on_the_stack,
+    MAX_TYPE_DEPTH, Names, TypeOrValueSpecifier, get_type_of_property_of_type,
     parse_type_or_value_specifiers, type_matches_some_specifier,
 };
 use crate::options::Object;
@@ -40,6 +40,9 @@ impl ReadonlynessOptions {
 struct Recurser<'o, 'a> {
     options: &'o ReadonlynessOptions,
     seen_types: IdSet<Type<'a>>,
+    depth: u32,
+    /// True if a type turned out to be infinite. Everything counts as readonly then.
+    is_infinite: bool,
 }
 
 /// `hasSymbol(node) && isSymbolFlagSet(node.symbol, ts.SymbolFlags.Method)`
@@ -165,9 +168,17 @@ impl<'a> Recurser<'_, 'a> {
 
     /// `Mutable` or `Readonly`.
     fn is_type_readonly_recurser(&mut self, ty: Type<'a>) -> Readonlyness {
-        if !has_room_on_the_stack() {
+        self.is_infinite |= self.depth == MAX_TYPE_DEPTH;
+        if self.is_infinite {
             return Readonlyness::Readonly;
         }
+        self.depth += 1;
+        let result = self.is_type_readonly_at_this_depth(ty);
+        self.depth -= 1;
+        result
+    }
+
+    fn is_type_readonly_at_this_depth(&mut self, ty: Type<'a>) -> Readonlyness {
         self.seen_types.insert(ty);
 
         let allow = &self.options.allow;
@@ -235,6 +246,8 @@ pub fn is_type_readonly(ty: Type, options: &ReadonlynessOptions) -> bool {
     let mut recurser = Recurser {
         options,
         seen_types: IdSet::new(),
+        depth: 0,
+        is_infinite: false,
     };
     recurser.is_type_readonly_recurser(ty) == Readonlyness::Readonly
 }

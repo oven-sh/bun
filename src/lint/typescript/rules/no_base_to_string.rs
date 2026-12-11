@@ -33,6 +33,9 @@ pub enum Usefulness {
     Sometimes,
 }
 
+/// An array or tuple type with more arrays and tuples inside it than this is infinite.
+const MAX_PARTS: usize = 1000;
+
 /// State for computing one expression's certainty.
 #[derive(Default)]
 struct Walk<'a> {
@@ -263,6 +266,14 @@ impl NoBaseToString {
         let mut assumed = Vec::new();
         let mut others = Vec::new();
         while let Some(t) = walk.pending.pop() {
+            // An infinite type, like `type A<T> = readonly [A<[T]>]`. Upstream overflows its stack.
+            if assumed.len() == MAX_PARTS {
+                walk.pending.clear();
+                walk.reached_from.clear();
+                walk.assumed = None;
+                walk.is_always.insert(ty, true);
+                return true;
+            }
             assumed.push(t);
             walk.examining = Some(t);
             walk.found_non_always = false;

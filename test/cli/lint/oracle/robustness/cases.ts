@@ -26,7 +26,10 @@ export type Case = {
   /** Report unused disable comments as errors. */
   reportsUnusedDirectives?: boolean;
   args?: string[];
-  /** `compilerOptions` for a `tsconfig.json`. Without them, no `tsconfig.json` is written. */
+  /**
+   * `compilerOptions` for a `tsconfig.json`. Without them, no `tsconfig.json` is written. With `eslint: true`, rules can
+   * only use types if they're present.
+   */
   compilerOptions?: Record<string, unknown>;
   /** The expected number of `-f unix` lines per rule. */
   reports?: Record<string, number>;
@@ -728,6 +731,59 @@ export {};
       })),
     ];
   })(),
+
+  // ── infinite types: these rules followed one until the stack was full, or forever, which took gigabytes of memory ──
+  ...(
+    [
+      [
+        "no-unnecessary-type-assertion",
+        "type A<O = {}> = (<N = {}>(options: N) => A<O & N>) & ((command: string) => void);\n" +
+          "declare const a: A;\ndeclare const value: object;\nvalue as unknown as typeof a;\n",
+        0,
+      ],
+      [
+        "no-unnecessary-type-parameters",
+        "type A<O = {}> = O extends string ? 0 : { a: A<{ a: O }>; b: Promise<A<[O]>> };\nexport const f = <T extends A>(x: T) => x;\n",
+        0,
+      ],
+      [
+        "no-unsafe-assignment",
+        "type A<O = {}> = readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "no-unsafe-enum-assignment",
+        "type A<O = {}> = readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
+      [
+        "no-unsafe-enum-assignment",
+        "enum E { A }\ninterface A<O = {}> { e: E; o: O; n: A<{ a: O }> }\n" +
+          "declare const a: { e: number; o: {}; n: any };\nexport const b: A = a;\n",
+        1,
+      ],
+      [
+        "prefer-readonly-parameter-types",
+        "type A<O = {}> = readonly [O, A<readonly [O]>, A<{ readonly a: O }>];\nexport function f(a: A) {}\n",
+        0,
+      ],
+      [
+        "no-base-to-string",
+        "type A<O = 1> = readonly [O, A<readonly [O]>, A<readonly [O, O]>];\ndeclare const a: A;\nString(a);\n",
+        0,
+      ],
+    ] as const
+  ).map(([rule, text, reports], i): Case => ({
+    name: `${rule} with an infinite type (${i})`,
+    file: "a.ts",
+    text: () => text,
+    rules: { [`@typescript-eslint/${rule}`]: "error" },
+    eslint: true,
+    compilerOptions: { strict: true },
+    reports: reports ? { [`@typescript-eslint/${rule}`]: reports } : {},
+    ...(reports && { matches: /the expected enum 'E'\./ }),
+    exitCode: reports,
+  })),
 
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {

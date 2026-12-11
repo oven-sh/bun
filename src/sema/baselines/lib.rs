@@ -1966,6 +1966,8 @@ fn run_one(
     };
     type AfterFile<'a> =
         &'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, bun_sema::program::FileId) + Sync);
+    // The baselines of these orders are those of one schedule, so none of the others is tried.
+    let has_own_schedule = order == CheckOrder::Isolated;
     let check = |project: Project, after_file: Option<AfterFile>| {
         let request = Request {
             compiler_options: &[],
@@ -1979,9 +1981,9 @@ fn run_one(
             threads: 1,
             libs: bun_sema_driver::Libs::Directory(setup.lib_dir.as_bytes()),
             progress: None,
-            order: setup.order,
+            order: if has_own_schedule { 1 } else { setup.order },
             plan_options: bun_sema_driver::PlanOptions {
-                discards_first_visits: setup.discards_first_visits,
+                discards_first_visits: setup.discards_first_visits && !has_own_schedule,
                 ..Default::default()
             },
             script_kinds: &[],
@@ -2025,24 +2027,73 @@ fn run_one(
         *mapped = Some(units.collect());
     };
     let has_mappers = !project.options.content_mappers.is_empty();
-    let only_collect_mapped = |checker: &mut bun_sema::check::Checker<'_, '_>,
-                               _: bun_sema::program::FileId| {
+    // The files that the program of an isolated test visits, by name, and whether each is type checked.
+    let visited: Guarded<Vec<(Vec<u8>, bool)>> = Guarded::new(Vec::new());
+    let note_file = |checker: &bun_sema::check::Checker<'_, '_>,
+                     file: bun_sema::program::FileId| {
         collect_mapped(checker);
+        let name = checker.p.files.module(file).file_name();
+        let mut visited = visited.lock();
+        if order == CheckOrder::Isolated && !visited.iter().any(|it| it.0 == name) {
+            visited.push((name.to_vec(), checker.reports_semantic_errors(file)));
+        }
+    };
+    let only_note_file = |checker: &mut bun_sema::check::Checker<'_, '_>,
+                          file: bun_sema::program::FileId| {
+        note_file(checker, file);
     };
     let write_types = |checker: &mut bun_sema::check::Checker<'_, '_>,
                        file: bun_sema::program::FileId| {
-        collect_mapped(checker);
+        note_file(checker, file);
         write_types(checker, file);
     };
     let write_dts = |checker: &mut bun_sema::check::Checker<'_, '_>,
                      file: bun_sema::program::FileId| {
-        collect_mapped(checker);
+        note_file(checker, file);
         write_dts(checker, file);
     };
+    // `getCheckerDiagnostics` and `emitInOrder`, for `isolated`: a program of its own checks, or emits and checks, each
+    // file that the check of the whole program visited, and no other. `whole` is the report of that check. Returns it
+    // with the diagnostics of an isolated test: `GetDeclarationDiagnostics` and `GetSuggestionDiagnostics` are asked of
+    // the whole program, and everything else of the programs of the files.
+    let check_each_file_alone =
+        |mut whole: Report, emits_first: bool, after_file: Option<AfterFile>| {
+            let files = std::mem::take(&mut *visited.lock());
+            // A program that visits no file has reported what these report without one.
+            if files.is_empty() {
+                return whole;
+            }
+            // `Checker::get_declaration_diagnostics` gives its diagnostics this class, which those of the check only
+            // have in a declaration file.
+            let is_of_whole_program = |it: &Diagnostic| {
+                it.category == Category::Suggestion
+                    || it.class == bun_sema::check::aot::DiagnosticClass::DeclarationFile
+                        && !bun_sema::resolve::is_declaration_file_name(&it.path)
+            };
+            whole.diagnostics.retain(is_of_whole_program);
+            for (name, _) in files {
+                let mut project = parsed_command_line();
+                project.options.trace_resolution = false;
+                project.options.emits_first = emits_first;
+                project.options.visits = bun_sema::resolve::Visits::Only(name);
+                let mut alone = check(project, after_file);
+                alone.diagnostics.retain(|it| !is_of_whole_program(it));
+                whole.diagnostics.append(&mut alone.diagnostics);
+            }
+            bun_sema_driver::sort_and_deduplicate(&mut whole.diagnostics);
+            whole
+        };
     // `compileFilesWithHost`: `preProgram` is only checked. `postProgram` emits first, and the
     // types and symbols are read from it.
     let mut trace = None;
     let report = match also {
+        // `emitInOrder`: a program of its own emits each file of an isolated test, unless `noEmitOnError` is set.
+        Also::Declarations if order == CheckOrder::Isolated && !no_emit_on_error => {
+            let mut project = project;
+            project.options.trace_resolution = false;
+            let whole = check(project, Some(&only_note_file));
+            check_each_file_alone(whole, true, Some(&write_dts))
+        }
         // `result.DTS` is what `postProgram` emits.
         Also::Declarations => {
             let mut project = project;
@@ -2050,18 +2101,42 @@ fn run_one(
             project.options.trace_resolution = false;
             check(project, Some(&write_dts))
         }
+        // typescript-go neither emits nor checks the `postProgram` of an isolated test. Here it's checked without
+        // being emitted, because the types and symbols are read from it.
+        Also::Nothing | Also::TypesAndSymbols if order == CheckOrder::Isolated => {
+            let traces_resolution = project.options.trace_resolution;
+            let after_file = match also {
+                Also::TypesAndSymbols => &write_types as AfterFile,
+                _ => &only_note_file as AfterFile,
+            };
+            let post = check(project, Some(after_file));
+            if traces_resolution {
+                // `host.tracer` also has the lines of the programs that `emitInOrder` and `getCheckerDiagnostics` make
+                // with the same options: one for each source file, and one for each file that is type checked.
+                let emitting = if no_emit_on_error {
+                    0
+                } else {
+                    post.files_loaded
+                };
+                let checking = visited.lock().iter().filter(|it| it.1).count();
+                let lines = std::iter::repeat_n(&post.resolution_trace, 1 + emitting + checking);
+                let lines: Vec<Vec<u8>> = lines.flatten().cloned().collect();
+                trace = Some(sanitize_trace(&lines, is_case_sensitive));
+            }
+            // `preErrors` and `postErrors` are computed alike, by programs that emit nothing.
+            check_each_file_alone(post, false, None)
+        }
         Also::Nothing | Also::TypesAndSymbols => {
             // `preCompilerOptions.TraceResolution = core.TSFalse`
             let mut pre = project;
             pre.options.trace_resolution = false;
             let pre = check(pre, None);
             let mut project = parsed_command_line();
-            // `emitInOrder`: an isolated `postProgram` emits nothing. Each file is emitted by a program of its own.
-            project.options.emits_first = order != CheckOrder::Isolated;
+            project.options.emits_first = true;
             let traces_resolution = project.options.trace_resolution;
             let after_file = match also {
                 Also::TypesAndSymbols => Some(&write_types as AfterFile),
-                _ => has_mappers.then_some(&only_collect_mapped as AfterFile),
+                _ => has_mappers.then_some(&only_note_file as AfterFile),
             };
             let post = check(project, after_file);
             if traces_resolution {

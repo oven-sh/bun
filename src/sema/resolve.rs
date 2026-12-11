@@ -682,6 +682,17 @@ pub struct ParseOptions {
     pub bind: crate::bind::BindOptions,
 }
 
+/// The files that the check of a program visits. TypeScript's tests with `@checkOrder` have another baseline for each.
+#[cfg(feature = "baselines")]
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub enum Visits {
+    /// Every file, in the order of the program.
+    #[default]
+    EveryFile,
+    /// `isolated`: only the file with this name.
+    Only(Vec<u8>),
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Options {
     /// `bun test --aot` and `bun check`, which go by what `bun test` allows and not by what `bun build` refuses.
@@ -712,6 +723,9 @@ pub struct Options {
     /// `Emit` comes before the check: every file is transformed, the last one first, and then they are
     /// checked. Not a TypeScript option: its tests read types and symbols from such a program.
     pub emits_first: bool,
+    /// Not a TypeScript option: its tests check the files of a program in several orders.
+    #[cfg(feature = "baselines")]
+    pub visits: Visits,
     /// `GetCurrentDirectory`
     pub current_directory: Vec<u8>,
     /// The directory that holds `lib.*.d.ts`.

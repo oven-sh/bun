@@ -4058,8 +4058,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.quick_initializers.push(resolutions);
         let constructor = self.type_of_expr(file, self.hir(file)[c].extends);
         // `resolveStructuredTypeMembers`: the members of a class need its base constructor type, so
-        // a cycle is detected here.
-        let _ = self.members(constructor);
+        // a cycle is detected here. For an intersection, that compares the signatures of its constituents.
+        let _ = self.structured_members(constructor);
         self.pop_quick_initializer();
         let is_frame_cacheable = self.leave(Query::BaseConstructor(class)).is_ok();
         if self.left_a_cycle {

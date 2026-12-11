@@ -1541,9 +1541,11 @@ us_quic_socket_context_t *us_create_quic_client_context(
 static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     if (ctx->client_udp) return ctx->client_udp;
     int err = 0;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &err, us_quic_udp_on_data, NULL);
+    /* Windows lets another socket bind one address of a wildcard's port, and take what is sent there. */
+    const int flags = LIBUS_LISTEN_EXCLUSIVE_PORT;
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &err, us_quic_udp_on_data, NULL);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &err, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &err, us_quic_udp_on_data, NULL);
     return ctx->client_udp;
 }
 

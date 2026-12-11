@@ -1,7 +1,7 @@
 import { gunzipSync, gzipSync, type Server } from "bun";
 import { fetchH3Internals } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expiredTls, isDebug, isLinux, tempDir, tls } from "harness";
+import { bunEnv, bunExe, expiredTls, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,6 +27,7 @@ const serve = () =>
     http1: false,
     routes: {
       "/hello": () => new Response("hello over h3", { headers: { "x-proto": "h3" } }),
+      "/client-port": (req, server) => new Response(String(server.requestIP(req)!.port)),
       "/echo": async req => {
         const body = await req.bytes();
         return new Response(body, {
@@ -206,6 +207,18 @@ describe("fetch protocol: http3", () => {
   test("'h3' alias", async () => {
     const res = await fetch(`${base}/hello`, { ...h3, protocol: "h3" });
     expect(await res.text()).toBe("hello over h3");
+  });
+
+  // Windows allows both binds unless the client's socket is exclusive, and the replies then go to the new socket.
+  test("the client's port cannot be bound on the address of the replies", async () => {
+    const port = Number(await (await fetch(`${base}/client-port`, h3)).text());
+    expect(port).toBeGreaterThan(0);
+    const address = { hostname: "127.0.0.1", port };
+    const bind = async () => (await Bun.udpSocket(address)).close();
+    await expect(bind()).rejects.toMatchObject({ code: isWindows ? "EACCES" : "EADDRINUSE" });
+    const serve = () =>
+      Bun.serve({ ...address, tls, http3: true, http1: false, fetch: () => new Response() }).stop(true);
+    expect(serve).toThrow(`Failed to listen on UDP port ${port}`);
   });
 
   test("POST echo with headers", async () => {

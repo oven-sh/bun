@@ -1,5 +1,5 @@
 // Writes a program for each of some npm packages that have no signatures, and prints the paths for test/corpus.ts.
-// bun test/libraries.ts <directory> [even | odd]
+// bun test/libraries.ts <directory> [even | odd | later]
 
 import { readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -123,14 +123,73 @@ const LIBRARIES = [
   ["xmlbuilder", `return d.create({ o }).end({ pretty: true });`],
   ["yargs-parser", `return d(["-ab", "--some-n", "" + n, "--x.y=z", ...words]);`],
 ];
+// prettier-ignore
+const LATER = [
+  ["accepts", `return d({ headers: { accept: "text/html, application/*;q=0." + n } }).types(["json", "html"]);`],
+  ["any-base", `return d(d.DEC, d.HEX)("12345678901234567890" + n);`],
+  ["anymatch", `return words.filter(w => d(["q*", /o.$/], w));`],
+  ["aria-query", `return Object.keys(m.roles.get(n & 1 ? "button" : "link").props);`],
+  ["base-64", `return d.decode(d.encode(s));`],
+  ["basic-auth", `return d.parse("Basic " + Buffer.from("u:" + s).toString("base64"));`],
+  ["bmp-ts", `return m.decode(m.encode({ width: 8, height: 8, data: Buffer.alloc(256, n) }).data).data[5];`],
+  ["busboy", `const out = [], b = d({ headers: { "content-type": "application/x-www-form-urlencoded" } }); await new Promise(done => b.on("field", (k, v) => out.push(k, v)).on("close", done).end("a=" + s)); return out;`],
+  ["clsx", `return d(words, { a: n > 3, b: true }, [[s]]);`],
+  ["constructs", `const root = new m.Construct(undefined, "r"); for (const w of new Set(words)) new m.Construct(root, w); return root.node.findAll().map(c => c.node.path);`],
+  ["convert-source-map", `return d.fromComment(d.fromObject(o).toComment()).toObject();`],
+  ["cookie-signature", `return d.unsign(d.sign(s, "k"), "k");`],
+  ["cssstyle", `const c = new m.CSSStyleDeclaration(); c.cssText = "margin: " + n + "px 2px; color: red"; return c.marginTop;`],
+  ["defu", `return m.defu({ nested: { n } }, o);`],
+  ["destr", `return [m.destr(JSON.stringify(o)), m.destr(s)];`],
+  ["enhanced-resolve", `return d.ResolverFactory.createResolver({ fileSystem: {} }).parse("./a" + n + "?b#c");`],
+  ["eslint-scope", `return d.analyze({ type: "Program", body: words.map(name => ({ type: "ExpressionStatement", expression: { type: "Identifier", name } })) }).globalScope.through.length;`],
+  ["esrap", `return m.print({ type: "ArrayExpression", elements: words.map(name => ({ type: "Identifier", name })) }).code;`],
+  ["event-target-shim", `const t = new m.EventTarget(); let out = ""; t.addEventListener("w", e => (out += e.w)); for (const w of words) t.dispatchEvent({ type: "w", w }); return out;`],
+  ["fast-redact", `return d({ paths: ["nested.s"] })(o);`],
+  ["filenamify", `return d("<" + s + "/?>");`],
+  ["headers-polyfill", `const h = new m.Headers(); for (const w of words) h.append(w, s); return [...h.keys()];`],
+  ["html-escaper", `return m.unescape(m.escape("<" + s + "&>"));`],
+  ["image-q", `return m.buildPaletteSync([m.utils.PointContainer.fromUint8Array(Uint8Array.from({ length: 256 }, (_, i) => i * n), 8, 8)], { colors: 4, paletteQuantization: "rgbquant" }).getPointContainer().toUint8Array().join();`],
+  ["isbot", `return [m.isbot("Googlebot/2." + n), m.isbot("Mozilla/5.0 (X11) " + s)];`],
+  ["istanbul-lib-coverage", `const c = d.createCoverageMap({}); for (const w of words) c.addFileCoverage(d.createFileCoverage(w)); return c.getCoverageSummary();`],
+  ["iterare", `return m.iterate(words).filter(w => w.length > n).map(w => w + n).toArray();`],
+  ["json-schema-traverse", `const out = []; d({ properties: { [s]: { items: [{}, { not: {} }] } } }, (_, path) => out.push(path)); return out;`],
+  ["leven", `return words.map(w => d(w, s));`],
+  ["lodash.get", `return d(o, "nested.list[0].x");`],
+  ["lolex", `const c = d.createClock(), out = []; for (const w of words) c.setTimeout(() => out.push(w), w.length); c.tick(n); return out;`],
+  ["media-typer", `return d.format(d.parse("application/vnd.a" + n + "+json"));`],
+  ["mitt", `const e = d(); let t = ""; e.on("w", w => (t += w)); for (const w of words) e.emit("w", w); return t;`],
+  ["named-placeholders", `return d()("select :a, :b", { a: n, b: s });`],
+  ["parse-bmfont-ascii", `return d('info face="a" size=' + n + "\\nchar id=1 x=2");`],
+  ["pg-protocol", `return m.serialize.bind({ values: words }).toString("hex");`],
+  ["pg-types", `return [d.getTypeParser(1009)("{" + words + "}"), d.getTypeParser(1186)(n + " days")];`],
+  ["pino-std-serializers", `return d.err(Object.assign(new TypeError(s), o)).message;`],
+  ["quick-format-unescaped", `return d("%s %d %j", [s, n, o]);`],
+  ["range-parser", `return d(1000, "bytes=0-" + n + ",2-9,-5", { combine: true });`],
+  ["secure-json-parse", `return d.parse(JSON.stringify(o));`],
+  ["simple-xml-to-json", `return m.convertXML('<a n="1"><b>' + s + "</b></a>");`],
+  ["socket.io-parser", `let out; const p = new m.Decoder(); p.on("decoded", x => (out = x)); p.add(new m.Encoder().encode({ type: 2, nsp: "/", data: ["a", o] })[0]); return out;`],
+  ["sparse-bitfield", `const b = d(); for (const w of words) b.set(w.length * 999 * n, true); return b.get(2997 * n);`],
+  ["streamsearch", `let count = 0; new d(Buffer.from("the"), found => (count += found)).push(Buffer.from(s)); return count;`],
+  ["symbol-tree", `const t = new d(); for (const w of words) t.appendChild(o, { w }); return t.childrenToArray(o).map(c => c.w);`],
+  ["tapable", `const h = new d.SyncWaterfallHook(["x"]); for (const w of words) h.tap(w, x => x + w); return h.call(n);`],
+  ["terser", `return (await m.minify("function f(a) { var b = a + " + n + "; return b * 2 }")).code;`],
+  ["type-detect", `return [o, words, s, new Map(), /a/].map(x => d(x));`],
+  ["ultrahtml", `return m.renderSync(m.parse('<p a="1"><b>' + s + "</b></p>"));`],
+  ["vfile", `const f = new m.VFile({ path: "a/b.txt", value: s }); f.extname = ".md"; return [f.path, String(f.message(s, { line: n, column: 1 }))];`],
+  ["webpack-merge", `return m.merge(o, { words, nested: { n } });`],
+  ["yallist", `return new (m.Yallist ?? m.default)(words).reverse().map(w => w + n).toArray();`],
+  ["zimmerframe", `return m.walk({ type: "A", list: words.map(w => ({ type: "B", w })) }, null, { B: x => ({ ...x, n }) });`],
+];
 
 const store = join(import.meta.dir, "../../../test/node_modules/.bun");
 const installed = readdirSync(store);
-const [directory, half] = process.argv.slice(2);
-for (const [name, body] of LIBRARIES) {
-  if (half && half !== (Bun.hash.crc32(name) % 2 ? "odd" : "even")) continue;
+const [directory, group] = process.argv.slice(2);
+for (const [name, body] of group === "later" ? LATER : LIBRARIES) {
+  if (group && group !== "later" && group !== (Bun.hash.crc32(name) % 2 ? "odd" : "even")) continue;
   const versions = installed.filter(entry => entry.startsWith(`${name}@`)).map(entry => entry.slice(name.length + 1));
   const entry = JSON.stringify(Bun.resolveSync(name, join(store, `${name}@${versions.sort(Bun.semver.order).at(-1)}`)));
+  // AOT leaves out the making of an input that is not used, and the static tier does not.
+  const uses = (names: string) => new RegExp(`\\b(${names})\\b`).test(body);
   const waits = body.includes("await ");
   const path = resolve(directory, `${name}.mjs`);
   await Bun.write(
@@ -139,8 +198,8 @@ for (const [name, body] of LIBRARIES) {
 ${waits ? "async " : ""}function work(n, s, words, o) { ${body} }
 let result;
 for (let round = +(process.argv[2] ?? 2); round--; ) {
-  const n = 3 + (round & 3), s = "the quick brown fox jumps over the lazy dog " + n, words = s.split(" ");
-  result = ${waits ? "await " : ""}work(n, s, words, { id: n, words, nested: { s, ok: true, list: [{ x: n / 2 }] } });
+  const n = 3 + (round & 3), s = "the quick brown fox jumps over the lazy dog " + n, words = ${uses("words|o") && `s.split(" ")`};
+  result = ${waits ? "await " : ""}work(n, s, words, ${uses("o") && "{ id: n, words, nested: { s, ok: true, list: [{ x: n / 2 }] } }"});
 }
 console.log(JSON.stringify(result));
 `,

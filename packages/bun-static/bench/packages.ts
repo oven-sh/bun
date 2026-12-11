@@ -75,7 +75,7 @@ export const packages: Workload[] = byHash.map(([spec, iterations, input, import
     name: name.replace("@", "").replace("/", "-"),
     group: n % 2 ? "npm-b" : "npm-a",
     extension: "js",
-    allowTraps: true,
+    assumesEnv: true,
     args: [`${iterations}`],
     input: INPUTS[input],
     source: () => `import { readFileSync } from "node:fs";

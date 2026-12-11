@@ -4,6 +4,7 @@ import { $ } from "bun";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { dropFromPageCache, geometricMean, median } from "./statistics";
 import { workloads, type Workload } from "./workloads";
 
 const { values, positionals } = parseArgs({
@@ -52,7 +53,7 @@ async function buildCommand(w: Workload, variant: string, exe: string): Promise<
   await Bun.write(entry, `${source}\nexport {};`);
   const bunFlags = { "jit": ["--no-aot"], "aot": [], "aot-smol": ["--compile-exec-argv=--smol"] }[variant];
   if (bunFlags) return [values.bun, "compile", ...bunFlags, entry, "--outfile", exe];
-  const flags = w.allowTraps ? ["--allow-traps", "--assume-env"] : [];
+  const flags = w.assumesEnv ? ["--assume-env"] : [];
   if (variant === "signed") {
     const signatures = join(import.meta.dir, "signatures", `${w.name}.sig`);
     if (!existsSync(signatures)) return;
@@ -76,19 +77,23 @@ await Promise.all(
       if (!command) continue;
       const { exitCode, stdout, stderr } = await $`${command}`.nothrow().quiet();
       cell.note = stdout.toString().trim();
+      if (`${stderr}`.startsWith("note: compiled with AOT")) {
+        console.error(`${cell.w.name} ${cell.variant} went to AOT whole: ${`${stderr}`.split("\n")[1]}`);
+        rmSync(cell.exe);
+      }
       if (exitCode) console.error(`${cell.w.name} ${cell.variant} did not build: ${stderr.toString().slice(0, 900)}`);
     }
   }),
 );
 
-const median = (list: number[]) => list.toSorted((a, b) => a - b)[list.length >> 1];
-const results = [];
+const results: Record<string, any>[] = [];
 console.log(["CPU s / peak MB", ...variants].map(s => s.padEnd(16)).join(""));
 for (const w of selected) {
   const row = cells.filter(cell => cell.w === w);
   const runnable = new Set(row.filter(cell => existsSync(cell.exe)));
   const args = w.input ? [...w.args, `${out}/${w.name}.input`] : w.args;
   if (w.input) await Bun.write(args.at(-1)!, w.input());
+  for (const { exe } of runnable) (await dropFromPageCache(exe), await $`${exe} ${args}`.env({}).nothrow().quiet());
   const fellBack = new Set<(typeof row)[number]>();
   let expected: string | undefined;
   for (let run = 0; run < +values.runs; run++) {
@@ -139,4 +144,15 @@ for (const w of selected) {
   console.log(line);
 }
 console.log("* used the engine");
+const pairs = selected.flatMap(w => {
+  const find = (variant: string) => results.find(r => r.name === w.name && r.variant === variant);
+  const isSigned = variants.includes("signed") && existsSync(join(import.meta.dir, "signatures", `${w.name}.sig`));
+  const [aot, tier] = [find("aot"), find(isSigned ? "signed" : "static")];
+  return aot && tier ? [[tier.cpu / aot.cpu, aot.mb, tier.mb]] : [];
+});
+const mean = (n: number) => geometricMean(pairs.map(pair => pair[n])).toFixed(2);
+if (pairs.length)
+  console.log(
+    `${pairs.length} of ${selected.length} against AOT, signed where possible: ${mean(0)}x CPU, ${mean(1)} -> ${mean(2)} MB`,
+  );
 await Bun.write(`${out}/results.json`, JSON.stringify(results));

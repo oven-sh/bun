@@ -3,6 +3,8 @@
 An experimental tier above AOT, in which types, layouts and lifetimes are decided at compile time.
 It accepts a subset of the language, and runs before JavaScriptCore starts. `bun compile` does not call it yet.
 
+[DESIGN.md](DESIGN.md) explains how it works. [DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
+
 It needs Linux with glibc, and a Bun built from this checkout against a WebKit that has `aot/image/AOTStaticCode.h`
 (the branch of the same name in oven-sh/WebKit). `bun` below is that build.
 
@@ -50,40 +52,6 @@ Where the tiers meet:
 - Printing lists the symbol keys of a static object last.
 - A promise takes more ticks to settle across the border, and static frames are in no stack trace.
 - A cycle through both heaps is never freed, and neither is a static key of a `WeakMap` that moved code makes.
-
-## Design
-
-| Stage     | File               | Decides                                                                    |
-| --------- | ------------------ | -------------------------------------------------------------------------- |
-| Snapshot  | `src/snapshot.ts`  | Prototypes, classes and tables, as constants                               |
-| Inference | `src/infer.ts`     | Every value's type, integer range and callee. TypeScript types are ignored |
-| Plan      | `src/plan.ts`      | Layouts, value classes, regions, which classes can form cycles             |
-| Ownership | `src/ownership.ts` | Borrows, moves and stack allocation                                        |
-| Emit      | `src/emit.ts`      | The low-level IR of `src/lir.ts`                                           |
-| Linearize | `src/linearize.ts` | Inlining and stack slots. B3 makes the machine code                        |
-
-The standard library is `runtime/`. The allocator, strings and tables are part of Bun, in `src/jsc/bindings/static_tier`.
-
-Each class gets the cheapest strategy that the compiler can prove correct:
-
-| Strategy | In Rust           | Proof                                                                  |
-| -------- | ----------------- | ---------------------------------------------------------------------- |
-| value    | a struct by value | Small, immutable, and its identity is never observed                   |
-| stack    | a local           | It does not escape                                                     |
-| region   | an arena          | Nothing that outlives the `region()` can point at it                   |
-| unique   | `Box`             | After borrow inference, no code takes a second reference               |
-| counted  | `Rc`              | No store can close a cycle                                             |
-| cyclic   |                   | None. Counted, with a backup collector that runs when the heap doubles |
-
-Rust can borrow because it forbids mutation of what is aliased. JavaScript allows that, but the whole program is known:
-a reference is borrowed if nothing that runs during its lifetime can overwrite a field on the path it was loaded through.
-
-Four more things are moved out of run time:
-
-- **Property keys are types** (`src/keys.ts`). A computed key is a set of names where possible, and `to[k] = from[k]` is typed key by key.
-- **Patterns that the build knows become machine code** (`src/patterns.ts`). The others are interpreted.
-- **`s += x` appends in place** when the string has one owner, like Rust's `String`.
-- **Loops get an integer copy** (`src/integers.ts`), which jumps to the general copy when a guess fails.
 
 ## Annotations
 
@@ -136,16 +104,19 @@ Of 860 programs of `test/aot/parallel` that import a module or need more than `-
 396 are right, 412 go to AOT whole, **8 abort and 39 give another result**. Five do not build in two minutes.
 That was at `1ce14266b`. With fixes made for those same programs, 400 are right, 423 go to AOT whole, 4 abort and 33 differ.
 
-**On packages that it was not tuned on, the tier saves memory but no CPU.** These are the 59 of `test/libraries.ts odd`, with no
+**On packages that it was not tuned on, the tier saves memory but little CPU.** These are the 59 of `test/libraries.ts odd`, with no
 signatures or `--assume-env`, on x64 without LTO. Each repeats one small call, and the time includes making its input. None gave a wrong result.
 
 | How it runs       | Packages | CPU   | Peak MB  |
 | ----------------- | -------- | ----- | -------- |
-| Static throughout | 33       | 0.96x | 42 → 4.9 |
-| Starts the engine | 4        | 2.3x  | 46 → 40  |
+| Static throughout | 33       | 0.92x | 42 → 4.8 |
+| Starts the engine | 4        | 2.3x  | 45 → 39  |
 | In AOT whole      | 22       |       |          |
 
-## Results with signatures
+Of those, 14 had been correctness tests in `test/packages.ts`. Of the other 45, 26 are static throughout, at 0.97x and 42 → 4.8 MB, 4 start the engine and 15 go to AOT whole.
+Some programs also make a short string that they do not use, which counts against the static tier.
+
+## Results of the C prototype, with signatures
 
 This section and the next measured an earlier back end, which generated C and linked no Bun.
 
@@ -181,7 +152,7 @@ js-yaml's `acyclic` passes, and is false for `&a [*a]`. The other twelve have on
 | yaml            | 1.07 / 83.3  | gives up    | 0.58 / 18.9     | yes       |
 | zod             | 1.00 / 62.0  | 0.77 / 4.8  | 0.75 / 2.6      | no        |
 
-## Results without signatures
+## Results of the C prototype, without signatures
 
 Measured at `9f68cca0d` against Bun `b05d24ecf`, built with LTO and a local WebKit. An empty program has an RSS of 30 MB there
 and 2 MB here. Ratios are geometric means against Bun AOT, without annotations, **over the programs that run**.
@@ -283,19 +254,3 @@ Known bugs:
 - `o[key] += await x` converts an object `key` twice.
 - The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
 - Needless refusals: copying into `process.env`.
-
-## Test and measure
-
-```sh
-bun test --timeout 60000 ./test/static.test.ts
-bun test/fuzz.ts 0 500 graph   # or weak, keys, strings, numbers, patterns
-bun test/packages.ts <directory>
-bun test/inputs.ts <directory> odd
-bun test/corpus.ts results.json odd
-bun test/corpus.ts results.json $(bun test/libraries.ts <directory> odd)
-TEST262=<WebKit>/JSTests/test262 bun test/test262.ts results.json 0
-JETSTREAM=<WebKit>/PerformanceTests/JetStream2 bun bench/run.ts --bun <release bun>
-```
-
-An AddressSanitizer build maps the tier reliably only under `setarch -R`.
-A Bun that links the system's shared ICU starts with 60 MB more resident memory, which makes it an unfair baseline.

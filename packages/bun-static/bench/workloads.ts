@@ -13,7 +13,7 @@ export interface Workload {
   input?(): string;
   /** Edits that make the annotated version. */
   annotate?: [string, string][];
-  allowTraps?: boolean;
+  assumesEnv?: boolean;
 }
 
 const read = (...path: string[]) => readFileSync(join(...path), "utf8");
@@ -116,7 +116,7 @@ export const workloads: Workload[] = [
     name: "acorn",
     group: "classic",
     extension: "js",
-    allowTraps: true,
+    assumesEnv: true,
     args: ["150", ACORN],
     annotate: [
       [

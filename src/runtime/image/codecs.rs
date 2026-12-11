@@ -552,6 +552,7 @@ unsafe extern "C" {
         dst_w: i32,
         dst_h: i32,
         filter: i32,
+        weigh_alpha: bool,
     ) -> usize;
     fn bun_image_resize_rgba8(
         src: *const u8,
@@ -561,6 +562,7 @@ unsafe extern "C" {
         dst_w: i32,
         dst_h: i32,
         filter: i32,
+        weigh_alpha: bool,
         scratch: *mut u8,
     ) -> c_int;
     fn bun_image_rotate_rgba8(src: *const u8, w: i32, h: i32, dst: *mut u8, deg: i32);
@@ -583,6 +585,7 @@ fn try_with_capacity(capacity: usize) -> Result<Vec<u8>, Error> {
     Ok(vec)
 }
 
+/// Without `keeps_alpha` the color of a transparent pixel is going to be seen, and counts like any other.
 pub(crate) fn resize(
     src: &[u8],
     sw: u32,
@@ -590,11 +593,17 @@ pub(crate) fn resize(
     dw: u32,
     dh: u32,
     f: Filter,
+    keeps_alpha: bool,
 ) -> Result<Vec<u8>, Error> {
+    // In runs, for a loop that is vectorized.
+    let is_opaque = |run: &[[u8; 4]]| run.iter().fold(255, |all, &[.., a]| all & a) == 255;
+    // Nearest mixes no pixels.
+    let weighs_alpha =
+        keeps_alpha && f != Filter::Nearest && !src.as_chunks().0.chunks(256).all(is_opaque);
     // Only `backend_coregraphics` provides
     // scale/rotate/flip (vImage); WIC has decode/encode only.
     #[cfg(target_os = "macos")]
-    if use_system() {
+    if use_system() && !weighs_alpha {
         match system_backend::BackendError::split(system_backend::scale(src, sw, sh, dw, dh, f)) {
             Ok(Some(out)) => return Ok(out),
             Ok(None) => {} // BackendUnavailable → fall through
@@ -602,7 +611,7 @@ pub(crate) fn resize(
         }
     }
     // ONE allocation for output + the kernel's scratch arena (intermediate
-    // dst_w×src_h×4 row buffer + spans/weights tables). Zero mallocs in the
+    // dst_w×src_h row buffer + spans/weights tables). Zero mallocs in the
     // C++; mimalloc here is faster than libc, and the over-allocation rounds
     // into the same size class as the row buffer alone.
     let out_sz: usize = (dw as usize) * (dh as usize) * 4;
@@ -612,6 +621,7 @@ pub(crate) fn resize(
         i32::try_from(dw).expect("int cast"),
         i32::try_from(dh).expect("int cast"),
         f as i32,
+        weighs_alpha,
     );
     let mut block = try_with_capacity(out_sz + scratch_sz)?;
     // SAFETY: capacity = dst [0..out_sz) + scratch; the kernel fills scratch before reading it.
@@ -624,6 +634,7 @@ pub(crate) fn resize(
             i32::try_from(dw).expect("int cast"),
             i32::try_from(dh).expect("int cast"),
             f as i32,
+            weighs_alpha,
             block.as_mut_ptr().add(out_sz),
         )
     };

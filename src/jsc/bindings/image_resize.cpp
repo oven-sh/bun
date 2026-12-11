@@ -178,6 +178,78 @@ static void VertPass(const uint8_t* HWY_RESTRICT src, size_t src_h, size_t dst_w
     }
 }
 
+// What an alpha of 255 is in between the passes that weigh colors by alpha.
+// Filters that ring leave this range, for which an i16 has room.
+constexpr int32_t kAlphaOne = 255 * 64;
+
+// The horizontal pass, to colors that are multiplied by their alpha, so that
+// the color of a transparent pixel does not bleed into its neighbors.
+// `premultiplied` has room for a row of the source.
+static void HorizPassWithAlpha(const uint8_t* HWY_RESTRICT src, size_t src_w, size_t src_h,
+    int16_t* HWY_RESTRICT dst, size_t dst_w,
+    const Span* HWY_RESTRICT spans, const int16_t* HWY_RESTRICT weights, size_t wstride,
+    int16_t* HWY_RESTRICT premultiplied)
+{
+    const hn::FixedTag<int32_t, 4> di32;
+    const hn::Rebind<int16_t, decltype(di32)> di16;
+    const auto vround = hn::Set(di32, kFixRound);
+    for (size_t y = 0; y < src_h; y++, src += src_w * 4) {
+        for (size_t x = 0; x < src_w * 4; x += 4) {
+            const int32_t alpha = src[x + 3];
+            for (size_t c = 0; c < 3; c++)
+                premultiplied[x + c] = static_cast<int16_t>((src[x + c] * alpha * (kAlphaOne / 255) + 127) / 255);
+            premultiplied[x + 3] = static_cast<int16_t>(alpha * (kAlphaOne / 255));
+        }
+        const int16_t* w = weights;
+        for (size_t x = 0; x < dst_w; x++, w += wstride, dst += 4) {
+            const Span s = spans[x];
+            const int16_t* sp = premultiplied + static_cast<size_t>(s.start) * 4;
+            auto sum = vround;
+            for (int32_t k = 0; k < s.n; k++, sp += 4)
+                sum = hn::MulAdd(hn::PromoteTo(di32, hn::LoadU(di16, sp)), hn::Set(di32, w[k]), sum);
+            hn::StoreU(hn::DemoteTo(di16, hn::ShiftRight<kFixShift>(sum)), di16, dst);
+        }
+    }
+}
+
+// The vertical pass behind HorizPassWithAlpha. `sums` has room for a row of the
+// destination. The colors are divided by the alpha before that is clamped, or
+// they would be too bright where a filter that rings takes it over 255.
+static void VertPassWithAlpha(const int16_t* HWY_RESTRICT src, size_t dst_w,
+    uint8_t* HWY_RESTRICT dst, size_t dst_h,
+    const Span* HWY_RESTRICT spans, const int16_t* HWY_RESTRICT weights, size_t wstride,
+    int32_t* HWY_RESTRICT sums)
+{
+    const hn::ScalableTag<int32_t> di32;
+    const hn::Rebind<int16_t, decltype(di32)> di16;
+    const size_t N = hn::Lanes(di32);
+    const size_t row_len = dst_w * 4;
+    for (size_t y = 0; y < dst_h; y++, weights += wstride) {
+        const Span s = spans[y];
+        const int16_t* sp = src + static_cast<size_t>(s.start) * row_len;
+        std::memset(sums, 0, row_len * sizeof(*sums));
+        for (int32_t k = 0; k < s.n; k++, sp += row_len) {
+            const auto wk = hn::Set(di32, weights[k]);
+            size_t i = 0;
+            for (; i + N <= row_len; i += N) {
+                const auto sample = hn::PromoteTo(di32, hn::LoadU(di16, sp + i));
+                hn::StoreU(hn::MulAdd(sample, wk, hn::LoadU(di32, sums + i)), di32, sums + i);
+            }
+            for (; i < row_len; i++)
+                sums[i] += sp[i] * weights[k];
+        }
+        for (size_t i = 0; i < row_len; i += 4, dst += 4) {
+            constexpr float kOne = static_cast<float>(kAlphaOne) * (1 << kFixShift);
+            const auto to8 = [](float value) { return static_cast<uint8_t>(value < 0 ? 0 : value > 255 ? 255
+                                                                                                       : value + 0.5f); };
+            const float alpha = static_cast<float>(sums[i + 3]);
+            dst[3] = to8(alpha * (255 / kOne));
+            for (size_t c = 0; c < 3; c++)
+                dst[c] = dst[3] == 0 ? 0 : to8(static_cast<float>(sums[i + c]) * (255 / alpha));
+        }
+    }
+}
+
 // 90° CW: dst[x, y] = src[y, src_h-1-x]. dst is h×w.
 // Walk a running source pointer (`sp += 4`) and a running dst pointer that
 // jumps one *destination row* per source pixel (`dp += dst_row`) — both inner
@@ -316,6 +388,8 @@ namespace bun_image {
 
 HWY_EXPORT(HorizPass);
 HWY_EXPORT(VertPass);
+HWY_EXPORT(HorizPassWithAlpha);
+HWY_EXPORT(VertPassWithAlpha);
 HWY_EXPORT(Rotate90Impl);
 HWY_EXPORT(Rotate180Impl);
 HWY_EXPORT(Rotate270Impl);
@@ -413,9 +487,14 @@ double radius(int kind)
 
 // Precompute spans + normalised weights for one axis. Returns max taps so the
 // caller can lay weights out as a dense [out_len × wstride] matrix. Weights
-// are i16 fixed-point with Σw = 1<<kFixShift exactly: each set is normalised
-// in f64, scaled, rounded, then the largest tap absorbs the rounding residual
-// so DC gain is bit-exact (a flat field comes back flat).
+// are i16 fixed-point with Σw = 1<<kFixShift exactly, so DC gain is bit-exact
+// (a flat field comes back flat). Each set is normalised in f64, scaled and
+// rounded. Then the largest tap absorbs the rounding residual. With more than
+// kMaxRoundedTaps that residual would outweigh the taps, so there each tap also
+// takes over the rounding error of those before it.
+constexpr int32_t kMaxRoundedTaps = 128;
+// Only an image that is ten thousand pixels wide or high gets there.
+constexpr double kMaxSupport = 16383.0;
 constexpr int kFixOne = 1 << 14; // = 1<<kFixShift; mirrored here in the
                                  // HWY_ONCE block (the constexpr above lives
                                  // in HWY_NAMESPACE).
@@ -429,13 +508,7 @@ int buildWeights(int kind, int32_t src_len, int32_t dst_len,
     // pick exactly ONE source sample at any scale (pixel art, label maps),
     // so don't stretch it — fscale=1 keeps support at 0.5 = single tap.
     const double fscale = (kind == 4 || scale >= 1.0) ? 1.0 : scale;
-    // Cap support so the per-pixel span fits the 256-tap stack buffer below.
-    // Capping HERE (before start/end are derived) keeps the window centred on
-    // `center`; the previous post-hoc `if (n > 256) n = 256` left `start`
-    // anchored at center-support, biasing the truncated span left and shifting
-    // the output. The cap kicks in only past ~42× (lanczos3) / ~28× (mks2021),
-    // where it reduces antialias radius rather than produce geometric error.
-    const double support = std::min(radius(kind) / fscale, 127.0);
+    const double support = std::min(radius(kind) / fscale, kMaxSupport);
     int max_n = 0;
     for (int32_t i = 0; i < dst_len; i++) {
         const double center = (i + 0.5) / scale - 0.5;
@@ -445,15 +518,32 @@ int buildWeights(int kind, int32_t src_len, int32_t dst_len,
         if (end >= src_len) end = src_len - 1;
         int32_t n = end - start + 1;
         if (n > wstride) n = wstride;
+        spans[i] = { start, n };
+        if (n > max_n) max_n = n;
+        const auto tap = [&](int32_t k) { return filter(kind, ((start + k) - center) * fscale); };
+        int16_t* w = weights + static_cast<size_t>(i) * wstride;
+        if (n > kMaxRoundedTaps) {
+            double sum = 0.0;
+            for (int32_t k = 0; k < n; k++)
+                sum += tap(k);
+            double so_far = 0.0;
+            long given = 0;
+            for (int32_t k = 0; k < n; k++) {
+                so_far += tap(k);
+                const long due = std::lrint(so_far / sum * kFixOne);
+                w[k] = static_cast<int16_t>(due - given);
+                given = due;
+            }
+            continue;
+        }
         // Evaluate in f64, normalise, then quantise.
-        double fw[256];
+        double fw[kMaxRoundedTaps];
         double sum = 0.0;
         for (int32_t k = 0; k < n; k++) {
-            fw[k] = filter(kind, ((start + k) - center) * fscale);
+            fw[k] = tap(k);
             sum += fw[k];
         }
         const double inv = sum != 0.0 ? 1.0 / sum : 0.0;
-        int16_t* w = weights + static_cast<size_t>(i) * wstride;
         int32_t isum = 0;
         int32_t big = 0;
         for (int32_t k = 0; k < n; k++) {
@@ -467,8 +557,6 @@ int buildWeights(int kind, int32_t src_len, int32_t dst_len,
         }
         // Make the integer sum exact so a flat field stays flat.
         w[big] = static_cast<int16_t>(w[big] + (kFixOne - isum));
-        spans[i] = { start, n };
-        if (n > max_n) max_n = n;
     }
     return max_n;
 }
@@ -476,22 +564,30 @@ int buildWeights(int kind, int32_t src_len, int32_t dst_len,
 // Round n up to a multiple of a (a is a power of two).
 constexpr size_t alignUp(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
 
-// Layout of the caller-provided scratch arena. The intermediate row buffer
-// (dst_w×src_h×4) dominates; the spans/weights tables are a few tens of KB
-// packed into its tail. Computed once so `_scratch_size` and the resize body
+// Layout of the caller-provided scratch arena: the intermediate rows
+// (dst_w×src_h×4, of u8 or i16), the row that the passes with alpha need, and
+// the spans/weights tables. Computed once so `_scratch_size` and the resize body
 // agree exactly.
 struct ScratchLayout {
-    size_t wsx, wsy;
-    size_t off_xs, off_ys, off_xw, off_yw, total;
-    ScratchLayout(size_t src_w, size_t src_h, size_t dst_w, size_t dst_h, int kind)
+    // Of one output pixel. In total about 2 * radius for each source pixel.
+    static size_t maxTaps(size_t src_len, size_t dst_len, int kind)
     {
-        const double xs = static_cast<double>(dst_w) / src_w;
-        const double ys = static_cast<double>(dst_h) / src_h;
-        // 256 mirrors buildWeights' support cap (see comment there).
-        wsx = std::min<size_t>(256, static_cast<size_t>(std::ceil(radius(kind) / (xs < 1.0 ? xs : 1.0))) * 2 + 2);
-        wsy = std::min<size_t>(256, static_cast<size_t>(std::ceil(radius(kind) / (ys < 1.0 ? ys : 1.0))) * 2 + 2);
+        const double scale = static_cast<double>(dst_len) / src_len;
+        const bool stretches = kind != 4 && scale < 1.0;
+        const double support = std::min(radius(kind) / (stretches ? scale : 1.0), kMaxSupport);
+        return std::min(static_cast<size_t>(std::ceil(support)) * 2 + 2, src_len);
+    }
+
+    size_t wsx, wsy;
+    size_t off_row, off_xs, off_ys, off_xw, off_yw, total;
+    ScratchLayout(size_t src_w, size_t src_h, size_t dst_w, size_t dst_h, int kind, bool weigh_alpha)
+    {
+        wsx = maxTaps(src_w, dst_w, kind);
+        wsy = maxTaps(src_h, dst_h, kind);
         const size_t tmp_sz = dst_w * src_h * 4;
-        off_xs = alignUp(tmp_sz, alignof(Span));
+        off_row = weigh_alpha ? tmp_sz * sizeof(int16_t) : tmp_sz;
+        const size_t row_sz = weigh_alpha ? std::max(src_w * sizeof(int16_t), dst_w * sizeof(int32_t)) * 4 : 0;
+        off_xs = alignUp(off_row + row_sz, alignof(Span));
         off_ys = off_xs + sizeof(Span) * dst_w;
         off_xw = alignUp(off_ys + sizeof(Span) * dst_h, alignof(int16_t));
         off_yw = off_xw + sizeof(int16_t) * dst_w * wsx;
@@ -505,20 +601,21 @@ extern "C" {
 
 // How many bytes of scratch the resize needs. The caller allocates this
 // alongside the output in ONE allocation — zero mallocs in this TU.
-size_t bun_image_resize_scratch_size(int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h, int32_t filter_kind)
+size_t bun_image_resize_scratch_size(int32_t src_w, int32_t src_h, int32_t dst_w, int32_t dst_h, int32_t filter_kind, bool weigh_alpha)
 {
     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return 0;
-    return ScratchLayout(src_w, src_h, dst_w, dst_h, filter_kind).total;
+    return ScratchLayout(src_w, src_h, dst_w, dst_h, filter_kind, weigh_alpha).total;
 }
 
-// Resize RGBA8. `scratch` must be at least `bun_image_resize_scratch_size(...)`
+// Resize RGBA8. With `weigh_alpha`, a pixel's color counts as much as it can be
+// seen. `scratch` must be at least `bun_image_resize_scratch_size(...)`
 // bytes; partitioned into tmp | xspans | yspans | xw | yw. Returns 0 on
 // success, -1 on bad dimensions.
 int bun_image_resize_rgba8(const uint8_t* src, int32_t src_w, int32_t src_h,
-    uint8_t* dst, int32_t dst_w, int32_t dst_h, int32_t filter_kind, uint8_t* scratch)
+    uint8_t* dst, int32_t dst_w, int32_t dst_h, int32_t filter_kind, bool weigh_alpha, uint8_t* scratch)
 {
     if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 || !scratch) return -1;
-    const ScratchLayout L(src_w, src_h, dst_w, dst_h, filter_kind);
+    const ScratchLayout L(src_w, src_h, dst_w, dst_h, filter_kind, weigh_alpha);
     auto* tmp = scratch;
     auto* xspans = reinterpret_cast<Span*>(scratch + L.off_xs);
     auto* yspans = reinterpret_cast<Span*>(scratch + L.off_ys);
@@ -528,6 +625,13 @@ int bun_image_resize_rgba8(const uint8_t* src, int32_t src_w, int32_t src_h,
     buildWeights(filter_kind, src_w, dst_w, xspans, xw, static_cast<int32_t>(L.wsx));
     buildWeights(filter_kind, src_h, dst_h, yspans, yw, static_cast<int32_t>(L.wsy));
 
+    if (weigh_alpha) {
+        auto* rows = reinterpret_cast<int16_t*>(tmp);
+        auto* row = scratch + L.off_row;
+        BUN_HWY_DISPATCH(HorizPassWithAlpha)(src, src_w, src_h, rows, dst_w, xspans, xw, L.wsx, reinterpret_cast<int16_t*>(row));
+        BUN_HWY_DISPATCH(VertPassWithAlpha)(rows, dst_w, dst, dst_h, yspans, yw, L.wsy, reinterpret_cast<int32_t*>(row));
+        return 0;
+    }
     BUN_HWY_DISPATCH(HorizPass)(src, src_w, src_h, tmp, dst_w, xspans, xw, L.wsx);
     BUN_HWY_DISPATCH(VertPass)(tmp, src_h, dst_w, dst, dst_h, yspans, yw, L.wsy);
     return 0;

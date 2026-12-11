@@ -1855,7 +1855,16 @@ impl PipelineTask {
                 return Err(codecs::Error::TooManyPixels);
             }
             if t.0 != d.width || t.1 != d.height {
-                let next = codecs::resize(&d.rgba, d.width, d.height, t.0, t.1, r.filter)?;
+                // JPEG has no alpha.
+                let keeps_alpha = !matches!(
+                    self.kind,
+                    Kind::Encode(Some(codecs::EncodeOptions {
+                        format: codecs::Format::Jpeg,
+                        ..
+                    }))
+                );
+                let next =
+                    codecs::resize(&d.rgba, d.width, d.height, t.0, t.1, r.filter, keeps_alpha)?;
                 d.rgba = next;
                 d.width = t.0;
                 d.height = t.1;
@@ -1889,7 +1898,15 @@ fn make_placeholder(rgba: &[u8], sw: u32, sh: u32) -> Result<TaskResult, codecs:
             h = MAX_IN;
             w = 1u32.max(((MAX_IN as f32) * r).round() as u32);
         }
-        owned = Some(codecs::resize(rgba, sw, sh, w, h, codecs::Filter::Box)?);
+        owned = Some(codecs::resize(
+            rgba,
+            sw,
+            sh,
+            w,
+            h,
+            codecs::Filter::Box,
+            true,
+        )?);
         pixels = owned.as_deref().unwrap();
     }
     let mut buf = [0u8; thumbhash::MAX_LEN];

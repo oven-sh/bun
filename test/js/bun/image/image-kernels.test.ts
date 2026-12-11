@@ -4,7 +4,7 @@
 // width, ringing vs. softness, dither error distribution) rather than the
 // pipeline glue. Kept separate so a kernel regression points straight here.
 
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import zlib from "node:zlib";
 
 // ─── plumbing (PNG build/read; same shape as image.test.ts) ─────────────────
@@ -222,6 +222,128 @@ describe("resize filter properties", () => {
     const flat = makePng(16, 5, x => [(x * 16) & 255, 0, 0, 255]);
     const out = await resizePixels(flat, 8, 5, filter);
     for (let x = 0; x < 8; x++) for (let y = 1; y < 5; y++) expect(out[(y * 8 + x) * 4]).toBe(out[x * 4]);
+  });
+
+  // A kernel that covers more than a few hundred source pixels still weighs all of them.
+  describe("downscale by a large factor", () => {
+    const { backend } = Bun.Image;
+    beforeAll(() => void (Bun.Image.backend = "bun"));
+    afterAll(() => void (Bun.Image.backend = backend));
+
+    // 2600 white pixels around 400 black ones.
+    const bar = makePng(3000, 1, x => (x >= 1300 && x < 1700 ? [0, 0, 0, 255] : [255, 255, 255, 255]));
+    const reds = (out: Uint8Array) => [...out].filter((_, i) => i % 4 === 0);
+
+    test("box is the average", async () => {
+      expect(reds(await resizePixels(bar, 1, 1, "box"))).toEqual([221]);
+      expect(reds(await resizePixels(bar, 2, 1, "box"))).toEqual([221, 221]);
+      expect(reds(await resizePixels(bar, 3, 1, "box"))).toEqual([255, 153, 255]);
+    });
+
+    test("box is the average of a column too", async () => {
+      const column = makePng(1, 3000, (_, y) => (y >= 1300 && y < 1700 ? [0, 0, 0, 255] : [255, 255, 255, 255]));
+      expect(reds(await resizePixels(column, 1, 3, "box"))).toEqual([255, 153, 255]);
+    });
+
+    test.each(allFilters.filter(it => it !== "nearest"))("%s looks at what is far from the center", async filter => {
+      const [red] = await resizePixels(bar, 1, 1, filter);
+      expect(red).toBeGreaterThan(200);
+      expect(red).toBeLessThan(235);
+    });
+
+    test.each(allFilters)("%s preserves a flat field", async filter => {
+      const out = await resizePixels(
+        makePng(5000, 2, () => [173, 173, 173, 255]),
+        3,
+        1,
+        filter,
+      );
+      expect(reds(out)).toEqual([173, 173, 173]);
+    });
+  });
+
+  // The color of a transparent pixel cannot be seen, so it must not show up in its neighbors.
+  describe("transparency", () => {
+    const { backend } = Bun.Image;
+    beforeAll(() => void (Bun.Image.backend = "bun"));
+    afterAll(() => void (Bun.Image.backend = backend));
+
+    const mixing = allFilters.filter(it => it !== "nearest");
+    type Rgba = [number, number, number, number];
+    const pixels = (out: Uint8Array) =>
+      Array.from({ length: out.length / 4 }, (_, i) => [...out.subarray(i * 4, i * 4 + 4)]);
+
+    test("a transparent pixel only lowers the alpha of the average", async () => {
+      const src = makePng(2, 1, x => (x === 0 ? [0, 0, 0, 255] : [255, 255, 255, 0]));
+      expect([...(await resizePixels(src, 1, 1, "box"))]).toEqual([0, 0, 0, 128]);
+    });
+
+    test.each(mixing)("%s keeps the color of an edge", async filter => {
+      const red: Rgba = [255, 0, 0, 255];
+      const hidden: Rgba = [0, 255, 0, 0];
+      const src = makePng(16, 16, (x, y) => (x < 7 && y < 9 ? red : hidden));
+      for (const size of [5, 8, 33]) {
+        const seen = pixels(await resizePixels(src, size, size, filter)).filter(([, , , alpha]) => alpha > 0);
+        expect(seen.length).toBeGreaterThan(0);
+        expect(seen.filter(([r, g, b]) => r !== 255 || g !== 0 || b !== 0)).toEqual([]);
+      }
+    });
+
+    test.each(mixing)("%s keeps a translucent color", async filter => {
+      for (const alpha of [128, 8, 2]) {
+        const src = makePng(9, 9, () => [200, 100, 50, alpha]);
+        for (const [r, g, b, a] of pixels(await resizePixels(src, 4, 13, filter))) {
+          expect(a).toBe(alpha);
+
+          expect(Math.max(Math.abs(r - 200), Math.abs(g - 100), Math.abs(b - 50))).toBeLessThanOrEqual(2);
+        }
+      }
+    });
+
+    test.each(mixing)("%s does not make an edge brighter", async filter => {
+      const src = makePng(16, 16, x => (x < 8 ? [200, 120, 40, 255] : [0, 0, 0, 0]));
+      for (const size of [5, 33]) {
+        for (const [r, g, b, a] of pixels(await resizePixels(src, size, size, filter))) {
+          if (a > 8) expect(Math.max(Math.abs(r - 200), Math.abs(g - 120), Math.abs(b - 40))).toBeLessThanOrEqual(1);
+        }
+      }
+    });
+
+    test("JPEG shows the color of a transparent pixel, resized or not", async () => {
+      const src = makePng(64, 64, () => [255, 255, 255, 0]);
+      for (const img of [new Bun.Image(src), new Bun.Image(src).resize(16, 16)]) {
+        const { data } = decodePng(await new Bun.Image(await img.jpeg().bytes()).png().bytes());
+        expect(data.every(it => it === 255)).toBe(true);
+      }
+    });
+
+    test.each(mixing)("%s treats what is opaque as in an opaque image", async filter => {
+      // Without extremes, which are clamped between the passes over an opaque image.
+      const noise = (x: number, y: number): Rgba => [96 + ((x * 37 + y * 91) & 63), 96 + ((x * y * 11) & 63), 128, 255];
+      const opaque = await resizePixels(makePng(64, 16, noise), 45, 21, filter);
+      const src = makePng(64, 16, (x, y) => (x === 63 && y === 15 ? [0, 0, 0, 0] : noise(x, y)));
+      const out = await resizePixels(src, 45, 21, filter);
+      for (let i = 0; i < out.length; i++) {
+        if ((i >> 2) % 45 < 30) expect(Math.abs(out[i] - opaque[i])).toBeLessThanOrEqual(1);
+      }
+    });
+
+    test("nearest keeps each pixel as it is", async () => {
+      const src = makePng(4, 4, (x, y) => [x * 60, y * 60, 7, x * 3]);
+      const out = pixels(await resizePixels(src, 8, 8, "nearest"));
+      expect(out[8 * 2 + 1]).toEqual([0, 60, 7, 0]);
+      expect(out[8 * 3 + 7]).toEqual([180, 60, 7, 9]);
+    });
+
+    test("a placeholder does not get the hidden color either", async () => {
+      // 100 pixels is what ThumbHash takes, so this is scaled down.
+      const src = makePng(202, 202, (x, y) => ((x + y) % 2 ? [0, 0, 255, 255] : [255, 255, 0, 0]));
+      const { data } = decodePng(await new Bun.Image(await new Bun.Image(src).placeholder()).png().bytes());
+      const [r, g, b] = data;
+      expect(r).toBeLessThan(40);
+      expect(g).toBeLessThan(40);
+      expect(b).toBeGreaterThan(200);
+    });
   });
 });
 

@@ -467,29 +467,28 @@ test.skipIf(!isWindows)(
         await new Promise(r => setImmediate(r));
       }
     }
-    // Live mimalloc pages: allocator bookkeeping, independent of OS reclamation.
-    function pageCount() {
-      return heapStats().mimalloc.page_bins.reduce((a, b) => a + b.current, 0);
+    // Live mimalloc pages by size of block: allocator bookkeeping, independent of OS reclamation.
+    // Not the 16 KB blocks of the heap of JSC, which come and go many pages at a time.
+    function pageCounts() {
+      return heapStats().mimalloc.page_bins.map(bin => (bin.block_size < 16384 ? bin.current : 0));
     }
     await run(4000);
-    const before = pageCount();
+    const before = pageCounts();
     await run(4000);
-    const after = pageCount();
-    console.log(JSON.stringify({ synchronous, before, after, delta: after - before }));
+    console.log(JSON.stringify({ synchronous, deltas: pageCounts().map((after, bin) => after - before[bin]) }));
   `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
-      env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
-    const { synchronous, before, after, delta } = JSON.parse(stdout.trim().split("\n").pop()!);
+    const { synchronous, deltas } = JSON.parse(stdout);
     expect(synchronous).toBe(true);
-    // Without the balancing deref each run of 4000 leaks about 16 pages
-    // (release) and many more under debug. With it the delta is heap noise.
-    expect(delta, `mimalloc page count: ${before} -> ${after}`).toBeLessThan(10);
+    // The leaked structs are of one size: 16 pages (release). A thread that starts adds a page to many sizes.
+    expect(Math.max(...deltas)).toBeLessThan(10);
     expect(exitCode).toBe(0);
   },
   60_000,

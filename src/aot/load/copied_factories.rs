@@ -261,7 +261,7 @@ impl Finder<'_, '_> {
 
     fn find_literals(&self, it: &CalledFactory) -> FxHashMap<ExprId, ExprId> {
         let (hir, bound) = (self.hir, self.bound);
-        let mut values: FxHashMap<SymbolId, ExprId> = FxHashMap::default();
+        let mut values: FxHashMap<SymbolId, (ExprId, u32)> = FxHashMap::default();
         let arguments = hir.ids(hir[it.call].args);
         for (param, argument) in hir[it.factory].params.iter().zip(arguments) {
             let argument: ExprId = argument;
@@ -275,7 +275,7 @@ impl Finder<'_, '_> {
                 && let Some(symbol) = bound.declared_symbol(Decl::Param(pat)).some()
                 && bound.is_stable_binding(symbol)
             {
-                values.insert(symbol, argument);
+                values.insert(symbol, (argument, hir[pat].pos));
             }
         }
         let Some((start, end)) = find_text(hir, bound, it.factory) else {
@@ -286,7 +286,9 @@ impl Finder<'_, '_> {
         }
         let literal_at = |read: ExprId| match (hir[read].kind, bound.binding(read)) {
             (ExprKind::Ident(_), Binding::Symbol(symbol)) if self.can_be_literal(read) => {
-                Some((read, *values.get(&symbol)?))
+                let &(literal, declared_at) = values.get(&symbol)?;
+                // The default of an earlier parameter may read it in its dead zone.
+                (hir[read].pos > declared_at).then_some((read, literal))
             }
             _ => None,
         };

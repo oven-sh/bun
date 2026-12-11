@@ -792,6 +792,10 @@ impl Settler<'_, '_> {
                 }
             }
             StmtKind::ForIn { left, expr, body } => {
+                // `for (var key = value in object)`
+                if let StmtKind::Var(_) = hir[left].kind {
+                    self.statement(left)?;
+                }
                 let Value::Object(id) = self.expression(expr)? else {
                     return None;
                 };
@@ -954,7 +958,7 @@ impl Settler<'_, '_> {
                 let index = self.expression(index)?;
                 match self.to_key(&index) {
                     Some(key) => self.property(&object, &key),
-                    None => Value::Unknown,
+                    None => self.unknown_property(&object),
                 }
             }
             ExprKind::Call(call) => {
@@ -1078,8 +1082,29 @@ impl Settler<'_, '_> {
         Some(object)
     }
 
-    fn property(&self, object: &Value, key: &[u8]) -> Value {
+    /// It may be any value that the object holds, or call a getter that the program has added to arrays.
+    fn unknown_property(&mut self, object: &Value) -> Value {
         match object {
+            Value::Object(id) if self.objects[id.0].is_array => self.lose(object),
+            Value::Object(id) => {
+                for (_, value) in self.objects[id.0].properties.clone() {
+                    self.lose(&value);
+                }
+            }
+            _ => {}
+        }
+        Value::Unknown
+    }
+
+    fn property(&mut self, object: &Value, key: &[u8]) -> Value {
+        match object {
+            Value::Object(id)
+                if self.objects[id.0].is_array
+                    && key != b"length"
+                    && Object::index_of_key(key).is_none() =>
+            {
+                self.unknown_property(object)
+            }
             Value::Object(id) => self.objects[id.0].get(key),
             Value::String(text) if text.is_ascii() && key == b"length" => {
                 Value::Number(text.len() as f64)
@@ -1437,9 +1462,17 @@ impl Settler<'_, '_> {
             _ => (None, None),
         };
         if let Some(receiver) = receiver {
+            let method = name.as_ref().filter(|it| is_locked_method(&receiver, it));
+            if method.is_none() {
+                // A getter runs ahead of the arguments.
+                match &name {
+                    Some(name) => self.property(&receiver, name),
+                    None => self.unknown_property(&receiver),
+                };
+            }
             let args = self.arguments(written)?;
-            if let (Some(name), Some(args)) = (&name, &args)
-                && let Some(value) = self.call_method(&receiver, name, args)?
+            if let (Some(method), Some(args)) = (method, &args)
+                && let Some(value) = self.call_method(&receiver, method, args)?
             {
                 return Some(value);
             }
@@ -1534,14 +1567,6 @@ impl Settler<'_, '_> {
         name: &[u8],
         args: &[Value],
     ) -> Option<Option<Value>> {
-        let holder = match receiver {
-            Value::String(_) => BuiltinId::StringPrototype,
-            _ => BuiltinId::ArrayPrototype,
-        };
-        let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
-        if !method.is_some_and(table::is_locked) {
-            return Some(None);
-        }
         match receiver {
             Value::String(text) => {
                 let value = match name {
@@ -1655,6 +1680,15 @@ impl Settler<'_, '_> {
         };
         Some(Some(value))
     }
+}
+
+fn is_locked_method(receiver: &Value, name: &[u8]) -> bool {
+    let holder = match receiver {
+        Value::String(_) => BuiltinId::StringPrototype,
+        _ => BuiltinId::ArrayPrototype,
+    };
+    let method = table::find_name(name).and_then(|name| table::own_member(holder, name));
+    method.is_some_and(table::is_locked)
 }
 
 fn without_pattern(value: Value) -> Value {

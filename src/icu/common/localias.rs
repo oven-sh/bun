@@ -7,6 +7,7 @@ use crate::common::locresdata::find_replacement;
 use crate::common::memory::{Appendable, oom_checked, try_push, try_to_vec};
 use crate::common::slice_ext::SliceExt;
 use crate::common::sorting::sort_in_place;
+use crate::common::udata::searches_files;
 use crate::common::uloc::*;
 use crate::common::uloc_data::KNOWN_LANGUAGES;
 use crate::common::uloc_keytype::ulocimp_to_bcp_type;
@@ -45,17 +46,18 @@ fn join(subtags: &[&[u8]]) -> SmallChars {
 }
 
 impl AliasReplacer {
-    /// Whether a common locale has no alias, so that the data need not be read.
-    fn has_no_alias(&self) -> bool {
+    /// Whether the linked data have no alias of a common locale, so that they need not be read.
+    fn has_no_alias(&self) -> Result<bool, UErrorCode> {
         let is_region_current = match *self.region {
             [] => true,
             [first, second] => is_valid_region([first, second]),
             _ => false,
         };
-        is_region_current
+        Ok(is_region_current
             && self.variants.is_empty()
             && self.script != b"Qaai"
             && KNOWN_LANGUAGES.binary_search(&&*self.language).is_ok()
+            && !searches_files()?)
     }
 
     /// Applies one alias, the most specific kind first, and returns whether there was one.
@@ -118,7 +120,7 @@ impl AliasReplacer {
             if new_language == &*self.language
                 && new_script == &*self.script
                 && new_region == &*self.region
-                && new_variant == variant
+                && (!has_variant || new_variant == variant)
             {
                 continue;
             }
@@ -282,7 +284,7 @@ pub(crate) fn canonical_form_to(locale_id: &[u8], sink: &mut ByteSink) -> Result
         try_push(&mut replacer.variants, try_to_vec(variant)?)?;
     }
     replacer.sort_variants();
-    if !replacer.has_no_alias() {
+    if !replacer.has_no_alias()? {
         for _ in 0..MAX_CHANGES {
             if !replacer.replace_one()? {
                 break;

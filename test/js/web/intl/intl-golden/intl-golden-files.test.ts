@@ -14,6 +14,13 @@ describe.skipIf(!hasVersion).concurrent("with files", () => {
     });
   }
 
+  // ICU4C has no function in C that replaces aliases, so it has recorded nothing of this.
+  test("the aliases of a locale", async () => {
+    const tags = `["fr-BE", "qag", "qac-AT", "qab-RS", "qad", "qah", "de"]`;
+    const [result] = await observeIn("FILES=language-aliases", [`Intl.getCanonicalLocales(${tags})`]);
+    expect(JSON.parse(result)).toEqual(["wa", "de-AT", "sr-Latn-RS", "fr-CA", "de"]);
+  });
+
   test.each(["ICU_DATA", "ICU_TIMEZONE_FILES_DIR"])("%s: a file that has no data is passed over", async variable => {
     using dir = tempDir("intl-golden", { "icudt79l/de.res": "nothing", "icudt79l/zoneinfo64.res": "nothing" });
     await using proc = Bun.spawn({

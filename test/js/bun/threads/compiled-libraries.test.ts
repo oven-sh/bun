@@ -170,3 +170,41 @@ test.concurrent.each([
   },
   120_000,
 );
+
+test("only a redefinition that replaces more than a value of a prototype stops the threads that use it", async () => {
+  using dir = tempDir("threads-compiled-prototypes", {
+    "main.js": `
+      class B { m() {} get g() { return 1; } static s() {} static t() {} }
+      class C extends B {}
+      const o = new C();
+      const define = (object, name, descriptor) => Object.defineProperty(object, name, descriptor);
+      const newGetter = value => ({ get: () => value, configurable: true });
+      define(globalThis, "context", newGetter(0));
+      const state = { step: 0 };
+      const thread = new Thread(() => {
+        for (let i = 0; i < 100; i++) for (const name of ["m", "g", "s"]) state.last = [o[name], C[name], globalThis.context, typeof window];
+        Atomics.store(state, "step", 1);
+        Atomics.wait(state, "step", 1);
+      });
+      while (!Atomics.load(state, "step")) await new Promise(setImmediate);
+      const change = {
+        assign: i => (B.prototype.m = () => i),
+        define: i => define(B.prototype, "m", { value: () => i, writable: true, enumerable: false }),
+        sameGetter: () => define(B.prototype, "g", Object.getOwnPropertyDescriptor(B.prototype, "g")),
+        freeze: () => Object.freeze(B),
+        global: i => define(globalThis, "context", newGetter(i)),
+        getter: i => define(B.prototype, "g", newGetter(i)),
+      }[process.argv[2]];
+      for (let i = 0; i < 10; i++) change(i);
+      Atomics.store(state, "step", 2);
+      Atomics.notify(state, "step");
+      thread.join();`,
+  });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const source = join(String(dir), "main.js");
+  expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  const expected = Object.entries({ assign: 0, define: 0, sameGetter: 0, freeze: 0, global: 0, getter: 10 });
+  expect(await Promise.all(expected.map(async ([name]) => [name, await runAndCountStops(executable, name)]))).toEqual(
+    expected.map(([name, stops]) => [name, { stdout: "", error: undefined, stops, exitCode: 0 }]),
+  );
+}, 120_000);

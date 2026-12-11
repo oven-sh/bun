@@ -1149,6 +1149,11 @@ the instance, that thread makes the call from its event loop. A thread that clai
 contents into an instance of its own, the _stand-in_, which takes the place of `this` from then on. `AbortSignal` and
 `Performance` have a stand-in on each thread that uses them.
 
+A thread can collect its own cells until they are _published_. A `Strong`, a `Weak` and `protect()` publish what they hold,
+and so does `thisValue` unless the class and all its members are `"owner"`. Set `sharedOnlyByObject: true` if no native
+pointer takes the struct to another thread, and use `Strong::create_for_this_thread` for a handle that no other thread
+reads. Check either with `BUN_JSC_verifyPublication=1`.
+
 ### `ownClocks`
 
 `ownClocks: ["now"]` gives each instance a function of its own, which optimized code calls directly. In Rust it is

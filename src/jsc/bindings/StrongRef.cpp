@@ -49,18 +49,46 @@ static ALWAYS_INLINE StrongRootBlock* decodeStrongRefBlock(StrongRefImpl* ref)
     return reinterpret_cast<StrongRootBlock*>(slot - static_cast<uintptr_t>(decodeStrongRefIndex(ref)) * sizeof(StrongRootBlock::Slot) - StrongRootBlock::slotsOffset());
 }
 
-extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+template<bool staysOnThisThread>
+static ALWAYS_INLINE StrongRefImpl* newStrongRef(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
 {
     auto& vm = JSC::getVM(globalObject);
+    if (!staysOnThisThread && JSC::threadsEnabled()) [[unlikely]]
+        JSC::Publication::willHoldInHandle(vm, JSC::JSValue::decode(encodedValue));
     unsigned index;
     auto* block = StrongRootBlock::acquire(clientDataFast(vm), vm, index);
     block->set(vm, index, JSC::JSValue::decode(encodedValue));
     return encodeStrongRef(block, index);
 }
 
+extern "C" StrongRefImpl* Bun__StrongRef__new(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+{
+    return newStrongRef<false>(globalObject, encodedValue);
+}
+
+extern "C" StrongRefImpl* Bun__StrongRef__newForThisThread(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
+{
+    return newStrongRef<true>(globalObject, encodedValue);
+}
+
+extern "C" void Bun__JSThreads__publish(JSC::EncodedJSValue encodedValue)
+{
+    if (JSC::JSValue value = JSC::JSValue::decode(encodedValue); value && value.isCell())
+        JSC::Publication::willHoldInHandle(value.asCell()->vm(), value);
+}
+
 extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue)
 {
-    decodeStrongRefBlock(ref)->write(JSC::getVM(globalObject), decodeStrongRefIndex(ref), JSC::JSValue::decode(encodedValue));
+    auto& vm = JSC::getVM(globalObject);
+    auto* block = decodeStrongRefBlock(ref);
+    JSC::JSValue value = JSC::JSValue::decode(encodedValue);
+    if (JSC::threadsEnabled() && vm.heap.localCollector() && JSC::Options::publishFromHandles()) [[unlikely]] {
+        JSC::Publication::willHoldInHandle(vm, value);
+        // That has marked it. To remember the block here would keep it out of its own thread's remembered set.
+        if (Bun::Bindgen::belongsToAnotherThread(block) && !vm.heap.mutatorShouldBeFenced())
+            return block->slotAt(decodeStrongRefIndex(ref))->setWithoutWriteBarrier(value);
+    }
+    block->write(vm, decodeStrongRefIndex(ref), value);
 }
 
 // The Rust caller (Strong.rs Impl::destroy) skips this call once

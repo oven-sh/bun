@@ -14,7 +14,8 @@ beforeAll(async () => {
   dir = tempDir("threads-compiled-local-collection", {});
   executable = join(String(dir), isWindows ? "program.exe" : "program");
   const fixture = join(import.meta.dir, "compiled-local-collection-fixture.js");
-  expect(await run([bunExe(), "compile", fixture, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  const command = [bunExe(), "compile", "--aot-testing=ShareEverything", fixture, "--outfile", executable];
+  expect(await run(command)).toMatchObject({ exitCode: 0 });
 }, 120_000);
 afterAll(() => dir[Symbol.dispose]());
 
@@ -54,7 +55,7 @@ describe.concurrent.each([
   });
 });
 
-test("local collection is suspended while what is published dies, and resumes", async () => {
+test("local collection is suspended while much is published, and resumes", async () => {
   const log = await logOfLocalCollections("suspendedAndResumed");
   expect(log).toContain("is suspended");
   expect(log.slice(log.lastIndexOf("is suspended"))).toContain("[Local Eden");

@@ -387,7 +387,8 @@ impl BlobExt for Blob {
         // an owning dupe so the handler outliving the source can't dangle.
         let mut handler = Box::new(Handler::<F>::new(self.dupe(), cx.global()));
 
-        handler.promise = jsc::JSPromiseStrong::init(cx.global());
+        // SAFETY: the handler is the `Js` side of the job.
+        handler.promise = unsafe { jsc::JSPromiseStrong::init_for_this_thread(cx.global()) };
         let promise_value = handler.promise.value();
         promise_value.ensure_still_alive();
 

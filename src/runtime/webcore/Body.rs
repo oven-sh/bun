@@ -1379,7 +1379,9 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         locked.action = action;
         let Some(readable) = owned_readable.or_else(|| locked.readable.get()) else {
             let promise = JSPromise::create(global_this).to_js();
-            locked.promise = Some(jsc::Strong::create(promise, global_this));
+            // SAFETY: a `Locked` body has an owner, to which the reads of other threads are forwarded.
+            let root = unsafe { jsc::Strong::create_for_this_thread(promise, global_this) };
+            locked.promise = Some(root);
             if let Some(on_start_buffering) = locked.on_start_buffering.take() {
                 // Last use of `locked`: the producer may settle the body, and so replace it.
                 on_start_buffering(locked.task.unwrap());

@@ -629,6 +629,7 @@ DEFINE_VISIT_CHILDREN(JSModuleGraph);
 
 void JSModuleGraph::keepCommonJSWrapper(VM& vm, CodeBlock* wrapper)
 {
+    JSC::Publication::willStoreCell(vm, this, wrapper);
     {
         Locker locker { cellLock() };
         if (!m_commonJSWrappers.add(wrapper).isNewEntry)
@@ -639,6 +640,7 @@ void JSModuleGraph::keepCommonJSWrapper(VM& vm, CodeBlock* wrapper)
 
 void JSModuleGraph::keepModuleExecutable(VM& vm, ModuleProgramExecutable* executable, UniquedStringImpl* key)
 {
+    JSC::Publication::willStoreCell(vm, this, executable);
     {
         Locker locker { cellLock() };
         m_moduleExecutables.append({ executable, key });

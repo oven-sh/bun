@@ -103,6 +103,18 @@ impl Strong {
         }
     }
 
+    /// [`init`](Self::init) publishes the promise, and so the frame of whatever awaits it. This does not.
+    ///
+    /// # Safety
+    /// No other `Thread` may use the handle, as none can on the `Js` side of a `Job`.
+    pub unsafe fn init_for_this_thread(global: &JSGlobalObject) -> Self {
+        let promise = JSPromise::create(global).to_js();
+        Self {
+            // SAFETY: the caller's.
+            strong: unsafe { JscStrong::create_for_this_thread(promise, global) },
+        }
+    }
+
     /// `JSPromise.Strong.strong.set` — re-seat the underlying handle slot to a
     /// new promise value (used when a pending load returns a promise that
     /// should replace the placeholder created by [`init`]).

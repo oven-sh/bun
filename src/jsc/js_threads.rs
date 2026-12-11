@@ -29,6 +29,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
     fn Bun__JSThreads__unlockWord(word: NonNull<AtomicU8>);
     safe fn Bun__JSThreads__isInHeapOfThisThread(value: JSValue) -> bool;
+    safe fn Bun__JSThreads__publish(value: JSValue);
     safe fn Bun__JSThreads__keepToThisThread(global: &JSGlobalObject, function: JSValue)
     -> JSValue;
     safe fn Bun__JSThreads__createConcurrentAccessError(
@@ -175,6 +176,15 @@ impl SharedStateLock {
             }),
             _lock: PhantomData,
         }
+    }
+}
+
+/// Before a bare `JSValue` goes where another `Thread` can read it. Otherwise this thread may collect it by itself.
+/// A `Strong`, a `Weak` and `protect()` do this.
+#[inline]
+pub fn publish(value: JSValue) {
+    if enabled() {
+        Bun__JSThreads__publish(value);
     }
 }
 

@@ -2535,10 +2535,19 @@ const rustImplJsClass = (type: ClassType, toJS: string) => `impl bun_jsc::JsClas
     }
 }`;
 
+const staysOnItsThread = (type: ClassType) =>
+  [
+    type,
+    ...type.functions.flatMap(({ signatures }) => signatures as readonly Method[]),
+    ...type.getters,
+    ...type.internalFieldAccessors,
+  ].every(({ threads }) => (threads ?? "owner") === "owner");
+
 const rustImplHasJsRef = (type: ClassType) =>
   type.thisValue
     ? `// SAFETY: see the finalizer.
 unsafe impl bun_jsc::HasJsRef for ${type.rustPath} {
+    const PUBLISHES_WRAPPER: bool = ${!type.sharedOnlyByObject && !staysOnItsThread(type)};
     #[inline]
     fn js_ref(&self) -> &bun_jsc::JsCell<bun_jsc::JsRef> {
         &self.${type.thisValue}

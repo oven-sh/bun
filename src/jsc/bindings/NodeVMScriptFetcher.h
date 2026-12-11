@@ -66,8 +66,6 @@ private:
     JSC::Weak<JSC::JSCell> makeWeak(JSC::JSCell* cell)
     {
         static NeverDestroyed<CodeIsAlive> codeIsAlive;
-        // Any thread that runs the code can get the cell.
-        JSC::pinForLocalCollector(cell->vm(), cell);
         return JSC::Weak<JSC::JSCell>(cell, &codeIsAlive.get(), this);
     }
 

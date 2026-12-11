@@ -90,6 +90,7 @@ export const AbortSignal = b.class({
   outlivesFeature: true,
   construct: "illegal",
   thisValue: "this_value",
+  sharedOnlyByObject: true,
   memoryCost: true,
   internalFields: { reason: b.any },
   proto: {

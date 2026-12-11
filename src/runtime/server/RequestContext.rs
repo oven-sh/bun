@@ -63,15 +63,17 @@ pub(crate) enum UpgradeState {
 
 /// The root on the Response being rendered. A plain Blob body is read in the frame that returned it, so it is left unrooted (see `response_weakref`); a file or streaming body is read after that frame, so [`set_rooted`](Self::set_rooted) roots it.
 #[derive(Default)]
-pub(crate) struct ResponseRoot(JsCell<bun_jsc::strong::Optional>);
+pub(crate) struct ResponseRoot(JsCell<Option<bun_jsc::Strong>>);
 
 impl ResponseRoot {
     pub(crate) fn set_rooted(&self, value: JSValue, global: &JSGlobalObject) {
-        self.0.set(bun_jsc::strong::Optional::create(value, global));
+        // SAFETY: nothing reads it.
+        let root = unsafe { bun_jsc::Strong::create_for_this_thread(value, global) };
+        self.0.set(Some(root));
     }
 
     pub(crate) fn clear(&self) {
-        self.0.set(bun_jsc::strong::Optional::empty());
+        self.0.set(None);
     }
 }
 

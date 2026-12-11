@@ -661,6 +661,43 @@ describe.concurrent("it is found to be shared", () => {
       view[0] = 1; // shared
       thread.join();
       console.log(view.length === 0); // shared`,
+    "what a thread that nobody joins throws, and another reads": `
+      const list = [1];
+      process.on("uncaughtException", thrown => {
+        console.log(thrown.push(2) === 2); // shared
+      });
+      new Thread(() => {
+        return list[0]; // shared
+      });
+      new Thread(() => { throw list; });`,
+    ...Object.fromEntries(
+      ["setImmediate", "Promise.resolve().then", "(async f => f(await 0))", "new Lock().asyncHold"].map(later => [
+        `what a thread that nobody joins throws, and uses after ${later}`,
+        `process.on("uncaughtException", thrown => {
+          console.log(thrown.push(2) > 0); // shared
+        });
+        new Thread(() => {
+          const list = [];
+          ${later}(() => {
+            list.push(1); // shared
+          });
+          throw list;
+        });`,
+      ]),
+    ),
+    ...Object.fromEntries(
+      ["", "async"].map(kind => [
+        `what the main thread may print while the ${kind || "plain"} function's thread goes on`,
+        `const thread = new Thread(${kind} () => {
+          const list = [];
+          setImmediate(() => {
+            list.push(1); // shared
+          });
+          throw list;
+        });
+        await thread.asyncJoin().catch(() => console.log(true));`,
+      ]),
+    ),
     "what a sloppy function finds": {
       "sloppy.cjs": `
         const first = [], second = [];

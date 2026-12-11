@@ -68,7 +68,7 @@ describe("a module is evaluated once", () => {
               const load = async i => (await ${load("./" + lib)}).value;
               Promise.all([...inParallel(load), load(0), load(1)]).then(values => print([[...new Set(values)], runs.lib, runs.dep]));`,
             [lib]: body,
-            "dep.ts": `ran("dep"); export function make(): object { return { made: true }; }`,
+            "dep.ts": `(globalThis as any).ran("dep"); export function make(): object { return { made: true }; }`,
           },
           [[{ made: true }], 1, 1],
         );
@@ -163,6 +163,11 @@ describe("a thread sees the modules that started it as a cyclic import does", ()
     "after a top-level await": `await 0; print(await onThread(load));`,
     "after the top-level await of an import": `import "./slow.mjs"; onThread(load).then(print);`,
     "in an awaited function": `async function main() { await 0; print(await onThread(load)); } await main();`,
+    "by an awaited function that has returned": `
+      async function spawn() { await 0; return new Thread(async () => { until("go"); print(await load()); }); }
+      const thread = await spawn();
+      signal("go");
+      await thread.asyncJoin();`,
   }))
     prints(name, { "main.mjs": head + main, ...worker }, 2);
 

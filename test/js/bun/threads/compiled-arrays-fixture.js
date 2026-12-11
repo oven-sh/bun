@@ -1,4 +1,5 @@
 // Each case prints its name if nothing went wrong. The same file runs interpreted and compiled.
+"use strict";
 const THREADS = 4;
 const SCALE = Number(process.env.SCALE ?? 1);
 
@@ -117,6 +118,7 @@ const cases = {
   readWhileShrinking() {
     const items = [];
     const checkAll = (...all) => all.forEach(checkItem);
+    const inTailPosition = [f => f(...items), f => f.apply(null, items), f => f(items.at(0))];
     class Checked {
       constructor(...all) {
         all.forEach(checkItem);
@@ -157,6 +159,7 @@ const cases = {
         checkAll(...items);
         checkAll(new Item(0), ...items);
         checkAll.apply(null, items);
+        inTailPosition.forEach(call => call(checkAll));
         new Checked(...items);
         const copies = [items.slice(), [...items], items.concat(items), items.toReversed(), Array.from(items)];
         for (const copy of copies) copy.forEach(checkItem);
@@ -362,7 +365,7 @@ const cases = {
     check([...list].join() === "1,5,3,4" && both.map(sizeOf).join() === "4,1", "the owner lost access");
     const uses = [() => list[0], () => (list[0] = 0), () => (list.length = 0), () => list.push(0), () => [...list]];
     together(() => {
-      for (const use of [...uses, () => both[1].get(1), () => sizeOf(both[1])]) {
+      for (const use of [...uses, () => Array.prototype.push.call(list, 0), () => both[1].get(1), () => sizeOf(both[1])]) {
         let error;
         try {
           use();

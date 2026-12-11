@@ -22,7 +22,11 @@ pub fn is_unsafe_assignment<'a>(
     receiver: Type<'a>,
     sender_node: impl Into<Option<Expr<'a>>>,
 ) -> Option<UnsafeAssignment<'a>> {
-    let mut visited = Visited { pairs: SmallVec::new(), depth: 0, is_infinite: false };
+    let mut visited = Visited {
+        pairs: SmallVec::new(),
+        depth: 0,
+        is_infinite: false,
+    };
     is_unsafe_assignment_worker(ty, receiver, sender_node.into(), &mut visited)
 }
 
@@ -58,10 +62,7 @@ fn is_unsafe_assignment_worker<'a>(
         false => is_type_reference(it),
     };
     visited.is_infinite |= visited.depth == MAX_TYPE_DEPTH;
-    if visited.is_infinite
-        || !compares_type_arguments(ty)
-        || !compares_type_arguments(receiver)
-    {
+    if visited.is_infinite || !compares_type_arguments(ty) || !compares_type_arguments(receiver) {
         return None;
     }
     if visited.pairs.contains(&(ty, receiver)) {

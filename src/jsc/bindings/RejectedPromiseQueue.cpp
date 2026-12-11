@@ -76,6 +76,14 @@ void RejectedPromiseQueue::release(JSC::JSCell* owner, size_t mark)
     m_held.shrink(mark);
 }
 
+auto RejectedPromiseQueue::exchangeHeld(JSC::VM& vm, JSC::JSCell* owner, WTF::Vector<Entry>&& held) -> WTF::Vector<Entry>
+{
+    WTF::Locker locker { owner->cellLock() };
+    auto previous = std::exchange(m_held, WTF::move(held));
+    vm.writeBarrier(owner);
+    return previous;
+}
+
 template<typename Visitor>
 void RejectedPromiseQueue::visit(JSC::JSCell* owner, Visitor& visitor)
 {

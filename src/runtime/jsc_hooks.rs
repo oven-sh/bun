@@ -779,7 +779,6 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 fn auto_tick(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
 
     // ── tick_immediate_tasks ────────────────────────────────────────────
     // After this call `immediate_tasks` reflects next-tick immediates, so
@@ -787,6 +786,7 @@ fn auto_tick(vm: &VirtualMachine) {
     let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    let loop_ = el.usockets_loop();
 
     // ── pending unref ───────────────────────────────────────────────────
     let pending_unref = vm.take_pending_unref();
@@ -800,6 +800,7 @@ fn auto_tick(vm: &VirtualMachine) {
         state.timer.update_date_header_timer_if_necessary(loop_, vm);
     }
     el.run_imminent_gc_timer();
+    let loop_ = el.usockets_loop();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
     let Some(state) = state else {
@@ -847,7 +848,7 @@ fn auto_tick(vm: &VirtualMachine) {
             let have_timeout =
                 (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+            (el.usockets_loop()).tick_with_timeout(have_timeout.then_some(&timespec), now_ns);
         } else {
             loop_.tick_without_idle();
         }
@@ -888,10 +889,10 @@ fn run_pending_test_step(global: &JSGlobalObject) {
 fn auto_tick_active(vm: &VirtualMachine) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
-    let loop_ = el.usockets_loop();
 
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
+    let loop_ = el.usockets_loop();
 
     let pending_unref = vm.take_pending_unref();
     if pending_unref > 0 {
@@ -927,10 +928,10 @@ fn auto_tick_active(vm: &VirtualMachine) {
             let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
             let timeout = have_timeout.then_some(&timespec);
             if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, timeout)) {
-                loop_.tick_with_timeout(timeout, now_ns);
+                el.usockets_loop().tick_with_timeout(timeout, now_ns);
             }
         } else if !(vm.is_js_thread() && seats::try_wait_without_polling(vm, Some(&timespec))) {
-            loop_.tick_without_idle();
+            el.usockets_loop().tick_without_idle();
         }
     }
 
@@ -1295,6 +1296,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     abort_signal_timeout_clock,
     timers_left,
     swap_seat,
+    replace_matcher_pass,
     epoch_of_program_timers: || try_timer_all().map_or(0, timer::All::epoch_of_program_timers),
     ssl_ctx_cache_get_or_create,
     has_blob_url,
@@ -4450,6 +4452,12 @@ pub(crate) fn parse_http_date(value: &[u8]) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn replace_matcher_pass(pass: *const ()) -> *const () {
+    try_runtime_state().map_or(ptr::null(), |state| {
+        state.matcher_pass.replace(pass.cast()).cast()
+    })
 }
 
 fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {

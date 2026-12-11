@@ -248,6 +248,16 @@ pub fn choices(name: &[u8]) -> Option<&'static [&'static [u8]]> {
     }
 }
 
+/// Returns the values that the enum-valued option `name`, matched case-insensitively, allowed once. They are still keys
+/// of its `EnumMap`.
+#[cfg(feature = "baselines")]
+pub fn former_choices(name: &[u8]) -> &'static [&'static [u8]] {
+    match OPTIONS.get_ascii_case_insensitive(name) {
+        Some((_, Kind::OneOf(_, once))) => once,
+        _ => &[],
+    }
+}
+
 /// `createDiagnosticForInvalidEnumType` for `value`, which `from_text` produced for the option `name`. Returns the
 /// allowed values if `value`, or one of its items, isn't a key of `EnumMap`.
 pub fn invalid_enum_type(name: &[u8], value: &Json) -> Option<Vec<&'static [u8]>> {

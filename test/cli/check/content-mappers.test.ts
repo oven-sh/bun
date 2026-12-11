@@ -362,6 +362,37 @@ tsconfig.json(1,${(await columnOf(dir, `"x":0`)) + 4}): error m3: bad x`,
     test.each([null, {}])("are turned off by %j in tsconfig.json", async outputExtensions => {
       expect(await run({ outputExtensions })).toBe("");
     });
+
+    // The declaration file of `lib/sub/user.ts` has `import("../App.js")`, which is the declaration file of `App.vue`.
+    test("name App.vue in an import type that a referenced project copies from another folder", async () => {
+      using dir = project({
+        mapper: `serve();`,
+        manifest,
+        config: { contentMappers: undefined, include: ["main.ts"], references: [{ path: "./lib" }] },
+        files: {
+          "lib/tsconfig.json": JSON.stringify({
+            compilerOptions: {
+              composite: true,
+              strict: true,
+              module: "esnext",
+              moduleResolution: "bundler",
+              lib: ["esnext"],
+              types: [],
+              rewriteRelativeImportExtensions: true,
+            },
+            contentMappers: [{ package: "m", extensions: [".vue"] }],
+            include: ["**/*.ts", "**/*.vue"],
+          }),
+          "lib/App.vue": `<script>\nexport interface Props { title: string }\n</script>\n`,
+          "lib/types.ts": `export class C {\n  m(p: import("./App.vue").Props): void {}\n}\n`,
+          "lib/sub/user.ts": `import { C } from "../types.ts";\nexport const m = new C().m;\n`,
+          "main.ts": `import { m } from "./lib/sub/user";\nm({ title: 1 });\n`,
+        },
+      });
+      const { stdout, exitCode } = await check(dir, ["-b", "--runExternalCode"]);
+      expect(stdout).toBe(`main.ts(2,5): error TS2322: Type 'number' is not assignable to type 'string'.`);
+      expect(exitCode).toBe(1);
+    });
   });
 
   test("two entries with the same package share a process", async () => {

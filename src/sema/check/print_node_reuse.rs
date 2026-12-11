@@ -1065,6 +1065,9 @@ impl<'p> Printer<'_, 'p, '_> {
             .unwrap_or(target);
         let at = self.enclosing_declaration.unwrap_or(Enclosing::NONE);
         let name = self.c.specifier_for_module_symbol(module, at, mode);
+        // `moduleSpecifierResultForSymbol`
+        let rewritten = self.rewrite_content_mapped_module_specifier(&name);
+        let name = rewritten.unwrap_or(name);
         if bun_core::strings::contains(&name, b"/node_modules/") {
             self.encountered_error = true;
             self.report(Report::LikelyUnsafeImportRequired(name.clone(), Vec::new()));

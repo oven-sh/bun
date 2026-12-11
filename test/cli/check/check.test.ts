@@ -24209,6 +24209,32 @@ exports.direct = lib.make();
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript prints the signature of a function that has assigned properties where it transforms the first
+    // assignment, before any statement, and the enclosing declaration there is the file. So `typeof a` in `f` names
+    // the variable of the file, and the declaration file declares it. In `g` it names the parameter.
+    test("`typeof a` in a parameter of a function with assigned properties names the `a` of the file", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noEmit: false, declaration: true, outDir: "out" },
+        }),
+        "m.d.ts": `interface Hidden { h: 1 }
+export declare const hidden: Hidden;
+export {};
+`,
+        "a.ts": `import { hidden } from "./m";
+const a = hidden;
+export function f(a: string, b: typeof a) {}
+f.x = 1;
+export function g(a: string, b: typeof a) {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(
+        `"a.ts(2,7): error TS4023: Exported variable 'a' has or is using name 'Hidden' from external module "<dir>/m" but cannot be named."`,
+      );
+      expect(exitCode).toBe(1);
+    });
+
     // `exports.KK = holder.K` declares an alias. It resolves to the class through the property access, so a type that's
     // printed in the file names the class `KK`.
     test("names a class by the CommonJS export that is assigned a property access to it", async () => {

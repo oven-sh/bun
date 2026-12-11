@@ -36,6 +36,8 @@ describe.each([
     "dictionaryIsUpdatedWhileItGrows",
     "restrictedObjectsGetNoFields",
     "methodsOfRestrictedReceivers",
+    "setsFindSubstringsOfWideText",
+    "lastIndexOfRegExpThatIsRestrictedLater",
     "atomicsOnIntegers",
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",

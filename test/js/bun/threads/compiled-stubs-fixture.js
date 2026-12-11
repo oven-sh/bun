@@ -320,6 +320,31 @@ const cases = {
     }
   },
 
+  setsFindSubstringsOfWideText() {
+    const set = hidden(new Set(["alpha", "g\u4e2dmma"]));
+    const text = hidden("alpha g\u4e2dmma delta");
+    for (let i = 0; i < 300; i++) same(set.has(hidden(text.slice((i % 3) * 6, (i % 3) * 6 + 5))), i % 3 < 2);
+  },
+
+  lastIndexOfRegExpThatIsRestrictedLater() {
+    const regExp = hidden(/a/g);
+    const started = new Int32Array(1);
+    const thread = new Thread(() => {
+      try {
+        // Nothing here synchronizes, which would make the thread forget the RegExp.
+        for (let i = 0; i < 2e9; i++) {
+          regExp.lastIndex = i & 7;
+          if (i === 100) started[0] = 1;
+        }
+      } catch (error) {
+        return error.name;
+      }
+    });
+    while (!Atomics.load(started, 0));
+    Thread.restrict(regExp);
+    same(thread.join(), "ConcurrentAccessError");
+  },
+
   atomicsOnIntegers() {
     const start = 2 ** 31 - 30;
     const count = o => {

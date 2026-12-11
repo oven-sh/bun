@@ -368,7 +368,7 @@ export default b.declarations(
   }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), {
     returns: b.object,
-    capability: "none",
+    capability: "heap",
     uses: { this: [b.returnedFrom(asyncContextCell)] },
     implementation: b.hostCall,
   }),
@@ -383,6 +383,7 @@ export default b.declarations(
     args: { object: b.any, callback: b.any },
     returns: b.undefined,
     capability: "heap",
+    throws: true,
     uses: {
       object: b.inspected,
       callback: [

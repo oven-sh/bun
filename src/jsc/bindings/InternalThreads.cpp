@@ -28,9 +28,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalOb
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* object = callFrame->argument(0).getObject();
+    if (!object)
+        return throwVMTypeError(globalObject, scope);
+    scope.release();
     auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, callFrame->argument(1), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
-    postToThreadOf(asObject(callFrame->argument(0)), [arrival = Strong<JSPromise>(vm, arrival)] {
+    postToThreadOf(object, [arrival = Strong<JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), jsUndefined());
     });
     return encodedJSUndefined();
@@ -41,6 +46,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject *
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String message = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
+    if (!threadsEnabled())
+        return throwVMTypeError(globalObject, scope);
     JSC::throwConcurrentAccessError(globalObject, scope, message);
     return {};
 }
@@ -77,6 +84,8 @@ static RecursiveLock& builtinModuleLockOf(JSValue value)
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (!threadsEnabled())
+        return encodedJSUndefined();
     // A termination would skip the `finally` that unlocks.
     globalObject->vm().traps().deferTermination(VMTraps::DeferAction::DeferForAWhile);
     RecursiveLock& lock = builtinModuleLockOf(callFrame->argument(0));
@@ -89,6 +98,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionLockForBuiltinModule, (JSGlobalObject * globa
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (!threadsEnabled())
+        return encodedJSUndefined();
     builtinModuleLockOf(callFrame->argument(0)).unlock();
     globalObject->vm().traps().undoDeferTermination(VMTraps::DeferAction::DeferForAWhile);
     return encodedJSUndefined();

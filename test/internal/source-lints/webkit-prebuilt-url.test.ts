@@ -161,7 +161,11 @@ describe("WebKit prebuilt URL", () => {
     expect(name({ webAssembly: false })).toBe(
       "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
     );
-    for (const other of [{}, { hardened: false }] as PartialConfig[]) {
+    expect(name({})).toBe("bun-webkit-linux-amd64-lto-hardened-hardened-malloc.tar.gz");
+    expect(name({ arch: "aarch64", baseline: false })).toBe(
+      "bun-webkit-linux-arm64-lto-hardened-hardened-malloc.tar.gz",
+    );
+    for (const other of [{ lto: false }, { hardened: false }] as PartialConfig[]) {
       expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
       expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
     }

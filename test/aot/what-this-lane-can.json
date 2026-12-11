@@ -89,6 +89,24 @@
     "bun test runs files in name order": null,
     "non-root user": null
   },
+  "linux-aarch64-hardened-malloc": {
+    "AOT builtin table": null,
+    "jsc": null,
+    "testaot": null,
+    "AOT engine tests": null,
+    "AOT shell scripts": null,
+    "--trim support": null,
+    "instruction counter": null,
+    "ptrace single-stepping": null,
+    "hardened build": true,
+    "locked environment": false,
+    "guard pages": true,
+    "C compiler": true,
+    "python3": null,
+    "canary build": true,
+    "bun test runs files in name order": null,
+    "non-root user": null
+  },
   "linux-x64-musl": {
     "AOT builtin table": null,
     "jsc": true,

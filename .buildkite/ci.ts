@@ -576,16 +576,8 @@ function getBuildArgs(target: Target, options: PipelineOptions): string {
   if (baseline) args.push("--baseline=on");
   if (profile === "asan") args.push("--asan=on");
   if (profile === "hardened") args.push("--hardened=on");
-  // The one WebKit prebuilt with domains has no WebAssembly, which a trimmable link expects to find.
-  // aot/cells-lie-apart-by-kind needs an open environment.
-  if (profile === "hardened-malloc")
-    args.push(
-      "--hardened=on",
-      "--hardened-malloc=on",
-      "--web-assembly=off",
-      "--trimmable=off",
-      "--lock-environment=off",
-    );
+  // The tests that are not written for a hardened build steer Bun with its environment.
+  if (profile === "hardened-malloc") args.push("--hardened=on", "--hardened-malloc=on", "--lock-environment=off");
 
   if (canary === false) args.push("--canary=off");
 
@@ -1664,6 +1656,37 @@ async function darwinBetaQueueIdle(): Promise<boolean> {
 
 const darwinBetaQueue = "test-darwin-beta";
 
+/**
+ * Every pull request runs a few test files with --hardened-malloc=on, on x64. One that changes the allocator or the
+ * version of WebKit, or has [hardened-malloc tests] in its commit's subject, also runs the ordinary tests, and both on arm64 too.
+ */
+function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedFiles = [] }: PipelineOptions) {
+  const paths = ["src/malloc/", "src/bun_alloc/", "src/global_allocator/", "scripts/build/deps/webkit.sha256"];
+  const runsEverything =
+    !isBuildManual() &&
+    (changedFiles.some(file => paths.some(path => file.startsWith(path))) ||
+      /\[hardened-malloc tests?\]/i.test(getCommitMessage() ?? ""));
+  if (!runsEverything) return { buildPlatforms, testPlatforms };
+
+  const onBoth = (platform: Platform): Platform[] =>
+    platform.profile === "hardened-malloc" ? [platform, { ...platform, arch: "aarch64" }] : [platform];
+  const everythingElse: Platform = {
+    os: "linux",
+    arch: "x64",
+    profile: "hardened-malloc",
+    distro: "ubuntu",
+    release: "25.04",
+    tier: "latest",
+    shardsForPartOfAot: 12,
+    // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
+    excludeTests: ["aot/"],
+  };
+  return {
+    buildPlatforms: buildPlatforms.flatMap(onBoth),
+    testPlatforms: [...testPlatforms, everythingElse].flatMap(onBoth),
+  };
+}
+
 async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | undefined> {
   const priority = getPriority();
 
@@ -1679,7 +1702,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
     return;
   }
 
-  const { buildPlatforms = [], testPlatforms = [] } = options;
+  const { buildPlatforms, testPlatforms } = getPlatformsOfBuild(options);
 
   // A build makes sure every image of the spec exists, not only the ones its
   // own steps start from: which steps a build has depends on its options (a

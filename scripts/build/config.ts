@@ -170,7 +170,7 @@ export interface Config {
    * Defines BUN_HARDENED for C and C++ and `bun_hardened` for Rust. Costs file size, startup time and private memory.
    * Leaves out one thing that any other build can do: an executable that it compiles ahead of time does not start where
    * it cannot read its own file (`executeOnlyStart`).
-   * So far it has been built and run on Linux x64 with glibc alone.
+   * CI builds it for Linux with glibc: for x64, and with `hardenedMalloc` for arm64 too.
    */
   hardened: boolean;
   /**
@@ -1218,9 +1218,9 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     hint: "The allocator's windows of addresses are chosen for Linux",
   });
   assert(
-    !hardenedMalloc || webkit === "local" || (hardened && lto && partial.webAssembly === false),
-    "hardenedMalloc=true requires hardened=true, lto=true and webAssembly=false, or webkit=local",
-    { hint: "That is the -hardened-malloc WebKit prebuilt there is (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
+    !hardenedMalloc || webkit === "local" || (hardened && lto),
+    "hardenedMalloc=true requires hardened=true and lto=true, or webkit=local",
+    { hint: "Those are the -hardened-malloc WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(!requireMdwe || hardened, "requireMdwe=true requires hardened=true");
   assert(!lockEnvironment || hardened, "lockEnvironment=true requires hardened=true");
@@ -1247,8 +1247,10 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
   assert(
-    !hardened || webkit === "local" || (x64 && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
-    "hardened=true requires a Linux x64 glibc release build without asan, assertions or fuzzilli, or webkit=local",
+    !hardened ||
+      webkit === "local" ||
+      ((x64 || hardenedMalloc) && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
+    "hardened=true requires a Linux glibc release build without asan, assertions or fuzzilli (on arm64 with hardenedMalloc=true), or webkit=local",
     { hint: "Those are the -hardened WebKit prebuilts there are (oven-sh/WebKit's .github/scripts/lanes.mjs)" },
   );
   assert(

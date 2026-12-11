@@ -583,3 +583,53 @@ fn a_thread_that_allocates_much_stops_sharing_slabs() {
         assert!(blocks.len() < 1300, "{}", blocks.len());
     });
 }
+
+#[test]
+fn memory_is_ready_in_front_of_an_exclusive_arena_only_while_it_grows() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+        return;
+    }
+    in_own_process(|| {
+        Opt::HugePagesFrom.set(4096);
+        let (size, mut arena) = (64 * MIB, None);
+        // SAFETY: the mapping is new and is never unmapped.
+        let start = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(
+                at(0),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            );
+            libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+            mi_manage_os_memory_ex(start, size, true, false, true, -1, true, &mut arena);
+            start
+        };
+        let heap = mi_heap_new_in_arena(arena).unwrap();
+        let resident = || {
+            let mut pages = vec![0u8; size / 4096];
+            // SAFETY: there is a byte for each page.
+            unsafe { libc::mincore(start, size, pages.as_mut_ptr()) };
+            pages.iter().filter(|&it| it & 1 != 0).count() * 4096
+        };
+        let becomes = |is_so: &dyn Fn() -> bool| {
+            (0..10_000).any(|_| {
+                thread::sleep(Duration::from_millis(1));
+                is_so()
+            })
+        };
+        // A second thread starts the scavenger.
+        on_another_thread(|| free(&allocate(1, 64)));
+
+        // Nothing touches this block, so what is resident is in front of it.
+        assert!(!mi_heap_malloc(heap, 8 * MIB).is_null());
+        assert!(becomes(&|| resident() >= 4 * MIB), "{}", resident());
+        assert!(resident() <= 7 * MIB, "{}", resident());
+        assert!(becomes(&|| resident() < MIB), "{}", resident());
+        let mappings = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        assert!(!mappings.contains(" hg "));
+    });
+}

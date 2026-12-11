@@ -325,6 +325,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
     bun_core::output::Source::configure_named_thread(bun_core::zstr!("JS Thread"));
+    // Threads that fault in neighboring small pages wait for one lock of the kernel.
+    const HUGE_PAGES_FROM_KIB: isize = 16 << 10;
+    bun_alloc::mimalloc::Opt::HugePagesFrom.set_default(HUGE_PAGES_FROM_KIB);
     if group.root_runs_no_compiled_program {
         bun_core::run_no_compiled_program_on_this_thread();
     }

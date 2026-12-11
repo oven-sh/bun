@@ -67,6 +67,15 @@ Mapping over part of an arena is no substitute: the old pages stay in their VM o
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
 
+## Huge pages
+
+On Linux, while an exclusive arena (the heap of a compiled program) grows beyond `huge_pages_from`, the scavenger faults in
+4 to 32 MiB of huge pages in front of it. They count as dirty slices, and are purged a second after the growth stops. The option is
+off (0) until the program starts a `Thread`.
+
+Only the page that is being faulted in has `MADV_HUGEPAGE`. So a thread that allocates never waits for the system to compact
+memory (it takes small pages if the scavenger is behind), and `khugepaged` does not fill purged holes again.
+
 ## Running out of address space
 
 A block of 4 KiB or more that finds no slice goes in a gap between larger ones. An allocation that still fails is tried once

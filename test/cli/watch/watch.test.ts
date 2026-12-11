@@ -1233,13 +1233,17 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     },
   );
 
-  it.skipIf(!isLinux)("Ctrl+C reaches the program once", async () => {
+  it.skipIf(isWindows).each([
+    ["Ctrl+C reaches the program once", 1, (proc: Subprocess) => proc.terminal!.write("\x03")],
+    ["a SIGINT for the watcher reaches the program once", 1, (proc: Subprocess) => proc.kill("SIGINT")],
+    ["a second SIGINT for the watcher reaches the program too", 2, (proc: Subprocess) => proc.kill("SIGINT")],
+  ])("%s", async (_, times, interrupt) => {
     using dir = tempDir("watch-control-c", {
       "main.js": `
         let count = 0;
         // The watcher hands signals on in order, so a second SIGINT would come before this SIGTERM.
         const watcher = process.ppid === ${process.pid} ? process.pid : process.ppid;
-        process.on("SIGINT", () => ++count === 1 && process.kill(watcher, "SIGTERM"));
+        process.on("SIGINT", () => ++count <= ${times} && process.kill(watcher, count < ${times} ? "SIGINT" : "SIGTERM"));
         process.on("SIGTERM", () => process.exit(40 + count));
         setInterval(() => {}, 1e6);
         console.log("ready");
@@ -1255,8 +1259,8 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     });
     await Promise.race([ready.promise, proc.exited]);
     expect(output).toContain("ready");
-    proc.terminal!.write("\x03");
-    expect(await proc.exited).toBe(41);
+    interrupt(proc);
+    expect(await proc.exited).toBe(40 + times);
   });
 
   it.skipIf(!isWindows).each([

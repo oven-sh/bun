@@ -50,7 +50,7 @@ enum Event {
         notice: Notice,
     },
     Exited,
-    /// With the program that the terminal has sent it to as well, or 0.
+    /// With the program that the terminal may have sent it to as well, or 0.
     Signal(SignalCode, i32),
 }
 
@@ -339,6 +339,76 @@ fn spawn_thread(body: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// macOS does not say that a signal comes from the terminal. It says when the program is sent a signal, but not which.
+#[cfg(target_os = "macos")]
+mod program_signals {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use bun_sys::{File, O};
+    use bun_threading::Guarded;
+
+    /// How far apart this process may hear of its own Ctrl+C and of the program's.
+    /// In the foreground of a terminal, a `kill()` is handed on this much later.
+    const WINDOW: Duration = Duration::from_millis(200);
+
+    static LAST: Guarded<Option<Instant>> = Guarded::new(None);
+    static NEXT_IS_OWN: AtomicBool = AtomicBool::new(false);
+
+    #[optimize(size)]
+    pub(super) fn observe(pid: libc::pid_t) {
+        NEXT_IS_OWN.store(false, Ordering::Relaxed);
+        let Ok(queue) = bun_sys::kqueue().map(File::from_fd) else {
+            return;
+        };
+        let mut change: libc::kevent = bun_core::ffi::zeroed();
+        change.ident = pid as usize;
+        change.filter = libc::EVFILT_PROC;
+        change.flags = libc::EV_ADD | libc::EV_CLEAR;
+        change.fflags = libc::NOTE_SIGNAL | libc::NOTE_EXIT;
+        // SAFETY: nothing reads `udata`.
+        if unsafe { bun_sys::kevent(queue.fd(), &[change], &mut [], None) }.is_err() {
+            return;
+        }
+        super::spawn_thread(move || {
+            let mut events: [libc::kevent; 1] = bun_core::ffi::zeroed();
+            while let Ok(1) = bun_sys::kevent_wait(queue.fd(), &mut events, None) {
+                let notes = events[0].fflags;
+                if notes & libc::NOTE_SIGNAL != 0 && !NEXT_IS_OWN.swap(false, Ordering::Relaxed) {
+                    *LAST.lock() = Some(Instant::now());
+                }
+                if notes & libc::NOTE_EXIT != 0 {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(super) fn will_send() {
+        NEXT_IS_OWN.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the terminal has sent the program the SIGINT that this process just got.
+    #[optimize(size)]
+    pub(super) fn got_control_c() -> bool {
+        let flags = O::RDONLY | O::NONBLOCK | O::NOCTTY | O::CLOEXEC;
+        let is_in_foreground = File::open(bun_core::zstr!("/dev/tty"), flags, 0)
+            // SAFETY: these only ask the kernel.
+            .is_ok_and(|tty| unsafe { libc::tcgetpgrp(tty.fd().native()) == libc::getpgrp() });
+        if !is_in_foreground {
+            return false;
+        }
+        let asked = Instant::now();
+        while LAST.lock().take().is_none_or(|at| at + WINDOW < asked) {
+            if asked.elapsed() >= WINDOW {
+                return false;
+            }
+            std::thread::sleep(super::SETTLE);
+        }
+        true
+    }
+}
+
 #[cfg(unix)]
 #[optimize(size)]
 fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
@@ -346,12 +416,14 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     use core::sync::atomic::{AtomicI32, Ordering};
     static PIPE: AtomicI32 = AtomicI32::new(-1);
     extern "C" fn on_signal(signal: c_int, _info: &libc::siginfo_t, _: *mut core::ffi::c_void) {
-        // Elsewhere nothing tells Ctrl+C from kill().
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let is_from_terminal = false;
+        #[cfg(target_os = "macos")]
+        let may_be_from_terminal = true;
+        // SI_KERNEL, which the libc crate lacks there.
+        #[cfg(target_os = "freebsd")]
+        let may_be_from_terminal = _info.si_code == 0x10006;
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let is_from_terminal = _info.si_code == libc::SI_KERNEL;
-        let program = match is_from_terminal {
+        let may_be_from_terminal = _info.si_code == libc::SI_KERNEL;
+        let program = match may_be_from_terminal {
             true => PROGRAM.load(Ordering::Relaxed),
             false => 0,
         };
@@ -440,6 +512,8 @@ fn reap(child: &SpawnResult) -> Option<u32> {
 
 #[cfg(unix)]
 fn kill(child: &SpawnResult, signal: SignalCode) {
+    #[cfg(target_os = "macos")]
+    program_signals::will_send();
     bun_spawn::ffi::kill(child.pid, signal as _);
 }
 
@@ -651,6 +725,8 @@ impl Supervisor {
             .unwrap_or_else(|error| fail(error.name().as_bytes()))
             .unwrap_or_else(|error| fail(error.name()));
         PROGRAM.store(child.pid, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        program_signals::observe(child.pid);
 
         let (run, sender) = (self.run, self.sender.clone());
         spawn_thread(move || {
@@ -935,6 +1011,8 @@ impl Supervisor {
             #[cfg(unix)]
             let has_it =
                 child.pid == sent_to && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
+            #[cfg(target_os = "macos")]
+            let has_it = has_it && program_signals::got_control_c();
             if !has_it {
                 kill(child, signal);
             }

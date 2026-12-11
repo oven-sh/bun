@@ -69,19 +69,24 @@ fn oxlint_counts_as_used<'a>(
     reports_vars_only_used_as_types: bool,
     walks: &RefCell<OxlintWalks<'a>>,
 ) -> bool {
-    let (mut is_variable, mut is_function_or_class) = (false, false);
+    let (mut is_variable, mut is_function_or_class, mut is_class) = (false, false, false);
     for def in variable.defs() {
         is_variable |= matches!(def, Declaration::Var(_) | Declaration::Param(_));
         is_function_or_class |= matches!(def, Declaration::Fn(_) | Declaration::Class(_));
+        is_class |= matches!(def, Declaration::Class(_));
     }
-    let kinds = variable.symbol().declaration_kinds();
-    let is_callable = (is_variable || is_function_or_class)
-        && !(kinds.contains(DeclarationKinds::CATCH_CLAUSE)
-            && variable.defs().any(Declaration::is_catch_parameter));
+    let symbol = variable.symbol();
+    let kinds = symbol.declaration_kinds();
     let statements = DeclarationKinds::TYPE
         | DeclarationKinds::TS_ENUM_NAME
         | DeclarationKinds::TS_MODULE_NAME
         | DeclarationKinds::IMPORT_BINDING;
+    // oxlint's `is_maybe_callable`: if the name is also a type, a namespace or an import, a read inside its own
+    // function or class is a use.
+    let is_callable = (is_variable || is_function_or_class)
+        && !kinds.intersects(statements)
+        && !(kinds.contains(DeclarationKinds::CATCH_CLAUSE)
+            && variable.defs().any(Declaration::is_catch_parameter));
     // A value and a type with the same name are one symbol: `const A = 0; export type A = typeof A;`
     if kinds.intersects(statements)
         && matches!(
@@ -96,12 +101,24 @@ fn oxlint_counts_as_used<'a>(
     }
     let walks = &mut *walks.borrow_mut();
     walks.values = None;
+    // For oxlint a class's name is one variable. In a class that's the only declaration, no reference counts as a
+    // use, so those outside its scope are enough. In one that merges with an interface or a namespace, some do:
+    // `interface A {} class A { m() { return new A(); } }`.
+    let all = (is_class && symbol.declarations().nth(1).is_some()).then(|| symbol.references());
+    let outer = all.is_none().then(|| variable.references());
     // oxc has no reference to `React` for a JSX element.
-    variable
-        .references()
+    (all.into_iter().flatten())
+        .chain(outer.into_iter().flatten())
         .filter(|it| !it.is_jsx_pragma())
         .any(|it| {
+            let is_in_own_declaration = || {
+                oxlint_is_in_own_declaration(variable, it)
+                    || is_class && oxlint_is_type_self_usage(symbol, it)
+            };
             if !it.is_value() {
+                if is_class {
+                    return !is_in_own_declaration();
+                }
                 return !variable
                     .defs()
                     .filter_map(Declaration::node)
@@ -111,9 +128,7 @@ fn oxlint_counts_as_used<'a>(
                 return !reports_vars_only_used_as_types
                     && oxlint_counts_type_query_as_use(variable, it);
             }
-            if oxlint_is_in_own_declaration(variable, it)
-                && oxlint_is_type_only_read(variable.symbol().file(), it)
-            {
+            if is_in_own_declaration() && oxlint_is_type_only_read(symbol.file(), it) {
                 return false;
             }
             it.is_read()
@@ -123,6 +138,32 @@ fn oxlint_counts_as_used<'a>(
             && !(is_variable && oxlint_is_discarded_read(variable, it, walks))
             && !(is_callable && oxlint_is_self_call(variable, it, is_function_or_class, walks))
         })
+}
+
+/// oxlint's `is_type_self_usage` for a name that a class declares: true if the innermost class, interface or type
+/// alias around `reference` declares the name, and `reference` isn't in a variable declaration or in a `typeof` type
+/// on the way there. A class contains its decorators, so `@dec<A>() class A {}` doesn't use `A`. A type alias can't
+/// declare the name of a class, so it only ends the search.
+fn oxlint_is_type_self_usage<'a>(symbol: Symbol<'a>, reference: Reference<'a>) -> bool {
+    for ancestor in reference.node().ancestors() {
+        match ancestor {
+            Node::Class(class) => return class.symbol() == Some(symbol),
+            Node::Stmt(statement)
+                if matches!(statement.tag(), StmtTag::Interface | StmtTag::TypeAlias) =>
+            {
+                return symbol.declarations().any(|it| it.node() == Some(ancestor));
+            }
+            // For oxc, the `e` of `catch (e)` isn't a variable declaration.
+            Node::VarDecl(it)
+                if !matches!(it.parent(), Node::Stmt(it) if it.tag() == StmtTag::Try) =>
+            {
+                return false;
+            }
+            Node::Type(ty) if ty.tag() == TypeTag::Typeof => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True if one of its declarations starts with `export`.
@@ -226,8 +267,9 @@ fn oxlint_matches_tree_walk<'a>(
 }
 
 /// Returns the variables that typescript-eslint counts as used and oxlint may not: targets of a logical assignment, as
-/// in `a ||= 1;`, variables mentioned where a value is discarded, as in `(a, 0)`, and variables modified in the middle
-/// of an expression, as in `b && a++` and `for (;; a = a + 1);`. Most files have none.
+/// in `a ||= 1;`, variables mentioned where a value is discarded, as in `(a, 0)`, variables modified in the middle
+/// of an expression, as in `b && a++` and `for (;; a = a + 1);`, and classes named in their own decorators, as in
+/// `@dec<A>() class A {}`. Most files have none.
 ///
 /// `commas` holds the comma operators, `updates` the `++` and `--` expressions.
 fn oxlint_unused_candidates<'a>(
@@ -283,6 +325,19 @@ fn oxlint_unused_candidates<'a>(
                 .for_each(|it| named.add(it)),
             (Some(None), Some((_, target, _))) => named.enter(Node::Expr(target)),
             _ => {}
+        }
+    }
+    for class in file.classes() {
+        // Its decorators are before its scope, so typescript-eslint counts `A` in `@dec<A>() class A {}` as a use.
+        if class.decorators().next().is_some()
+            && let (Some(name), Node::Stmt(_)) = (class.name(), class.owner())
+            && let Some(symbol) = class.symbol()
+            && file
+                .references_within(Span::new(class.span().start, name.span().start))
+                .any(|it| it.symbol() == Some(symbol))
+            && !is_exported(Variable::new(symbol))
+        {
+            named.add(symbol);
         }
     }
     named.all
@@ -360,10 +415,10 @@ fn oxlint_counts_type_query_as_use(variable: Variable, reference: Reference) -> 
         && !oxlint_is_in_own_declaration(variable, reference)
 }
 
-/// True for the first identifier of an expression that's never evaluated at run time: the computed name of an interface
-/// or type literal member, of an `abstract` or `declare` class member, or of an ambient class's member, and an ambient
-/// class's `extends` expression. Inside the variable's own declaration oxlint doesn't count that as a use, just as it
-/// doesn't count a type reference there.
+/// True for the identifier that oxc flags ([`OxlintTypeFlag`]) in an expression that's never evaluated at run time: the
+/// computed name of an interface or type literal member, of an `abstract` or `declare` class member, or of an ambient
+/// class's member, and an ambient class's `extends` expression. Inside the variable's own declaration oxlint doesn't
+/// count that as a use, just as it doesn't count a type reference there.
 fn oxlint_is_type_only_read<'a>(file: &'a File<'a>, reference: Reference<'a>) -> bool {
     let Some(name) = reference.expr() else {
         return false;
@@ -387,12 +442,60 @@ fn oxlint_is_type_only_read<'a>(file: &'a File<'a>, reference: Reference<'a>) ->
         _ => None,
     };
     evaluated.is_some_and(|e| {
-        let (start, at) = (e.span().start, name.span().start);
-        e.span().contains(name.span())
-            && !file
-                .references_within(Span::new(start, at))
-                .any(|it| it.expr().is_some())
+        if !e.span().contains(name.span()) {
+            return false;
+        }
+        let mut flag = OxlintTypeFlag {
+            name,
+            is_set: true,
+            tests: SmallVec::new(),
+            is_on_name: false,
+        };
+        walk_node(Node::Expr(e), &mut flag);
+        flag.is_on_name
     })
+}
+
+/// Follows the flag that oxc sets before it visits an expression that's never evaluated, and that the first
+/// identifier takes. After the test of a conditional oxc restores what the conditional started with, so the `B` in
+/// `[a ? B.c : 1]` has the flag too. A member expression clears the flag where it ends: the `B` in `[this.a + B.c]`
+/// doesn't have it.
+struct OxlintTypeFlag<'a> {
+    name: Expr<'a>,
+    is_set: bool,
+    /// The tests of the conditionals around the current node that aren't over, each with the flag at its start.
+    tests: SmallVec<[(Expr<'a>, bool); 2]>,
+    /// The result: true if `name` took the flag.
+    is_on_name: bool,
+}
+
+impl<'a> Visitor<'a> for OxlintTypeFlag<'a> {
+    fn enter(&mut self, node: Node<'a>) {
+        let Node::Expr(e) = node else {
+            return;
+        };
+        if let Some((test, _, _)) = e.as_cond() {
+            self.tests.push((test, self.is_set));
+        } else if e.reference().is_some() {
+            self.is_on_name |= self.is_set && e == self.name;
+            self.is_set = false;
+        }
+    }
+
+    fn exit(&mut self, node: Node<'a>) {
+        let Node::Expr(e) = node else {
+            return;
+        };
+        if matches!(e.tag(), ExprTag::Dot | ExprTag::Index) {
+            self.is_set = false;
+        }
+        if let Some(&(test, was_set)) = self.tests.last()
+            && test == e
+        {
+            self.is_set = was_set;
+            self.tests.pop();
+        }
+    }
 }
 
 /// True if `reference` is in `variable`'s first declaration, which for a parameter is the parameter.
@@ -865,9 +968,11 @@ fn oxlint_is_self_call<'a>(
     walks: &mut OxlintWalks<'a>,
 ) -> bool {
     if is_function_or_class {
+        // Of several declarations, only the functions count.
+        let is_only = variable.symbol().declarations().nth(1).is_none();
         let mut own = variable.defs().filter_map(|it| match it {
             Declaration::Fn(func) => Some(func.estree_span()),
-            Declaration::Class(class) => Some(class.estree_span()),
+            Declaration::Class(class) if is_only => Some(class.estree_span()),
             _ => None,
         });
         return own.any(|it| it.contains(reference.span()));

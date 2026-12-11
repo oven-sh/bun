@@ -20,6 +20,15 @@ async function analyze(program: Program) {
     text.split("\n").map((line, index) => ({ text: line.trim(), isNamed: places.has(`${name}:${index + 1}`) })),
   );
   const run = await spawn(join(String(dir), "main.exe"));
+  const check = await spawn(
+    bunExe(),
+    "compile",
+    "main.mjs",
+    "--aot-testing=CheckSharingAtRunTime",
+    "--outfile=check.exe",
+  );
+  expect(check).toMatchObject({ exitCode: 0 });
+  expect(await spawn(join(String(dir), "check.exe"))).toMatchObject({ stderr: run.stderr, exitCode: run.exitCode });
   return {
     missed: lines.filter(line => !line.isNamed && line.text.endsWith("// shared")).map(line => line.text),
     needless: lines.filter(line => line.isNamed && !/\/\/ (shared|either)$/.test(line.text)).map(line => line.text),

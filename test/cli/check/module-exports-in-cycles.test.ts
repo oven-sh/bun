@@ -1,6 +1,6 @@
 // `load` and `make` call each other, so `...alerts.make()` is `any` when `load` is checked. After a read of `module.exports`, TS2783 was reported for the
-// property in front of it, because `make` had the type that it has after the cycle. With `noImplicitAny`, TypeScript doesn't find the cycle if `module.exports`
-// is read after the call.
+// property in front of it, because `make` had the type that it has after the cycle. With `noImplicitAny`, TypeScript 7.1 finds the cycle at `make`, and at
+// `load` too unless `module.exports` is read after the call.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -60,14 +60,17 @@ const programs: Record<string, { files: Record<string, string>; noImplicitAny?: 
   "module.exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: module.exports"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "a property of module.exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: module.exports.load"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "an object in an object, noImplicitAny": {
     files: modules("x: { ok: true, ...alerts.make(), v: module.exports }"),
     noImplicitAny: true,
+    errors: [`alerts.js(1,10): error TS7023: ${implicitly("make")}`],
   },
   "exports, noImplicitAny": {
     files: modules("ok: true, ...alerts.make(), v: exports"),

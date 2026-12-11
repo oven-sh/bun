@@ -256,6 +256,19 @@ const cases = {
     }
   },
 
+  firstCallOfGetter() {
+    const make = (i: number) => {
+      const table = ordinary('{"key":1}');
+      const key = Object.keys(table)[0];
+      const getters = [() => 1, () => table[key], () => one];
+      const one = table.key;
+      return Object.defineProperty({ table }, "value", { get: getters[i % 3] });
+    };
+    const box = [make(0)];
+    const read = () => oneOf(box[0].value, 1, undefined);
+    whileWriting(3000, i => (delete box[0].table.key, (box[0] = make(i))), read, read, read);
+  },
+
   listsOfProperties() {
     const check = (copy: object) => {
       for (const [key, value] of Object.entries(copy)) same(value, key === "id" ? 0 : key);

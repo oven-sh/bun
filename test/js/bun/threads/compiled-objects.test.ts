@@ -35,6 +35,7 @@ describe.each([
     "nullishInTypedField",
     "otherTypeInField",
     "placeIsReused",
+    "firstCallOfGetter",
     "listsOfProperties",
     "freeze",
     "prototypeCycle",

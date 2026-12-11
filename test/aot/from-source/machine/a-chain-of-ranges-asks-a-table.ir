@@ -1,0 +1,8 @@
+# three tests of one integer, two of them ranges, that lead to one place are one look into a table. f1 = count
+# -- source: main.js
+# function count(units) { let n = 0; for (let i = 0; i < units.length; i++) { const c = units[i] | 0; if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 95) console.log(n++); } return n; }
+# console.log(count(new Int32Array(3)), count(new Int32Array(4)));
+# -- end of source
+# RUN: allocate f1 mechanisms=all
+# CHECK: Branch BelowEqual({{*}}, 127)
+# CHECK: Load8Z

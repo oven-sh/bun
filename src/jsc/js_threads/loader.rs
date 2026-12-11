@@ -84,6 +84,16 @@ impl SharedLoaderSettings {
         node_module_module::replace_extensions(vm, loaders);
         (vm.loader_settings_version).set(self.version.load(Ordering::Relaxed));
     }
+
+    /// The caller holds `extensions_lock`.
+    fn publish_extensions_of(&self, vm: &VirtualMachine) {
+        let extensions = extensions_of(vm);
+        // Dropped outside the mutex: releasing a cell takes a lock of the heap.
+        let _previous = core::mem::replace(&mut *self.extensions.lock(), extensions);
+        let version = vm.loader_settings_version.get().wrapping_add(1).max(1);
+        self.version.store(version, Ordering::Release);
+        vm.loader_settings_version.set(version);
+    }
 }
 
 impl Options {
@@ -138,12 +148,7 @@ impl VirtualMachine {
         let _locker = shared.extensions_lock.lock();
         self.take_loader_settings();
         let result = change();
-        let extensions = extensions_of(self);
-        // Dropped outside the mutex: releasing a cell takes a lock of the heap.
-        let _previous = core::mem::replace(&mut *shared.extensions.lock(), extensions);
-        let version = self.loader_settings_version.get().wrapping_add(1).max(1);
-        shared.version.store(version, Ordering::Release);
-        self.loader_settings_version.set(version);
+        shared.publish_extensions_of(self);
         result
     }
 }

@@ -7,6 +7,17 @@ description: Run a function on another core, with the same globals, modules and 
 
 `new Thread(fn)` calls `fn` on another core. Unlike a [`Worker`](/runtime/workers), a thread shares everything with the code that started it: the variables that `fn` closes over, `globalThis`, your imports and every object. Nothing is copied, and there is no global lock.
 
+<Warning>
+  **Threads share the module-level state of your dependencies.** Most packages assume that only one function runs at a
+  time. Called from several threads at once, they can throw, or return a wrong result with no error.
+
+- **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
+- **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
+
+Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. To run them in parallel, use [Workers](/runtime/workers): each has its own copy of every module.
+
+</Warning>
+
 ```ts app.ts icon="/icons/typescript.svg"
 const thread = new Thread((a, b) => a + b, 1, 2);
 
@@ -27,7 +38,7 @@ An executable has threads only if code that's compiled into it uses `Thread`, `L
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype.
 
-The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. The compiler doesn't track values through `node:` modules, proxies, `globalThis`, `eval` and most Bun APIs. Once a thread uses one of those, everything that any thread passes to them counts as shared.
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. Timers, `fetch` and most `node:` modules share nothing by themselves, unless the program may patch them. The compiler doesn't track values through `globalThis`, `eval`, `node:vm` and some Bun APIs. Once a thread uses one of those, everything that any thread passes to a built-in module counts as shared.
 
 For types, add this line to one file of your project:
 

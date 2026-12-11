@@ -5,6 +5,7 @@
 // Each built-in gets programs of its own, because one call that the analysis gives up on would hide the others. They are compiled
 // with --aot-testing=CheckSharingAtRunTime. Built-ins are called with arbitrary operands, so only harmless ones are listed here.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -80,6 +81,32 @@ const recipes: Call[] = [
   ["node:zlib.gzipSync('a', $0)", spy()],
   ["node:url.parse('http://a/?b=c', true)"],
   ["node:assert.deepStrictEqual($0, [1])", "[2]"],
+  ...`appendFileSync('b',$0) writeFileSync('b',$0) writeSync(1,$0) readSync(node:fs.openSync('a'),$0)`
+    .split(" ")
+    .map(call => [`node:fs.${call}`, "new Uint8Array(1)"]),
+  ...`access('a') chmod('a',0o644) copyFile('a','b') link('a','c') lstat('a',$0) lutimes('a',1,1) mkdir('d',$0) mkdtemp('d',$0)
+    readFile('a',$0) readdir('.',$0) readlink('a',$0) realpath('a',$0) rename('a','b') stat('a',$0) symlink('a','c') truncate('a')
+    unlink('a') utimes('a',1,1)`
+    .split(/\s+/)
+    .flatMap(call => [`node:fs/promises.${call}`, `node:fs.${call.replace("(", "Sync(")}`])
+    .map(call => [call, spy()]),
+  ...`closeSync fdatasyncSync fstatSync fsyncSync ftruncateSync`
+    .split(" ")
+    .map(name => [`node:fs.${name}(node:fs.openSync($0, 'r+'))`, "Buffer.from('a')"]),
+  ...`path.basename path.dirname path.extname path.isAbsolute path.normalize path.parse path.resolve url.domainToASCII
+    url.fileURLToPath util.stripVTControlCharacters util.toUSVString zlib.crc32`
+    .split(/\s+/)
+    .flatMap(name => [spy(), '"file:///a"'].map(operand => [`node:${name}($0)`, operand])),
+  ...`os.availableParallelism os.homedir os.loadavg os.networkInterfaces os.tmpdir crypto.getCiphers crypto.getCurves
+    crypto.getHashes crypto.randomUUID`
+    .split(/\s+/)
+    .map(name => [`node:${name}()`]),
+  ["node:crypto.hash('sha1', $0, $1)", "new Uint8Array(1)", spy()],
+  ["node:crypto.pbkdf2Sync($0, $0, 1, 1, 'sha1')", "new Uint8Array(1)"],
+  ["node:crypto.randomInt(2, $0)", callback],
+  ["node:stream.Readable.from($0).map($1).toArray()", "[[]]", callback],
+  ["node:fs.createReadStream('a', $0).toArray()", spy()],
+  ["new Promise(done => node:http.get($0, it => it.on('data', $1).on('end', done)))", `${server}.url.href`, callback],
   ["new node:events.EventEmitter().on('a', $0).emit('a', $1)", callback, "[]"],
 ];
 
@@ -205,6 +232,8 @@ process
 const only = new RegExp(options.only);
 const programs: [string, string][] = [];
 for (const recipe of recipes.filter(([call]) => only.test(call))) {
+  // A server would keep its thread alive.
+  if (!recipe.join().includes(server)) programs.push([recipe[0], programOf([onThread(recipe), onThread(recipe)])]);
   for (const form of [withOperandsOfMain, besideThread]) programs.push([recipe[0], programOf([form(recipe)])]);
 }
 for (const entry of table.entries) {
@@ -229,6 +258,46 @@ for (const entry of table.entries) {
   }
   const calls = await callsOf(entry, watchful, 3);
   programs.push([entry.path, programOf([...calls.map(withOperandsOfMain), ...calls.map(besideThread)])]);
+}
+
+// Every module, with or without rows or marks. No operand is a string, so none names a file, a host or a command.
+const harmful =
+  /^node:(child_process\.|cluster\.fork|inspector.*\.(open|waitForDebugger)|os\.setPriority|process\.(?!on$|emit|nextTick)|test\.run|v8\..*Snapshot|worker_threads\.Worker)|takeHeapSnapshot/;
+// The timer makes the analysis tell the library apart.
+const besideTimer = (head: string, onMain: string, body: string) => `${head} const seen = [];
+  ${onMain}
+  await Promise.race([Bun.sleep(3000), new Thread(async () => {
+    ${body}
+    await new Promise(done => setTimeout(done, 1));
+    seen.length;
+  }).asyncJoin().catch(() => {})]);
+  seen.push(1); process.exit(0);`;
+const modules = [...builtinModules, "sqlite", "test"].map(name => name.replace(/^(node:)?/, "node:"));
+for (const path of new Set(modules.filter(path => !/^node:(bun|undici$|ws$)/.test(path)))) {
+  const exports = await import(path).catch(() => ({}));
+  const names = Object.keys(exports).filter(name => name !== "default" && Object(exports[name]) === exports[name]);
+  const some = names.find(name => Object.isExtensible(exports[name])) ?? "default";
+  const forms = {
+    default: [`import it from "${path}";`, "it"],
+    named: [`import { ${some} as it } from "${path}";`, "it"],
+    namespace: [`import * as it from "${path}";`, `it.${some}`],
+    later: [`const it = await import("${path}");`, "it.default"],
+    require: ["", `require("${path}")`],
+  };
+  for (const [form, [head, it]] of Object.entries(forms)) {
+    const text = besideTimer(head, `try { ${it}.kept = seen; } catch {}`, `${it}.kept.push(1);`);
+    if (only.test(`import ${path} ${form}`)) programs.push([`import ${path} ${form}`, text]);
+  }
+  for (const name of names.filter(name => typeof exports[name] === "function" && !harmful.test(`${path}.${name}`))) {
+    if (!only.test(`export ${path}.${name}`)) continue;
+    const call = (list: string) =>
+      `try { (async () => { const result = await ${/^[A-Z]/.test(name) ? "new " : ""}it(${list}); result.on?.("error", () => {}); result.unref?.(); result.added = 1; })().catch(() => {}); } catch {}`;
+    const calls = (object: string, callee: string) => ["", object, callee, `${object}, ${callee}`].map(call).join("\n");
+    // Neither thread may get at what the other has handed over.
+    const head = `import { ${name} as it } from "${path}";`;
+    const body = `{ const seen = []; ${calls(spy(), callback)} }`;
+    programs.push([`export ${path}.${name}`, besideTimer(head, calls(spy(), callback), body)]);
+  }
 }
 
 const env = {

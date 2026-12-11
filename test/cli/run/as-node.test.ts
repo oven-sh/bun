@@ -911,6 +911,33 @@ throw error;`,
     expect(await node({}, ["-e", source])).toEqual({ stdout: "A.a Object.a\n", stderr: "", exitCode: 0 });
   });
 
+  test("the initializer of a field does not get the position of one that has been collected", async () => {
+    const letters = "abcdefgh";
+    const files = {
+      "a.js": `
+        const assert = require("assert");
+        function make(which) {
+          ${[...letters].map(it => `if (which === "${it}") return class { field = assert.ok(!"${it}"); };`).join("\n")}
+        }
+        function quotedBy(which) {
+          try { new (make(which))(); } catch (error) { return error.message.split('"')[1]; }
+        }
+        (async () => {
+          let quoted = "";
+          for (const which of "${letters}") {
+            quoted += quotedBy(which);
+            Bun.gc(true);
+            Bun.shrink();
+            await new Promise(setImmediate);
+            Bun.gc(true);
+          }
+          console.log(quoted);
+        })();
+      `,
+    };
+    expect(await node(files, ["a.js"])).toEqual({ stdout: letters + "\n", stderr: "", exitCode: 0 });
+  });
+
   test("call sites answer like those of V8", async () => {
     const files = {
       "a.js": `

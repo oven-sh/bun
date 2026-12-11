@@ -5715,11 +5715,13 @@ impl VirtualMachine {
             }
         }
 
-        if let Some(hardcoded) = ModuleLoader::HardcodedModule::Alias::get(
-            specifier_utf8.slice(),
-            bun_ast::Target::Bun,
-            ModuleLoader::alias_cfg(),
-        ) {
+        if !specifier.is_8bit()
+            && let Some(hardcoded) = ModuleLoader::HardcodedModule::Alias::get(
+                specifier_utf8.slice(),
+                bun_ast::Target::Bun,
+                ModuleLoader::alias_cfg(),
+            )
+        {
             return Ok(Ok(
                 if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
                     specifier.clone()

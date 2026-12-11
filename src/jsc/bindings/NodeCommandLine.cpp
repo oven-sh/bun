@@ -154,6 +154,29 @@ public:
     {
     }
 
+    // A look at the first `budget` values, so that inspect() does not make text only to drop it at a Date or a Map.
+    static bool isWorthTrying(JSValue value, unsigned& budget, unsigned level = 0)
+    {
+        if (!value || !value.isCell() || value.isString())
+            return true;
+        if (!value.isObject() || level > depth)
+            return false;
+        JSObject* object = asObject(value);
+        bool isArray = object->type() == ArrayType;
+        if (!isArray && object->type() != FinalObjectType)
+            return object->type() == ErrorInstanceType;
+        Structure* structure = object->structure();
+        unsigned count = isArray ? asArray(object)->length() : numberOfSlotsForMaxOffset(structure->maxOffset(), structure->inlineCapacity());
+        if (isArray && count > maxArrayLength)
+            return false;
+        for (unsigned i = 0; i < count && budget; i++) {
+            budget--;
+            if (!isWorthTrying(isArray ? object->tryGetIndexQuickly(i) : object->getDirect(offsetForPropertyNumber(i, structure->inlineCapacity())), budget, level + 1))
+                return false;
+        }
+        return true;
+    }
+
     bool hasDefaultOptions()
     {
         JSValue module = m_globalObject->internalModuleRegistry()->internalField(InternalModuleRegistry::InternalUtilInspect).get();
@@ -174,6 +197,8 @@ public:
 
     __attribute__((minsize)) NEVER_INLINE String inspect(JSValue value, unsigned level = 0)
     {
+        if (value.isInt32())
+            return String::number(value.asInt32());
         if (value.isNumber())
             return isNegativeZero(value.asNumber()) ? "-0"_s : String::number(value.asNumber());
         if (value.isBoolean())
@@ -224,6 +249,8 @@ private:
     static constexpr unsigned depth = 2;
     static constexpr unsigned breakLength = 80;
     static constexpr unsigned maxStringLength = 10000;
+    // More are laid out in columns.
+    static constexpr unsigned maxArrayLength = 6;
 
     static String quote(const String& text)
     {
@@ -233,8 +260,7 @@ private:
 
     bool collectElements(JSArray* array, unsigned level, Vector<String, 8>& entries)
     {
-        // More are laid out in columns.
-        if (array->length() > 6)
+        if (array->length() > maxArrayLength)
             return false;
         for (unsigned i = 0; i < array->length(); i++) {
             JSValue element = array->tryGetIndexQuickly(i);
@@ -337,12 +363,16 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    size_t count = callFrame->argumentCount();
+    for (unsigned i = 0, budget = 64; i < count; i++) {
+        if (!PlainDataInspector::isWorthTrying(callFrame->uncheckedArgument(i), budget))
+            return nullptr;
+    }
     PlainDataInspector inspector(globalObject);
     if (!inspector.hasDefaultOptions())
         return nullptr;
 
     StringBuilder text { WTF::OverflowPolicy::RecordOverflow };
-    size_t count = callFrame->argumentCount();
     size_t next = 0;
     if (count && callFrame->uncheckedArgument(0).isString()) {
         String format = callFrame->uncheckedArgument(next++).toWTFString(globalObject);
@@ -480,8 +510,9 @@ NEVER_INLINE String sourceURLLikeNode(const StackFrame& frame, const String& url
         return url;
     // Of a path that needs no escapes, the origin of the module is the URL already.
     const URL& origin = provider->sourceOrigin().url();
-    bool isOrigin = origin.protocolIsFile() && origin.string().length() == "file://"_s.length() + url.length() && origin.path() == url;
-    return urlOfModuleLikeNode(isOrigin ? origin.string() : URL::fileURLWithFileSystemPath(url).string());
+    const String& text = origin.string();
+    bool isOrigin = text.length() == "file://"_s.length() + url.length() && origin.pathEnd() == text.length() && text.startsWith("file:///"_s) && text.endsWith(url);
+    return isOrigin ? text : urlOfModuleLikeNode(URL::fileURLWithFileSystemPath(url).string());
 }
 
 // Only the errors of lib/internal/errors.js have their code in the stack. These come from src/node_errors.h.

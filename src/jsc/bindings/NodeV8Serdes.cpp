@@ -15,6 +15,7 @@
 #include "JSDOMExceptionHandling.h"
 #include "GeneratedMessagePort.h"
 #include "JSX509Certificate.h"
+#include "ObjectBindings.h"
 #include "StructuredCloneBinding.h"
 #include "ZigGlobalObject.h"
 #include "napi.h"
@@ -1006,9 +1007,11 @@ private:
     JSValue readObject(JSGlobalObject*, Tag);
     JSValue readOtherObject(JSGlobalObject*, Tag);
     JSValue readBigInt(JSGlobalObject*);
+    JSValue readStringValue(VM&, Tag);
     String readText(Tag);
     String readString(JSGlobalObject*);
     Identifier readKey(JSGlobalObject*, JSObject*);
+    Structure* readKeyOfExistingTransition(VM&, Structure*);
     std::optional<uint32_t> readProperties(JSGlobalObject*, JSObject*, Tag end);
     JSValue readArray(JSGlobalObject*, Tag);
     JSValue readCollection(JSGlobalObject*, Tag);
@@ -1024,7 +1027,7 @@ private:
     // The elements that the dense arrays being read still have to get. Each takes a byte at least.
     size_t m_elementsToCome { 0 };
     // Both are read by the collector, under cellLock().
-    Vector<JSObject*> m_objects;
+    Vector<JSObject*, 4> m_objects;
     HashMap<uint64_t, JSArrayBuffer*, IntHash<uint64_t>, WTF::UnsignedWithZeroKeyHashTraits<uint64_t>> m_transfers;
     uint32_t m_version { 0 };
     Host m_host;
@@ -1142,6 +1145,12 @@ String JSV8Deserializer::readText(Tag tag)
     return string;
 }
 
+NEVER_INLINE JSValue JSV8Deserializer::readStringValue(VM& vm, Tag tag)
+{
+    String string = readText(tag);
+    return string.isNull() ? JSValue() : jsString(vm, WTF::move(string));
+}
+
 String JSV8Deserializer::readString(JSGlobalObject* globalObject)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
@@ -1152,7 +1161,7 @@ String JSV8Deserializer::readString(JSGlobalObject* globalObject)
     RELEASE_AND_RETURN(scope, asString(value)->value(globalObject));
 }
 
-JSValue JSV8Deserializer::readBigInt(JSGlobalObject* globalObject)
+NEVER_INLINE JSValue JSV8Deserializer::readBigInt(JSGlobalObject* globalObject)
 {
     auto bitfield = readVarint<uint32_t>();
     auto bytes = bitfield ? readBytes(*bitfield >> 1) : std::nullopt;
@@ -1197,16 +1206,14 @@ JSValue JSV8Deserializer::readValue(JSGlobalObject* globalObject)
         return readBigInt(globalObject);
     case Tag::Utf8String:
     case Tag::OneByteString:
-    case Tag::TwoByteString: {
-        String string = readText(tag);
-        return string.isNull() ? JSValue() : jsString(getVM(globalObject), WTF::move(string));
-    }
+    case Tag::TwoByteString:
+        return readStringValue(getVM(globalObject), tag);
     default:
         return readObject(globalObject, tag);
     }
 }
 
-JSValue JSV8Deserializer::readObject(JSGlobalObject* globalObject, Tag tag)
+NEVER_INLINE JSValue JSV8Deserializer::readObject(JSGlobalObject* globalObject, Tag tag)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1320,12 +1327,41 @@ ALWAYS_INLINE Identifier JSV8Deserializer::readKey(JSGlobalObject* globalObject,
     RELEASE_AND_RETURN(scope, key.toPropertyKey(globalObject));
 }
 
+// What the next key turns `structure` into, if that is known and takes no more storage. Otherwise it reads nothing.
+ALWAYS_INLINE Structure* JSV8Deserializer::readKeyOfExistingTransition(VM& vm, Structure* structure)
+{
+    if (structure->isDictionary())
+        return nullptr;
+    size_t position = m_position;
+    auto length = consume(Tag::OneByteString) ? readVarint<uint32_t>() : std::nullopt;
+    auto bytes = length && *length <= String::MaxLength ? readBytes(*length) : std::nullopt;
+    if (bytes && !bytes->empty() && !isASCIIDigit(bytes->front())) {
+        Structure* next = existingTransitionLatin1(vm, structure, byteCast<Latin1Character>(*bytes));
+        if (next && next->outOfLineCapacity() == structure->outOfLineCapacity())
+            return next;
+    }
+    m_position = position;
+    return nullptr;
+}
+
 std::optional<uint32_t> JSV8Deserializer::readProperties(JSGlobalObject* globalObject, JSObject* object, Tag end)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    // With this host no script runs, so nothing else changes the object while a value is read.
+    bool followsTransitions = end == Tag::EndObject && m_host == Host::Default;
     uint32_t count = 0;
     for (; !consume(end); count++) {
+        if (Structure* next = followsTransitions ? readKeyOfExistingTransition(vm, object->structure()) : nullptr) {
+            JSValue value = readValue(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!value)
+                return {};
+            object->putDirectOffset(vm, next->transitionOffset(), value);
+            object->setStructure(vm, next);
+            continue;
+        }
+
         Identifier key = readKey(globalObject, object);
         RETURN_IF_EXCEPTION(scope, {});
         if (key.isNull() || (end != Tag::EndObject && key == vm.propertyNames->length))
@@ -1356,7 +1392,10 @@ JSValue JSV8Deserializer::readArray(JSGlobalObject* globalObject, Tag tag)
 
     // An array with ArrayStorage takes no memory for its length.
     bool hasRoomForElements = *length < (isDense ? MIN_ARRAY_STORAGE_CONSTRUCTION_LENGTH : BASE_CONTIGUOUS_VECTOR_LEN);
-    JSArray* array = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(hasRoomForElements ? ArrayWithUndecided : ArrayWithArrayStorage), *length);
+    IndexingType indexingType = hasRoomForElements ? ArrayWithUndecided : ArrayWithArrayStorage;
+    if (hasRoomForElements && isDense && *length && static_cast<Tag>(m_bytes[m_position]) == Tag::Int32)
+        indexingType = ArrayWithInt32;
+    JSArray* array = JSArray::tryCreate(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(indexingType), *length);
     if (!array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
         return {};
@@ -1373,6 +1412,10 @@ JSValue JSV8Deserializer::readArray(JSGlobalObject* globalObject, Tag tag)
             RETURN_IF_EXCEPTION(scope, {});
             if (!element)
                 return {};
+            if (element.isInt32() && hasInt32(array->indexingType()) && i < array->butterfly()->publicLength()) {
+                array->butterfly()->contiguousInt32().at(array, i).setWithoutWriteBarrier(element);
+                continue;
+            }
             array->putDirectIndex(globalObject, i, element, 0, PutDirectIndexShouldThrow);
             RETURN_IF_EXCEPTION(scope, {});
         }

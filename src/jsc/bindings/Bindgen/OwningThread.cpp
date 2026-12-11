@@ -70,9 +70,16 @@ static JSC::JSCell* standInForInstance(JSC::JSCell* cell)
     return standIn.asCell();
 }
 
+// The thread that happens to create `performance` needs a stand-in too, or the next Thread on its VM would inherit its timeline.
+static bool isPerformanceOfRealm(JSC::JSCell* cell)
+{
+    auto* realm = cell->vm().isThreadVM() && cell->isObject() ? JSC::asObject(cell)->realmMayBeNull() : nullptr;
+    return realm && defaultGlobalObject(realm)->m_performanceObject.getConcurrently() == cell;
+}
+
 JSC::JSCell* forThisThreadSlow(JSC::JSCell* cell)
 {
-    if (!belongsToAnotherThreadSlow(cell)) [[likely]]
+    if (!belongsToAnotherThreadSlow(cell) && !isPerformanceOfRealm(cell)) [[likely]]
         return cell;
     return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, standInForInstance>(cell);
 }

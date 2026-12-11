@@ -965,6 +965,26 @@ describe.concurrent("an error that nothing handles is printed", () => {
     expect(await analyze(programs[name])).toMatchObject({ missed: [], run: { exitCode: 1 } });
   });
 
+  test("after the thread has ended, if it comes from the library", async () => {
+    const program = `
+      new Thread(() => {
+        const list = [];
+        setInterval(() => list.push(1), 1);
+        const reason = {
+          get message() {
+            const length = list.length;
+            Bun.sleepSync(50);
+            return list.length === length ? "unchanged" : "changed";
+          },
+        };
+        AbortSignal.abort(reason).throwIfAborted();
+      });`;
+    expect((await analyze(program)).run).toMatchObject({
+      stderr: expect.stringContaining("error: unchanged"),
+      exitCode: 1,
+    });
+  });
+
   test("by the library under --unhandled-rejections", async () => {
     const program = `new Thread(() => void Promise.reject(1)).join();`;
     // The check at run time fails if the library was compiled for the main thread alone.
@@ -1181,12 +1201,12 @@ describe.concurrent("the library on a thread", () => {
       `new ServerResponse({}).__proto__.socket.emit("note");`,
     ],
     "a list that a class of the library has": [
-      `import { PerformanceObserver } from "node:perf_hooks"; const list = PerformanceObserver.supportedEntryTypes; list.push(log);`,
-      `list.at(-1).push(1); // shared`,
+      `import { PerformanceObserver } from "node:perf_hooks"; const list = PerformanceObserver.supportedEntryTypes; list.push(note);`,
+      `list.at(-1)();`,
     ],
     "a constructor that is called as a method of its module": [
-      `import http from "node:http"; try { http.IncomingMessage(log); } catch {}`,
-      `http.socket.push(1); // shared`,
+      `import http from "node:http"; try { http.IncomingMessage(note); } catch {}`,
+      `http.socket();`,
     ],
     "a function that the library takes for an object": [
       `import { ServerResponse } from "node:http"; const socket = () => {};
@@ -1388,6 +1408,64 @@ describe.concurrent("the library on a thread", () => {
       `note();`,
     ];
   }
+  // The next thread gets the VM of the one that has ended.
+  const nextThread = (body: string) => `await new Thread(async () => { ${body} }).asyncJoin();`;
+  const child = `[process.execPath, "child"]`;
+  test.each([
+    [
+      "a child process",
+      `Bun.spawn(${child}, { onExit: note, stdout: "ignore" }).unref();`,
+      nextThread("await Bun.sleep(1);"),
+    ],
+    [
+      "the promise of a child process",
+      `const child = Bun.spawn(${child}, { stdout: "ignore" }); (async () => await child.exited)().then(note); child.unref();`,
+      nextThread("await Bun.sleep(1);"),
+    ],
+    [
+      "a performance mark",
+      `performance.mark("", { detail: [] }).detail.push(note);`,
+      nextThread("performance.getEntries()[0]?.detail[0]();"),
+    ],
+  ])("a join does not hand over what is left with %s", async (_, leave, use) => {
+    const program = `
+      if (process.argv.length > 2) process.exit();
+      const list = new Thread(() => {
+        const list = [];
+        const note = () => void list.push(1); // shared
+        ${leave}
+        return list;
+      }).join();
+      ${use}
+      console.log(list.push(0) > 0); // shared`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("a join does not hand over a promise that the library has yet to settle", async () => {
+    const program = `
+      if (process.argv.length > 2) process.exit();
+      const list = [];
+      const [exited] = new Thread(() => {
+        const child = Bun.spawn(${child}, { stdout: "ignore" }), { exited } = child;
+        child.unref();
+        return [exited];
+      }).join();
+      (async () => {
+        await exited;
+        list.push(1); // shared
+      })();
+      ${nextThread("await Bun.sleep(1);")}
+      console.log(list.push(0) > 0); // shared`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("the next thread does not inherit the timeline of the one that has created `performance`", async () => {
+    const program = `
+      const count = () => (performance.mark(""), performance.getEntries().length);
+      console.log([0, 1].every(() => new Thread(count).join() === 1));`;
+    expect((await analyze(program)).run).toEqual(passed);
+  });
+
   test.each(Object.keys(wide))("shares what goes through %s", async name => {
     expect(await analyze(withLog(wide[name]))).toMatchObject({ missed: [], run: passed });
   });

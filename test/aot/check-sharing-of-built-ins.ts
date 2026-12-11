@@ -269,7 +269,6 @@ const besideTimer = (head: string, onMain: string, body: string) => `${head} con
   await Promise.race([Bun.sleep(3000), new Thread(async () => {
     ${body}
     await new Promise(done => setTimeout(done, 1));
-    seen.length;
   }).asyncJoin().catch(() => {})]);
   seen.push(1); process.exit(0);`;
 const modules = [...builtinModules, "sqlite", "test"].map(name => name.replace(/^(node:)?/, "node:"));

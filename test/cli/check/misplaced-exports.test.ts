@@ -14,7 +14,7 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-// The errors are those of TypeScript 7.0.2, and those of missing names that it doesn't look up.
+// The errors are those of TypeScript 7.1. It checks the expression of a misplaced `export =` or `export default`.
 test.concurrent.each<[string, object, string, string[]]>([
   [
     "a return in a namespace in a function",
@@ -387,6 +387,8 @@ const n: number = new C().q;
       "main.ts(10,7): TS2322: Type '{ (): void; (): void; }' is not assignable to type 'number'.",
     ],
   ],
+  // TypeScript 7.0.2 doesn't report the TS1362. 7.1 checks the expression of a misplaced `export default`, and `E` is
+  // used as a value there.
   [
     "a member of a type-only export that is circular",
     {},
@@ -400,8 +402,23 @@ const o = {
 `,
     [
       "main.ts(4,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(4,20): TS1362: 'E' cannot be used as a value because it was exported using 'export type'.",
       "main.ts(5,5): TS1233: An export declaration can only be used at the top level of a namespace or module.",
       "main.ts(5,19): TS2303: Circular definition of import alias 'E'.",
+    ],
+  ],
+  [
+    "a member of a type-only import that isn't found",
+    {},
+    `import type { E } from "./missing";
+{
+  export = E.A.B;
+}
+`,
+    [
+      "main.ts(1,24): TS2307: Cannot find module './missing' or its corresponding type declarations.",
+      "main.ts(3,3): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(3,12): TS1361: 'E' cannot be used as a value because it was imported using 'import type'.",
     ],
   ],
 ])("%s", async (_, options, program, errors) => {

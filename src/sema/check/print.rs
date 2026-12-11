@@ -1850,15 +1850,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             .deferred(ty)
             .map(|reference| Identity::Node(reference.file, reference.node));
         match self.c.data(ty) {
-            // Nested arrays and tuples aren't limited by the depth of a symbol or a node that they share.
+            // A deferred array or tuple nests through its node, like any deferred reference. One without a node isn't
+            // limited by the depth of the `Array` symbol or of the tuple target that it shares.
             TypeData::Ref { target, .. } if self.c.is_array(ty) => {
-                self.visit_and_transform_type(ty, None, |printer, ty| {
+                self.visit_and_transform_type(ty, node_of_reference, |printer, ty| {
                     printer.array_type_to_node(ty, *target)
                 })
             }
             TypeData::Tuple {
                 flags, readonly, ..
-            } => self.visit_and_transform_type(ty, None, |printer, ty| {
+            } => self.visit_and_transform_type(ty, node_of_reference, |printer, ty| {
                 let elems = printer.c.type_arguments(ty);
                 printer.tuple_to_node(elems, flags, *readonly)
             }),

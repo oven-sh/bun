@@ -2019,6 +2019,51 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    // Each row is the text, Bun's output and Prettier 3.9.9's output.
+    test.each([
+      // `---` at the start of the file starts front matter if there's another one.
+      ["***\n\na   b\n\n***\n", "***\n\na b\n\n---\n", "---\n\na b\n\n---\n"],
+      ["\n---\n\na   b\n---\n", "***\n\na b\n---\n", "---\n\na b\n---\n"],
+      ["***\n\n ```diff\n --- a\n ```\n", "***\n\n```diff\n--- a\n```\n", "---\n\n```diff\n--- a\n```\n"],
+      ["***\n\na\n   ...b\n", "***\n\na\n...b\n", "---\n\na\n...b\n"],
+      // A backslash at the end of a line is a hard line break.
+      ["a \\ \nb\n", "a \\\\\nb\n", "a \\\nb\n"],
+      ["a \\ \n*b*   c\n", "a \\\\\n_b_ c\n", "a \\\n_b_ c\n"],
+      ["\u3042 \\ \nb\n", "\u3042 \\\\\nb\n", "\u3042 \\\nb\n"],
+      // A literal `_` or `*` at the end of an emphasis would end it, and so would a URL right after it.
+      ["the   *prefix_* b\n", "the *prefix_* b\n", "the _prefix__ b\n"],
+      ["*a_ `b`   c_*\n", "*a\\_ `b` c_*\n", "_a\\_ `b` c__\n"],
+      ["~~x~~   *a_`b`*\n", "~~x~~ *a_`b`*\n", "~~x~~ _a_`b`_\n"],
+      ["a   *`b`_ c*\n", "a *`b`_ c*\n", "a _`b`_ c_\n"],
+      ["a   __b*__\n", "a __b*__\n", "a **b***\n"],
+      ["a   *b*https://c.d\n", "a *b*https://c.d\n", "a _b_https://c.d\n"],
+    ])("%j", async (before, after, byPrettier) => {
+      expect(after).not.toBe(byPrettier);
+      const html = (text: string) => Bun.markdown.html(text).replace(/\s+/g, " ");
+      expect(html(after)).toBe(html(before));
+      const result = await format({ "a.md": before, "b.md": after }, [], { reads: ["a.md", "b.md"] });
+      expect(result.files).toEqual({ "a.md": after, "b.md": after });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("a rule at the start of a file that can't start front matter is printed with dashes", async () => {
+      const result = await format({ "a.md": "***\n\na\n" }, [], { reads: ["a.md"] });
+      expect(result.files).toEqual({ "a.md": "---\n\na\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Prettier 3.9.9 breaks the lines after `<a href="b">`, which then starts a block of HTML, and after the backslash,
+    // which makes that a hard line break.
+    test.each([
+      ['<a href="b"> **c** dddddddd\n', '<a href="b"> **c**\ndddddddd\n'],
+      ["aaaaaaaaaaaaaa \\ bbbbbbbbbbb\n", "aaaaaaaaaaaaaa\n\\ bbbbbbbbbbb\n"],
+    ])("with --prose-wrap=always: %j", async (before, after) => {
+      const args = ["--prose-wrap=always", "--print-width=18"];
+      const result = await format({ "a.md": before, "b.md": after }, args, { reads: ["a.md", "b.md"] });
+      expect(result.files).toEqual({ "a.md": after, "b.md": after });
+      expect(result.exitCode).toBe(0);
+    });
+
     // Known issue: for these Bun prints what Prettier 3.9.9 prints, and a CommonMark parser reads that output
     // differently. All are emphasis nested three deep, or runs of `*` and `_` that are text inside an emphasis. Telling
     // them apart from `*foo_bar*`, where `_foo_bar_` is correct, requires the delimiter run rules.

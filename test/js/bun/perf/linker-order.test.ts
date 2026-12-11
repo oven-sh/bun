@@ -35,6 +35,7 @@ import {
   runCommandAsync,
   runGroup,
   sameCode,
+  threadsWorkloads,
   writeStarts as writeStartsFile,
   type GroupPolicy,
 } from "../../../../scripts/orderfile/generate.ts";
@@ -1442,6 +1443,45 @@ describe.skipIf(!canTrace || isWindows)("function tracer", () => {
 
     await expectFixtureTrace(trace, symbols);
   });
+
+  it.concurrent.skipIf(darwin)("traces a signal handler that blocks every signal", async () => {
+    using dir = tempDir("functrace-handler", {
+      "handler.c": `
+        #include <signal.h>
+        #include <stdio.h>
+        static volatile int handled;
+        static void handler(int sig) { handled = sig == SIGUSR1; }
+        int main(void) {
+          struct sigaction action = { .sa_handler = handler };
+          sigfillset(&action.sa_mask);
+          sigaction(SIGUSR1, &action, NULL);
+          raise(SIGUSR1);
+          printf("%d", handled);
+          return 0;
+        }
+      `,
+    });
+    const root = String(dir);
+    const tracer = join(root, "functrace.so");
+    const fixture = join(root, "handler");
+    const starts = join(root, "starts.bin");
+    const trace = join(root, "trace.bin");
+    await Promise.all([
+      compile([...shared, "-o", tracer, join(orderfile, "functrace.c"), "-ldl", "-lpthread"]),
+      compile(["-o", fixture, join(root, "handler.c")]),
+    ]);
+    const symbols = readTextSymbols(fixture);
+    writeStarts(starts, symbols.keys());
+
+    await using proc = Bun.spawn({
+      cmd: [fixture],
+      env: { ...bunEnv, [preloadVar]: tracer, BUN_FUNCTRACE_STARTS: starts, BUN_FUNCTRACE_OUT: trace },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
+    expect(readTrace(trace, "handler").flatMap(address => symbols.get(address))).toContain("handler");
+  });
 });
 
 /**
@@ -1761,6 +1801,24 @@ describe.skipIf(!canTrace || isWindows)("function tracer, following children", (
       expect(results).toEqual([
         { name: "aot startup", lines: 1, exitCode: 0 },
         { name: "aot program", lines: 5, exitCode: 0 },
+      ]);
+    },
+    60_000,
+  );
+
+  it.skipIf(darwin || isDebug || isASAN || !!aotIsUnsupported)(
+    "the workloads with threads run to their end",
+    async () => {
+      using dir = tempDir("orderfile-threads", {});
+      const results: unknown[] = [];
+      for (const { name, exe, cwd, env } of threadsWorkloads(bunExe(), String(dir))) {
+        await using proc = Bun.spawn({ cmd: [exe!], env: { ...bunEnv, ...env }, cwd, stderr: "ignore" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        results.push({ name, lastLine: stdout.trim().split("\n").at(-1), exitCode });
+      }
+      expect(results).toEqual([
+        { name: "threads startup", lastLine: "0", exitCode: 0 },
+        { name: "threads program", lastLine: "8", exitCode: 0 },
       ]);
     },
     60_000,

@@ -8184,6 +8184,7 @@ describe.concurrent("bun-install", () => {
           ...proxy.env,
           GIT_ASKPASS: "echo",
           GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: join(ctx.package_dir, "no-gitconfig"),
           GIT_SSL_NO_VERIFY: "1",
           GIT_SSH_VARIANT: "ssh",
           GIT_SSH_COMMAND: `refuse() { echo "$@" >> '${overSsh}'; return 255; }; refuse`,

@@ -5,7 +5,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use super::{Error, JsHeap, JsInstance, JsLocal, JsWrapper};
-use crate::{JSGlobalObject, JSValue, JsResult, VmHandle, WrapperGuard, js_threads};
+use crate::{JSGlobalObject, JSValue, JsResult, VmHandle, WrapperGuard, js_threads, webcore};
 
 unsafe extern "C" {
     fn Bun__Bindgen__forThisThread(cell: JSValue) -> JSValue;
@@ -168,4 +168,22 @@ pub fn without_locks<R>(f: impl FnOnce() -> R) -> R {
 
 pub const fn assert_usable_by_any_thread<T: Sync>() {}
 
-pub const fn assert_usable_under_a_lock<T: Send>() {}
+/// What a `"locked"` class asks of its struct. It is less than `Send`: the threads of a realm have
+/// one table of atoms and can use each other's weak handles, so they can pass on a `WTFString` or a `WeakObject`.
+///
+/// # Safety
+/// Any other count or cell that the struct shares is a `SharedRefCount`, or only used under one lock.
+pub unsafe trait UsableUnderALock<const IS_SEND: bool = false> {}
+
+// SAFETY: it can be used on any thread at all.
+unsafe impl<T: Send> UsableUnderALock<true> for T {}
+// SAFETY: it only shares strings.
+unsafe impl UsableUnderALock for webcore::DOMURL {}
+// SAFETY: as above.
+unsafe impl UsableUnderALock for webcore::URLSearchParams {}
+// SAFETY: as above.
+unsafe impl UsableUnderALock for webcore::HeadersIterator {}
+// SAFETY: the list has a `SharedRefCount` and its own lock.
+unsafe impl UsableUnderALock for webcore::Headers {}
+
+pub const fn assert_usable_under_a_lock<T: UsableUnderALock<IS_SEND>, const IS_SEND: bool>() {}

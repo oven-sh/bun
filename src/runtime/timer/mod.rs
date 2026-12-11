@@ -311,6 +311,13 @@ pub(crate) struct All {
 }
 
 impl All {
+    pub(crate) fn epoch_of_program_timers(&self) -> u32 {
+        if self.timers.peek().is_some() && self.timers.has_program_timer() {
+            return (self.epoch.get() << 1) | 1;
+        }
+        0
+    }
+
     pub(crate) fn init(vm: &VirtualMachine) -> Self {
         Self {
             last_id: Cell::new(if vm.is_js_thread() {

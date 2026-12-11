@@ -46,6 +46,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "SqliteUserFunction.h"
 
 #include "ZigGlobalObject.h"
+#include "BunJSThreads.h"
 #include "ErrorCode.h"
 #include "BunString.h"
 #include "JSDOMBinding.h"
@@ -549,6 +550,8 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
     // The destructor is what removes the raw pointer again (via
     // closeInternal), so it must run before the cell's memory is reused.
     static_assert(JSDatabaseSync::needsDestruction == JSC::NeedsDestruction);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Bun__JSThreads__willUseEventLoop();
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }

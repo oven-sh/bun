@@ -683,6 +683,10 @@ pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::R
             format_args!("argument to sleepSync must not be negative, got {milliseconds}"),
         ));
     };
+    if bun_core::js_threads::enabled() && VirtualMachine::get().is_js_thread() {
+        bun_jsc::js_threads::runner::sleep(VirtualMachine::get(), milliseconds.into())?;
+        return Ok(());
+    }
 
     let _blocking = bun_core::js_threads::Blocking::enter();
     // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.

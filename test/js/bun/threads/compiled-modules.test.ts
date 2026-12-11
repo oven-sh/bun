@@ -153,3 +153,28 @@ afterAll(() => dir[Symbol.dispose]());
 test.concurrent.each(cases)("%s", async (name, _, expected) => {
   expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
 });
+
+test.concurrent(
+  "threads wait for the factory of a mock, in each realm of a test run",
+  async () => {
+    const testFile = (factory: string) => `
+      import { expect, mock, test } from "bun:test";
+      import { inParallel, until } from "./helpers.cjs";
+      mock.module("./mocked.mjs", ${factory});
+      test("mock", async () => {
+        expect(await Promise.all(inParallel(async () => (await import("./above.mjs")).seen))).toEqual(Array(4).fill("mock"));
+      });`;
+    using tests = tempDir("threads-compiled-mocks", {
+      "helpers.cjs": helpers,
+      "mocked.mjs": `export const value = "real";`,
+      "above.mjs": `import { value } from "./mocked.mjs"; export const seen = value;`,
+      "sync.test.js": testFile(`() => (until("all", 4), { value: "mock" })`),
+      "async.test.js": testFile(`async () => (until("all", 4), await new Promise(setImmediate), { value: "mock" })`),
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass"),
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

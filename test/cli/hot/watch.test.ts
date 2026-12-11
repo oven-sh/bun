@@ -22,9 +22,7 @@ describe("--watch works", async () => {
       });
       const { stdout } = process;
 
-      const iter = (async function* () {
-        for await (const line of forEachLine(stdout)) if (line.startsWith("hello")) yield line;
-      })();
+      const iter = forEachLine(stdout);
       let { value: line, done } = await iter.next();
       expect(done).toBe(false);
       expect(line).toBe("hello #1");

@@ -931,7 +931,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         )
     }
 
-    /// What is left starts its own process again: it finds files to watch before there is a program to run.
+    /// `bun --watch` is one process, which starts itself again. Only Node's ways to ask for a watch get a second one,
+    /// and not where the files to watch are found before there is a program to run.
     #[cold]
     fn is_watched_from_another_process(
         ctx: &ContextData,
@@ -939,6 +940,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         loader: Option<Loader>,
     ) -> bool {
         ctx.debug.hot_reload == cli::command::HotReload::Watch
+            && cli::node_options::needs_watch_mode_of_node()
             && ctx.runtime_options.eval.script.is_empty()
             && !ctx.runtime_options.check
             && !crate::cli::run_compiled::is_requested(ctx)

@@ -258,6 +258,9 @@ pub struct Module<'s> {
     pub arbitrary_extension_imports: ArenaFew<'s, (Atom, ResolutionMode)>,
     /// For each of `arbitrary_extension_imports`: `ResolvedFileName`.
     pub arbitrary_extension_files: ArenaFew<'s, Atom>,
+    /// `UnclaimedContentMapperFile`: the specifiers that resolve to nothing after the search skipped a file that no
+    /// content mapper reads, with the mode they are resolved in and that file (18140).
+    pub unclaimed_imports: ArenaFew<'s, (Atom, ResolutionMode, Atom)>,
     /// The relative specifiers without an extension, under Node-style module resolution, which
     /// requires one for `import`; and `getSuggestedImportExtension`, if a candidate file exists.
     pub extensionless_imports: ArenaFew<'s, (Atom, Option<&'static [u8]>)>,
@@ -8927,7 +8930,7 @@ impl<'s> Files<'s> {
             (Vec::new(), Vec::new());
         let (mut ts_extension_imports, mut project_reference_imports) = (Vec::new(), Vec::new());
         let (mut unbuilt_imports, mut redirected_imports) = (Vec::new(), Vec::new());
-        let mut extra_extension_imports = Vec::new();
+        let (mut extra_extension_imports, mut unclaimed_imports) = (Vec::new(), Vec::new());
         for (spec, mode, is_import) in module_names {
             let text = atoms.bytes(spec);
             if text.is_empty() {
@@ -8946,6 +8949,10 @@ impl<'s> Files<'s> {
                 program.resolve_module_name(text, from, mode)
             });
             let Some(resolved) = resolved else {
+                if let Some(unclaimed) = resolver.unclaimed_content_mapper_file_of(text, from, mode)
+                {
+                    unclaimed_imports.push((spec, mode, atoms.intern(unclaimed)));
+                }
                 if let Some(code) = code.as_deref_mut() {
                     code.answer_types_from_named_loader(spec, mode);
                 }
@@ -9155,6 +9162,7 @@ impl<'s> Files<'s> {
             extra_extension_imports: few_in(extra_extension_imports, arena),
             arbitrary_extension_imports: few_in(arbitrary_extension_imports, arena),
             arbitrary_extension_files: few_in(arbitrary_extension_files, arena),
+            unclaimed_imports: few_in(unclaimed_imports, arena),
             extensionless_imports: few_in(extensionless_imports, arena),
             missing_references: few_in(missing_references, arena),
             is_esm,

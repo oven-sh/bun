@@ -32,8 +32,11 @@ import {
 } from "@grpc/grpc-js/build/src/subchannel-address";
 import { GrpcUri, parseUri } from "@grpc/grpc-js/build/src/uri-parser";
 import assert from "assert";
-import { beforeAll as before, describe, it } from "bun:test";
+import { afterAll as after, afterEach, beforeAll as before, describe, it } from "bun:test";
 import { isIPv6 } from "harness";
+import { createSocket } from "node:dgram";
+import { once } from "node:events";
+import { parseDNSPacket, writeDNSPacket } from "../../node/test/common/dns";
 
 function hasMatchingAddress(endpointList: Endpoint[], expectedAddress: SubchannelAddress): boolean {
   for (const endpoint of endpointList) {
@@ -53,6 +56,29 @@ describe("Name Resolver", () => {
     resolver_ip.setup();
   });
   describe("DNS Names", function () {
+    // Bun: names other than localhost are answered here. Only the alternative resolver asks the server that a target names.
+    const environment = require("@grpc/grpc-js/build/src/environment");
+    const nameServer = createSocket("udp4").on("message", (message, { port, address }) => {
+      try {
+        var { id, questions } = parseDNSPacket(message);
+        var [{ domain, type }] = questions;
+      } catch {
+        return; // It was meant for the previous owner of the port.
+      }
+      const exists = !domain.endsWith(".invalid");
+      const answers = [];
+      if (exists && type === "A") answers.push({ type, domain, ttl: 1, address: "127.0.0.1" });
+      if (domain.startsWith("loopback46.") && type === "AAAA") answers.push({ type, domain, ttl: 1, address: "::1" });
+      nameServer.send(writeDNSPacket({ id, flags: exists ? 0x8180 : 0x8183, questions, answers }), port, address);
+    });
+    function answeredHere(name: string) {
+      environment.GRPC_NODE_USE_ALTERNATIVE_RESOLVER = true;
+      return parseUri(`dns://127.0.0.1:${nameServer.address().port}/${name}`)!;
+    }
+    before(() => once(nameServer.bind(0, "127.0.0.1"), "listening"));
+    afterEach(() => void (environment.GRPC_NODE_USE_ALTERNATIVE_RESOLVER = false));
+    after(() => void nameServer.close());
+
     // For some reason DNS queries sometimes take a long time on Windows
     it("Should resolve localhost properly", function (done) {
       if (GRPC_NODE_USE_ALTERNATIVE_RESOLVER) {
@@ -167,7 +193,7 @@ describe("Name Resolver", () => {
       resolver.updateResolution();
     });
     it("Should resolve a public address", done => {
-      const target = resolverManager.mapUriDefaultScheme(parseUri("example.com")!)!;
+      const target = answeredHere("example.com");
       const listener: resolverManager.ResolverListener = {
         onSuccessfulResolution: (
           endpointList: Endpoint[],
@@ -244,7 +270,7 @@ describe("Name Resolver", () => {
      * and the test 'Should resolve gRPC interop servers' tests the same thing.
      */
     it("Should resolve a name with multiple dots", done => {
-      const target = resolverManager.mapUriDefaultScheme(parseUri("loopback4.unittest.grpc.io")!)!;
+      const target = answeredHere("loopback4.unittest.grpc.io");
       const listener: resolverManager.ResolverListener = {
         onSuccessfulResolution: (
           endpointList: Endpoint[],
@@ -292,7 +318,7 @@ describe("Name Resolver", () => {
      * IPv6 address on Mac. There is no result that we can consistently test
      * for here. */
     it("Should resolve a DNS name to IPv4 and IPv6 addresses", done => {
-      const target = resolverManager.mapUriDefaultScheme(parseUri("loopback46.unittest.grpc.io")!)!;
+      const target = answeredHere("loopback46.unittest.grpc.io");
       const listener: resolverManager.ResolverListener = {
         onSuccessfulResolution: (
           endpointList: Endpoint[],
@@ -319,7 +345,7 @@ describe("Name Resolver", () => {
     it("Should resolve a name with a hyphen", done => {
       /* TODO(murgatroid99): Find or create a better domain name to test this with.
        * This is just the first one I found with a hyphen. */
-      const target = resolverManager.mapUriDefaultScheme(parseUri("network-tools.com")!)!;
+      const target = answeredHere("network-tools.com");
       const listener: resolverManager.ResolverListener = {
         onSuccessfulResolution: (
           endpointList: Endpoint[],
@@ -344,8 +370,8 @@ describe("Name Resolver", () => {
      * unless there is another test for the same issue. */
     it("Should resolve gRPC interop servers", done => {
       let completeCount = 0;
-      const target1 = resolverManager.mapUriDefaultScheme(parseUri("grpc-test.sandbox.googleapis.com")!)!;
-      const target2 = resolverManager.mapUriDefaultScheme(parseUri("grpc-test4.sandbox.googleapis.com")!)!;
+      const target1 = answeredHere("grpc-test.sandbox.googleapis.com");
+      const target2 = answeredHere("grpc-test4.sandbox.googleapis.com");
       const listener: resolverManager.ResolverListener = {
         onSuccessfulResolution: (
           endpointList: Endpoint[],
@@ -407,7 +433,7 @@ describe("Name Resolver", () => {
       15_000,
     );
     it("should not keep repeating failed resolutions", done => {
-      const target = resolverManager.mapUriDefaultScheme(parseUri("host.invalid")!)!;
+      const target = answeredHere("host.invalid");
       let resultCount = 0;
       let doneCalled = false;
       const resolver = resolverManager.createResolver(

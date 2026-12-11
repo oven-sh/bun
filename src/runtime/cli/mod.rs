@@ -1472,6 +1472,8 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn exec_lint(uninit: UninitContext<'_>) -> CmdResult {
+        // What plugins get (Lint*.cpp) is made for one thread.
+        bun_core::js_threads::refuse();
         // LintCommand parses its own argv.
         let ctx = init(Tag::LintCommand, uninit)?;
         let argv = argv_zslice();
@@ -1483,6 +1485,8 @@ pub(crate) mod command {
     #[cold]
     #[inline(never)]
     fn exec_format(uninit: UninitContext<'_>) -> CmdResult {
+        // Its plugins run in the engines of `bun lint`.
+        bun_core::js_threads::refuse();
         // FormatCommand parses its own argv.
         let ctx = init(Tag::FormatCommand, uninit)?;
         let argv = argv_zslice();

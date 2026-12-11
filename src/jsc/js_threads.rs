@@ -15,7 +15,7 @@ pub mod runner;
 #[path = "js_threads/settings.rs"]
 mod settings;
 
-use crate::{JSGlobalObject, JSValue, JsError};
+use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 
 unsafe extern "C" {
     safe fn Bun__JSThreads__areEnabled() -> bool;
@@ -26,6 +26,8 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__lockWord(word: &AtomicU8);
     fn Bun__JSThreads__unlockWord(word: NonNull<AtomicU8>);
     safe fn Bun__JSThreads__isInHeapOfThisThread(value: JSValue) -> bool;
+    safe fn Bun__JSThreads__keepToThisThread(global: &JSGlobalObject, function: JSValue)
+    -> JSValue;
     safe fn Bun__JSThreads__createConcurrentAccessError(
         global: &JSGlobalObject,
         message: &bun_core::String,
@@ -44,6 +46,11 @@ pub(crate) fn did_initialize_engine() {
 // HOST_EXPORT(Bun__JSThreads__areRequested, c)
 pub fn are_requested() -> bool {
     bun_core::js_threads::is_requested()
+}
+
+// HOST_EXPORT(Bun__JSThreads__areRefused, c)
+pub fn are_refused() -> bool {
+    bun_core::js_threads::is_refused()
 }
 
 /// Calls `f` as if inside a [`Blocking`], which has to copy the stack. It does not keep `errno`.
@@ -172,6 +179,18 @@ impl SharedStateLock {
 #[inline]
 pub fn is_in_heap_of_this_thread(value: JSValue) -> bool {
     !enabled() || Bun__JSThreads__isInHeapOfThisThread(value)
+}
+
+/// For a new function that uses this thread's native state, and that a promise reaction can call:
+/// those run on the thread that settles the promise. When another thread calls the result, this one
+/// calls `function` from its event loop, without a `this`, and the caller gets a promise.
+pub fn keep_to_this_thread(global: &JSGlobalObject, function: JSValue) -> JsResult<JSValue> {
+    if !enabled() {
+        return Ok(function);
+    }
+    crate::call_zero_is_throw(global, || {
+        Bun__JSThreads__keepToThisThread(global, function)
+    })
 }
 
 /// Only if threads are [`enabled`].

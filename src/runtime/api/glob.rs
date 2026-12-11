@@ -425,6 +425,8 @@ impl Glob {
     ) -> Result<JsLocal<'a>, ScanError<'a>> {
         let walker = self.make_glob_walker(options, "scan")?;
         let promise = JSPromiseStrong::init(cx.global());
+        // Only `scan` in src/js/builtins/Glob.ts awaits this, at the iterator's first next().
+        promise.get().set_handled();
         let value = promise.value();
         Job::<WalkTask>::schedule(
             &cx.js_thread(),

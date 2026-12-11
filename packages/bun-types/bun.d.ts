@@ -10128,6 +10128,8 @@ declare module "bun" {
     /**
      * Scan a root directory recursively for files that match this glob pattern. Returns an async iterator.
      *
+     * An error from the scan is thrown when the iterator is read. A scan that is never read reports no error.
+     *
      * @throws {ENOTDIR} Given root cwd path must be a directory
      *
      * @example
@@ -10154,13 +10156,13 @@ declare module "bun" {
      * @example
      * ```js
      * const glob = new Glob("*.{ts,tsx}");
-     * const scannedFiles = Array.from(glob.scan({ cwd: './src' }))
+     * const scannedFiles = Array.from(glob.scanSync({ cwd: './src' }))
      * ```
      *
      * @example
      * ```js
      * const glob = new Glob("*.{ts,tsx}");
-     * for (const path of glob.scan()) {
+     * for (const path of glob.scanSync()) {
      *   // do something
      * }
      * ```

@@ -4784,7 +4784,13 @@ const kind: number = Shape.kind;
       ["a method's return type", `export const f = { m(): typeof k { ${k} return k; } };`, "f.m()", []],
       ["a computed key", `export function f(): { [k]: 1 } { ${k} return { [k]: 1 }; }`, "{ ...f() }", []],
       ["a constraint", `export function f<K extends typeof k>(): K[] { ${k} return []; }`, "f()", []],
-      ["a parameter", `export function f(p?: typeof g): 1 { ${k} function g(a: typeof k) {} return 1; }`, "f", []],
+      // A parameter doesn't see a function of the body, so this one reaches nothing in it.
+      [
+        "a parameter",
+        `export function f(p?: typeof g): 1 { ${k} function g(a: typeof k) {} return 1; }`,
+        "f",
+        ["a.ts TS2304"],
+      ],
       ["a name that a type parameter has too", `export function f<k>(): typeof k { ${k} return k; }`, "f()", []],
       [
         "a call in place",
@@ -4818,6 +4824,19 @@ const kind: number = Shape.kind;
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
       const errors = Array.from(stdout.matchAll(/^(\S+)\(\d+,\d+\): error (TS\d+)/gm), it => `${it[1]} ${it[2]}`);
       expect(errors).toEqual([...inA, "b.ts TS2322"]);
+      expect(exitCode).toBe(1);
+    });
+
+    // Below ES2020 a `?.` in a parameter has the parameters initialized in the body, where they see its functions.
+    test("has one type for each declaration if another file reaches it through a parameter initialized in the body", async () => {
+      using dir = project({
+        "a.ts": `import "./b";\ndeclare const o: { x?: 1 } | undefined;\nexport function f(q = o?.x, p?: typeof g): 1 { ${k} function g(a: typeof k) {} return 1; }\n`,
+        "b.ts": `import { f } from "./a";\nexport const b: never = f;\n`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--threads", "1", "--target", "es2019"]);
+      expect(stdout).toBe(
+        "b.ts(2,14): error TS2322: Type '(q?: 1 | undefined, p?: ((a: unique symbol) => void) | undefined) => 1' is not assignable to type 'never'.",
+      );
       expect(exitCode).toBe(1);
     });
   });
@@ -21170,6 +21189,36 @@ export function Props(p: Props) { return p; }
       expect(exitCode).toBe(1);
     });
 
+    // A function of the body isn't in the scope of the parameters. Below ES2020 a `?.` in a parameter needs a
+    // temporary, so the parameters are initialized in the body (`requiresScopeChange`) and see what it declares.
+    test("a parameter sees a function of the body only if the parameters are initialized in the body", async () => {
+      using dir = project({
+        "a.ts": `declare const o: { x?: number } | undefined;
+const g = { outer: 1 };
+export function own(a = g, b: typeof g = a, c = helpe) { function g() {} function helper() {} helper(); return [a, b, c]; }
+export function shared(a = o?.x, b = g, c: typeof g = b) { function g() {} return [a, b, c]; }
+export const n: never = [own, shared];
+`,
+      });
+      const [esnext, es2019] = await Promise.all([
+        check(dir, ["--noUnusedLocals"]),
+        check(dir, ["--noUnusedLocals", "--target", "es2019"]),
+      ]);
+      expect(esnext.stdout).toMatchInlineSnapshot(`
+        "a.ts(3,49): error TS2304: Cannot find name 'helpe'.
+        a.ts(3,67): error TS6133: 'g' is declared but its value is never read.
+        a.ts(4,69): error TS6133: 'g' is declared but its value is never read.
+        a.ts(5,14): error TS2322: Type '(((a?: { outer: number; }, b?: { outer: number; }, c?: any) => any[]) | ((a?: number | undefined, b?: { outer: number; }, c?: { outer: number; }) => (number | { outer: number; } | undefined)[]))[]' is not assignable to type 'never'."
+      `);
+      expect(es2019.stdout).toMatchInlineSnapshot(`
+        "a.ts(3,49): error TS2304: Cannot find name 'helpe'.
+        a.ts(3,67): error TS6133: 'g' is declared but its value is never read.
+        a.ts(4,38): error TS2373: Parameter 'b' cannot reference identifier 'g' declared after it.
+        a.ts(5,14): error TS2322: Type '(((a?: { outer: number; }, b?: { outer: number; }, c?: any) => any[]) | ((a?: number | undefined, b?: () => void, c?: () => void) => (number | (() => void) | undefined)[]))[]' is not assignable to type 'never'."
+      `);
+      expect([esnext.exitCode, es2019.exitCode]).toEqual([1, 1]);
+    });
+
     test("a type reference that's never resolved, or that finds no type, is no reference", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true, "noUnusedLocals": true}}`,
@@ -25116,10 +25165,8 @@ export function u7() { const o = { a: [g(), h()] }; const { a } = o; function g(
         a.ts(17,84): error TS7023: 'g' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
         a.ts(18,28): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
         a.ts(18,51): error TS7023: 'g' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
-        a.ts(19,20): error TS7022: 'x' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
-        a.ts(19,25): error TS2373: Parameter 'x' cannot reference identifier 'g' declared after it.
-        a.ts(19,30): error TS2373: Parameter 'x' cannot reference identifier 'h' declared after it.
-        a.ts(19,47): error TS7023: 'g' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+        a.ts(19,25): error TS2304: Cannot find name 'g'.
+        a.ts(19,30): error TS2304: Cannot find name 'h'.
         a.ts(20,42): error TS2304: Cannot find name 'g'.
         a.ts(20,47): error TS2304: Cannot find name 'h'.
         a.ts(21,30): error TS7022: 'o' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.

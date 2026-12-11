@@ -548,3 +548,38 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
         assert!((0..64).map(block).any(|it| it == blocks[0]));
     });
 }
+
+#[test]
+fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
+    in_own_process(|| {
+        const THREADS: usize = 64;
+        const SIZES: [usize; 8] = [16, 32, 48, 64, 96, 160, 256, 640];
+        let blocks = std::sync::Mutex::new(Vec::new());
+        let all_have_allocated = std::sync::Barrier::new(THREADS);
+        let body = || {
+            mi_thread_share_slabs();
+            let each_size = SIZES.iter().flat_map(|&size| allocate(1, size));
+            blocks.lock().unwrap().extend(each_size);
+            all_have_allocated.wait();
+        };
+        thread::scope(|scope| (0..THREADS).for_each(|_| _ = scope.spawn(body)));
+
+        let mut blocks = blocks.into_inner().unwrap();
+        assert!(blocks.iter().all(|it| it % 64 == 0));
+        free(&blocks);
+        blocks.sort_unstable();
+        blocks.dedup_by_key(|it| *it / (4 * KIB));
+        assert!(blocks.len() < THREADS, "{}", blocks.len());
+    });
+}
+
+#[test]
+fn a_thread_that_allocates_much_stops_sharing_slabs() {
+    in_own_process(|| {
+        mi_thread_share_slabs();
+        let mut blocks = allocate(4000, 16);
+        blocks.sort_unstable();
+        blocks.dedup_by_key(|it| *it / 64);
+        assert!(blocks.len() < 1300, "{}", blocks.len());
+    });
+}

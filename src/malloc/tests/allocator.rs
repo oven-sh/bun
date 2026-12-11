@@ -127,6 +127,7 @@ fn idle(random: &mut Random) {
             (0..random.below(50)).for_each(|_| thread::yield_now());
             mi_on_thread_idle_end();
         }
+        8 => mi_thread_share_slabs(),
         _ => {}
     }
 }

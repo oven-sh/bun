@@ -47,6 +47,9 @@ there on has to be harmless to any page, and `orphans::hold` can fail for any or
 A page that a thread fills in one go becomes an orphan, so that it can be released while that thread sleeps. The thread
 takes it back if it frees in it.
 
+After `mi_thread_share_slabs`, a thread adopts an orphan for each of its first blocks and leaves it again at once. So a
+thousand threads with a few blocks of each size fill the same slabs.
+
 ## Giving memory back
 
 The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls

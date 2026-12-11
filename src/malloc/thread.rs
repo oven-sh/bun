@@ -168,6 +168,7 @@ impl Thread {
         }
         self.spares.release_all();
         self.homes.iter().for_each(arena::Home::leave);
+        self.main.stop_sharing_slabs();
         sweep::forget(self);
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);

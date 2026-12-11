@@ -378,6 +378,13 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
     out.is_some()
 }
 
+/// For one of many threads that may allocate little. Its first blocks of each size go in slabs that are no thread's,
+/// which is slower, but a slab of its own takes a system page for even one block.
+#[unsafe(no_mangle)]
+pub extern "C" fn mi_thread_share_slabs() {
+    thread::Thread::current().inspect(|it| it.main.share_slabs());
+}
+
 /// Gives the system the free memory in the calling thread's pages.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_on_thread_idle() {

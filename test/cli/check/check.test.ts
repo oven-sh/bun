@@ -11993,6 +11993,36 @@ export const d: never = tuple([1, "a"]);
       expect(exitCode).toBe(1);
     });
 
+    test("doesn't report TS2344 for the key of a mapped type over `(keyof T)` or an alias of `keyof T` if `T` is an array", async () => {
+      using dir = project({
+        "a.ts": `type Index<N extends number | \`\${number}\`> = N;
+type KeyOf<T> = keyof T;
+export type A<T extends unknown[]> = { [K in (keyof T)]: Index<K> };
+export type B<T extends readonly unknown[] | [1]> = { [K in KeyOf<T>]: Index<K> };
+export type C<T extends unknown[]> = keyof T extends infer Keys ? { [K in (keyof T)]: [Index<K>, Keys] } : never;
+export type D<T extends unknown[]> = KeyOf<T> extends PropertyKey ? { [K in KeyOf<T>]: Index<K> } : never;
+// Still errors.
+export type E<T extends unknown[]> = { [K in keyof T & string]: Index<K> };
+export type F<T extends unknown[], U extends T> = { [K in (keyof U)]: Index<K> };
+export type G<T extends unknown[] | string> = { [K in KeyOf<T>]: Index<K> };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(8,71): error TS2344: Type 'K' does not satisfy the constraint 'number | \`\${number}\`'.
+          Type 'keyof T & string' is not assignable to type 'number | \`\${number}\`'.
+        a.ts(9,77): error TS2344: Type 'K' does not satisfy the constraint 'number | \`\${number}\`'.
+          Type 'keyof U' is not assignable to type 'number | \`\${number}\`'.
+            Type 'string | number | symbol' is not assignable to type 'number | \`\${number}\`'.
+              Type 'string' is not assignable to type 'number | \`\${number}\`'.
+        a.ts(10,72): error TS2344: Type 'K' does not satisfy the constraint 'number | \`\${number}\`'.
+          Type 'keyof T' is not assignable to type 'number | \`\${number}\`'.
+            Type 'string | number | symbol' is not assignable to type 'number | \`\${number}\`'.
+              Type 'string' is not assignable to type 'number | \`\${number}\`'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("compares a type with the apparent type of a mapped type over `NoInfer<T[]>`", async () => {
       using dir = project({
         "a.ts": `type Same<T extends unknown[]> = { [K in keyof T]: T[K] };

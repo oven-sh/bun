@@ -1099,8 +1099,9 @@ impl Checker<'_, '_> {
     }
 
     /// The mapped type arm of `getConditionalFlowTypeOfType`. If `node` is the template `X` of the mapped type
-    /// `parent`, written `{ [K in keyof T]: X }` without an `as` clause, and the constraint of `T` is arrays and tuples
-    /// only, returns `K` and the constraint `number | `${number}`` that `K` has inside `X`.
+    /// `parent`, which has no `as` clause and whose keys are those of a type parameter `T`
+    /// (`getHomomorphicTypeVariable`), and the constraint of `T` is arrays and tuples only, returns `K` and the
+    /// constraint `number | `${number}`` that `K` has inside `X`.
     fn mapped_key_flow_constraint(
         &mut self,
         file: FileId,
@@ -1114,10 +1115,7 @@ impl Checker<'_, '_> {
         if hir[m].ty != node || hir[m].name_ty.is_some() {
             return None;
         }
-        let Some((source, true)) = self.mapped_modifiers_source(file, parent) else {
-            return None;
-        };
-        let source = self.actual_type_variable(source);
+        let source = self.homomorphic_type_variable(file, parent, MapperId::IDENTITY)?;
         let constraint = self.constraint_of_type_param(source)?;
         // `everyType` applies the predicate to `never` itself, which has no parts.
         if constraint.is_never()

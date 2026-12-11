@@ -23,11 +23,11 @@ use crate::content_mapper::{
 };
 use crate::program::{TypeOnlyDeclaration, source_file_may_be_emitted};
 use crate::resolve::{
-    ModuleKind, Options, ScriptTarget, file_extension_is, get_relative_path_from_directory,
-    is_declaration_file_name, parent_directory, path_is_relative, to_path,
-    try_extract_ts_extension,
+    JsxEmit, ModuleKind, Options, ScriptTarget, file_extension_is,
+    get_relative_path_from_directory, is_declaration_file_name, parent_directory, path_is_relative,
+    to_path, try_extract_ts_extension,
 };
-use crate::util::SharedSort;
+use crate::util::{FxHashSet, SharedSort};
 use crate::verify::relative_from_file;
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
@@ -213,29 +213,70 @@ impl Checker<'_, '_> {
         options.emits_first && !options.no_emit_on_error
     }
 
-    /// `emitJSFile`, `sourceFileMayBeEmitted`: true if `ImportElisionTransformer` runs on `file`. A JavaScript file is
-    /// left out, because whether one is emitted depends on `outDir`.
-    fn elides_imports(&self, file: FileId) -> bool {
+    /// `emitJSFile`, `sourceFileMayBeEmitted`: true if the script transformers run on `file`. It has a JavaScript output
+    /// (`GetOutputPathsFor`) that nothing blocks (`IsEmitBlocked`). A JavaScript file without `outDir` has none: it
+    /// would be written over itself.
+    fn is_javascript_emitted(&self, file: FileId) -> bool {
         let (files, hir) = (self.files(), self.hir(file));
         let (options, module) = (self.module_options(file), files.module(file));
         !options.no_emit
-            && !options.emit_declaration_only
-            && !options.verbatim_module_syntax
             && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            && !hir.is_js
-            && !module.is_from_external_library
+            && source_file_may_be_emitted(files.options, module, files.is_case_sensitive)
+            && (files.js_file_path(file)).is_some_and(|output| !files.is_emit_blocked(&output))
     }
 
-    /// `GetIsolatedModules`: true if `ConstEnumInliningTransformer` runs on `file` too.
+    /// True if `ImportElisionTransformer` runs on `file`. It doesn't run on a JavaScript file.
+    fn elides_imports(&self, file: FileId) -> bool {
+        self.is_javascript_emitted(file)
+            && !self.module_options(file).verbatim_module_syntax
+            && !self.hir(file).is_js
+    }
+
+    /// True if `CommonJSModuleTransformer` transforms `file` and asks the checker about its identifiers, where
+    /// `ImportElisionTransformer` hasn't run.
+    fn resolves_referenced_imports(&self, file: FileId) -> bool {
+        let (hir, options) = (self.hir(file), self.module_options(file));
+        // `getModuleTransformer`, `ImpliedModuleTransformer`
+        let is_transformed_to_commonjs = match options.module {
+            ModuleKind::Preserve => false,
+            ModuleKind::Amd | ModuleKind::Umd | ModuleKind::System => true,
+            _ => self.emit_module_format_of_file(file) < ModuleKind::Es2015,
+        };
+        // `getScriptTransformers`: under `isolatedModules` the reference resolver is the binder's, unless the JSX
+        // transformer or the one of decorator metadata runs. A JavaScript file has the JSX language variant.
+        let transforms_jsx = (hir.kind == FileKind::Tsx || hir.is_js)
+            && matches!(
+                options.jsx,
+                JsxEmit::React | JsxEmit::ReactJsx | JsxEmit::ReactJsxDev
+            );
+        let asks_checker =
+            !options.isolated_modules || transforms_jsx || options.emit_decorator_metadata;
+        // `visitSourceFile`
+        let is_module_or_imports = || {
+            self.is_effective_external_module(file)
+                || !(self.shared_exprs_by_kind(file).of(ExprTag::ImportCall)).is_empty()
+        };
+        self.is_javascript_emitted(file)
+            && !self.elides_imports(file)
+            && is_transformed_to_commonjs
+            && asks_checker
+            && is_module_or_imports()
+    }
+
+    /// `GetIsolatedModules`: true if `ConstEnumInliningTransformer` runs on `file`.
     fn inlines_const_enums(&self, file: FileId) -> bool {
-        self.elides_imports(file) && !self.module_options(file).isolated_modules
+        self.is_javascript_emitted(file) && !self.module_options(file).isolated_modules
     }
 
-    /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and `file` is
-    /// checked. `emitJSFile` asks the same of a program with `noCheck`, which checks no file.
+    /// True if `transform_before_check` asks anything about `file`: `Emit` comes before the check, and transforms the
+    /// files that are not checked like the others.
     pub fn is_transformed_before_check(&self, file: FileId) -> bool {
-        let is_checked = self.reports_semantic_errors(file) || self.files().options.no_check;
-        self.emits_first() && is_checked && self.elides_imports(file)
+        let is_asked_about = || {
+            self.elides_imports(file)
+                || self.resolves_referenced_imports(file)
+                || self.inlines_const_enums(file)
+        };
+        self.emits_first() && is_asked_about()
     }
 
     /// `Program.Emit` where it comes before the check (`Options::emits_first`): `emitter.transform` runs for every file
@@ -244,8 +285,8 @@ impl Checker<'_, '_> {
     /// is in the checker's caches when an earlier file is checked.
     ///
     /// `files`: those for which `is_transformed_before_check`, in program order. Call it in a task of its own, which
-    /// commits before the first file is checked. It asks what `emitJSFile` asks (`mark_linked_references`,
-    /// `inline_const_enums`). What `emitDeclarationFile` asks still follows each file's check.
+    /// commits before the first file is checked. It asks what `emitJSFile` asks (`run_script_transformers`). What
+    /// `emitDeclarationFile` asks still follows each file's check.
     pub fn transform_before_check(&mut self, files: &[FileId]) {
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
@@ -256,8 +297,7 @@ impl Checker<'_, '_> {
                 let trees = self.module_trees(file);
                 self.task.own.add_private_bodies(file, trees);
             }
-            self.mark_linked_references(file);
-            self.inline_const_enums(file);
+            self.run_script_transformers(file);
         }
         self.call_deferred_diagnostics(logged);
         self.log_reported_from(0);
@@ -265,6 +305,14 @@ impl Checker<'_, '_> {
         let origins = self.circular_constraint_origins.iter();
         let origins = origins.filter(|it| !it.0.is_local()).copied();
         (self.p.circular_constraint_origins_of_transforms.lock()).extend(origins);
+    }
+
+    /// `runScriptTransformers`: what the transformers of `emitJSFile` ask the checker about `file`, in the order in
+    /// which they run.
+    pub(super) fn run_script_transformers(&mut self, file: FileId) {
+        self.mark_linked_references(file);
+        self.resolve_referenced_imports(file);
+        self.inline_const_enums(file);
     }
 
     /// `ImportElisionTransformer`, which `emitJSFile` runs before the transformer of `inline_const_enums`:
@@ -321,17 +369,22 @@ impl Checker<'_, '_> {
     /// `markIdentifierAliasReferenced` for the identifier `e`: `getResolvedSymbol`, in which `getSymbol` asks for the
     /// flags of an alias that it finds under the name. That resolves the alias.
     fn mark_identifier_alias_referenced(&mut self, file: FileId, e: ExprId, name: Atom) {
+        if let Some(symbol) = self.alias_under_identifier(file, e, name) {
+            self.resolve_alias(symbol);
+        }
+    }
+
+    /// The alias that the identifier `e` finds under its name, if the name has no value of its own.
+    fn alias_under_identifier(&self, file: FileId, e: ExprId, name: Atom) -> Option<Sym> {
         let (files, local) = (self.files(), self.bound(file).symbol_of_expr(e));
         let found = match local.is_some() {
             true => Some(files.sym(file, local)),
             false => self.resolve_identifier(file, e, name, true).ok().flatten(),
         };
-        if let Some(symbol) = found
-            && files.flags(symbol).contains(SymFlags::ALIAS)
-            && !(files.flags(symbol)).intersects(SymFlags::VALUE | SymFlags::EXPORT_VALUE)
-        {
-            self.resolve_alias(symbol);
-        }
+        found.filter(|&symbol| {
+            files.flags(symbol).contains(SymFlags::ALIAS)
+                && !(files.flags(symbol)).intersects(SymFlags::VALUE | SymFlags::EXPORT_VALUE)
+        })
     }
 
     /// `markPropertyAliasReferenced` for the property access `e`, which is `obj.name` with an identifier `obj`.
@@ -384,6 +437,98 @@ impl Checker<'_, '_> {
             }
         }
         false
+    }
+
+    /// `CommonJSModuleTransformer`, which `emitJSFile` runs before the transformer of `inline_const_enums`. It calls
+    /// `GetReferencedImportDeclaration`, which resolves the alias that a name finds (`getTypeOnlyAliasDeclarationEx`):
+    /// `collectExternalModuleInfo` for the name that each export specifier refers to, and then
+    /// `visitExpressionIdentifier` for every identifier that is an expression, in the order of the text. Where the
+    /// import elision runs, `mark_linked_references` has resolved them, so this is about a JavaScript file.
+    pub(super) fn resolve_referenced_imports(&mut self, file: FileId) {
+        if !self.resolves_referenced_imports(file) {
+            return;
+        }
+        let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
+        let is_alias_alone = |symbol: &Sym| {
+            files.flags(*symbol).contains(SymFlags::ALIAS)
+                && !(files.flags(*symbol)).intersects(SymFlags::VALUE | SymFlags::EXPORT_VALUE)
+        };
+        // `addExportedNamesForExportDeclaration`: the first specifier that exports a name (`addUniqueExport`). The type
+        // eraser, which runs earlier, has removed the types and the ambient declarations.
+        let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::ALIAS;
+        let mut unique_exports: FxHashSet<Atom> = FxHashSet::default();
+        for s in hir.ids(hir.body) {
+            let export = match hir[s].kind {
+                StmtKind::ExportStar {
+                    alias,
+                    type_only: false,
+                    ..
+                } if alias.is_some() => {
+                    unique_exports.insert(alias);
+                    continue;
+                }
+                StmtKind::ExportNamed(export) if !hir[export].type_only => export,
+                _ => continue,
+            };
+            let scope = bound.export_scope[export.idx()];
+            for specifier in hir[export].items.iter() {
+                let ExportSpec {
+                    local,
+                    exported,
+                    pos,
+                    local_pos,
+                    type_only,
+                    ..
+                } = hir[specifier];
+                let is_string = matches!(hir.text.get(local_pos as usize), Some(b'"' | b'\''));
+                if type_only || !unique_exports.insert(exported) || is_string || scope.is_none() {
+                    continue;
+                }
+                // `NameResolver.Resolve`: the `a` of `export { a as b } from "m"` isn't looked up in the file.
+                let found = match hir[export].has_module_specifier && local_pos != pos {
+                    true => files.global(local, meaning),
+                    false => files.resolve_name(file, scope, local, meaning),
+                };
+                if let Some(symbol) = found.filter(is_alias_alone) {
+                    self.resolve_alias(symbol);
+                }
+            }
+        }
+        // `appendExportEqualsIfNeeded` visits the expression of the first `export =` after all the statements, and
+        // `visitTopLevelExportAssignment` drops every other one.
+        let export_equals: Vec<(u32, u32)> = (hir.ids(hir.body))
+            .filter(|&s: &StmtId| matches!(hir[s].kind, StmtKind::ExportAssign(_)))
+            .map(|s| (hir[s].start, self.end_of_stmt(file, s)))
+            .collect();
+        let identifiers = bound.alias_idents.iter().chain(bound.free_idents.iter());
+        let mut nodes: Vec<(bool, u32, ExprId)> = (identifiers.map(|identifier| identifier.0))
+            .filter(|&e| {
+                !bound.is_unchecked(e.idx())
+                    && !bound.is_in_type_query(e)
+                    && !hir.is_ambient(hir.node(e))
+            })
+            .filter_map(|e| {
+                let start = self.start_of(file, e);
+                let is_in = |range: &(u32, u32)| range.0 <= start && start < range.1;
+                match export_equals.iter().position(is_in) {
+                    None => Some((false, start, e)),
+                    Some(0) => Some((true, start, e)),
+                    Some(_) => None,
+                }
+            })
+            .collect();
+        nodes.shared_sort();
+        let own = files.file_symbol(file);
+        for (_, _, e) in nodes {
+            // `GetReferencedExportContainer`: an alias that the file exports is read from `exports`, and nothing is
+            // asked about it.
+            if let ExprKind::Ident(name) = hir.checked_kind(e)
+                && let Some(symbol) = self.alias_under_identifier(file, e, name)
+                && files.parent_of_symbol(symbol) != Some(own)
+            {
+                self.resolve_alias(symbol);
+            }
+        }
     }
 
     /// `ConstEnumInliningTransformer`, the last transformer of `emitJSFile`: `GetConstantValue` calls

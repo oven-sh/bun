@@ -457,6 +457,12 @@ impl Checker<'_, '_> {
             let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
             self.reported.extend(external.chain(failure));
         }
+        // `getContentMapperModuleFormatDiagnostic`. It isn't one of the file's parse errors, so grammar errors are
+        // still reported.
+        if let Some(problem) = self.files().module_format_problem(file) {
+            let problem = Reported::at_start_of_file(file, problem);
+            self.reported.push(problem);
+        }
         self.get_additional_js_syntactic_diagnostics(file);
         // `getBindAndCheckDiagnostics` doesn't report anything for a JSON file.
         let is_json = hir.kind == FileKind::Json;

@@ -2403,6 +2403,61 @@ export default class {
       }
     });
 
+    it("drops the import of a statement that only re-exports eliminated exports", () => {
+      const drop = [
+        "export { loader } from './db';",
+        "export { x as loader, y as action } from './db';",
+        "export * as loader from './db';",
+      ];
+      const keep = [
+        ["export { loader, kept } from './db';", 'export { kept } from "./db";\n'],
+        ["export {} from './db';", 'export {  } from "./db";\n'],
+      ];
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader", "action"] } });
+        for (const code of drop) {
+          expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        }
+        for (const [code, output] of keep) {
+          expect([elim.transformSync(code), elim.scan(code).imports.map(i => i.path)]).toEqual([output, ["./db"]]);
+        }
+      }
+    });
+
+    it("keeps the import of a re-export that is replaced", () => {
+      const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
+      for (const code of ["export { loader } from './db';", "export * as loader from './db';"]) {
+        expect(replace.transformSync(code)).toContain("export var loader = 1;");
+      }
+      expect(replace.transformSync("export { loader } from './db';")).toContain('"./db"');
+    });
+
+    it("matches an export clause by the exported name and drops the imports that only it used", () => {
+      for (const loader of ["js", "jsx", "ts", "tsx"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const t = code => elim.transformSync(code).trim();
+        expect(t("import { loader } from './db'; export { loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import { x } from './db'; export { x as loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import x from './db'; export { x as loader }; export const kept = x;")).toBe(
+          'import x from "./db";\nexport const kept = x;',
+        );
+        expect(t("const loader = 1; export { loader as kept };")).toContain("export { loader as kept };");
+      }
+    });
+
+    it("drops a namespace import that only an eliminated export used", () => {
+      for (const loader of ["js", "jsx", "ts", "tsx"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        expect(
+          elim.transformSync("import * as db from './db'; export const loader = () => db.x(); export const kept = 1;"),
+        ).toBe("export const kept = 1;\n");
+      }
+    });
+
     it("eliminates an export whose name is not ASCII", () => {
       const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
       expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(

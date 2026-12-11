@@ -190,9 +190,15 @@ impl<'a> ImportScanner<'a> {
                                 if let Some(entry) =
                                     p.import_items_for_namespace.get(&st.namespace_ref)
                                 {
-                                    if entry.count() > 0 {
-                                        has_any = true;
-                                    }
+                                    // The items of a deleted export are not used.
+                                    let has_deleted_exports =
+                                        p.options.features.replace_exports.count() > 0;
+                                    has_any = entry.values().iter().any(|item| {
+                                        !has_deleted_exports
+                                            || p.symbols[item.ref_.inner_index() as usize]
+                                                .use_count_estimate
+                                                > 0
+                                    });
                                 }
 
                                 if !has_any {

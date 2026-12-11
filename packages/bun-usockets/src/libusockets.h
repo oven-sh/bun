@@ -391,6 +391,8 @@ struct us_listen_socket_t *us_socket_group_listen_fd(us_socket_group_r group,
     LIBUS_SOCKET_DESCRIPTOR fd, int backlog, int options, int socket_ext_size, int *error)
     __attribute__((nonnull(1, 8)));  /* ssl_ctx nullable */
 void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* Before a graceful close: opens the connections that it was handed. on_open must not close it. */
+void us_listen_socket_stop_taking_turns(struct us_listen_socket_t *ls) nonnull_fn_decl;
 
 /* SNI: the names outlive us_listen_socket_close() for the connections already
  * accepted. ssl_ctx is up_ref'd. The last registration of a name replaces the

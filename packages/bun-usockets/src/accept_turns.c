@@ -21,7 +21,7 @@ struct connection {
 };
 
 struct us_accept_turns_t {
-    /* NULL once it has closed, and cannot keep a connection. */
+    /* NULL once it is closing. */
     struct us_listen_socket_t *listener;
     struct us_loop_t *loop;
     struct bsd_addr_t address;
@@ -60,6 +60,12 @@ static int give_to_next_in_turn(struct us_accept_turns_t *from, const struct con
     return 0;
 }
 
+static void open_connection(struct us_listen_socket_t *listener, struct connection *connection) {
+    /* It points into itself, and has been copied. */
+    internal_finalize_bsd_addr(&connection->peer);
+    us_internal_open_accepted_socket(listener, connection->fd, &connection->peer);
+}
+
 static void begin_round(struct us_accept_turns_t *from) {
     for (struct us_accept_turns_t *each = all; each; each = each->next) {
         if (share_address(from, each)) each->had_turn = 0;
@@ -84,7 +90,7 @@ void us_internal_accept_turns_join(struct us_listen_socket_t *listener, int opti
     Bun__unlock(&mutex);
 }
 
-void us_internal_accept_turns_leave(struct us_listen_socket_t *listener) {
+void us_internal_accept_turns_leave(struct us_listen_socket_t *listener, int keeps_connections) {
     struct us_accept_turns_t *self = listener->turns, **link;
     listener->turns = NULL;
     self->listener = NULL;
@@ -94,25 +100,29 @@ void us_internal_accept_turns_leave(struct us_listen_socket_t *listener) {
     Bun__lock(&mutex);
     for (link = &all; *link != self; link = &(*link)->next) {}
     *link = self->next;
-    for (unsigned int i = 0; i < self->waiting; i++) {
+    for (unsigned int i = 0; !keeps_connections && i < self->waiting; i++) {
         if (give_to_next_in_turn(self, &self->inbox[i])) continue;
         begin_round(self);
         if (!give_to_next_in_turn(self, &self->inbox[i])) bsd_close_socket(self->inbox[i].fd);
     }
     Bun__unlock(&mutex);
+
+    /* This can be inside a handler, so reading is left to the loop. */
+    listener->deferred_accept = 0;
+    for (unsigned int i = 0; keeps_connections && i < self->waiting; i++) open_connection(listener, &self->inbox[i]);
     us_free(self);
 }
 
-int us_internal_accept_turns_pass_on(struct us_accept_turns_t *self, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t now_ns) {
-    if (self->second != now_ns / 1000000000) {
-        self->second = now_ns / 1000000000;
+int us_internal_accept_turns_pass_on(struct us_accept_turns_t *self, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t batch_ns) {
+    if (self->second != batch_ns / 1000000000) {
+        self->second = batch_ns / 1000000000;
         self->turns_in_second = 0;
     }
     if (self->turns_in_second == MAX_TURNS_PER_SECOND) return 0;
     self->turns_in_second++;
 
     Bun__lock(&mutex);
-    const int is_passed_on = self->had_turn && give_to_next_in_turn(self, &(struct connection) { fd, *peer, now_ns });
+    const int is_passed_on = self->had_turn && give_to_next_in_turn(self, &(struct connection) { fd, *peer, us_internal_monotonic_ns() });
     if (self->had_turn && !is_passed_on) begin_round(self);
     self->had_turn = 1;
     Bun__unlock(&mutex);
@@ -135,9 +145,7 @@ void us_internal_accept_turns_open_inbox(struct us_loop_t *loop) {
         memmove(self->inbox, self->inbox + 1, __atomic_sub_fetch(&self->waiting, 1, __ATOMIC_SEQ_CST) * sizeof(first));
         Bun__unlock(&mutex);
 
-        /* It points into itself. */
-        internal_finalize_bsd_addr(&first.peer);
-        us_internal_open_accepted_socket(self->listener, first.fd, &first.peer);
+        open_connection(self->listener, &first);
         /* That can have closed any listener. */
         self = of_thread;
     }

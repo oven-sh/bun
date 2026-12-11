@@ -238,7 +238,7 @@ for (let i = 0; i < 4; i++) {
 }
 ```
 
-These HTTP servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
+`Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
 
 A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`. `Bun.redis` opens one connection for each thread that uses it.
 

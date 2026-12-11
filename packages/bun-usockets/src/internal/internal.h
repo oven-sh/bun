@@ -650,9 +650,9 @@ struct us_socket_t *us_internal_open_accepted_socket(struct us_listen_socket_t *
 
 #ifdef LIBUS_USE_EPOLL
 void us_internal_accept_turns_join(struct us_listen_socket_t *listener, int options);
-void us_internal_accept_turns_leave(struct us_listen_socket_t *listener);
+void us_internal_accept_turns_leave(struct us_listen_socket_t *listener, int keeps_connections);
 /* Returns whether another listener has taken the descriptor. */
-int us_internal_accept_turns_pass_on(struct us_accept_turns_t *turns, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t now_ns);
+int us_internal_accept_turns_pass_on(struct us_accept_turns_t *turns, LIBUS_SOCKET_DESCRIPTOR fd, const struct bsd_addr_t *peer, uint64_t batch_ns);
 void us_internal_accept_turns_open_inbox(struct us_loop_t *loop);
 #endif
 

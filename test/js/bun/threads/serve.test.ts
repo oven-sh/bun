@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, tls, withoutAsanQuarantine } from "harness";
 
 const prelude = `
   import { edenGC, fullGC, heapStats } from "bun:jsc";
@@ -39,9 +39,9 @@ const prelude = `
   }
 `;
 
-async function run(body: string) {
+async function run(body: string, env = bunEnv) {
   const source = `${prelude}; console.log(JSON.stringify(await (async () => { ${body} })())); process.exit();`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", source], env: bunEnv, stderr: "pipe" });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", source], env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
   return JSON.parse(stdout);
@@ -64,10 +64,10 @@ describe.concurrent.skipIf(!isLinux)("threads that serve one port", () => {
     expect(rounds).toEqual(Array(4).fill([..."abcd"].map(name => name + "@127.0.0.1")));
   });
 
-  test("a blocked server is handed few connections, and gives them back when it stops", async () => {
+  test("a blocked server is handed few connections, and gives them back when it stops abruptly", async () => {
     const { before, after } = await run(`
       const { port } = serve("a", 0), gate = { isOpen: false };
-      await serveOnThread("b", port, undefined, server => (Atomics.wait(gate, "isOpen", false), server.stop()));
+      await serveOnThread("b", port, undefined, server => (Atomics.wait(gate, "isOpen", false), server.stop(true)));
       // The kernel resets those that it has queued for the blocked thread.
       const asked = Array.from({ length: 120 }, () => ask(port));
       let answered = 0;
@@ -81,6 +81,50 @@ describe.concurrent.skipIf(!isLinux)("threads that serve one port", () => {
       return { before, after: answered };
     `);
     expect(after - before).toBeWithin(1, 17);
+  });
+
+  describe.each([
+    ["HTTP", undefined],
+    ["HTTPS", tls],
+  ])("the last %s server to stop", (_, tls) => {
+    test.each([
+      ["answers the connections that it was handed", false],
+      ["closes them if it stops abruptly", true],
+    ])("%s", async (_, isAbrupt) => {
+      const result = await run(`
+        const tls = ${JSON.stringify(tls)}, first = serve("a", 0, tls), { port } = first;
+        const state = { isListening: false, isBlocked: false, mayStop: false, hasStopped: false };
+        const raise = flag => ((state[flag] = true), Atomics.notify(state, flag));
+        const raised = flag => Atomics.waitAsync(state, flag, false).value;
+        let handled = 0, handledInStop;
+        new Thread(() => {
+          Bun.serve({
+            hostname: "127.0.0.1", port, tls, reusePort: true,
+            fetch(request, server) {
+              if (handled++) return new Response(null, { headers: { by: "b" } });
+              raise("isBlocked");
+              Atomics.wait(state, "mayStop", false);
+              server.stop(${isAbrupt}).then(() => raise("hasStopped"));
+              handledInStop = handled - 1;
+              return new Response(null, { headers: { by: "blocked" } });
+            },
+          });
+          raise("isListening");
+        });
+        await raised("isListening");
+        while (!state.isBlocked) await Promise.race([ask(port, tls).answer, raised("isBlocked")]);
+
+        const answers = Array.from({ length: 48 }, () => ask(port, tls).answer);
+        // By its third it has handed one over.
+        let answered = 0;
+        await new Promise(resolve => answers.forEach(async answer => (await answer) && ++answered === 3 && resolve()));
+        await first.stop();
+        raise("mayStop");
+        await raised("hasStopped");
+        return { answersLate: (await Promise.all(answers)).includes("b"), handledInStop };
+      `);
+      expect(result).toEqual({ answersLate: !isAbrupt, handledInStop: 0 });
+    });
   });
 
   test("answer every connection of a burst, also those that wait for a blocked thread", async () => {
@@ -112,4 +156,36 @@ test("requests that have been answered do not count as old memory", async () => 
     return (heapStats().extraMemorySize - before) / 400;
   `);
   expect(bytesPerRequest).toBeLessThan(200);
+});
+
+test.concurrent.each([
+  ["read as bytes", "(await request.bytes()).length"],
+  ["read as text", "(await request.text()).length"],
+  ["read as a blob", "(await request.blob()).size"],
+  ["streamed", "(await Array.fromAsync(request.body)).reduce((sum, chunk) => sum + chunk.length, 0)"],
+  ["left unread in a clone", "(request.clone(), (await request.bytes()).length)"],
+])("memory stays bounded while threads get a gigabyte of bodies that are %s", async (_, size) => {
+  const body = `
+    const body = Buffer.alloc(2 << 20, "a"), total = { bytes: 0 }, before = process.memoryUsage.rss();
+    const peaks = [0, 1].map(() => new Thread(async () => {
+      using server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch: async request => (Atomics.add(total, "bytes", ${size}), new Response()),
+      });
+      const socket = net.connect(server.port, "127.0.0.1").setNoDelay();
+      let peak = 0;
+      for (let i = 0; i < 256; i++) {
+        socket.write("PUT / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: " + body.length + "\\r\\n\\r\\n");
+        socket.write(body);
+        await once(socket, "data");
+        peak = Math.max(peak, process.memoryUsage.rss());
+      }
+      socket.destroy();
+      return peak;
+    }).asyncJoin());
+    return { grown: (Math.max(...await Promise.all(peaks)) - before) / 2 ** 20, received: total.bytes };
+  `;
+  const { received, grown } = await run(body, withoutAsanQuarantine(bunEnv));
+  expect(received).toBe(2 ** 30);
+  expect(grown).toBeLessThan(isASAN || isDebug ? 512 : 256);
 });

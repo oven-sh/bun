@@ -141,6 +141,32 @@ describe.concurrent.skipIf(!isLinux)("threads that serve one port", () => {
   });
 });
 
+test("WebSockets stay on the server's event loop when another Thread of its VM adds them", async () => {
+  const messages = await run(
+    `
+    const state = { port: 0 };
+    new Thread(() => {
+      const fetch = (request, server) => void server.upgrade(request);
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+      const websocket = {
+        open: socket => socket.subscribe("topic"),
+        message: (socket, message) => message === "sent" ? socket.send(message) : server.publish("topic", message),
+      };
+      new Thread(() => server.reload({ fetch, websocket })).join();
+      state.port = server.port;
+      Atomics.notify(state, "port");
+    });
+    await Atomics.waitAsync(state, "port", 0).value;
+    const socket = new WebSocket("ws://127.0.0.1:" + state.port);
+    await once(socket, "open");
+    const echo = async message => (socket.send(message), (await once(socket, "message"))[0].data);
+    return [await echo("sent"), await echo("published")];
+    `,
+    { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+  );
+  expect(messages).toEqual(["sent", "published"]);
+});
+
 test("requests that have been answered do not count as old memory", async () => {
   const bytesPerRequest = await run(`
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });

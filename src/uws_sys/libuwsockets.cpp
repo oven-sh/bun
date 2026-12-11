@@ -71,12 +71,12 @@ extern "C"
     ((uWS::Loop *) loop)->flushPendingWrites();
   }
 
-  void uws_loop_add_tick_handler(const void *key, void (*handler)(const void *key)) {
-    uWS::Loop::get()->addTickHandler(key, handler);
+  void uws_loop_add_tick_handler(us_loop_t *loop, const void *key, void (*handler)(const void *key)) {
+    ((uWS::Loop *) loop)->addTickHandler(key, handler);
   }
 
-  void uws_loop_remove_tick_handler(const void *key) {
-    uWS::Loop::get()->removeTickHandler(key);
+  void uws_loop_remove_tick_handler(us_loop_t *loop, const void *key) {
+    ((uWS::Loop *) loop)->removeTickHandler(key);
   }
 
   const void *uws_loop_shared_deflate() {

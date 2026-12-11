@@ -2453,6 +2453,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let limited = self.limited_constraint(target, of);
         for prop in &members.shape().props {
+            // `keyof` never produces a private or protected property, so it has no counterpart in
+            // the mapped type. A copy of one would be a public property of the inferred type.
+            if prop
+                .flags
+                .intersects(PropFlags::PRIVATE | PropFlags::PROTECTED)
+            {
+                continue;
+            }
             // Properties that the rest of the constraint filters out wouldn't have passed through
             // the mapping.
             if let Some(limited) = limited

@@ -3709,7 +3709,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `GetClassLikeDeclarationOfSymbol(sym)`, if it has an `extends` clause.
-    fn extending_declaration(&self, sym: Sym) -> Option<(FileId, ClassId)> {
+    pub(super) fn extending_declaration(&self, sym: Sym) -> Option<(FileId, ClassId)> {
         if !self.files().flags(sym).contains(SymFlags::CLASS) {
             return None;
         }
@@ -3787,7 +3787,10 @@ impl<'p, 's> Checker<'p, 's> {
         {
             constructor
         } else {
-            if let Some(at) = self.span_to_report_base_at(file, c) {
+            // An unresolved type is inside the cycle that 2506 is reported for.
+            if constructor != TypeId::UNRESOLVED
+                && let Some(at) = self.span_to_report_base_at(file, c)
+            {
                 // `TypeToString` comes before `data.resolvedBaseConstructorType` is assigned. If it
                 // leads back here the type is resolved and printed again, which closes a cycle
                 // through what the first printing is resolving:

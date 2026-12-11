@@ -5026,6 +5026,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `padObjectLiteralType`, `padTupleType`: `ty`, the type of the default of a parameter or of a
     /// part of one that `pat` destructures, is padded with the members that only the pattern has.
+    /// An object is padded with those that have their own default, a tuple with all of them.
     pub(super) fn padded_for_pattern(&mut self, file: FileId, pat: PatId, ty: TypeId) -> TypeId {
         let hir = self.hir(file);
         match hir[pat].kind {
@@ -5033,14 +5034,16 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut missing_elements = Vec::new();
                 for p in props.iter() {
                     let prop = &hir[p];
-                    if prop.is_rest {
+                    if prop.default.is_none() {
                         continue;
                     }
-                    // `getPropertyNameFromBindingElement`
-                    let name = match prop.key {
+                    // `getPropertyNameFromBindingElement`: `PropertyNameOrName` of a rest element
+                    // is the name it binds.
+                    let name = match (prop.key, hir[prop.value].kind) {
+                        (PropKey::None, PatKind::Ident(name)) => Some(name),
                         // `getLiteralTypeFromPropertyName` is `never`.
-                        PropKey::Private(_) => None,
-                        key => self.member_name(file, key),
+                        (PropKey::Private(_), _) => None,
+                        (key, _) => self.member_name(file, key),
                     };
                     if let Some(name) = name
                         && self.get_property_of_type(ty, name).is_none()
@@ -5081,7 +5084,7 @@ impl<'p, 's> Checker<'p, 's> {
                         value,
                         default,
                         IncludePatternInType::No,
-                        ReportErrors::Yes,
+                        ReportErrors::No,
                     );
                     shape.props.push(Prop {
                         name,

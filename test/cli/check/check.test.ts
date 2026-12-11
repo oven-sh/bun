@@ -9522,6 +9522,28 @@ export const keys = ({ params = {} }) =>
       expect(exitCode).toBe(1);
     });
 
+    // The default of a destructured parameter gets the members that the pattern has initializers for. A rest element
+    // with an initializer is one of them, under the name that it binds or under its property name.
+    test("a rest element with an initializer adds a member to the default of a destructured parameter", async () => {
+      using dir = project({
+        "a.ts": `export function f({ ...rest = { x: 1 } } = {}) {}
+export function g({ ...k: renamed = 1 } = {}) {}
+f({ rest: { x: "s" } });
+g({ k: "s" });
+export const n: number = f;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,29): error TS1186: A rest element cannot have an initializer.
+        a.ts(2,27): error TS2566: A rest element cannot have a property name.
+        a.ts(3,13): error TS2322: Type 'string' is not assignable to type 'number'.
+        a.ts(4,5): error TS2322: Type 'string' is not assignable to type 'number'.
+        a.ts(5,14): error TS2322: Type '({ ...rest }?: { rest?: { x: number; } | undefined; }) => void' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("qualifies two types that share a name with `import(...)` in the message", async () => {
       using dir = project({
         "a.ts": `import { use } from "one";

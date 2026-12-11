@@ -455,6 +455,8 @@ pub(crate) fn post_process_js_chunk(
                 continue;
             }
             if wraps[idx].wrap != crate::WrapKind::None {
+                // Its awaits are in its wrapper. Where the linker awaits that wrapper at the top level, it sets the
+                // flag there (`generate_code_for_file_in_chunk_js`, `generate_entry_point_tail_js`).
                 continue;
             }
             if !tla_keywords[idx].is_empty() {
@@ -962,7 +964,7 @@ pub(crate) fn generate_entry_point_tail_js(
     arena: &Arena,
     temp_arena: &Arena,
     r: js_printer::renamer::Renamer,
-    module_info: Option<&mut ModuleInfo>,
+    mut module_info: Option<&mut ModuleInfo>,
     cross_chunk_exports: &[bun_ast::ClauseItem],
 ) -> CompileResult {
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
@@ -998,6 +1000,9 @@ pub(crate) fn generate_entry_point_tail_js(
                 _ => {
                     if flags.wrap == crate::WrapKind::Esm && ast.wrapper_ref.is_valid() {
                         if flags.is_async_or_has_async_dependency {
+                            if let Some(module_info) = module_info.as_deref_mut() {
+                                module_info.flags.has_tla = true;
+                            }
                             // "await init_foo();"
                             stmts.push(Stmt::alloc(
                                 S::SExpr {

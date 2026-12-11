@@ -1,6 +1,7 @@
 //! `asm` for the optimizing code generator, which chooses the registers.
 use super::constraint::*;
 use super::statement::{Form, Lowering, Parsed, Use, has_any};
+use super::text::Text;
 use crate::expr::*;
 use crate::ir::*;
 use crate::target::Arch;
@@ -18,6 +19,21 @@ fn takes_liberties(text: &[u8], tells_of_registers: bool, arch: Arch) -> bool {
                 !tells_of_registers || matches!((arch, it), (Arch::X64, 5) | (Arch::Arm64, 29 | 30))
             })
     })
+}
+
+/// `lock addl $0, (%rsp)` does not care what is there.
+fn without_fences(text: &[u8]) -> Vec<u8> {
+    let is_fence = |statement: &[u8]| {
+        let mut t = Text(statement);
+        t.eat_word(b"lock");
+        matches!(t.word(), b"addl" | b"addq" | b"orl" | b"orq")
+            && matches!(t.item(), b"$0" | b"$0x0")
+            && (t.item().strip_suffix(b"(%rsp)"))
+                .is_some_and(|it| it.iter().all(|&c| c == b'-' || c.is_ascii_alphanumeric()))
+    };
+    let statements = text.chunk_by(|c, _| !matches!(c, b';' | b'\n'));
+    let others = statements.filter(|it| !is_fence(&it[..it.len() - 1]));
+    others.flatten().copied().collect()
 }
 
 impl Tu {
@@ -61,7 +77,9 @@ impl Tu {
 
     /// What has no operands.
     pub(super) fn plain_text_late(&mut self, text: &[u8]) -> u32 {
-        if self.asm.number_in_use.take().is_some() || !self.suits_the_optimizer(text, false) {
+        let others = without_fences(text);
+        self.f.has_fence |= others.len() != text.len();
+        if self.asm.number_in_use.take().is_some() || !self.suits_the_optimizer(&others, false) {
             self.f.flags |= FN_NO_TIER;
             return 0;
         }

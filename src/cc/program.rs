@@ -137,6 +137,7 @@ pub(crate) enum Remedy {
     LeaveSkippedBodiesAlone,
     OptimizeToLink,
     ExpandWhatIsSkipped,
+    KeepVariablesFromLibrary,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -262,6 +263,7 @@ pub struct Options {
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
     pub(crate) known_ahead: BTreeSet<Late>,
+    pub(crate) keeps_variables_from_library: bool,
     pub(crate) leaves_skipped_bodies_alone: bool,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
@@ -318,6 +320,10 @@ impl Options {
                 let is_due_to_skipping = error.message.starts_with("unsupported: ")
                     || error.message == "unexpected brace";
                 self.former_error = (!is_due_to_skipping).then(|| error.clone());
+            }
+            Some(Remedy::KeepVariablesFromLibrary) => {
+                self.known_ahead.retain(|it| !it.is_of_library());
+                self.keeps_variables_from_library = true;
             }
             None => {}
         }
@@ -463,6 +469,10 @@ pub(crate) struct Global {
     pub(crate) has_assumed_wrongly: bool,
     pub(crate) learned_late: BTreeSet<Late>,
     pub(crate) has_to_start_over: bool,
+    /// The name, and the definition if it is a plain one. See `variable_of_library`.
+    pub(crate) definitions_for_library: BTreeSet<[u32; 2]>,
+    /// By name: what has been defined in its place, unless that is common.
+    pub(crate) values_for_library: BTreeMap<u32, u32>,
     pub(crate) is_reading_additions: bool,
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
@@ -971,16 +981,20 @@ impl Tu {
             let is_missing = g.has_assumed_wrongly
                 || error.message.starts_with("undefined ")
                 || error.message.ends_with(" has to be constant");
+            let shares = g.options.known_ahead.iter().any(Late::is_of_library);
             error.remedy = match is_missing {
                 _ if g.link.has_read_stream.load(Relaxed) => None,
                 _ if g.is_reading_additions => Some(Remedy::LeaveSkippedBodiesAlone),
-                _ if !g.learned_late.is_empty() => {
+                _ if !g.learned_late.is_empty() && (g.has_to_start_over || !shares) => {
                     Some(Remedy::KnowAhead(&g.options.known_ahead | &g.learned_late))
                 }
-                true if g.options.needs_optimizer_to_link || g.optimizes_ahead() => None,
-                true => Some(Remedy::OptimizeToLink),
-                false if g.options.expands_what_is_skipped || error.path.is_empty() => None,
-                false => Some(Remedy::ExpandWhatIsSkipped),
+                true if !g.options.needs_optimizer_to_link && !g.optimizes_ahead() => {
+                    Some(Remedy::OptimizeToLink)
+                }
+                false if !g.options.expands_what_is_skipped && !error.path.is_empty() => {
+                    Some(Remedy::ExpandWhatIsSkipped)
+                }
+                _ => shares.then_some(Remedy::KeepVariablesFromLibrary),
             };
             error
         })
@@ -988,7 +1002,7 @@ impl Tu {
     fn choose_among_weak_definitions(&mut self) {
         self.g.link.objects.has_chosen_among_weak = true;
         for it in core::mem::take(&mut self.g.link.provisional) {
-            if self.g.link.defines(it.of) {
+            if self.g.link.defines(it.of) || self.g.values_for_library.contains_key(&it.of) {
                 continue;
             }
             self.g.link.alias(it.of, it.stand_in);
@@ -1000,6 +1014,45 @@ impl Tu {
                 self.g.exported.push([it.of, it.tu, ty]);
             }
         }
+    }
+    fn share_variables_with_library(&mut self) -> Res {
+        for (g, value) in core::mem::take(&mut self.g.values_for_library) {
+            self.g.link.leave_to_library(g, value);
+        }
+        let (l, options) = (&self.g.link, &self.g.options);
+        let defines = |name: &[u8]| {
+            let g = l.find_global(name, hash(name));
+            g != 0 && l.defines(g)
+        };
+        if !options.is_program
+            || options.keeps_variables_from_library
+            || l.has_read_stream.load(Relaxed)
+            || !defines(b"main")
+        {
+            return Ok(());
+        }
+        // `optind` and its like may just be called that.
+        let names: [&[u8]; 3] = [b"getopt", b"getopt_long", b"getopt_long_only"];
+        let is_taken = |function: &[u8]| {
+            !defines(function)
+                && (function != names[0]
+                    || (names.iter())
+                        .any(|it| l.syms[l.find_global(it, hash(it))].is_named_by_object)
+                    || self.is_mentioned_by_program(b"", &names[..1]))
+        };
+        let all = &self.g.definitions_for_library;
+        let shared = all.iter().filter(|&&[g, defined]| {
+            let mut same = all.iter().filter(|it| it[0] == g);
+            l.aliased(g) == defined
+                && l.variable_of_library(g).is_some_and(|it| is_taken(it.1))
+                && same.all(|it| l.may_be_left_to_library(g, it[1]))
+        });
+        let news = shared.map(|it| Late::of_library(l.name(it[0])));
+        let news = BTreeSet::from_iter(news.filter(|it| !options.known_ahead.contains(it)));
+        if !news.is_empty() {
+            (self.g.learned_late, self.g.has_to_start_over) = (news, true);
+        }
+        self.require_to_have_known()
     }
     /// The header has it once.
     fn is_mentioned_beside(&self, header: &[u8], name: &[u8]) -> bool {
@@ -1066,6 +1119,7 @@ impl Tu {
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         self.check_what_has_been_assumed()?;
+        self.share_variables_with_library()?;
         let masks: [&[u8]; 5] = [
             b"FE_NOMASK_ENV",
             b"__mxcsr",

@@ -430,6 +430,20 @@ pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -
     l.write(at + 14, &[0x48, 0x85, 0xc0, 0x74, 2, 0xff, 0xe0, 0xc3]);
     at
 }
+/// `mov rax, slot; mov rcx, value; mov [rax], rcx; ret`
+pub(crate) fn write_copy_through(l: &mut Link, slot: u32, value: u32, bytes: u32) -> u32 {
+    let (at, wide) = (l.bump(CODE, 18, 8), 0x40 | bytes as u8 & 8);
+    for (at, start, to) in [
+        (at, [0x48, 0x8b, 5], slot),
+        (at + 7, [wide, 0x8b, 0x0d], value),
+    ] {
+        l.write(at, &start);
+        l.write(at + 3, &to.wrapping_sub(at + 7).to_le_bytes());
+        l.note_distance(at + 3, Depends::Distance32, to);
+    }
+    l.write(at + 14, &[wide, 0x89, 8, 0xc3]);
+    at
+}
 /// `movabs r11, context; jmp [rip]`
 pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
     let at = l.bump(STUBS, 24, 16);

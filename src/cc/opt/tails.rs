@@ -187,29 +187,65 @@ impl<'a> Slots<'a> {
             tells: Vec::new(),
             exposed: vec![0; f.blocks.len()],
         };
-        for v in all.filter(|&v| it.objects.as_ref().is_some_and(|it| it.escapes(v))) {
+        if it.objects.is_some() {
             it.tells.resize(f.insts.len(), 0);
-            it.tells[v as usize] = it.frames[f.slots[f.at(v).a as usize].scope as usize].own;
-        }
-        if !it.tells.is_empty() {
+            for v in all.filter(|&v| it.objects.as_ref().is_some_and(|it| it.escapes(v))) {
+                it.tells[v as usize] = it.frame_of(f, v);
+            }
             it.follow_addresses(f, c, world);
         }
         it
     }
+    fn root(&self, f: &Func, v: V) -> V {
+        self.objects.as_ref().map_or(v, |it| it.root(f, v))
+    }
+    fn frame_of(&self, f: &Func, root: V) -> u64 {
+        match f.at(root) {
+            d if d.op == SLOT => self.frames[f.slots[d.a as usize].scope as usize].own,
+            _ => 0,
+        }
+    }
     fn told_by(&self, f: &Func, values: impl Iterator<Item = V>) -> u64 {
-        let root = |v: V| self.objects.as_ref().map_or(v, |it| it.root(f, v));
         let tells = |v: V| self.tells.get(v as usize).unwrap_or(&0);
-        values.fold(0, |all, v| all | tells(v) | tells(root(v)))
+        values.fold(0, |all, v| all | tells(v) | tells(self.root(f, v)))
+    }
+    fn told_by_result(&self, f: &Func, v: V) -> u64 {
+        let d = f.at(v);
+        if !matches!(d.op, CMP | SUB) {
+            return self.told_by(f, f.operands(v));
+        }
+        let [a, b] = [d.a, d.b].map(|it| self.root(f, it));
+        match d.op {
+            _ if a == b && a != 0 => 0,
+            SUB => self.told_by(f, f.operands(v)),
+            // It may be about how far the stack has grown.
+            _ if d.x > C_NE => {
+                self.told_by(f, f.operands(v)) | self.frame_of(f, a) | self.frame_of(f, b)
+            }
+            _ => self.told_by(f, f.operands(v).filter(|&it| self.may_tell_depth(f, it))),
+        }
+    }
+    /// By being equal to something.
+    fn may_tell_depth(&self, f: &Func, v: V) -> bool {
+        let (d, is_slot) = (f.at(v), |it: V| f.at(self.root(f, it)).op == SLOT);
+        match d.op {
+            PHI | SELECT => !f.operands(v).any(is_slot),
+            AND => !f.constant(d.b).is_some_and(|it| (0..4096).contains(&it)),
+            TRUNC | ZEXT | SEXT => self.may_tell_depth(f, d.a),
+            _ => !is_slot(v),
+        }
     }
     fn follow_addresses(&mut self, f: &Func, c: &Cfg, world: &World<'_>) {
-        let passes_on = |&v: &V| f.uses[v] != 0 && f.at(v).floats() && f.at(v).op != CMP;
         let mut has_changed = true;
         while core::mem::take(&mut has_changed) {
-            for v in (1..f.insts.n()).filter(passes_on) {
-                let more = self.told_by(f, f.operands(v)) & !self.tells[v as usize];
+            for v in (1..f.insts.n()).filter(|&v| f.uses[v] != 0 && f.at(v).floats()) {
+                let more = self.told_by_result(f, v) & !self.tells[v as usize];
                 self.tells[v as usize] |= more;
                 has_changed |= more != 0;
             }
+        }
+        if self.tells.iter().all(|&it| it == 0) {
+            return;
         }
         for &b in &c.order {
             for &v in f.block(b).phis.iter().chain(&f.block(b).insts) {

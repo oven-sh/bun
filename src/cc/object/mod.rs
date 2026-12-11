@@ -516,7 +516,7 @@ impl Link {
     }
 
     pub(crate) fn define_ahead_of_host(&mut self, g: u32) {
-        if self.defines(g) || self.syms[g].is_number {
+        if self.defines(g) || self.syms[g].is_number || self.syms[g].fl & G_IMPORT != 0 {
             return;
         }
         if let Some(&[_, to]) = self.objects.defaults.iter().find(|it| it[0] == g) {
@@ -914,7 +914,7 @@ impl Link {
         object: &Object<'_>,
         mut first: Option<u32>,
     ) -> Result<(), Unreadable> {
-        let known_groups = self.objects.groups.len();
+        let (known_groups, is_statement) = (self.objects.groups.len(), first.is_some());
         let first_start = self.objects.starts_of_code.len();
         let mut places = Vec::with_capacity(object.sections.len());
         for section in &object.sections {
@@ -948,7 +948,11 @@ impl Link {
 
         let mut resolved = Vec::with_capacity(object.symbols.len());
         for it in &object.symbols {
-            resolved.push(self.resolve(object, &places, &resolved, it)?);
+            let what = self.resolve(object, &places, &resolved, it)?;
+            if let Resolved::At(g @ 1.., _) = what {
+                self.syms[g].is_named_by_object |= !is_statement;
+            }
+            resolved.push(what);
         }
         for &(symbol, g) in object.known_as {
             let is_code = matches!(object.symbols[symbol].place, Place::In { section, .. }
@@ -1085,13 +1089,15 @@ impl Link {
                     Arch::X64 => x64::write_jump_with_argument(self, frames, slot),
                     Arch::Arm64 => arm64::write_jump_with_argument(self, frames, slot),
                 };
-                let g = self.local(b"", true);
-                self.define_at(g, at, true);
-                let turn = Turn::new([When::AtStart, When::AtEnd][i], 0);
-                let (position, of) = (0, g);
-                self.calls[i].push(Call { turn, position, of });
+                self.call_outermost([When::AtStart, When::AtEnd][i], at);
             }
         }
+    }
+
+    pub(crate) fn call_outermost(&mut self, when: When, code: u32) {
+        let (turn, position, of) = (Turn::new(when, 0), 0, self.local(b"", true));
+        self.define_at(of, code, true);
+        self.calls[when as usize].push(Call { turn, position, of });
     }
 
     /// Once all has been relocated.

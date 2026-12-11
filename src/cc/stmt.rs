@@ -37,6 +37,14 @@ pub(crate) struct FnState {
     /// Of a template: as a callee has left it.
     pub(crate) hands_on_narrow_result: bool,
     pub(crate) wants_constant: bool,
+    /// See `DECLARES`.
+    pub(crate) has_unset_variables: bool,
+    pub(crate) has_asm: bool,
+    pub(crate) has_fence: bool,
+    /// Which only the baseline inlines.
+    pub(crate) calls_asm: bool,
+    pub(crate) has_lasting_scopes: bool,
+    pub(crate) scopes_ahead_of_switch: u32,
     pub(crate) last_call: LastCall,
     pub(crate) flags: u32,
     /// Of the processor.
@@ -124,6 +132,8 @@ pub(crate) struct Label {
     depth: u32, // of `unwind` where it is defined
     /// The `newest_array` there. Until then, the number of variables at the first jump to it.
     array: u32,
+    /// The one there. Until then, the number of scopes at the first jump to it.
+    scope: u32,
 }
 /// What leaving a block has to do: restore the stack pointer or call a function.
 #[derive(Copy, Clone, Default)]
@@ -394,6 +404,29 @@ impl Tu {
         self.f.scope = s.parent;
         self.stmt(S_SCOPE, 0, s.parent, 0);
     }
+    /// To `to` and the scopes around it, from `first` on.
+    fn note_way_in(&mut self, mut to: u32, first: u32) {
+        while to >= first {
+            self.ir.scopes[to].lasts |= AS_FUNCTION;
+            self.f.has_lasting_scopes = true;
+            to = self.ir.scopes[to].parent;
+        }
+    }
+    #[cold]
+    fn move_variables_that_last(&mut self, outermost: u32) {
+        let mut room = MOST_BYTES_KEPT_BY_FUNCTION;
+        for it in self.ir.vars.all_mut() {
+            loop {
+                let Scope { lasts, parent, .. } = self.ir.scopes[it.scope];
+                it.scope = match lasts {
+                    AS_FUNCTION.. if it.takes_from(&mut room) => outermost,
+                    _ if lasts & AS_PARENT != 0 => parent,
+                    _ => break,
+                };
+            }
+        }
+        (self.ir.scopes.all_mut().iter_mut()).for_each(|it| it.lasts = 0);
+    }
     /// The temporaries of a full expression have a scope of their own.
     #[inline(always)]
     pub(crate) fn expr_scope(&mut self) {
@@ -473,6 +506,7 @@ impl Tu {
             label,
             depth: u32::MAX,
             array: u32::MAX,
+            scope: u32::MAX,
         }))
     }
     pub(crate) fn user_label(&mut self, id: u32) -> Res<u32> {
@@ -657,9 +691,13 @@ impl Tu {
             } else if k == LB
                 || (self.starts_type(self.tok) && !(k == IDENT && self.peek()?.k() == COLON))
             {
-                if !scoped && nlabels == self.f.nlabels {
+                if !scoped {
                     self.open_scope(false);
                     scoped = true;
+                    if nlabels != self.f.nlabels {
+                        self.ir.scopes[self.f.scope].lasts = AS_PARENT;
+                        self.f.has_lasting_scopes = true;
+                    }
                 }
                 if k == LB && value {
                     let at = self.attributes_of_statement()?;
@@ -687,6 +725,7 @@ impl Tu {
                         label,
                         depth: u32::MAX,
                         array: u32::MAX,
+                        scope: u32::MAX,
                     });
                     self.local_labels.push(self.labels.n() - 1);
                     self.next()?;
@@ -969,7 +1008,8 @@ impl Tu {
             self.f.default,
             self.f.switch_ty,
         ) = (end, self.unwind.n(), 0, e.ty);
-        self.f.switch_depth = self.unwind.n();
+        (self.f.switch_depth, self.f.scopes_ahead_of_switch) =
+            (self.unwind.n(), self.ir.scopes.n());
         self.f.weight = (f.weight / 2).max(1);
         self.in_scope(Self::statement)?;
         let default = if self.f.default != 0 {
@@ -984,7 +1024,8 @@ impl Tu {
             self.f.switch_ty,
             self.f.weight,
         ) = (f.brk, f.brk_depth, f.default, f.switch_ty, f.weight);
-        self.f.switch_depth = f.switch_depth;
+        (self.f.switch_depth, self.f.scopes_ahead_of_switch) =
+            (f.switch_depth, f.scopes_ahead_of_switch);
         // The labels of the cases are out of reach for jumps from elsewhere.
         self.f.nlabels -= self.cases.n() - base + (default != end) as u32;
         let cases = self.cases.slice_mut(base, self.cases.n());
@@ -1438,6 +1479,17 @@ impl Tu {
         let may_go_back = l.depth != u32::MAX || self.f.goes_behind_body;
         self.ir.back[l.label] |= may_go_back as u8;
         self.f.flags |= may_go_back as u32 * FN_MAY_NOT_END;
+        let mut around = self.f.scope;
+        if l.depth == u32::MAX {
+            self.labels[e].scope = l.scope.min(self.ir.scopes.n());
+        } else {
+            let mut to = l.scope;
+            while around != to {
+                let inner = if around > to { &mut around } else { &mut to };
+                *inner = self.ir.scopes[*inner].parent;
+            }
+            self.note_way_in(l.scope, around + 1);
+        }
         if l.depth == u32::MAX {
             self.labels[e].array = l.array.min(self.ir.vars.n());
         } else if l.array != 0 {
@@ -1471,6 +1523,8 @@ impl Tu {
             return self.err(JUMPS_TO_ARRAY);
         }
         (self.labels[e].depth, self.labels[e].array) = (self.unwind.n(), array);
+        let first = core::mem::replace(&mut self.labels[e].scope, self.f.scope);
+        self.note_way_in(self.f.scope, first);
         if self.unwind.n() != self.f.unwind_base {
             self.labels_behind_cleanups.push(e);
         }
@@ -1624,6 +1678,7 @@ impl Tu {
                     }
                     self.f.nlabels += 1;
                 }
+                self.note_way_in(self.f.scope, self.f.scopes_ahead_of_switch);
                 self.place(l);
                 self.labelled()?;
             }
@@ -1632,6 +1687,7 @@ impl Tu {
                 self.expect(COLON)?;
                 self.f.default = self.label();
                 self.f.nlabels += 1;
+                self.note_way_in(self.f.scope, self.f.scopes_ahead_of_switch);
                 self.place(self.f.default);
                 self.labelled()?;
             }
@@ -1939,6 +1995,7 @@ impl Tu {
         }
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
+        let to_spare = self.stmt(S_NOP, 0, 0, 0);
         self.body_block()?;
         let zero = if is_entry_point {
             self.iconst(I32, 0)
@@ -1968,6 +2025,23 @@ impl Tu {
         }
         if self.asm.changes() != changes_by_asm && !self.f.template {
             self.forget_unreachable_asm(changes_by_asm);
+        }
+        if self.f.flags & FN_LABELADDR != 0 {
+            for i in self.f.label_base..self.labels.n() {
+                let l = self.labels[i];
+                if self.ir.back[l.label] & HAS_ADDRESS != 0 && l.depth != u32::MAX {
+                    self.note_way_in(l.scope, scope0 + 1);
+                }
+            }
+        }
+        if self.f.has_fence && self.f.calls_asm {
+            self.f.flags |= FN_NO_TIER;
+        }
+        if self.f.has_lasting_scopes {
+            self.move_variables_that_last(scope0);
+        }
+        if self.f.has_unset_variables {
+            self.see_to_unset_variables(scope0, to_spare);
         }
         if self.g.options.places_shared_by != Variables::All {
             let named = self.named.slice(self.named_base, self.named.n());

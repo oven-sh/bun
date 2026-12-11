@@ -66,6 +66,8 @@ impl Ir {
                 ADD if target(d.a) == 0 => (target(d.b), 2),
                 ADD | SUB if target(d.b) == 0 => (target(d.a), 2),
                 COMMA => (target(d.b), 2),
+                // It may be about how far the stack has grown.
+                CMP if d.x > C_NE && target(d.a) != target(d.b) => (0, 0),
                 LOAD | ZERO | PREFETCH | COPY | CMP | OPAQUE => (0, 2),
                 STORE | RMW => (0, 1),
                 CALL if self.extra[d.b + 3] == ABI_MEM as u32 => {
@@ -93,42 +95,12 @@ impl Ir {
     }
     /// By statement: the frames that may have been exposed when it has been evaluated.
     fn exposed_behind(&self, ways: &[Way], f: &FnIr) -> Vec<u64> {
-        const MOST_ROUNDS: u32 = 8;
-        let (mut behind, mut at_label) = (vec![0; self.stmts.len()], vec![0; self.alias.len()]);
-        let mut at_all_labels = 0;
-        for _ in 0..MOST_ROUNDS {
-            let (mut now, mut has_changed) = (0, false);
-            for (s, behind) in self.stmts.all().iter().zip(&mut behind) {
-                match s.op {
-                    S_NOP | S_SCOPE => continue,
-                    S_LABEL => now |= at_label[s.a as usize] | at_all_labels,
-                    S_JMP => {}
-                    S_RET2 => now |= ways[s.a as usize].exposes | ways[s.b as usize].exposes,
-                    _ => now |= ways[s.a as usize].exposes,
-                }
-                *behind = now;
-                let mut pass_on = |to: &mut u64| {
-                    has_changed |= now & !*to != 0;
-                    *to |= now;
-                };
-                if matches!(s.op, S_JMP | S_BRT | S_BRF) {
-                    pass_on(&mut at_label[resolve(&self.alias, s.b) as usize]);
-                }
-                if matches!(s.op, S_SWITCH | S_IJMP) || f.flags & FN_ASM != 0 {
-                    pass_on(&mut at_all_labels);
-                }
-                let ends = |d: Node| d.op == TRAP || (d.op == CALL && d.x & CALL_NORETURN != 0);
-                if matches!(s.op, S_JMP | S_RET..=S_IJMP)
-                    || (s.op == S_EVAL && ends(self.nodes[self.last_of(s.a, true)]))
-                {
-                    now = 0;
-                }
-            }
-            if !has_changed {
-                return behind;
-            }
-        }
-        vec![u64::MAX; self.stmts.len()]
+        let behind = self.set_behind(0, f.flags & FN_ASM != 0, &mut |s, now| match s.op {
+            S_NOP | S_LABEL | S_JMP | S_SCOPE => now,
+            S_RET2 => now | ways[s.a as usize].exposes | ways[s.b as usize].exposes,
+            _ => now | ways[s.a as usize].exposes,
+        });
+        behind.unwrap_or_else(|| vec![u64::MAX; self.stmts.len()])
     }
     /// What is evaluated last.
     pub(crate) fn last_of(&self, mut n: u32, is_dropped: bool) -> u32 {

@@ -6634,3 +6634,497 @@ int main(void) { for (int i = 0; i < sizeof d / sizeof *d; i++) printf("%g ", d[
 float fmaf();
 static float f = fmaf(0.1, 10.0, -1.0);
 int main(void) { printf("%d\n", f == 0x1p-26f); }
+//// all: a volatile object that is held against a limit keeps its frame
+//// 1 1 1
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t down(uintptr_t least, uintptr_t most, size_t *depth) {
+  volatile unsigned char buffer[4096];
+  uintptr_t here = (uintptr_t)&buffer;
+  if (++*depth > 1000 || here < least || most < here) return here;
+  buffer[0] = 1, buffer[4095] = 0;
+  return down(least, most, depth);
+}
+static int direct(uintptr_t least, int depth) {
+  volatile unsigned char buffer[4096];
+  buffer[0] = 1;
+  if (depth > 1000 || (uintptr_t)buffer < least) return depth;
+  return direct(least, depth + 1);
+}
+static int scalar(uintptr_t least, int depth) {
+  volatile int one = 1;
+  if (depth > 1000 || (uintptr_t)&one < least) return depth;
+  return scalar(least, depth + 1);
+}
+int main(void) {
+  size_t depth = 0; uintptr_t here = (uintptr_t)&depth;
+  down(here - 100000, here + 100000, &depth);
+  printf("%d %d %d\n", depth < 30, direct(here - 100000, 0) < 30, scalar(here - 8000, 0) < 1000);
+}
+//// all: a volatile object whose block has ended is no obstacle to a jump
+//// 123
+#include <stdio.h>
+static int (*volatile next)(int);
+static inline void wipe(void) { volatile char room[8]; for (int i = 0; i < 8; i++) room[i] = 0; }
+static int a(int n) { { volatile char room[8]; room[n & 7] = 0; } return n ? next(n - 1) : 1; }
+static int b(int n) { wipe(); return n ? next(n - 1) : 2; }
+static int c(int n) { volatile int v = n; return v ? next(n - 1) : 3; }
+int main(void) { int (*all[])(int) = {a, b, c}; for (int i = 0; i < 3; i++) printf("%d", (next = all[i])(3000000)); puts(""); }
+//// all: a variable whose address is held against a limit keeps its frame
+//// 111111
+#include <stdint.h>
+#include <stdio.h>
+#define PROBE(name, has_grown) static int name(uintptr_t top, int depth) { char here[64]; if (depth == 1000 || (has_grown)) return depth; return name(top, depth + 1); }
+static inline int is_below(void *p, uintptr_t least) { return (uintptr_t)p < least; }
+PROBE(compared, (uintptr_t)here < top - 8000)
+PROBE(as_pointer, here < (char *)top - 8000)
+PROBE(from_top, top - (uintptr_t)here > 8000)
+PROBE(to_top, (intptr_t)((uintptr_t)here - top) < -8000)
+PROBE(in_pages, (uintptr_t)here >> 12 < (top >> 12) - 2)
+PROBE(inlined, is_below(here, top - 8000))
+int main(void) {
+  int (*all[])(uintptr_t, int) = {compared, as_pointer, from_top, to_top, in_pages, inlined};
+  for (int i = 0; i < 6; i++) printf("%d", all[i]((uintptr_t)all, 0) < 1000);
+  puts("");
+}
+//// all: blocks share their room in spite of a pointer with a long history
+//// 11 1
+#include <stdint.h>
+#include <stdio.h>
+static void fill_(char *to) { *to = 1; }
+static void (*volatile fill)(char *) = fill_;
+static uintptr_t lowest;
+static void note_(void) { char here; volatile uintptr_t at = (uintptr_t)&here; lowest = at; }
+static void (*volatile note)(void) = note_;
+#define STEP { char room[1000]; fill(room); if (room[0]) from = from->next; }
+#define STEPS STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP
+struct link { struct link *next; long total; };
+static long run(struct link *from, const long *numbers, int count) {
+  STEPS STEPS STEPS STEPS STEPS STEPS STEPS STEPS
+  for (int i = 0; i < count; i++) from->total += (int)numbers[i], from->total ^= i;
+  struct { long all[40]; } copy;
+  __builtin_memcpy(&copy, from + 1, sizeof copy);
+  long last = copy.all[count];
+  note();
+  return from->total + last;
+}
+int main(void) {
+  static struct { struct link ring; long behind[40]; } it = {{&it.ring}, {1, 2, 3, 4}};
+  long (*volatile call)(struct link *, const long *, int) = run;
+  long total = call(&it.ring, it.behind, 3);
+  printf("%ld %d\n", total, (uintptr_t)&call - lowest < 10000);
+}
+//// all: an interpreter that names registers for its variables
+//// -1 180213 42
+#include <stdio.h>
+#ifdef __x86_64__
+#define IN(x64, arm64) __asm__(x64)
+#else
+#define IN(x64, arm64) __asm__(arm64)
+#endif
+static long run(const unsigned char *code) {
+  static const void *const table[] = {&&add, &&twice, &&back, &&end};
+  register const unsigned char *pc IN("r14", "x19");
+  register long value IN("r15", "x20");
+  if (!code) return -1;
+  pc = code, value = 0;
+  goto *table[*pc++];
+add: { if (0) goto again; again:; long by = *pc++; value += by; goto *table[*pc++]; }
+twice: { value *= 2; goto again; }
+back: if (value < 100000) pc = code; goto *table[*pc++];
+end: return value;
+}
+static long product(long a, long b) {
+  register long low IN("rbx", "x21");
+#ifdef __x86_64__
+  __asm__("mov %1, %0\n imul %2, %0" : "=&r"(low) : "r"(a), "r"(b));
+#else
+  __asm__("mul %0, %1, %2" : "=r"(low) : "r"(a), "r"(b));
+#endif
+  return low;
+}
+int main(void) {
+  static const unsigned char code[] = {0, 3, 1, 5, 2, 3};
+  printf("%ld %ld %ld\n", run(0), run(code), product(6, 7));
+}
+//// linux: what a register holds when a variable is declared
+//// 77 77 77 77 77 77 77 77 77 77
+#include <stdio.h>
+#ifdef __x86_64__
+#define KEPT __asm__("r15")
+__asm__(".text\nwith_kept: push %r15\n mov $77, %r15\n mov $1, %esi\n xchg %rdi, %rsi\n call *%rsi\n pop %r15\n ret");
+#else
+#define KEPT __asm__("x28")
+__asm__(".text\nwith_kept: stp x28, x30, [sp, #-16]!\n mov x28, #77\n mov x1, x0\n mov x0, #1\n blr x1\n ldp x28, x30, [sp], #16\n ret");
+#endif
+long with_kept(long (*)(long)) __asm__("with_kept");
+static long (*volatile same)(long);
+static long id(long n) { return n; }
+#define BUSY long a = same(n), b = same(a), c = same(b), d = same(c), e = same(d), f = same(e), g = same(f)
+#define SUM (a + b + c + d + e + f + g - 7)
+static long plain(long n) { BUSY; register long r KEPT; return r + SUM; }
+static long on_one_way(long n) { BUSY; register long r KEPT; if (!n) r = 5; return r + SUM; }
+static long updated(long n) { BUSY; register long r KEPT; r += n; return r - 1 + SUM; }
+static long as_output(long n) { BUSY; register long r KEPT; __asm__ volatile("" : "=r"(r)); return r + SUM; }
+static long as_input(long n) { BUSY; long v; register long r KEPT; __asm__ volatile("" : "=r"(v) : "0"(r)); return v + SUM; }
+static long behind_label(long n) { BUSY; register long r KEPT; goto *(n ? &&use : &&set); set: r = 5; use: return r + SUM; }
+static long in_switch(long n) { BUSY; register long r KEPT; switch (n) { case 0: r = 5; case 1: return r + SUM; } return 0; }
+#define OUTPUT(name, text) static long name(long n) { BUSY; register long r KEPT; __asm__ volatile(text : "=r"(r)); return r + SUM; }
+OUTPUT(comment, "/* %0 */") OUTPUT(nothing, ";") OUTPUT(nop, "nop")
+int main(void) {
+  long (*all[])(long) = {comment, nothing, nop, plain, on_one_way, updated, as_output, as_input, behind_label, in_switch};
+  same = id;
+  for (int i = 0; i < 10; i++) printf("%ld ", with_kept(all[i]));
+  puts("");
+}
+//// all: what has been left in a block is found there again
+//// 25 25 42 25 25 25 25 25 25 8 8 8 8 8 8 25 25
+#include <stdio.h>
+static int (*volatile id)(int);
+static int same(int n) { return n; }
+static void (*volatile fill)(char *, int);
+static void fill_(char *p, int v) { *p = v; }
+#define BUSY { int u = id(7), v = id(8), w = id(9), x = id(10), y = id(11), z = id(12); id(u + v + w + x + y + z); }
+#define BUF { char o[32]; fill(o, 2); id(*o); }
+static int a1(void) { { start:; int a = id(20), b = id(5); goto refill; resume: return a + b; } refill: BUSY goto resume; }
+static int a2(void) { { int a = id(20), b = id(5); goto refill; resume: return a + b; } refill: BUSY goto resume; }
+static int a3(void) { void *t[] = {&&other, &&get}; { int acc = id(41); goto *t[id(0)]; get: return acc + 1; } other: BUSY goto *t[id(1)]; }
+static int a4(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { case 0:; int len = id(25); state = 1; break; case 1: sum += len; } BUSY } return sum; }
+static int a5(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { int len; case 0: len = id(25); state = 1; break; case 1: sum += len; } BUSY } return sum; }
+static int a6(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { case 0: { int len = id(25); state = 1; break; case 1: sum += len; } } BUSY } return sum; }
+static int a7(void) { int sum = 0; for (int i = 0; i < 2; i++) { { int len; if (!i) len = id(25); else sum += len; } BUSY } return sum; }
+static int a8(void) { int sum = 0; for (int i = 0; i < 2; i++) { int len; if (!i) len = id(25); else sum += len; BUSY } return sum; }
+static int a9(void) { for (int i = id(25); ; ) { goto out; in: return i; } out: BUSY goto in; }
+static int b1(void) { { start:; char b[32]; fill(b, 8); goto refill; resume: return *b; } refill: BUF goto resume; }
+static int b2(void) { { char b[32]; fill(b, 8); goto refill; resume: return *b; } refill: BUF goto resume; }
+static int b4(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { case 0:; char b[32]; fill(b, 8); state = 1; break; case 1: sum += *b; } BUF } return sum; }
+static int b5(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { char b[32]; case 0: fill(b, 8); state = 1; break; case 1: sum += *b; } BUF } return sum; }
+static int b6(void) { int state = 0, sum = 0; for (int i = 0; i < 2; i++) { switch (state) { case 0: { char b[32]; fill(b, 8); state = 1; break; case 1: sum += *b; } } BUF } return sum; }
+static int b7(void) { int sum = 0; for (int i = 0; i < 2; i++) { { char b[32]; if (!i) fill(b, 8); else sum += *b; } BUF } return sum; }
+static int c2(void) { { struct { int a, b; } s = {id(20), id(5)}; goto refill; resume: return s.a + s.b; } refill: BUSY goto resume; }
+static int c7(void) { int sum = 0; for (int i = 0; i < 2; i++) { { struct { int a, b; } s; if (!i) s.a = id(20), s.b = id(5); else sum += s.a + s.b; } BUSY } return sum; }
+int main(void) { id = same, fill = fill_; int (*volatile all[])(void) = {a1, a2, a3, a4, a5, a6, a7, a8, a9, b1, b2, b4, b5, b6, b7, c2, c7}; for (int i = 0; i < 17; i++) printf("%d ", all[i]()); puts(""); }
+//// all: variables without a value hold that of the last turn
+//// 31 3615 31 29 31 31 31 -58 64 116 145
+#include <stdio.h>
+static int (*volatile id)(int);
+static int same(int n) { return n; }
+#define BUSY { int u = id(7), v = id(8), w = id(9), x = id(10), y = id(11), z = id(12); id(u + v + w + x + y + z); }
+#define LAST(name, type) static int name(void) { int sum = 0; for (int i = 0; i < 30; i++) { { type last; if (i) sum += last; last = id(i & 1 ? -1 : 3); } BUSY } return sum; }
+LAST(of_char, signed char) LAST(of_byte, unsigned char) LAST(of_short, short) LAST(of_bool, _Bool) LAST(of_long, long) LAST(of_double, double) LAST(of_volatile, volatile short)
+static int by_goto(void) { int sum = 0, i = 0; again:; signed char last; if (i) sum += last; last = id(-2); BUSY if (++i < 30) goto again; return sum; }
+static inline int inlined(int n) { int sum = 0; while (n--) { { short last; if (sum) sum += last; else sum = 1; last = id(2); } BUSY } return sum; }
+static int caller(void) { return inlined(30) + inlined(3); }
+static int in_expression(void) { int sum = 0; for (int i = 0; i < 30; i++) { sum += ({ int last, r = i ? last : 0; last = id(4); r; }); BUSY } return sum; }
+static int array(void) { int sum = 0; for (int i = 0; i < 30; i++) { { int last[2]; if (i) sum += last[1]; last[1] = id(5); } BUSY } return sum; }
+int main(void) {
+  int (*volatile all[])(void) = {of_char, of_byte, of_short, of_bool, of_long, of_double, of_volatile, by_goto, caller, in_expression, array};
+  id = same;
+  for (int i = 0; i < 11; i++) printf("%d ", all[i]());
+  puts("");
+}
+//// all: a probe of the stack that is mixed with something else
+//// 111111
+#include <stdint.h>
+#include <stdio.h>
+static volatile int other;
+static int (*volatile next)(uintptr_t, int);
+#define PROBE(name, how) static int name(uintptr_t top, int depth) { char here[64]; int low = (uintptr_t)here < top - 8000, o = other; if (depth == 1000 || (how)) return depth; return next(top, depth + 1); }
+PROBE(or, low | o) PROBE(plus, low + o) PROBE(xor, low ^ o) PROBE(differs, low != o) PROBE(chosen, (low ? 5 : o) == 5) PROBE(negated, !(!low & !o))
+int main(void) {
+  int (*all[])(uintptr_t, int) = {or, plus, xor, differs, chosen, negated};
+  for (int i = 0; i < 6; i++) printf("%d", (next = all[i])((uintptr_t)all, 0) < 1000);
+  puts("");
+}
+//// linux x64: what follows a fence may count on the frame
+//// skipped
+#include <stdio.h>
+__attribute__((noinline)) static void skip(void) { __asm__ volatile("lock; addl $0,(%%rsp)" : : : "memory"); __asm__ volatile("addq $2, 8(%%rsp)" : : : "memory"); }
+int main(void) { for (int i = 0; i < 30; i++) __asm__ volatile("call *%0\n ud2" : : "r"(skip) : "memory", "cc", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"); puts("skipped"); }
+//// windows x64: a register that is only read in a handler
+//// 77 77
+#include <stdio.h>
+__asm__(".text\nwith_kept: push %r15\n sub $32, %rsp\n mov $77, %r15\n call *%rcx\n add $32, %rsp\n pop %r15\n ret");
+long long with_kept(long long (*)(void)) __asm__("with_kept");
+static volatile int *volatile nowhere;
+static long long kept;
+static long long in_except(void) { register long long r __asm__("r15"); __try { *nowhere = 1; } __except (1) { return r; } return 0; }
+static long long in_finally(void) { register long long r __asm__("r15"); __try { __try { *nowhere = 1; } __finally { kept = r; } } __except (1) {} return kept; }
+int main(void) { printf("%lld %lld\n", with_kept(in_except), with_kept(in_finally)); }
+//// linux: what a register holds in spite of assignments that are not carried out
+//// 77 77 77 77 77 77 77 77 77 77 77 77 77 77
+#include <stdio.h>
+#ifdef __x86_64__
+#define KEPT __asm__("r15")
+__asm__(".text\nwith_kept: push %r15\n mov $77, %r15\n mov $1, %esi\n xchg %rdi, %rsi\n call *%rsi\n pop %r15\n ret");
+#else
+#define KEPT __asm__("x28")
+__asm__(".text\nwith_kept: stp x28, x30, [sp, #-16]!\n mov x28, #77\n mov x1, x0\n mov x0, #1\n blr x1\n ldp x28, x30, [sp], #16\n ret");
+#endif
+long with_kept(long (*)(long)) __asm__("with_kept");
+static long (*volatile same)(long);
+static long id(long n) { return n; }
+#define BUSY long a = same(n), b = same(a), c = same(b), d = same(c), e = same(d), f = same(e), g = same(f)
+#define SUM (a + b + c + d + e + f + g - 7)
+#define DROPPED(name, ...) static long name(long n) { register long r KEPT; __VA_ARGS__; return r; }
+DROPPED(never, if (0) r = 5) DROPPED(size, (void)sizeof(r = 5)) DROPPED(both, 0 && (r = 5)) DROPPED(generic, n = _Generic(r = 5, long: 0))
+DROPPED(chosen, __builtin_choose_expr(0, r = 5, 0)) DROPPED(type, __typeof__(r = 5) x) DROPPED(arm, !n ? (void)(r = 5) : (void)same(n))
+static long other_arm(long n) { register long r KEPT; long x = !n ? (r = 5) : same(r); return x; }
+static char narrow_arm(long n) { register long r KEPT; return !n ? (r = 5) : r; }
+static long narrow(long n) { return narrow_arm(n); }
+static long named(long n) { BUSY; register long r KEPT; __asm__ volatile("" : [r] "=&r"(r) : "r"(n)); return r + SUM; }
+static long back_in(long n) { { register long r KEPT; goto out; in: return r; } out: goto in; }
+static long next_turn(long n) { int state = 0; for (;;) switch (state) { case 0:; register long r KEPT; state = 1; break; case 1: return r; } }
+static long past_by_case(long n) { BUSY; switch (n) { register long r KEPT; case 0: r = 5; break; case 1: __asm__ volatile("" : "=r"(r)); return r + SUM; } return 0; }
+static long past_by_goto(long n) { BUSY; goto in; { register long r KEPT; r = 5; return r; in: __asm__ volatile("" : "=r"(r)); return r + SUM; } }
+int main(void) {
+  long (*all[])(long) = {never, size, both, generic, chosen, type, arm, other_arm, narrow, named, back_in, next_turn, past_by_case, past_by_goto};
+  same = id;
+  for (int i = 0; i < 14; i++) printf("%ld ", with_kept(all[i]));
+  puts("");
+}
+//// all: blocks share their room however many variables have no value
+//// 1 1 11 1
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static void bottom(void) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; }
+static void fill_(char *p) { *p = 1; }
+static void (*volatile end)(void) = bottom, (*volatile fill)(char *) = fill_;
+#define OP(n) case n: { char room[1000]; fill(room); r += room[0]; break; }
+#define OPS OP(1) OP(2) OP(3) OP(4) OP(5) OP(6) OP(7) OP(8) OP(9) OP(10) default: end();
+#define V(p) p##0, p##1, p##2, p##3, p##4, p##5, p##6, p##7
+#define S(p) (p##0 = p##1 = p##2 = p##3 = p##4 = p##5 = p##6 = p##7 = 0)
+static int many(int n) {
+  int r = 0;
+  for (int i = 0; i < 2; i++) { int V(a), V(b), V(c), V(d), V(e), V(f), V(g), V(h), V(j); r += S(a) + S(b) + S(c) + S(d) + S(e) + S(f) + S(g) + S(h) + S(j); switch (n + i) { OPS } }
+  return r;
+}
+#define BACK(from, to) from: r++; goto to;
+static int far_back(int n) {
+  int r = 0; goto start;
+  e0: for (int i = 0; i < 2; i++) switch (n + i) { OPS } return r;
+  { long u; e1: if (r > 100) r += u; goto e0; BACK(e2, e1) BACK(e3, e2) BACK(e4, e3) BACK(e5, e4) BACK(e6, e5) BACK(e7, e6) BACK(e8, e7) BACK(e9, e8) BACK(e10, e9) BACK(e11, e10)
+    start:; long w; if (n > 1000) w = 1, u = w; goto e11; }
+}
+int main(void) { int (*volatile f[])(int) = {many, far_back}; for (int i = 0; i < 2; i++) { int r = f[i](0); printf("%d %d ", r, (uintptr_t)&r - last < 4000); } puts(""); }
+//// all: a narrow variable without a value stays in range when it is inlined
+//// 1
+#include <stdio.h>
+static long long id(long long n) { return n; }
+static long long (*volatile same)(long long) = id;
+static inline __attribute__((always_inline)) long long in_range(int n) { long long r; __asm__ volatile("nop"); do { unsigned char c; if (n) c = same(n); r = same(c); } while (0); return r; }
+static long long run(int n) { { long long a = same(0x123456789), b = same(a), c = same(b), d = same(c), e = same(d); same(a + b + c + d + e); } return in_range(n); }
+int main(void) { long long a = same(0x123456789), b = same(a), c = same(b), d = same(c), e = same(d); printf("%d\n", run(0) < 256); return a + b + c + d + e == 0; }
+//// all: objects without a value hold that of the last turn
+//// 30 30 30 30 30 30 30 30 30 30
+#include <stdio.h>
+static int same(int n) { return n; }
+static void fill_(char *p) { for (int i = 0; i < 32; i++) p[i] = 9; }
+static int (*volatile id)(int) = same;
+static void (*volatile fill)(char *) = fill_;
+#define BUSY { int u = id(7), v = id(8), w = id(9), x = id(10), y = id(11), z = id(12); id(u + v + w + x + y + z); } { char o[32]; fill(o); id(*o); }
+#define TURNS(name, ...) static int name(void) { int sum = 0; for (int i = 0; i < 30; i++) { { __VA_ARGS__; } BUSY } return sum; }
+struct big { long long a, b, c, d; };
+static int take(struct big it) { return it.c; }
+static int (*volatile taker)(struct big) = take;
+TURNS(wide, __int128 last; sum += i ? last : 1; last = id(1))
+TURNS(complex, _Complex double last; sum += i ? __real__ last : 1; last = id(1))
+TURNS(counted, struct { int n, m; } s; if (!i) s.n = id(0); s.n++; sum = s.n)
+TURNS(element, int s[2]; if (!i) s[1] = id(0); s[1] += 1; sum = s[1])
+TURNS(other_member, struct { int now, former; } s; s.now = id(1); sum += i ? s.former : 1; s.former = s.now)
+TURNS(passed, struct big last; sum += i ? taker(last) : 1; last.c = id(1))
+TURNS(dropped, int last; if (0) last = 1; sum += i ? last : 1; last = id(1))
+TURNS(choice, int last; sum += !i ? (last = id(1)) : last)
+static int in_test(void) { int sum = 0, i = 0; while (({ int last; if (i) sum += last; else sum = 1; last = id(1); ++i < 30; })) { BUSY } return sum; }
+static int in_step(void) { int sum = 0; for (int i = 0; i < 30; ({ int last; if (i) sum += last; else sum = 1; last = id(1); i++; })) { BUSY } return sum; }
+int main(void) {
+  int (*volatile all[])(void) = {wide, complex, counted, element, other_member, passed, dropped, choice, in_test, in_step};
+  for (int i = 0; i < 10; i++) printf("%d ", all[i]());
+  puts("");
+}
+//// all: a probe of the stack by way of a difference
+//// 11111
+#include <stdint.h>
+#include <stdio.h>
+#define PROBE(name, has_grown) static int name(uintptr_t top, int depth) { char here[64]; if (depth == 1000 || (has_grown)) return depth; return name(top, depth + 1); }
+static __attribute__((noinline)) intptr_t distance(void *p, uintptr_t top) { return top - (uintptr_t)p; }
+PROBE(called, distance(here, top) > 8000)
+PROBE(equal, (uintptr_t)here >> 13 != top >> 13 && (uintptr_t)here >> 13 != (top >> 13) - 1)
+PROBE(masked, ((top - (uintptr_t)here) & ~(uintptr_t)8191) != 0)
+PROBE(sign, (intptr_t)((uintptr_t)here - (top - 8000)) >> 63)
+PROBE(narrow, (int)(top - (uintptr_t)here) > 8000)
+int main(void) {
+  int (*all[])(uintptr_t, int) = {called, equal, masked, sign, narrow};
+  for (int i = 0; i < 5; i++) printf("%d", all[i]((uintptr_t)all, 0) < 1000);
+  puts("");
+}
+//// all: large objects share their room in spite of jumps past them
+//// 1 1 1 1
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static void fill_(char *p) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; *p = 1; }
+static void (*volatile fill)(char *) = fill_;
+#define SKIP(k) if (n == k) { if (n < 0) goto skip##k; char room[1000]; fill(room); r += room[0]; skip##k:; }
+#define CASES(k) if (n == k) { int which = n & 8; switch (which) { case 0:; char room[1000]; fill(room); r += room[0]; break; default: r--; } }
+#define ALL(f) f(0) f(1) f(2) f(3) f(4) f(5) f(6) f(7)
+static int by_goto(int n) { int r = 0; ALL(SKIP) return r; }
+static int by_case(int n) { int r = 0; ALL(CASES) return r; }
+int main(void) { int (*volatile f[])(int) = {by_goto, by_case}; for (int i = 0; i < 2; i++) { int r = f[i](3); printf("%d %d ", r, (uintptr_t)&r - last < 4000); } puts(""); }
+//// all: a narrow variable without a value stays in range beside setjmp
+//// 1
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+static long long id(long long n) { return n; }
+static long long (*volatile same)(long long) = id;
+static jmp_buf b;
+static __attribute__((noinline)) void dirty(void) { volatile char r[512]; memset((void *)r, 0x5a, 512); }
+static __attribute__((noinline)) long long run(int n) { long long r = 0; do { unsigned char c; if (setjmp(b)) return -1; if (n) c = same(n); r = same(c); } while (0); return r; }
+int main(void) { int ok = 1; for (int i = 0; i < 40; i++) { dirty(); ok &= (unsigned long long)run(0) < 256; } printf("%d\n", ok); }
+//// all: a probe of the stack whose result is wide
+//// 111111
+#include <stdint.h>
+#include <stdio.h>
+static volatile long long other;
+static int (*volatile next)(uintptr_t, int);
+#define PROBE(name, how) static int name(uintptr_t top, int depth) { char here[64]; long long low = (uintptr_t)here < top - 8000, o = other; if (depth == 1000 || (how)) return depth; return next(top, depth + 1); }
+PROBE(plus, low + o) PROBE(differs, low != o) PROBE(negated, !(!low & !o))
+PROBE(chosen, (low ? 5LL : 9LL) + o == 5) PROBE(minus, (low ? 5LL : 9LL) - (o ? 1LL : 2LL) == 3) PROBE(sum, o + low == 1)
+int main(void) {
+  int (*all[])(uintptr_t, int) = {plus, differs, negated, chosen, minus, sum};
+  for (int i = 0; i < 6; i++) printf("%d", (next = all[i])((uintptr_t)all, 0) < 1000);
+  puts("");
+}
+//// all: a large object keeps its place when a jump leads ahead of it
+//// 7
+#include <stdio.h>
+#include <string.h>
+static void *(*volatile fill)(void *, int, size_t) = memset;
+static int run(int n) {
+  char *p = 0;
+  { again: if (p) { char other[200]; fill(other, 9, 200); return *p; }
+    if (n < 0) goto set;
+    char room[200];
+    set: p = fill(room, 7, 200); goto again; }
+}
+int main(void) { printf("%d\n", run(1)); }
+//// all: small objects that keep their places do not add up
+//// 1 1 1
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static int same(int n) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; return n; }
+static int (*volatile id)(int) = same;
+#define R8(f, p) f(p##0) f(p##1) f(p##2) f(p##3) f(p##4) f(p##5) f(p##6) f(p##7)
+#define R64(f) R8(f, 1) R8(f, 2) R8(f, 3) R8(f, 4) R8(f, 5) R8(f, 6) R8(f, 7) R8(f, 10)
+#define FILL(k) case k: { long long t[8]; for (int j = 0; j < n; j++) t[j & 7] = id(j); r += t[1]; break; }
+#define SKIP(k) if (n == k) { if (n < 0) goto skip##k; long long t[8]; t[n & 7] = id(1); r += t[n & 7]; skip##k:; }
+#define AHEAD(k) if (n == k) switch (n & 8) { long long t[8]; case 0: t[n & 7] = id(1); r += t[n & 7]; }
+static int filled(int n) { int r = 0; for (int i = 0; i < 1; i++) switch (n) { R64(FILL) } return r; }
+static int skipped(int n) { int r = 0; R64(SKIP) return r; }
+static int ahead(int n) { int r = 0; R64(AHEAD) return r; }
+int main(void) { int (*volatile f[])(int) = {filled, skipped, ahead}; for (int i = 0; i < 3; i++) { int r = f[i](21); printf("%d ", r && (uintptr_t)&r - last < 2000); } puts(""); }
+//// all: a narrow variable in the operand of __builtin_constant_p counts alike in all tiers
+//// 40000
+#include <stdio.h>
+#include <string.h>
+static void *(*volatile fill)(void *, int, size_t) = memset;
+int main(void) {
+  long long sum = 0;
+  for (int i = 0; i < 2; i++) {
+    enum { E = __builtin_constant_p(({ char c; 4; })) };
+    char room[E ? 200 : 8], other[8];
+    fill(other, 1, 8);
+    for (int j = 0; j < 20000; j++) fill(room, 2, sizeof room), sum += other[j & 7];
+  }
+  printf("%lld\n", sum);
+}
+//// all: what is left in an object whose address has been taken
+//// 1
+#include <stdio.h>
+#include <string.h>
+struct big { char x[100]; };
+static struct big make_(void) { struct big r; memset(&r, 'X', 100); return r; }
+static void get_(char *p, int i) { if (!i) *p = 5; }
+static struct big (*volatile make)(void) = make_;
+static void (*volatile get)(char *, int) = get_;
+static int behind(int n) { const char *p; switch (n) { case 0: p = "zero"; break; default:; char room[32]; p = strcpy(room, "#"); } return make().x[1] ? *p : 0; }
+static int lent(int n) { int sum = 0; for (int i = 0; i < n; i++) { char c; get(&c, i); sum += c; } return sum; }
+int main(void) { int first = lent(10), same = 1; for (int i = 0; i < 40; i++) same &= behind(1) == '#' && lent(10) == first; printf("%d\n", same); }
+//// all: a register hands a value on from one statement of assembly to another
+//// 77 77
+#include <stdio.h>
+#ifdef __x86_64__
+#define KEPT __asm__("r15")
+#else
+#define KEPT __asm__("x28")
+#endif
+static long long same(long long n) { return n; }
+static long long (*volatile id)(long long) = same;
+#define BUSY long long a = id(1), b = id(a), c = id(b), d = id(c), e = id(d), f = id(e), g = id(f), h = id(g), i = id(h), j = id(i), k = id(j)
+#define SUM (a + b + c + d + e + f + g + h + i + j + k - 11)
+static long long input(long long n) { register long long r KEPT; r = id(n); __asm__ volatile("" : : "r"(r)); BUSY; __asm__ volatile("" : "=r"(r)); return r + SUM; }
+static long long both(long long n) { register long long r KEPT; r = id(n); __asm__ volatile("" : "+r"(r)); BUSY; __asm__ volatile("" : "=r"(r)); return r + SUM; }
+int main(void) { long long (*volatile all[])(long long) = {input, both}; for (int i = 0; i < 2; i++) { for (int j = 0; j < 30; j++) all[i](77); printf("%lld ", all[i](77)); } puts(""); }
+//// all: a volatile object with a value, or lent on another path, is no obstacle to a jump
+//// 111
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static int bottom(void) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; return 0; }
+static void use_(volatile void *p) {}
+static int (*volatile end)(void) = bottom, (*volatile next)(int);
+static void (*volatile use)(volatile void *) = use_;
+static int zeroed(int n) { volatile char it[16] = {0}; it[n & 15] = 1; return n ? next(n - 1) : end(); }
+static int other_path(int n) { volatile int it; if (n) return next(n - 1); use(&it); return end(); }
+static int behind(int n) { int m = n - 1; if (n) return next(m); volatile char it[8]; use(it); return end(); }
+int main(void) {
+  int (*all[])(int) = {zeroed, other_path, behind};
+  for (int i = 0; i < 3; i++) (next = all[i])(300), printf("%d", (uintptr_t)all - last < 3000);
+  puts("");
+}
+//// linux x64: assembly finds the registers with which a function has been entered
+//// 5 6 24
+#include <stdio.h>
+long saved_registers[2];
+static volatile int yes = 1;
+__attribute__((noinline)) static int f(long a, long b, long c, long d, long e, long g) {
+  __asm__ volatile("mov %r8, saved_registers(%rip); mov %r9, saved_registers+8(%rip)");
+  int s = 0;
+  do { char x, y, z; if (yes) x = y = z = 2; if (yes) s += x * x * x + y * y * y + z * z * z; } while (0);
+  return s;
+}
+int main(void) { int (*volatile call)(long, long, long, long, long, long) = f; int s = call(1, 2, 3, 4, 5, 6); printf("%ld %ld %d\n", saved_registers[0], saved_registers[1], s); }
+//// linux x64: helpers hand a value on in a register
+//// 77 77 77
+#include <stdio.h>
+#define IN_R14 __asm__("r14")
+static inline __attribute__((always_inline)) void put(long v) { register long r __asm__("r15"); r = v; __asm__ volatile("" : : "r"(r)); }
+static inline __attribute__((always_inline)) long get(void) { register long r __asm__("r15"); __asm__ volatile("" : "=r"(r)); return r; }
+static long by_macro(long n) { register long x IN_R14; x = n; put(x); return get(); }
+static inline long is_inline(long n) { register long x __asm__("r14"); x = n; put(x); return get(); }
+static long fenced(long n) { put(n); __asm__ volatile("lock; addl $0,-4(%%rsp)" : : : "memory", "cc"); return get(); }
+int main(void) { long (*volatile all[])(long) = {by_macro, is_inline, fenced}; for (int i = 0; i < 3; i++) { for (int j = 0; j < 30; j++) all[i](77); printf("%ld ", all[i](77)); } puts(""); }
+//// linux x64: an operand is constant beside variables without a value
+//// 11
+#include <stdio.h>
+static volatile int yes = 1;
+static inline __attribute__((always_inline)) int f(int k) {
+  int r = 0, o;
+  do { unsigned char a, b; if (yes) a = 1, b = 2; if (yes) r += a + b; a = k; __asm__("movl %1, %0" : "=r"(o) : "i"(a)); } while (0);
+  return r + o;
+}
+static int with_goto(void) { __asm__ goto("jmp %l0" : : : : l); l: return f(8); }
+int main(void) { printf("%d\n", with_goto()); }
+//// all: objects with a large alignment share their room in spite of jumps past them
+//// 1
+#include <stdint.h>
+#include <stdio.h>
+static uintptr_t last;
+static void fill_(char *p) { char here; volatile uintptr_t at = (uintptr_t)&here; last = at; *p = 1; }
+static void (*volatile fill)(char *) = fill_;
+#define SKIP(k) if (n == k) { if (n < 0) goto skip##k; _Alignas(1024) char room[8]; fill(room); r += room[0]; skip##k:; }
+static int run(int n) { int r = 0; SKIP(0) SKIP(1) SKIP(2) SKIP(3) SKIP(4) SKIP(5) SKIP(6) SKIP(7) return r; }
+int main(void) { int (*volatile f)(int) = run; int r = f(3); printf("%d\n", r && (uintptr_t)&r - last < 4000); }

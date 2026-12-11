@@ -118,6 +118,15 @@ pub(crate) struct Stmt {
     pub(crate) b: u32,
     pub(crate) c: u32,
 }
+/// Of an `S_NOP`, until the function has been read. The variable `a` has been declared without a value.
+pub(crate) const DECLARES: u8 = 250;
+/// The statement ahead sets it to zero.
+pub(crate) const DECLARES_NARROW: u8 = 251;
+/// The last statement of the scope ahead gives it what a register holds.
+pub(crate) const DECLARES_IN_REGISTER: u8 = 252;
+/// Of a variable that keeps what it holds when its block is left.
+pub(crate) const MOST_BYTES_KEPT: u32 = 64;
+pub(crate) const MOST_BYTES_KEPT_BY_FUNCTION: u32 = 256;
 /// Of an evaluation. It puts an element of an initializer in its place.
 pub(crate) const INITIALIZES: u8 = 1;
 /// Of a label. What follows is called like a function, and uses the frame of the one in which it lies. In `extra` at `c`: a `Handler`.
@@ -181,12 +190,27 @@ pub(crate) enum Begins {
     /// The program demands that it takes the place of its caller.
     Successor,
 }
+impl Var {
+    /// False if it is too large to get a place of its own.
+    pub(crate) fn takes_from(&self, room: &mut u32) -> bool {
+        let bytes = self.size.max(8);
+        let fits = bytes <= MOST_BYTES_KEPT.min(*room) && self.align <= 16;
+        *room -= fits as u32 * bytes;
+        fits
+    }
+}
+// For how long the variables of a scope keep their places, if not just to its end.
+/// A jump within the block may lead ahead of it.
+pub(crate) const AS_PARENT: u8 = 1;
+/// A jump leads in from outside. Programs count on finding what they have left.
+pub(crate) const AS_FUNCTION: u8 = 2;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub(crate) struct Scope {
     pub(crate) parent: u32,
-    pub(crate) calls: u16,
+    pub(crate) calls: u8,
     pub(crate) begins: Begins,
+    pub(crate) lasts: u8,
     pub(crate) own: u64,
     pub(crate) down: u64,
     pub(crate) bytes: [u32; 2],
@@ -195,8 +219,9 @@ impl Scope {
     pub(crate) fn new(parent: u32, calls: bool) -> Scope {
         Scope {
             parent,
-            calls: calls as u16,
+            calls: calls as u8,
             begins: Begins::Block,
+            lasts: 0,
             own: 0,
             down: 0,
             bytes: [0; 2],
@@ -391,6 +416,66 @@ impl Ir {
             }
         }
         used
+    }
+    /// By statement: the bits that may be set when it has been evaluated. None if that takes too long.
+    pub(crate) fn set_behind(
+        &self,
+        at_first: u64,
+        jumps_anywhere: bool,
+        evaluate: &mut dyn FnMut(&Stmt, u64) -> u64,
+    ) -> Option<Vec<u64>> {
+        const MOST_ROUNDS: u32 = 8;
+        let (mut behind, mut at_label) = (vec![0; self.stmts.len()], vec![0; self.alias.len()]);
+        // And at those with an address.
+        let (mut at_all_labels, mut is_passed) = ([0; 2], vec![false; self.alias.len()]);
+        for _ in 0..MOST_ROUNDS {
+            let (mut now, mut has_changed) = (at_first, false);
+            for (s, behind) in self.stmts.all().iter().zip(&mut behind) {
+                if s.op == S_LABEL {
+                    let has_address = self.back[s.a] & HAS_ADDRESS != 0;
+                    now |= at_label[s.a as usize] | at_all_labels[0];
+                    now |= has_address as u64 * at_all_labels[1];
+                    let ignored = !evaluate(s, u64::MAX);
+                    (at_label[s.a as usize], is_passed[s.a as usize]) = (now | ignored, true);
+                }
+                now = evaluate(s, now);
+                *behind = now;
+                if now == 0 || matches!(s.op, S_NOP | S_SCOPE) {
+                    continue;
+                }
+                let mut pass_on = |to: &mut u64, leads_back: bool| {
+                    has_changed |= leads_back && now & !*to != 0;
+                    *to |= now;
+                };
+                let mut jump = |l: u32| {
+                    let l = resolve(&self.alias, l) as usize;
+                    pass_on(&mut at_label[l], is_passed[l]);
+                };
+                match s.op {
+                    S_JMP | S_BRT | S_BRF => jump(s.b),
+                    S_SWITCH => {
+                        let cases = (0..self.extra[s.b]).map(|i| self.extra[s.b + 5 + i * 5]);
+                        cases.chain([s.c]).for_each(jump);
+                    }
+                    S_IJMP => pass_on(&mut at_all_labels[1], true),
+                    _ => {}
+                }
+                if jumps_anywhere {
+                    pass_on(&mut at_all_labels[0], true);
+                }
+                let ends = |d: Node| d.op == TRAP || (d.op == CALL && d.x & CALL_NORETURN != 0);
+                if matches!(s.op, S_JMP | S_RET..=S_IJMP)
+                    || (s.op == S_EVAL && ends(self.nodes[self.last_of(s.a, true)]))
+                {
+                    now = 0;
+                }
+            }
+            if !has_changed {
+                return Some(behind);
+            }
+            is_passed.fill(false);
+        }
+        None
     }
     /// The nodes, and whether the baseline comes by them.
     pub(crate) fn assembly_in_order(&self) -> Vec<(u32, bool)> {

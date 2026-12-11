@@ -2236,6 +2236,146 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(output).toStartWith("1 1 1 120\n1 1 1 120\n");
   });
 
+  describe.skipIf(!isLinux)("variables of the C library", () => {
+    const head = `#include <stdio.h>
+      int getopt(int, char **, const char *);
+      static int parse(void) { return getopt(3, (char *[]){"a", "-x", "y", 0}, "x:"); }\n`;
+    test.each([
+      [
+        "which a program defines",
+        `int mine __asm__("optind") = 1, *to_mine = &mine, opterr, opterr = 5;
+        __attribute__((weak)) char *optarg;
+        __attribute__((visibility(("default")))) char *__progname;
+        static int at_first; __attribute__((constructor(101))) static void start(void) { at_first = opterr; }
+        void *dlsym(void *, const char *);
+        int main(void) { parse(); printf("%d %s %d %d %d", *to_mine, optarg, at_first, !__progname, dlsym(0, "optind") == &mine); }`,
+        "3 y 5 0 1",
+      ],
+      [
+        "which only have their names",
+        `const char __progname[8] = "mine";
+        const char *__progname_full(void) { return "function"; }
+        _Thread_local int optind = 1;
+        static int optopt = 5;
+        int getdate_err = 6, getdate(void) { return getdate_err; }
+        void *dlsym(void *, const char *);
+        int main(void) { printf("%s %s %d %d %d %d", __progname, __progname_full(), optind, optopt, getdate(), dlsym(0, "getdate_err") == &getdate_err); }`,
+        "mine function 1 5 6 0",
+      ],
+      [
+        "which are common",
+        `__attribute__((common)) int optind, opterr;
+        int main(void) { printf("%d %d", optind, opterr); }`,
+        "1 1",
+      ],
+      [
+        "which something else counts on",
+        `volatile int mine = 7; extern volatile int optind __attribute__((weak, alias("mine")));
+        int opterr = 7;
+        #pragma weak other = opterr
+        extern int other;
+        _Alignas(256) int optopt;
+        char *optarg = "abc"; asm(".globl same\\n.set same, optarg"); extern char *same;
+        extern int label; int *to_label = &label; int getdate_err = 7; extern int getdate_err asm("label");
+        int main(void) { mine++, other++, same++; printf("%d %d %d %s %d", optind, opterr, (int)((long)&optopt & 255), optarg, to_label == &getdate_err); }`,
+        "8 8 0 bc 1",
+      ],
+      [
+        "beside what is said late for nothing",
+        `int optind = 1; const int five = 5; static int copy = five;
+        #pragma weak five
+        int main(void) { parse(); printf("%d %d", copy, optind); }`,
+        "5 3",
+      ],
+      [
+        "which turn out to be needed here",
+        `int optind = 1, mine; static int differs = &optind != &mine; const int five = 5; static int copy = five;
+        #pragma weak five
+        int main(void) { printf("%d %d", differs, copy); }`,
+        "1 5",
+      ],
+      [
+        "which are operands",
+        `int optind = 1;
+        int main(void) { parse(); asm volatile("# %0" : "+m"(optind)); printf("%d", optind); }`,
+        "3",
+      ],
+      [
+        "which are defined over and over",
+        `${Array.from({ length: 5000 }, (_, i) => `int g${i};`).join("")} ${Buffer.alloc(11 * 2000, "int optind;")}
+        int main(void) { parse(); printf("%d", optind); }`,
+        "3",
+      ],
+      [
+        "which turn out to be aligned",
+        `#define ALIGN(name) extern int name __attribute__((aligned(256)))
+        int optopt = 3;
+        int main(void) { ALIGN(optopt); printf("%d", (int)((long)&optopt & 255)); }`,
+        "0",
+      ],
+    ])("%s", async (_, source, stdout) => {
+      using dir = tempDir("c-variables", { "main.c": head + source });
+      expect(await spawn([bunExe(), "main.c"], String(dir))).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+      const built = await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn([bunExe(), "out/main.js"], String(dir))).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test("are left alone by what is imported", async () => {
+      const files = {
+        "a.c": head + `int optind = 7; int main(void) { return optind++; }`,
+        "b.c": head + `int optind = 5; int main(void) { return optind++; }`,
+        "index.js": `const [a, b] = [require("./a.c"), require("./b.c")]; console.log(a.main(), b.main(), a.main());`,
+      };
+      expect(await run(files, "index.js")).toMatchObject({ stdout: "7 5 8", stderr: "", exitCode: 0 });
+    });
+
+    test("are left alone by workers", async () => {
+      const files = {
+        "a.c": head + `int optind = 7; int main(void) { return optind++; }`,
+        "b.c": head + `int optind = 5; int main(void) { return optind++; }`,
+        "index.js": `for (const it of ["./a.c", "./b.c"]) await new Promise(done => new Worker(it).addEventListener("close", done));
+          const [a, b] = [require("./a.c"), require("./b.c")]; console.log(a.main(), b.main(), a.main());`,
+      };
+      expect(await run(files, "index.js")).toMatchObject({ stdout: "7 5 8", stderr: "", exitCode: 0 });
+    });
+
+    test("are left alone by what has no main, and stay when it has returned", async () => {
+      using dir = tempDir("c-variables", {
+        "a.c": head + `int optind = 7; int next(void) { return optind++; }`,
+        "b.c": head + `int optind = 5; int next(void) { return optind++; }`,
+        "c.c": head + `char *optarg = "own"; int first(void) { return *optarg; } int main(void) {}`,
+        "index.js": `const [a, b, c] = ["a", "b", "c"].map(name => require("./out/" + name + ".js").default);
+          console.log(a.next(), b.next(), a.next(), c.first());`,
+      });
+      const built = await spawn([bunExe(), "build", "--target=bun", "a.c", "b.c", "c.c", "--outdir=out"], String(dir));
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await spawn([bunExe(), "index.js"], String(dir))).toMatchObject({ stdout: "7 5 8 111", exitCode: 0 });
+    });
+
+    const compiler = Bun.which("clang") ?? Bun.which("gcc") ?? Bun.which("cc");
+    const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
+    test.skipIf(!compiler || !archiver)("beside what another compiler has made", async () => {
+      using dir = tempDir("c-variables", {
+        "shared.c": `extern int optind; extern char *optarg; int *behind = &optind + 1;
+          int sum(void) { return optind * 100 + behind[-1] * 10 + !!optarg; }`,
+        "unused.c": `int optind = 5, missing(void); int call(void) { return missing(); }`,
+        "used.c": `__attribute__((weak)) int opterr = 5; int get(void) { return opterr; }`,
+        "main.c": `#include <dlfcn.h>\n#pragma comment(lib, "./static.a")\n${head} int optind = 1, opterr = 7, get(void); char *optarg;
+          int main(void) { parse(); printf("%d %d", ((int (*)(void))dlsym(dlopen("./shared.so", RTLD_NOW), "sum"))(), get()); }`,
+      });
+      for (const command of [
+        [compiler!, "-shared", "-fPIC", "shared.c", "-o", "shared.so"],
+        [compiler!, "-c", "-fPIC", "unused.c", "used.c"],
+        [archiver!, "rcs", "static.a", "unused.o", "used.o"],
+        [bunExe(), "build", "--target=bun", "main.c", "--outdir=out"],
+      ])
+        expect(await spawn(command, String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+      for (const program of ["main.c", "out/main.js"])
+        expect(await spawn([bunExe(), program], String(dir))).toMatchObject({ stdout: "331 7", exitCode: 0 });
+    });
+  });
+
   test.each(["main.c", "includes.c"])("a large program is compiled function by function: %s", async entry => {
     const functions = Array.from({ length: 3000 }, (_, i) => `int f${i}(int x) { return x + ${i}; }`);
     const filler = functions.join("\n") + Buffer.alloc(1 << 20, "\n");
@@ -2944,6 +3084,27 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.skipIf(isArm64)("registers that are named in passing do not keep the optimizer away", async () => {
+    using dir = tempDir("c-registers", {
+      "main.c": `
+        static volatile int never;
+        #define IS_OPTIMIZED ({ int y = 5; while (never) y = 5; __builtin_constant_p(y); })
+        static int hint(const int *from) { register const int *p asm("r14"); p = from; return *p + IS_OPTIMIZED; }
+        static inline __attribute__((always_inline)) long long sp(void) { register long long r asm("rsp"); asm("" : "=r"(r)); return r; }
+        static int stack(void) { return !sp() + IS_OPTIMIZED; }
+        static int fence(void) { asm volatile("lock; addl $0,0(%%rsp)" : : : "memory", "cc"); return IS_OPTIMIZED; }
+        static int comment(void) { asm volatile("addl $0, %eax # (%rsp)"); return IS_OPTIMIZED; }
+        static inline __attribute__((always_inline)) long long ticks(void) { register long long a asm("rax"), d asm("rdx"); asm volatile("rdtsc" : "=r"(a), "=r"(d)); return d << 32 | a; }
+        static int clock(void) { return !ticks() + IS_OPTIMIZED; }
+        static inline __attribute__((always_inline)) long long kept(void) { register long long r asm("r15"); asm("" : "=r"(r)); return r; }
+        static int constant(void) { int y = 1, o; while (never) y = 1; asm("mov %1, %0" : "=r"(o) : "i"(y)); return (kept() & 0) + o; }
+        int main(void) { return comment() * 32 + constant() * 16 + clock() * 8 + hint((int[]){0}) * 4 + stack() * 2 + fence(); }`,
+    });
+    const built = await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await spawn([bunExe(), join("out", "main.js")], String(dir))).toMatchObject({ stderr: "", exitCode: 31 });
   });
 
   test("the code grows no faster than a chain of tests", async () => {

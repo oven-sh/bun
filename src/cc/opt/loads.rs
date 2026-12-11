@@ -6,6 +6,7 @@ use super::func::*;
 use super::library::{CALLOC, IF_AVX2};
 use super::traits::IS_HARMLESS;
 use crate::ir::*;
+use std::collections::BTreeSet;
 
 const MOST_BLOCKS: usize = 48;
 const MOST_STEPS: u32 = 600;
@@ -566,17 +567,21 @@ impl Func {
     }
     /// It is in use for longer than its scope lasts. So are those among which it has been chosen.
     pub(super) fn keep_apart(&mut self, root: V) {
-        let (mut work, mut steps) = (vec![root], 64);
+        const MOST_STEPS: u32 = 1 << 18;
+        if self.slots.iter().all(|it| it.scope == 0) {
+            return;
+        }
+        let (mut work, mut seen) = (vec![root], BTreeSet::new());
         while let Some(v) = work.pop() {
             let d = *self.at(v);
-            if steps == 0 {
+            if self.steps_to_keep_apart == MOST_STEPS {
                 return self.slots.iter_mut().for_each(|it| it.scope = 0);
             } else if d.op == SLOT {
                 self.slots[d.a as usize].scope = 0;
             } else if d.floats() || d.op == PHI || (d.op == CALL && d.fl & PURE != 0) {
                 let operands = self.operands(v).map(|it| self.find(it));
-                work.extend(operands.filter(|&it| it != v && self.ty(it) == I64));
-                steps -= 1;
+                work.extend(operands.filter(|&it| self.ty(it) == I64 && seen.insert(it)));
+                self.steps_to_keep_apart += 1;
             }
         }
     }

@@ -80,7 +80,36 @@ __attribute__((constructor)) void sync(void);
 
 static void *nothing(void *it) { return it; }
 
+/* The C library uses these in place of its own. */
+#ifdef __linux__
+int optind, opterr = 0; char *optarg, *__progname;
+#else
+#define __progname getprogname()
+#endif
+#ifdef __GLIBC__
+#include <argp.h>
+#include <error.h>
+static int calls;
+static void version(FILE *to, struct argp_state *state) { calls += 10; }
+static void name(void) { calls++; }
+void (*argp_program_version_hook)(FILE *, struct argp_state *) = version;
+void (*error_print_progname)(void) = name;
+static int hooks(void) {
+  FILE *former = stderr; stderr = fopen("/dev/null", "w");
+  error(0, 0, "x"), argp_parse(0, 2, (char *[]){"x", "--version", 0}, ARGP_NO_EXIT, 0, 0);
+  fclose(stderr); stderr = former;
+  return calls;
+}
+#else
+static int hooks(void) { return 11; }
+#endif
+static void variables_of_library(void) {
+  int first = getopt(4, (char *[]){"x", "-a", "value", "rest", 0}, "a:");
+  printf("%c %s %d %d %d\n", first, optarg, optind, __progname != 0, hooks());
+}
+
 int main(void) {
+  variables_of_library();
   printf("%d %ld\n", order, (long)&aligned & 255);
   pthread_attr_t small; pthread_attr_init(&small); pthread_attr_setstacksize(&small, PTHREAD_STACK_MIN);
   pthread_t threads[4];

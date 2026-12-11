@@ -386,6 +386,7 @@ impl Tu {
             let (own_origin, slot) = (self.place_in_text(), self.stmt(S_NOP, 0, 0, 0));
             self.expr_scope();
             let it = self.read_asm()?;
+            self.f.has_asm = true;
             self.f.flags |= has_any(&it.text, &STATE_OF_FLOATING_POINT_UNIT) as u32 * FN_STRICT;
             self.f.flags |= self.flags_for_registers(&it);
             if it.operands.is_empty()
@@ -1448,14 +1449,14 @@ impl Tu {
         } else if register < VECTOR0
             && (registers.of_variables | registers.of_globals) & one(register) != 0
         {
-            self.f.flags |= FN_ASM | FN_NO_TIER;
             self.open_scope(false);
             self.ir.scopes[self.f.scope].own = registers.for_generator(one(register));
             let from = self.variable_in(registers, register, mt);
             let n = self.var_node(from);
             let n = self.set_var(v, n);
             self.eval(n);
-            return self.close_scope();
+            self.close_scope();
+            return self.mark_variable(DECLARES_IN_REGISTER, v);
         } else {
             return;
         };

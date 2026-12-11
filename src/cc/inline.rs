@@ -18,6 +18,7 @@ pub(crate) struct Template {
     /// In how it passes vectors on.
     goes_by_caller: bool,
     hands_on_narrow_result: bool,
+    has_asm: bool,
 }
 const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
@@ -268,7 +269,7 @@ impl Tu {
         let changes = self.asm.changes();
         let f = self.function_body(b.sym, b.ty, body)?;
         let goes_by_caller = self.f.is_always_inlined && self.f.passes_vectors_its_own_way;
-        let hands_on_narrow_result = self.f.hands_on_narrow_result;
+        let (hands_on_narrow_result, has_asm) = (self.f.hands_on_narrow_result, self.f.has_asm);
         self.asm.take_back(changes);
         self.end_late(state);
         self.g.link.labels.truncate(labels);
@@ -282,6 +283,7 @@ impl Tu {
             shape: self.shape_of(b.ty).collect(),
             goes_by_caller,
             hands_on_narrow_result,
+            has_asm,
         };
         self.g.spare.push(ir);
         let mut uses = vec![0; t.ir.vars.len()];
@@ -386,6 +388,7 @@ impl Tu {
             (_, true) => HAS_TO | HAS_TO_IF_TOLD,
             (_, false) => HAS_TO | HAS_TO_IF_TOLD | FN_ASM,
         };
+        let has_asm = fl & SF_ALWAYS_INLINE != 0 && template.as_ref().is_some_and(|it| it.has_asm);
         let template = template.filter(|t| {
             ((t.f.flags | flags) & WAITS != WAITS || b.tu == self.index)
                 && ((t.f.flags | flags) & has_to != 0
@@ -397,6 +400,7 @@ impl Tu {
         if template.is_some() {
             self.f.flags &= before | !FN_PUTS_OFF;
         }
+        self.f.calls_asm |= has_asm && template.is_none();
         Ok(template)
     }
     pub(crate) extern "C" fn inline_call(&mut self, t: &Template, fty: Ty) -> Res<Ex> {
@@ -583,6 +587,7 @@ impl Tu {
             | FN_ALLOCA
             | FN_HIDES_VALUES;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
+        self.f.has_asm |= t.has_asm;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);
         if rmt == AGG {

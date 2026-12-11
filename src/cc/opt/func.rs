@@ -358,6 +358,7 @@ pub(super) struct Func {
     /// No more operations are going to be joined.
     pub(super) has_had_vectors: bool,
     pub(super) folds_under_way: u32,
+    pub(super) steps_to_keep_apart: u32,
     table: Vec<V>,
     interned: u32,
     pub(super) flags: u32,

@@ -163,6 +163,17 @@ enum News {
     Label(Vec<u8>),
     Alias(Vec<u8>),
     Target(Vec<u8>),
+    /// See `variable_of_library`. It is for all units, and goes by the name for the linker.
+    OfLibrary,
+}
+impl Late {
+    pub(crate) fn of_library(name: &[u8]) -> Late {
+        let (unit, name, news) = (u32::MAX, name.to_vec(), News::OfLibrary);
+        Late { unit, name, news }
+    }
+    pub(crate) fn is_of_library(&self) -> bool {
+        self.news == News::OfLibrary
+    }
 }
 /// Picks the declarations out of a function that add to what is known about names with linkage.
 #[derive(Default)]
@@ -2653,6 +2664,7 @@ impl Tu {
                 News::Label(label) => it.at.asm_name = self.intern_str(&label),
                 News::Alias(of) => it.at.alias = self.intern_str(&of),
                 News::Target(names) => it.at.target = self.intern_str(&names),
+                News::OfLibrary => {}
             }
             self.said_of.insert(name, it);
         }
@@ -2895,6 +2907,52 @@ impl Tu {
             return s;
         }
         self.stand_in_for(s)
+    }
+    /// What is defined in place of an object.
+    fn stand_in_for_object(&mut self, s: u32, at: &Attr, has_value: bool) -> u32 {
+        let (g, d) = (self.gsym_of(s), self.syms[s]);
+        let (t, l) = (self.t(d.ty), &self.g.link);
+        let Some((size, _)) = l
+            .variable_of_library(g)
+            .filter(|_| l.syms[g].fl & G_LOCAL == 0)
+        else {
+            return self.stand_in_if_weak(s, has_value);
+        };
+        let is_plain = d.kind == SY_GLOBAL
+            && t.size == size
+            && d.ty & Q_CONST == 0
+            && matches!(t.mt, I32 | I64)
+            && at.align.max(l.syms[g].align) as i64 <= t.size
+            && at.section.is_none()
+            && self.sections[0] == Section::Other;
+        if self
+            .g
+            .options
+            .known_ahead
+            .contains(&Late::of_library(l.name(g)))
+        {
+            let name = [b"__bun_cc_value_of", l.name(g)].concat();
+            if !is_plain {
+                (self.g.link)
+                    .fail("unsupported: a variable of the library cannot be changed".into());
+            }
+            let v = self.g.link.global(&name, false);
+            self.syms[s].fl |= SF_HAS_STORAGE;
+            self.g.link.syms[g].fl |= G_PROVISIONAL;
+            let is_common = at.is_common.unwrap_or(self.g.options.common);
+            let known = self.g.values_for_library.entry(g).or_default();
+            if has_value || !is_common || d.fl & SF_WEAK != 0 {
+                *known = v;
+            }
+            let value = self.syms.add(Sym { v, ..d });
+            return self.stand_in_if_weak(value, has_value);
+        }
+        let stand_in = self.stand_in_if_weak(s, has_value);
+        let defined = self.gsym_of(stand_in);
+        self.g
+            .definitions_for_library
+            .insert([g, defined * is_plain as u32]);
+        stand_in
     }
     fn stand_in_for(&mut self, s: u32) -> u32 {
         let (of, tu) = (self.gsym_of(s), self.index);
@@ -3190,7 +3248,7 @@ impl Tu {
                     let initializer = self.begin_initializer(read)?;
                     let has_value = !matches!(initializer, Initializer::Absent);
                     if s.storage != K_EXTERN || has_value || promised.is_to_be_placed_again {
-                        let stand_in = self.stand_in_if_weak(sym, has_value);
+                        let stand_in = self.stand_in_for_object(sym, &at, has_value);
                         self.define_object_named_since(first_unused, stand_in, &at, initializer)?;
                         self.syms[sym].ty = self.syms[stand_in].ty;
                     }
@@ -3374,6 +3432,23 @@ impl Tu {
         self.ir.vars[v].addrs = (t.mt < AGG) as u32 * (u32::MAX / 2);
         memx(self.laddr(v, 0), ty)
     }
+    fn declare_without_value(&mut self, l: Ex, is_pinned: bool) {
+        let t = *self.t(l.ty);
+        let may_be_met_again = !is_pinned
+            && t.size <= MOST_BYTES_KEPT as i64
+            && (self.f.cont != 0 || self.f.goes_behind_body || self.labels.n() > self.f.label_base);
+        // A register holds a narrow value extended, even one that is indeterminate.
+        let is_narrow = t.mt < I32 && l.k == E_VAR;
+        if is_narrow {
+            let z = self.iconst(I32, 0);
+            let n = self.set_var(l.n, z);
+            self.eval(n);
+        }
+        if may_be_met_again {
+            let v = if l.k == E_VAR { l.n } else { self.nd(l.n).a };
+            self.mark_variable(if is_narrow { DECLARES_NARROW } else { DECLARES }, v);
+        }
+    }
     pub(crate) fn local_declaration(&mut self, ahead: &Attr) -> Res {
         let mut s = self.specifiers_behind(ahead)?;
         if self.eat(SEMI)? {
@@ -3513,11 +3588,8 @@ impl Tu {
                     };
                     let n = self.zero(at, t.size);
                     self.eval(n);
-                } else if t.mt < I32 && l.k == E_VAR {
-                    // A register holds a narrow value extended, even one that is indeterminate.
-                    let z = self.iconst(I32, 0);
-                    let n = self.set_var(l.n, z);
-                    self.eval(n);
+                } else {
+                    self.declare_without_value(l, at.asm_name != 0);
                 }
                 if at.cleanup != 0 {
                     self.add_cleanup(at.cleanup, l)?;

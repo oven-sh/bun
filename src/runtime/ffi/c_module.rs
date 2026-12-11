@@ -616,7 +616,8 @@ mod platform {
             }
         }
         let vm = global.bun_vm();
-        let (is_program, reloads) = (vm.main() == Some(path), vm.hot_reload_counter.get());
+        let is_program = vm.main() == Some(path) && vm.is_main_thread.get();
+        let reloads = vm.hot_reload_counter.get();
         find_or_compile(path, contents, is_program, reloads, watch)
             .map_err(|error| report(log, *error))
     }

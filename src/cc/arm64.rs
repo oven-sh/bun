@@ -153,6 +153,21 @@ pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -
     write_code(l, at + 16, &[0xb400_0050, 0xd61f_0200, 0xd65f_03c0]);
     at
 }
+/// To where the slot leads.
+pub(crate) fn write_copy_through(l: &mut Link, slot: u32, value: u32, bytes: u32) -> u32 {
+    let (at, wide) = (l.bump(CODE, 28, 4), (bytes & 8) << 27);
+    write_code(l, at, &word_in(X16, at, slot));
+    l.note_distance(at, Depends::Page21, slot);
+    write_code(l, at + 8, &address_in(X17, at + 8, value));
+    l.note_distance(at + 8, Depends::Page21, value);
+    // ldr w17, [x17]; str w17, [x16]; ret
+    write_code(
+        l,
+        at + 16,
+        &[0xb940_0231 | wide, 0xb900_0211 | wide, 0xd65f_03c0],
+    );
+    at
+}
 /// `ldr x16, context; stp x16, x17, [sp, #-16]!; ldr x16, to; br x16`
 pub(crate) fn write_way_into_compiler(l: &mut Link, context: u64, to: u64) -> u32 {
     let at = l.bump(STUBS, 32, 8);

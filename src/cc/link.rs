@@ -83,6 +83,8 @@ pub(crate) struct GSym {
     pub(crate) is_used: bool,
     has_filled_slot: bool,
     pub(crate) is_named_by_code: bool,
+    /// Not by a statement in a function.
+    pub(crate) is_named_by_object: bool,
     /// Its value.
     pub(crate) is_known_to_initializers: bool,
     /// Not as weak.
@@ -793,6 +795,7 @@ impl Link {
             is_used: false,
             has_filled_slot: false,
             is_named_by_code: false,
+            is_named_by_object: false,
             is_known_to_initializers: false,
             firmly_named_by: NamedBy::Nobody,
             declared_size: 0,
@@ -1094,6 +1097,51 @@ impl Link {
             sym,
             position: self.position,
         });
+    }
+    /// Its size, and the function for which the C library uses that of the executable in place of its own.
+    pub(crate) fn variable_of_library(&self, g: u32) -> Option<(i64, &'static [u8])> {
+        Some(match (self.target.is_linux().then(|| self.name(g)))? {
+            b"optarg" => (8, b"getopt"),
+            b"opterr" | b"optind" | b"optopt" => (4, b"getopt"),
+            b"getdate_err" => (4, b"getdate"),
+            b"__progname" | b"__progname_full" => (8, b"_start"),
+            _ if self.target.system == System::LinuxMusl => return None,
+            b"argp_err_exit_status" => (4, b"argp_parse"),
+            b"argp_program_bug_address"
+            | b"argp_program_version"
+            | b"argp_program_version_hook" => (8, b"argp_parse"),
+            b"error_message_count" | b"error_one_per_line" => (4, b"error"),
+            b"error_print_progname" => (8, b"error"),
+            b"obstack_alloc_failed_handler" => (8, b"_obstack_begin"),
+            b"obstack_exit_failure" => (4, b"_obstack_begin"),
+            b"re_syntax_options" => (8, b"re_compile_pattern"),
+            _ => return None,
+        })
+    }
+    /// Nothing but the name leads to this definition of it.
+    pub(crate) fn may_be_left_to_library(&self, g: u32, defined: u32) -> bool {
+        let mut others = (1..self.syms.n()).filter(|&it| it != g && self.syms[it].alias != 0);
+        let is_plain = |it: &GSym| !it.is_named_by_object && it.align <= self.syms[defined].size;
+        defined != 0
+            && is_plain(&self.syms[g])
+            && is_plain(&self.syms[defined])
+            && !others.any(|it| self.aliased(it) == defined)
+            && (self.target != Target::HOST || self.ask_host_for(g) != 0)
+    }
+    /// A constructor gives it the value that the program has defined, if any.
+    pub(crate) fn leave_to_library(&mut self, g: u32, value: u32) {
+        self.syms[g].addr = self.ask_host_for(g);
+        self.syms[g].fl |= G_IMPORT;
+        if value == 0 || self.name(g).starts_with(b"__progname") {
+            return;
+        }
+        let value = self.syms[self.aliased(value)];
+        let (slot, place) = (self.slot(g), (value.addr - self.base) as u32);
+        let copy = match self.target.arch {
+            Arch::X64 => x64::write_copy_through(self, slot, place, value.size),
+            Arch::Arm64 => arm64::write_copy_through(self, slot, place, value.size),
+        };
+        self.call_outermost(When::AtStart, copy);
     }
     pub(crate) fn add_common(&mut self, g: u32, size: u64, align: u32) {
         self.syms[g].is_common = true;

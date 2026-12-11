@@ -4428,7 +4428,10 @@ impl<'a> HTTPClient<'a> {
                             self.url.get_port_auto(),
                             header.value(),
                         );
-                        names_h3 = Some(is_h3 || names_h3 == Some(true));
+                        // Without an alt-value, the field is malformed, so it replaces nothing.
+                        if is_h3 || strings::contains_char(header.value(), b'=') {
+                            names_h3 = Some(is_h3 || names_h3 == Some(true));
+                        }
                     }
                 }
                 _ => {}

@@ -1988,7 +1988,8 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
   // Each response to /<n> carries the n-th list of Alt-Svc fields, and the request after it shows what fetch() kept.
   test("an Alt-Svc field replaces what the origin advertised before", async () => {
     const fixture = `
-      import { fetchH3Internals } from "bun:internal-for-testing";
+      import { once } from "node:events";
+      import { createServer } from "node:https";
       const rows = [
         // [the fields, whether the next request goes to the HTTP/3 alternative]
         [['h3=":PORT"'], true],
@@ -1998,6 +1999,7 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
         [['h3=":PORT"', 'h2=":443"'], true],
         [['h2=":443"', 'h3=":PORT"'], true],
         [[], true],
+        [[''], true],
         [['clear'], false],
         [['h3=":PORT"; ma="3600"'], true],
         [['h3=":PORT"; ma="0"'], false],
@@ -2011,14 +2013,14 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
         fetch: () => new Response("h3"),
       });
       let row;
-      using origin = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        tls: ${JSON.stringify(tls)},
-        fetch: () => new Response("h1", { headers: row.map(field => ["alt-svc", field.replace("PORT", alt.port)]) }),
+      // Not Bun.serve, which joins the fields in one line.
+      const origin = createServer(${JSON.stringify(tls)}, (req, res) => {
+        res.writeHead(200, { "alt-svc": row.map(field => field.replace("PORT", alt.port)) }).end("h1");
       });
+      await once(origin.listen(0, "127.0.0.1"), "listening");
+      const url = "https://127.0.0.1:" + origin.address().port;
       const get = protocol =>
-        fetch(origin.url, { protocol, tls: { rejectUnauthorized: false } }).then(r => r.text());
+        fetch(url, { protocol, tls: { rejectUnauthorized: false } }).then(r => r.text());
       const wrong = [];
       for (const [fields, expected] of rows) {
         row = fields;
@@ -2029,6 +2031,8 @@ describe("Alt-Svc upgrade (--experimental-http3-fetch)", () => {
         if (got !== expected) wrong.push({ fields, got });
       }
       console.log(JSON.stringify(wrong));
+      origin.closeAllConnections();
+      origin.close();
     `;
     const { stdout, stderr, exitCode } = await run({ args: ["--experimental-http3-fetch"] }, fixture);
     expect(stderr).toBe("");

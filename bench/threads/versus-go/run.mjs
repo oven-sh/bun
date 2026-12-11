@@ -35,6 +35,7 @@ const rows = [
   { name: "cache", size: 8000, gogc: -1 },
   { name: "graph", size: 8000 },
   { name: "graph-flat", size: 8000, isControl: true },
+  { name: "dag", size: 1920, lacks: ["workers"] },
   { name: "http", size: 80_000 },
   { name: "blocked-2k", program: "blocked", size: 2000, isFixed: true, gogc: -1 },
   { name: "blocked-100k", program: "blocked", size: 100_000, isFixed: true, gogc: -1 },

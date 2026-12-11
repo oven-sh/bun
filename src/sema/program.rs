@@ -952,6 +952,9 @@ pub struct Files<'s> {
     ambient_patterns_by_end: &'s [&'s [u32]],
     /// The modules of `module_links_at_merge`.
     modules_resolved_at_merge: &'s [Sym],
+    /// The aliases among `globals` whose target the symbol tables don't have: `export as namespace A` of a module
+    /// whose `export =` resolves to a property. In the order of `globals`. Filled by `link`.
+    pub global_aliases_resolved_by_types: &'s [Sym],
     /// The modules with one of `ModuleSymbolLinks::export_collisions` in another file. Filled by
     /// `link`.
     pub modules_with_nested_export_collisions: &'s [Sym],
@@ -7992,6 +7995,7 @@ impl<'s> Files<'s> {
             module_links_at_merge: Guarded::new(ArenaVec::new_in(arena)),
             modules_resolved_at_merge: &[],
             records_module_links: false,
+            global_aliases_resolved_by_types: &[],
             modules_with_nested_export_collisions: &[],
             aliases_from_nested_export_collisions: &[],
             failed_lookups: &[],
@@ -11856,6 +11860,14 @@ impl<'s> Files<'s> {
             .extend(parts.map(|part| part.file));
         let aliases = self.find_aliases_from_nested_export_collisions();
         self.aliases_from_nested_export_collisions = slice_in(&aliases, self.arena);
+        let globals = self.globals.iter().map(|global| global.1);
+        let by_types: Vec<Sym> = globals
+            .filter(|&global| {
+                self.flags(global).contains(SymFlags::ALIAS)
+                    && (self.resolve_alias(global).is_none() || self.has_symbol_to_combine(global))
+            })
+            .collect();
+        self.global_aliases_resolved_by_types = slice_in(&by_types, self.arena);
     }
 
     fn find_aliases_from_nested_export_collisions(&self) -> Vec<(Sym, FileId)> {

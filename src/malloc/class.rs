@@ -136,6 +136,9 @@ pub(crate) fn of_typed(size: usize, align: usize) -> usize {
     if !(SLAB_CLASSES..FIRST_FIXED).contains(&class) {
         return class;
     }
+    // Blocks of one length start at multiples of it, so alignment needs no larger unit.
+    let size = round_up(size, align);
+    let class = of(size, 1);
     let length = size.div_ceil(1 << unit_shift(class));
     let lengths = FIXED_LENGTHS
         .iter()

@@ -792,3 +792,26 @@ fn a_forked_child_can_use_all_heaps() {
         }
     });
 }
+
+/// On arm64 a block of the garbage collector is 64 KiB, aligned to its size.
+#[test]
+fn alignment_does_not_multiply_the_size_in_a_typed_heap() {
+    let heap = mi_heap_new_typed(TYPED[0]).unwrap();
+    for align in [4, 8, 16, 32, 64].map(|it| it * KIB) {
+        for size in (align..512 * KIB).step_by(align) {
+            for block in [(); 14].map(|()| mi_heap_malloc_aligned(heap, size, align)) {
+                assert!(!block.is_null() && block.addr().is_multiple_of(align));
+                // SAFETY: the block is live, and is not used again.
+                let usable = unsafe {
+                    let usable = mi_usable_size(block);
+                    mi_free(block);
+                    usable
+                };
+                assert!(
+                    (size..=size + size / 4).contains(&usable),
+                    "{usable} for {size} at {align}"
+                );
+            }
+        }
+    }
+}

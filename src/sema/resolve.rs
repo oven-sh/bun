@@ -914,6 +914,8 @@ pub struct Options {
     pub allow_importing_ts_extensions: bool,
     /// `rewriteRelativeImportExtensions`
     pub rewrite_relative_import_extensions: bool,
+    /// `disableDynamicImportExtensionRewriting`: a specifier that's computed when the program runs isn't rewritten.
+    pub disable_dynamic_import_extension_rewriting: bool,
     /// `allowUmdGlobalAccess`
     pub allow_umd_global_access: bool,
     /// `erasableSyntaxOnly`
@@ -1300,6 +1302,8 @@ impl Options {
             options.isolated_modules_reported || options.verbatim_module_syntax;
         options.preserve_const_enums = flag(b"preserveConstEnums");
         options.rewrite_relative_import_extensions = flag(b"rewriteRelativeImportExtensions");
+        options.disable_dynamic_import_extension_rewriting =
+            flag(b"disableDynamicImportExtensionRewriting");
         options.allow_importing_ts_extensions =
             flag(b"allowImportingTsExtensions") || options.rewrite_relative_import_extensions;
         options.jsx = *JSX_EMITS

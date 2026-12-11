@@ -53,6 +53,7 @@ bun_core::comptime_string_map! {
         b"declarationmap" => (b"declarationMap", Kind::Boolean),
         b"deduplicatepackages" => (b"deduplicatePackages", Kind::Boolean),
         b"diagnostics" => (b"diagnostics", Kind::Boolean),
+        b"disabledynamicimportextensionrewriting" => (b"disableDynamicImportExtensionRewriting", Kind::Boolean),
         b"disablereferencedprojectload" => (b"disableReferencedProjectLoad", Kind::Boolean),
         b"disablesizelimit" => (b"disableSizeLimit", Kind::Boolean),
         b"disablesolutionsearching" => (b"disableSolutionSearching", Kind::Boolean),

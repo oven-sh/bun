@@ -298,16 +298,23 @@ class Channel {
 function serializeChanges(method: "subscribe" | "unsubscribe" | "bindStore" | "unbindStore") {
   const whileInactive: Traced = Channel.prototype[method];
   const whileActive: Traced = ActiveChannel.prototype[method];
-  const serialized: any = {
-    [method](this: AnyChannel, ...args: unknown[]) {
-      // What link() loads.
-      if (typeof this.name === "string" && this.name.startsWith("undici:")) require("internal/undici_channels");
-      return require("internal/threads").exclusively(() =>
-        (activeChannels.$has(this) ? whileActive : whileInactive).$apply(this, args),
-      );
-    },
-  }[method];
-  Channel.prototype[method] = ActiveChannel.prototype[method] = serialized;
+  function inPlaceOf(original: Traced): any {
+    const serialized = {
+      [method](this: AnyChannel, ...args: unknown[]) {
+        // What link() loads.
+        if (typeof this?.name === "string" && this.name.startsWith("undici:")) require("internal/undici_channels");
+        return require("internal/threads").exclusively(() =>
+          (this?._subscribers !== undefined ? whileActive : whileInactive).$apply(this, args),
+        );
+      },
+    }[method];
+    return ObjectDefineProperty(serialized, "length", {
+      __proto__: null,
+      value: original.length,
+    } as PropertyDescriptor);
+  }
+  Channel.prototype[method] = inPlaceOf(whileInactive);
+  ActiveChannel.prototype[method] = inPlaceOf(whileActive);
 }
 if (USES_THREADS) {
   serializeChanges("subscribe");

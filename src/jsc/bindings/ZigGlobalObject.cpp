@@ -1859,7 +1859,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueueMicrotask,
 
     // BunPerformMicrotaskJob: callback, asyncContext
     JSC::QueuedTask task { nullptr, JSC::InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, callback, asyncContext };
-    globalObject->vm().queueMicrotask(WTF::move(task));
+    vm.queueMicrotask(WTF::move(task));
 
     return JSC::JSValue::encode(JSC::jsUndefined());
 }

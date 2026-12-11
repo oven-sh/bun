@@ -5302,6 +5302,116 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
     ],
   ],
   [
+    "no-unused-vars counts a type reference in a later declaration of the name as a use",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      ["ts", "declare function make<T>(): T;\ntype A = { a: 1 };\nconst A = make<A>();", []],
+      ["ts", "declare function make<T>(): T;\ninterface A { a: 1 }\nconst A = make<A>();", []],
+      ["ts", "type A = { a: 1 };\nconst A: A = { a: 1 };", []],
+      ["ts", "type F = number;\nfunction F(): F { return 1; }", []],
+      ["ts", "type N = { n: 1 };\nnamespace N { export const x: N = { n: 1 }; }", []],
+      [
+        "ts",
+        "function F(): F { return 1; }\ntype F = number;",
+        [
+          "eslint(no-unused-vars) | Function 'F' is declared but never used. | Consider removing this declaration. | 9+1 'F' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "function A() {}\ntype A = { next: A };",
+        [
+          "eslint(no-unused-vars) | Function 'A' is declared but never used. | Consider removing this declaration. | 9+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "interface A { a: 1 }\ninterface A { b: A }",
+        [
+          "eslint(no-unused-vars) | Interface 'A' is declared but never used. | Consider removing this declaration. | 10+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "interface A { a: 1 }\nclass A { m(): A { return this; } }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 10+1 'A' is declared here",
+        ],
+      ],
+    ],
+  ],
+  [
+    "no-unused-vars doesn't count a class's own decorators as a use of it",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      [
+        "ts",
+        "declare function dec<T>(value?: T): ClassDecorator;\n@dec<A>()\nclass A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 68+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec(value?: unknown): ClassDecorator;\n@dec(A)\nclass A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 69+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec(value?: unknown): ClassDecorator;\n@dec(() => A)\nclass A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 75+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec<T>(value?: T): ClassDecorator;\ninterface A { a: 1 }\n@dec<A>()\nclass A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 62+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec<T>(value?: T): ClassDecorator;\n@dec<A>()\nclass A {}\ninterface A { a: 1 }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 68+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec<T>(value?: T): ClassDecorator;\nexport function f() {\n  @dec<A>()\n  class A {}\n}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 94+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec<T>(v?: T): ClassDecorator;\n@dec<typeof A>()\nclass A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 71+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function dec<T>(v?: T): ClassDecorator;\n@dec<A>()\nclass A {}\nnamespace A {}",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 64+1 'A' is declared here",
+        ],
+      ],
+      ["ts", "declare function dec(v?: unknown): ClassDecorator;\ninterface A { a: 1 }\n@dec(A)\nclass A {}", []],
+      ["ts", "declare function dec(v?: unknown): ClassDecorator;\n@dec(A)\nclass A {}\nnamespace A {}", []],
+      ["ts", "declare function dec<T>(value?: T): ClassDecorator;\n@dec<A>()\nclass A {}\nnew A();", []],
+      ["ts", "declare function dec<T>(value?: T): ClassDecorator;\n@dec<A>()\nclass A {}\nexport { A };", []],
+      [
+        "ts",
+        "declare function dec<T>(value?: T): ClassDecorator;\n@dec<B>()\nclass A {}\nclass B {}\nexport { A };",
+        [],
+      ],
+    ],
+  ],
+  [
     "no-shadow skips `declare` declarations in a .d.ts file",
     { "categories": { "correctness": "off" }, "rules": { "no-shadow": "error" } },
     [

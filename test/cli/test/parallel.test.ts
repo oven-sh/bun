@@ -1623,7 +1623,7 @@ test("--parallel forwards --use-openssl-ca to workers", async () => {
 });
 
 // Reads /proc.
-test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to workers, in order", async () => {
+test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler and the runtime to workers, in order", async () => {
   using dir = tempDir("parallel-worker-argv", {
     "a.test.js": `import {test} from "bun:test"; import {readFileSync} from "fs";
       test("a", () => process.stdout.write(readFileSync("/proc/self/cmdline", "utf8").replaceAll("\\0", " ") + "\\n"));`,
@@ -1640,6 +1640,15 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
     ["--drop", "debugger"],
     ["--feature", "F"],
   ].flat();
+  const runtimeFlags = [
+    "--insecure-http-parser",
+    "--expose-internals",
+    "--pending-deprecation",
+    "--no-warnings",
+    "--trace-warnings",
+    "--zero-fill-buffers",
+    "--unhandled-rejections=warn",
+  ];
   const laterFlags = [
     "--no-macros",
     "--jsx-factory=h",
@@ -1649,7 +1658,7 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
     "--jsx-side-effects",
   ];
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--parallel=2", ...laterFlags, ...flagsWithValues],
+    cmd: [bunExe(), "test", "--parallel=2", ...runtimeFlags, ...laterFlags, ...flagsWithValues],
     env: bunEnv,
     cwd: String(dir),
     stderr: "pipe",
@@ -1657,7 +1666,62 @@ test.skipIf(!isLinux)("--parallel forwards the flags of the transpiler to worker
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   expect(stderr).toContain(` ${flagsWithValues.join(" ")} `);
+  expect(stderr).toContain(` ${runtimeFlags.join(" ")} `);
   expect(stderr).toContain(` ${laterFlags.join(" ")} `);
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([[[]], [["--parallel=2"]]])("the flags that set up the runtime apply to test files: %j", async mode => {
+  const fixture = `
+    import { test } from "bun:test";
+    import http from "node:http";
+    test("t", async () => {
+      console.log({ a: { b: { c: { d: {} } } } });
+      await using server = Bun.serve({ port: 0, fetch: request => new Response(request.headers.get("user-agent")) });
+      process.emitWarning("quiet", { code: "QUIET" });
+      process.emitWarning("loud", { code: "LOUD" });
+      const userAgent = await (await fetch(server.url)).text();
+      const streamIter = await import("node:stream/iter").then(() => true, () => false);
+      const { title, noDeprecation, throwDeprecation, traceDeprecation } = process;
+      const { maxHeaderSize } = http;
+      console.log("FLAGS=" + JSON.stringify({ userAgent, streamIter, title, noDeprecation, throwDeprecation, traceDeprecation, maxHeaderSize }));
+    });`;
+  using dir = tempDir("test-runtime-flags", { "a.test.js": fixture, "b.test.js": fixture });
+  const flags = [
+    "--console-depth=6",
+    "--disable-warning=QUIET",
+    "--experimental-stream-iter",
+    "--max-http-header-size=1234",
+    "--no-deprecation",
+    "--redirect-warnings=warnings.txt",
+    "--throw-deprecation",
+    "--title=my tests",
+    "--trace-deprecation",
+    "--user-agent=my agent",
+  ];
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", ...mode, ...flags],
+    env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const out = stdout + stderr;
+  const expected = {
+    userAgent: "my agent",
+    streamIter: true,
+    title: "my tests",
+    noDeprecation: true,
+    throwDeprecation: true,
+    traceDeprecation: true,
+    maxHeaderSize: 1234,
+  };
+  expect(Array.from(out.matchAll(/^FLAGS=(.*)/gm), match => JSON.parse(match[1]))).toEqual([expected, expected]);
+  expect(out).toContain("d: {}");
+  expect(out).not.toContain("[Object ...]");
+  const warnings = readFileSync(path.join(String(dir), "warnings.txt"), "utf8");
+  expect(warnings.match(/\b(?:loud|quiet)\b/g)).toEqual(["loud", "loud"]);
   expect(exitCode).toBe(0);
 });
 

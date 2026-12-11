@@ -1,7 +1,8 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
-import { linkSync, statSync, symlinkSync } from "node:fs";
+import { linkSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { basename } from "node:path";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -142,6 +143,110 @@ describe("heapStats() mimalloc integration", () => {
     expect(stdout).toBe("object\n");
     expect(exitCode).toBe(0);
   });
+
+  // The limit counts what is writable, used or not. Beside malloc's first arena, of 128 MB or 1 GB, these leave room for no structure
+  // heap. Not ASAN: its shadow memory is beyond any such limit. Not debug: its engine has another allocator.
+  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([188, 1084])(
+    "the structure heap grows within a limit of %d MB on data",
+    async limit => {
+      await using proc = Bun.spawn({
+        cmd: [
+          ...["sh", "-c", `ulimit -d ${limit * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+          `
+          const kept = [];
+          for (let i = 0; i < 50000; i++) kept.push({ ["a" + (i & 511)]: 1, ["b" + (i >> 9)]: 2 });
+          console.log(kept.length);
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("50000\n");
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // Where Linux never overcommits it keeps 1/32 of what a process has mapped from it, up to a reserve. The process only reads that it is so.
+  const filesOfSystem = ["/proc/sys/vm/overcommit_memory", "/proc/sys/vm/user_reserve_kbytes", "/proc/meminfo"];
+  const withOtherFiles = (from: (file: string) => string) => [
+    ...["unshare", "-Urm", "sh", "-c"],
+    filesOfSystem.map(file => `mount --bind ${from(file)} ${file} && `).join("") + `exec "$@"`,
+    "sh",
+  ];
+  const canMount =
+    isLinux &&
+    !isASAN &&
+    !isDebug &&
+    !!Bun.which("unshare") &&
+    Bun.spawnSync({ cmd: [...withOtherFiles(() => "/dev/null"), "true"], stdout: "ignore", stderr: "ignore" })
+      .exitCode === 0;
+  test.concurrent.skipIf(!canMount).each([
+    { free: 16384, reserve: 128, size: 4096 },
+    { free: 250, reserve: 128, size: 512 },
+    { free: 150, reserve: 128, size: 256 },
+    { free: 150, reserve: 16, size: 4096 },
+  ])(
+    "the structure heap has $size MB where $free MB can be committed and $reserve MB are kept at most",
+    async ({ free, reserve, size }) => {
+      using dir = tempDir("structure-heap-size", {
+        overcommit_memory: "2\n",
+        user_reserve_kbytes: `${reserve * 1024}\n`,
+        meminfo: readFileSync("/proc/meminfo", "utf8")
+          .replace(/^(CommitLimit:\s+)\d+/m, `$1${(1000 + free) * 1024}`)
+          .replace(/^(Committed_AS:\s+)\d+/m, `$1${1000 * 1024}`),
+      });
+      await using proc = Bun.spawn({
+        cmd: [
+          ...withOtherFiles(basename),
+          ...[bunExe(), "-e"],
+          `
+          const readOnly = require("fs").readFileSync("/proc/self/maps", "utf8").matchAll(/^(\\w+)-(\\w+) r--p \\S+ 00:00 0\\s*($|\\[anon)/gm);
+          const sizes = [...readOnly].map(([, start, end]) => Number((BigInt("0x" + end) - BigInt("0x" + start)) >> 20n));
+          console.log(Math.max(0, ...sizes));
+          `,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe(`${size - 16}\n`);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // A private mapping of a file takes all but 10 MB, as an arena of malloc may. The shapes take 28 MB of a heap of 32 MB or more.
+  const isOvercommitted = isLinux && readFileSync("/proc/sys/vm/overcommit_memory", "utf8") !== "2\n";
+  test.concurrent.skipIf(!isOvercommitted || isASAN || isDebug).each([245, 1140, 3000])(
+    "a structure heap that fits a limit of %d MB on data keeps its room",
+    async limit => {
+      using dir = tempDir("structure-heap-room", { sparse: "" });
+      await using proc = Bun.spawn({
+        cmd: [
+          ...["sh", "-c", `ulimit -d ${limit * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+          `
+          const fs = require("fs");
+          Bun.gc(true);
+          const left = ${limit} - (Number(/^VmData:\\s+(\\d+) kB$/m.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) >> 10);
+          fs.truncateSync("sparse", (left - 10) * 2 ** 20);
+          const kept = [Bun.mmap("sparse", { shared: false })];
+          for (let i = 1; i < 225000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
+          console.log(kept.length);
+          `,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("225000\n");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // The allocator's purge thread takes back what was freed 100 ms after the free. What a thread freed while the purge thread
   // was in the middle of a pass was left out for good: it stayed resident until the event loop went idle or something forced

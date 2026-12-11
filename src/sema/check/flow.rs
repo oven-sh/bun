@@ -154,6 +154,14 @@ impl Reference {
             && (self.path.iter()).all(|step| matches!(step.name.get(), AccessedName::Some(_)))
     }
 
+    /// True if the reference is `symbol`, or an access chain on it that `containsMatchingReference`
+    /// follows to that name. Only then is the name compared with a declaration.
+    fn is_rooted_at(&self, symbol: SymbolId) -> bool {
+        self.root == Root::Symbol(symbol)
+            && self.accesses == self.path.len()
+            && self.assigned == usize::MAX
+    }
+
     /// A reference that isn't an expression in the source: `root`, or `root.a.b`.
     fn synthetic(file: FileId, root: Root, path: SmallVec<[Step; 4]>, node: Node) -> Reference {
         Reference {
@@ -503,9 +511,9 @@ pub(super) struct FlowRunsIndex {
     /// lead up to it in its run, with nothing else that concerns `x` in between, calls aside. For
     /// any other entry: the entry itself. See `skip_compound_assignments`.
     first_compound_assignment: Vec<u32>,
-    /// The assignments at which a walk resolves the name of a key, in ascending order.
+    /// The assignments at which a walk for an access resolves the name of a key, in ascending
+    /// order.
     computed_key_nodes: Vec<u32>,
-    computed_key_nodes_about_names: Vec<u32>,
     /// The array mutations, sorted: the `root_key` of the array, or 0 if that doesn't tell whose it
     /// is, and the node. A walk for a reference of an automatic type may have something to do at
     /// each with its root, and at each with 0.
@@ -598,16 +606,15 @@ impl FlowRunsIndex {
                 next = next.min(node);
             }
         }
-        let keys = match reference.path.is_empty() {
-            true => &self.computed_key_nodes_about_names,
-            false => &self.computed_key_nodes,
-        };
-        let after = keys.partition_point(|&node| node <= flow.0);
-        if let Some(&node) = keys[..after].last() {
-            last = last.max(node);
-        }
-        if let Some(&node) = keys.get(after) {
-            next = next.min(node);
+        if !reference.path.is_empty() {
+            let keys = &self.computed_key_nodes;
+            let after = keys.partition_point(|&node| node <= flow.0);
+            if let Some(&node) = keys[..after].last() {
+                last = last.max(node);
+            }
+            if let Some(&node) = keys.get(after) {
+                next = next.min(node);
+            }
         }
         (last, next)
     }
@@ -1218,24 +1225,15 @@ trait NarrowingSubjects {
     fn is_full(&self) -> bool {
         false
     }
-    /// Called for a key whose name can only be resolved by a query (`is_computed_key`). Returns
-    /// true to bail out.
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool;
+    /// Called for a key whose name can only be resolved by a query (`is_computed_key`). A walk
+    /// resolves it only if its reference is an access: `isMatchingReference` compares the names of
+    /// two accesses before their objects. Returns true to bail out.
+    fn bails_on_computed_key(&mut self) -> bool;
     /// Called when the test has a `&&` or `||`, for which `narrow` returns the union of two types
     /// narrowed from its input. For a reference that isn't a subject, that's
     /// `getUnionType([t, t])`, which is errorType if `t` is a name's error type and neverType if
     /// it's another `never`.
     fn add_union(&mut self);
-}
-
-/// The references for which a walk resolves a key's name when it passes a flow node.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ResolvesKey {
-    /// `a[k] = v`, `if (a[k])`: only if the reference is an access. `isMatchingReference` compares
-    /// the names of two accesses before their objects.
-    ForAccess,
-    /// `a[k]?.b` (`optionalChainContainsReference`)
-    Always,
 }
 
 impl NarrowingSubjects for TestSubjects {
@@ -1256,7 +1254,7 @@ impl NarrowingSubjects for TestSubjects {
         self.state & TestSubjects::ANYTHING != 0
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self) -> bool {
         self.state |= TestSubjects::ANYTHING;
         true
     }
@@ -1273,8 +1271,9 @@ struct SubjectSet(u64);
 
 impl SubjectSet {
     const EVERYTHING: SubjectSet = SubjectSet(u64::MAX);
-    /// A key whose name is resolved for every reference (`ResolvesKey::Always`), or for an access.
-    const KEY: u64 = 1 << 63;
+    /// The bit that only `EVERYTHING` has.
+    const EVERY_REFERENCE: u64 = 1 << 63;
+    /// A key whose name a walk resolves if its reference is an access.
     const KEY_FOR_ACCESS: u64 = 1 << 62;
     /// In place of a first property: a subject with this root, whatever follows.
     const ANY_PROPERTY: u32 = u32::MAX - 1;
@@ -1319,11 +1318,8 @@ impl NodeSubjects {
             SubjectSet::bit(root, first) | SubjectSet::bit(root, SubjectSet::ANY_PROPERTY);
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
-        self.subjects.0 |= match resolves {
-            ResolvesKey::ForAccess => SubjectSet::KEY_FOR_ACCESS,
-            ResolvesKey::Always => SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS,
-        };
+    fn bails_on_computed_key(&mut self) -> bool {
+        self.subjects.0 |= SubjectSet::KEY_FOR_ACCESS;
         false
     }
 }
@@ -1363,8 +1359,8 @@ impl NarrowingSubjects for IndexedSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
-        self.about.bails_on_computed_key(resolves)
+    fn bails_on_computed_key(&mut self) -> bool {
+        self.about.bails_on_computed_key()
     }
 
     fn add_union(&mut self) {
@@ -1385,8 +1381,8 @@ impl NarrowingSubjects for AssertedSubjects<'_> {
         self.asserted.insert((root, SubjectSet::ANY_PROPERTY));
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
-        self.about.bails_on_computed_key(resolves)
+    fn bails_on_computed_key(&mut self) -> bool {
+        self.about.bails_on_computed_key()
     }
 
     fn add_union(&mut self) {
@@ -1403,9 +1399,9 @@ impl NarrowingSubjects for NodeAndTestSubjects<'_, '_> {
         self.1.add(root, first);
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
-        self.1.bails_on_computed_key(resolves);
-        self.0.bails_on_computed_key(resolves)
+    fn bails_on_computed_key(&mut self) -> bool {
+        self.1.bails_on_computed_key();
+        self.0.bails_on_computed_key()
     }
 
     fn add_union(&mut self) {
@@ -1446,7 +1442,6 @@ struct AssignmentSubjects<'a> {
     /// The node concerns the root whatever the reference's first property is.
     ignores_property: bool,
     resolves_key: bool,
-    resolves_key_for_names: bool,
 }
 
 impl NarrowingSubjects for AssignmentSubjects<'_> {
@@ -1461,9 +1456,8 @@ impl NarrowingSubjects for AssignmentSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, resolves: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self) -> bool {
         self.resolves_key = true;
-        self.resolves_key_for_names |= resolves == ResolvesKey::Always;
         false
     }
 
@@ -1484,7 +1478,7 @@ impl NarrowingSubjects for MutationSubjects<'_> {
         }
     }
 
-    fn bails_on_computed_key(&mut self, _: ResolvesKey) -> bool {
+    fn bails_on_computed_key(&mut self) -> bool {
         self.concerns_anything = true;
         true
     }
@@ -1802,6 +1796,124 @@ fn is_skipped_by_mark_node_assignments(kind: Kind) -> bool {
                 | Kind::JSTypeAliasDeclaration
                 | Kind::EnumDeclaration
         )
+}
+
+/// What a walk for an access has at a flow node as long as nothing has narrowed the access.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Unnarrowed {
+    /// The declared type.
+    Declared,
+    /// `unreachableNeverType`, or the `never` of a join that no path reaches.
+    Never,
+    /// The error type of a walk that got too deep.
+    Error,
+}
+
+/// A walk for an element access that looks for where `getTypeAtFlowNode` resolves its key. See
+/// `Checker::resolves_key_of_access`.
+struct KeyWalk {
+    reference: Reference,
+    /// The type of the access, if it's known. That's the declared type as long as nothing has
+    /// narrowed the access.
+    declared: Option<TypeId>,
+    /// `FlowState.reduceLabels`
+    reduced: Vec<(FlowId, FlowId)>,
+    /// `sharedFlows`
+    shared: FxHashMap<FlowId, Unnarrowed>,
+    /// `FlowState.depth`
+    depth: u32,
+}
+
+/// True if `isMatchingReference(access, target)` gets the name of `access`: `target` is an access
+/// too, under `!`, as the left side of an assignment or the right side of a comma.
+fn is_access_target(hir: &File, mut target: ExprId) -> bool {
+    loop {
+        target = match hir[target].kind {
+            ExprKind::Dot { .. } | ExprKind::Index { .. } => return true,
+            ExprKind::NonNull(operand) => operand,
+            ExprKind::Assign { target, .. } => target,
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                right,
+                ..
+            } => right,
+            _ => return false,
+        };
+    }
+}
+
+/// What `optionalChainContainsReference(e, ..)` compares with the reference: the expression that
+/// each link of the optional chain `e` is applied to, from the last link to the first.
+fn optional_chain_links(hir: &File, e: ExprId) -> impl Iterator<Item = ExprId> {
+    let mut source = Some(e);
+    // `IsOptionalChain`: the parser gives `x!` `NodeFlagsOptionalChain` when it finds a link
+    // without `?.` after it (`tryReparseOptionalChain`).
+    let mut is_before_link = false;
+    std::iter::from_fn(move || {
+        let (expression, chain) = match hir.checked_kind(source?) {
+            ExprKind::Dot { obj, chain, .. } | ExprKind::Index { obj, chain, .. } => (obj, chain),
+            ExprKind::Call(c) => (hir[c].callee, hir[c].chain),
+            ExprKind::NonNull(x) if is_before_link => (x, Chain::Continue),
+            _ => return None,
+        };
+        if chain == Chain::No {
+            return None;
+        }
+        is_before_link = chain == Chain::Continue;
+        // A parenthesized expression isn't a chain.
+        source = (!is_parenthesized(hir, expression)).then_some(expression);
+        Some(expression)
+    })
+}
+
+/// True if `e` is the `a` of `a?.b`, `a ?? b` or `a ??= b`, which `narrowType` tests for being
+/// non-nullish, not for truthiness.
+fn is_tested_for_presence(hir: &File, bound: &Bound, e: ExprId) -> bool {
+    let Parent::Expr(parent) = bound.parent_of_expr(e) else {
+        return false;
+    };
+    match hir.checked_kind(parent) {
+        ExprKind::Dot {
+            obj,
+            chain: Chain::Start,
+            ..
+        }
+        | ExprKind::Index {
+            obj,
+            chain: Chain::Start,
+            ..
+        } => obj == e,
+        ExprKind::Call(c) => hir[c].chain == Chain::Start && hir[c].callee == e,
+        ExprKind::Binary {
+            op: BinOp::Nullish,
+            left,
+            ..
+        } => left == e,
+        ExprKind::Assign {
+            op: Some(BinOp::Nullish),
+            target,
+            ..
+        } => target == e,
+        _ => false,
+    }
+}
+
+/// "A matching dotted name might also be an expando property on a function *expression*": true if
+/// `target` declares a constant, or a variable of a JavaScript file, whose initializer is a function
+/// expression or an arrow function. A walk for a property of that name goes on to what's before it.
+fn declares_function_expression(hir: &File, target: FlowTarget) -> bool {
+    let FlowTarget::Var(d) = target else {
+        return false;
+    };
+    let (declaration, init) = (&hir[d], hir[d].init);
+    init.is_some()
+        && (hir.is_js
+            || matches!(
+                declaration.kind,
+                VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+            ))
+        && matches!(hir[init].kind, ExprKind::Fn(f) if matches!(hir[f].kind, FnKind::Expr | FnKind::Arrow))
+        && !is_parenthesized(hir, init)
 }
 
 /// True for `x = y`, `x ??= y` and the like, and `(x = y)!`.
@@ -2831,18 +2943,16 @@ impl<'p, 's> Checker<'p, 's> {
                     at = obj;
                 }
                 ExprKind::Index { obj, index, .. } => {
-                    // The source's name is resolved first, whatever the target is. The target's
-                    // name is resolved only if the source has one.
-                    let source = if is_source {
-                        self.literal_key(file, index)
-                    } else if is_access {
-                        self.name_of_step(reference, remaining - 1)
-                    } else {
-                        None
-                    };
+                    // A target that isn't an access is rejected before any name is resolved. The
+                    // source's name is resolved first, and the target's only if the source has one.
                     if !is_access {
                         return false;
                     }
+                    let source = if is_source {
+                        self.literal_key(file, index)
+                    } else {
+                        self.name_of_step(reference, remaining - 1)
+                    };
                     let target = match source {
                         None => None,
                         Some(_) if is_source => self.name_of_step(reference, remaining - 1),
@@ -2863,12 +2973,7 @@ impl<'p, 's> Checker<'p, 's> {
                     remaining -= 1;
                     at = obj;
                 }
-                _ if remaining != 0 => {
-                    if !is_source {
-                        self.name_of_step(reference, remaining - 1);
-                    }
-                    return false;
-                }
+                _ if remaining != 0 => return false,
                 _ if is_source && reference.satisfies == 0 => return false,
                 ExprKind::Ident(name) => {
                     return reference.root == self.root_of_identifier(file, at, name);
@@ -3019,32 +3124,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// `optionalChainContainsReference(source, reference)`, where `source` is `e` without its
     /// parentheses. True if `e` is `reference?.a.b`, so if `e` has a value, so does the reference.
     fn optional_chain_contains(&mut self, reference: &Reference, e: ExprId) -> bool {
-        let hir = self.hir(reference.file);
-        let mut source = e;
-        // `IsOptionalChain`: the parser gives `x!` `NodeFlagsOptionalChain` when it finds a link
-        // without `?.` after it (`tryReparseOptionalChain`).
-        let mut is_before_link = false;
-        loop {
-            let (expression, chain) = match hir.checked_kind(source) {
-                ExprKind::Dot { obj, chain, .. } | ExprKind::Index { obj, chain, .. } => {
-                    (obj, chain)
-                }
-                ExprKind::Call(c) => (hir[c].callee, hir[c].chain),
-                ExprKind::NonNull(x) if is_before_link => (x, Chain::Continue),
-                _ => return false,
-            };
-            if chain == Chain::No {
-                return false;
-            }
-            if self.matches_prefix(reference, reference.path.len(), expression, true) {
-                return true;
-            }
-            if is_parenthesized(hir, expression) {
-                return false;
-            }
-            is_before_link = chain == Chain::Continue;
-            source = expression;
-        }
+        optional_chain_links(self.hir(reference.file), e)
+            .any(|link| self.matches_prefix(reference, reference.path.len(), link, true))
     }
 
     /// Returns `e` as an access to a discriminant property of the reference, if it is one.
@@ -3430,7 +3511,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let steps = (0..reference.path.len()).rev();
         if !is_constant_root
-            || (steps.clone()).any(|step| self.name_of_step(reference, step).is_none())
+            || (steps.clone()).any(|step| self.resolved_name_of_step(reference, step).is_none())
         {
             return false;
         }
@@ -3441,7 +3522,7 @@ impl<'p, 's> Checker<'p, 's> {
             else {
                 return false;
             };
-            let Some(name) = self.name_of_step(reference, step) else {
+            let Some(name) = self.resolved_name_of_step(reference, step) else {
                 return false;
             };
             let object = self.type_of_expr(file, obj);
@@ -3453,6 +3534,20 @@ impl<'p, 's> Checker<'p, 's> {
             at = obj;
         }
         true
+    }
+
+    /// The name of the property that the check of the access `reference.path[step]` found
+    /// (`resolvedSymbol`). `isConstantReference` reads that and calls no
+    /// `getAccessedPropertyName`: a key whose name isn't resolved yet names what its type names.
+    fn resolved_name_of_step(&mut self, reference: &Reference, step: usize) -> Option<Atom> {
+        match reference.path[step].name.get() {
+            AccessedName::Some(name) => Some(name),
+            AccessedName::None => None,
+            AccessedName::Unresolved(index) => {
+                let key = self.cached_type_of_expr(reference.file, index)?;
+                self.property_name_of_type(key)
+            }
+        }
     }
 
     /// `GetRootDeclaration(symbol.ValueDeclaration)` for a variable or a parameter. `None` for
@@ -3965,7 +4060,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `narrow` wouldn't run a query and would return its input type.
     fn is_test_about(&mut self, reference: &Reference, flow: FlowId, expr: ExprId) -> bool {
         let file = reference.file;
-        // Every comparison resolves the name of the reference's outermost key.
+        // A comparison with an access resolves the name of the reference's outermost key.
         if reference.unresolved.get() != 0 {
             cold_path();
             return true;
@@ -4322,13 +4417,7 @@ impl<'p, 's> Checker<'p, 's> {
                     obj
                 }
                 ExprKind::Index { obj, index, chain } => {
-                    let resolves = if is_link {
-                        ResolvesKey::Always
-                    } else {
-                        ResolvesKey::ForAccess
-                    };
-                    if Self::is_computed_key(trees, index) && about.bails_on_computed_key(resolves)
-                    {
+                    if Self::is_computed_key(trees, index) && about.bails_on_computed_key() {
                         return;
                     }
                     is_whole = false;
@@ -4366,36 +4455,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let file = reference.file;
         let hir = self.hir(file);
-        // The `a` of `a?.b`, `a ?? b` and `a ??= b` is tested for being non-nullish, not for
-        // truthiness.
-        if let Parent::Expr(parent) = self.bound(file).parent_of_expr(e) {
-            let is_tested_for_presence = match hir.checked_kind(parent) {
-                ExprKind::Dot {
-                    obj,
-                    chain: Chain::Start,
-                    ..
-                }
-                | ExprKind::Index {
-                    obj,
-                    chain: Chain::Start,
-                    ..
-                } => obj == e,
-                ExprKind::Call(c) => hir[c].chain == Chain::Start && hir[c].callee == e,
-                ExprKind::Binary {
-                    op: BinOp::Nullish,
-                    left,
-                    ..
-                } => left == e,
-                ExprKind::Assign {
-                    op: Some(BinOp::Nullish),
-                    target,
-                    ..
-                } => target == e,
-                _ => false,
-            };
-            if is_tested_for_presence {
-                return self.narrow_by_optionality(reference, ty, e, sense);
-            }
+        if is_tested_for_presence(hir, self.bound(file), e) {
+            return self.narrow_by_optionality(reference, ty, e, sense);
         }
         match hir.checked_kind(e) {
             ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. } | ExprKind::Index { .. } => {
@@ -4403,23 +4464,13 @@ impl<'p, 's> Checker<'p, 's> {
                 if let ExprKind::Ident(_) = hir[e].kind
                     && self.inline_level < 5
                     && !self.matches(reference, e)
+                    && let Some(test) = self.aliased_condition(file, e)
+                    && self.is_constant_reference(reference)
                 {
-                    let bound = self.bound(file);
-                    let symbol = bound.symbol_of_expr(e);
-                    if symbol.is_some()
-                        && bound.symbol(symbol).flags.contains(SymFlags::CONST)
-                        && self.is_constant_name(file, symbol)
-                        && let Some(pat) = self.name_of_value_declaration(file, symbol)
-                        && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
-                        && hir[d].ty.is_none()
-                        && hir[d].init.is_some()
-                        && self.is_constant_reference(reference)
-                    {
-                        self.inline_level += 1;
-                        let result = self.narrow(reference, ty, hir[d].init, sense);
-                        self.inline_level -= 1;
-                        return result;
-                    }
+                    self.inline_level += 1;
+                    let result = self.narrow(reference, ty, test, sense);
+                    self.inline_level -= 1;
+                    return result;
                 }
                 self.narrow_by_truthiness(reference, ty, e, false, sense)
             }
@@ -4462,6 +4513,24 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => ty,
         }
+    }
+
+    /// The initializer of the constant that `e` names, if it is declared without a type annotation.
+    /// `narrowType` tests a constant reference by that in place of the name.
+    fn aliased_condition(&self, file: FileId, e: ExprId) -> Option<ExprId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbol = bound.symbol_of_expr(e);
+        if symbol.is_some()
+            && bound.symbol(symbol).flags.contains(SymFlags::CONST)
+            && self.is_constant_name(file, symbol)
+            && let Some(pat) = self.name_of_value_declaration(file, symbol)
+            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
+            && hir[d].ty.is_none()
+            && hir[d].init.is_some()
+        {
+            return Some(hir[d].init);
+        }
+        None
     }
 
     /// `narrowTypeByOptionality`
@@ -6998,7 +7067,7 @@ impl<'p, 's> Checker<'p, 's> {
             (before_node.with_outer_functions).extend(about.subjects);
             let mut tested = about.subjects;
             if is_assignment {
-                tested.0 &= SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS;
+                tested.0 &= SubjectSet::KEY_FOR_ACCESS;
             }
             before_node.without_assignments.extend(tested);
             subjects[i] = before_node;
@@ -7244,20 +7313,17 @@ impl<'p, 's> Checker<'p, 's> {
             |step: &Step| step.name.get() == AccessedName::None && step.variable == Root::Other;
         // The bits of the subjects that the reference can be, and the first property of each of those subjects.
         let (about, firsts) = match path.first() {
-            _ if key == 0 => (SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS, [0; 2]),
-            _ if path.last().is_some_and(matches_nothing) => (
-                SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS | SubjectSet::bit(key, 0),
-                [0; 2],
-            ),
+            _ if key == 0 => (SubjectSet::KEY_FOR_ACCESS, [0; 2]),
+            _ if path.last().is_some_and(matches_nothing) => {
+                (SubjectSet::KEY_FOR_ACCESS | SubjectSet::bit(key, 0), [0; 2])
+            }
             // A test of `x.kind` narrows `x` only if it's a union.
             None if self.is_union(declared) => (
-                SubjectSet::KEY | SubjectSet::bit(key, SubjectSet::ANY_PROPERTY),
+                SubjectSet::bit(key, SubjectSet::ANY_PROPERTY),
                 [SubjectSet::ANY_PROPERTY; 2],
             ),
             None => (
-                SubjectSet::KEY
-                    | SubjectSet::bit(key, TestSubjects::NO_PROPERTY)
-                    | SubjectSet::bit(key, 0),
+                SubjectSet::bit(key, TestSubjects::NO_PROPERTY) | SubjectSet::bit(key, 0),
                 [TestSubjects::NO_PROPERTY, 0],
             ),
             Some(first) => {
@@ -7266,17 +7332,17 @@ impl<'p, 's> Checker<'p, 's> {
                     AccessedName::None | AccessedName::Unresolved(_) => 0,
                 };
                 (
-                    SubjectSet::KEY
-                        | SubjectSet::KEY_FOR_ACCESS
+                    SubjectSet::KEY_FOR_ACCESS
                         | SubjectSet::bit(key, first)
                         | SubjectSet::bit(key, 0),
                     [first, 0],
                 )
             }
         };
-        let about = SubjectSet(about);
-        // A bit of a set that is also that of a key is the key's. Another one may be that of another subject.
-        let keys = SubjectSet::KEY | SubjectSet::KEY_FOR_ACCESS;
+        let about = SubjectSet(about | SubjectSet::EVERY_REFERENCE);
+        // A bit of a set that is also one of these is the key's, or that of every reference. Another one may be that of
+        // another subject.
+        let keys = SubjectSet::EVERY_REFERENCE | SubjectSet::KEY_FOR_ACCESS;
         let is_hit = |hit: u64, first: &u32| hit & SubjectSet::bit(key, *first) != 0;
         // `getTypeAtFlowAssignment` returns any declared type but a union as it is, and `x += 1` the base of a type
         // that is the declared one.
@@ -9558,7 +9624,6 @@ impl<'p, 's> Checker<'p, 's> {
         if let FlowTarget::Expr(e) = target
             && let ExprKind::Ident(name) = hir[e].kind
             && reference.assigned == usize::MAX
-            && reference.unresolved.get() == 0
         {
             let symbol = bound.symbol_of_expr(e);
             let root = match symbol.is_none() {
@@ -9569,20 +9634,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return AtAssignment::Unaffected;
             }
         }
-        // The name is compared with a declaration if `containsMatchingReference` gets that far.
-        let declares = |pat: PatId| {
-            reference.root == Root::Symbol(bound.pat_symbol[pat.idx()])
-                && reference.accesses == reference.path.len()
-                && reference.assigned == usize::MAX
-        };
-        // Both resolve each access's name before they look at a declaration.
-        if reference.unresolved.get() != 0 && !matches!(target, FlowTarget::Expr(_)) {
-            cold_path();
-            let len = reference.path.len();
-            for step in (len - reference.accesses..len).rev() {
-                self.name_of_step(reference, step);
-            }
-        }
+        let declares = |pat: PatId| reference.is_rooted_at(bound.pat_symbol[pat.idx()]);
         // `isMatchingReference(f.reference, node)`, or else `containsMatchingReference(f.reference, node)`
         let is_matching = match target {
             FlowTarget::Var(d) if declares(hir[d].pat) => reference.path.is_empty(),
@@ -9598,17 +9650,7 @@ impl<'p, 's> Checker<'p, 's> {
             return AtAssignment::Type(TypeId::UNREACHABLE_NEVER);
         }
         if !is_matching {
-            // "A matching dotted name might also be an expando property on a function *expression*"
-            if let FlowTarget::Var(d) = target
-                && let Some(init) = hir[d].init.some()
-                && (hir.is_js
-                    || matches!(
-                        hir[d].kind,
-                        VarKind::Const | VarKind::Using | VarKind::AwaitUsing
-                    ))
-                && matches!(hir[init].kind, ExprKind::Fn(f) if matches!(hir[f].kind, FnKind::Expr | FnKind::Arrow))
-                && !is_parenthesized(hir, init)
-            {
+            if declares_function_expression(hir, target) {
                 return AtAssignment::Antecedent(Pending::Nothing);
             }
             return AtAssignment::Type(declared);
@@ -11073,7 +11115,6 @@ impl<'p, 's> Checker<'p, 's> {
         let mut assignments = Vec::new();
         let mut deep_assignments = Vec::new();
         let mut computed_key_nodes = Vec::new();
-        let mut computed_key_nodes_about_names = Vec::new();
         let mut array_mutations = Vec::new();
         for (i, &node) in bound.flow.iter().enumerate() {
             let (Flow::Assign { before, .. }
@@ -11127,7 +11168,6 @@ impl<'p, 's> Checker<'p, 's> {
                 assignments: &mut assignments,
                 ignores_property: false,
                 resolves_key: false,
-                resolves_key_for_names: false,
             };
             let declared = match target {
                 FlowTarget::Expr(e) => {
@@ -11155,9 +11195,6 @@ impl<'p, 's> Checker<'p, 's> {
             }
             if about.resolves_key {
                 computed_key_nodes.push(i as u32);
-            }
-            if about.resolves_key_for_names {
-                computed_key_nodes_about_names.push(i as u32);
             }
         }
         assignments.sort_by_u64(|&(root, first, _)| number_of_pair(root, first));
@@ -11244,7 +11281,6 @@ impl<'p, 's> Checker<'p, 's> {
             deep_assignments,
             first_compound_assignment,
             computed_key_nodes,
-            computed_key_nodes_about_names,
             array_mutations,
         }
     }
@@ -11812,6 +11848,580 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.every_type(ty, |c, m| {
             switch_types.contains(&c.with_freshness(m, false))
         }))
+    }
+
+    // ───────────────────────────── keys that a walk resolves ─────────────────────────────
+
+    /// Not in tsgo. True if `getFlowTypeOfReference` for the element access `e` gets the name of
+    /// `e` (`getAccessedPropertyName`), which resolves a key `a.b` as an entity name. It does so
+    /// where it compares `e` with another access (`isMatchingReference`) and at a loop
+    /// (`getFlowReferenceKey`). Nothing narrows `e` before that, so the walk is followed with the
+    /// declared type, which is the type of `e` if the walk never gets there. The walk for another
+    /// access that is compared with `e` gets the name too, and isn't followed.
+    pub(super) fn resolves_key_of_access(&mut self, file: FileId, e: ExprId) -> bool {
+        let mut walk = KeyWalk {
+            reference: self.reference_of(file, e),
+            declared: self.cached_type_of_expr(file, e),
+            reduced: Vec::new(),
+            shared: FxHashMap::default(),
+            depth: 0,
+        };
+        let flow = self.bound(file).flow_of_expr(e);
+        self.unnarrowed_type_at(&mut walk, flow).is_break()
+    }
+
+    /// `getTypeAtFlowNode` for `walk`. Breaks where it resolves the key.
+    fn unnarrowed_type_at(
+        &mut self,
+        walk: &mut KeyWalk,
+        mut flow: FlowId,
+    ) -> ControlFlow<(), Unnarrowed> {
+        let depth = walk.depth;
+        if depth == MAX_FLOW_DEPTH || self.is_stack_low() {
+            return ControlFlow::Continue(Unnarrowed::Error);
+        }
+        walk.depth += 1;
+        let file = walk.reference.file;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // The shared nodes that this invocation, and the ones that it stands for, have passed.
+        let mut shared: SmallVec<[FlowId; 2]> = SmallVec::new();
+        let found = loop {
+            if bound.is_shared(flow) {
+                if let Some(&known) = walk.shared.get(&flow) {
+                    break known;
+                }
+                shared.push(flow);
+            }
+            // Where tsgo asks for the type at the antecedent first and then finds nothing to
+            // narrow, the walk goes on here, one invocation deeper.
+            let (before, is_nested) = match bound.flow[flow.idx()] {
+                // A walk for an access ends at the start of its function.
+                Flow::Unreachable | Flow::Start { .. } | Flow::StartInvoked { .. } => {
+                    break Unnarrowed::Declared;
+                }
+                // `getTypeAtFlowAssignment`
+                Flow::Assign { before, target } => {
+                    let reference = &walk.reference;
+                    // `isMatchingReference(f.reference, node)`, or else
+                    // `containsMatchingReference(f.reference, node)`
+                    let assigns_object = match target {
+                        FlowTarget::Expr(e) if is_access_target(hir, e) => {
+                            return ControlFlow::Break(());
+                        }
+                        FlowTarget::Expr(e) => self.contains_matching_reference(reference, e),
+                        FlowTarget::Var(d) => {
+                            reference.is_rooted_at(bound.pat_symbol[hir[d].pat.idx()])
+                        }
+                        FlowTarget::Pat(p) => reference.is_rooted_at(bound.pat_symbol[p.idx()]),
+                    };
+                    if !assigns_object {
+                        if self.for_in_resolves_key(file, target) {
+                            return ControlFlow::Break(());
+                        }
+                        (before, false)
+                    } else if !self.is_reachable(file, flow) {
+                        break Unnarrowed::Never;
+                    } else if declares_function_expression(hir, target) {
+                        (before, true)
+                    } else {
+                        break Unnarrowed::Declared;
+                    }
+                }
+                // `getTypeAtFlowCall`
+                Flow::Call { before, call } => match self.effects_signature(file, call) {
+                    Some(sig) if self.sig_predicate(sig).is_some_and(|it| it.asserts) => {
+                        if self.assertion_resolves_key(walk, call, sig) {
+                            return ControlFlow::Break(());
+                        }
+                        if self.asserts_false_expression(file, call, sig) {
+                            self.unnarrowed_type_at(walk, before)?;
+                            break Unnarrowed::Never;
+                        }
+                        (before, true)
+                    }
+                    Some(sig) if self.sig_return(sig).is_never() => break Unnarrowed::Never,
+                    _ => (before, false),
+                },
+                // `getTypeAtFlowCondition` narrows nothing that no path reaches.
+                Flow::Cond {
+                    before,
+                    expr,
+                    sense,
+                } => {
+                    if self.test_resolves_key(walk, expr, sense, 0) {
+                        match self.unnarrowed_type_at(walk, before)? {
+                            Unnarrowed::Never => break Unnarrowed::Never,
+                            Unnarrowed::Declared | Unnarrowed::Error => {
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                    (before, true)
+                }
+                Flow::Switch { before, stmt, from } => {
+                    if self.switch_resolves_key(walk, stmt, from) {
+                        return ControlFlow::Break(());
+                    }
+                    (before, true)
+                }
+                Flow::Reduce {
+                    before,
+                    label,
+                    instead,
+                } => {
+                    walk.reduced.push((label, instead));
+                    let found = self.unnarrowed_type_at(walk, before);
+                    walk.reduced.pop();
+                    break found?;
+                }
+                Flow::Label { .. } => match *branch_label_antecedents(bound, flow, &walk.reduced) {
+                    [only] => (only, false),
+                    ref antecedents => break self.unnarrowed_type_at_join(walk, antecedents)?,
+                },
+                Flow::Loop { start, len } => match *bound.edges(start, len) {
+                    [] => break Unnarrowed::Declared,
+                    [only] => (only, false),
+                    // `getFlowReferenceKey`
+                    _ => return ControlFlow::Break(()),
+                },
+                Flow::ArrayMutation { before, .. } => (before, false),
+            };
+            if is_nested {
+                if walk.depth == MAX_FLOW_DEPTH {
+                    break Unnarrowed::Error;
+                }
+                walk.depth += 1;
+            }
+            flow = before;
+        };
+        walk.depth = depth;
+        for passed in shared {
+            walk.shared.insert(passed, found);
+        }
+        ControlFlow::Continue(found)
+    }
+
+    /// `getTypeAtFlowBranchLabel`: the first antecedent that has the declared type ends the walk.
+    fn unnarrowed_type_at_join(
+        &mut self,
+        walk: &mut KeyWalk,
+        antecedents: &[FlowId],
+    ) -> ControlFlow<(), Unnarrowed> {
+        let file = walk.reference.file;
+        let bound = self.bound(file);
+        let mut joined = Unnarrowed::Never;
+        // The path that bypasses a `switch` comes last, and only counts if the `switch` isn't
+        // exhaustive.
+        let mut bypass = None;
+        for &antecedent in antecedents {
+            if bypass.is_none()
+                && let Flow::Switch {
+                    stmt,
+                    from: Flow::NO_CLAUSE,
+                    ..
+                } = bound.flow[antecedent.idx()]
+            {
+                bypass = Some((antecedent, stmt));
+                continue;
+            }
+            match self.unnarrowed_type_at(walk, antecedent)? {
+                Unnarrowed::Declared => return ControlFlow::Continue(Unnarrowed::Declared),
+                Unnarrowed::Never => {}
+                Unnarrowed::Error => joined = Unnarrowed::Error,
+            }
+        }
+        if let Some((antecedent, stmt)) = bypass {
+            let found = self.unnarrowed_type_at(walk, antecedent)?;
+            if found != Unnarrowed::Never && !self.is_exhaustive_switch(file, stmt) {
+                joined = found;
+            }
+        }
+        ControlFlow::Continue(joined)
+    }
+
+    /// "for (const _ in ref) acts as a nonnull on ref": true if `target` is the `k` of
+    /// `for (const k in x)` and the access is compared with `x`, or with a link of its chain.
+    fn for_in_resolves_key(&mut self, file: FileId, target: FlowTarget) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        if let FlowTarget::Var(d) = target
+            && let stmt = bound.var_stmt[d.idx()]
+            && stmt.is_some()
+            && let Parent::Stmt(owner) = bound.parent_of_stmt(stmt)
+            && let StmtKind::ForIn { left, expr, .. } = hir[owner].kind
+            && left == stmt
+        {
+            return is_access_target(hir, expr)
+                || !is_parenthesized(hir, expr) && self.has_named_link(file, expr);
+        }
+        false
+    }
+
+    /// True if one of the links of the optional chain `e` is an access with a name.
+    /// `optionalChainContainsReference(e, access)` gets that name, and then the name of `access`.
+    fn has_named_link(&mut self, file: FileId, e: ExprId) -> bool {
+        let hir = self.hir(file);
+        optional_chain_links(hir, e).any(|link| {
+            let mut source = link;
+            loop {
+                source = match hir.checked_kind(source) {
+                    ExprKind::Dot { .. } => return true,
+                    ExprKind::Index { index, .. } => {
+                        return self.literal_key(file, index).is_some();
+                    }
+                    ExprKind::NonNull(x)
+                    | ExprKind::Satisfies { expr: x, .. }
+                    | ExprKind::Binary {
+                        op: BinOp::Comma,
+                        right: x,
+                        ..
+                    } => x,
+                    _ => return false,
+                };
+            }
+        })
+    }
+
+    /// `getDiscriminantPropertyAccess` for the name `e`: true if the access has a union type and
+    /// `e` is a constant that holds a property of another access, `const k = x.y.kind` or
+    /// `const { kind: k } = x.y`. The two accesses are compared.
+    fn alias_resolves_key(&mut self, walk: &KeyWalk, e: ExprId) -> bool {
+        let file = walk.reference.file;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let symbol = bound.symbol_of_expr(e);
+        if !matches!(hir[e].kind, ExprKind::Ident(_))
+            || !walk
+                .declared
+                .is_some_and(|declared| self.is_union(declared))
+            || symbol.is_none()
+            || !bound.symbol(symbol).flags.contains(SymFlags::CONST)
+            || !self.is_constant_name(file, symbol)
+        {
+            return false;
+        }
+        let Some(pat) = self.name_of_value_declaration(file, symbol) else {
+            return false;
+        };
+        let is_candidate = |d: VarDeclId| hir[d].ty.is_none() && hir[d].init.is_some();
+        match bound.pat_parent[pat.idx()] {
+            PatParent::Var(d) if is_candidate(d) => matches!(
+                hir.checked_kind(hir[d].init),
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if is_access_target(hir, obj)
+            ),
+            element @ (PatParent::Prop(pattern, _) | PatParent::Elem(pattern, _)) => {
+                matches!(bound.pat_parent[pattern.idx()], PatParent::Var(d)
+                    if is_candidate(d)
+                        && element.initializer(hir).is_none()
+                        && matches!(hir[hir[d].init].kind, ExprKind::Dot { .. } | ExprKind::Index { .. }))
+            }
+            _ => false,
+        }
+    }
+
+    /// `isConstantReference` for the element access `reference`. It goes by the property that the
+    /// check of the access found (`resolvedSymbol`), which the type of the key names: a key that
+    /// is worth resolving has no name of its own.
+    fn is_constant_access(&mut self, reference: &Reference) -> bool {
+        let file = reference.file;
+        let hir = self.hir(file);
+        let ExprKind::Index { obj, index, .. } = hir.checked_kind(reference.at) else {
+            return false;
+        };
+        let is_reference = matches!(
+            hir[obj].kind,
+            ExprKind::Ident(_) | ExprKind::This | ExprKind::Dot { .. } | ExprKind::Index { .. }
+        );
+        if !is_reference || is_parenthesized(hir, obj) {
+            return false;
+        }
+        let object = self.reference_of(file, obj);
+        if !self.is_constant_reference(&object) {
+            return false;
+        }
+        let (Some(object), Some(key)) = (
+            self.cached_type_of_expr(file, obj),
+            self.cached_type_of_expr(file, index),
+        ) else {
+            return false;
+        };
+        let Some(name) = self.property_name_of_type(key) else {
+            return false;
+        };
+        let object = self.non_nullable(object);
+        let object = self.apparent_type(object);
+        self.is_readonly_property(object, name)
+    }
+
+    /// True if `in` or `hasOwnProperty` gets the name of the access to tell whether the test is
+    /// about it: its type has the missing type, and `object` is its object.
+    fn presence_test_resolves_key(&mut self, walk: &KeyWalk, object: ExprId) -> bool {
+        let reference = &walk.reference;
+        reference.accesses != 0
+            && walk
+                .declared
+                .is_some_and(|declared| self.contains_missing_type(declared))
+            && self.matches_prefix(reference, reference.path.len() - 1, object, false)
+    }
+
+    /// `narrowType` by the test `e` for the access of `walk`, which nothing has narrowed: true if
+    /// it gets the name of the access. `level` counts the constants followed so far.
+    fn test_resolves_key(&mut self, walk: &KeyWalk, e: ExprId, sense: bool, level: u32) -> bool {
+        if self.is_stack_low() {
+            return false;
+        }
+        let file = walk.reference.file;
+        let hir = self.hir(file);
+        // `narrowTypeByOptionality`. A parenthesized operand is no name.
+        if is_tested_for_presence(hir, self.bound(file), e) {
+            return is_access_target(hir, e)
+                || !is_parenthesized(hir, e) && self.alias_resolves_key(walk, e);
+        }
+        let strict = self.p.files.options.strict_null_checks;
+        match hir.checked_kind(e) {
+            // `narrowTypeByTruthiness`
+            ExprKind::Dot { .. } | ExprKind::Index { .. } => true,
+            ExprKind::Ident(_) => {
+                // `const ok = test; if (ok)`
+                if level < 5
+                    && let Some(test) = self.aliased_condition(file, e)
+                    && self.is_constant_access(&walk.reference)
+                {
+                    return self.test_resolves_key(walk, test, sense, level + 1);
+                }
+                self.alias_resolves_key(walk, e)
+            }
+            ExprKind::Call(c) => self.call_resolves_key(walk, e, c, sense),
+            ExprKind::NonNull(x) | ExprKind::Satisfies { expr: x, .. } => {
+                self.test_resolves_key(walk, x, sense, level)
+            }
+            ExprKind::Unary {
+                op: UnOp::Not,
+                operand,
+            } => self.test_resolves_key(walk, operand, !sense, level),
+            ExprKind::Assign {
+                op: None | Some(BinOp::Or | BinOp::And | BinOp::Nullish),
+                target,
+                value,
+            } => self.test_resolves_key(walk, value, sense, level) || is_access_target(hir, target),
+            ExprKind::Binary { op, left, right } => match op {
+                BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => {
+                    self.comparison_resolves_key(walk, op, left, right, sense, level)
+                }
+                // `narrowTypeByInstanceof`
+                BinOp::Instanceof => {
+                    let left = Self::reference_candidate_in(hir, left);
+                    is_access_target(hir, left)
+                        || sense && strict && self.has_named_link(file, left)
+                }
+                BinOp::In => {
+                    let right = Self::reference_candidate_in(hir, right);
+                    let is_name = !matches!(hir[left].kind, ExprKind::PrivateIdentifier(_))
+                        || is_parenthesized(hir, left);
+                    // `"a" in x` narrows `x.a` by presence.
+                    is_name
+                        && self.presence_test_resolves_key(walk, right)
+                        && (self.cached_type_of_expr(file, left))
+                            .is_some_and(|key| self.property_name_of_type(key).is_some())
+                        || is_access_target(hir, right)
+                }
+                BinOp::Comma => self.test_resolves_key(walk, right, sense, level),
+                BinOp::And | BinOp::Or => {
+                    self.test_resolves_key(walk, left, sense, level)
+                        || self.test_resolves_key(walk, right, sense, level)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `narrowTypeByBinaryExpression` for `left == right` and the like.
+    fn comparison_resolves_key(
+        &mut self,
+        walk: &KeyWalk,
+        op: BinOp,
+        left: ExprId,
+        right: ExprId,
+        sense: bool,
+        level: u32,
+    ) -> bool {
+        let file = walk.reference.file;
+        let hir = self.hir(file);
+        let strict = self.p.files.options.strict_null_checks;
+        let (l, r) = (
+            Self::reference_candidate_in(hir, left),
+            Self::reference_candidate_in(hir, right),
+        );
+        // `narrowTypeByTypeof`
+        if let (
+            ExprKind::Unary {
+                op: UnOp::Typeof,
+                operand,
+            },
+            ExprKind::String(_),
+        )
+        | (
+            ExprKind::String(_),
+            ExprKind::Unary {
+                op: UnOp::Typeof,
+                operand,
+            },
+        ) = (hir[l].kind, hir[r].kind)
+        {
+            let operand = Self::reference_candidate_in(hir, operand);
+            return is_access_target(hir, operand)
+                || strict && self.has_named_link(file, operand)
+                || self.alias_resolves_key(walk, operand);
+        }
+        if is_access_target(hir, l)
+            || is_access_target(hir, r)
+            || strict && (self.has_named_link(file, l) || self.has_named_link(file, r))
+            || self.alias_resolves_key(walk, l)
+            || self.alias_resolves_key(walk, r)
+        {
+            return true;
+        }
+        // `narrowTypeByBooleanComparison`: `test(x) === true`, `true === test(x)`
+        for (test, literal) in [(l, r), (r, l)] {
+            if matches!(hir[literal].kind, ExprKind::True | ExprKind::False) {
+                let is_true = matches!(hir[literal].kind, ExprKind::True);
+                let is_equal = matches!(op, BinOp::EqEq | BinOp::EqEqEq);
+                return self.test_resolves_key(walk, test, (is_true == is_equal) == sense, level);
+            }
+        }
+        false
+    }
+
+    /// `narrowTypeByCallExpression`
+    fn call_resolves_key(&mut self, walk: &KeyWalk, call: ExprId, c: CallId, sense: bool) -> bool {
+        let reference = &walk.reference;
+        let file = reference.file;
+        let hir = self.hir(file);
+        let data = &hir[c];
+        // `hasMatchingArgument`: true for an argument or a receiver that is the object of the
+        // access, and it looks no further.
+        let mut has_object = false;
+        for argument in hir.ids(data.args) {
+            if is_access_target(hir, argument) {
+                return true;
+            }
+            if self.contains_matching_reference(reference, argument) {
+                has_object = true;
+                break;
+            }
+            if !is_parenthesized(hir, argument) && self.has_named_link(file, argument) {
+                return true;
+            }
+        }
+        let receiver = match hir.checked_kind(data.callee) {
+            ExprKind::Dot { obj, name, .. } if !is_parenthesized(hir, data.callee) => {
+                Some((obj, name))
+            }
+            _ => None,
+        };
+        if !has_object && let Some((obj, _)) = receiver {
+            if is_access_target(hir, obj) {
+                return true;
+            }
+            has_object = self.contains_matching_reference(reference, obj);
+        }
+        // `x?.isFoo(y)` may be falsy because `x` is nullish.
+        if has_object
+            && (sense || data.chain == Chain::No)
+            && let Some(sig) = self.effects_signature(file, call)
+            && let Some(predicate) = self.sig_predicate(sig)
+            && !predicate.asserts
+        {
+            return self.predicate_resolves_key(walk, predicate, c);
+        }
+        // `x.hasOwnProperty("a")` narrows `x.a` like `"a" in x`.
+        matches!(receiver, Some((obj, name))
+            if self.atoms().bytes(name) == b"hasOwnProperty"
+                && data.args.len() == 1
+                && self.presence_test_resolves_key(walk, Self::reference_candidate_in(hir, obj)))
+    }
+
+    /// `narrowTypeByTypePredicate`
+    fn predicate_resolves_key(&mut self, walk: &KeyWalk, predicate: Predicate, c: CallId) -> bool {
+        let file = walk.reference.file;
+        let hir = self.hir(file);
+        let Some(subject) = self.get_type_predicate_argument(file, predicate, c) else {
+            return false;
+        };
+        // The receiver is taken without its parentheses, but an argument is taken as written, and a
+        // parenthesized argument is neither an optional chain nor a name.
+        is_access_target(hir, subject)
+            || !(predicate.param.is_some() && is_parenthesized(hir, subject))
+                && (self.p.files.options.strict_null_checks && self.has_named_link(file, subject)
+                    || self.alias_resolves_key(walk, subject))
+    }
+
+    /// `getTypeAtFlowCall` for `call`, whose effects signature `sig` asserts something.
+    fn assertion_resolves_key(&mut self, walk: &KeyWalk, call: ExprId, sig: SigId) -> bool {
+        let file = walk.reference.file;
+        let (ExprKind::Call(c), Some(predicate)) =
+            (self.hir(file)[call].kind, self.sig_predicate(sig))
+        else {
+            return false;
+        };
+        match predicate.ty {
+            Some(_) => self.predicate_resolves_key(walk, predicate, c),
+            // `narrowTypeByAssertion`: `asserts x`. `asserts this` narrows nothing.
+            None if predicate.param.is_some() => self
+                .get_type_predicate_argument(file, predicate, c)
+                .is_some_and(|asserted| self.test_resolves_key(walk, asserted, true, 0)),
+            None => false,
+        }
+    }
+
+    /// `getTypeAtSwitchClause`
+    fn switch_resolves_key(&mut self, walk: &KeyWalk, stmt: StmtId, from: u32) -> bool {
+        let file = walk.reference.file;
+        let hir = self.hir(file);
+        let StmtKind::Switch {
+            expr: subject,
+            cases,
+        } = hir[stmt].kind
+        else {
+            return false;
+        };
+        if is_access_target(hir, subject) {
+            return true;
+        }
+        let strict = self.p.files.options.strict_null_checks;
+        match hir[subject].kind {
+            // A parenthesized chain isn't a chain.
+            ExprKind::Unary {
+                op: UnOp::Typeof,
+                operand,
+            } => {
+                is_access_target(hir, operand)
+                    || strict
+                        && !is_parenthesized(hir, operand)
+                        && self.has_named_link(file, operand)
+            }
+            // `narrowTypeBySwitchOnTrue`: the tests before the clauses entered are false. With
+            // `default` among those, so are the tests after them. Otherwise one of theirs is true.
+            ExprKind::True => {
+                let (from, to) = entered_clauses(hir, cases, from);
+                let has_default = from == to || (from..to).any(|i| hir[cases.at(i)].test.is_none());
+                let (rest, sense) = match has_default {
+                    true => (to..cases.len(), false),
+                    false => (from..to, true),
+                };
+                let tests = (0..from)
+                    .map(|i| (i, false))
+                    .chain(rest.map(|i| (i, sense)));
+                tests
+                    .map(|(i, sense)| (hir[cases.at(i)].test, sense))
+                    .any(|(test, sense)| {
+                        test.is_some() && self.test_resolves_key(walk, test, sense, 0)
+                    })
+            }
+            _ => {
+                strict && self.has_named_link(file, subject)
+                    || self.alias_resolves_key(walk, subject)
+            }
+        }
     }
 
     // ───────────────────────────── the rest ─────────────────────────────

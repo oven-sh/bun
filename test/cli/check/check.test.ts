@@ -31222,7 +31222,8 @@ export const u = used;
         // To see whether this is a member of an enum, `policy.in` is resolved as an entity name, and `policy` as a namespace.
         "b.ts": file("policy.in.x", "{ in: { x: number } }"),
         "c.ts": file("policy.name", "{ name: string }"),
-        // Control flow analysis resolves the key of `k[policy.name]` where it compares references: at the assignment in d.ts.
+        // Control flow analysis resolves the key of `k[policy.name]` where it compares `k[policy.name]` with another
+        // access: with `s.data` in f.ts. The declaration of `policy` in d.ts is no access.
         "d.ts": `import { policy, used } from "./a";
 export function f(s: { data: { name: string } }, k: Record<string, number>) {
   const policy = s.data;
@@ -31236,11 +31237,159 @@ export function f(policy: { name: string }, k: Record<string, number>) {
 }
 export const u = used;
 `,
+        "f.ts": `import { policy, used } from "./a";
+export function f(s: { data?: { name: string } }, k: Record<string, number>) {
+  if (!s.data) return 0;
+  const policy = s.data;
+  return k[policy.name];
+}
+export const u = used;
+`,
       });
       const { stdout, exitCode } = await check(dir, ["--noUnusedLocals", "true"]);
       expect(stdout).toMatchInlineSnapshot(`
         "c.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        d.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
         e.ts(1,10): error TS6133: 'policy' is declared but its value is never read."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("resolves the key of `k[a.b]` where control flow analysis compares it with another access", async () => {
+      // The key is resolved as an entity name, which counts the import that `policy` shadows as used.
+      const file = (
+        before: string,
+        k = "Record<string, number>",
+        name = "string",
+      ) => `import { policy, used } from "./a";
+export function f(policy: { name: ${name} }, k: ${k}, s: { on: boolean; inner: { on: boolean } }, flag: boolean) {
+  ${before}
+  return k[policy.name];
+}
+export const u = used;
+`;
+      using dir = project({
+        "a.ts": `export const policy = { name: "x" };\nexport const used = 1;\n`,
+        "globals.d.ts": `declare function assert(value: unknown): asserts value;
+declare function fail(): never;
+declare function has<T extends object>(object: T, key: PropertyKey): key is keyof T;
+`,
+        "name.ts": file("if (flag) return 0;"),
+        "access.ts": file("if (s.on) return 0;"),
+        // Where paths join, the first one that leaves `k[policy.name]` as it is declared ends the walk.
+        "name-first.ts": file("if (flag || s.on) console.log(1);"),
+        "access-first.ts": file("if (s.on || flag) console.log(1);"),
+        "assigned-name.ts": file("flag = true;"),
+        "assigned-access.ts": file("s.on = true;"),
+        // An assignment to `k` ends the walk too.
+        "assigned-object.ts": file("s.on = true;\n  k = {};"),
+        // At a loop, the key is part of what the type of `k[policy.name]` is stored under.
+        "loop.ts": file("while (flag) flag = false;"),
+        "asserted-name.ts": file("assert(flag);"),
+        "asserted-access.ts": file("assert(s.on);"),
+        // No path leads on from a call that never returns.
+        "never.ts": file("if (flag) {\n    s.on = true;\n    fail();\n  }"),
+        // `has` narrows its second argument, and that is an access.
+        "guard.ts": file("if (!has(k, policy.name)) return 0;"),
+        // `on` stands for a property of `s.inner`, so `k[policy.name]` is compared with `s.inner` if its type is a union.
+        "discriminant.ts": file("const { on } = s.inner;\n  if (on) return 0;", "Record<string, number | undefined>"),
+        "no-union.ts": file("const { on } = s.inner;\n  if (on) return 0;"),
+        // `on` is tested as `s.on` where what is narrowed can't have changed since: a readonly property of a parameter.
+        "constant.ts": file(
+          "const on = s.on;\n  if (on) return 0;",
+          "{ readonly [K in typeof policy.name]: number }",
+          `"x"`,
+        ),
+        "not-readonly.ts": file(
+          "const on = s.on;\n  if (on) return 0;",
+          "{ [K in typeof policy.name]: number }",
+          `"x"`,
+        ),
+      });
+      const { stdout, exitCode } = await check(dir, ["--noUnusedLocals", "true"]);
+      expect(stdout).toMatchInlineSnapshot(`
+        "asserted-name.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        assigned-name.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        assigned-object.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        name-first.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        name.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        never.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        no-union.ts(1,10): error TS6133: 'policy' is declared but its value is never read.
+        not-readonly.ts(1,10): error TS6133: 'policy' is declared but its value is never read."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a test or an assignment of a name doesn't resolve the key of an element access", async () => {
+      using dir = project({
+        // `table[k]?.b` is compared with what is narrowed. That takes the name of `k`, and so the type of `z`, only if
+        // what is narrowed is an access too.
+        "link.ts": `declare const table: Record<string, { b: number } | undefined>;
+declare const held: { y: string | number };
+export function name() {
+  let y: string | number = 0;
+  while (true) {
+    const z = { name: "n", v: y };
+    const k = z.name;
+    if (table[k]?.b) {
+    } else {
+      y = "s";
+    }
+  }
+}
+export function access() {
+  held.y = 0;
+  while (true) {
+    const z = { name: "n", v: held.y };
+    const k = z.name;
+    if (table[k]?.b) {
+    } else {
+      held.y = "s";
+    }
+  }
+}
+`,
+        // Here `r[k]` is narrowed, and compared with what is assigned or tested. `ok` is a test of a name as well.
+        "reference.ts": `declare const source: Record<string, number>;
+declare const other: { p: number };
+export function name(u: number) {
+  let y: string | number = 0;
+  while (true) {
+    const z = { name: "n", v: y };
+    const k: string = z.name;
+    const r = source;
+    u = 1;
+    y = r[k] ? "s" : 1;
+  }
+}
+export function access() {
+  let y: string | number = 0;
+  while (true) {
+    const z = { name: "n", v: y };
+    const k: string = z.name;
+    const r = source;
+    other.p = 1;
+    y = r[k] ? "s" : 1;
+  }
+}
+export function constant(u: number) {
+  let y: string | number = 0;
+  while (true) {
+    const z = { name: "n", v: y };
+    const k: string = z.name;
+    const r = source;
+    const ok = u === 1;
+    if (ok) {
+      y = r[k] ? "s" : 1;
+    }
+  }
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "link.ts(17,11): error TS7022: 'z' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        reference.ts(16,11): error TS7022: 'z' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer."
       `);
       expect(exitCode).toBe(1);
     });

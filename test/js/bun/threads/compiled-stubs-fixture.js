@@ -737,6 +737,27 @@ const cases = {
     writer.join();
   },
 
+  substringsOfBothWidthsAreFound() {
+    const words = ["alpha", "beta", "gamma"];
+    for (const encoding of ["latin1", "utf16le"]) {
+      const keys = words.slice(0, 2).map(word => Buffer.from(word, encoding).toString(encoding));
+      const set = hidden(new Set(keys));
+      const map = hidden(new Map(keys.map((key, i) => [key, i])));
+      same(new Thread(() => set.size + map.size).join(), 4);
+      for (const last of ["last", "日本語"]) {
+        const text = hidden([...words, last]).join(" ");
+        for (let i = 0; i < 600; i++) {
+          const word = words[i % 3];
+          const start = text.indexOf(word);
+          const key = hidden(text.slice(start, start + word.length));
+          same(set.has(key), word !== "gamma");
+          same(map.has(key), word !== "gamma");
+          same(map.get(key), word !== "gamma" ? i % 3 : undefined);
+        }
+      }
+    }
+  },
+
   weakTablesAreReadWhileRehashed() {
     const keys = Array.from({ length: 96 }, (_, i) => ({ i }));
     const { get } = hidden(WeakMap.prototype);

@@ -2,6 +2,7 @@ declare function $call<R>(f: unknown, thisArg: unknown, ...args: unknown[]): R;
 declare function $callNoInline<R>(f: unknown, thisArg: unknown, ...args: unknown[]): R;
 declare var $visibility: "Public" | "Private" | "PrivateRecursive";
 declare var $overriddenName: string;
+declare const USES_THREADS: boolean;
 declare function $typedArrayLength(view: unknown): number;
 declare function $isTypedArrayOutOfBounds(view: unknown): boolean;
 declare function $throwTypeError(message: string): never;
@@ -539,6 +540,8 @@ function copyTypedArrayElements(view: any, count: number): number[] | undefined 
   for (let index = 0; index < count; index = (index + 1) | 0) {
     const value = view[index];
     if (value !== value) return undefined;
+    // Another thread has detached or shrunk the buffer. The comparator is compiled for numbers alone.
+    if (USES_THREADS && value === undefined) return undefined;
     $putOwnContiguousIndex(from, index, value);
   }
   return from;

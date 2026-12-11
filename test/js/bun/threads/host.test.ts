@@ -2,14 +2,26 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
-type Options = { files?: Record<string, string>; env?: Record<string, string>; args?: string[]; executable?: string };
+type Options = {
+  files?: Record<string, string>;
+  env?: Record<string, string>;
+  args?: string[];
+  executable?: string;
+  exitsWithLiveVM?: boolean;
+};
 
-async function run(source: string, { files, env, args = ["--useJSThreads", "main.js"], executable }: Options = {}) {
+// LeakSanitizer takes what a live VM owns for leaked.
+const withoutLeakCheck = { ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
+
+async function run(
+  source: string,
+  { files, env, args = ["--useJSThreads", "main.js"], executable, exitsWithLiveVM }: Options = {},
+) {
   using dir = tempDir("threads-host", { "main.js": source, ...files });
   await using proc = Bun.spawn({
     cmd: [executable ?? bunExe(), ...args],
     // The collector's timer would make up for a missing wakeup.
-    env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", ...env },
+    env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", ...env, ...(exitsWithLiveVM && withoutLeakCheck) },
     cwd: String(dir),
     stderr: "pipe",
   });
@@ -20,12 +32,18 @@ async function run(source: string, { files, env, args = ["--useJSThreads", "main
 type Result = Awaited<ReturnType<typeof run>>;
 
 // Those that need no flag or variable of their own. They also run as parts of one compiled executable.
-const programs: { name: string; main: string; worker: string; expected: Result }[] = [];
+const programs: { name: string; main: string; worker: string; expected: Result; exitsWithLiveVM?: boolean }[] = [];
 
 function check(name: string, main: string, expected: Result, options?: Options) {
   test.concurrent(name, async () => expect(await run(main, options)).toEqual(expected));
   if (!options?.args && !options?.env)
-    programs.push({ name, main, worker: options?.files?.["worker.js"] ?? "", expected });
+    programs.push({
+      name,
+      main,
+      worker: options?.files?.["worker.js"] ?? "",
+      expected,
+      exitsWithLiveVM: options?.exitsWithLiveVM,
+    });
 }
 
 function prints(name: string, source: string, stdout: string[], options?: Options & { exitCode?: number }) {
@@ -367,7 +385,7 @@ describe.each([
        });
        ${wait}`,
       ["exit 5"],
-      { env, exitCode: 5 },
+      { env, exitCode: 5, exitsWithLiveVM: state === "is in a system call" },
     );
   }
 
@@ -628,9 +646,11 @@ describe("bun compile", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  programs.forEach(({ name, expected }, index) => {
+  programs.forEach(({ name, expected, exitsWithLiveVM }, index) => {
     test.concurrent(name, async () => {
-      expect(await run("", { executable, args: [], env: { PROGRAM: String(index) } })).toEqual(expected);
+      expect(await run("", { executable, args: [], env: { PROGRAM: String(index) }, exitsWithLiveVM })).toEqual(
+        expected,
+      );
     });
   });
 });

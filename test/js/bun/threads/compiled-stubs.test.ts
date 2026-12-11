@@ -35,6 +35,12 @@ describe.each([
     "cachedReadSeesNewProperty",
     "dictionaryIsUpdatedWhileItGrows",
     "restrictedObjectsGetNoFields",
+    "atomicsOnIntegers",
+    "atomicsOnMoreFieldsThanAreRemembered",
+    "atomicsSeeChangedObjects",
+    "atomicsSynchronize",
+    "assignedObjectIsPublished",
+    "tablesChangeUnderSteps",
     "tablesGrow",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });

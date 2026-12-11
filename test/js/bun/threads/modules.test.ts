@@ -576,6 +576,34 @@ prints(
 );
 
 prints(
+  "a module that several threads require at once is one child",
+  {
+    "main.cjs": `
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      const { children } = module;
+      const meet = count => {
+        Atomics.add(gate, 0, 1);
+        Atomics.notify(gate, 0);
+        for (let seen; (seen = Atomics.load(gate, 0)) < 4 * count; ) Atomics.wait(gate, 0, seen);
+      };
+      const lengths = new Set();
+      inParallel(i => {
+        for (let round = 0; round < 200; round++) {
+          // The longer the search, the more threads are between it and the push.
+          if (!i) children.length = 20000, children.fill(module);
+          meet(2 * round + 1);
+          require("./child.cjs");
+          meet(2 * round + 2);
+          if (!i) lengths.add(children.length);
+        }
+      });
+      print([...lengths]);`,
+    "child.cjs": `exports.value = 1;`,
+  },
+  [20001],
+);
+
+prints(
   "Bun.ModuleGraph",
   {
     "main.mjs": `

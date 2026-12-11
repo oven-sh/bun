@@ -153,7 +153,6 @@ impl Kind {
                     | UndefinedKeyword
                     | NeverKeyword
                     | IntrinsicKeyword
-                    | ExpressionWithTypeArguments
                     | JSDocAllType
                     | JSDocNullableType
                     | JSDocNonNullableType

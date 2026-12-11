@@ -172,7 +172,7 @@ impl Checker<'_, '_> {
         use Kind::*;
         let (hir, bound) = (self.hir(file), self.bound(file));
         let kind = hir.kind(node);
-        if kind.is_type_node() {
+        if kind.is_type_node() || kind == ExpressionWithTypeArguments {
             return false;
         }
         let expression = match hir.data(node) {

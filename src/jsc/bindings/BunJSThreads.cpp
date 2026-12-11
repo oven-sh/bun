@@ -25,13 +25,13 @@ extern "C" bool Bun__JSThreads__areEnabled()
 
 static constexpr uint64_t blockingDidReleaseHeapAccess = 1ull << 32;
 
-extern "C" uint64_t Bun__JSThreads__enterBlocking()
+extern "C" NEVER_INLINE uint64_t Bun__JSThreads__enterBlocking()
 {
     uint64_t token = ThreadLocks::suspend();
     return BlockingScope::enter() ? token | blockingDidReleaseHeapAccess : token;
 }
 
-extern "C" void Bun__JSThreads__leaveBlocking(uint64_t token)
+extern "C" NEVER_INLINE void Bun__JSThreads__leaveBlocking(uint64_t token)
 {
     // The caller has yet to read the error of its system call.
     int error = errno;
@@ -53,7 +53,7 @@ extern "C" void Bun__JSThreads__runBlocking(void* function, void (*call)(void*))
     BlockingScope::run(WhileBlocked::ChangeAnything, [&] { call(function); });
 }
 
-extern "C" ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSValue encodedValue, bool shared)
+extern "C" NEVER_INLINE ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSValue encodedValue, bool shared)
 {
     JSValue value = JSValue::decode(encodedValue);
     if (!value || !value.isCell())
@@ -76,13 +76,13 @@ extern "C" void Bun__JSThreads__unlockWord(ThreadLocks::Word* word)
     ThreadLocks::unlock(*word);
 }
 
-extern "C" bool Bun__JSThreads__isInHeapOfThisThread(EncodedJSValue encodedValue)
+extern "C" NEVER_INLINE bool Bun__JSThreads__isInHeapOfThisThread(EncodedJSValue encodedValue)
 {
     JSValue value = JSValue::decode(encodedValue);
     return !value || !value.isCell() || &value.asCell()->owningVM() == &value.asCell()->vm();
 }
 
-extern "C" EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalObject* globalObject, const BunString* message)
+extern "C" NEVER_INLINE EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalObject* globalObject, const BunString* message)
 {
     return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString(), JSValue()));
 }

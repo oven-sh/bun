@@ -150,23 +150,24 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(object) = self.named_symbol(object) else {
             return false;
         };
+        let is_function = |it: hir::Prop| {
+            matches!(it.key, PropKey::Name(_))
+                && matches!(it.kind, PropKind::Init | PropKind::Method)
+                && matches!(hir[it.value].kind, ExprKind::Fn(_))
+        };
+        let runs_no_code = hir
+            .ids(call.args)
+            .skip(1)
+            .all(|table: ExprId| match hir[table].kind {
+                ExprKind::Object(entries) => entries.iter().all(|it| is_function(hir[it])),
+                _ => false,
+            });
         match self
             .find_shape_of_helper_called(call.callee)
             .map(Shape::helper)
         {
-            Some(Helper::MarkAsModule) => true,
-            Some(Helper::Export) => {
-                let is_function = |it: hir::Prop| {
-                    matches!(it.key, PropKey::Name(_))
-                        && matches!(it.kind, PropKind::Init | PropKind::Method)
-                        && matches!(hir[it.value].kind, ExprKind::Fn(_))
-                };
-                let runs_no_code = |table: ExprId| match hir[table].kind {
-                    ExprKind::Object(entries) => entries.iter().all(|it| is_function(hir[it])),
-                    _ => false,
-                };
-                object != target && hir.ids(call.args).skip(1).all(runs_no_code)
-            }
+            Some(Helper::MarkAsModule) => runs_no_code,
+            Some(Helper::Export) => runs_no_code && object != target,
             _ => false,
         }
     }
@@ -371,7 +372,12 @@ impl FileLowering<'_, '_, '_, '_> {
                     value,
                 } => match hir[target].kind {
                     ExprKind::Ident(_) => value,
-                    ExprKind::Dot { obj, .. } if matches!(hir[obj].kind, ExprKind::Ident(_)) => {
+                    // A global may be a getter.
+                    ExprKind::Dot { obj, .. }
+                        if matches!(hir[obj].kind, ExprKind::Ident(_))
+                            && (self.bound.static_binding(obj))
+                                .is_some_and(|it| it != Binding::Free) =>
+                    {
                         value
                     }
                     _ => return false,

@@ -3,6 +3,7 @@ var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __markAsModule = target => __defProp(target, "__esModule", { value: true });
 var __export = (target, all) => {
   for (var name in all) __defProp(target, name, { get: all[name], enumerable: true });
 };
@@ -37,6 +38,19 @@ __export(other, { b: addToThird() });
 var thirdCopy = __toCommonJS(third);
 console.log(Object.keys(thirdCopy));
 
+var fourth = {};
+var marked = {};
+__export(fourth, { a: () => 1 });
+__markAsModule(marked, addToFourth());
+var fourthCopy = __toCommonJS(fourth);
+console.log(Object.keys(fourthCopy));
+
+Object.defineProperty(globalThis, "holder", { get: addToFifth });
+var fifth = {};
+__export(fifth, { a: () => 1 });
+holder.copy = __toCommonJS(fifth);
+console.log(Object.keys(module.exports.copy));
+
 function addToThird() {
   third.added = 1;
   return () => 2;
@@ -46,4 +60,11 @@ function addToFirst() {
 }
 function addToSecond() {
   second.added = 1;
+}
+function addToFourth() {
+  fourth.added = 1;
+}
+function addToFifth() {
+  fifth.added = 1;
+  return module.exports;
 }

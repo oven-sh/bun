@@ -18476,6 +18476,53 @@ export const all: never[] = [null! as typeof a, null! as typeof b, null! as D, n
       expect(exitCode).toBe(1);
     });
 
+    // `any` is assignable to the attributes of both patterns. `ImportAttributes`, and an object literal with an
+    // attribute that the pattern doesn't declare, only to those of the one without attributes. `undefined` to neither.
+    test("relates the type of `with` in `import()` to the attributes of an ambient module pattern", async () => {
+      using dir = project({
+        "file.tbl.d.ts": `declare const it: "the file";
+export default it;
+`,
+        "index.ts": `declare const any: any;
+declare const attributes: ImportAttributes;
+declare const text: { type: "text" };
+declare const maybe: { with?: { type: "text" } };
+export const patterns: never[] = [
+  (await import("a.tbl", { with: { type: "text" } })).default,
+  (await import("a.tbl", { with: { type: "text", charset: "utf-8" } })).default,
+  (await import("a.tbl", { with: text })).default,
+  (await import("a.tbl", { with: attributes })).default,
+  (await import("a.tbl", { with: any })).default,
+  (await import("a.tbl", maybe)).default,
+];
+export const files: never[] = [
+  (await import("./file.tbl", { with: {} })).default,
+  (await import("./file.tbl", { with: attributes })).default,
+  (await import("./file.tbl", { with: any })).default,
+  (await import("./file.tbl", maybe)).default,
+];
+`,
+        "patterns.d.ts": `declare module "*.tbl" { const it: "*.tbl"; export default it; }
+declare module "*.tbl" with { type: "text" } { const it: "*.tbl as text"; export default it; }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "index.ts(6,3): error TS2322: Type '"*.tbl as text"' is not assignable to type 'never'.
+        index.ts(7,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
+        index.ts(8,3): error TS2322: Type '"*.tbl as text"' is not assignable to type 'never'.
+        index.ts(9,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
+        index.ts(10,3): error TS2322: Type '"*.tbl as text"' is not assignable to type 'never'.
+        index.ts(11,3): error TS2322: Type 'any' is not assignable to type 'never'.
+        index.ts(11,17): error TS2307: Cannot find module 'a.tbl' or its corresponding type declarations.
+        index.ts(14,3): error TS2322: Type '"the file"' is not assignable to type 'never'.
+        index.ts(15,3): error TS2322: Type '"*.tbl"' is not assignable to type 'never'.
+        index.ts(16,3): error TS2322: Type '"*.tbl as text"' is not assignable to type 'never'.
+        index.ts(17,3): error TS2322: Type '"the file"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // `cloneTypeAsModuleType` and `combineValueAndTypeSymbols` create a symbol for an alias. Which aliases get one is
     // decided before the first file is checked, from the symbol tables or, where `export =` is an alias, by resolving
     // that.

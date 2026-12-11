@@ -583,14 +583,8 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
                 if phase == ImportPhase::Source {
                     return None;
                 }
-                let attributes = match hir.ids(args).nth(1) {
-                    Some(options) => self.c.attributes_of_import_call(file, options),
-                    None => Default::default(),
-                };
-                let mode = files.mode_of_import_call(file);
-                files
-                    .module_of_specifier_with(file, text, mode, &attributes)
-                    .map(Found::Symbol)
+                let (mode, options) = (files.mode_of_import_call(file), hir.ids(args).nth(1));
+                (self.c.module_of_import_call(file, text, mode, options)).map(Found::Symbol)
             }
             // `IsVariableDeclarationInitializedToRequire`
             ExprKind::Call(_)

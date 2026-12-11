@@ -5508,7 +5508,18 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 
 #pragma mark - JSC::VM
 
-size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
+// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
+// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
+extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
+{
+    // The frames down to the collector take 2.3 KB in a debug build.
+    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
+    for (auto& word : words)
+        word = 0;
+}
+
+// Its frame has to lie on what VM::run_gc() zeroed.
+NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
 
@@ -5527,12 +5538,14 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         // A compilation that is under way, or done and not installed yet, holds the values it was started with.
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
+        Bun__zeroStackBelow();
         vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);
 #endif
     } else {
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::DeleteAllCodeIfNotCollecting);
+        Bun__zeroStackBelow();
         vm->heap.collectSync(JSC::CollectionScope::Full);
     }
 

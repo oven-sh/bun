@@ -256,7 +256,7 @@ fn check_types_and_emit_declarations(
     log: &bun_ast::Log,
 ) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
-        crate::cli::check_command::check_and_emit_declarations(checked, log)
+        crate::cli::check_command::check_and_emit_declarations(checked, log, false)
     })
 }
 
@@ -282,34 +282,27 @@ impl JSBundleCompletionTask {
             };
             let output_files = &mut build.output_files;
             let config = &self.config;
-            if let Err(error) = compile_command::add_declaration_files(
-                emitted,
-                &config.rootdir.list,
-                true,
-                output_files,
-            ) {
-                drop(check_command::take_module_types());
-                let mut message = Vec::new();
-                error.write_message(&mut message);
-                self.log.add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", bstr::BStr::new(&message)),
-                );
-                self.result = Err(bun_bundler::Error::BuildFailed);
-                return;
-            }
-            if let Some(option) = declarations.typed_files_skipped_for {
-                check_command::warn_about_skipped_typed_files(option, &self.log);
-            }
             let working_directory = bun_resolver::fs::FileSystem::get().top_level_dir();
             let outdir =
                 paths::Path::resolve(&[working_directory, &config.dir.list, &config.outdir.list]);
+            compile_command::add_declaration_files(
+                emitted,
+                &config.rootdir.list,
+                (!config.outdir.list.is_empty()).then_some(&outdir),
+                Some(config.format),
+                false,
+                &self.log,
+                output_files,
+            );
+            if let Some(option) = declarations.typed_files_skipped_for {
+                check_command::warn_about_skipped_typed_files(option, &self.log);
+            }
             if declarations.writes_typed_files {
                 let tsconfig = &config.tsconfig_override.list;
                 let request = compile_command::TypedOutputs {
                     working_directory,
                     outdir: &outdir,
+                    writes_to_outdir: !config.outdir.list.is_empty(),
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
                     conditions: config.conditions.keys(),
                     loaders: &declarations.loaders,

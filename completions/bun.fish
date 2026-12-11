@@ -35,7 +35,7 @@ end
 set -l bun_install_boolean_flags yarn production no-save dry-run force no-cache silent verbose global
 set -l bun_install_boolean_flags_descriptions "Write a yarn.lock file (yarn v1)" "Don't install devDependencies" "Don't update package.json or save a lockfile" "Don't install anything" "Always request the latest versions from the registry & reinstall all dependencies" "Ignore manifest cache entirely" "Don't output anything" "Excessively verbose logging" "Use global folder"
 
-set -l bun_builtin_cmds_without_run dev create help bun upgrade discord install remove add update audit dedupe prune publish init pm x repl compile check lint fmt
+set -l bun_builtin_cmds_without_run dev create help bun upgrade discord install remove add update audit dedupe prune publish stage init pm x repl compile check lint fmt
 # The package manager commands and `bun x` reject a flag they do not have.
 set -l bun_builtin_cmds_accepting_flags create help bun upgrade discord run init
 
@@ -476,6 +476,9 @@ complete -c bun -n "__fish_seen_subcommand_from publish" -l "registry" -r -d "Us
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "silent" -d "Don't log anything" -f
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "verbose" -d "Excessively verbose logging" -f
 complete -c bun -n "__fish_seen_subcommand_from publish" -l "cwd" -r -d "Set a specific cwd"
+complete -c bun -n "__fish_use_subcommand" -a "stage" -d "Stage a package on the npm registry, to approve with 2FA" -f
+complete -c bun -n "__fish_seen_subcommand_from stage; and not __fish_seen_subcommand_from publish" -a "publish" -d "Stage the package" -f
+complete -c bun -n "__fish_seen_subcommand_from stage" -l "no-script" -d "Stage the package even if the project has a \"stage\" script" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -l "bun" -d "Force the command to run with Bun instead of Node.js" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -s "p" -l "package" -r -d "Package to install when the binary name differs from the package name" -f
 complete -c bun -n "__fish_seen_subcommand_from x" -l "no-install" -d "Skip installation if the package is not already installed" -f

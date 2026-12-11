@@ -205,6 +205,7 @@ pub enum PatchFeatures {
 
 #[derive(Default, Clone, Copy)]
 pub struct PublishConfig {
+    pub kind: PublishKind,
     pub access: Option<Access>,
     pub tag: &'static [u8],
     pub otp: &'static [u8],
@@ -212,6 +213,35 @@ pub struct PublishConfig {
     pub tolerate_republish: bool,
     pub provenance_flag: Option<bool>,
     pub provenance_npmrc: Option<bool>,
+}
+
+/// Which command uploads the package. Only the command line chooses it: `publishConfig` can't.
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+pub enum PublishKind {
+    /// `bun publish`: the version is public once the registry takes it.
+    #[default]
+    Direct,
+    /// `bun stage publish`: the registry keeps the version back until a maintainer approves it
+    /// with 2FA, so the upload itself never needs a one-time password.
+    Staged,
+}
+
+impl PublishKind {
+    /// As in `bun <name>`.
+    pub const fn command_name(self) -> &'static str {
+        match self {
+            PublishKind::Direct => "publish",
+            PublishKind::Staged => "stage publish",
+        }
+    }
+
+    /// What npm calls the command: the `npm-command` header, and `npm_command` for the scripts.
+    pub const fn npm_command(self) -> &'static [u8] {
+        match self {
+            PublishKind::Direct => b"publish",
+            PublishKind::Staged => b"stage",
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -1239,6 +1269,7 @@ impl Options {
         if let Some(auth_type) = cli.publish_config.auth_type {
             self.publish_config.auth_type = Some(auth_type);
         }
+        self.publish_config.kind = cli.publish_config.kind;
         self.publish_config.tolerate_republish = cli.tolerate_republish;
         self.publish_config.provenance_flag = cli.publish_config.provenance_flag;
 

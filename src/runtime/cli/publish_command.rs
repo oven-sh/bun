@@ -24,6 +24,7 @@ use bun_ast::expr::Data as ExprData;
 use bun_core::OSPathChar;
 use bun_install::Access;
 use bun_install::LogLevel;
+use bun_install::PublishKind;
 use bun_install::dependency::{self, TagExt as _};
 
 use crate::Command;
@@ -119,6 +120,15 @@ static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin {
     auth_url: None,
     waits_for_enter: false,
 });
+
+/// What `publish()` did with a package.
+enum Outcome {
+    /// `--tolerate-republish`, and the registry already had this `name@version`: nothing was sent.
+    Skipped,
+    /// The registry took the package, or would have without `--dry-run`. `stage_id` is what it
+    /// calls a staged version, which is what `npm stage approve` takes.
+    Sent { stage_id: Option<Box<[u8]>> },
+}
 
 /// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
 /// any.
@@ -359,8 +369,8 @@ impl PublishCommand {
         let options = &manager.options;
         if let Some(asked_by) = options.provenance_asked_by(package_json, manager.env_mut()) {
             Output::err_generic(
-                "{} is not supported yet: bun publish cannot generate provenance statements",
-                (asked_by,),
+                "{} is not supported yet: bun {} cannot generate provenance statements",
+                (asked_by, options.publish_config.kind.command_name()),
             );
             Global::crash();
         }
@@ -387,20 +397,49 @@ impl PublishCommand {
                 (bstr::BStr::new(package_version),),
             );
             bun_core::note!(
-                "pass a tag, for example <b>bun publish --tag next<r>, or <b>--tag latest<r> to publish it as \"latest\" anyway"
+                "pass a tag, for example <b>bun {} --tag next<r>, or <b>--tag latest<r> to publish it as \"latest\" anyway",
+                manager.options.publish_config.kind.command_name(),
             );
             Global::crash();
         }
     }
 
     pub(crate) fn exec(ctx: Command::Context) -> Result<(), Error> {
+        let kind = match crate::cli::script_or_command::asks_to_stage() {
+            true => PublishKind::Staged,
+            false => PublishKind::Direct,
+        };
         bun_core::prettyln!(
-            "<r><b>bun publish <r><d>v{}<r>",
+            "<r><b>bun {} <r><d>v{}<r>",
+            kind.command_name(),
             Global::package_json_version_with_sha,
         );
         Output::flush();
 
-        let cli = install::CommandLineArguments::parse(Subcommand::Publish)?;
+        // With the note that `bun lint --help` and the others have.
+        let asks_for_help = |arg: &[u8]| matches!(arg, b"--help" | b"-h");
+        let mut flags = bun_core::argv().into_iter().take_while(|arg| *arg != b"--");
+        if kind == PublishKind::Staged && flags.any(asks_for_help) {
+            install::CommandLineArguments::print_stage_publish_help();
+            crate::cli::script_or_command::print_note_about_own_stage();
+            Global::exit(0);
+        }
+
+        let cli = install::CommandLineArguments::parse_publish(kind)?;
+
+        // The words of the command, which the tarball path follows.
+        let command_words = match kind {
+            PublishKind::Direct => 1,
+            PublishKind::Staged => 2,
+        };
+        // `bun --tag stage publish`: the parser took `stage` for a tag.
+        if kind == PublishKind::Staged && !cli.positionals.starts_with(&[b"stage", b"publish"]) {
+            Output::err_generic(
+                "refusing to publish: the flags of <b>bun stage publish<r> go after \"publish\"",
+                (),
+            );
+            Global::crash();
+        }
 
         // `bun --filter='*' publish` means "run every workspace's `publish` script", not "publish
         // every workspace".
@@ -416,7 +455,8 @@ impl PublishCommand {
                 (bun_fmt::escape_control_chars(flag),),
             );
             bun_core::note!(
-                "use <b>bun publish {}<r>, or <b>bun run --filter='*' publish<r> to run \"publish\" scripts",
+                "use <b>bun {} {}<r>, or <b>bun run --filter='*' publish<r> to run \"publish\" scripts",
+                kind.command_name(),
                 bun_fmt::escape_control_chars(flag)
             );
             Global::crash();
@@ -436,7 +476,7 @@ impl PublishCommand {
                 }
             };
 
-        if cli.positionals.len() > 1 {
+        if let Some(&tarball_path) = cli.positionals.get(command_words) {
             if Self::is_workspace_publish(manager) {
                 Output::err_generic(
                     "--recursive and --filter cannot be used with a tarball path",
@@ -445,14 +485,15 @@ impl PublishCommand {
                 Global::crash();
             }
 
-            let tarball_path = cli.positionals[1];
             let context = match Context::from_tarball_path(manager, &original_cwd, tarball_path) {
                 Ok(context) => context,
                 Err(err) => Self::report_pack_error_and_crash(err),
             };
 
-            if bun_core::handle_oom(Self::publish(manager, &context)) {
-                Self::print_published(manager, &context);
+            if let Outcome::Sent { stage_id } =
+                bun_core::handle_oom(Self::publish(manager, &context))
+            {
+                Self::print_published(manager, &context, stage_id.as_deref());
             }
             return Ok(());
         }
@@ -464,8 +505,15 @@ impl PublishCommand {
         let abs_package_json_path = manager.original_package_json_path.to_zbox();
         let context = Context::from_workspace(&mut *ctx, manager, &abs_package_json_path);
 
-        if bun_core::handle_oom(Self::publish(manager, &context)) {
-            Self::finish_directory_publish(ctx, manager, &context, &abs_package_json_path)?;
+        if let Outcome::Sent { stage_id } = bun_core::handle_oom(Self::publish(manager, &context)) {
+            let stage_id = stage_id.as_deref();
+            Self::finish_directory_publish(
+                ctx,
+                manager,
+                &context,
+                &abs_package_json_path,
+                stage_id,
+            )?;
         }
         Ok(())
     }
@@ -561,24 +609,37 @@ impl PublishCommand {
                 "\n<b><magenta>{}<r>",
                 bun_fmt::escape_control_chars(&context.package_name)
             );
-            if bun_core::handle_oom(Self::publish(manager, context)) {
-                Self::finish_directory_publish(&mut *ctx, manager, context, abs_package_json_path)?;
+            if let Outcome::Sent { stage_id } =
+                bun_core::handle_oom(Self::publish(manager, context))
+            {
+                let stage_id = stage_id.as_deref();
+                Self::finish_directory_publish(
+                    &mut *ctx,
+                    manager,
+                    context,
+                    abs_package_json_path,
+                    stage_id,
+                )?;
             }
         }
 
         Ok(())
     }
 
-    fn print_published(manager: &PackageManager, context: &Context) {
+    fn print_published(manager: &PackageManager, context: &Context, stage_id: Option<&[u8]>) {
+        let how = match (manager.options.publish_config.kind, stage_id) {
+            _ if manager.options.dry_run => " (dry-run)".to_owned(),
+            (PublishKind::Direct, _) => String::new(),
+            (PublishKind::Staged, None) => " (staged)".to_owned(),
+            (PublishKind::Staged, Some(id)) => {
+                format!(" (staged with id {})", bun_fmt::escape_control_chars(id))
+            }
+        };
         bun_core::prettyln!(
             "\n<green> +<r> {}@{}{}",
             bun_fmt::escape_control_chars(&context.package_name),
             bun_fmt::escape_control_chars(dependency::without_build_tag(&context.package_version)),
-            if manager.options.dry_run {
-                " (dry-run)"
-            } else {
-                ""
-            },
+            how,
         );
     }
 
@@ -588,8 +649,9 @@ impl PublishCommand {
         manager: &PackageManager,
         context: &Context,
         abs_package_json_path: &ZStr,
+        stage_id: Option<&[u8]>,
     ) -> Result<(), Error> {
-        Self::print_published(manager, context);
+        Self::print_published(manager, context, stage_id);
 
         if !manager
             .options
@@ -604,7 +666,10 @@ impl PublishCommand {
         let script_env = manager.env_mut();
         // `pack()` left the last three describing the package it packed last.
         let variables: [(&[u8], &[u8]); 4] = [
-            (b"npm_command", b"publish"),
+            (
+                b"npm_command",
+                manager.options.publish_config.kind.npm_command(),
+            ),
             (b"npm_package_json", abs_package_json_path.as_bytes()),
             (b"npm_package_name", &*context.package_name),
             (b"npm_package_version", &*context.package_version),
@@ -708,6 +773,16 @@ impl PublishCommand {
         }
     }
 
+    /// Where `bun stage publish` uploads `package_name`.
+    fn stage_url(registry: &Npm::Registry::Scope, package_name: &[u8]) -> URL<'static> {
+        let href = format!(
+            "{}/-/stage/package/{}",
+            bstr::BStr::new(strings::without_trailing_slash(registry.url.href())),
+            bun_fmt::dependency_url(package_name),
+        );
+        URL::parse(cli_dupe(href.as_bytes()))
+    }
+
     fn package_url(registry: &Npm::Registry::Scope, package_name: &[u8]) -> URL<'static> {
         let href = format!(
             "{}/{}",
@@ -744,9 +819,8 @@ impl PublishCommand {
         }
     }
 
-    /// Returns false if `--tolerate-republish` is set and the registry already had this
-    /// `name@version`, so nothing was sent.
-    fn publish(manager: &PackageManager, ctx: &Context) -> Result<bool, AllocError> {
+    fn publish(manager: &PackageManager, ctx: &Context) -> Result<Outcome, AllocError> {
+        let kind = manager.options.publish_config.kind;
         let registry = manager.scope_for_package_name(&ctx.package_name);
         let registry_url = registry.url.url();
 
@@ -764,7 +838,7 @@ impl PublishCommand {
                     "Registry already knows about version {}; skipping.",
                     bun_fmt::escape_control_chars(version_without_build_tag),
                 );
-                return Ok(false);
+                return Ok(Outcome::Skipped);
             }
         }
 
@@ -782,7 +856,7 @@ impl PublishCommand {
         );
 
         if manager.options.dry_run {
-            return Ok(true);
+            return Ok(Outcome::Sent { stage_id: None });
         }
 
         let publish_req_body: &'static [u8] =
@@ -796,6 +870,19 @@ impl PublishCommand {
         )?;
 
         let mut response_buf = MutableString::init(1024)?;
+
+        if kind == PublishKind::Staged {
+            let req = manager.registry_request(
+                http::Method::POST,
+                Self::stage_url(registry, &ctx.package_name),
+                publish_headers.entries,
+                publish_headers.content.written_slice(),
+                publish_req_body,
+            );
+            let stage_id = Self::send_staged(req, ctx, &mut response_buf)?;
+            return Ok(Outcome::Sent { stage_id });
+        }
+
         let publish_url = Self::package_url(registry, &ctx.package_name);
 
         let req = manager.registry_request(
@@ -808,7 +895,7 @@ impl PublishCommand {
         let res = Self::send_or_crash(req, &mut response_buf, "failed to publish package")?;
 
         if res.status_code() < 400 {
-            return Ok(true);
+            return Ok(Outcome::Sent { stage_id: None });
         }
 
         let prompt_for_otp = 'prompt_for_otp: {
@@ -875,7 +962,71 @@ impl PublishCommand {
             )?;
         }
 
-        Ok(true)
+        Ok(Outcome::Sent { stage_id: None })
+    }
+
+    /// Sends the one request of `bun stage publish`, and returns the id that the registry gave the
+    /// staged version. No answer leads to a prompt: the registry asks for 2FA when the version is
+    /// approved, not now.
+    fn send_staged(
+        req: Box<http::AsyncHTTP<'_>>,
+        ctx: &Context,
+        response_buf: &mut MutableString,
+    ) -> Result<Option<Box<[u8]>>, AllocError> {
+        let sent = (req.send_sync_for_result(response_buf))
+            .and_then(|(req, result)| Ok((req, result.into_metadata()?)));
+        let (req, res) = match sent {
+            Ok(sent) => sent,
+            Err(http::Error::Alloc(_)) => return Err(AllocError),
+            Err(e) => {
+                Output::err(e, "failed to stage package", ());
+                Global::crash();
+            }
+        };
+        Self::print_npm_notice(&res);
+
+        if !(200..300).contains(&res.status_code()) {
+            // Without the package: a 404 is about the endpoint, since staging can create a package.
+            Npm::response_error::<false>(res.url(), &res, None, response_buf)?;
+        }
+        // A 301, a 302 and a 303 turn a POST into a GET of another URL, which stages nothing
+        // whatever it answers.
+        if req.client.method() != http::Method::POST {
+            Output::err_generic(
+                "the registry redirected the upload to {}, so nothing was staged",
+                (bun_fmt::EscapeControlChars(bun_fmt::redacted_npm_url(
+                    res.url(),
+                )),),
+            );
+            Global::crash();
+        }
+
+        // As in npm, the answer has to be JSON, all of it, and not `null`. An object without a
+        // `stageId` is a staged package too.
+        let bump = bun_alloc::Arena::new();
+        let source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
+        let log = bun_ast::Log::init();
+        let json = match json_mod::parse_utf8_impl::<true>(&source, &log, &bump) {
+            Err(bun_parsers::Error::Alloc(_)) => return Err(AllocError),
+            Ok(json) if !source.contents.is_empty() && !matches!(json.data, ExprData::ENull(_)) => {
+                json
+            }
+            Ok(_) | Err(_) => {
+                Output::err_generic(
+                    "the registry answered {} without JSON, so it is not known whether {}@{} was staged",
+                    (
+                        res.status_code(),
+                        bun_fmt::escape_control_chars(&ctx.package_name),
+                        bun_fmt::escape_control_chars(dependency::without_build_tag(
+                            &ctx.package_version,
+                        )),
+                    ),
+                );
+                Global::crash();
+            }
+        };
+        let stage_id = json.get_string_cloned(&bump, b"stageId")?;
+        Ok(stage_id.filter(|id| !id.is_empty()).map(Box::from))
     }
 
     fn press_enter_to_open_in_browser() {
@@ -1408,7 +1559,10 @@ impl PublishCommand {
         if let Some(otp) = maybe_otp {
             pairs.push((b"npm-otp", otp));
         }
-        pairs.push((b"npm-command", b"publish"));
+        pairs.push((
+            b"npm-command",
+            manager.options.publish_config.kind.npm_command(),
+        ));
         pairs.push((b"user-agent", user_agent.as_bytes()));
         pairs.push((b"Connection", b"keep-alive"));
         pairs.push((b"Host", registry_url.host));

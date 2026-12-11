@@ -191,3 +191,15 @@ describe("types", () => {
     ["are not there without a use", `export let thread: Thread; Atomics.add({ n: 0 }, "n", 1);`, ["TS2304", "TS2769"]],
   ])("%s", async (_, main, expected) => expect(await typeErrorsOf({ "main.ts": main })).toEqual(expected));
 });
+
+test.concurrent("threads bring no module into a program with a stream but their own", async () => {
+  const modulesOf = (main: string) =>
+    slot(async () => {
+      const files = { "main.js": `new ReadableStream().getReader(); ${main}` };
+      using dir = tempDir("aot-has-threads", files);
+      const { stdout, stderr } = await compile(String(dir), files, { flags: ["--explain=trim"] });
+      return new Set((stdout + stderr).match(/(?<=uses module )\S+/g));
+    });
+  const [alone, withThreads] = await Promise.all([modulesOf(""), modulesOf("new Thread(() => {});")]);
+  expect([...withThreads.difference(alone)].sort()).toEqual(["internal/process/thread_ticks", "internal/threads"]);
+});

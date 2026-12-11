@@ -141,8 +141,11 @@ extern "C" void Bun__Bindgen__notifyInitialized(JSC::JSGlobalObject* globalObjec
 extern "C" void Bun__Bindgen__setInternalField(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell, uint32_t offset, JSC::EncodedJSValue value)
 {
     auto* field = reinterpret_cast<JSC::WriteBarrier<JSC::Unknown>*>(reinterpret_cast<uint8_t*>(cell) + offset);
+    JSC::JSValue decoded = JSC::JSValue::decode(value);
     JSC::publicationFence();
-    field->set(JSC::getVM(globalObject), cell, JSC::JSValue::decode(value));
+    if (!decoded.isCell())
+        return field->setWithoutWriteBarrier(decoded);
+    field->set(JSC::getVM(globalObject), cell, decoded);
 }
 
 extern "C" JSC::JSGlobalObject* Bun__Bindgen__defaultGlobalObject(JSC::JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject); }

@@ -238,6 +238,17 @@ impl TimeoutObject {
         Ok(())
     }
 
+    /// Cancels or restarts a timer that is due, if another thread has asked for that.
+    #[cold]
+    fn is_called_off(&self, this: JSValue, vm: &VirtualMachine) -> bool {
+        if self.shared.has(Request::Cancel) {
+            js_timer::did_cancel(vm, self.id);
+            self.cancel();
+            return true;
+        }
+        self.shared.take(Request::Refresh) && self.restart(this, vm)
+    }
+
     /// SAFETY: a heap has just popped `node`, which is a `TimeoutObject`'s.
     pub(crate) unsafe fn fire(
         node: *mut EventLoopTimer,
@@ -257,14 +268,12 @@ impl TimeoutObject {
         };
         let this = timer.to_js();
         let Some(callback) = js::callback_get_cached(this).filter(|callback| {
-            js_timer::may_run(&timer.event_loop_timer, vm)
-                && callback.to_boolean()
-                && !timer.shared.has(Request::Cancel)
+            js_timer::may_run(&timer.event_loop_timer, vm) && callback.to_boolean()
         }) else {
             js_timer::did_cancel(vm, timer.id);
             return timer.cancel();
         };
-        if timer.shared.take(Request::Refresh) && timer.restart(this, vm) {
+        if timer.shared.has_requests() && timer.is_called_off(this, vm) {
             return;
         }
         let arguments = js::arguments_get_cached(this);

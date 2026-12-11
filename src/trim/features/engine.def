@@ -239,3 +239,22 @@ feature OrderRecorder "what --aot-record-order adds: the recorder of an order fi
 feature Threads "Thread, Lock, Condition and ThreadLocal"
   entered-from startup
   cxx-function hasOfSharedObject (^|\s)JSC::AOT::hasOfSharedObject\(
+  cxx-function callCopyForThreads (^|\s)JSC::callCopyForThreads<
+  cxx-function ForThreads (^|\s)JSC::arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)ForThreads\(
+  cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getOwnNonIndexPropertySlot)WithThreads[<(]
+  cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|remove)WithThreads[<(]
+  cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap)|Bun::requireCommonJS)WithThreads\(
+  cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
+  cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads)\(
+  cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(
+  cxx-function ModuleDirectly (^|\s)JSC::(import|require)ModuleDirectly\(
+  cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow)\(
+  cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
+  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|visitAggregate)\(
+  cxx-function Shared (^|\s)(JSC::AOT::((tryMap|unmap)InstanceWithSharedRegions|putToSharedObject)|Bun::writeToSharedStandardOutput)\(
+  cxx-function ThreadLocksInternal (^|\s)JSC::ThreadLocksInternal::acquireFrom\(
+  cxx-function ChainReliance (^|\s)JSC::AOT::ChainReliance::(add|didRead|takePostedChanges|~ChainReliance)\(
+  cxx-function PropertyCacheOfThread (^|\s)JSC::LLInt::PropertyCacheOfThread::(get|has|reconcileWeakReferencesAtGCEnd)\(
+  cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
+  cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
+  cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$

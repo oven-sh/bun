@@ -281,6 +281,7 @@ function Readable(options): void {
     // [destroyImpl.kDestroy]: undefined,
   };
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {

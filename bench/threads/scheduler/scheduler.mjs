@@ -166,6 +166,38 @@ function sleepers(count) {
   );
 }
 
+// Each Thread joins three of the layer before its own, and then computes.
+function graph(work) {
+  const [width, layers] = [32, 64];
+  const threads = [];
+  const run = inputs => (joinAll(inputs) + fib(work)) % 1009;
+  for (let i = 0; i < width * layers; i++) {
+    const before = i - (i % width) - width;
+    threads.push(new Thread(run, before < 0 ? [] : many(3, k => threads[before + ((i * 7 + k * 11) % width)])));
+  }
+  joinAll(threads);
+  return 1;
+}
+
+// One Thread for each core, with data of its own that fits the cache of that core.
+function phases(rounds) {
+  const count = navigator.hardwareConcurrency;
+  const [lock, condition] = [new Lock(), new Condition()];
+  const barrier = { arrived: 0 };
+  const run = () => {
+    const data = new Int32Array(160_000);
+    for (let round = 1; round <= rounds; round++) {
+      for (let i = 0, at = 0; i < 20_000; i++) data[(at = (at + 7919 * 16) % 160_000)] += i;
+      lock.hold(() => {
+        if (++barrier.arrived === round * count) condition.notifyAll();
+        while (barrier.arrived < round * count) condition.wait(lock);
+      });
+    }
+    return 0;
+  };
+  return 1 + joinAll(many(count, () => new Thread(run)));
+}
+
 const build = depth => (depth ? { left: build(depth - 1), right: build(depth - 1) } : { left: null, right: null });
 let kept;
 
@@ -223,6 +255,12 @@ switch (process.argv[2]) {
     break;
   case "sleep":
     sleepers(size(1e5));
+    break;
+  case "graph":
+    time(() => graph(size(26)), "ms");
+    break;
+  case "phases":
+    time(() => phases(size(2000)), "ms");
     break;
   case "park":
     park(size(1e6));

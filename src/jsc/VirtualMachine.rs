@@ -364,6 +364,7 @@ pub struct VirtualMachine {
     /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
+    pub(crate) owners: crate::js_threads::owners::Owners,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
     pub(crate) loader_settings_version: Cell<u32>,
@@ -2371,6 +2372,7 @@ impl VirtualMachine {
         // SAFETY: fn contract.
         unsafe {
             (*this).finish_teardown(Teardown::JsThread);
+            crate::js_threads::seats::drop_runtime_states();
             bun_core::heap::destroy(this);
         }
         VM.set(None);
@@ -3035,6 +3037,7 @@ impl VirtualMachine {
             is_ending_js_thread: Cell::new(false),
             is_idle_js_thread: Default::default(),
             inbox: Cell::new(None),
+            owners: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
             loader_settings_version: Cell::new(0),
@@ -4752,8 +4755,8 @@ impl VirtualMachine {
                             || busted_working_directory
                     };
 
-                    // Only re-query if we previously had something cached.
-                    if busted {
+                    // Only re-query if we previously had something cached. Another thread can have busted it first.
+                    if busted || crate::js_threads::enabled() {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);

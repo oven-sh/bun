@@ -1643,7 +1643,7 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
 {
     VM& vm = globalObject->vm();
-    if (!Bun::belongsToAnotherThread(promise)) {
+    if (!Bun::isInHeapOfAnotherVM(promise)) {
         if (ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
             return true;
         Bun::markAsOfThisThread(globalObject, promise);
@@ -1660,7 +1660,7 @@ static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* global
 static NEVER_INLINE void didHandleReportedRejection(GlobalObject* globalObject, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
-    if (!JSC::threadsEnabled() || !Bun::isOfAnotherThreadEvenOfThisVM(promise))
+    if (!Bun::belongsToAnotherThread(promise))
         return Bun__handleHandledPromise(globalObject, promise);
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), promise = Strong<JSPromise>(vm, promise)] {
         Bun__handleHandledPromise(realm.get(), promise.get());

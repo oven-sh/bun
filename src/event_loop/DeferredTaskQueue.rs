@@ -56,9 +56,19 @@ pub struct DeferredTaskQueue {
     /// The slot whose callback is running. 0 outside of `run`.
     cursor: Cell<usize>,
     passes: Cell<u32>,
+    /// For a task that [`swap`](Self::swap) has taken out.
+    pub unregister_elsewhere: Cell<Option<fn(Option<NonNull<c_void>>) -> bool>>,
 }
 
 impl DeferredTaskQueue {
+    pub fn swap(&self, other: &Self) {
+        // SAFETY: no borrow of either map lasts across a call.
+        unsafe { core::ptr::swap(self.map.get(), other.map.get()) };
+        self.posted_since_run.swap(&other.posted_since_run);
+        self.cursor.swap(&other.cursor);
+        self.passes.swap(&other.passes);
+    }
+
     pub fn post_task(&self, ctx: Option<NonNull<c_void>>, task: DeferredRepeatingTask) -> bool {
         // SAFETY: no callback runs in this borrow, and `run` holds none while it calls one.
         let map = unsafe { &mut *self.map.get() };
@@ -80,7 +90,7 @@ impl DeferredTaskQueue {
         // SAFETY: no callback runs in this borrow, and `run` holds none while it calls one.
         let map = unsafe { &mut *self.map.get() };
         let Some(index) = map.get_index(&ctx) else {
-            return false;
+            return (self.unregister_elsewhere.get()).is_some_and(|unregister| unregister(ctx));
         };
         if index < self.cursor.get() {
             // The swap moves the last task to a slot that `run` has passed.

@@ -469,6 +469,25 @@ const cases: Record<string, () => unknown> = {
     race(() => assert.throws(() => createRequire(resolve("a.js"))("./addon.node"), ConcurrentAccessError));
   },
 
+  "require.resolve() of a file that has just been written"() {
+    const require = createRequire(resolve("a.js"));
+    const gate = { arrived: 0, notFound: 0 };
+    repeat((thread, step) => {
+      if (!thread) writeFileSync(`${step}.js`, "");
+      Atomics.add(gate, "arrived", 1);
+      Atomics.notify(gate, "arrived");
+      for (let seen, spins = 0; (seen = Atomics.load(gate, "arrived")) < THREADS * (step + 1);) {
+        if (++spins > 2000) Atomics.wait(gate, "arrived", seen);
+      }
+      try {
+        require.resolve(`./${step}.js`);
+      } catch {
+        Atomics.add(gate, "notFound", 1);
+      }
+    });
+    assert.equal(gate.notFound, 0);
+  },
+
   "FormData.from() of bytes that change"() {
     const bytes = Buffer.alloc(1 << 14, "a");
     whileChanging(

@@ -174,6 +174,7 @@ function Writable(this: $Node.Writable, options?: $Node.WritableOptions): void {
 
   this._events ??= preallocatedEvents();
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._writableState = new WritableState(options, this, false);
 
   if (options) {

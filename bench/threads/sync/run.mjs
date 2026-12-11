@@ -66,6 +66,11 @@ function run(cmd) {
   };
 }
 
+const allowedCores = readFileSync("/proc/self/status", "utf8")
+  .match(/^Cpus_allowed_list:\s*(.*)/m)[1]
+  .split(",")
+  .map(range => range.split("-").map(Number));
+
 function leastBusyCores(count) {
   const ticks = () =>
     [...readFileSync("/proc/stat", "utf8").matchAll(/^cpu\d+ (\d+) (\d+) (\d+)/gm)].map(m => +m[1] + m[2] / 4 + +m[3]);
@@ -73,6 +78,7 @@ function leastBusyCores(count) {
   Bun.sleepSync(50);
   const busy = ticks().map((now, core) => now - before[core]);
   return [...busy.keys()]
+    .filter(core => allowedCores.some(([first, last = first]) => core >= first && core <= last))
     .sort((a, b) => busy[a] - busy[b])
     .slice(0, count)
     .join();

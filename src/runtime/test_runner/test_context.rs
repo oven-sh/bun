@@ -726,7 +726,9 @@ fn mode(buntest: &BunTest, base: &BaseScope, runs_todo: bool, is_running: bool) 
 /// Whether `Order` doesn't schedule `base`: a scope around it contains an `only` that isn't `base` or around it.
 fn is_left_out_by_only(buntest: &BunTest, base: &BaseScope) -> bool {
     let mut inner = base.only.get();
-    buntest.scopes_from(base.parent).any(|scope| {
+    // Not the scope of the preload scripts, which has no parent. Every file shares it, so an `only` of a file
+    // before this one has marked it, and `Order` doesn't read it.
+    buntest.scopes_from(base.parent).take_while(|scope| scope.base.parent.is_some()).any(|scope| {
         let outer = scope.base.only.get();
         let is_left_out = outer == Only::Contains && inner == Only::No;
         inner = outer;

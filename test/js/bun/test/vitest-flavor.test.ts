@@ -1173,6 +1173,32 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
     expect({ log, exitCode }).toEqual({ log: ["201", "true"], exitCode: 0 });
   });
 
+  test("an only in one file doesn't change the modes in the files after it", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test } from "vitest";
+        test("left out", () => {});
+        test.only("only", ({ task }) => console.log("a:", task.mode, task.file.mode));
+      `,
+      "b.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        const { tasks } = TestRunner.getCurrentSuite();
+        describe("block", () => {
+          test("in the block", ({ task }) => {
+            const [block, top] = tasks;
+            console.log("b:", task.mode, task.suite.mode, task.file.mode, block.tasks[0].mode, top.mode);
+          });
+        });
+        test("top", () => {});
+      `,
+      "c.test.js": `
+        import { test, describe } from "vitest";
+        describe("block", () => { test("in the block", ({ task }) => console.log("c:", task.mode, task.suite.mode, task.file.mode)); });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["a: run run", "b: run run run run run", "c: run run run"], exitCode: 0 });
+  });
+
   test("is of the file that calls it, and throws where there is none", async () => {
     const file = `
       import { test, TestRunner } from "vitest";

@@ -3267,15 +3267,13 @@ test.each([
     idleTimeout,
     fetch: () => new Response(),
   });
-  const client = await connect(`127.0.0.1:${server.port}`, {
+  await using client = await connect(`127.0.0.1:${server.port}`, {
     endpoint: new QuicEndpoint(),
     servername: "localhost",
     verifyPeer: "manual",
   } as SessionOptions);
   await client.opened;
-  const { maxIdleTimeout } = client.remoteTransportParams as { maxIdleTimeout: bigint };
-  await client.close();
-  expect(maxIdleTimeout).toBe(expected);
+  expect(client.remoteTransportParams).toMatchObject({ maxIdleTimeout: expected });
 });
 
 // Bun.serve pauses a request body nobody reads by holding the stream's
@@ -3428,6 +3426,30 @@ describe("Bun.serve HTTP/3 request that ends early", () => {
     });
     const response = await fetchH3(server.port!, "/", { method: "POST", headers: { "content-length": "0" }, body: "" });
     expect(await response.json()).toBe(true);
+  });
+
+  test("content-length 0 with a body is H3_MESSAGE_ERROR", async () => {
+    const called = Promise.withResolvers<void>();
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch() {
+        called.resolve();
+        return new Promise<Response>(() => {});
+      },
+    });
+    const client = await dial(server.port!);
+    const stream = await client.createBidirectionalStream();
+    const closed = stream.closed.catch((e: any) => e.errorCode);
+    stream.sendHeaders(requestHeaders("/", { ":method": "POST", "content-length": "0" }));
+    await called.promise;
+    stream.writer.writeSync("body");
+    expect(await closed).toBe(0x10en);
+    client.destroy();
+    await server.stop(true);
   });
 
   test.each([

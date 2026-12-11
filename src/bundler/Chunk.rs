@@ -1126,9 +1126,8 @@ pub struct JavaScriptChunk {
     /// Mutated while sorting chunks in `computeChunks`
     pub(crate) css_chunks: Box<[u32]>,
 
-    /// Serialized ModuleInfo for ESM bytecode (--compile --bytecode --format=esm)
-    pub(crate) module_info_bytes: Option<Box<[u8]>>,
-    /// Unserialized ModuleInfo for deferred serialization (after chunk paths are resolved)
+    /// ModuleInfo for ESM bytecode (--compile --bytecode --format=esm), until `generate_chunks_in_parallel`
+    /// serializes it: after chunk paths are resolved and JavaScriptCore has compiled every chunk.
     pub(crate) module_info: Option<Box<analyze_transpiled_module::ModuleInfo>>,
 }
 

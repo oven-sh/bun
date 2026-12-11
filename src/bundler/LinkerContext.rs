@@ -1054,17 +1054,23 @@ impl<'l> LinkerOptions<'l> {
             && self.compile_mode.is_executable()
     }
 
-    /// Returns the module-record flags for `--banner` and `--footer`, which the printer never sees.
+    /// Returns the module-record flags for `--banner` and `--footer`, which the printer never sees. Each is parsed
+    /// alone, so the flags are only what a chunk has if both are JavaScript on their own: JavaScriptCore's compile
+    /// of a chunk's final text has the last word (`ModuleCodeFeatures`).
     pub(crate) fn raw_text_module_syntax(&self) -> ModuleSyntax {
         let mut syntax = ModuleSyntax::default();
         for text in [self.banner, self.footer] {
             if text.is_empty() {
                 continue;
             }
-            if let Some(piece) = parse_only_text(text, true, false, |parsed| parsed.module_syntax())
-            {
-                syntax.import_meta |= piece.import_meta;
-                syntax.top_level_await |= piece.top_level_await;
+            match parse_only_text(text, true, false, |parsed| parsed.module_syntax()) {
+                Some(piece) => {
+                    syntax.import_meta |= piece.import_meta;
+                    syntax.top_level_await |= piece.top_level_await;
+                    syntax.has_code |= piece.has_code;
+                }
+                // It can be JavaScript with the chunk around it.
+                None => syntax.has_code = true,
             }
         }
         syntax

@@ -2020,6 +2020,14 @@ function splitByEntryPoint(id: string, opts: BundlerTestInput): [id: string, opt
   ]);
 }
 
+/**
+ * The timeout of a case that gets `ms` on a release build. The CI runner sets its own, and a debug build is too slow
+ * for one.
+ */
+export function caseTimeout(ms: number) {
+  return isCI ? undefined : isDebug ? Infinity : ms;
+}
+
 /** Shorthand for test and expectBundled. See `expectBundled` for what this does.
  */
 export function itBundled(
@@ -2061,11 +2069,7 @@ export function itBundled(
     // of describe.concurrent / --concurrent.
     const testFn = resolveBackend(opts) === "api" ? it.serial : it;
     const baseTimeout = opts.snapshotSourceMap || opts.compile || COMPILES_AHEAD_OF_TIME ? 30_000 : 5_000;
-    testFn(
-      id,
-      () => expectBundled(id, opts as any),
-      isCI ? undefined : isDebug ? Infinity : baseTimeout * (opts.timeoutScale ?? 1),
-    );
+    testFn(id, () => expectBundled(id, opts as any), caseTimeout(baseTimeout * (opts.timeoutScale ?? 1)));
   }
   return ref;
 }
@@ -2077,7 +2081,7 @@ itBundled.only = (id: string, opts: BundlerTestInput) => {
     id,
     () => expectBundled(id, opts as any) as Promise<BundlerTestRef>,
     // sourcemap code is slow
-    isCI ? undefined : isDebug ? Infinity : (opts.snapshotSourceMap ? 30_000 : 5_000) * (opts.timeoutScale ?? 1),
+    caseTimeout((opts.snapshotSourceMap ? 30_000 : 5_000) * (opts.timeoutScale ?? 1)),
   );
 };
 

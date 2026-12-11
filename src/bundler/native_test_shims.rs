@@ -22,9 +22,11 @@ not_called_by_tests! {
     __bun_resolver_init_package_manager @ bun_resolver
     __bun_macro_context_call @ bun_js_parser
     __bun_jsc_wtf_string_hash @ bun_bundler
+    __bun_jsc_module_code_features @ bun_bundler
     __bun_jsc_host_builtins @ bun_bundler
     __bun_jsc_generate_internal_module_bytecode_from_source @ bun_bundler
     __bun_jsc_generate_internal_module_bytecode @ bun_bundler
+    __bun_jsc_generate_cached_module_bytecode @ bun_bundler
     __bun_jsc_generate_cached_bytecode @ bun_bundler
     __bun_jsc_encoder_string_table_take @ bun_bundler
     __bun_jsc_encoder_string_table_slot @ bun_bundler

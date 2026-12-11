@@ -14,6 +14,8 @@
 #include <sys/stat.h>
 #include <JavaScriptCore/SourceCodeKey.h>
 #include <JavaScriptCore/CodeCache.h>
+#include <JavaScriptCore/Nodes.h>
+#include <JavaScriptCore/Parser.h>
 #include "BunBuiltinNames.h"
 
 RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
@@ -248,17 +250,32 @@ extern "C" uint32_t Bun__EncoderStringTable__slotForUTF16(JSC::EncoderStringTabl
     return table->slotFor(StringImpl::create8BitIfPossible(std::span { chars, length }).get());
 }
 
+// bun_jsc::cached_bytecode::RawModuleCodeFeatures: what the JSModuleRecord of a module has to say of the module's code
+// for that code to run. The code reads `import.meta` from a variable that only a record with ImportMetaFeature fills, and
+// a body with a top-level await is a generator that only a record with hasTLA() resumes.
+struct ModuleCodeFeatures {
+    bool known;
+    bool usesImportMeta;
+    bool hasTopLevelAwait;
+};
+
 // Parses `inputSourceCode` and generates the unlinked code of all of it (nested functions down to `depth`). Null on a
-// parse error. The caller holds the bytecode VM's lock.
-static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, JSC::SourceCode& sourceCode, JSC::SourceCodeKey& key)
+// parse error. The caller holds the bytecode VM's lock. `moduleFeatures` is set once the module's own code is
+// generated, so also when this returns null because a function inside it failed.
+static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, JSC::SourceCode& sourceCode, JSC::SourceCodeKey& key, ModuleCodeFeatures* moduleFeatures = nullptr)
 {
     sourceCode = JSC::makeSource(inputSourceCode->toWTFString(), toSourceOrigin(sourceProviderURL->toWTFString(), false), JSC::SourceTaintedOrigin::Untainted);
     EvalContextType evalContextType = EvalContextType::None;
     JSC::OptimizeBytecode optimizeBytecode = optimize ? JSC::OptimizeBytecode::Yes : JSC::OptimizeBytecode::No;
     ParserError parserError;
-    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = isModule
-        ? static_cast<JSC::UnlinkedCodeBlock*>(JSC::recursivelyGenerateUnlinkedCodeBlockForModuleProgram(vm, sourceCode, StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, {}, parserError, evalContextType, depth, optimizeBytecode))
-        : static_cast<JSC::UnlinkedCodeBlock*>(JSC::recursivelyGenerateUnlinkedCodeBlockForProgram(vm, sourceCode, NoLexicallyScopedFeatures, JSParserScriptMode::Classic, {}, parserError, evalContextType, depth, optimizeBytecode));
+    JSC::UnlinkedCodeBlock* unlinkedCodeBlock;
+    if (isModule) {
+        JSC::UnlinkedModuleProgramCodeBlock* moduleCodeBlock = JSC::recursivelyGenerateUnlinkedCodeBlockForModuleProgram(vm, sourceCode, StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, {}, parserError, evalContextType, depth, optimizeBytecode);
+        if (moduleCodeBlock && moduleFeatures)
+            *moduleFeatures = { true, !!(moduleCodeBlock->codeFeatures() & JSC::ImportMetaFeature), moduleCodeBlock->isAsync() };
+        unlinkedCodeBlock = moduleCodeBlock;
+    } else
+        unlinkedCodeBlock = JSC::recursivelyGenerateUnlinkedCodeBlockForProgram(vm, sourceCode, NoLexicallyScopedFeatures, JSParserScriptMode::Classic, {}, parserError, evalContextType, depth, optimizeBytecode);
     if (parserError.isValid() || !unlinkedCodeBlock)
         return nullptr;
     key = isModule ? JSC::sourceCodeKeyForSerializedModule(vm, sourceCode) : JSC::sourceCodeKeyForSerializedProgram(vm, sourceCode);
@@ -266,13 +283,13 @@ static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm,
     return unlinkedCodeBlock;
 }
 
-static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
+static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings, ModuleCodeFeatures* moduleFeatures = nullptr)
 {
     JSC::VM& vm = vmForBytecodeCache();
     JSC::JSLockHolder locker(vm);
     JSC::SourceCode sourceCode;
     JSC::SourceCodeKey key;
-    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key);
+    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key, moduleFeatures);
     if (!unlinkedCodeBlock)
         return false;
     if (!externalStrings && Bun::hasStringTooLongForBytecodeCache(vm, sourceCode))
@@ -289,9 +306,25 @@ static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProvider
     return true;
 }
 
-extern "C" bool generateCachedModuleByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
+// `moduleFeatures` may be null.
+extern "C" bool generateCachedModuleByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings, ModuleCodeFeatures* moduleFeatures)
 {
-    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, true, depth, optimize, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings);
+    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, true, depth, optimize, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings, moduleFeatures);
+}
+
+// For a module that the executable gets a record of and no bytecode: the parse JavaScriptCore makes its own record of
+// a module from (fallbackParse in BunAnalyzeTranspiledModule.cpp), which builds no tree for statements.
+extern "C" void Bun__moduleCodeFeatures(const BunString* sourceProviderURL, const BunString* inputSourceCode, ModuleCodeFeatures* moduleFeatures)
+{
+    JSC::VM& vm = vmForBytecodeCache();
+    JSC::JSLockHolder locker(vm);
+    JSC::SourceCode sourceCode = JSC::makeSource(inputSourceCode->toWTFString(), toSourceOrigin(sourceProviderURL->toWTFString(), false), JSC::SourceTaintedOrigin::Untainted);
+    JSC::ParserError parserError;
+    std::unique_ptr<JSC::ModuleProgramNode> moduleProgramNode = JSC::parseRootNode<JSC::ModuleProgramNode>(vm, sourceCode, JSC::ImplementationVisibility::Public, JSC::JSParserBuiltinMode::NotBuiltin, StrictModeLexicallyScopedFeature, JSC::JSParserScriptMode::Module, JSC::SourceParseMode::ModuleAnalyzeMode, parserError);
+    // Nothing parses this text again, so the parser's cache for it only holds on to the text.
+    vm.sourceProviderCacheMap.remove(sourceCode.provider());
+    if (moduleProgramNode && !parserError.isValid())
+        *moduleFeatures = { true, !!(moduleProgramNode->features() & JSC::ImportMetaFeature), moduleProgramNode->usesAwait() };
 }
 
 extern "C" bool generateCachedCommonJSProgramByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
@@ -327,13 +360,13 @@ extern "C" void Bun__BytecodeLinkEncoder__destroy(JSC::BytecodeLinkEncoder* enco
     delete encoder;
 }
 
-extern "C" bool Bun__BytecodeLinkEncoder__addModule(JSC::BytecodeLinkEncoder* encoder, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, const Bun::BytecodeOrderNamesRef& names)
+extern "C" bool Bun__BytecodeLinkEncoder__addModule(JSC::BytecodeLinkEncoder* encoder, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, const Bun::BytecodeOrderNamesRef& names, ModuleCodeFeatures* moduleFeatures)
 {
     JSC::VM& vm = vmOfBytecodeLinkEncoder(*encoder);
     JSC::JSLockHolder locker(vm);
     JSC::SourceCode sourceCode;
     JSC::SourceCodeKey key;
-    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key);
+    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key, moduleFeatures);
     if (!unlinkedCodeBlock)
         return false;
     encoder->addModule(key, unlinkedCodeBlock, sourceCode, names.view());

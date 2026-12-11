@@ -50,10 +50,11 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     expect(await run(scenario)).toEqual(success(result));
   }
 
-  async function runWithChannel(scenario: string, serialization = "json") {
+  async function runWithChannel(scenario: string, serialization = "json", options?: object) {
     const messages: unknown[] = [];
     const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
-    const result = await run(scenario, { serialization, ipc: (it: unknown) => messages.push(it), onDisconnect });
+    const ipc = (it: unknown) => messages.push(it);
+    const result = await run(scenario, { serialization, ipc, onDisconnect, ...options });
     await disconnected;
     return { messages, ...result };
   }
@@ -121,6 +122,17 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
   test("process.send is the last thing that the process does", async () => {
     const result = await runWithChannel("process.send is the last thing that the process does");
     expect(result).toEqual({ messages: ["last"], stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  describe.each(["0", "1"])("BUN_DESTRUCT_VM_ON_EXIT=%s", BUN_DESTRUCT_VM_ON_EXIT => {
+    test.each([
+      ["process.send, then the main thread exits", ["last"]],
+      ["process.send, then the sender exits", ["last"]],
+      ["process.send while the main thread exits", expect.arrayContaining(["more"])],
+    ])("%s", async (scenario, messages) => {
+      const result = await runWithChannel(scenario, "json", { env: { ...env, BUN_DESTRUCT_VM_ON_EXIT } });
+      expect(result).toEqual({ messages, stdout: "", stderr: "", exitCode: 0 });
+    });
   });
 
   test("Bun.redis has a connection for each thread", async () => {

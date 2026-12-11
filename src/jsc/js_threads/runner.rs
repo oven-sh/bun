@@ -18,9 +18,9 @@ use super::Blocking;
 use super::loader::SharedLoaderSettings;
 use super::settings::SharedSettings;
 use crate::cpp_task::CppTask;
-use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest};
+use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
 use crate::webcore::DomContext;
-use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, VM, VmHandle};
+use crate::{JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
 
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
@@ -55,8 +55,11 @@ pub struct Group {
     is_root_exiting: AtomicBool,
 }
 
-// SAFETY: `root` outlives the threads, and is read only as `VirtualMachine::root_vm` says. The seed
-// is only copied, under its lock.
+// SAFETY: only the VMs of the root and its threads hold it. The root owns it, so it can have no
+// `Ticket`. Instead the root's teardown waits until each thread has its own tickets back
+// (`shut_down_js_threads`), and joins the threads when it destroys its `JSC::VM`, which is before
+// `root` is freed. `root` is read only as `VirtualMachine::root_vm` says. The seed and the settings
+// are only copied, under their locks, and no VM of the group is destroyed while one runs script.
 unsafe impl Send for Group {}
 // SAFETY: as above.
 unsafe impl Sync for Group {}
@@ -121,11 +124,28 @@ impl VirtualMachine {
         }
     }
 
+    /// For what this thread's script leaves for the root to pick up.
+    #[track_caller]
+    pub fn ticket_of_root(&self) -> Ticket {
+        (self.root_handle().try_ticket()).expect("threads end before the root waits for tickets")
+    }
+
+    fn root_handle(&self) -> &VmHandle {
+        (self.js_thread_group()).map_or_else(|| self.handle_ref(), |group| &group.root_handle)
+    }
+
+    fn send_last_messages_of_threads(&self) {
+        if let Some(hooks) = runtime_hooks() {
+            (hooks.send_last_messages_of_threads)(self);
+        }
+    }
+
     /// The root is exiting and its `exit` listeners have run.
     pub(crate) fn terminate_js_threads(&self) {
         if let Some(group) = self.js_thread_group() {
             group.is_root_exiting.store(true, Ordering::Release);
             Bun__JSThreads__terminate(self.jsc_vm());
+            self.send_last_messages_of_threads();
         }
     }
 
@@ -134,6 +154,7 @@ impl VirtualMachine {
         if self.js_thread_group().is_some() {
             Bun__JSThreads__terminate(self.jsc_vm());
             Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
+            self.send_last_messages_of_threads();
             self.take_realm_settings();
         }
     }
@@ -148,9 +169,7 @@ impl VirtualMachine {
 
     /// Returns when each thread has closed what it had open.
     pub(crate) fn shut_down_js_threads(&self) {
-        if self.js_thread_group().is_some() {
-            Bun__JSThreads__shutDown(self.jsc_vm());
-        }
+        Bun__JSThreads__shutDown(self.jsc_vm());
     }
 
     /// Ends the process, or the Worker, from one of its threads. The `exit` listeners run here,
@@ -390,8 +409,9 @@ unsafe extern "C" fn Bun__JSThreads__runThread(call_function: *const c_void) {
     let group = vm.js_thread_group().expect("a thread has a group");
     loop {
         run_event_loop(vm);
+        // A Worker waits for all its threads, and one can be blocked on what this one has open.
         if group.is_exit_requested.load(Ordering::Acquire)
-            || group.is_root_exiting.load(Ordering::Acquire)
+            || (group.root_is_main_thread && group.is_root_exiting.load(Ordering::Acquire))
         {
             break;
         }
@@ -541,7 +561,5 @@ pub fn post_to_owner(global: &JSGlobalObject, cell: JSValue, function: PostedFun
 
 /// Calls `function` with `value` in a task of the thread that made the realm.
 pub fn post_to_root(global: &JSGlobalObject, value: JSValue, function: PostedFunction) {
-    let vm = global.bun_vm();
-    let root = (vm.js_thread_group()).map_or_else(|| vm.handle_ref(), |group| &group.root_handle);
-    post(root, global, value, function);
+    post(global.bun_vm().root_handle(), global, value, function);
 }

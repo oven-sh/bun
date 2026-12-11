@@ -445,6 +445,25 @@ const scenarios: Record<string, () => unknown> = {
     new Thread(() => setImmediate(() => process.send!("last")));
   },
 
+  "process.send, then the main thread exits"() {
+    new Thread(() => process.send!("last", () => console.log("called back"))).join();
+    process.exit();
+  },
+
+  "process.send, then the sender exits"() {
+    process.on("exit", () => process.send!("last"));
+    new Thread(() => process.exit()).join();
+  },
+
+  "process.send while the main thread exits"() {
+    const state = { sent: 0 };
+    new Thread(() => {
+      for (; ; Atomics.add(state, "sent", 1)) process.send!("more", () => {});
+    });
+    while (!Atomics.load(state, "sent"));
+    process.exit();
+  },
+
   async "Redis"() {
     // The first thread that asks for it makes it, and a later one reuses that native thread.
     const results = [await onThread(() => Bun.redis.echo("first")), await onThread(() => Bun.redis.echo("second"))];

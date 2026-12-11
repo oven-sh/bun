@@ -182,6 +182,7 @@ struct Http2Response {
     Http2Response *writeStatus(std::string_view status) {
         if (data.state & Http2ResponseData::HTTP_STATUS_CALLED) return this;
         data.state |= Http2ResponseData::HTTP_STATUS_CALLED;
+        data.statusWithoutBody = isStatusWithoutBody(status);
         std::string_view code = status.size() >= 3 ? status.substr(0, 3) : std::string_view{"200"};
         data.appendHeader(":status", 7, code.data(), (unsigned) code.size());
         return this;
@@ -202,7 +203,10 @@ struct Http2Response {
     /* As content-length it declares the length of the body. */
     Http2Response *writeHeader(std::string_view key, uint64_t value) {
         writeStatus("200");
-        if (key.size() == 14 && asciiIEquals(key, "content-length")) data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+        if (key.size() == 14 && asciiIEquals(key, "content-length")) {
+            data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+            if (data.statusWithoutBody) return this;
+        }
         char buf[utils::U64_MAX_DIGITS];
         auto r = std::to_chars(buf, buf + sizeof(buf), value);
         data.appendHeader(key.data(), (unsigned) key.size(), buf, (unsigned) (r.ptr - buf));

@@ -451,7 +451,7 @@ public:
         static_assert(Data::HTTP_BODY_UNTIL_CLOSE == 2 * Data::HTTP_BODY_CHUNKED && Data::HTTP_BODY_NONE == 3 * Data::HTTP_BODY_CHUNKED);
         // What JS decided replaces what the status says. 0 is undecided.
         uint32_t framing = ((autoHeaderBits >> kAutoHeaderBodyShift) & 3) * Data::HTTP_BODY_CHUNKED;
-        if (!framing && uWS::HttpResponse<false>::isStatusWithoutBody(status))
+        if (!framing && uWS::isStatusWithoutBody(status))
             framing = Data::HTTP_BODY_NONE;
         if (framing)
             m_state |= framing | Data::HTTP_FRAMING_DECIDED;

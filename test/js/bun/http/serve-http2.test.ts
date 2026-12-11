@@ -112,6 +112,8 @@ for (const secure of [true, false]) {
       const res = await request(session, { ":path": "/status/204" });
       expect(res.status).toBe(204);
       expect(res.headers["x-empty"]).toBe("1");
+      // RFC 9110 8.6
+      expect(res.headers).not.toHaveProperty("content-length");
       expect(res.body.length).toBe(0);
     });
 

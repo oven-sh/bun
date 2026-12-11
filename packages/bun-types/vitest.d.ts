@@ -33,10 +33,10 @@ declare module "vitest" {
   export type { SnapshotSerializer, TestAnnotation } from "bun:test";
   export { test as it, describe as suite, vi as vitest };
   /**
-   * chai's `assert`. `bun test` rewrites `import { assert } from "vitest"` to import it from your project's `chai`.
+   * chai's `assert`, from your project's `chai`. A named import, `import * as`, `import("vitest")` and a re-export
+   * of `"vitest"` all give it.
    *
-   * Only a named import works. Through `import * as`, `import()`, `require()` or a re-export of `"vitest"`, it's
-   * `undefined` at run time. It's typed `any` if `@types/chai` isn't installed.
+   * Through `require("vitest")` it's `undefined` at run time. It's typed `any` if `@types/chai` isn't installed.
    */
   // @ts-ignore
   export const assert: typeof import("chai").assert;

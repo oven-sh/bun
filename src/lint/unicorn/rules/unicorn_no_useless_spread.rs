@@ -345,7 +345,14 @@ fn is_certainly_new(target: Expr) -> bool {
                 pending.extend([yes, no]);
                 true
             }
-            ExprKind::New(new) => new.args().is_empty() || !get_inner_expression(new.callee()).is_ident("Object"),
+            ExprKind::New(new) => match new.args().first() {
+                // With any other argument, `new Array(a)` can have one element, which `fill()` replaces.
+                Some(only) if new.args().len() == 1 && get_inner_expression(new.callee()).is_ident("Array") => {
+                    only.tag() == ExprTag::Number
+                }
+                Some(_) => !get_inner_expression(new.callee()).is_ident("Object"),
+                None => true,
+            },
             ExprKind::Call(call) => {
                 let object = get_member_expr(call.callee()).and_then(Expr::object).map(get_inner_expression);
                 let is_promise = object.is_some_and(|it| it.is_ident("Promise"));

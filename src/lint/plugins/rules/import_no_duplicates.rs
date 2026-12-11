@@ -292,7 +292,8 @@ impl NoDuplicates {
                     !imports.iter().any(has_default)
                         && !(first.is_type_only() && first.named().iter().any(ImportSpec::is_renamed))
                 }
-                imports => imports.windows(2).all(|it| it[0].is_type_only() == it[1].is_type_only()),
+                [first, others @ ..] => others.iter().all(|it| it.is_type_only() == first.is_type_only()),
+                [] => true,
             };
             cx.report(first, IMPORTED_MULTIPLE_TIMES)
                 .data("module", module.to_vec())

@@ -34,7 +34,13 @@ impl Rule for ThrowNewError {
         let report = cx.report(e, THROW_NEW_ERROR);
         // `class A extends B.CError() {}`
         if e.is_parenthesized() || !matches!(e.parent(), Node::Class(_)) {
-            report.fix(|fixer| match contains_call(callee) && !callee.is_parenthesized() {
+            // `a?.AError()` can be `undefined`, but `new` can't. And `new a?.()` is a syntax error.
+            let is_in_chain = callee.is_in_optional_chain();
+            if e.as_call().is_some_and(Call::is_optional) {
+                return;
+            }
+            let needs_parentheses = (contains_call(callee) || is_in_chain) && !callee.is_parenthesized();
+            report.fix_where_safe(|| !is_in_chain, |fixer| match needs_parentheses {
                 // `require("a").AError()` -> `new (require("a").AError)()`
                 true => vec![fixer.insert_before(e, "new ("), fixer.insert_after(callee, ")")],
                 false => vec![fixer.insert_before(e, "new ")],

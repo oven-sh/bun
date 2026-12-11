@@ -30,16 +30,16 @@ impl Rule for EscapeCase {
 
     fn string_literal<'a>(&self, literal: Literal<'a>, cx: &mut Cx<'a, Self>) {
         // An attribute of a JSX element has no escapes.
-        let is_attribute = matches!(literal.owner(), Node::Expr(e) if is_jsx_attribute_string(e));
-        check(literal.span(), false, !is_attribute, cx);
+        let is_attribute = || matches!(literal.owner(), Node::Expr(e) if is_jsx_attribute_string(e));
+        check(literal.span(), false, || !is_attribute(), cx);
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         match e.tag() {
             ExprTag::Regex => {
                 // Without one of these flags, `\u{a}` is text.
-                let has_code_points = e.as_regex().is_some_and(|it| bun_core::strings::index_of_any(it.flags(), b"uv").is_some());
-                let is_safe = has_code_points || !bun_core::strings::contains(e.text(), b"\\u{");
+                let has_code_points = || e.as_regex().is_some_and(|it| bun_core::strings::index_of_any(it.flags(), b"uv").is_some());
+                let is_safe = || has_code_points() || !bun_core::strings::contains(e.text(), b"\\u{");
                 check(e.span(), true, is_safe, cx);
             }
             ExprTag::Template => self.template(e, cx),
@@ -60,13 +60,13 @@ impl EscapeCase {
         let is_tagged = matches!(e.parent(), Node::Expr(it) if it.tag() == ExprTag::TaggedTemplate);
         let count = template.quasi_count();
         for i in 0..count {
-            check(template.quasi_span(i).shrink(1, if i + 1 == count { 1 } else { 2 }), false, !is_tagged, cx);
+            check(template.quasi_span(i).shrink(1, if i + 1 == count { 1 } else { 2 }), false, || !is_tagged, cx);
         }
     }
 }
 
-/// `is_safe` is false if something depends on how it's written.
-fn check(span: Span, is_regex: bool, is_safe: bool, cx: &Cx<EscapeCase>) {
+/// `is_safe` returns false if something depends on how it's written.
+fn check(span: Span, is_regex: bool, is_safe: impl FnOnce() -> bool, cx: &Cx<EscapeCase>) {
     let value = cx.slice(span);
     if !bun_core::strings::contains_char(value, b'\\') {
         return;
@@ -76,7 +76,7 @@ fn check(span: Span, is_regex: bool, is_safe: bool, cx: &Cx<EscapeCase>) {
         has_lowercase |= value.get(range).is_some_and(|it| it.iter().any(u8::is_ascii_lowercase));
     });
     if has_lowercase {
-        cx.report(span, ESCAPE_CASE).fix_where_safe(|| is_safe, |fixer| {
+        cx.report(span, ESCAPE_CASE).fix_where_safe(is_safe, |fixer| {
             let mut fixed = value.to_vec();
             for_each_escaped_value(value, is_regex, &mut |range| {
                 if let Some(digits) = fixed.get_mut(range) {

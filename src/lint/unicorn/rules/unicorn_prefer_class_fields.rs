@@ -87,6 +87,10 @@ impl Rule for PreferClassFields {
             cx.report(assignment, PREFER_CLASS_FIELDS);
             return;
         }
+        // Another field's initializer can read the property before the constructor assigns to it.
+        let reads_this = |it: Member<'a>| {
+            !it.is_static() && it.init().is_some_and(|init| strings::contains(init.text(), b"this"))
+        };
         // In TypeScript, `declare a` and `a!` can't have an initializer. A parameter property is assigned after the fields,
         // and an accessor's setter isn't called for a field.
         let is_safe = || {
@@ -101,7 +105,7 @@ impl Rule for PreferClassFields {
                 MemberKind::Property => !it.flags().intersects(Flags::ACCESSOR | Flags::AMBIENT | Flags::DEFINITE),
                 MemberKind::Getter | MemberKind::Setter => false,
                 _ => true,
-            }) && !params.any(|it| it.is_parameter_property() && it.pat().as_ident() == Some(name.name()))
+            }) && !class.members().iter().any(reads_this) && !params.any(|it| it.is_parameter_property() && it.pat().as_ident() == Some(name.name()))
         };
         cx.report(assignment, PREFER_CLASS_FIELDS).fix_where_safe(is_safe, |fixer| {
             let declaration = match existing_property {

@@ -2404,12 +2404,12 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     },
     {
       rule: "unicorn/prefer-at",
-      // `?.` can produce `undefined`, `charAt` returns `""`, and `new` would apply to `a.at`.
-      kept: "export const f = (a, s) => [a?.[a.length - 1], a?.slice(-1)[0], s.charAt(s.length - 1), new a[a.length - 1]()];\n",
-      dangerous: "export const f = (a, s) => [a.at(-1), a.at(-1), s.at(-1), new a.at(-1)()];\n",
+      // `?.` can produce `undefined`, `charAt` returns `""`, and the called function's `this` is `a`.
+      kept: "export const f = (a, s) => [a?.[a.length - 1], a?.slice(-1)[0], s.charAt(s.length - 1), a[a.length - 1](s)];\n",
+      dangerous: "export const f = (a, s) => [a.at(-1), a.at(-1), s.at(-1), a.at(-1)(s)];\n",
       fixed: [
-        "export const f = a => [a[a.length - 1], a.slice(-1)[0]];\n",
-        "export const f = a => [a.at(-1), a.at(-1)];\n",
+        "export const f = a => [a[a.length - 1], a.slice(-1)[0], new a[a.length - 1](), new (a[a.length - 1])()];\n",
+        "export const f = a => [a.at(-1), a.at(-1), new (a.at(-1))(), new (a.at(-1))()];\n",
       ],
     },
     {
@@ -2421,12 +2421,13 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     {
       rule: "unicorn/no-useless-spread",
       // `slice` and `concat` can be a string's, a getter or hole would remain, and `Object.create` sets the prototype.
-      kept: 'export const f = s => [...s.slice(1)];\nexport const g = s => [...s.concat("x")];\nexport const a = { ...{ get x() { return 1; } } };\nexport const b = p => ({ ...Object.create(p) });\nexport const c = [...[1, , 2]];\n',
+      // And `new Array("1")` has one element.
+      kept: 'export const f = s => [...s.slice(1)];\nexport const d = s => [...new Array(s)];\nexport const g = s => [...s.concat("x")];\nexport const a = { ...{ get x() { return 1; } } };\nexport const b = p => ({ ...Object.create(p) });\nexport const c = [...[1, , 2]];\n',
       dangerous:
-        'export const f = s => s.slice(1);\nexport const g = s => s.concat("x");\nexport const a = ({ get x() { return 1; } });\nexport const b = p => (Object.create(p));\nexport const c = [1, , 2];\n',
+        'export const f = s => s.slice(1);\nexport const d = s => new Array(s).fill();\nexport const g = s => s.concat("x");\nexport const a = ({ get x() { return 1; } });\nexport const b = p => (Object.create(p));\nexport const c = [1, , 2];\n',
       fixed: [
-        "export const f = s => [...Object.keys(s)];\nexport const a = { ...{ x: 1 } };\n",
-        "export const f = s => Object.keys(s);\nexport const a = ({ x: 1 });\n",
+        "export const f = s => [...Object.keys(s)];\nexport const a = { ...{ x: 1 } };\nexport const b = [...new Array(2)];\n",
+        "export const f = s => Object.keys(s);\nexport const a = ({ x: 1 });\nexport const b = new Array(2).fill();\n",
       ],
     },
     {
@@ -2439,6 +2440,12 @@ describe.concurrent("--fix preserves behavior and comments", () => {
         "export class A {\n  x;\n  constructor() {\n    this.x = 0;\n  }\n}\n",
         "export class A {\n  x = 0;\n  constructor() {\n    \n  }\n}\n",
       ],
+    },
+    {
+      rule: "unicorn/prefer-class-fields",
+      // The other field's initializer reads it first.
+      kept: "export class A {\n  x;\n  y = this.x === undefined;\n  constructor() {\n    this.x = 0;\n  }\n}\n",
+      dangerous: "export class A {\n  x = 0;\n  y = this.x === undefined;\n  constructor() {\n    \n  }\n}\n",
     },
     {
       rule: "unicorn/prefer-class-fields",
@@ -2666,6 +2673,11 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       rule: "unicorn/throw-new-error",
       before: "throw require('./e').MyError('x');\n",
       after: "throw new (require('./e').MyError)('x');\n",
+    },
+    {
+      rule: "unicorn/throw-new-error",
+      before: "throw a?.b.MyError('x');\n",
+      after: "throw a?.b.MyError('x');\n",
     },
     {
       rule: "unicorn/explicit-length-check",

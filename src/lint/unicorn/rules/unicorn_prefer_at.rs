@@ -96,10 +96,16 @@ fn report<'a>(
 ) {
     let report = cx.report(at, PREFER_AT).data("method", method);
     if !get_inner_expression(object).is_ident("arguments") {
-        // The fix drops a `?.`, and `new a.at(-1)()` calls `new a.at(-1)`.
-        let is_safe = || is_same && !uses_optional_chain(at, object) && !is_in_callee_of_new(at);
+        // The fix drops a `?.`, and the `this` of a call.
+        let is_called = matches!(at.parent(), Node::Expr(parent) if parent.tag() != ExprTag::New && parent.callee() == Some(at));
+        let is_safe = || is_same && !uses_optional_chain(at, object) && !is_called;
         report.fix_where_safe(is_safe, |fixer| {
-            fixer.replace(full_span, [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat())
+            let text = [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat();
+            // `new a.at(-1)()` calls `new a.at(-1)`.
+            match is_in_callee_of_new(at) {
+                true => fixer.replace(full_span, [b"(", &text[..], b")"].concat()),
+                false => fixer.replace(full_span, text),
+            }
         });
     }
 }

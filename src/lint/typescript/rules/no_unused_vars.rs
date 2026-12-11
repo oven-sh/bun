@@ -62,6 +62,12 @@ fn oxlint_reports_at_declaration(file: &File) -> bool {
     file.language().is_oxlint
 }
 
+/// True for declarations where oxlint's `is_type_self_usage` skips a type reference to the name itself
+/// (`interface A { next: A }`). Elsewhere only the first declaration's own references are skipped.
+fn oxlint_can_use_itself_as_type(def: Declaration) -> bool {
+    matches!(def, Declaration::TypeAlias(_) | Declaration::Interface(_))
+}
+
 /// True if oxlint 1.87 counts `variable` as used although typescript-eslint doesn't. This is its rule's `has_usages`,
 /// as far as value reads are concerned. It's only called for the few variables that are about to be reported.
 fn oxlint_counts_as_used<'a>(
@@ -104,7 +110,9 @@ fn oxlint_counts_as_used<'a>(
             if !it.is_value() {
                 return !variable
                     .defs()
-                    .filter_map(Declaration::node)
+                    .enumerate()
+                    .filter(|(i, def)| *i == 0 || oxlint_can_use_itself_as_type(*def))
+                    .filter_map(|(_, def)| def.node())
                     .any(|node| node.span().contains(it.span()));
             }
             if is_type_only_reference(variable.symbol(), it) {

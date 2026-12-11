@@ -11,7 +11,7 @@ async function run(...cmd: string[]) {
 }
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-check=Validate"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;

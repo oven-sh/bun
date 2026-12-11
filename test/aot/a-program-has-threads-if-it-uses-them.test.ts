@@ -108,6 +108,36 @@ test.concurrent.each([
   }),
 );
 
+describe("what the API brings into a program", () => {
+  const usesOf = (main: string) =>
+    slot(async () => {
+      const files = { "main.js": main };
+      using dir = tempDir("aot-has-threads", files);
+      const flags = ["--explain=trim", "--aot-testing=NoExecutable"];
+      const result = await compile(String(dir), files, { flags });
+      built(result);
+      return (result.stdout + result.stderr).match(/(?<=^aot: trim: uses ).*/gm) ?? [];
+    });
+
+  test.concurrent("nothing without threads, even where any global may be read", async () => {
+    const uses = await usesOf(`console.log(typeof globalThis[process.argv[2]]);`);
+    expect(uses).toContain("global WeakRef");
+    expect(uses.filter(use => /^(global )?(Thread|Lock|Condition|ConcurrentAccessError)/.test(use))).toEqual([]);
+  });
+
+  test.concurrent.each(["", "new Thread(() => {});"])("not util.inspect: %j", async start => {
+    const uses = await usesOf(`${start}
+      function Made() {
+        const own = Object.getPrototypeOf(this);
+        console.log(typeof own.toExponential === "function" ? own.toExponential.call(5, 1) : "none");
+      }
+      console.log(typeof new Made());
+      setTimeout(Made.bind(5), 1);`);
+    expect(uses).toContain("Object getPrototypeOf");
+    expect(uses.filter(use => use.includes("UtilInspect"))).toEqual([]);
+  });
+});
+
 test.concurrent("a Worker is the only one to start a thread", async () => {
   const files = {
     "main.js": `new Worker(new URL("./worker.js", import.meta.url)).onmessage = event => console.log(event.data);`,

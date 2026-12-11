@@ -685,6 +685,12 @@ fn is_mapped_kind(data: &TypeData) -> bool {
     )
 }
 
+/// `Checker::is_mapped_or_reverse_mapped_type`
+#[inline]
+fn is_mapped_or_reverse_mapped_kind(data: &TypeData) -> bool {
+    is_mapped_kind(data) || matches!(data, TypeData::ReverseMapped { .. })
+}
+
 /// `Checker::is_object_literal_type`
 #[inline]
 pub(super) fn is_object_literal_kind(data: &TypeData) -> bool {
@@ -1152,6 +1158,28 @@ impl<'p, 's> Checker<'p, 's> {
             (Some(union), ..) => self.get_property_of_type(union, name),
             (None, ty, members) => self.property_among(ty, &members, inherited, name),
         }
+    }
+
+    /// True if `propertiesRelatedTo` looks the target's property `tp` up in the source (`getPropertyOfType`):
+    /// `getUnmatchedProperty` does for a property that the source must have, and the loop over the target's properties
+    /// does for one that it compares.
+    fn looks_up_property_of_source(
+        &self,
+        tp: &Prop,
+        require_optional_properties: bool,
+        excluded: &[Atom],
+        optionals_only: bool,
+        target_is_class: bool,
+    ) -> bool {
+        let is_optional = tp.flags.contains(PropFlags::OPTIONAL);
+        let partial = PropFlags::READ_PARTIAL | PropFlags::WRITE_PARTIAL;
+        let must_be_matched = (require_optional_properties
+            || !is_optional && !tp.flags.intersects(partial))
+            && !self.is_static_private_name(tp);
+        let is_compared = !(excluded.contains(&tp.name)
+            || optionals_only && !is_optional
+            || target_is_class && tp.name == known::prototype);
+        must_be_matched || is_compared
     }
 
     /// `None` if `ty` isn't the type of an object literal.
@@ -7798,6 +7826,39 @@ impl<'p, 's> Checker<'p, 's> {
             false => target,
         };
         let is_target_intersection = self.is_intersection(has_target_properties);
+        // `anyFunctionType` has no `ObjectFlagsObjectLiteral`.
+        let require_optional_properties = r.relation.is_subtype()
+            && (!self.is_object_literal_type(source) || self.is_any_function_type(source))
+            && !self.is_empty_array_literal_type(source)
+            && !self.is_tuple(source);
+        // `SymbolFlagsPrototype`: the instance type of a class is compared through its construct
+        // signatures.
+        let target_is_class = matches!(
+            td,
+            TypeData::Anon {
+                origin: Origin::ClassStatic(_),
+                ..
+            }
+        );
+        // `propertiesRelatedTo` resolves the members of the source to look a property up in it, or to list them if the
+        // target is the type of an object literal. For a mapped type or a reverse mapped type nothing else does:
+        // `signaturesRelatedTo` leaves them unresolved. The target's members come first, as in `getUnmatchedProperty`.
+        if by_name.is_none()
+            && self.is_mapped_or_reverse_mapped_type(has_properties)
+            && let Some(tm) = self.members(has_target_properties)
+            && !is_object_literal_kind(td)
+            && !(tm.shape().props.iter()).any(|tp| {
+                self.looks_up_property_of_source(
+                    tp,
+                    require_optional_properties,
+                    excluded,
+                    optionals_only,
+                    target_is_class,
+                )
+            })
+        {
+            return result;
+        }
         let unlisted = match properties {
             None if !is_object_literal_kind(td) => self.declared_by_unlisted_class(source),
             _ => None,
@@ -7835,11 +7896,6 @@ impl<'p, 's> Checker<'p, 's> {
             cold_path();
             self.reduce_apparent_type_of_intersection_in_progress(source);
         }
-        // `anyFunctionType` has no `ObjectFlagsObjectLiteral`.
-        let require_optional_properties = r.relation.is_subtype()
-            && (!self.is_object_literal_type(source) || self.is_any_function_type(source))
-            && !self.is_empty_array_literal_type(source)
-            && !self.is_tuple(source);
         let mut inherited = self.inherited_of(sm.shape());
         let source_lookup = (by_name, has_properties, sm);
         let mut lacks_brought_members = false;
@@ -7894,15 +7950,6 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        // `SymbolFlagsPrototype`: the instance type of a class is compared through its construct
-        // signatures.
-        let target_is_class = matches!(
-            td,
-            TypeData::Anon {
-                origin: Origin::ClassStatic(_),
-                ..
-            }
-        );
         let printed = if REPORT {
             self.printed_source(source)
         } else {
@@ -8317,15 +8364,23 @@ impl<'p, 's> Checker<'p, 's> {
                 return Ternary::FALSE;
             }
         }
+        // `getSignaturesOfStructuredType`: a mapped type and a reverse mapped type have no signatures, and their
+        // members aren't resolved to find that out.
         let (sm, tm) = match both {
-            Some(both) => both,
-            None => match (
-                self.structured_members(source),
-                self.structured_members(target),
-            ) {
-                (Some(sm), Some(tm)) => (sm, tm),
-                _ => return Ternary::FALSE,
-            },
+            Some((sm, tm)) => (Some(sm), tm),
+            None => {
+                let sm = match is_mapped_or_reverse_mapped_kind(sd) {
+                    true => None,
+                    false => match self.structured_members(source) {
+                        Some(sm) => Some(sm),
+                        None => return Ternary::FALSE,
+                    },
+                };
+                match self.structured_members(target) {
+                    Some(tm) => (sm, tm),
+                    None => return Ternary::FALSE,
+                }
+            }
         };
         let pick = |m: &Members<'p>| -> &'p [SigId] {
             if construct {
@@ -8334,7 +8389,8 @@ impl<'p, 's> Checker<'p, 's> {
                 m.call_signatures()
             }
         };
-        if r.relation == Relation::Identity && pick(&sm).len() != pick(&tm).len() {
+        let source_len = sm.as_ref().map_or(0, |sm| pick(sm).len());
+        if r.relation == Relation::Identity && source_len != pick(&tm).len() {
             cold_path();
             return Ternary::FALSE;
         }
@@ -8359,7 +8415,11 @@ impl<'p, 's> Checker<'p, 's> {
                     ),
                 }
             };
-        let (source_sigs, target_sigs) = (list(self, source, sd, &sm), list(self, target, td, &tm));
+        let source_sigs = match &sm {
+            Some(sm) => list(self, source, sd, sm),
+            None => List::Permanent(&[]),
+        };
+        let target_sigs = list(self, target, td, &tm);
         if r.relation == Relation::Identity {
             let mut result = Ternary::TRUE;
             for (&s, &t) in source_sigs.iter().zip(&target_sigs) {

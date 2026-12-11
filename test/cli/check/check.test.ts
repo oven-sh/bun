@@ -28486,6 +28486,51 @@ class F { x = ((v: ReturnType<() => F["x"]>) => true); y = 1 }
       expect(exitCode).toBe(1);
     });
 
+    // Each mapped type refers to the alias or the variable that's being resolved, so its members can't be resolved there. A
+    // comparison needs them for a property or an index signature of the target. Since TypeScript 7.1.1 it doesn't need them
+    // for the signatures: a mapped type has none.
+    test("doesn't resolve the members of a mapped type to find that it has no signatures", async () => {
+      using dir = project({
+        "a.ts": `type IsFunction<T> = T extends (...args: any[]) => any ? 1 : 0;
+type IsConstructor<T> = T extends abstract new (...args: any[]) => any ? 1 : 0;
+type IsObject<T> = T extends {} ? 1 : 0;
+type HasAnyIndex<T> = T extends { [key: string]: any } ? 1 : 0;
+type HasIndex<T> = T extends { [key: string]: unknown } ? 1 : 0;
+type HasA<T> = T extends { a?: unknown } ? 1 : 0;
+export type A = IsFunction<{ [K in "a"]: A }>;
+export type B = IsConstructor<{ [K in "a"]: B }>;
+export type C = IsObject<{ [K in "a"]: C }>;
+export type D = HasAnyIndex<{ [K in "a"]: D }>;
+export type E = HasIndex<{ [K in "a"]: E }>;
+export type F = HasA<{ [K in "a"]: F }>;
+export const results: [A, B, C, D] = [1, 1, 0, 0];
+`,
+        "b.ts": `declare const m: { [K in "a"]: typeof x };
+declare const empty: {};
+const x = m === empty;
+declare const n: { [K in "a"]: typeof y };
+let holder: {} = {};
+const y = (holder = n);
+declare const o: { [K in "a"]: typeof z };
+const z = o satisfies {};
+declare const p: { [K in "a"]: typeof u };
+const u = p satisfies { a: unknown };
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(11,13): error TS2456: Type alias 'E' circularly references itself.
+        a.ts(12,13): error TS2456: Type alias 'F' circularly references itself.
+        a.ts(13,39): error TS2322: Type '1' is not assignable to type '0'.
+        a.ts(13,42): error TS2322: Type '1' is not assignable to type '0'.
+        a.ts(13,45): error TS2322: Type '0' is not assignable to type '1'.
+        a.ts(13,48): error TS2322: Type '0' is not assignable to type '1'.
+        b.ts(10,7): error TS7022: 'u' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2589 for a mapped type whose `as` clause reads the type that's being resolved", async () => {
       using dir = project({
         "a.ts": `declare class D { static x: { [K in "x" as (typeof D)[K] & string]: 1 }; }
@@ -28494,6 +28539,10 @@ class F { x = ((v: ReturnType<() => F["x"]>) => true); y = 1 }
         // up in it, and nothing needs the members of the mapped type until \`E.x\` is compared.
         "b.ts": `declare class E { static x: { [K in keyof typeof E as (typeof E)[K] & string]: 1 }; }
 `,
+        // The comparison with \`never\` doesn't need them either, and nor does the question whether \`F.x\` was meant to be
+        // called: since TypeScript 7.1.1 a mapped type has no signatures without a look at its members. The error resolves
+        // them first, to print the type, after it has used the count of instantiations up on whether the type is generic.
+        // Reading the template \`1\` starts the count over, so every key gets its name.
         "c.ts": `declare class F { static x: { [K in keyof typeof F as (typeof F)[K] & string]: 1 }; }
 export const v: never = F.x;
 `,
@@ -28501,7 +28550,7 @@ export const v: never = F.x;
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(1,29): error TS2589: Type instantiation is excessively deep and possibly infinite.
-        c.ts(2,14): error TS2322: Type '{ [x: ... & string]: 1; [x: string]: 1; }' is not assignable to type 'never'.
+        c.ts(2,14): error TS2322: Type '{ [x: ... & string]: 1; [x: F & string]: 1; }' is not assignable to type 'never'.
         c.ts(2,14): error TS2589: Type instantiation is excessively deep and possibly infinite."
       `);
       expect(exitCode).toBe(1);
@@ -32657,7 +32706,10 @@ user${i}.ts(10,22): error TS2322: Type 'A' is not assignable to type 'never'.`,
       expect(exitCode).toBe(1);
     });
 
-    test("reports TS2589 in a declaration whose constraint has no end", async () => {
+    // The constraint of `R<N, [...A, 0]>` is `{ end: 1 }` or a mapped type over the keys of the next instantiation, without end.
+    // The check of `R<N, [...A, 0]>[K]` asks that union for a number index signature. Its first member has none, and since
+    // TypeScript 7.1.1 a mapped type has no signatures without a look at its members, so nothing resolves the next one.
+    test("accepts a declaration whose constraint has no end if nothing resolves the members of its mapped type", async () => {
       using dir = project({
         "a.ts": `
           type R<N extends number, A extends 0[] = []> = A["length"] extends N ? { end: 1 } : { [K in keyof R<N, [...A, 0]>]: R<N, [...A, 0]>[K] };
@@ -32665,10 +32717,8 @@ user${i}.ts(10,22): error TS2322: Type 'A' is not assignable to type 'never'.`,
         `,
       });
       const { stdout, exitCode } = await check(dir);
-      expect(stdout).toMatchInlineSnapshot(
-        `"a.ts(2,127): error TS2589: Type instantiation is excessively deep and possibly infinite."`,
-      );
-      expect(exitCode).toBe(1);
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(0);
     });
 
     test("reports TS5114 at the same recursion depth as tsc for every way a type can recur", async () => {

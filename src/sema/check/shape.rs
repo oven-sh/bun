@@ -10193,6 +10193,10 @@ impl<'p, 's> Checker<'p, 's> {
                 false => (&shape.call[..], MapperId::IDENTITY),
             };
         }
+        // `getSignaturesOfStructuredType`
+        if self.is_mapped_or_reverse_mapped_type(ty) {
+            return (&[], MapperId::IDENTITY);
+        }
         match (self.structured_members(ty), construct) {
             (Some(members), true) => (members.construct_signatures(), members.mapper),
             (Some(members), false) => (members.call_signatures(), members.mapper),
@@ -10224,7 +10228,8 @@ impl<'p, 's> Checker<'p, 's> {
             };
             lists.push(sigs);
         }
-        // `resolveUnionTypeMembers` asks every member for its signatures, which resolves its members.
+        // `resolveUnionTypeMembers` asks every member for its signatures, which resolves its members, unless it is a
+        // mapped type or a reverse mapped type.
         if lists.iter().any(|sigs| sigs.is_empty()) {
             return Vec::new();
         }

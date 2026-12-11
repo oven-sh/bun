@@ -31496,6 +31496,67 @@ export const c = undefined;
       expect(exitCode).toBe(1);
     });
 
+    // `parseTypeOperatorOrHigher` looks for the dot past a line break and a comment, and `.5` is a number. The expected
+    // output is tsc's.
+    test("`keyof`, `unique`, `readonly` and `infer` are names before a dot on any line, also with an escape", async () => {
+      using dir = project({
+        "d.d.ts": `declare namespace keyof {
+  interface Option {
+    name: string;
+  }
+}
+declare namespace unique {
+  type Option<T> = { value: T };
+}
+declare namespace readonly {
+  type Option = "readonly";
+}
+declare namespace infer {
+  type Option = [number];
+}
+`,
+        "a.ts": String.raw`export const a: keyof
+  .Option = 1;
+export const b: unique /* a name */ .Option<string> = 2;
+export const c: readonly  .  Option[] = 3;
+export const d: \u0069nfer.Option = 4;
+export const e: keyof
+  keyof.Option = 5;
+export const f: readonly
+  infer.Option[] = 6;
+export const g: keyof .5 = "toFixed";
+export type H<T> = T extends infer
+  U ? U : never;
+`,
+        "b.js": String.raw`/** @type {keyof.Option} */
+export const a = 1;
+/** @type {\u0072eadonly.Option} */
+export const b = 2;
+/**
+ * @param {infer
+ *   .Option} x
+ * @returns {keyof keyof.Option}
+ */
+export function f(x) {
+  return x;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--allowJs", "--checkJs"]);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,14): error TS2322: Type 'number' is not assignable to type 'Option'.
+        a.ts(3,14): error TS2322: Type 'number' is not assignable to type 'Option<string>'.
+        a.ts(4,14): error TS2322: Type 'number' is not assignable to type '"readonly"[]'.
+        a.ts(5,14): error TS2322: Type 'number' is not assignable to type 'Option'.
+        a.ts(6,14): error TS2322: Type '5' is not assignable to type '"name"'.
+        a.ts(8,14): error TS2322: Type 'number' is not assignable to type 'readonly Option[]'.
+        b.js(2,14): error TS2322: Type 'number' is not assignable to type 'Option'.
+        b.js(4,14): error TS2322: Type '2' is not assignable to type '"readonly"'.
+        b.js(11,3): error TS2322: Type 'Option' is not assignable to type '"name"'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // TypeScript 7.1.1 keeps nothing of decorators that no class follows. The missing identifier behind them can be the
     // parameter of an arrow function, so the `=>` is no error.
     test("an arrow function can follow decorators that no class follows", async () => {

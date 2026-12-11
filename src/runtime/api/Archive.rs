@@ -669,8 +669,9 @@ impl Contents {
         let expects_format = options.format.is_some() || options.reading.any().is_some();
 
         // For Blob, ref the existing store (zero-copy)
-        if let Some(blob) = data.as_class_ref::<Blob>()
-            && let Some(data) = contents_of(&blob, global)
+        let blob = data.as_class_ref::<Blob>();
+        if let Some(blob) = &blob
+            && let Some(data) = contents_of(blob, global)
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
                 .or_else(|| expects_format.then(|| blob_of(Vec::new(), global)))
         {
@@ -696,31 +697,35 @@ impl Contents {
                 gzip: options.gzip(global)?,
             },
         };
-        // What is in a `Map`, a `Response` or a `Promise` is not in its properties.
-        let mut target = data;
+        let is_empty_blob = blob.is_some();
+        let contents = (data.get_object())
+            .map(|object| Self::from_object(global, object, recipe, is_empty_blob));
+        (contents.transpose()?.flatten())
+            .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
+    }
+
+    /// What is in a `Map`, a `Response` or a `Promise` is not in its properties.
+    fn has_properties(object: &jsc::JSObject) -> bool {
+        let mut target = object.to_js();
         while target.js_type() == JSType::ProxyObject {
             target = target.get_proxy_target();
         }
-        let has_properties = matches!(recipe, Recipe::Tar { .. })
-            || matches!(
-                target.js_type(),
-                JSType::CompiledObject | JSType::ModuleNamespaceObject
-            )
-            || target.get_class_info_name() == Some(b"Object");
-        let contents = (data.get_object()).map(|object| Self::from_object(global, object, recipe));
-        match contents.transpose()? {
-            Some(Self::Loose { files, .. }) if files.is_empty() && !has_properties => None,
-            contents => contents,
-        }
-        .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
+        let js_type = target.js_type();
+        matches!(
+            js_type,
+            JSType::CompiledObject | JSType::ModuleNamespaceObject
+        ) || js_type.is_array()
+            || target.get_class_info_name() == Some(b"Object")
     }
 
+    /// `None` for no entries in what does not keep them in its properties.
     #[optimize(size)]
     fn from_object(
         global: &JSGlobalObject,
         object: &jsc::JSObject,
         recipe: Recipe,
-    ) -> JsResult<Self> {
+        is_empty_blob: bool,
+    ) -> JsResult<Option<Self>> {
         let now = bun_core::time::milli_timestamp();
         let is_zip = matches!(recipe, Recipe::Zip(_));
         let iter = jsc::JSPropertyIterator::init(
@@ -832,6 +837,12 @@ impl Contents {
             });
         }
 
+        let has_entries =
+            !files.is_empty() || (tarball.as_ref()).is_some_and(|it| !it.entries.is_empty());
+        if !has_entries && !is_empty_blob && !Self::has_properties(object) {
+            return Ok(None);
+        }
+
         if is_zip {
             // What a directory has in it comes right behind a file of that name.
             let order = |&it: &u8| (it != b'/', it);
@@ -852,7 +863,7 @@ impl Contents {
             }
         }
 
-        Ok(match (tarball, recipe) {
+        Ok(Some(match (tarball, recipe) {
             (Some(tarball), Recipe::Tar { gzip }) => Self::packed(
                 blob_of(tarball.writer.finish(true).map_err(fail)?, global),
                 Known::Certain(Format::Tar),
@@ -863,7 +874,7 @@ impl Contents {
                 files: files.into(),
                 recipe,
             },
-        })
+        }))
     }
 
     fn format(&self) -> Option<Format> {

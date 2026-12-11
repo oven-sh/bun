@@ -22,6 +22,8 @@ const cases = [
   "state of a Thread",
   "preemption",
   "many blocked Threads",
+  "each Thread ends its own holds",
+  "a bound function with many arguments blocks",
   "a child does not wait for its parent's timer",
   "an event loop lets a blocked Thread of its VM go on",
 ];

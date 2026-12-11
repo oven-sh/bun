@@ -137,6 +137,30 @@ const cases = {
     assert.deepStrictEqual(await Promise.all(joinAll(threads)), [true, true, true, true]);
   },
 
+  "each Thread ends its own holds"() {
+    const threads = many(8, i => {
+      const [outer, inner] = [new Lock(), new Lock()];
+      for (let round = 0; round < 8; round++) {
+        outer.hold(() => {
+          inner.hold(() => waysToGiveWay[(i + round) % waysToGiveWay.length]());
+          inner.hold(() => {});
+          assert.throws(() => outer.hold(() => {}), /not recursive/);
+        });
+      }
+    });
+    joinAll(threads);
+  },
+
+  "a bound function with many arguments blocks"() {
+    const run = (...boxes) => {
+      for (let round = 0; round < 3; round++) (Bun.sleepSync(1), Bun.gc(true));
+      return boxes.reduce((sum, box) => sum + box.i, 0);
+    };
+    const bound = () => run.bind(null, ...Array.from({ length: 40 }, (_, i) => ({ i })));
+    const threads = [new Thread(bound()), new Thread(bound()), ...many(2, () => new Lock().hold(bound()))];
+    assert.deepStrictEqual(joinAll(threads), [780, 780, 780, 780]);
+  },
+
   "a wait below native code for a Thread of the same stack"() {
     const [first, second] = [barrier(2), barrier(2)];
     const plain = new Thread(() => (first(), Bun.sleepSync(5), second()));

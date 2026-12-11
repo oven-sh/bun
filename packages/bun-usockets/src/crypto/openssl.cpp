@@ -3034,6 +3034,8 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
   /* With Nagle's algorithm, the end of one send waits until the peer acknowledges the end of the send before
    * it, and the peer can delay that. So the sends of one write are corked into one: node:net (LIBUS_SOCKET_LEAVE_NODELAY). */
   int corked = 0;
+  /* Each record is a send of its own: nothing batches, or the batch holds the flight of another socket (BIO_s_custom_write). */
+  int record_by_record = !batching || (loop_ssl_data->ssl_write_batch_len && loop_ssl_data->ssl_write_batch_owner != s);
   while (count) {
     if (part_offset == iov->iov_len) {
       iov++, count--, part_offset = 0;
@@ -3041,7 +3043,7 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
     }
     size_t part_left = iov->iov_len - part_offset;
     int chunk = part_left > 16384 ? 16384 : (int)part_left;
-    if (!batching && !s->nodelay && !corked && ssl_has_more_to_write(iov, count, part_offset + (size_t)chunk)) {
+    if (record_by_record && !s->nodelay && !corked && ssl_has_more_to_write(iov, count, part_offset + (size_t)chunk)) {
       bsd_socket_cork(us_poll_fd(&s->p));
       corked = 1;
     }

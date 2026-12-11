@@ -3235,6 +3235,31 @@ describe.concurrent("TCP_NODELAY", () => {
           server.close();
           return corks() > before;
         }
+        // The handshake flight of a socket is held while its 'secureConnect' listeners run, and what these write
+        // to another socket leaves record by record: one send() for each 16 KiB.
+        async function corksTLSWriteFromAnotherHandshake() {
+          const tls = require("node:tls");
+          const size = 64 * 1024;
+          const received = Promise.withResolvers();
+          const server = tls.createServer({ key: process.env.TLS_KEY, cert: process.env.TLS_CERT }, socket => {
+            let length = 0;
+            socket.on("data", chunk => (length += chunk.length) === size && received.resolve());
+          });
+          const options = { port: await listening(server), host, rejectUnauthorized: false };
+          const client = tls.connect(options);
+          await once(client, "secureConnect");
+          let corked;
+          const other = tls.connect(options, () => {
+            const before = corks();
+            client.write(Buffer.alloc(size));
+            corked = corks() > before;
+          });
+          await received.promise;
+          client.destroy();
+          other.destroy();
+          server.close();
+          return corked;
+        }
         (async () => {
           const counts = {};
           for (const name in pairs) {
@@ -3242,7 +3267,11 @@ describe.concurrent("TCP_NODELAY", () => {
             await pairs[name]();
             counts[name] = calls() - before;
           }
-          const corked = { "tls": await corksTLSWrite(false), "tls, setNoDelay()": await corksTLSWrite(true) };
+          const corked = {
+            "tls": await corksTLSWrite(false),
+            "tls, setNoDelay()": await corksTLSWrite(true),
+            "tls, from the handshake of another socket": await corksTLSWriteFromAnotherHandshake(),
+          };
           console.log(JSON.stringify({ counts, corked }));
         })();
       `,
@@ -3265,7 +3294,7 @@ describe.concurrent("TCP_NODELAY", () => {
         // Both ends of each connection are in the count.
         counts: { "net": 0, "net, noDelay: true": 2, "http": 2, "http2": 2, "Bun.listen and Bun.connect": 2 },
         // With Nagle's algorithm the sends of one write are corked, so the end of none waits for an acknowledgment.
-        corked: { "tls": true, "tls, setNoDelay()": false },
+        corked: { "tls": true, "tls, setNoDelay()": false, "tls, from the handshake of another socket": true },
       },
       stderr: "",
       exitCode: 0,

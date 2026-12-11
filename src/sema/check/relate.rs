@@ -5719,9 +5719,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// numbers grow with every level, and a level's target has a lower one than its source. No two entries share one,
     /// so of two different types with the same height, exactly one is newer. A lower type is older: a walk into a finite
     /// type meets its parts, and a declaration's own instantiations exist before the one that is compared. The exception
-    /// is a conditional type that was pushed later and that `last`, a conditional type too, isn't built from. No
-    /// declaration names it. The comparison made it after `last`, as `Exclude<A, 3>` for the constraint of
-    /// `Exclude<Exclude<A, 2>, 3>`.
+    /// is a type that only exists once something asks for it (`is_created_on_demand`), pushed later than a `last` of
+    /// that kind which isn't built from it. The walk made it after `last`: `Exclude<A, 3>` for the constraint of
+    /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`.
     ///
     /// `by_request`: the stacks are those of the inference of a call's type arguments, where `is_asked_no_earlier`
     /// orders the instantiations of a function type.
@@ -5746,11 +5746,26 @@ impl<'p, 's> Checker<'p, 's> {
             std::cmp::Ordering::Greater => true,
             std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
             std::cmp::Ordering::Less => {
-                matches!(self.data(t), TypeData::Cond { .. })
-                    && matches!(self.data(last), TypeData::Cond { .. })
+                self.is_created_on_demand(t)
+                    && self.is_created_on_demand(last)
                     && pushed(t) > pushed(last)
-                    && !self.is_conditional_type_built_from(last, t)
+                    && !self.is_type_built_from(last, t)
             }
+        }
+    }
+
+    /// True for a type that tsgo may create only when something asks for it: a conditional type, which a comparison
+    /// makes for a constraint, and what a function type, a type literal or a mapped type inside a generic declaration
+    /// becomes in an instantiation of that declaration. Not an instantiation of an alias, which a type node can name.
+    /// Where an earlier check has asked for the type, it's older in tsgo. Here it's as if the walk asks first.
+    fn is_created_on_demand(&self, t: TypeId) -> bool {
+        match self.data(t) {
+            TypeData::Cond { .. } => true,
+            &TypeData::Fns { mapper, .. } | &TypeData::Anon { mapper, .. } => {
+                self.stored_alias(t).is_none()
+                    && !(self.types().mapping(mapper).iter()).all(|pair| pair.0 == pair.1)
+            }
+            _ => false,
         }
     }
 
@@ -5855,12 +5870,12 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `Types::is_built_from`. Every comparison asks it about the same types on the stacks again.
-    fn is_conditional_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
-        if let Some(&known) = self.conditional_types_built_from.get(&(whole, part)) {
+    fn is_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.types_built_from.get(&(whole, part)) {
             return known;
         }
         let is_built_from = self.types().is_built_from(whole, part);
-        (self.conditional_types_built_from).insert((whole, part), is_built_from);
+        (self.types_built_from).insert((whole, part), is_built_from);
         is_built_from
     }
 

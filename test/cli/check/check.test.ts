@@ -35127,6 +35127,47 @@ export const afterFirst: null = flatten(untouched);
       expect(exitCode).toBe(1);
     });
 
+    // Nothing notes what a comparison, a conditional type with `infer`, a generic function argument or a type literal
+    // asks for. There the type of a member is newer than the type of the same member that the walk passed further out, as
+    // it is in TypeScript when the walk is the first to ask.
+    test("a walk that isn't noted stops at a member that it passed in an enclosing instantiation", async () => {
+      using dir = project({
+        "a.ts": `interface Tray<T> { get(): T }
+interface Crate<T> { get(): T }
+declare let three: Tray<Tray<Tray<bigint>>>;
+declare let threeLike: Crate<Crate<Crate<symbol>>>;
+threeLike = three;
+declare let two: Tray<Tray<string>>;
+declare let twoLike: Crate<Crate<number>>;
+twoLike = two;
+export {};
+`,
+        "b.ts": `type Elem<T> = T extends Iterable<Iterable<infer U>> ? U : never;
+declare const elem: Elem<boolean[][]>;
+export const inferred: 0 = elem;
+interface Src<T> { item: { value: T } }
+interface Dst<T> { item: { value: T } }
+declare function un<V>(x: Dst<Dst<V> | V>): V;
+declare const nested: Src<Src<string>>;
+export const literal: 0 = un(nested);
+declare function flat<T>(x: Iterable<Iterable<T>>): T[];
+declare function apply<A, R>(f: (a: A) => R, a: A): R;
+declare const lists: bigint[][];
+export const applied: 0 = apply(flat, lists);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(8,1): error TS2322: Type 'Tray<Tray<string>>' is not assignable to type 'Crate<Crate<number>>'.
+          The types returned by 'get().get()' are incompatible between these types.
+            Type 'string' is not assignable to type 'number'.
+        b.ts(3,14): error TS2322: Type 'unknown' is not assignable to type '0'.
+        b.ts(8,14): error TS2322: Type 'Src<string>' is not assignable to type '0'.
+        b.ts(12,14): error TS2322: Type 'unknown[]' is not assignable to type '0'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // Declarations are emitted even after syntax errors. `app` parses the .d.ts files that `lib` emits.
     test("emits an export declaration whose module specifier is missing or parenthesized", async () => {
       const globals =

@@ -308,10 +308,10 @@ impl Checker<'_, '_> {
     }
 
     /// `getStrictModeIdentifierMessage`, `getStrictModeEvalOrArgumentsMessage`: the message depends on why the code is
-    /// strict: `[in a class, in a module, otherwise]`.
+    /// strict: `[in a class, in a module, otherwise]`. The second passes a class for the class's own name.
     pub(super) fn strict_mode_message(&self, file: FileId, node: Node, codes: [u32; 3]) -> u32 {
         let hir = self.hir(file);
-        if hir.get_containing_class(node).is_some() {
+        if hir.kind(node).is_class_like() || hir.get_containing_class(node).is_some() {
             codes[0]
         } else if hir.has_module_syntax {
             codes[1]
@@ -362,10 +362,12 @@ impl Checker<'_, '_> {
         let is_visited = match hir.kind(context) {
             // `bindVariableDeclarationOrBindingElement`
             Kind::VariableDeclaration | Kind::BindingElement => hir.name(context) == name,
-            // `bindParameter`, `checkStrictModeFunctionName`
-            Kind::Parameter | Kind::FunctionDeclaration | Kind::FunctionExpression => {
-                hir.name(context) == name && !hir.is_ambient(context)
-            }
+            // `bindParameter`, `checkStrictModeFunctionName`, `bindClassLikeDeclaration`
+            Kind::Parameter
+            | Kind::FunctionDeclaration
+            | Kind::FunctionExpression
+            | Kind::ClassDeclaration
+            | Kind::ClassExpression => hir.name(context) == name && !hir.is_ambient(context),
             // `checkStrictModeBinaryExpression`
             Kind::BinaryExpression => {
                 matches!(expression, Some(ExprKind::Assign { target, .. }) if hir.node(target) == name)

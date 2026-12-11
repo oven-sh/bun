@@ -4,9 +4,15 @@ import { join } from "path";
 import { built, slot, spawned } from "../harness/commands";
 import { test } from "../supported";
 
-async function buildExecutable(folder: string) {
+async function buildExecutable(folder: string, flags: string[] = []) {
   const executable = join(folder, "program" + (isWindows ? ".exe" : ""));
-  built(await spawned([bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", executable], folder, bunEnv));
+  built(
+    await spawned(
+      [bunExe(), "build", "--compile", "--aot", ...flags, "main.mjs", "--outfile", executable],
+      folder,
+      bunEnv,
+    ),
+  );
   return executable;
 }
 
@@ -45,14 +51,19 @@ test("the table lists every own name of the global object but ShadowRealm, which
   });
 });
 
-test(
-  "the table lists every own name of the global object of an executable",
-  () =>
+test.each([
+  [[], false],
+  [["--sourcemap=external"], true],
+])(
+  "the table lists every own name of the global object of an executable built with %j",
+  (flags, hasDebugIds) =>
     slot(async () => {
-      using dir = tempDir("aot-realm-agreement", { "main.mjs": namesOfGlobalObject + "\n" });
+      const source = `${namesOfGlobalObject}\nconsole.error(atStart.includes("_debugIds"));\n`;
+      using dir = tempDir("aot-realm-agreement", { "main.mjs": source });
       const folder = String(dir);
-      const executable = await buildExecutable(folder);
+      const executable = await buildExecutable(folder, flags);
       const ran = await spawned([executable], folder, bunEnv);
+      expect(ran.stderr).toBe(`${hasDebugIds}\n`);
       expect({ names: JSON.parse(ran.stdout), exitCode: ran.exitCode, signal: ran.signal }).toEqual({
         names: { unlisted: [], symbols: [], isBelowObjectPrototype: true },
         exitCode: 0,

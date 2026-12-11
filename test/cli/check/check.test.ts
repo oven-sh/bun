@@ -30203,6 +30203,53 @@ class C { #x = 1; get() { return this.#x; } }
       expect(exitCode).toBe(1);
     });
 
+    // The check of a class declaration checks what the class extends, and the check of `f<T>` checks `f`. So the first
+    // fragment, or the first use of a helper, can be there or in what that asks for.
+    test("reports TS2879 and TS2354 where the check first gets to through what a class extends or through `f<T>`", async () => {
+      using dir = project({
+        "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "es2015", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "importHelpers": true, "jsx": "react", "skipLibCheck": true}}`,
+        "fragment.tsx": `declare function mix(fragment: unknown): new () => object;
+export class C extends mix(<></>) {}
+export const later = <></>;
+`,
+        "fragment2.tsx": `declare function make(fragment: unknown): <T>(value: T) => T;
+export const first = make(<></>)<string>;
+export const later = <></>;
+`,
+        "helper.ts": `declare function mix(base: unknown): new () => object;
+export class K extends mix(make()) {}
+export async function next() {}
+function make() { return new C().get(); }
+class C { #x = 1; get() { return this.#x; } }
+`,
+        "helper2.ts": `declare function mix(base: unknown): <T>(value: T) => T;
+export const k = mix(make())<string>;
+export async function next() {}
+function make() { return new C().get(); }
+class C { #x = 1; get() { return this.#x; } }
+`,
+        "helper3.ts": `declare function mix<T>(base: T): new () => object;
+export function outer() { class K extends B {} return K; }
+export async function next() {}
+class C { #x = 1; get() { return this.#x; } }
+const B = mix(new C().get());
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "fragment.tsx(2,28): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        fragment.tsx(2,28): error TS2879: Using JSX fragments requires fragment factory 'React' to be in scope, but it could not be found.
+        fragment.tsx(3,22): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        fragment2.tsx(2,27): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        fragment2.tsx(2,27): error TS2879: Using JSX fragments requires fragment factory 'React' to be in scope, but it could not be found.
+        fragment2.tsx(3,22): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        helper.ts(5,34): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found.
+        helper2.ts(5,34): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found.
+        helper3.ts(4,34): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // `getQuickTypeOfExpression`: for the type of a variable, a call or a `new` with one signature that has no type
     // parameters gives its return type, and an assertion gives its type. The arguments and the operand wait for the
     // check of the declaration.

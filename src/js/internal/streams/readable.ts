@@ -1009,6 +1009,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
 
 function pipeOnDrain(src, dest) {
   return function pipeOnDrainFunctionResult() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(pipeOnDrainFunctionResult)) return;
     const state = src._readableState;
 
     // `ondrain` will call directly,

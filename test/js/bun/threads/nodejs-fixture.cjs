@@ -323,6 +323,30 @@ const cases = {
     await Promise.all([write(0), ...[1, 2].map(id => new Thread(write, id)).map(thread => thread.join())]);
   },
 
+  async "pipes into a full stdout"() {
+    const { Duplex, Readable, Stream, promises } = require("node:stream");
+    const chunk = Buffer.alloc(500_000, "a");
+    const source = Readable.from(Array(8).fill(chunk));
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    ({
+      pipe: () => source.pipe(process.stdout),
+      generator: () => promises.pipeline(source, copy, process.stdout, { end: false }),
+      legacy: () => Stream.prototype.pipe.call(source, process.stdout, { end: false }),
+      duplex: () => source.pipe(Duplex.from({ writable: process.stdout }), { end: false }),
+    })[process.argv[3]]();
+    // The first chunk has been written by then, and nobody reads yet.
+    await new Promise(setImmediate);
+    await new Thread(async () => {
+      const write = () => new Promise(resolve => process.stdout.write(chunk, resolve));
+      const first = write();
+      require("node:fs").writeSync(2, "queued");
+      await first;
+      for (let i = 1; i < 8; i++) await write();
+    }).asyncJoin();
+  },
+
   async "stdout outlives the thread that made it"() {
     new Thread(() => {
       console.write("a");

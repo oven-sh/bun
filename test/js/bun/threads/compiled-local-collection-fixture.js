@@ -163,6 +163,100 @@ const cases = {
       }
     }),
 
+  // The loop shares the lock of the array over many turns, and publishing these values takes their locks.
+  async fillsSharedArray() {
+    const lists = [0, 1, 2].map(() => new Array(3000).fill(null));
+    await onThreads(index => {
+      for (const make of [() => new Error("message"), () => new TextEncoder().encode("text").subarray(1)]) {
+        const list = lists[(index + 1) % 3];
+        const value = make();
+        for (let i = 0; i < list.length; i++) list[i] = value;
+        churn();
+      }
+    });
+    for (const list of lists) check(new TextDecoder().decode(list[2999]), "ext");
+  },
+
+  // Only the thread's VM refers to these strings.
+  stringsOfNumbers: () =>
+    onThreads(index => {
+      for (let round = 0; round < 6; round++) {
+        churn();
+        for (let i = 100; i < 140; i++) check(JSON.parse(String(i * (round + 1) + index)), i * (round + 1) + index);
+        /(b+)/.exec("a" + Buffer.alloc(round + 2, "b").toString());
+        churn();
+        check(RegExp.$1.length, round + 2);
+      }
+    }),
+
+  // No other thread gets these holders, but the target of a registry is published.
+  confinedHoldersThatAreShared: () =>
+    onThreads(() => {
+      const registry = new FinalizationRegistry(() => {});
+      for (let round = 0; round < 4; round++) {
+        const holder = { list: [build(1), build(2)], map: new Map(), other: null };
+        registry.register(holder, round);
+        const tree = build(3);
+        if (round & 1) holder.late = round;
+        holder.other = tree;
+        for (let i = 0; i < 40; i++) holder.list.push(build(2));
+        holder.list.shift();
+        holder.map.set(round, build(4));
+        churn();
+        check(holder.late, round & 1 ? round : undefined);
+        check(size(holder.other) + size(holder.list[40]) + size(holder.map.get(round)), 15 + 7 + 31);
+      }
+    }),
+
+  largeViews: () =>
+    onThreads(() => {
+      let last = new Uint8Array(8192);
+      for (let i = 1; i < 2000; i++) {
+        const next = last.slice();
+        check(next[8191]++, (i - 1) & 255);
+        last = next;
+      }
+    }),
+
+  async largeInputOfFirstThread() {
+    const inputs = [0, 1, 2].map(() => ({ tree: build(16), result: null }));
+    await onThreads(index => {
+      inputs[index].result = build(5);
+      churn();
+      check(size(inputs[index].tree), 131071);
+    });
+    for (const input of inputs) check(size(input.result), 63);
+  },
+
+  // Each tree outlives many nurseries, and dies with its task.
+  largeTasks: () =>
+    onThreads(() => {
+      for (let task = 0; task < 5; task++) check(size(build(17)), 262143);
+    }),
+
+  // A collection between two allocations of one operation shares the first cell before the second is stored in it.
+  cellsMadeInSeveralSteps: () =>
+    onThreads(async index => {
+      function* numbers(first) {
+        yield { first };
+        yield { first };
+      }
+      async function* later(first) {
+        yield* numbers(first);
+      }
+      const kept = [];
+      for (let i = 0; i < 4; i++) {
+        const withGetter = {
+          get value() {
+            return i;
+          },
+        };
+        kept.push([numbers(i), later(index), withGetter]);
+      }
+      for (const [now, then, { value }] of kept)
+        check(now.next().value.first + (await then.next()).value.first, value + index);
+    }),
+
   // What is exchanged while there is no barrier has to survive the local collections that follow.
   async suspendedAndResumed() {
     const boxes = [0, 1, 2].map(() => ({ tree: build(8) }));

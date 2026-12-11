@@ -237,19 +237,28 @@ impl Runs {
             .then_some(())
     }
 
-    /// If the system refuses, the page gives up its decommitted slices, so that no search stops at them again.
     #[cold]
     fn recommit(self, units: u64) -> bool {
-        let (decommitted, exists) = (&self.words()[DECOMMITTED], &self.words()[EXISTS]);
+        let decommitted = &self.words()[DECOMMITTED];
         let touched = !bits::whole_groups(!units, self.units_per_slice());
         for (span, units) in self.spans(touched & decommitted.get()) {
             if !arena::recommit(span) {
-                exists.set(exists.get() & !decommitted.get());
                 return false;
             }
             decommitted.set(decommitted.get() & !units);
         }
         true
+    }
+
+    /// Whether a block can begin at one of the units in `aligned`.
+    #[inline(always)]
+    fn fits(self, length: usize, aligned: u64) -> bool {
+        bits::run_starts(self.words()[EXISTS].get() & !self.occupied(), length) & aligned != 0
+    }
+
+    /// The units at which a block needs no commit.
+    fn committed_starts(self, length: usize) -> u64 {
+        bits::run_starts(!self.words()[DECOMMITTED].get(), length)
     }
 
     pub(crate) fn contents(self) -> Contents {
@@ -276,11 +285,39 @@ pub(crate) fn allocate(shard: &Shard, class: usize, size: usize) -> Option<Block
         let current = cursor.page.get_relaxed();
         match current.and_then(|page| Runs::of(page, class).carve(length, !0)) {
             Some(block) => break block,
+            None if cfg!(windows)
+                && current.is_some_and(|it| Runs::of(it, class).fits(length, !0)) =>
+            {
+                break allocate_after_refusal(shard, class, length)?;
+            }
             None => next_page(shard, class, length)?,
         }
     };
     did_allocate(shard, class, length);
     Some(block)
+}
+
+/// The system would not commit a gap again, so this passes over the others that are decommitted.
+#[cold]
+fn allocate_after_refusal(shard: &Shard, class: usize, length: usize) -> Option<Block> {
+    carve_in_any_page(shard, class, length, &|it| it.committed_starts(length)).or_else(|| {
+        add_page(shard, class, length)?;
+        Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, !0)
+    })
+}
+
+#[cold]
+fn carve_in_any_page(
+    shard: &Shard,
+    class: usize,
+    length: usize,
+    starts: &dyn Fn(Runs) -> u64,
+) -> Option<Block> {
+    let carve = || {
+        let runs = Runs::of(shard.cursor(class).page.get_relaxed()?, class);
+        runs.carve(length, starts(runs))
+    };
+    carve().or_else(|| switch_page(shard, class, length, starts).then(carve)?)
 }
 
 /// When no slice is left, the gaps between larger blocks may still hold this one.
@@ -291,10 +328,11 @@ pub(crate) fn allocate_in_gap(shard: &Shard, size: usize, align: usize) -> Optio
         let shift = unit_shift(class);
         let (length, step) = (size.div_ceil(1 << shift), align.div_ceil(1 << shift));
         let aligned = !0 / bits::below(step);
-        let carve =
-            || Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, aligned);
-        let block =
-            carve().or_else(|| switch_page(shard, class, length, aligned).then(carve)?)?;
+        let committed = |runs: Runs| aligned & runs.committed_starts(length);
+        let block = match carve_in_any_page(shard, class, length, &|_| aligned) {
+            None if cfg!(windows) => carve_in_any_page(shard, class, length, &committed)?,
+            block => block?,
+        };
         did_allocate(shard, class, length);
         Some(block)
     })
@@ -308,10 +346,15 @@ fn did_allocate(shard: &Shard, class: usize, length: usize) {
 }
 
 #[inline(always)]
-fn switch_page(shard: &Shard, class: usize, length: usize, aligned: u64) -> bool {
+fn switch_page(
+    shard: &Shard,
+    class: usize,
+    length: usize,
+    aligned: impl Fn(Runs) -> u64 + Copy,
+) -> bool {
     let fits = |page: &'static Page| {
-        let free = page.word(EXISTS).get() & !Runs::of(page, class).occupied();
-        bits::run_starts(free, length) & aligned != 0
+        let runs = Runs::of(page, class);
+        runs.fits(length, aligned(runs))
     };
     let lists = (bin_of(length)..BINS).map(|bin| List::of_runs(class, bin));
     shard.switch_page(class, lists, fits).is_some()
@@ -322,9 +365,14 @@ fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
     if class > SLAB_CLASSES {
         os::tls::get().allocated_buffers.set(true);
     }
-    if switch_page(shard, class, length, !0) {
+    if switch_page(shard, class, length, |_| !0) {
         return Some(());
     }
+    add_page(shard, class, length)
+}
+
+#[inline(always)]
+fn add_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
     let per_slice = 1 << (SLICE_SHIFT - unit_shift(class));
     let least = length.div_ceil(per_slice);
     let growth = shard.cursor(class).pages_added.get().min(4);

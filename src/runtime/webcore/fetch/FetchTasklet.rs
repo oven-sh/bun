@@ -309,7 +309,7 @@ impl HTTPRequestBody {
                 InternalBlob::from_string_bytes(bytes),
             )));
         }
-        if let Some(form_data) = jsc::DOMFormData::from_js(&value) {
+        if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
@@ -1866,7 +1866,7 @@ impl FetchTasklet {
         // at this point we always should have metadata
         let metadata = progress.metadata.as_ref().unwrap();
         // reshaped for borrowck — capture metadata fields before to_body_value() takes `progress`
-        let mut headers = HeadersRef::create_from_headers(metadata.headers());
+        let headers = HeadersRef::create_from_headers(metadata.headers());
         if progress.result.decoded_from.is_compressed() {
             headers.set_body_facts(BodyFacts::decoded_from(progress.result.decoded_from));
         }

@@ -354,7 +354,7 @@ pub mod fs {
     use bun_core::{ZStr, strings};
 
     use crate::is_sep;
-    use crate::path_style::{Host, last_index_of_sep};
+    use crate::path_style::{Host, PathStyle, last_index_of_sep};
 
     /// Minimal `FileSystem` singleton: holds `top_level_dir` only. The dir-entry
     /// cache and filename arenas remain in `bun_resolver` and reach back here
@@ -459,6 +459,8 @@ pub mod fs {
         pub dir: &'a [u8],
         /// includes the leading `.`; extensionless files report `""`
         pub ext: &'a [u8],
+        /// What follows the last separator that has a name behind it: `a.js` for `/p/a.js` and for
+        /// `/a.js`. The whole path if there is none. Empty for a root (`/`, `\`, `C:\`).
         pub filename: &'a [u8],
     }
 
@@ -539,8 +541,11 @@ pub mod fs {
         /// Parses `path_` into its (dir, base, ext, filename) components; all
         /// returned slices borrow `path_`.
         pub fn init(path_: &'a [u8]) -> PathName<'a> {
-            #[cfg(all(windows, debug_assertions))]
-            {
+            Self::init_in::<Host>(path_)
+        }
+
+        pub(crate) fn init_in<S: PathStyle>(path_: &'a [u8]) -> PathName<'a> {
+            if S::WIN32 {
                 // This path is likely incorrect. I think it may be *possible*
                 // but it is almost entirely certainly a bug.
                 debug_assert!(!path_.starts_with(b"/:/"));
@@ -550,29 +555,33 @@ pub mod fs {
             let mut path = path_;
             let mut base = path;
             let ext: &[u8];
-            let mut dir = path;
-            let mut is_absolute = true;
-            let has_disk_designator = cfg!(windows)
+            let mut dir: &[u8] = b"";
+            let mut filename = path_;
+            let has_disk_designator = S::WIN32
                 && path.len() > 2
                 && path[1] == b':'
                 && path[0].is_ascii_alphabetic()
-                && is_sep(path[2]);
-            if has_disk_designator {
-                path = &path[2..];
-            }
+                && S::is_sep(path[2]);
+            let disk_designator_len = if has_disk_designator { 2 } else { 0 };
+            path = &path[disk_designator_len..];
 
-            while let Some(i) = last_index_of_sep::<Host>(path) {
+            while let Some(i) = last_index_of_sep::<S>(path) {
                 // Stop if we found a non-trailing slash
                 if i + 1 != path.len() && path.len() > i + 1 {
                     base = &path[i + 1..];
-                    dir = &path[0..i];
-                    is_absolute = false;
+                    dir = &path_[..disk_designator_len + i];
+                    filename = &path_[disk_designator_len + i + 1..];
                     break;
                 }
 
                 // Ignore trailing slashes
                 path = &path[0..i];
                 base = path;
+                // Nothing but separators: a root.
+                if i == 0 {
+                    filename = b"";
+                    break;
+                }
             }
 
             // Strip off the extension
@@ -582,20 +591,6 @@ pub mod fs {
             } else {
                 ext = b"";
             }
-
-            if is_absolute {
-                dir = b"";
-            }
-
-            if !is_absolute && has_disk_designator {
-                dir = &path_[0..dir.len() + 2];
-            }
-
-            let filename = if !dir.is_empty() {
-                &path_[dir.len() + 1..]
-            } else {
-                path_
-            };
 
             PathName {
                 dir,

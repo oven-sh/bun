@@ -812,6 +812,48 @@ export function substDrive(dir: string): Disposable & { root: string } {
   throw new Error("no free drive letter for subst");
 }
 
+/**
+ * Whether a private user and mount namespace is allowed here, which `bunInRoot` needs. Most containers do not allow
+ * one. Nothing else is probed: where the script of `bunInRoot` breaks, the tests have to fail and not skip.
+ */
+export function canChangeRoot(): boolean {
+  return (
+    isLinux &&
+    Bun.which("unshare") !== null &&
+    Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
+  );
+}
+
+// Arguments: the new root, the folder of Bun, the cwd in the new root, the command.
+const changeRoot = `set -e
+new_root=$1 bun_dir=$2
+shift 2
+# Debian keeps chroot in /usr/sbin, which is not in the PATH of every user.
+chroot=$(PATH="$PATH:/usr/sbin:/sbin"; command -v chroot)
+for dir in /usr /bin /lib /lib64 "$bun_dir"; do
+  [ -d "$dir" ] || continue
+  mkdir -p "$new_root$dir"
+  mount -o rbind "$dir" "$new_root$dir"
+  mount -o remount,bind,ro "$new_root$dir"
+done
+mkdir -p "$new_root/proc" "$new_root/dev"
+mount -o rbind /proc "$new_root/proc"
+for device in null urandom; do
+  : > "$new_root/dev/$device"
+  mount -o bind "/dev/$device" "$new_root/dev/$device"
+done
+exec "$chroot" "$new_root" /bin/sh -c 'cd "$0" && exec "$@"' "$@"`;
+
+/**
+ * The command that runs Bun in `cwd` with `newRoot` as the root of the filesystem, so that `newRoot/package.json` is
+ * `/package.json`. A test cannot write to the real root. The new root also has the folders of the system and of Bun
+ * (read-only), `/proc`, `/dev/null` and `/dev/urandom`.
+ */
+export function bunInRoot(newRoot: string, cwd: string, args: string[]): string[] {
+  const bun = fs.realpathSync(bunExe());
+  return ["unshare", "-Urm", "/bin/sh", "-c", changeRoot, "sh", newRoot, dirname(bun), cwd, bun, ...args];
+}
+
 const withoutProcFd = ["unshare", "-Urm", "sh", "-c", 'mount -t tmpfs none /proc/$$/fd && exec "$@"', "sh"];
 
 /** Whether `dirWithoutFdPaths` works here. */

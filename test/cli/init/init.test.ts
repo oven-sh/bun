@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunInRoot, canChangeRoot, isWindows, substDrive, tempDir } from "harness";
 import path from "path";
 import { installEnv, TestRegistry } from "registry";
 
@@ -678,5 +678,41 @@ afterAll(() => {
     expect(fs.existsSync(path.join(temp, "README.md"))).toBe(false);
     expect(fs.existsSync(path.join(temp, "CLAUDE.md"))).toBe(false);
     expect(fs.existsSync(path.join(temp, ".cursor"))).toBe(false);
+  });
+
+  // With these in place `bun init` has nothing to install.
+  const nothingToInstall = JSON.stringify({
+    devDependencies: { "@types/bun": "latest" },
+    peerDependencies: { typescript: "^7" },
+  });
+
+  // The name is the last part of the cwd. A root has none.
+  test.skipIf(!canChangeRoot()).each([
+    ["/app", "app"],
+    ["/", "project"],
+  ])("bun init in %s names the package %s", async (cwd, name) => {
+    using root = tempDir("bun-init-in-root", { [path.join(".", cwd, "package.json")]: nothingToInstall });
+    await using proc = Bun.spawn({
+      cmd: bunInRoot(String(root), cwd, ["init", "-y"]),
+      env: initEnv,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const pkg = await Bun.file(path.join(String(root), cwd, "package.json")).json();
+    expect({ name: pkg.name, stderr, exitCode }).toMatchObject({ name, exitCode: 0 });
+  });
+
+  test.skipIf(!isWindows)("bun init in the root of a drive names the package project", async () => {
+    using dir = tempDir("bun-init-drive-root", { "package.json": nothingToInstall });
+    using drive = substDrive(String(dir));
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "init", "-y"],
+      cwd: drive.root,
+      env: initEnv,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const pkg = await Bun.file(path.join(String(dir), "package.json")).json();
+    expect({ name: pkg.name, stderr, exitCode }).toMatchObject({ name: "project", exitCode: 0 });
   });
 });

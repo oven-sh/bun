@@ -996,6 +996,20 @@ describe("bundler files option", () => {
     expect(await Bun.file(outputs[0].path).text()).toContain("console.log(1)");
   });
 
+  test.each(["/", "/src/"])("import.meta.file and module.filename of a key in %s are the file name", async dir => {
+    const esm = await Bun.build({
+      entrypoints: [dir + "meta.mjs"],
+      files: { [dir + "meta.mjs"]: `console.log(import.meta.file);` },
+      format: "cjs",
+    });
+    expect(await esm.outputs[0].text()).toContain(`console.log("meta.mjs")`);
+    const cjs = await Bun.build({
+      entrypoints: [dir + "meta.cjs"],
+      files: { [dir + "meta.cjs"]: `console.log(module.filename);` },
+    });
+    expect(await cjs.outputs[0].text()).toContain(`console.log("meta.cjs")`);
+  });
+
   test("the metafile and the source map name a key that starts with a slash from the working directory", async () => {
     const { outputs, metafile } = await Bun.build({
       entrypoints: ["/in-memory/index.js"],

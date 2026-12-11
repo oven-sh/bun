@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { bunRun, tempDir } from "harness";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, bunInRoot, bunRun, canChangeRoot, tempDir } from "harness";
 import { join } from "path";
 test.concurrent("empty jsonc - package.json", async () => {
   await using dir = tempDir("jsonc", {
@@ -56,4 +56,61 @@ test.concurrent("imported JSON strings match JSON.parse exactly (escapes, lone s
     `,
   });
   expect(await bunRun(join(dir, "index.ts"))).toSpawn();
+});
+
+describe("in the filesystem root", () => {
+  const commented = `{
+    // comment
+    "trailingComma": 0,
+  }`;
+
+  // The name of a File is the path of its module.
+  test.each(["package.json", "bun.lock", "tsconfig.json", "tsconfig.base.json", "jsconfig.json"])(
+    "a File named /%s is imported as jsonc",
+    async name => {
+      const url = URL.createObjectURL(new File([commented], "/" + name));
+      try {
+        expect((await import(url)).default).toEqual({ trailingComma: 0 });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    },
+  );
+
+  describe.skipIf(!canChangeRoot())("files on disk", () => {
+    const files = {
+      "package.json": commented,
+      "tsconfig.json": commented,
+      "bun.lock": commented,
+      "index.ts": `
+        import pkg from "./package.json";
+        const tsconfig = require("./tsconfig.json");
+        const { default: lock } = await import("./bun.lock");
+        console.log(JSON.stringify({ pkg, tsconfig, lock }));
+      `,
+    };
+    const printed = JSON.stringify({
+      pkg: { trailingComma: 0 },
+      tsconfig: { trailingComma: 0 },
+      lock: { trailingComma: 0 },
+    });
+
+    async function run(cmd: string[]) {
+      await using proc = Bun.spawn({ cmd, env: bunEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode, signalCode: proc.signalCode };
+    }
+
+    test.concurrent("import and require", async () => {
+      using dir = tempDir("jsonc-in-root", files);
+      expect(await run(bunInRoot(String(dir), "/", ["index.ts"]))).toSpawn(printed);
+    });
+
+    test.concurrent("bun build", async () => {
+      using dir = tempDir("jsonc-in-root-build", files);
+      const build = await run(bunInRoot(String(dir), "/", ["build", "index.ts", "--target=bun", "--outfile=built.js"]));
+      expect(build.stderr).toBe("");
+      expect(await run([bunExe(), join(String(dir), "built.js")])).toSpawn(printed);
+    });
+  });
 });

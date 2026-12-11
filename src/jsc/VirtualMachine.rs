@@ -1731,18 +1731,13 @@ impl VirtualMachine {
         specifier: &[u8],
         hash: i32,
     ) -> crate::CrateResult<&JSInternalPromise> {
-        use bun_bundler::entry_points::{Fs, MacroEntryPoint};
+        use bun_bundler::entry_points::MacroEntryPoint;
         use bun_collections::hash_map::Entry;
         self.macro_entry_points
             .with_mut(|entry_points| -> crate::CrateResult<()> {
                 if let Entry::Vacant(v) = entry_points.entry(hash) {
                     let mut ep = Box::new(MacroEntryPoint::default());
-                    MacroEntryPoint::generate(
-                        &mut ep,
-                        &Fs::PathName::init(entry_path),
-                        function_name,
-                        hash,
-                    )?;
+                    MacroEntryPoint::generate(&mut ep, entry_path, function_name, hash)?;
                     v.insert(ep);
                 }
                 Ok(())

@@ -17528,6 +17528,25 @@ export const e2: never = e1;
       expect(exitCode).toBe(1);
     });
 
+    test("infers `const` type arguments through a mapped type in a branch of a conditional type", async () => {
+      using dir = project({
+        "a.ts": `declare function checked<const T, U>(x: (T extends unknown ? { [K in keyof T]: T[K] } : never) & U): U;
+declare function wrapped<const T extends readonly unknown[], U>(x: ([T] extends [object] ? { [K in keyof T]: T[K] } : never) & U): U;
+declare function keys<const T extends readonly unknown[], U>(x: (keyof T extends PropertyKey ? { [K in keyof T]: T[K] } : never) & U): U;
+export const a: never = checked([1, "a"]);
+export const b: never = wrapped([1, "a"]);
+export const c: never = keys([1, "a"]);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(4,14): error TS2322: Type 'readonly [1, "a"]' is not assignable to type 'never'.
+        a.ts(5,14): error TS2322: Type 'readonly [1, "a"]' is not assignable to type 'never'.
+        a.ts(6,14): error TS2322: Type 'readonly [1, "a"]' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS7034 and TS7005 for an unannotated variable assigned a literal that contains it, in a loop", async () => {
       using dir = project({
         "a.ts": `declare const c: boolean; declare function idf<T>(v: T): T;

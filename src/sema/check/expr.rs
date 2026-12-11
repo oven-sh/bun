@@ -1422,17 +1422,10 @@ impl<'p, 's> Checker<'p, 's> {
             &TypeData::Anon {
                 origin: Origin::Mapped(file, node),
                 mapper,
-            } => {
-                let keys = self.mapped_constraint(file, node, mapper);
-                match *self.data(keys) {
-                    TypeData::Keyof(keyof_target)
-                        if matches!(self.data(keyof_target), TypeData::TypeParam(..)) =>
-                    {
-                        self.is_const_type_variable(keyof_target, depth)
-                    }
-                    _ => false,
-                }
-            }
+            } => match self.homomorphic_type_variable(file, node, mapper) {
+                Some(variable) => self.is_const_type_variable(variable, depth),
+                None => false,
+            },
             TypeData::Tuple { flags, .. } => {
                 let elems = self.type_arguments(ty);
                 elems.iter().zip(flags.iter()).any(|(&e, f)| {

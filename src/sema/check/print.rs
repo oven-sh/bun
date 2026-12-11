@@ -215,7 +215,13 @@ impl Checker<'_, '_> {
         let enclosing_declaration = self
             .value_declaration_expression_of_type(ty)
             .filter(|&(file, e, _)| !self.is_context_sensitive(file, e))
-            .map(|(file, e, scope)| (Enclosing::at_scope(file, scope), e));
+            .map(|(file, e, scope)| {
+                let at = Enclosing {
+                    node: self.hir(file).node(e),
+                    ..Enclosing::at_scope(file, scope)
+                };
+                (at, e)
+            });
         type_to_string_with(self, ty, enclosing_declaration, TYPE_TO_STRING)
     }
 
@@ -3861,9 +3867,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         // `symbol.ValueDeclaration.Parent != b.ctx.enclosingDeclaration`
         let own = bound.fn_symbol[func.idx()];
-        let is_itself = self
-            .enclosing_declaration
-            .is_some_and(|at| (at.file, at.variable, at.fake_scope) == (file, declaration, 0));
+        let is_itself = self.enclosing_declaration.is_some_and(|at| {
+            (at.file, at.node, at.fake_scope) == (file, hir.node(declaration), 0)
+        });
         let symbol = if is_itself && own.is_some() {
             own
         } else {

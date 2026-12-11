@@ -1184,14 +1184,15 @@ impl<'p, 's> Checker<'p, 's> {
         self.create_expression_from_symbol_chain(&chain, at, never_ascii_escape)
     }
 
-    /// `enclosingDeclaration`, if it's one of the nodes of `isEnclosingDeclaration` that the source has.
+    /// `enclosingDeclaration`, if it's a node that the source has: the one the caller gave, or else the one of
+    /// `isEnclosingDeclaration` that has the scope.
     fn node_of_enclosing_declaration(&self, at: Enclosing) -> Node {
         if at.fake_scope != 0 || at.scope.is_none() {
             return Node::NONE;
         }
         let hir = self.hir(at.file);
-        if at.variable.is_some() {
-            return hir.node(at.variable);
+        if at.node.is_some() {
+            return at.node;
         }
         match self.bound(at.file).scopes[at.scope.idx()].kind {
             ScopeKind::File => Node::FILE,
@@ -3715,11 +3716,19 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let host_parent = root.map_or(Parent::None, |root| bound.parent_of_stmt(root));
                 let outer = self.indent;
                 self.set_indent(self.indent_of_statements(host_parent) + 1);
+                // `tx.enclosingDeclaration = synthesizedNamespace`
+                let outer_enclosing = self.enclosing;
+                self.enclosing = Enclosing {
+                    node: Node::NONE,
+                    is_synthesized: true,
+                    ..outer_enclosing
+                };
                 let ty = self.create_type_of_declaration(
                     Some(hir.node(e)),
                     ty,
                     DECLARATION_EMIT_NODE_BUILDER_FLAGS,
                 );
+                self.enclosing = outer_enclosing;
                 self.set_indent(outer);
                 // "use exportName as localName if there won't be any conflicts or keyword issues"
                 let any = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
@@ -4739,7 +4748,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 self.suppresses_new_contexts,
             );
             self.enclosing = Enclosing {
-                variable: d,
+                node: hir.node(d),
                 ..Enclosing::at_scope(self.file(), scope)
             };
             if !self.suppresses_new_contexts {
@@ -6440,8 +6449,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `TryGetModuleSpecifierFromDeclaration` for a variable declaration.
         let (hir, files) = (self.hir(at.file), self.files());
-        if at.fake_scope == 0 && at.variable.is_some() {
-            let initializer = hir[at.variable].init;
+        if at.fake_scope == 0
+            && let NodeData::VarDecl(variable) = hir.data(at.node)
+        {
+            let initializer = hir[variable].init;
             if initializer.is_some()
                 && !is_parenthesized(hir, initializer)
                 && let Some((argument, _)) = crate::bind::require_call_argument(hir, initializer)

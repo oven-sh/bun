@@ -165,6 +165,12 @@ That lasts until the thread synchronizes: it awaits, returns to the event loop, 
 
 A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
 
+### Loops over a shared array
+
+Give the array its final length first, and give each thread its own range of it. Pushing to an array while other threads loop over it can cancel the speedup. Loops that do little more than store new objects stop getting faster at about 8 threads.
+
+In a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. A stop flag works, but the loop can miss a value that's set and quickly cleared.
+
 ### Operations that pause every thread
 
 A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.

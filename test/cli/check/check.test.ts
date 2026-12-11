@@ -30203,6 +30203,55 @@ class C { #x = 1; get() { return this.#x; } }
       expect(exitCode).toBe(1);
     });
 
+    // `getQuickTypeOfExpression`: for the type of a variable, a call or a `new` with one signature that has no type
+    // parameters gives its return type, and an assertion gives its type. The arguments and the operand wait for the
+    // check of the declaration.
+    test("reports TS2879 and TS2354 after a variable whose type needs no check of all of its initializer", async () => {
+      using dir = project({
+        "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "es2015", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "importHelpers": true, "jsx": "react", "skipLibCheck": true}}`,
+        "fragment.tsx": `declare function mix(fragment: unknown): object;
+const read = () => made;
+export const early = read();
+export const first = <></>;
+const made = mix(<></>);
+`,
+        "helper.ts": `declare function mix(base: unknown): new () => object;
+export function outer() { class K extends B {} return K; }
+export async function next() {}
+class C { #x = 1; get() { return this.#x; } }
+const B = mix(new C().get());
+`,
+        "helper2.ts": `export function outer() { return B; }
+export async function next() {}
+class C { #x = 1; get() { return this.#x; } }
+const B = new C().get() as number;
+`,
+        "helper3.ts": `export function outer() { return B; }
+export async function next() {}
+class C { #x = 1; get() { return this.#x; } }
+function make(value?: unknown) { return new C().get(); }
+const B = make(async () => 1);
+`,
+        "helper4.ts": `export function outer() { return B; }
+export async function next() {}
+class C { #x = 1; get() { return this.#x; } }
+class D { constructor(value: unknown) {} }
+const B = new D(new C().get());
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "fragment.tsx(4,22): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        fragment.tsx(4,22): error TS2879: Using JSX fragments requires fragment factory 'React' to be in scope, but it could not be found.
+        fragment.tsx(5,18): error TS2874: This JSX tag requires 'React' to be in scope, but it could not be found.
+        helper.ts(3,23): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found.
+        helper2.ts(2,23): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found.
+        helper3.ts(3,34): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found.
+        helper4.ts(2,23): error TS2354: This syntax requires an imported helper but module 'tslib' cannot be found."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("reports TS2339 or TS2790 for `delete` of a property of a union with `void`", async () => {
       using dir = project({
         "a.ts": `interface O { p: number; q?: number }

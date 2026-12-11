@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 21e4675d47c09070ace2220458b427de6f67c42ad5b502580dd19b2dae137cb0.
+// Written against that file with the SHA-256 50a1daa32beb3616bbffea458e8130154ecb283f6d6d21e66dc4a5759d8c65b1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"

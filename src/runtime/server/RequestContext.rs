@@ -4328,9 +4328,8 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
 
     let content_type: MimeType = 'brk: {
         if let Some(headers_) = headers {
+            needs_content_type = !headers_.fast_has(jsc::HTTPHeaderName::ContentType);
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
-                needs_content_type = false;
-
                 break 'brk MimeType::init(content.to_utf8().slice());
             }
         }

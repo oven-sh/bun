@@ -161,3 +161,54 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent.each([
+  [
+    "the prototype of a function",
+    (i: number) => `function F${i}() { this.value = 1; }
+      let last${i};
+      race(
+        () => { for (let i = 0; i < 99; i++) last${i} = new F${i}(); return last${i}.value; },
+        () => { F${i}.prototype = ${i % 2 ? "null" : "{}"}; },
+      );`,
+  ],
+  [
+    "a method of its own instance",
+    (i: number) => `class A${i} { value = 1; read() { return this.value; } }
+      race(
+        () => { const a = new A${i}(); let sum = 0; for (let i = 0; i < 99; i++) sum += a.read(); return sum / 99; },
+        () => { const a = new A${i}(); a["re" + (process.argv[2] ?? "ad")] = () => 1; a.read(); },
+      );`,
+  ],
+  [
+    "a method of a superclass",
+    (i: number) => `class A${i} { value = 1; read() { return this.value; } }
+      class B${i} extends A${i} { read() { return super.read(); } }
+      class C${i} extends B${i} { read() { return super.read(); } }
+      race(() => new C${i}().read(), () => { delete B${i}.prototype.read; });`,
+  ],
+])(
+  "proof checks allow another thread to change %s",
+  async (_, round) => {
+    const program = `${onFourThreads}
+    let wrong = 0;
+    function race(read, change) {
+      const state = { readers: 0, done: false };
+      onFourThreads(id => {
+        if (id) {
+          try { read(); } finally { Atomics.add(state, "readers", 1); }
+          while (!state.done) if (read() !== 1) wrong++;
+          return;
+        }
+        while (state.readers < 3);
+        try { change(); } finally { state.done = true; }
+      });
+    }
+    ${Array.from({ length: 30 }, (_, i) => round(i)).join("\n")}
+    console.log(wrong);
+  `;
+    const result = await compileAndRun(program, [], ["--aot-harden=proof-checks"]);
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

@@ -84,6 +84,7 @@ const cases: Record<string, () => unknown> = {
       const limit = process.memoryUsage().heapTotal - 10 * MB;
       holder.length -= 4000;
       Bun.gc(true);
+      if (process.argv[3] === "keeps dead cells") Bun.gc(true);
       while (process.memoryUsage().heapTotal > limit) Bun.sleepSync(10);
       Bun.sleepSync(round ? 0 : 200);
     }

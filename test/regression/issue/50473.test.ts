@@ -29,25 +29,21 @@ const receivers: Record<string, (fn: Fn) => any> = {
   "an object that inherits from a Proxy of it": fn => Object.create(new Proxy(fn, {})),
 };
 
-// The modifier, or the message of what reading it throws: `describe.failing`, `test.only` in CI.
-function read(receiver: any, key: string) {
+// The result, or the message of what `run` throws.
+function attempt(run: () => unknown) {
   try {
-    return receiver[key];
+    return run();
   } catch (error: any) {
     return error.message;
   }
 }
+
+// Reading some modifiers throws: `describe.failing`, `test.only` in CI.
+const read = (receiver: any, key: string) => attempt(() => receiver[key]);
 
 const argumentOf: Record<string, unknown> = { each: [1], for: [1], extend: {}, override: {}, scoped: {} };
-
-// "function", or the message of what the call throws: `describe.extend()`, `test.override()`.
-function call(receiver: any, key: string) {
-  try {
-    return typeof receiver[key](argumentOf[key] ?? true);
-  } catch (error: any) {
-    return error.message;
-  }
-}
+// "function". Some calls throw: `describe.extend()`, `test.override()`.
+const call = (receiver: any, key: string) => attempt(() => typeof receiver[key](argumentOf[key] ?? true));
 
 test("the prototype of test has 17 getters and 12 functions", () => {
   expect([getters.length, methods.length]).toEqual([17, 12]);
@@ -72,11 +68,12 @@ describe.each(Object.keys(receivers))("%s", receiver => {
 
 // override() is not for the inside of a test.
 const extended = (test as any).extend({ value: 1 });
-const overridden = [new Proxy(extended, {}).override({ value: 2 }), Object.create(extended).scoped({ value: 3 })];
+const overridden = attempt(() => new Proxy(extended, {}).override({ value: 2 }));
+const scoped = attempt(() => Object.create(extended).scoped({ value: 3 }));
 
 test("override() on a wrapped function returns the function that extend() returned", () => {
-  expect(overridden[0]).toBe(extended);
-  expect(overridden[1]).toBe(extended);
+  expect(overridden).toBe(extended);
+  expect(scoped).toBe(extended);
 });
 
 describe("a receiver with no test function behind it", () => {

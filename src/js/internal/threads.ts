@@ -115,6 +115,28 @@ function exemptFromOwnerCheck(object: object): void {
   WeakMapPrototypeSet.$call(objectsOfEveryThread, object, true);
 }
 
+const threadsInListen = new SafeWeakMap<object, object | undefined>();
+
+/** listen() finds that a server has no socket long before it stores one, and runs the program's code in between. */
+function guardListen(prototype: { listen: (...args: any[]) => any }): void {
+  const unguarded = prototype.listen;
+  function listen(this: object, ...args: any[]) {
+    const self = spawnedThread() ?? valuesOfMainThread;
+    const earlier = exclusively(() => {
+      const found = WeakMapPrototypeGet.$call(threadsInListen, this);
+      if (found === undefined) WeakMapPrototypeSet.$call(threadsInListen, this, self);
+      return found;
+    });
+    if (earlier !== undefined && earlier !== self) throw $ERR_SERVER_ALREADY_LISTEN();
+    try {
+      return unguarded.$apply(this, args);
+    } finally {
+      WeakMapPrototypeSet.$call(threadsInListen, this, earlier);
+    }
+  }
+  prototype.listen = listen;
+}
+
 function checkNotSpawned(what: string): void {
   if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
@@ -132,6 +154,7 @@ export default {
   exclusively,
   checkOwner,
   exemptFromOwnerCheck,
+  guardListen,
   checkNotSpawned,
   captureCallSites,
 };

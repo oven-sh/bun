@@ -160,6 +160,15 @@ const cases = {
     log(s());
   },
 };
+// Compiled code begins to track the context at the first store, which here is in the middle of a step.
+{
+  const l = [];
+  await (async () => {
+    await 0;
+    await cases.afterAwait((...a) => l.push(a.join(":")));
+  })();
+  console.log("first", l.join(" "));
+}
 for (const name in cases) {
   const l = [];
   await als.run("out", () => cases[name]((...a) => l.push(a.join(":"))));

@@ -37,12 +37,30 @@ describe.concurrent("a rejection is reported by the thread that made the promise
   });
 });
 
-describe.concurrent("a for-await loop has the same AsyncLocalStorage store as without threads", () => {
+describe.concurrent("a for-await loop goes on with the AsyncLocalStorage store that it awaited under", () => {
   const fixture = join(import.meta.dir, "for-await-fixture.mjs");
-  const withoutThreads = async () => ({ ...(await spawn(bunExe(), fixture)), stderr: "", exitCode: 0 });
+  // What Node.js 24 prints.
+  const lines = [
+    "first 1:undefined g:undefined 2:undefined end",
+    "afterAwait 1:out g:out 2:out end",
+    "beforeAwait 1:in 2:in in",
+    "throws out",
+    "delegates 1:out h:out out",
+    "nested h:out 1:out out",
+    "byHand out",
+    "sync 1:in 2:in2 in2",
+    "syncCloses out",
+    "twoLoops a:0:a b:1:b a:2:a b:3:b a:a b:b",
+    "breaks out",
+    "timer 1:out out",
+    "exits 1:undefined undefined",
+    "fromAsync 1:out out",
+    "module undefined",
+  ];
+  const asInNode = { stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 };
 
   test("interpreted", async () => {
-    expect(await spawn(bunExe(), "--useJSThreads", fixture)).toEqual(await withoutThreads());
+    expect(await spawn(bunExe(), "--useJSThreads", fixture)).toEqual(asInNode);
   });
 
   test("compiled", async () => {
@@ -52,7 +70,7 @@ describe.concurrent("a for-await loop has the same AsyncLocalStorage store as wi
     const executable = join(String(dir), isWindows ? "program.exe" : "program");
     const build = await spawn(bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable);
     expect(build).toMatchObject({ exitCode: 0 });
-    expect(await spawn(executable)).toEqual(await withoutThreads());
+    expect(await spawn(executable)).toEqual(asInNode);
   }, 120_000);
 });
 

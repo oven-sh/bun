@@ -50,6 +50,7 @@ inline constexpr uint8_t JSEventType = 0b11101111;
 inline constexpr uint8_t JSNodeType = 0b11110000;
 inline constexpr uint8_t JSNodeTypeMask = 0b00001111;
 inline constexpr uint8_t JSElementType = 0b11110000 | NodeConstants::ELEMENT_NODE;
+// As JSDOMWrapperType.
 inline constexpr uint8_t JSAsJSONType = JSElementType;
 
 static_assert(JSDOMWrapperType > JSC::LastJSCObjectType, "JSC::JSType offers the highest bit.");
@@ -94,7 +95,5 @@ private:
 };
 
 template<typename ImplementationClass> struct JSDOMWrapperConverterTraits;
-
-JSC::JSValue cloneAcrossWorlds(JSC::JSGlobalObject&, const JSDOMObject& owner, JSC::JSValue);
 
 } // namespace WebCore

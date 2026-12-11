@@ -5873,7 +5873,7 @@ it("http2 materializes pseudo, known, unknown and all-digit header names the sam
         "content-type": "text/plain",
         "set-cookie": ["a=1", "b=2"],
         "x-unknown": "u1, u2",
-        "123": "first",
+        "123": "first, second",
       },
       rawHeaders: [
         ...[":status", "201"],
@@ -5892,7 +5892,7 @@ it("http2 materializes pseudo, known, unknown and all-digit header names the sam
 });
 
 // The name strings in rawHeaders wrap the atoms the headers object is keyed by: the per-VM
-// HTTPHeaderIdentifiers entry for pseudo-headers and known names, the atom the block was keyed
+// string of the name for pseudo-headers and known names, the atom the block was keyed
 // with for anything else. jscDescribe reports such strings as atomic; a name string built per block
 // instead (a JSString over WebCore's static name string, or a copy of the wire bytes) is not.
 // Checked before the names are used as keys anywhere, since that can atomize a string in place.

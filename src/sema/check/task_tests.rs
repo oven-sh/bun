@@ -772,6 +772,7 @@ fn is_like_new(task: &mut Task) -> bool {
         held_back,
         view,
         was_discarded,
+        work_trap,
         is_trusted,
         can_recheck_early,
         waits_for_imports,
@@ -805,6 +806,7 @@ fn is_like_new(task: &mut Task) -> bool {
         && held_back.get() == 0
         && view.is_none()
         && !was_discarded.get()
+        && work_trap.get() == WORK_TRAP_DISARMED
         && !*is_trusted
         && !can_recheck_early.get()
         && !waits_for_imports.get()
@@ -880,6 +882,7 @@ fn ended_task_is_like_new() {
         task.view = Some(commits.view(3));
     });
     check(&|task| task.was_discarded.set(true));
+    check(&|task| task.work_trap.set(0));
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
     check(&|task| task.waits_for_imports.set(true));
@@ -1463,6 +1466,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
 
 #[test]
 fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
+    const STEPS: usize = if cfg!(miri) { 500 } else { 50_000 };
     let mut seed = 7;
     let mut next = |below: usize| {
         seed = seed * 48_271 % 2_147_483_647;
@@ -1472,7 +1476,7 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     let (mut stack, mut pushed) = (Vec::new(), 0);
     let mut in_progress = RangesInProgress::default();
     let (mut added, mut members) = (Vec::new(), Vec::new());
-    for _ in 0..50_000 {
+    for _ in 0..STEPS {
         match next(5) {
             0..=2 => {
                 pushed += 1;
@@ -1492,13 +1496,14 @@ fn query_is_added_to_cycle_members_once_while_it_is_in_progress() {
     }
     members.sort_unstable();
     members.dedup();
-    assert!(members.len() > 10_000);
+    assert!(members.len() > STEPS / 5);
     added.sort_unstable();
     assert_eq!(added, members);
 }
 
 #[test]
 fn stack_index_finds_what_a_search_of_the_stack_finds() {
+    const STEPS: usize = if cfg!(miri) { 1_000 } else { 50_000 };
     let mut seed = 7;
     let mut next = |below: usize| {
         seed = seed * 48_271 % 2_147_483_647;
@@ -1507,7 +1512,7 @@ fn stack_index_finds_what_a_search_of_the_stack_finds() {
     let (mut frames, mut kinds) = (Vec::new(), Vec::new());
     let mut index = crate::check::StackIndex::default();
     let (mut serial, mut found) = (0, 0);
-    for _ in 0..50_000 {
+    for _ in 0..STEPS {
         match next(5) {
             0..=2 => {
                 serial += 1;
@@ -1532,18 +1537,19 @@ fn stack_index_finds_what_a_search_of_the_stack_finds() {
             }
         }
     }
-    assert!(found > 3_000);
+    assert!(found > STEPS * 3 / 50);
 }
 
 #[test]
 fn outermost_ranges_contain_what_is_inside_of_an_added_range() {
+    const ROUNDS: u32 = if cfg!(miri) { 1 } else { 200 };
     let mut seed = 5;
     let mut next = |below: u32| {
         seed = seed * 48_271 % 2_147_483_647;
         (seed % u64::from(below)) as u32
     };
     let mut found = 0;
-    for _ in 0..200 {
+    for _ in 0..ROUNDS {
         let mut ranges = crate::check::OutermostRanges::default();
         let mut added: Vec<(FileId, u32, u32)> = Vec::new();
         for _ in 0..200 {
@@ -1561,11 +1567,12 @@ fn outermost_ranges_contain_what_is_inside_of_an_added_range() {
             }
         }
     }
-    assert!(found > 3_000);
+    assert!(found > 15 * ROUNDS);
 }
 
 #[test]
 fn outermost_tainted_frame_is_found() {
+    const STEPS: usize = if cfg!(miri) { 1_000 } else { 50_000 };
     let mut seed = 11;
     let mut next = |below: usize| {
         seed = seed * 48_271 % 2_147_483_647;
@@ -1574,7 +1581,7 @@ fn outermost_tainted_frame_is_found() {
     let mut frames: Vec<QueryFrame> = Vec::new();
     let mut marked = crate::check::FullyMarked::default();
     let (mut serial, mut found) = (0, 0);
-    for _ in 0..50_000 {
+    for _ in 0..STEPS {
         let height = frames.len();
         match next(16) {
             0..=7 => {
@@ -1602,7 +1609,7 @@ fn outermost_tainted_frame_is_found() {
             }
         }
     }
-    assert!(found > 1_000);
+    assert!(found > STEPS / 50);
 }
 
 #[test]

@@ -35,6 +35,7 @@ use bun_jsc::{
 use bun_ast::ImportKind;
 use bun_ast::Loader;
 use bun_bundler::options::{self, ModuleType};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -228,7 +229,7 @@ pub(crate) unsafe fn runtime_state_ptr_of(vm: *mut VirtualMachine) -> *mut Runti
 /// (`RareData.default_client_ssl_ctx`) is in `bun_jsc` but population requires
 /// `RuntimeState.ssl_ctx_cache` (this crate). The cached `SSL_CTX*` is held
 /// until `tls.DEFAULT_CIPHERS` is assigned so the weak-cache entry never tombstones.
-pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
+pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::OwnedSslCtx {
     let slot = &vm.rare_data().default_client_ssl_ctx;
     if slot.get().is_none() {
         let mut err = bun_uws::create_bun_socket_error_t::none;
@@ -249,14 +250,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> *mut bun_uws::SslCt
             )),
         }
     }
-    slot.get().as_ref().unwrap().as_ptr().cast()
-}
-
-/// The `RuntimeHooks` slot, which the WebSocket client alone calls.
-#[inline(never)]
-fn default_client_ssl_ctx_for_websocket(vm: &VirtualMachine) -> *mut bun_uws::SslCtx {
-    bun_removable_features::removable_definition!(WebSocket, default_client_ssl_ctx_for_websocket);
-    default_client_ssl_ctx(vm)
+    slot.get().clone().unwrap()
 }
 
 /// `RareData.sslCtxCache().getOrCreateOpts(opts, &err)` — RuntimeHooks slot
@@ -344,9 +338,9 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_ptr` to keep `vm.debugger == None` for
+    // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
     // workers.
-    if opts.worker_ptr.is_null() {
+    if opts.worker_kind.is_none() {
         configure_debugger(vm, &opts.debugger);
     }
 
@@ -602,9 +596,10 @@ fn continue_load<'a>(
     unsafe {
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals =
+            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
                 crate::test_runner::jest::Jest::own_globals(global)
-                    .map_err(|_| bun_jsc::CrateError::JSError)?;
+            })
+            .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
     }
 
@@ -1036,7 +1031,6 @@ fn body_mixin_get_blob(
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
     use crate::webcore::body::{Action, BodyMixin as _};
-    use bun_removable_features::removable_body_behind_value;
     let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
         return removable_body_behind_value!(Bodies, {
@@ -1274,7 +1268,6 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
-    default_client_ssl_ctx: default_client_ssl_ctx_for_websocket,
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,
@@ -1300,7 +1293,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 /// Scan a Worker's `execArgv` for the flags that mean something there. Like the
 /// CLI parser, the scan stops at the first positional.
 fn parse_worker_exec_argv_flags(
-    exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
+    exec_argv: &[bun_core::SharedString],
 ) -> Option<WorkerExecArgvFlags> {
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
@@ -1308,12 +1301,12 @@ fn parse_worker_exec_argv_flags(
         invalid: None,
     };
     if crate::cli::startup_options::may_refuse_options() {
-        let words = exec_argv.iter().flatten().map(|arg| arg.to_owned_slice_z());
+        let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
         let words: Vec<_> = words.collect();
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         crate::cli::startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv.iter().flatten() {
+    for arg in exec_argv {
         let owned = arg.to_owned_slice_z();
         let bytes = owned.as_bytes();
         if bytes.first() != Some(&b'-') {
@@ -1386,7 +1379,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         return;
     }
     // Fake-timer state lives in the per-thread `timer::All`, so it would outlive this global.
-    all.fake_timers.forget_realm(vm.global());
+    if !is_removed(Feature::Test) {
+        removable_body_behind_value!(Test, { all.fake_timers.forget_realm(vm.global()) });
+    }
     all.cancel_all_timeout_objects();
 }
 
@@ -1453,6 +1448,16 @@ fn retroactively_report_discovered_tests(
     agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
+    if crate::test_runner::jest::Jest::runner().is_none() {
+        return next_test_id;
+    }
+    removable_body_behind_value!(Test, { report_tests_of_active_file(agent, next_test_id) })
+}
+
+fn report_tests_of_active_file(
+    agent: &bun_jsc::debugger::TestReporterHandle,
+    next_test_id: i32,
+) -> i32 {
     use crate::test_runner::bun_test::{Phase, ScopeId, TestScheduleEntry, clone_active_strong};
     use bun_jsc::debugger::TestType;
     use bun_ptr::CellExt as _;
@@ -1515,7 +1520,7 @@ fn retroactively_report_discovered_tests(
 /// line state before user `console.log` output interleaves with it.
 fn console_on_before_print() {
     if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-        runner.bun_test_root.on_before_print();
+        removable_body_behind_value!(Test, { runner.bun_test_root.on_before_print() });
     }
 }
 
@@ -1600,7 +1605,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1623,6 +1628,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));
@@ -1871,7 +1894,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 .unwrap_or_else(|| Box::new(bun_alloc::Arena::new()));
             // Captured before `arena` moves into `arena_guard` (the Box
             // interior is address-stable across the move).
-            let arena_heap: *mut bun_alloc::mimalloc::Heap = arena.heap_ptr();
+            let arena_heap = arena.heap_ptr();
             let give_back_arena = Cell::new(true);
             // Note: a scopeguard so `?`-early-returns still run the cleanup.
             let arena_guard = scopeguard::guard(
@@ -3775,7 +3798,9 @@ fn transpile_file<const DATA_ONLY: bool>(
             ModuleType::Cjs => ResolvedSourceTag::PackageJsonTypeCommonjs,
             ModuleType::Unknown => ResolvedSourceTag::Javascript,
         };
-        let loaded = crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag);
+        let loaded = removable_body_behind_value!(LintModuleLoading, {
+            crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag)
+        });
         if let Some(loaded) = loaded {
             *ret = ErrorableResolvedSource::ok(loaded);
             return ptr::null_mut();

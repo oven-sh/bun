@@ -1242,6 +1242,26 @@ impl FormatOptions {
 // format2
 // ───────────────────────────────────────────────────────────────────────────
 
+/// For the message of an error.
+pub fn inspect_single_line(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<u8>> {
+    let mut text = Vec::new();
+    let options = FormatOptions {
+        enable_colors: false,
+        add_newline: false,
+        flush: false,
+        max_depth: u16::MAX,
+        quote_strings: true,
+        ordered_properties: false,
+        single_line: true,
+        ..Default::default()
+    };
+    format2(MessageLevel::Debug, global, &[value], &mut text, options)?;
+    if global.has_exception() {
+        return Err(jsc::JsError::Thrown);
+    }
+    Ok(text)
+}
+
 pub fn format2(
     level: MessageLevel,
     global: &JSGlobalObject,
@@ -4443,26 +4463,7 @@ pub mod formatter {
                 }
             }
 
-            // `DOMFormData` is a C++-backed WebCore type — no `JsClass` impl,
-            // so use its dedicated FFI downcast instead of `as_class_ref`.
-            if crate::DOMFormData::from_js(&value).is_some() {
-                if let Some(to_json_function) = value.get(self.global_this, "toJSON")? {
-                    let prev_quote_keys = self.quote_keys;
-                    self.quote_keys = true;
-                    let _r = defer_restore!(self.quote_keys, prev_quote_keys);
-
-                    let result = to_json_function.call(self.global_this, value, &[])?;
-                    return self.print_as::<C>(Tag::Object, writer_, result, jsc::JSType::Object);
-                }
-
-                // this case should never happen
-                return self.print_as::<C>(
-                    Tag::Undefined,
-                    writer_,
-                    JSValue::UNDEFINED,
-                    jsc::JSType::Cell,
-                );
-            } else if js_type != jsc::JSType::DOMWrapper {
+            if js_type != jsc::JSType::DOMWrapper {
                 if value.is_callable() {
                     return self.print_as::<C>(Tag::Function, writer_, value, js_type);
                 }

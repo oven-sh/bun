@@ -1,5 +1,5 @@
 use crate::builtins::Image;
-use crate::cut_model::CutModel;
+use crate::cut_model::{CutModel, Fill};
 use crate::elf_program_headers::read_header;
 use crate::macho_types::MH_MAGIC_64;
 use crate::section::find_known_section;
@@ -349,6 +349,7 @@ pub struct ImageEditor<'a> {
     format: ExecutableFormat,
     architecture: Architecture,
     spans: Vec<MappedSpan>,
+    kept_slots: usize,
 }
 
 impl<'a> ImageEditor<'a> {
@@ -368,7 +369,18 @@ impl<'a> ImageEditor<'a> {
             format,
             architecture,
             spans,
+            kept_slots: 0,
         })
+    }
+
+    /// Cuts leave the slots free that the sections of a payload with compiled code take.
+    pub fn keep_room_for_code(&mut self) {
+        self.kept_slots = match self.format {
+            // The slots are the program headers that a template is linked with.
+            ExecutableFormat::Elf => 0,
+            // The code, and the data behind it.
+            ExecutableFormat::MachO | ExecutableFormat::Pe => 2,
+        };
     }
 
     pub fn format(&self) -> ExecutableFormat {
@@ -410,11 +422,12 @@ impl<'a> ImageEditor<'a> {
 
     pub fn cut_model(&self) -> CutModel {
         let bytes: &[u8] = &**self.bytes;
-        match self.format {
+        let model = match self.format {
             ExecutableFormat::Elf => elf_ranges::cut_model(bytes),
             ExecutableFormat::MachO => macho_ranges::cut_model(bytes),
             ExecutableFormat::Pe => pe_ranges::cut_model(bytes),
-        }
+        };
+        model.keep_slots(self.kept_slots)
     }
 
     /// Where a cut takes slots of a table that has few, what an earlier cut took out of the file is there again, as zeros, and its
@@ -441,8 +454,10 @@ impl<'a> ImageEditor<'a> {
         }
     }
 
-    pub fn remove_ranges(&mut self, cuts: &[AddressRange]) -> Result<u64, Error> {
-        if cuts.is_empty() {
+    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound.
+    /// Returns the number of bytes that the file has shrunk by.
+    pub fn remove_ranges(&mut self, cuts: &[AddressRange], fills: &[Fill]) -> Result<u64, Error> {
+        if cuts.is_empty() && (fills.is_empty() || !self.is_pe_that_can_be_laid_anew()) {
             return Ok(0);
         }
         self.check_cuts(cuts)?;
@@ -450,10 +465,14 @@ impl<'a> ImageEditor<'a> {
         match self.format {
             ExecutableFormat::Elf => elf_ranges::remove_ranges(self.bytes, cuts)?,
             ExecutableFormat::MachO => macho_ranges::remove_ranges(self.bytes, cuts)?,
-            ExecutableFormat::Pe => pe_ranges::remove_ranges(self.vector()?, cuts)?,
+            ExecutableFormat::Pe => pe_ranges::remove_ranges(self.vector()?, cuts, fills)?,
         }
         self.spans = read_mapped_spans(self.format, self.bytes)?;
         Ok(old_len.saturating_sub(self.bytes.len()) as u64)
+    }
+
+    fn is_pe_that_can_be_laid_anew(&self) -> bool {
+        self.format == ExecutableFormat::Pe && pe_ranges::can_be_laid_anew(self.bytes)
     }
 
     fn vector(&mut self) -> Result<&mut Vec<u8>, ImageError> {
@@ -564,7 +583,9 @@ mod tests {
 
     fn assert_cuts_rejected(toy: &ToyFile, cuts: &[AddressRange], expected: ImageError) {
         let mut bytes = toy.bytes.clone();
-        let result = ImageEditor::open(&mut bytes).unwrap().remove_ranges(cuts);
+        let result = ImageEditor::open(&mut bytes)
+            .unwrap()
+            .remove_ranges(cuts, &[]);
         assert!(
             matches!(result, Err(Error::Image(error)) if error == expected),
             "{:?} {:?}: expected {expected:?}, got {result:?}",
@@ -912,7 +933,7 @@ mod tests {
         for mut toy in toy_files() {
             let original = toy.bytes.clone();
             let mut editor = ImageEditor::open(&mut toy.bytes).unwrap();
-            assert!(matches!(editor.remove_ranges(&[]), Ok(0)));
+            assert!(matches!(editor.remove_ranges(&[], &[]), Ok(0)));
             assert_eq!(toy.bytes, original);
         }
     }
@@ -990,7 +1011,7 @@ mod tests {
         let original_editor = ImageEditor::open(&mut original).unwrap();
         let mut bytes = toy.bytes.clone();
         let mut editor = ImageEditor::open(&mut bytes).unwrap();
-        let Ok(saved) = editor.remove_ranges(&[cut]) else {
+        let Ok(saved) = editor.remove_ranges(&[cut], &[]) else {
             return false;
         };
 
@@ -1056,7 +1077,7 @@ mod tests {
                 toy.format,
                 toy.architecture
             );
-            let result = editor.remove_ranges(&plan.cuts);
+            let result = editor.remove_ranges(&plan.cuts, &plan.fills);
             assert!(
                 result.is_ok(),
                 "{:?} {:?}: {result:?}",

@@ -37,3 +37,48 @@ test("an empty object literal as the default of a destructured parameter", async
     ]);
   }
 });
+
+// In JavaScript an object literal has any property, unless it has a contextual type, as the first of the two has.
+test("an object literal as the default of a destructured parameter in JavaScript", async () => {
+  using dir = tempDir("check-object-literals-as-defaults-in-javascript", {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { strict: false, noEmit: true, allowJs: true, checkJs: true, lib: ["esnext"], types: [] },
+      files: ["a.js"],
+    }),
+    "a.js": `export const arrow = ({ style = {} }) => style.color;
+export const expression = function ({ style = { size: 1 } }) {
+  style.color = "red";
+};
+export const method = {
+  render({ style: { font = {} } = {} }, [first = {}] = []) {
+    return [font.family, first.name];
+  },
+};
+export function declaration({ style = {} }) {
+  return style.color;
+}
+export class Component {
+  render({ style = {} }) {
+    const { color } = style;
+    return color;
+  }
+}
+const { style = {} } = JSON.parse("{}");
+style.color = "red";
+let options = {};
+options.color = "red";
+`,
+  });
+  for (const threads of [1, 8]) {
+    const command = [bunExe(), "check", "--no-pretty", `--threads=${threads}`, "-p", "."];
+    const { stdout } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+    expect(stdout.split("\n").filter(line => line.includes("error TS"))).toEqual([
+      "a.js(1,48): error TS2339: Property 'color' does not exist on type '{}'.",
+      "a.js(3,9): error TS2339: Property 'color' does not exist on type '{ size: number; }'.",
+      "a.js(7,18): error TS2339: Property 'family' does not exist on type '{}'.",
+      "a.js(7,32): error TS2339: Property 'name' does not exist on type '{}'.",
+      "a.js(11,16): error TS2339: Property 'color' does not exist on type '{}'.",
+      "a.js(15,13): error TS2339: Property 'color' does not exist on type '{}'.",
+    ]);
+  }
+});

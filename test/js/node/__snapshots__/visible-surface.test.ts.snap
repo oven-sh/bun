@@ -3630,11 +3630,11 @@ worker_threads[BroadcastChannel][prototype][unref] cew function
 worker_threads[BroadcastChannel][prototype][unref]: function native name="unref" length=0 above=Function extensible=true
 worker_threads[BroadcastChannel][prototype][unref][length] c-- number
 worker_threads[BroadcastChannel][prototype][unref][name] c-- string
-worker_threads[BroadcastChannel][prototype][Symbol(Symbol.toStringTag)] c-- string
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="anonymous" length=2 above=Function extensible=true
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
+worker_threads[BroadcastChannel][prototype][Symbol(Symbol.toStringTag)] c-- string
 worker_threads[MessagePort] cew function
 worker_threads[MessagePort]: function native name="MessagePort" length=0 above=Function extensible=true
 worker_threads[MessagePort][length] c-- number

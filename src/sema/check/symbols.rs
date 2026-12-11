@@ -2,6 +2,7 @@
 //! types of functions.
 
 use super::context::{IncludePatternInType, ReportErrors};
+use super::errors_operators::check_yield_result;
 use super::mapped::AccessNode;
 use super::related::FileSpan;
 use super::shape::{SpreadSymbolOptions, assignment_declaration};
@@ -48,7 +49,8 @@ impl AliasTarget {
     }
 }
 
-impl EntityNameLookup for Checker<'_, '_> {
+/// For a borrowed checker, because a `dyn EntityNameLookup` of a checker would have the code that drops it.
+impl EntityNameLookup for &mut Checker<'_, '_> {
     fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
         Checker::get_symbol(self, table_symbol, meaning)
     }
@@ -257,13 +259,23 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_type_of_symbol(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).intersects(SymFlags::VARIABLE)
+            && self.waits_for_evaluation(Query::Symbol(sym), sym.file)
+            && let Some(known) = self.p.symbol_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_type_of_symbol_once(sym);
             if self.unwind_to != self.stack.len() || !self.retry_too_deep_query(Query::Symbol(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some(known) = self.p.symbol_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -1022,10 +1034,6 @@ impl<'p, 's> Checker<'p, 's> {
                     if annotation.is_some() {
                         return self.type_from_node(file, annotation);
                     }
-                    // `checkExportAssignment` doesn't check the expression if the statement is misplaced.
-                    if !matches!(self.bound(file).parent_of_stmt(stmt), Parent::File) {
-                        self.keep_until_checked();
-                    }
                     // A literal type is preserved, except in a JSON file
                     // (`getTypeOfVariableOrParameterOrPropertyWorker`).
                     let hir = self.hir(file);
@@ -1489,7 +1497,8 @@ impl<'p, 's> Checker<'p, 's> {
                 &many[..]
             }
         };
-        let found = files.resolve_entity_with(file, scope, texts, meaning, !ignore_errors, self);
+        let found =
+            files.resolve_entity_with(file, scope, texts, meaning, !ignore_errors, &mut &mut *self);
         if found.is_none() && !ignore_errors {
             self.report_unresolved_entity_name(file, scope, names, meaning);
         }
@@ -2481,7 +2490,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// for, and keeps that property's declarations.
     fn get_undefined_property(&mut self, prop: &Prop) -> Prop<'s> {
         // Which files share a checker depends on the number of threads.
-        let is_shared = !self.p.files.is_compile_build();
+        let is_shared = self.p.has_single_source_file && !self.p.files.is_compile_build();
         if is_shared && let Some(cached) = self.undefined_properties.get(&prop.name) {
             return cached.clone_in(self.arena);
         }
@@ -2572,7 +2581,7 @@ impl<'p, 's> Checker<'p, 's> {
                     mapper: *mapper,
                 }),
                 TypeData::Synth(shape) => {
-                    let mut shape = shape.clone_in(self.arena);
+                    let mut shape = shape.to_shape(self.arena);
                     (shape.literal, shape.is_regular) = shape.literal.widened();
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
@@ -2593,7 +2602,7 @@ impl<'p, 's> Checker<'p, 's> {
                     shape.instantiation_target = shape
                         .instantiation_target
                         .map(|target| self.get_widened_type(target));
-                    self.intern(TypeData::Synth(shape))
+                    self.intern(TypeData::synth_in(shape, self.arena))
                 }
                 _ => ty,
             };
@@ -2637,9 +2646,9 @@ impl<'p, 's> Checker<'p, 's> {
         shape.mapper = self.mapper_of_object_literal_type(ty);
         if let TypeData::Synth(widened) = self.data(ty) {
             (shape.created_from, shape.spread_rank) = (widened.created_from, widened.spread_rank);
-            shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol;
-            shape.pattern_at = widened.pattern_at;
-            shape.default_of = widened.default_of;
+            shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
+            shape.pattern_at = widened.pattern_at();
+            shape.default_of = widened.default_of();
             (shape.literal, shape.is_regular) = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
@@ -3142,7 +3151,7 @@ impl<'p, 's> Checker<'p, 's> {
             true => c.check_expression_ex(file, e, check_mode),
             false => c.type_of_expr(file, e),
         };
-        if !self.begin_flow_loop_check() {
+        if !self.begin_flow_loop_check(false) {
             let ty = check(self);
             self.type_only_node = outside;
             return ty;
@@ -3182,6 +3191,25 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// Computes the type of `e` by `compute`, and then calls `check_expression_in_flow_loop`.
+    pub(super) fn with_check_in_flow_loop<R>(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        compute: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !self.begin_flow_loop_check(true) {
+            return compute(self);
+        }
+        let computed = compute(self);
+        if let Some(check) = self.flow_loop_checks.last_mut() {
+            check.is_walk = true;
+        }
+        self.check_expression_in_flow_loop(file, e);
+        self.flow_loop_checks.pop();
+        computed
     }
 
     /// Call after `type_of_expr(e)`. tsgo's `checkExpression` is the whole check of `e`, and nothing it reports is
@@ -3255,7 +3283,9 @@ impl<'p, 's> Checker<'p, 's> {
         // type of an object literal in it is newer than the widened one, and `removeSubtypes` removes the newer one.
         let rest = self.filter(default_ty, |c, member| {
             let widened = c.get_widened_type(member);
-            widened == member || !c.parts(present).contains(&widened)
+            widened == member
+                || !(c.parts(present).iter())
+                    .any(|&it| it == widened || c.is_same_literal_but_for_context(it, widened))
         });
         // Another default that reads the name has checked this one before the type of the pattern was widened.
         let default_ty = if rest == default_ty || self.is_read_by_default_in_pattern(file, pat) {
@@ -3267,6 +3297,19 @@ impl<'p, 's> Checker<'p, 's> {
         // existing literals isn't widened.
         let whole = self.union_reduced(&[present, default_ty]);
         self.widen_type_inferred_from_initializer(file, pat, whole)
+    }
+
+    /// True if both are the widened type of one object literal, which has `ObjectFlagsJSLiteral` only where it has no
+    /// contextual type.
+    fn is_same_literal_but_for_context(&self, a: TypeId, b: TypeId) -> bool {
+        let literal = |ty: TypeId| match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::WidenedLiteral(file, e, is_js_literal, ..),
+                ..
+            } => Some(((file, e), is_js_literal)),
+            _ => None,
+        };
+        (literal(a).zip(literal(b))).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1)
     }
 
     /// True if a default in the same pattern as the name `pat` reads that name, other than in a function.
@@ -3749,8 +3792,9 @@ impl<'p, 's> Checker<'p, 's> {
                     return TypeId::UNRESOLVED;
                 };
                 let name = AccessNode::PropertyName(file, id);
+                let types = (parent_ty, index_type);
                 let ty = self
-                    .indexed_access_of_binding_element(parent_ty, index_type, access_flags, name)
+                    .indexed_access_of_property_in_pattern(types, access_flags, name, (file, key))
                     .unwrap_or(TypeId::ERROR);
                 let ty = self.narrow_destructured(file, pat, ty);
                 self.with_default(file, pat, ty, prop.default)
@@ -4412,6 +4456,7 @@ impl<'p, 's> Checker<'p, 's> {
         let List::Own(params) = params else {
             return;
         };
+        let params = std::sync::Arc::make_mut(params);
         if let Some(declared) = self.default_construct_base_sig(sig)
             && let SigData::Decl { file, func, .. } | SigData::Construct { file, func, .. } =
                 *self.types().sig(declared)
@@ -4929,14 +4974,24 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_return_type_of_fn(&mut self, file: FileId, func: FnId) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.hir(file)[func].ret.is_none()
+            && self.waits_for_evaluation(Query::Return(file, func), file)
+            && let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_return_type_of_fn_once(file, func);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Return(file, func))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -5770,27 +5825,39 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// A resolution in progress for a type is silently skipped by any caller that re-enters it.
     /// Returns true if there's none, in which case a result computed from a type now is valid at
-    /// any time.
+    /// any time. It looks at a query in flight once.
     fn is_no_type_resolution_in_progress(&self) -> bool {
-        self.instantiation_depth == 0
-            && self.never_in_progress.is_empty()
-            && self.variances_in_progress.is_empty()
-            && self.constraint_stack.is_empty()
-            && self.reverse_mapped_source_stack.is_empty()
-            && self.stack.iter().all(|q| {
-                matches!(
-                    q,
-                    Query::Expr(..)
-                        | Query::Call(..)
-                        | Query::LiteralProp(..)
-                        | Query::Pat(..)
-                        | Query::ParameterSymbol(..)
-                        | Query::Symbol(_)
-                        | Query::Return(..)
-                        | Query::ReturnOfSignature(_)
-                        | Query::ReturnAtFirstLook(..)
-                )
-            })
+        if self.instantiation_depth != 0
+            || !self.never_in_progress.is_empty()
+            || !self.variances_in_progress.is_empty()
+            || !self.constraint_stack.is_empty()
+            || !self.reverse_mapped_source_stack.is_empty()
+        {
+            return false;
+        }
+        let (height, work) = self.no_type_resolution.get();
+        let seen = match height {
+            0 => 0,
+            _ => height.min(self.frames.partition_point(|frame| frame.serial < work)),
+        };
+        let is_none = self.stack[seen..].iter().all(|q| {
+            matches!(
+                q,
+                Query::Expr(..)
+                    | Query::Call(..)
+                    | Query::LiteralProp(..)
+                    | Query::Pat(..)
+                    | Query::ParameterSymbol(..)
+                    | Query::Symbol(_)
+                    | Query::Return(..)
+                    | Query::ReturnOfSignature(_)
+                    | Query::ReturnAtFirstLook(..)
+            )
+        });
+        if is_none && self.stack.len() > 64 {
+            self.no_type_resolution.set((self.stack.len(), self.work));
+        }
+        is_none
     }
 
     /// `awaited_no_alias_ex` for a `ty` that isn't `any`, a primitive or a deferred `Awaited<T>`.
@@ -6258,13 +6325,14 @@ impl<'p, 's> Checker<'p, 's> {
             return iteration_types.n.unwrap_or(TypeId::ANY);
         }
         // `getContextualIterationType`
-        match self.declared_or_contextual_return_type(file, func, ContextFlags::empty()) {
-            Some(contextual) => {
-                let types = self.generator_return_types(contextual, is_async);
-                types.n.unwrap_or(TypeId::ANY)
-            }
-            None => TypeId::ANY,
+        let contextual = self.declared_or_contextual_return_type(file, func, ContextFlags::empty());
+        let types = contextual.map(|it| self.generator_return_types(it, is_async));
+        if let Some(next) = types.and_then(|it| it.n) {
+            return next;
         }
+        // While the type arguments of a call are inferred, less is known than later.
+        check_yield_result(self, file, e);
+        TypeId::ANY
     }
 
     /// `getYieldedTypeOfYieldExpression`
@@ -6618,7 +6686,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Calls `callback` and returns it as the diagnostic.
-    pub(super) fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
+    fn call_deferred_diagnostic(&mut self, mut callback: Reported) -> Reported {
         let Some(deferred) = callback.deferred.take() else {
             return callback;
         };

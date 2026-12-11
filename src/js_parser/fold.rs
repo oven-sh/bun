@@ -48,7 +48,7 @@ fn e_string_eql_bytes(s: &E::EString, other: &[u8]) -> bool {
 
 // File-split mixin pattern: a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn maybe_relocate_vars_to_top_level(
         &mut self,
         decls: &[G::Decl],
@@ -570,6 +570,34 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             ),
                             loc,
                         });
+                    }
+
+                    if p.options.features.is_library
+                        && p.options.bundle
+                        && p.options.output_format == js_parser::options::Format::Cjs
+                        && !p.is_control_flow_dead
+                        && !p.is_source_runtime()
+                        && js_ast::Kind::Warn.should_print(p.log().level.get())
+                    {
+                        let value = match name {
+                            b"dir" | b"dirname" | b"file" | b"path" | b"url" => {
+                                "its value on this machine"
+                            }
+                            _ => "undefined",
+                        };
+                        let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+                        p.log().add_range_warning_fmt_with_notes(
+                            Some(p.source),
+                            js_ast::Range {
+                                loc: target.loc,
+                                len: 0,
+                            },
+                            Box::new([js_ast::range_data(None, js_ast::Range::NONE, note)]),
+                            format_args!(
+                                "The \"cjs\" output format replaces \"import.meta.{}\" with {value}",
+                                bstr::BStr::new(name)
+                            ),
+                        );
                     }
 
                     // Inline import.meta properties for Bake

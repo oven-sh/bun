@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn Bun__EventLoopTaskNoContext__performTask(task: *mut EventLoopTaskNoContext);
 }
 
-/// A task created from C++ code, usually via ScriptExecutionContext. Deleted on drop.
+/// A `WebCore::EventLoopTask`. Deleted on drop.
 #[repr(transparent)]
 pub struct CppTask(NonNull<c_void>);
 
@@ -39,6 +39,11 @@ impl CppTask {
         crate::mark_binding!();
         // The task may declare a throw scope of its own without an enclosing one.
         crate::call_check_slow(global, || Bun__performTask(global, self))
+    }
+
+    /// What it throws is for the C++ that is calling.
+    pub(crate) fn run_for_cpp(self, global: &JSGlobalObject) {
+        Bun__performTask(global, self);
     }
 }
 

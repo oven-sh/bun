@@ -28,7 +28,7 @@ import { builtinUsesOf } from "./emit-uses.ts";
 import { serializeEngineDeclarations, type EngineDeclarations } from "./engine-declarations.ts";
 import { arraysHeader, emitEngineCode, engineDeclarationsName, engineFeaturesOf, type EngineCode } from "./engine.ts";
 import { deserialize } from "./handover.ts";
-import type { TableModel } from "./model.ts";
+import { overloadFlags, type TableModel } from "./model.ts";
 import { engineFlags, engineOptionsOf, exitWithError, loadEngine, ownBunRoot, type EngineOptions } from "./options.ts";
 import { compareBytes } from "./paths.ts";
 import { targetPlatforms, type TargetPlatform } from "./vocabulary.ts";
@@ -129,6 +129,22 @@ async function readSources(options: GenerateOptions, engine: EngineDeclarations,
   return { ...host, syntaxUses: collectSyntaxUses(options.bunRoot, engine.engineFiles) };
 }
 
+// `compile.trim.remove` removes what the program calls, and then the function object throws. Compiled code enters a direct entry
+// without a look at what was removed. A method without a guard of its own goes with its class, of which no instance is made.
+function describeCallsRemovableByName(model: TableModel, features: FeatureModel): void {
+  const named = new Set(features.trimFeatures.flatMap(name => name.features));
+  for (const overload of model.overloads) {
+    const { builtin, code, effects, flags } = overload;
+    if (builtin.origin !== "Host" || code.implementation.how !== "HostCall") continue;
+    if (!builtin.attachments.featureUses.some(use => use.isGuard && named.has(use.feature))) continue;
+    overload.code = { ...code, directEntry: null };
+    if (effects.capability === "none") overload.effects = { ...effects, capability: "heap" };
+    overload.flags = overloadFlags.filter(
+      flag => flag === "Throws" || (flag !== "OnlyPropagatesErrors" && flags.includes(flag)),
+    );
+  }
+}
+
 export async function generate(options: GenerateOptions, handedOver?: Found): Promise<GeneratedFiles> {
   const problems = new Problems();
   const engine = await loadEngine(options, problems);
@@ -145,6 +161,7 @@ export async function generate(options: GenerateOptions, handedOver?: Found): Pr
     engineFiles: engine.engineFiles,
     syntaxUses: found.syntaxUses,
   });
+  describeCallsRemovableByName(model, features);
 
   const {
     engine: engineCode,

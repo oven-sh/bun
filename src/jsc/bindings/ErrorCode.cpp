@@ -2,7 +2,6 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
-#include "DOMException.h"
 #include "JavaScriptCore/Error.h"
 #include "JavaScriptCore/ErrorType.h"
 #include "JavaScriptCore/ObjectConstructor.h"
@@ -22,13 +21,11 @@
 #include "wtf/text/ASCIILiteral.h"
 #include "wtf/text/MakeString.h"
 #include "wtf/text/WTFString.h"
-#include "AbortSignal.h"
 #include "JavaScriptCore/ErrorInstanceInlines.h"
 #if ENABLE(AOT)
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
 #include "JavaScriptCore/JSInternalFieldObjectImplInlines.h"
-#include "JSDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include <atomic>
 #include "ErrorCode.h"
@@ -1492,29 +1489,6 @@ JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobal
     return {};
 }
 
-JSC::EncodedJSValue INVALID_URL_SCHEME(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& expectedScheme)
-{
-    auto message = makeString("The URL must be of scheme "_s, expectedScheme);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_URL_SCHEME, message));
-    throwScope.release();
-    return {};
-}
-JSC::EncodedJSValue INVALID_FILE_URL_HOST(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& platform)
-{
-    auto message = makeString("File URL host must be \"localhost\" or empty on "_s, platform);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_HOST, message));
-    throwScope.release();
-    return {};
-}
-/// `File URL path {suffix}`
-JSC::EncodedJSValue INVALID_FILE_URL_PATH(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const ASCIILiteral suffix)
-{
-    auto message = makeString("File URL path "_s, suffix);
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_FILE_URL_PATH, message));
-    throwScope.release();
-    return {};
-}
-
 JSC::EncodedJSValue UNKNOWN_ENCODING(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::StringView encoding)
 {
     MessageBuilder message;
@@ -2050,34 +2024,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMakeAbortError, (JSC::JSGlobalObject * lexica
     return JSC::JSValue::encode(error);
 }
 
-JSC::JSValue WebCore::toJS(JSC::JSGlobalObject* globalObject, CommonAbortReason abortReason)
-{
-    switch (abortReason) {
-    case CommonAbortReason::Timeout: {
-        return createDOMException(globalObject, ExceptionCode::TimeoutError, "The operation timed out."_s);
-    }
-    case CommonAbortReason::UserAbort: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The operation was aborted."_s);
-    }
-    case CommonAbortReason::ConnectionClosed: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "The connection was closed."_s);
-    }
-    case CommonAbortReason::RequestBodyTooLarge: {
-        return createDOMException(globalObject, ExceptionCode::AbortError, "Request body exceeded maxRequestBodySize"_s);
-    }
-    default: {
-        break;
-    }
-    }
-
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-extern "C" JSC::EncodedJSValue WebCore__CommonAbortReason__toJS(JSC::JSGlobalObject* globalObject, WebCore::CommonAbortReason abortReason)
-{
-    return JSC::JSValue::encode(WebCore::toJS(globalObject, abortReason));
-}
-
 JSC::JSObject* Bun::createInvalidThisError(JSC::JSGlobalObject* globalObject, const String& message)
 {
     return Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_THIS, message);
@@ -2089,6 +2035,12 @@ NEVER_INLINE JSC::EncodedJSValue Bun::throwInvalidThisCallError(JSC::JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     throwInvalidThisError(globalObject, scope, callFrame->thisValue(), typeName);
     return {};
+}
+
+NEVER_INLINE void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, const ASCIILiteral typeName)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    throwInvalidThisError(globalObject, scope, JSC::JSValue::decode(thisValue), typeName);
 }
 
 void Bun::throwInvalidThisError(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSValue thisValue, const ASCIILiteral typeName)

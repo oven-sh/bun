@@ -30,7 +30,8 @@ mod declarations;
 mod typed_files;
 
 pub(crate) use declarations::{
-    DeclarationFile, check_and_emit_declarations, take_declaration_files, take_module_types,
+    DeclarationFile, Origin, check_and_emit_declarations, declaration_file_beside,
+    take_declaration_files, take_module_types,
 };
 pub(crate) use typed_files::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, typed_files_for_build,
@@ -343,11 +344,11 @@ fn run<R>(
     );
     let first_frame = ResetEvent::default();
     std::thread::scope(|scope| {
-        let progress_thread = scope.spawn(|| {
+        let progress_thread = std::thread::Builder::new().spawn_scoped(scope, || {
             show_progress(&progress, &is_done, &style, initial_delay, &first_frame);
         });
         // Without a delay, the check starts once the line is drawn, however late its thread runs.
-        if initial_delay.is_zero() {
+        if initial_delay.is_zero() && progress_thread.is_ok() {
             first_frame.wait();
         }
         let progress = Some(&progress);
@@ -361,9 +362,11 @@ fn run<R>(
             provided,
             |report| {
                 is_done.store(true, Ordering::Release);
-                progress_thread.thread().unpark();
-                // Wait until the progress line is erased before printing anything else.
-                let _ = progress_thread.join();
+                if let Ok(progress_thread) = progress_thread {
+                    progress_thread.thread().unpark();
+                    // Wait until the progress line is erased before printing anything else.
+                    let _ = progress_thread.join();
+                }
                 then(report)
             },
         )
@@ -538,6 +541,7 @@ impl CheckCommand {
         if options.aot {
             compile_check::exec(ctx, options)
         }
+        bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
         let (cwd, command_line) = (working_directory(), &options.command_line);
         // The closure returns the report so that it's never dropped. The process exits instead.
@@ -750,21 +754,20 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
         loaders,
         entry_points,
         sources,
+        outdir,
+        ..
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     // The bundler knows each file's loader. Files in `node_modules` always go by their extension.
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
-    let mut sources = sources.map(|(path, text, loader)| {
+    let sources = sources.map(|(path, text, loader)| {
         let script_kind = script_kind_of(loader).filter(|it| it.differs_from_name(path));
         if !bun_core::strings::contains(path, bun_paths::NODE_MODULES_NEEDLE) {
             script_kinds.extend(script_kind.map(|it| (path.to_vec(), it)));
         }
         (path, text)
     });
-    let provided = Provided {
-        already_read: already_read(cwd, &mut sources),
-        ..Default::default()
-    };
+    let sources: Vec<(&[u8], &[u8])> = sources.collect();
     // Excludes files like `App.svelte`, which a plugin turns into TypeScript.
     let is_source = |path: &&[u8]| {
         has_types_with(&by_extension, path) || script_kinds.iter().any(|it| it.0 == **path)
@@ -779,6 +782,17 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, shows_progress: boo
     if !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
+    let build_files = declarations::build_files(
+        cwd,
+        outdir,
+        &mut paths.iter().map(Vec::as_slice),
+        &mut sources.iter().map(|it| it.0),
+    );
+    let provided = Provided {
+        already_read: already_read(cwd, &mut sources.iter().copied()),
+        build_files,
+        ..Default::default()
+    };
     let paths = Paths::EntryPoints(Entries {
         paths: &paths,
         script_kinds: &script_kinds,

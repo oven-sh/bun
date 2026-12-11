@@ -24,7 +24,7 @@ pub use bun_uws_sys::{
 /// contract. With `panic = "abort"` Rust panics terminate in the crash-handler
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
-pub use bun_uws_sys::response::{ErasedResponse, ResponseKind, State};
+pub use bun_uws_sys::response::State;
 pub use bun_uws_sys::{h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
@@ -99,9 +99,72 @@ pub fn get_default_ciphers() -> &'static ZStr {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ssl_wrapper (moved down from bun_runtime::socket::ssl_wrapper for http_jsc)
+// ssl_wrapper
 // ═══════════════════════════════════════════════════════════════════════════
+pub use client_tls::ClientTls;
 pub use ssl_wrapper::check_server_identity;
+
+mod client_tls {
+    use core::ptr::NonNull;
+
+    use bun_boringssl::c::{OwnedX509, SSL, SSL_total_renegotiations};
+    use bun_boringssl::{AlpnOffer, configure_http_client_with_alpn};
+
+    use crate::{SocketHandler, ssl_wrapper::SSLWrapper};
+
+    /// SAFETY: the `SSL` lasts until the session is driven or closed.
+    pub unsafe trait HasSsl {
+        fn live_ssl(&self) -> Option<NonNull<SSL>>;
+    }
+
+    // SAFETY: an open TLS socket has its `SSL`.
+    unsafe impl<const IS_SSL: bool> HasSsl for SocketHandler<'_, IS_SSL> {
+        fn live_ssl(&self) -> Option<NonNull<SSL>> {
+            NonNull::new(self.ssl().filter(|_| !self.is_closed())?)
+        }
+    }
+
+    // SAFETY: `deinit` clears it.
+    unsafe impl HasSsl for SSLWrapper {
+        fn live_ssl(&self) -> Option<NonNull<SSL>> {
+            self.ssl()
+        }
+    }
+
+    /// For an `f` that calls nothing but BoringSSL.
+    fn with_ssl<R>(session: &(impl HasSsl + ?Sized), f: impl FnOnce(&mut SSL) -> R) -> Option<R> {
+        // SAFETY: `HasSsl`. `SSL` is zero-sized in Rust, so the `&mut` aliases nothing.
+        Some(f(unsafe { session.live_ssl()?.as_mut() }))
+    }
+
+    /// The TLS session of a client, as it is at the time of each call. One that is closed has nothing to say.
+    pub trait ClientTls: HasSsl {
+        fn configure_http_client(&self, hostname: Option<bun_core::CStrRef<'_>>, offer: AlpnOffer) {
+            with_ssl(self, |ssl| {
+                configure_http_client_with_alpn(ssl, hostname, offer);
+            });
+        }
+
+        fn servername(&self) -> Option<Vec<u8>> {
+            with_ssl(self, |ssl| ssl.servername().map(<[u8]>::to_vec))?
+        }
+
+        /// [`check_server_identity`](crate::check_server_identity)
+        fn peer_is(&self, host: &[u8]) -> bool {
+            with_ssl(self, |ssl| crate::check_server_identity(ssl, host)).unwrap_or(false)
+        }
+
+        fn peer_certificate(&self) -> Option<OwnedX509> {
+            with_ssl(self, |ssl| ssl.peer_certificate())?
+        }
+
+        fn has_renegotiated(&self) -> bool {
+            with_ssl(self, |ssl| SSL_total_renegotiations(ssl) > 0).unwrap_or(false)
+        }
+    }
+
+    impl<T: HasSsl> ClientTls for T {}
+}
 
 pub mod ssl_wrapper {
     use core::cell::{Cell, RefCell};

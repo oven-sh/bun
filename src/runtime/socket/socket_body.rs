@@ -3885,6 +3885,7 @@ pub(crate) fn set_socket_options(
         AnySocket::Tcp(socket) => socket.socket.get().socket.get().map(as_ptr),
         AnySocket::Tls(socket) => socket.socket.get().socket.get().map(as_ptr),
         AnySocket::ServerWebSocket(websocket) => websocket.us_socket(),
+        AnySocket::WebSocket(websocket) => websocket.us_socket(),
         AnySocket::Other(other) => {
             NonNull::new(Bun__usSocketForTesting(other.to_js())).map(NonNull::as_ptr)
         }

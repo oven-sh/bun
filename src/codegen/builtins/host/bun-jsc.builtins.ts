@@ -56,7 +56,7 @@ const describes = looksAt(b.union(b.string, b.undefined));
 const countsForFunction = looksAt(b.union(b.f64, b.undefined));
 const marksFunction = looksAt(b.undefined);
 
-// SerializedScriptValue::create() walks the value as structuredClone does, and nothing is transferred.
+// serialize() walks the value as structuredClone does, and nothing is transferred.
 const heapsReadByClone = [
   "TypedArrayStorage",
   "TypedArrayElements",
@@ -65,7 +65,7 @@ const heapsReadByClone = [
   "InternalFields",
   "ExternalState",
 ];
-// A view that keeps its bytes in its cell gets a buffer.
+// A view that keeps its bytes in its cell can get a buffer.
 const heapsWrittenByClone = ["TypedArrayStorage", "ExternalState"];
 const cloned = [
   b.readsContents(),

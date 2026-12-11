@@ -941,6 +941,11 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             {
                 break;
             }
+            if self.options.end_of_head.is_some_and(|end| self.pos() > end) {
+                self.f.rare_syntax |= rare::LEFT_OUT;
+                self.lx.stop();
+                break;
+            }
             if parsed_ahead.len() == 0 && self.may_be_parsed_ahead() {
                 parsed_ahead = self.take_parsed_ahead().into_iter();
             }

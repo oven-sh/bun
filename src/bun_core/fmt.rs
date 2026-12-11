@@ -149,7 +149,6 @@ pub struct Table<
 > {
     pub(crate) column_names: &'a [&'a [u8]],
     pub(crate) column_inside_lengths: &'a [usize],
-    pub(crate) column_color: &'static str,
 }
 
 impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
@@ -157,15 +156,10 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
         enable_ansi_colors: C,
     };
 
-    pub fn init(
-        column_names: &'a [&'a [u8]],
-        column_inside_lengths: &'a [usize],
-        column_color: &'static str,
-    ) -> Self {
+    pub fn init(column_names: &'a [&'a [u8]], column_inside_lengths: &'a [usize]) -> Self {
         Self {
             column_names,
             column_inside_lengths,
-            column_color,
         }
     }
 
@@ -222,11 +216,7 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
             for _ in 0..L {
                 crate::pretty!(" ");
             }
-            Output::pretty(format_args!(
-                "<b><{}>{}<r>",
-                self.column_color,
-                bstr::BStr::new(self.column_names[i]),
-            ));
+            crate::pretty!("<b><blue>{}<r>", bstr::BStr::new(self.column_names[i]));
             for _ in self.column_names[i].len()..(column_inside_length + R) {
                 crate::pretty!(" ");
             }
@@ -2878,10 +2868,11 @@ pub const fn hex_digit_value_u32(c: u32) -> Option<u8> {
 /// `Result`, `.unwrap()` when pre-validated, `?` in `Option` context.
 #[inline]
 pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
-    match (hex_digit_value(hi), hex_digit_value(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
+    let (h, l) = (HEX_DECODE_TABLE[hi as usize], HEX_DECODE_TABLE[lo as usize]);
+    if (h | l) == HEX_INVALID {
+        return None;
     }
+    Some((h << 4) | l)
 }
 
 /// Parse exactly 4 ASCII hex digits from `input[..4]` into a `u16`.

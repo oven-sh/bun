@@ -33,11 +33,6 @@
 
 #include "ContextDestructionObserver.h"
 
-namespace JSC {
-class AbstractSlotVisitor;
-class SlotVisitor;
-}
-
 namespace WebCore {
 
 class ScriptExecutionContext;
@@ -53,9 +48,6 @@ public:
     WEBCORE_EXPORT virtual ~ActiveDOMCallback();
 
     WEBCORE_EXPORT bool canInvokeCallback() const;
-
-    virtual void visitJSFunction(JSC::AbstractSlotVisitor&) {}
-    virtual void visitJSFunction(JSC::SlotVisitor&) {}
 };
 
 } // namespace WebCore

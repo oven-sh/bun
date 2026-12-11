@@ -206,3 +206,87 @@ for (const kind of ["plain", "aot"] as const) {
     },
   );
 }
+
+test.skipIf(!canTrim || !!unsupported)(
+  "what outlives its feature can be iterated, and the iterator collected",
+  async () => {
+    using dir = tempDir("compile-trim-iterators", {
+      "program.js": `
+        console.log(new Function(process.argv[2])());
+        Bun.gc(true);
+        console.log("collected");
+      `,
+    });
+    const cwd = String(dir);
+    const executable = join(cwd, "program");
+    await Bun.build({
+      entrypoints: [join(cwd, "program.js")],
+      compile: { outfile: executable, trim: true, aot: true },
+    });
+    expect((await spawned([executable, `return new FormData()`], cwd)).stderr).toContain("--trim");
+    expect(await spawned([executable, `return [...FormData.from("a=1")].join()`], cwd)).toEqual({
+      stdout: "a,1\ncollected\n",
+      stderr: "",
+      exitCode: 0,
+      signal: null,
+    });
+  },
+  120_000,
+);
+
+const callsOfRemovedMembers: { remove: Bun.Build.TrimFeature[]; names?: string; calls: string[] }[] = [
+  {
+    remove: ["ffi", "shell"],
+    calls: [
+      "Bun.FFI.ptr(new Uint8Array(8))",
+      ...Object.keys((Bun as any).FFI.read).map(name => `Bun.FFI.read.${name}(0)`),
+      "Bun.FFI.CString(0)",
+      "new Bun.FFI.CString(0)",
+      `Bun.$.braces("{a,b}")`,
+      `Bun.$.escape("a b")`,
+    ],
+  },
+  {
+    remove: ["s3", "archive", "image", "yaml", "toml", "json5", "xml", "macros"],
+    names: `import { S3Client } from "bun"; const { stringify } = Bun.YAML;`,
+    calls: [
+      ...["delete", "exists", "file", "presign", "size", "stat", "unlink"].map(name => `Bun.S3Client.${name}("a", {})`),
+      "Bun.S3Client.list({}, {})",
+      `Bun.S3Client.write("a", "b", {})`,
+      `Bun.Archive.write("a.tar", {})`,
+      ...["clipboardChangeCount", "fromClipboard", "hasClipboardImage"].map(name => `Bun.Image.${name}()`),
+      `new Blob(["a"]).image()`,
+      ...["YAML", "TOML", "JSON5", "XML"].map(name => `Bun.${name}.stringify({})`),
+      "Bun.registerMacro(1, () => {})",
+      `S3Client.file("a", {})`,
+      `stringify({})`,
+    ],
+  },
+];
+
+for (const kind of ["plain", "aot"] as const) {
+  test.skipIf(!canTrim || (kind === "aot" && !!unsupported)).each(callsOfRemovedMembers)(
+    `what the program calls by name throws without $remove${kind === "aot" ? " (--aot)" : ""}`,
+    async ({ remove, names = "", calls }) => {
+      using dir = tempDir("compile-trim-removed-members", {
+        "program.js": [
+          names,
+          ...calls.map(call => `try { console.log(typeof ${call}); } catch (error) { console.log(error.code); }`),
+        ].join("\n"),
+      });
+      const cwd = String(dir);
+      const executable = join(cwd, "program");
+      await Bun.build({
+        entrypoints: [join(cwd, "program.js")],
+        compile: { outfile: executable, trim: { remove }, aot: kind === "aot" },
+      });
+      const { stdout, exitCode } = await spawned([executable], cwd);
+      const answers = stdout.split("\n");
+      expect(calls.map((call, index) => `${call}: ${answers[index]}`)).toEqual(
+        calls.map(call => `${call}: ERR_FEATURE_REMOVED`),
+      );
+      expect(exitCode).toBe(0);
+    },
+    120_000,
+  );
+}

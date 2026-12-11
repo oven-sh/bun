@@ -12,7 +12,6 @@
 #include <cmath>
 #include <limits>
 
-#include "JSAbortSignal.h"
 #include "JSBufferEncodingType.h"
 #include "ErrorCode.h"
 #include "NodeValidator.h"
@@ -339,6 +338,32 @@ JSC::EncodedJSValue V::validateObject(JSC::ThrowScope& scope, JSC::JSGlobalObjec
     }
 
     return JSValue::encode(jsUndefined());
+}
+
+extern "C" void Bun__validateArray(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    V::validateArray(scope, defaultGlobalObject(globalObject), JSValue::decode(value), ASCIILiteral::fromLiteralUnsafe(name), jsNumber(0));
+    scope.release();
+}
+
+extern "C" void Bun__validateObject(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    V::validateObject(scope, defaultGlobalObject(globalObject), JSValue::decode(value), ASCIILiteral::fromLiteralUnsafe(name));
+    scope.release();
+}
+
+extern "C" void Bun__throwInvalidArgType(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
+}
+
+extern "C" void Bun__throwInvalidArgInstance(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    Bun::ERR::INVALID_ARG_INSTANCE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
 }
 
 // Where code that `bun build --compile --aot` has compiled enters the validators. It passes the empty value for an argument that it leaves out.

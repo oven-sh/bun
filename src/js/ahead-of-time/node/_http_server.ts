@@ -28,6 +28,8 @@ const {
   asyncContext,
 } = require("internal/process/next_tick_queue");
 let statusMessageLastChecked = "";
+// The tick that write() queued last.
+let lastFlushTick: import("internal/process/tick_ring").Tick | undefined;
 const kFlowing = 1 << 24;
 const kHasPaused = 1 << 25;
 const kPaused = 1 << 26;
@@ -292,6 +294,10 @@ const ArrayBufferIsView = ArrayBuffer.isView;
 const MathMin = Math.min;
 const MathFloor = Math.floor;
 const timerClockMs = $bindgen("Timer.bind.ts", "timerClockMs") as () => number;
+const timerClockMsIfArmed = $bindgen("Timer.bind.ts", "timerClockMsIfArmed") as (
+  timer: unknown,
+  idleTimeout: number,
+) => number;
 
 let cluster: typeof import("internal/cluster/child").default | undefined;
 
@@ -757,7 +763,6 @@ declare global {
     interface HttpSocket {
       requestsCount?: number;
       [kHandedOff]?: boolean;
-      [kUpgradeStream]?: UpgradeStream;
       [kTimeout]?: Timeout | null;
       [kKeepAliveTimeoutSet]?: boolean;
       [kDetachedWhileClosing]?: ServerResponse;
@@ -774,10 +779,7 @@ declare global {
       $isPrepared: boolean | undefined;
       $ownReadableState: ReadableState | undefined;
       $resumeUnlessFlowing: ((asksWhetherReadable: boolean) => void) | undefined;
-      [kHandle]: NodeHTTPServerSocket | undefined;
-      [kCloseCallback]: ((this: HttpSocket) => void) | undefined;
       [kHandedOff]: boolean | undefined;
-      [kUpgradeStream]?: UpgradeStream;
       [kKeepAliveTimeoutSet]: boolean | undefined;
       [kDetachedWhileClosing]: ServerResponse | undefined;
       [kBoundOnAbort]: ((event: number) => void) | undefined;
@@ -788,6 +790,8 @@ declare global {
       [kFinishedAtClose]: ServerResponse | undefined;
       [kHandleClosed]?: (this: HttpServerSocket) => void;
     }
+
+    type HttpUpgradeStream = UpgradeStream;
 
     /** A connection of the native listener: a `net.Socket` or a `tls.TLSSocket`. */
     type HttpServerSocket = Socket;
@@ -2060,7 +2064,7 @@ function onNodeHTTPRequest(
   exchange.awaitsClose = true;
   res[fakeSocketSymbol] = socket;
   res[kCloseCallback] = onClose;
-  const streamsEmitAsEmittersDo = StreamPrototype.emit === eventEmitterEmit;
+  const streamsEmitAsEmittersDo = plainStream.emit === eventEmitterEmit;
   if (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "emit") && streamsEmitAsEmittersDo)) {
     ("unlikely");
     // Read once: an accessor may give another function at the next read.
@@ -3508,6 +3512,7 @@ function resumeUnlessFlowing(this: $Node.HttpServerSocket, asksWhetherReadable: 
 function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventName) {
   if (event === "data" || event === "readable") unconsume(this);
 }
+(unconsumeForListener as $Node.Listener).$ignoresNonReadEvents = true;
 function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {
@@ -4153,6 +4158,8 @@ function ServerResponse(
   this[kHandle] = handleFor(req, options);
   this.statusCode = 200;
   this.statusMessage = undefined;
+  // It never is. A response that has ended stores this, and it lies in the object itself if the constructor names it.
+  if (this._events === undefined) this._ended = false;
   if (onResponseCreatedChannel.hasSubscribers) publishResponseCreated(req, this);
 }
 $toClass(ServerResponse, "ServerResponse", OutgoingMessage);
@@ -5230,13 +5237,20 @@ const finishConnection = function onResponseFinishHandleSocket(
     if (parser != null && parser.incoming === req && (req.readableEnded || req.destroyed)) parser.incoming = null;
   }
   const idleTimeout = exchange.idleTimeout;
-  socket[kLastResponseWrite] = timerClockMs();
-  if (isArmedFor(socket, idleTimeout)) socket.timeout = idleTimeout;
-  else {
-    ("unlikely");
-    socket.setTimeout(idleTimeout);
-  }
+  // In front of the read of the timer, which takes longer before the first store into the socket.
   socket[kKeepAliveTimeoutSet] = true;
+  // One call in place of the clock's and those of two getters of the timer.
+  const now = timerClockMsIfArmed(socket[kTimeout], idleTimeout);
+  if (now >= 0) {
+    socket[kLastResponseWrite] = now;
+    socket.timeout = idleTimeout;
+  } else {
+    ("unlikely");
+    socket[kLastResponseWrite] = timerClockMs();
+    // A timer of the program's own setTimeout().
+    if (isArmedFor(socket, idleTimeout)) socket.timeout = idleTimeout;
+    else socket.setTimeout(idleTimeout);
+  }
   if (
     ((exchange.flags & ExchangeFlags.may_be_detached) === 0 &&
       IS_COMPILED_AHEAD_OF_TIME &&
@@ -5272,6 +5286,18 @@ function queueRestOfExchange(
     ring.read!.frame = frame;
   }
 }
+
+// The tick of write() and the tick of end() in one.
+const finishWrittenExchange = function emitResponseFinished(exchange: Exchange): void {
+  try {
+    flushWriteAccountingNT(exchange.response);
+  } catch (error) {
+    const { queueTickInFront } = require("internal/process/tick_ring");
+    queueTickInFront(finishExchange, 1, exchange, undefined);
+    throw error;
+  }
+  return finishExchange(exchange);
+};
 
 const finishExchangeAmongOthers = function emitResponseFinished(
   exchange: Exchange,
@@ -5361,7 +5387,7 @@ const finishHeardExchange = function emitResponseFinished(
 function emitsUnseen(res: $Node.ServerResponse): boolean {
   return (
     ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "emit")) || res.emit === responseEmit) &&
-    StreamPrototype.emit === eventEmitterEmit
+    plainStream.emit === eventEmitterEmit
   );
 }
 
@@ -5517,7 +5543,7 @@ function connectionRemovesListenersUnseen(socket: $Node.HttpServerSocket): boole
   return (
     ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(socket, "removeListener")) ||
       socket.removeListener === duplexRemoveListener) &&
-    StreamPrototype.removeListener === eventEmitterRemoveListener
+    plainStream.removeListener === eventEmitterRemoveListener
   );
 }
 
@@ -5715,7 +5741,7 @@ ServerResponse.prototype.end = function (
     // What a listener of 'prefinish' queues runs behind the tick that marks the response ended. Without one nobody sees the event.
     if (
       !(guardsAnswer
-        ? StreamPrototype.emit === eventEmitterEmit
+        ? plainStream.emit === eventEmitterEmit
         : callsPendingCallbacksUnseen(this) && emitsUnseen(this)) ||
       (!isUnheard(this, exchange) && (this._events === undefined || this._events.prefinish !== undefined))
     ) {
@@ -5736,7 +5762,18 @@ ServerResponse.prototype.end = function (
     }
     // The word as it is now: nothing of the program's runs from here to the stores.
     exchange.flags |= ExchangeFlags.ended_clean;
-    enqueueTick1(finishExchange, exchange);
+    const flushTick = lastFlushTick;
+    if (
+      flushTick !== undefined &&
+      flushTick.next === ring.write &&
+      flushTick.first === this &&
+      flushTick.callback === flushWriteAccountingNT &&
+      flushTick.frame === $getInternalField(asyncContext, 0)
+    ) {
+      // Nothing has been queued since write(), so its tick finishes the response too.
+      flushTick.callback = finishWrittenExchange;
+      flushTick.first = exchange;
+    } else enqueueTick1(finishExchange, exchange);
     return this;
   }
 
@@ -5896,8 +5933,19 @@ ServerResponse.prototype.write = function (
 
   // An empty chunk reports the count too: Node returns state.length < highWaterMark for every write.
   const buffered = this[kBytesBuffered];
-  return !buffered || buffered < this.writableHighWaterMark;
+  return !buffered || buffered < writableHighWaterMarkOf(this);
 };
+
+// `res.writableHighWaterMark` asks an accessor of the response, which asks one of the socket.
+function writableHighWaterMarkOf(res: $Node.ServerResponse): number {
+  const exchange = res.$exchange;
+  if (exchange !== undefined && IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "writableHighWaterMark")) {
+    const connection = exchange.connection;
+    if (connection !== null && res[kSocket] === connection && readsHighWaterMarksUnseen(connection))
+      return connection._writableState.highWaterMark;
+  }
+  return res.writableHighWaterMark;
+}
 
 function bytesBufferedOf(res: $Node.ServerResponse): number {
   return res[kBytesBuffered] ?? 0;
@@ -5937,7 +5985,7 @@ function addPendingCallback(res: $Node.ServerResponse, callback: $Node.HttpWrite
 
 function flushWriteAccountingNT(res: $Node.ServerResponse) {
   res[kAccountingFlushScheduled] = false;
-  const needsDrain = (res[kBytesBuffered] ?? 0) >= res.writableHighWaterMark;
+  const needsDrain = (res[kBytesBuffered] ?? 0) >= writableHighWaterMarkOf(res);
   res[kBytesBuffered] = 0;
   if (!needsDrain || res.destroyed || res.finished) return;
   const handle = res[kHandle];
@@ -5953,6 +6001,7 @@ function scheduleWriteAccountingFlush(res: $Node.ServerResponse) {
   if (exchange !== undefined) exchange.flags |= ExchangeFlags.counts_bytes;
   if (res[kAccountingFlushScheduled]) return;
   res[kAccountingFlushScheduled] = true;
+  lastFlushTick = ring.write;
   queueTick1(flushWriteAccountingNT, res);
 }
 

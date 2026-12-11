@@ -92,6 +92,61 @@ exports.ownName = () => JSON.parse(fs.readFileSync(path.join(__dirname, "package
     120_000,
   );
 
+  test.each([[[]], [["--minify", "--obfuscate"]]])(
+    "a package loads its own files by paths in variables that are assigned once %j",
+    async flags => {
+      using dir = tempDir("aot-package-loads-by-paths-in-variables", {
+        "app/node_modules/tool/package.json": `{ "name": "tool", "version": "1.2.3", "main": "lib/index.cjs" }`,
+        "app/node_modules/tool/data.json": `{ "value": "data" }`,
+        "app/node_modules/tool/lib/index.cjs": `var __toESM = mod => ({ default: mod, ...mod });
+var __esm = (fn, res) => function () { return fn && (res = (0, fn[Object.keys(fn)[0]])(fn = 0)), res; };
+var import_path, root, manifest;
+var init_package = __esm({
+  "src/package.ts"() {
+    import_path = __toESM(require("path"));
+    root = import_path.default.join(__dirname, "..");
+    manifest = require(import_path.default.join(root, "package.json"));
+  },
+});
+var import_path2 = __toESM(require("path"));
+var root2 = import_path2.default.join(__dirname, "..");
+exports.run = text => eval(text);
+exports.loads = {
+  "in a module that runs when it is asked for": () => (init_package(), manifest.version),
+  "in a module that runs at once": () => require(import_path2.default.join(root2, "data.json")).value,
+  ...require("./outside.cjs"),
+};
+`,
+        "app/node_modules/tool/lib/outside.cjs": `var path, other, program;
+function init() {
+  path = require("path");
+  other = path.join(__dirname, "../../other");
+  program = path.join(__dirname, "../../..");
+}
+exports["of another package"] = () => (init(), require(path.join(other, "package.json")).version);
+exports["of the program"] = () => (init(), require(path.join(program, "settings.json")).value);
+`,
+        "app/node_modules/other/package.json": `{ "name": "other", "version": "4.5.6" }`,
+        "app/settings.json": `{ "value": "settings" }`,
+        "app/package.json": `{ "name": "server" }`,
+        "app/main.mjs": `import tool from "tool";
+${say}
+for (const [label, load] of Object.entries(tool.loads)) say(label, load);
+`,
+      });
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+      const own = "in a module that runs when it is asked for 1.2.3\nin a module that runs at once data\n";
+      expect(plain.stdout).toBe(own + "of another package 4.5.6\nof the program settings\n");
+      expect(compiled).toEqual({
+        stdout: own + "of another package MODULE_NOT_FOUND\nof the program MODULE_NOT_FOUND\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(built.stderr.split("outside.cjs:")).toHaveLength(3);
+    },
+    120_000,
+  );
+
   test("a listing of a folder that stands on the disk holds the disk's names alone", async () => {
     using dir = tempDir("aot-listing-beside-sources", {
       "app/logo.txt": "the logo",
@@ -1548,4 +1603,30 @@ module.exports = folder => fs.readdirSync(folder).length;
     },
     120_000,
   );
+
+  test("a file that is loaded where a variable holds no other name", async () => {
+    using dir = tempDir("aot-load-of-variable-or-path", {
+      "app/main.mjs": `import path from "node:path";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+let file;
+if (process.env.AOT_TEST_OTHER_FILE) file = "./other.mjs";
+let data;
+if (process.env.AOT_TEST_OTHER_FILE) data = "./other.json";
+console.log((await import(file ?? path.join(import.meta.dirname, "a.mjs"))).default);
+console.log((await import(file || path.resolve(import.meta.dirname, "b.mjs"))).default);
+console.log((await import(file ? file : \`\${import.meta.dirname}/c.mjs\`)).default);
+console.log((await import(path.join(file ?? import.meta.dirname, "d.mjs"))).default);
+console.log(require(data ?? path.join(import.meta.dirname, "e.json")).name);
+`,
+      ...Object.fromEntries([..."abcd"].map(name => [`app/${name}.mjs`, `export default "${name}";\n`])),
+      "app/e.json": `{ "name": "e" }`,
+      "app/other.mjs": `export default "other";\n`,
+      "app/other.json": `{ "name": "other" }`,
+    });
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+    expect(plain).toEqual({ stdout: "a\nb\nc\nd\ne\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+    expect(warnings(built)).toEqual([]);
+  }, 120_000);
 });

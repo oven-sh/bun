@@ -1493,20 +1493,30 @@ describe("a stream that errors after both halves have closed", () => {
   }
 });
 
-// respond() ends these responses itself, so the handler's write() comes after the end. Node emits 'error' for it.
-test(
-  "write() after respond() ended a HEAD, 204 or 304 response is dropped",
-  { skip: !process.versions.bun },
-  async () => {
-    const script = `
+// respond() ends these responses itself, so the handler's write() or end() comes after the end. Node emits 'error' for it. Without a listener it is dropped here.
+for (const [late, hasListener] of [
+  ["write", false],
+  ["write", true],
+  ["end", false],
+  ["end", true],
+] as const) {
+  test(
+    `${late}() with${hasListener ? "" : "out"} an 'error' listener, after respond() ended a HEAD, 204 or 304 response`,
+    { skip: !process.versions.bun },
+    async () => {
+      const script = `
     const http2 = require("node:http2");
     const waits = { none: fn => fn(), queueMicrotask, nextTick: process.nextTick, setImmediate };
+    const errors = [];
     const server = http2.createServer();
     server.on("stream", (stream, headers) => {
       const [, wait, status] = headers[":path"].split("/");
       waits[wait](() => {
         stream.respond({ ":status": Number(status) });
-        stream.write("body");
+        const codes = [];
+        if (${hasListener}) stream.on("error", error => codes.push(error.code));
+        stream.${late}("body", error => codes.push(error?.code ?? "sent"));
+        stream.on("close", () => errors.push(codes.join()));
         stream.end();
       });
     });
@@ -1523,23 +1533,28 @@ test(
           results.push(line + " rstCode " + req.rstCode);
         }
       }
-      console.log(JSON.stringify(results));
       client.close();
-      server.close();
+      server.close(() => console.log(JSON.stringify({ results, errors: errors.sort() })));
     });
   `;
-    const { stdout } = await promisify(execFile)(process.execPath, ["-e", script]);
-    assert.deepStrictEqual(
-      JSON.parse(stdout),
-      ["none", "queueMicrotask", "nextTick", "setImmediate"].flatMap(wait => [
-        `${wait} HEAD 200 rstCode 0`,
-        `${wait} GET 204 rstCode 0`,
-        `${wait} GET 304 rstCode 0`,
-        `${wait} GET 200 body rstCode 0`,
-      ]),
-    );
-  },
-);
+      const { stdout } = await promisify(execFile)(process.execPath, ["-e", script]);
+      const { results, errors } = JSON.parse(stdout);
+      const failed = Array(hasListener ? 2 : 1)
+        .fill("ERR_STREAM_WRITE_AFTER_END")
+        .join();
+      assert.deepStrictEqual(errors, [...Array(12).fill(failed), ...Array(4).fill("sent")]);
+      assert.deepStrictEqual(
+        results,
+        ["none", "queueMicrotask", "nextTick", "setImmediate"].flatMap(wait => [
+          `${wait} HEAD 200 rstCode 0`,
+          `${wait} GET 204 rstCode 0`,
+          `${wait} GET 304 rstCode 0`,
+          `${wait} GET 200 body rstCode 0`,
+        ]),
+      );
+    },
+  );
+}
 
 describe("a client stream whose response ends on a HEADERS frame", () => {
   const NO_CONTENT = hp([[":status", "204"]]);

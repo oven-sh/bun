@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 50a1daa32beb3616bbffea458e8130154ecb283f6d6d21e66dc4a5759d8c65b1.
+// Written against that file with the SHA-256 87a698a4d943139edd01f0b556a1825ae80ecc4fd9eead52e9740f2137bf9d1d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -3013,8 +3013,12 @@ class Http2Stream extends (Duplex as $Node.DuplexConstructor) {
 
     if ((status & StreamState.EndedCalled) !== 0) {
       // The writable is already ending, so this queues the callback and never reaches _final. A chunk fails as it does in write().
-      if (chunk != null && ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0)) {
-        return super.end(chunk, encoding, callback);
+      if (chunk != null) {
+        if ((status & StreamState.EndedForUser) === 0 || this.listenerCount("error") !== 0) {
+          return super.end(chunk, encoding, callback);
+        }
+        if (typeof callback === "function") process.nextTick(callback, $ERR_STREAM_WRITE_AFTER_END());
+        return this;
       }
       return super.end(undefined, undefined as unknown as BufferEncoding, callback);
     }

@@ -21,6 +21,17 @@ pub fn adopt_string(ptr: ExternString) -> bun_core::String {
     string
 }
 
+/// # Safety
+/// As [`ExternString`] says.
+#[inline]
+pub unsafe fn adopt_wtf_string(ptr: ExternString) -> bun_core::WTFString {
+    if ptr.is_null() {
+        return bun_core::WTFString::empty();
+    }
+    // SAFETY: forwarded.
+    unsafe { bun_core::WTFString::adopt(ptr) }
+}
+
 /// The characters of a JS string that the C++ host function's frame keeps alive until it returns.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -169,6 +180,13 @@ unsafe extern "C" {
         values: *const JSValue,
         count: usize,
     ) -> JSValue;
+    pub(super) fn Bun__Bindgen__createObjectOfTwo(
+        global: *mut JSGlobalObject,
+        first_member_name_index: u32,
+        dictionary_index: u32,
+        first: JSValue,
+        second: JSValue,
+    ) -> JSValue;
     pub(super) fn Bun__Bindgen__createObject(
         global: *mut JSGlobalObject,
         first_member_name_index: u32,
@@ -214,6 +232,13 @@ unsafe extern "C" {
         this: JsLocal<'a>,
         arguments: &FfiSlice<'_, JSValue>,
     ) -> Maybe<'a>;
+    pub(super) safe fn JSC__JSObject__call<'a>(
+        function: JsLocal<'a, Callable>,
+        global: &JSGlobalObject,
+        this: JsLocal<'a>,
+        arguments: &FfiSlice<'_, JSValue>,
+    ) -> Maybe<'a>;
+    pub(super) safe fn Bun__Bindgen__throwToCaller(global: &JSGlobalObject, value: JSValue);
     pub(super) safe fn JSC__JSObject__callOrReport<'a>(
         function: JsLocal<'a, Callable>,
         global: &JSGlobalObject,
@@ -228,7 +253,15 @@ unsafe extern "C" {
         context: *mut c_void,
         callback: *const c_void,
     );
+    /// Aborts if `error` is none.
+    pub(super) safe fn JSC__ErrorInstance__putUnderAtom<'a>(
+        error: JSValue,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, crate::JSAtomString>,
+        value: JsLocal<'a>,
+    );
     pub(super) safe fn JSC__createStackOverflowError(heap: &JsHeap<'_>) -> JSValue;
+    pub(super) safe fn WebCore__createNotEnoughArgumentsError(heap: &JsHeap<'_>) -> JSValue;
     /// `unthrown`, or what is pending if that is empty. False if it took a termination.
     pub(super) safe fn WebCore__reportException(global: &JSGlobalObject, unthrown: JSValue)
     -> bool;

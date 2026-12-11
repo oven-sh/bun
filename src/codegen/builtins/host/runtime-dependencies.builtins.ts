@@ -871,7 +871,6 @@ const callsOfInspect = b.nativeCalls({
     { file: inBindings("UtilInspect.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.cpp"), times: 3 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("webcore/JSURLSearchParams.cpp") },
     { file: inBindings("webcore/streams/WebStreamsInspectCustom.cpp") },
   ],
   callers: [],

@@ -2,7 +2,6 @@
 
 use bun_jsc::{
     AbortSignalRef, BuiltinName, CommonString, JSGlobalObject, JSValue, JsError, JsResult,
-    WrapperGuard,
 };
 
 use crate::webcore::response::HeadersRef;
@@ -92,20 +91,20 @@ pub(crate) fn signal_member(
 }
 
 /// A `headers` member that has fields.
-pub(crate) enum HeadersInit<'a> {
-    /// The caller's own `Headers`.
-    Borrowed(WrapperGuard<'a, FetchHeaders>),
+pub(crate) enum HeadersInit {
+    /// The list of the caller's own `Headers`.
+    Shared(HeadersRef),
     /// Made from a record or a sequence of pairs.
     Created(HeadersRef),
 }
 
-impl<'a> HeadersInit<'a> {
+impl HeadersInit {
     /// Returns `None` if `value` has no fields.
-    pub(crate) fn from_js(global: &JSGlobalObject, value: &'a JSValue) -> JsResult<Option<Self>> {
-        let Some(headers) = FetchHeaders::cast_as_init(value) else {
-            return Ok(HeadersRef::create_from_js(global, *value)?.map(Self::Created));
+    pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
+        let Some(headers) = HeadersRef::cast_as_init(global, value) else {
+            return Ok(HeadersRef::create_from_js(global, value)?.map(Self::Created));
         };
-        Ok((!headers.is_empty()).then_some(Self::Borrowed(headers)))
+        Ok((!headers.is_empty()).then_some(Self::Shared(headers)))
     }
 
     /// A list of its own for a `RequestInit` or `ResponseInit` `headers` member. Returns `None` if it's empty.
@@ -113,17 +112,15 @@ impl<'a> HeadersInit<'a> {
         global: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<HeadersRef>> {
-        match HeadersInit::from_js(global, &value)? {
-            Some(HeadersInit::Created(headers)) => Ok(Some(headers)),
-            Some(borrowed) => borrowed.get().clone_this(global),
-            None => Ok(None),
-        }
+        Ok(Self::from_js(global, value)?.map(|init| match init {
+            Self::Shared(headers) => headers.clone_this(),
+            Self::Created(headers) => headers,
+        }))
     }
 
     pub(crate) fn get(&self) -> &FetchHeaders {
         match self {
-            Self::Borrowed(headers) => headers,
-            Self::Created(headers) => headers,
+            Self::Shared(headers) | Self::Created(headers) => headers,
         }
     }
 }

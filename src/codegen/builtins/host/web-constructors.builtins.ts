@@ -467,7 +467,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
       error: { ...readsStream(b.any), uses: { this: [b.returnedFrom(errorsOfEventsCell)] } },
     },
   },
-  // JSDOMFormData.cpp: it looks at none of its operands.
+  // FormData.bind.ts: it looks at none of its operands.
   FormData: {
     call: refused,
     construct: {

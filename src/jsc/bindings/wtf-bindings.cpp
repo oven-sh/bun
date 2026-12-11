@@ -239,6 +239,11 @@ extern "C" double Bun__parseDateTimeString(const Latin1Character* string, size_t
     return v8::TimeClip(v8::ParseDateTimeString(byteCast<uint8_t>(string), length, isLocalTime));
 }
 
+extern "C" double WTF__parseDate(const Latin1Character* string, size_t length)
+{
+    return WTF::parseDate({ string, length });
+}
+
 namespace Bun {
 String base64URLEncodeToString(const Vector<uint8_t>& data, WTF::FailureAction onAllocationFailure)
 {

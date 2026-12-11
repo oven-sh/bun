@@ -383,6 +383,8 @@ const openers: (Open & { className?: string })[] = [
   openDTLS((_, session) => session),
   constructBinding("native:Bindgen:SocketAddress.bind.ts:SocketAddress", { address: "127.0.0.1", port: 1, family: "ipv4" }),
   constructBinding("native:Bindgen:BlockList.bind.ts:BlockList"),
+  constructBinding("native:Bindgen:MIMEType.bind.ts:MIMEType", "text/plain;a=b"),
+  constructBinding("native:Bindgen:MIMEType.bind.ts:MIMEParams"),
   realm => ({ value: new (bindingOf(realm, "native:Bindgen:SecureContext.bind.ts:SecureContext"))({}), close: noop }),
   openRewriterValue((rewriter, handler) => rewriter.on("p", { element: handler })),
   openRewriterValue((rewriter, handler) => rewriter.on("p", { comments: handler })),

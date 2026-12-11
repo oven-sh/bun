@@ -35,8 +35,8 @@ use crate::process_env::SharedEnvStore;
 use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
-    BuiltinName, DOMURL, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue,
-    JsCell, JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
+    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsCell,
+    JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
 };
 
 /// While it has a thread, `VirtualMachine::child_workers` holds it.
@@ -89,8 +89,8 @@ fn dispatch_unless_terminated<'a>(
 }
 
 fn read_filename<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, BunString> {
-    let href = DOMURL::cast(&value.to_js()).and_then(|it| it.valid_href());
-    let filename = match href {
+    let href = (value.as_wrapper::<super::DOMURL>()).map(|it| it.valid_href(&cx.heap));
+    let filename = match href.transpose()?.flatten() {
         Some(href) => href,
         None if value.as_string().is_some() => value.to_js().to_bun_string(cx.global())?,
         None => {

@@ -16,7 +16,6 @@ use crate::{EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, JsResult};
 // `[[ZIG_EXPORT(...)]]`-annotated symbols are NOT redeclared here — route through `crate::cpp::*`,
 // which owns the canonical extern decl + per-mode exception scope.
 unsafe extern "C" {
-    safe fn BunString__toJSDOMURL(global_object: &JSGlobalObject, in_: &String) -> JSValue;
     safe fn BunString__toErrorInstance(
         str: &String,
         global_object: &JSGlobalObject,
@@ -108,20 +107,6 @@ impl Utf8WithStringJsc for Utf8WithString {
         }
         string.into_js(global_object)
     }
-}
-
-/// `BunString__toJSDOMURL` opens a `DECLARE_THROW_SCOPE` and throws (returning
-/// encoded `0`) when the string is not a valid URL, so wrap it in a validation
-/// scope exactly like `to_js`/`into_js` above. Without this, under
-/// `BUN_JSC_validateExceptionChecks=1` the C++ ThrowScope's destructor
-/// `simulateThrow()` leaves `m_needExceptionCheck` set and the caller's
-/// `to_js_host_call` scope dtor asserts "unchecked exception".
-///
-/// Routing the FFI through `from_js_host_call` observes the exception at the
-/// call site and surfaces it as `Err(JsError::Thrown)`.
-#[track_caller]
-pub fn to_jsdomurl(this: &String, global_object: &JSGlobalObject) -> JsResult<JSValue> {
-    crate::from_js_host_call(global_object, || BunString__toJSDOMURL(global_object, this))
 }
 
 /// calls toJS on all elements of `array`.

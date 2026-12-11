@@ -646,14 +646,10 @@ pub fn is_valid_hostname(name: &[u8]) -> bool {
 /// UTS #46 ToASCII. `None` if `name` is already ASCII or does not convert to a valid host name.
 #[cfg(windows)]
 pub fn to_ascii(name: &[u8]) -> Option<Vec<u8>> {
-    unsafe extern "C" {
-        /// Empty when `domain` does not convert.
-        safe fn Bun__idnaToASCII(domain: &BunString) -> BunString;
-    }
     if name.len() > AddrInfoList::MAX_NAME_LEN || bun_core::strings::is_all_ascii(name) {
         return None;
     }
-    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(name)).to_owned_slice();
+    let ascii = bun_core::idna::utf8_to_ascii(name)?;
     let is_dns_name =
         bun_core::ip_address::to_ip_address(&ascii).is_none() && !has_numeric_last_label(&ascii);
     (is_dns_name && is_valid_hostname(&ascii)).then_some(ascii)

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b4716cda632c5d338e93e93b037320ae7503c0c3d82705e8329b774d75b3f46f.
+// Written against that file with the SHA-256 8c56ff0aba54bf7a44fed63cff5d127201121c0c2213c8bcc73eb1e012a91aba.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -990,7 +990,7 @@ function matchKnownFields(field: string, lowercased?: boolean): string {
 // winner and drop the second. Extended header fields (those beginning with
 // 'x-') are always joined.
 //
-// Bun__NodeHTTP__buildHeadersObject (NodeHTTP.cpp) builds what this makes of a
+// CapturedHeaders::to_object (node_http_headers.rs) builds what this makes of a
 // request that names no header twice. A change to what one occurrence of a
 // field becomes has to be made there as well.
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;

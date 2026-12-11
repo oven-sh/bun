@@ -59,6 +59,21 @@ void analyzeInternalField(JSCell* cell, HeapAnalyzer& analyzer, JSCellButterfly*
     }
 }
 
+bool isIteratedBy(JSObject* object, NativeFunction expected)
+{
+    VM& vm = object->vm();
+    while (object) {
+        if (TypeInfo::overridesGetOwnPropertySlot(object->inlineTypeFlags()) || TypeInfo::hasStaticPropertyTable(object->inlineTypeFlags()) || object->structure()->typeInfo().overridesGetPrototype())
+            return false;
+        if (JSValue method = object->getDirect(vm, vm.propertyNames->iteratorSymbol)) {
+            auto* function = dynamicDowncast<JSFunction>(method);
+            return function && function->isHostFunction() && function->nativeFunction() == toTagged(expected);
+        }
+        object = object->getPrototypeDirect().getObject();
+    }
+    return false;
+}
+
 const ClassInfo JSClassConstructor::s_info = { "Function"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSClassConstructor) };
 
 JSC_DEFINE_HOST_FUNCTION(callJSClassConstructor, (JSGlobalObject * globalObject, CallFrame* callFrame))

@@ -6,6 +6,7 @@
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/BigIntObject.h>
 #include <JavaScriptCore/BooleanObject.h>
+#include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSONCacheInlines.h>
 #include <JavaScriptCore/JSObject.h>
@@ -184,7 +185,130 @@ extern "C" FfiSlice<const StringImpl*> JSC__PropertyNameArray__names(PropertyNam
     return { std::bit_cast<const StringImpl* const*>(all.data()), all.size() };
 }
 
+extern "C" FfiSlice<const StringImpl*> JSC__PropertyNameArray__identifiers(PropertyNameArray& names) { return JSC__PropertyNameArray__names(names); }
+
 extern "C" void JSC__PropertyNameArray__deref(PropertyNameArray* names) { names->deref(); }
+
+extern "C" StringImpl* JSC__Identifier__fromStringImpl(JSGlobalObject* globalObject, StringImpl& name)
+{
+    return Identifier::fromString(globalObject->vm(), String(name)).releaseImpl().leakRef();
+}
+
+extern "C" bool JSC__Identifier__isIndex(const Identifier& name) { return !!parseIndex(name); }
+
+extern "C" EncodedJSValue JSC__JSObject__getDirectByIdentifier(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
+{
+    return JSValue::encode(object->getDirect(globalObject->vm(), name));
+}
+
+extern "C" EncodedJSValue JSC__JSObject__getFromFresh(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
+{
+    if (auto index = parseIndex(name)) [[unlikely]] {
+        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+        JSValue element = object->getDirectIndex(globalObject, *index);
+        scope.assertNoExceptionExceptTermination();
+        return JSValue::encode(element);
+    }
+    return JSValue::encode(object->getDirect(globalObject->vm(), name));
+}
+
+extern "C" void JSC__JSObject__putUnderRegisteredSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& key, EncodedJSValue value)
+{
+    VM& vm = globalObject->vm();
+    auto symbol = vm.symbolRegistry().symbolForKey(Zig::toStringView(key).toStringWithoutCopying());
+    object->putDirect(vm, Identifier::fromUid(vm, symbol.ptr()), JSValue::decode(value));
+}
+
+extern "C" JSObject* JSC__JSGlobalObject__objectPrototype(JSGlobalObject* globalObject) { return globalObject->objectPrototype(); }
+
+extern "C" PropertyNameArray* JSC__JSObject__ownKeys(JSObject* object, JSGlobalObject* globalObject)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PropertyNameArrayBuilder found(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Exclude);
+    object->methodTable()->getOwnPropertyNames(object, globalObject, found, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return found.releaseData().leakRef();
+}
+
+static bool findOwnEnumerable(JSObject* object, JSGlobalObject* globalObject, PropertyName name, PropertySlot& slot)
+{
+    return object->methodTable()->getOwnPropertySlot(object, globalObject, name, slot) && !(slot.attributes() & PropertyAttribute::DontEnum);
+}
+
+extern "C" bool JSC__JSObject__isOwnEnumerable(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
+{
+    PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+    return findOwnEnumerable(object, globalObject, name, slot);
+}
+
+extern "C" EncodedJSValue JSC__JSObject__getIfOwnEnumerable(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool found = findOwnEnumerable(object, globalObject, name, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!found)
+        return {};
+    RELEASE_AND_RETURN(scope, JSValue::encode(slot.isTaintedByOpaqueObject() ? object->get(globalObject, name) : slot.getValue(globalObject, name)));
+}
+
+extern "C" EncodedJSValue JSC__JSObject__ownConstructor(JSObject* object, JSGlobalObject* globalObject)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool found = object->methodTable()->getOwnPropertySlot(object, globalObject, vm.propertyNames->constructor, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!found)
+        return {};
+    RELEASE_AND_RETURN(scope, JSValue::encode(slot.getValue(globalObject, vm.propertyNames->constructor)));
+}
+
+extern "C" EncodedJSValue JSC__JSObject__prototype(JSObject* object, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(object->getPrototype(globalObject));
+}
+
+extern "C" EncodedJSValue JSC__JSObject__iteratorProperty(JSObject* object, JSGlobalObject* globalObject)
+{
+    JSValue property = object->get(globalObject, globalObject->vm().propertyNames->iteratorSymbol);
+    return property.isUndefinedOrNull() ? EncodedJSValue {} : JSValue::encode(property);
+}
+
+extern "C" void JSC__JSObject__putToStringTag(JSObject* object, JSGlobalObject* globalObject, JSString* tag, bool isWritable)
+{
+    VM& vm = globalObject->vm();
+    object->putDirect(vm, vm.propertyNames->toStringTagSymbol, tag, PropertyAttribute::DontEnum | (isWritable ? PropertyAttribute::None : PropertyAttribute::ReadOnly));
+}
+
+extern "C" void JSC__JSObject__putUnderNewSymbol(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& description, EncodedJSValue value)
+{
+    VM& vm = globalObject->vm();
+    auto* symbol = Symbol::createWithDescription(vm, Zig::toStringView(description).toString());
+    object->putDirect(vm, Identifier::fromUid(symbol->privateName()), JSValue::decode(value));
+}
+
+extern "C" void JSC__JSObject__putConstructor(JSObject* prototype, JSGlobalObject* globalObject, const EncodedSlice& name, NativeFunction call)
+{
+    VM& vm = globalObject->vm();
+    auto* constructor = JSFunction::create(vm, globalObject, 0, Zig::toStringView(name).toString(), call, ImplementationVisibility::Public);
+    constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, PropertyAttribute::DontEnum | 0);
+}
+
+extern "C" void JSC__JSObject__putHiddenGetter(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name, NativeFunction getter)
+{
+    VM& vm = globalObject->vm();
+    auto identifier = Identifier::fromString(vm, Zig::toStringView(name).toString());
+    auto* function = JSFunction::create(vm, globalObject, 0, makeString("get "_s, identifier.string()), getter, ImplementationVisibility::Public);
+    object->putDirectAccessor(globalObject, identifier, GetterSetter::create(vm, globalObject, function, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::Accessor);
+}
+
+extern "C" JSObject* JSC__createIteratorResultObject(JSGlobalObject* globalObject, EncodedJSValue value, bool isDone)
+{
+    return createIteratorResultObject(globalObject, JSValue::decode(value), isDone);
+}
 
 static EncodedJSValue getOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName name)
 {
@@ -232,6 +356,18 @@ extern "C" EncodedJSValue JSC__JSObject__getPropertyIfExists(JSObject* object, J
     return JSValue::encode(object->getIfPropertyExists(globalObject, toIdentifier(globalObject->vm(), name, NameIs::Common)));
 }
 
+extern "C" EncodedJSValue JSC__constructArrayPair(JSGlobalObject* globalObject, EncodedJSValue first, EncodedJSValue second)
+{
+    return JSValue::encode(constructArrayPair(globalObject, JSValue::decode(first), JSValue::decode(second)));
+}
+
+extern "C" EncodedJSValue JSC__JSObject__getIfExistsNamedBy(JSObject* object, JSGlobalObject* globalObject, JSString* atom)
+{
+    JSValue value = object->getIfPropertyExists(globalObject, PropertyName(static_cast<AtomStringImpl*>(atom->tryGetValueImpl())));
+    ensureStillAliveHere(atom);
+    return JSValue::encode(value);
+}
+
 extern "C" EncodedJSValue JSC__JSObject__getOption(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     VM& vm = globalObject->vm();
@@ -251,6 +387,7 @@ extern "C" EncodedJSValue JSC__JSObject__getDirectData(JSObject* object, JSGloba
 {
     unsigned attributes = 0;
     JSValue value = object->getDirect(globalObject->vm(), static_cast<AtomStringImpl*>(atom->tryGetValueImpl()), attributes);
+    ensureStillAliveHere(atom);
     return attributes & PropertyAttribute::AccessorOrCustomAccessorOrValue ? EncodedJSValue {} : JSValue::encode(value);
 }
 
@@ -392,11 +529,32 @@ extern "C" StringImpl* JSC__Identifier__create(JSGlobalObject* globalObject, con
     return toIdentifier(globalObject->vm(), name, NameIs::Rare).releaseImpl().leakRef();
 }
 
+extern "C" JSString* JSC__JSString__createAtom(JSGlobalObject* globalObject, const EncodedSlice& text)
+{
+    return jsString(globalObject->vm(), toIdentifier(globalObject->vm(), text, NameIs::Rare).string());
+}
+
 extern "C" bool JSC__JSObject__putDirectByIdentifier(JSObject* object, JSGlobalObject* globalObject, const Identifier& name, EncodedJSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     object->putDirectMayBeIndex(globalObject, name, JSValue::decode(value));
     return !scope.exception();
+}
+
+extern "C" bool JSC__JSObject__putDirectUnderAtom(JSObject* object, JSGlobalObject* globalObject, JSString* atom, EncodedJSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    object->putDirectMayBeIndex(globalObject, PropertyName(static_cast<AtomStringImpl*>(atom->tryGetValueImpl())), JSValue::decode(value));
+    ensureStillAliveHere(atom);
+    return !scope.exception();
+}
+
+extern "C" void JSC__ErrorInstance__putUnderAtom(EncodedJSValue error, JSGlobalObject* globalObject, JSString* atom, EncodedJSValue value)
+{
+    PropertyName name(static_cast<AtomStringImpl*>(atom->tryGetValueImpl()));
+    RELEASE_ASSERT(!parseIndex(name));
+    downcast<ErrorInstance>(JSValue::decode(error))->putDirect(globalObject->vm(), name, JSValue::decode(value));
+    ensureStillAliveHere(atom);
 }
 
 extern "C" bool JSC__JSObject__putDirectNamedBy(JSObject* object, JSGlobalObject* globalObject, JSString* name, EncodedJSValue value)

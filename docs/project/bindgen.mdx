@@ -195,6 +195,9 @@ let global = unsafe { heap.global() };
 type that implements `bindgen::IntoError` (`bun_sys::Error`,
 `SystemError`, `JsError` and a `Box` of one do), which lets a `capability: "none"` function fail too.
 
+To drop the last reference to a string can run the finalizer of an addon, also in a `heap` function. It can call back, so
+no `RefCell` is borrowed then, and it can throw, which `heap.release(value)?` returns.
+
 A loop that can take long calls `heap.check_termination()?`: a `node:vm` timeout or `worker.terminate()` ends it there.
 
 `cx.global()` is the `&JSGlobalObject`, for code that takes one. It borrows all of
@@ -294,7 +297,6 @@ arguments there are.
 | `b.callable`                                     | `JsLocal<'a, Callable>`          | a function, or a proxy of one                                 |
 | `b.object`                                       | `JsLocal<'a, JSObject>`          | an object                                                     |
 | `b.jsArray`                                      | `JsLocal<'a, JSArray>`           | an array, as itself                                           |
-| `b.url`                                          | `JsLocal<'a, DOMURL>`            | a `URL`                                                       |
 | `b.any`                                          | `JsLocal<'a>`                    | anything                                                      |
 | `b.any.variadic`                                 | `&'a [JsLocal<'a>]`              | this argument and every one after it; only the last argument  |
 | `b.rest(b.string.local)`                         | `&'a [JsLocal<'a, JSString>]`    | the same, each a string                                       |
@@ -396,6 +398,9 @@ array, and as the value of a setter, it is held by value. A body that keeps it t
 `.loose` or `.allowStringObject`. The string belongs to the JS thread: see "Cross-thread string hazards" in
 `src/CLAUDE.md` before you send one anywhere.
 
+`.wtf` in the place of `.owned` is a `bun_core::WTFString`, which is one pointer: for a body that keeps many strings. It
+is only for an argument.
+
 `b.string.allowStringObject` also takes a `String` object, as `.utf8` does. `b.string.usv` is WebIDL's `USVString`:
 `.loose`, and each unpaired surrogate becomes U+FFFD. `b.string.wellFormed` replaces them too, and takes only a string.
 
@@ -495,7 +500,8 @@ Values that make no identifier, or the same one, are written as a record, whose 
 `b.enumeration({ Rgb: "rgb", RgbArray: "[rgb]" })`.
 
 With `{ toJS: true }` as the second argument, Rust gets the string of a value itself: `value.to_js_string(heap)` is a
-`JsLocal<'a, JSAtomString>`.
+`JsLocal<'a, JSAtomString>`. With `{ spellings: true }` it gets `SPELLINGS`, an array of each value with its spellings,
+for a table that is computed at compile time. All values have as many spellings.
 
 ### Unions and kinds
 
@@ -714,38 +720,40 @@ runs on the GC's threads, except [`estimated_size`](#memory).
 If a timer, another thread or a C library can still point at the struct after its JS object
 is collected, make the class [`refCounted`](#refcounted).
 
-| Key               | What it declares                                                                               |
-| ----------------- | ---------------------------------------------------------------------------------------------- |
-| `rustPath`        | the struct                                                                                     |
-| `extends`         | the class [inherits from another](#extends)                                                    |
-| `structSize`      | with `final: false`: the room for the struct, so that a subclass [can have its own](#extends)  |
-| `refCounted`      | the struct is a separate allocation that [can outlive the object](#refcounted)                 |
-| `finalize`        | with `refCounted`: call `fn finalize(&self)` when the object is collected                      |
-| `thisValue`       | the `JsCell<JsRef>` field of the struct that refers back to the object                         |
-| `final`           | `false` lets a class with `extends`, or hand-written C++, subclass `JSName`                    |
-| `overridesToJS`   | with `refCounted`: `impl JsClass` is not generated; write it by hand with `js_Name::to_js`     |
-| `forBind`         | the receiver of every member is [a function bound to an instance](#forbind)                    |
-| `protoCaller`     | the method that [calls every native function of `proto`](#protocaller)                         |
-| `rustTraits`      | traits to bring into scope, for members that are trait methods                                 |
-| `rustTarget`      | the `Deref` target of the struct, whose methods implement the members                          |
-| `prototypeBase`   | `"Error"`: the prototype inherits from `Error.prototype`, and its `name` is the class's        |
-| `nodeInvalidThis` | functions and getters throw what Node.js does when `this` is not an instance                   |
-| `webIDL`          | the class is [what WebCore's bindings make of an interface](#webidl)                           |
-| `configurable`    | `true` makes the native properties configurable                                                |
-| `enumerable`      | `false` makes the native properties non-enumerable                                             |
-| `writable`        | `false` makes the native functions read-only. It is not the `writable` of a cached getter      |
-| `memoryCost`      | [`fn memory_cost(&self) -> usize`](#memory), for a heap snapshot                               |
-| `estimatedSize`   | [`fn estimated_size(&self) -> usize`](#memory), for the GC                                     |
-| `construct`       | `new Name(..)`. Without it JavaScript cannot make one; Rust can, with `payload.into_js(heap)`. |
-| `call`            | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, with no receiver.       |
-| `callInstance`    | `instance(..)`. It is `fn call_instance(&self, ..)`, and `typeof instance` is `"function"`.    |
-| `internalFields`  | JS values the object holds                                                                     |
-| `proto`           | properties of the prototype                                                                    |
-| `static`          | properties of the constructor: native functions, constants and accessors without `cache`       |
-| `own`             | accessors that are properties of each instance, like WebIDL's `[LegacyUnforgeable]`            |
-| `ownClocks`       | [functions that read a clock](#ownclocks), which are properties of each instance               |
-| `calledFromCpp`   | [member functions of `JSName`](#calls-between-c-and-rust) that are defined in Rust             |
-| `calledFromRust`  | [member functions of `JSName`](#calls-between-c-and-rust) that hand-written C++ defines        |
+| Key               | What it declares                                                                                                               |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `rustPath`        | the struct                                                                                                                     |
+| `extends`         | the class [inherits from another](#extends)                                                                                    |
+| `structSize`      | with `final: false`: the room for the struct, so that a subclass [can have its own](#extends)                                  |
+| `refCounted`      | the struct is a separate allocation that [can outlive the object](#refcounted)                                                 |
+| `finalize`        | with `refCounted`: call `fn finalize(&self)` when the object is collected                                                      |
+| `thisValue`       | the `JsCell<JsRef>` field of the struct that refers back to the object                                                         |
+| `final`           | `false` lets a class with `extends`, or hand-written C++, subclass `JSName`                                                    |
+| `overridesToJS`   | with `refCounted`: `impl JsClass` is not generated; write it by hand with `js_Name::to_js`                                     |
+| `forBind`         | the receiver of every member is [a function bound to an instance](#forbind)                                                    |
+| `protoCaller`     | the method that [calls every native function of `proto`](#protocaller)                                                         |
+| `rustTraits`      | traits to bring into scope, for members that are trait methods                                                                 |
+| `rustTarget`      | the `Deref` target of the struct, whose methods implement the members                                                          |
+| `prototypeBase`   | `"Error"`: the prototype inherits from `Error.prototype`, and its `name` is the class's; `"Iterator"`: see [`webIDL`](#webidl) |
+| `className`       | what `Symbol.toStringTag` and the messages of errors call the class, if not what it is exported as                             |
+| `jsType`          | the [`JSC::JSType` of the instances](#jstype)                                                                                  |
+| `nodeInvalidThis` | functions and getters throw what Node.js does when `this` is not an instance                                                   |
+| `webIDL`          | the class is [what WebCore's bindings make of an interface](#webidl)                                                           |
+| `configurable`    | `true` makes the native properties configurable                                                                                |
+| `enumerable`      | `false` makes the native properties non-enumerable                                                                             |
+| `writable`        | `false` makes the native functions read-only. It is not the `writable` of a cached getter                                      |
+| `memoryCost`      | [`fn memory_cost(&self) -> usize`](#memory), for a heap snapshot                                                               |
+| `estimatedSize`   | [`fn estimated_size(&self) -> usize`](#memory), for the GC                                                                     |
+| `construct`       | `new Name(..)`. Without it JavaScript cannot make one; Rust can, with `payload.into_js(heap)`.                                 |
+| `call`            | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, with no receiver.                                       |
+| `callInstance`    | `instance(..)`. It is `fn call_instance(&self, ..)`, and `typeof instance` is `"function"`.                                    |
+| `internalFields`  | JS values the object holds                                                                                                     |
+| `proto`           | properties of the prototype                                                                                                    |
+| `static`          | properties of the constructor: native functions, constants and accessors without `cache`                                       |
+| `own`             | accessors that are properties of each instance, like WebIDL's `[LegacyUnforgeable]`                                            |
+| `ownClocks`       | [functions that read a clock](#ownclocks), which are properties of each instance                                               |
+| `calledFromCpp`   | [member functions of `JSName`](#calls-between-c-and-rust) that are defined in Rust                                             |
+| `calledFromRust`  | [member functions of `JSName`](#calls-between-c-and-rust) that hand-written C++ defines                                        |
 
 `--trim` removes a class with the feature that it belongs to. With `outlivesFeature: true` it removes the constructor, and the
 methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances.
@@ -787,6 +795,7 @@ A property of `proto` is one of these.
 | `{ builtin: true, length }`                   | the export of that name in `src/js/builtins/<class name>.ts`, without the `@@` of a symbol |
 | `{ constant: 3 }`                             | a read-only integer, like a WebIDL `const`                                                 |
 | `[{ rustName, args, .. }, ..]`                | a native function with [overloads](#overloads)                                             |
+| `{ sameAs: "entries" }`                       | the function object that another property holds; it comes after the other properties       |
 
 The properties are in the order of the schema, which `for-in` and `Object.keys` show. The Rust function is named after the
 property:
@@ -799,10 +808,14 @@ property:
 - `setter: true` gives the setter the getter's `capability`, and `setter: { capability: "js" }` one of its own.
 
 An accessor of `static` ignores its receiver, so a subclass inherits it. `configurable` and `enumerable` on a getter or a
-constant override the class's, and so does `enumerable` on a function or an `internalField`. With `looksLikeData: true`,
-a getter of `static` is a data property to JavaScript, whose value is what the getter returns at each read.
+constant override the class's, and so do `enumerable` on an `internalField` and all three attributes on a function. With
+`looksLikeData: true`, a getter of `static` is a data property to JavaScript, whose value is what the getter returns at
+each read. With `ignoresAssignment: true`, assigning to a getter without a setter does nothing in strict mode either.
 With `alsoOnPrototype: true`, in a class with `nodeInvalidThis`, the prototype has a getter of `own` too, and it returns
 `false` for what is no instance.
+
+`{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the
+crate of the class.
 
 An `internalField` that is empty reads as `undefined`, as `null` with `ifEmpty: null`, and as `""` if its type is a string.
 
@@ -817,8 +830,15 @@ A native function throws `ERR_INVALID_THIS` when `this` is not an instance. With
 class, and `"illegalInvocation"` throws `TypeError: Illegal invocation`. With `"accept"` nothing is checked, and Rust
 gets `this: JsLocal<'a>` in the place of the receiver.
 
-A getter throws JavaScriptCore's `TypeError`, which has no `code`. With `nodeInvalidThis: true` on the class, every
-function and getter throws as `"throwAsNode"` does. With `nodeInvalidThis: "illegalInvocation"` they throw that error.
+An accessor throws the engine's `TypeError`, which has no `code`. With `invalidThis: "throwAsFunction"` it throws what a
+function of the class does, and with `"undefined"` a getter without a setter returns `undefined`. With
+`nodeInvalidThis: true` on the class, every function and getter throws as `"throwAsNode"` does. With
+`nodeInvalidThis: "illegalInvocation"` they throw that error.
+
+`privateMember: "#context"` is for a [`webIDL`](#webidl) class that Node writes with private names. An accessor throws
+`Cannot read private member #context from an object whose class did not declare it`, and a function throws
+`Receiver must be an instance of class URL`. On a getter, `privateMember` names another member, and `"method"` has it
+throw what a function does.
 
 Before any of that, the Rust function that `standInForThis` names is asked for an instance to use instead:
 `fn(&JsHeap<'a>, JsLocal<'a>) -> Option<JsWrapper<'a, Self>>`. It is how `addEventListener` works on the global object.
@@ -871,9 +891,14 @@ One class inherits from another as one WebIDL interface does:
 `js_RecordableHistogram::create(heap, payload)` makes an instance, and `create_wrapper(global, payload)` does for code
 that has no capability. `payload.into_js(heap)` makes an instance of the base.
 
-The base has `final: false` and is not `refCounted`. The subclass declares `proto`, `construct: "illegal"`, `final`,
+The base has `final: false`. The subclass declares `proto`, `construct: "illegal"`, `final`,
 `rustTraits` and the three attributes, which it does not inherit. The rest is the base's: how it is created and
 collected, its internal fields, which no member of the subclass names, and the memory it reports.
+
+The subclass of a `refCounted` base, which extends nothing itself, can add `internalFields`, as `BunRequest` does to
+`Request`. It is final then. `create` takes a `RefPtr` to the struct, an instance is a
+`JsWrapper<'a, js_BunRequest::Instance>`, `js_BunRequest::downcast(value, heap)` tests for one and
+`js_BunRequest::guard(wrapper)` gives the struct.
 
 A subclass with a `rustPath` has a struct and `internalFields` of its own, which follow those of the base in the object:
 
@@ -908,11 +933,15 @@ that binding had:
 - A function throws `Value of "this" must be of type Name` when `this` is not an instance.
 - `new.target.prototype` is read after the arguments are converted. A constructor that converts some itself has
   `passStructure: "onDemand"`, and calls `new_target.structure(cx)?` when it is done.
-- A dictionary that is a result is made in the realm of `this`. A body gets that realm with `this_value.realm(heap)`.
+- A dictionary that is a result is made in the realm of `this`, unless it has `nullPrototype`. A body gets that realm with `this_value.realm(heap)`.
 - `construct` can be a list of overloads, shortest first, each with the `rustName` of its function. The number of
   arguments chooses first: a signature is a candidate if it takes that many, and arguments past the longest signature
   aren't counted, so `new A(x)` and `new A(x, undefined)` can differ. Among the rest, the kind of the last argument
   chooses, as in [Overloads](#overloads), except that a `webIDL` dictionary doesn't take a primitive.
+- The iterator of an `iterable<K, V>` is a class with `prototypeBase: "Iterator"`, a `className` like `"Headers Iterator"`
+  and no `construct`. Its functions throw `Value of "this" must be of type HeadersIterator`.
+- If `"@@iterator"` is `sameAs` a function, `js_Name::has_original_iterator(wrapper)` tells without running JavaScript
+  whether `wrapper[Symbol.iterator]` still is that function.
 
 The types of the arguments are up to the schema: `b.string.usv`, `.loose`, `.wrap` and a dictionary's own `webIDL` are
 WebIDL's conversions, and `.nullable.default({})` is what it makes of a dictionary that is `undefined` or `null`.
@@ -921,13 +950,24 @@ neither does. These keys only go with it:
 
 | Key                  | What it declares                                                                                   |
 | -------------------- | -------------------------------------------------------------------------------------------------- |
-| `jsType`             | the `JSC::JSType` of the instances of the class and its subclasses, which no other object has      |
 | `errorData`          | the instances of the class and its subclasses are errors to the engine, as for `Error.isError()`   |
 | `errorCodeIfCalled`  | the `code` of the error that calling the constructor throws, in place of `ERR_ILLEGAL_CONSTRUCTOR` |
 | `immutablePrototype` | the prototype of the prototype cannot be changed                                                   |
 
 With `errorData` the cell is a `Bun::Bindgen::JSErrorWrapper`, which is a `JSC::ErrorInstance`. A new one is not finished:
 the class sets its fields and then, before anything allocates, has C++ call `captureStack`. `DOMException` does.
+
+### `jsType`
+
+The type byte in the header of the instances of a class and of its subclasses. It defaults to `JSC::ObjectType` with
+`webIDL` and to `WebCore::JSDOMWrapperType` without.
+
+| `jsType`                    | What it does                                                                       |
+| --------------------------- | ---------------------------------------------------------------------------------- |
+| `JSC::ObjectType`           | `console.log`, `Bun.deepEquals` and `expect` treat an instance as any other object |
+| `WebCore::JSDOMWrapperType` | they ask which class it is of                                                      |
+| `WebCore::JSAsJSONType`     | `console.log` prints what `toJSON` returns                                         |
+| `WebCore::JSEventType`      | `Event` and its subclasses, and nothing else                                       |
 
 ### The receiver
 

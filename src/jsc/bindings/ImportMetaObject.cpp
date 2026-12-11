@@ -12,7 +12,6 @@
 // #include "JSBlob.h"
 #include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
-#include "JSDOMConstructor.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertInterface.h"
 #include "JSDOMConvertStrings.h"
@@ -41,7 +40,7 @@
 #include "JSBufferEncodingType.h"
 #include <JavaScriptCore/JSBase.h>
 
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/LazyProperty.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
@@ -93,8 +92,13 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, co
 
 ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JSValue specifierOrURL)
 {
-    if (WebCore::DOMURL* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(specifierOrURL))) {
-        return create(globalObject, url->href().string());
+    if (auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(specifierOrURL)) {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        JSValue href = url->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        WTF::String string = href.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        RELEASE_AND_RETURN(scope, create(globalObject, string));
     }
 
     WTF::String specifier = specifierOrURL.toWTFString(globalObject);
@@ -535,8 +539,9 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
 
         if (fromValue.isString()) {
             from = fromValue;
-        } else if (auto* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(fromValue))) {
-            from = jsString(vm, url->href().string());
+        } else if (auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(fromValue)) {
+            from = url->href(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
         }
     }
 

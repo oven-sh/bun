@@ -16,14 +16,14 @@
 
 namespace Bun::Bindgen {
 
-// A cell whose type is JSDOMWrapperType is a JSDestructibleObject, so its ClassInfo is in the cell: no Structure load.
-template<typename To>
+// For a `type` that only a JSDestructibleObject has, whose ClassInfo is in the cell: no Structure load.
+template<typename To, uint8_t type>
 struct InheritsTraits {
     static constexpr std::optional<JSC::JSTypeRange> typeRange { std::nullopt };
     template<typename From>
     static inline bool inherits(From* from)
     {
-        if (from->type() != static_cast<JSC::JSType>(WebCore::JSDOMWrapperType)) {
+        if (from->type() != static_cast<JSC::JSType>(type)) {
             ASSERT(!from->JSCell::inheritsSlow(To::info()));
             return false;
         }
@@ -88,6 +88,9 @@ inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classI
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
 // And what it holds, which it does not report itself.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSCellButterfly* field, WTF::ASCIILiteral name);
+
+// Whether object[Symbol.iterator] is that function. False if it takes JavaScript to find out.
+bool isIteratedBy(JSC::JSObject*, JSC::NativeFunction);
 
 // What the JIT takes for SpecDoubleReal: a double even if it is an integer, and not NaN.
 inline JSC::EncodedJSValue encodeRealNumber(double number)

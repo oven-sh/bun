@@ -31,26 +31,7 @@ namespace WebCore {
 template<typename JSClass>
 class IDLAttribute {
 public:
-    using Setter = bool(JSC::JSGlobalObject&, JSClass&, JSC::JSValue);
     using Getter = JSC::JSValue(JSC::JSGlobalObject&, JSClass&);
-
-    template<Setter setter, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
-    static bool set(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName)
-    {
-        auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
-
-        auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
-        if (!thisObject) [[unlikely]] {
-            if constexpr (HasReceiverError<JSClass>)
-                return JSClass::throwReceiverError(&lexicalGlobalObject, throwScope, ReceiverUse::Set, attributeName.publicName());
-            else if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
-                return JSC::throwVMDOMAttributeSetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
-            else
-                return false;
-        }
-
-        RELEASE_AND_RETURN(throwScope, (setter(lexicalGlobalObject, *thisObject, JSC::JSValue::decode(encodedValue))));
-    }
 
     template<Getter getter, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
     static JSC::EncodedJSValue get(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName attributeName)
@@ -64,9 +45,7 @@ public:
         } else {
             auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
             if (!thisObject) [[unlikely]] {
-                if constexpr (HasReceiverError<JSClass>)
-                    return JSClass::throwReceiverError(&lexicalGlobalObject, throwScope, ReceiverUse::Get, attributeName.publicName());
-                else if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
+                if constexpr (shouldThrow == CastedThisErrorBehavior::Throw)
                     return JSC::throwVMDOMAttributeGetterTypeError(&lexicalGlobalObject, throwScope, JSClass::info(), attributeName);
                 else if constexpr (shouldThrow == CastedThisErrorBehavior::RejectPromise)
                     RELEASE_AND_RETURN(throwScope, rejectPromiseWithGetterTypeError(lexicalGlobalObject, JSClass::info(), attributeName));

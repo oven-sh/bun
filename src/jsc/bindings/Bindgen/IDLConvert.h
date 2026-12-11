@@ -345,6 +345,14 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawString> : Bun::DefaultT
 template<> struct WebCore::Converter<Bun::Bindgen::IDLRawLooseString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawLooseString> {
     static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
     {
+        if (value.isString() && !JSC::asString(value)->isRope()) [[likely]]
+            return JSC::asString(value);
+        return convertSlow(globalObject, value);
+    }
+
+private:
+    static NEVER_INLINE JSC::JSString* convertSlow(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&globalObject));
         JSC::JSString* string = value.toString(&globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -357,6 +365,18 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawLooseString> : WebCore:
 template<> struct WebCore::Converter<Bun::Bindgen::IDLRawUSVString> : WebCore::DefaultConverter<Bun::Bindgen::IDLRawUSVString> {
     static JSC::JSString* convert(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
     {
+        if (value.isString() && !JSC::asString(value)->isRope() && JSC::asString(value)->getValueImpl()->is8Bit()) [[likely]]
+            return JSC::asString(value);
+        return convertSlow(globalObject, value);
+    }
+
+private:
+    static NEVER_INLINE JSC::JSString* convertSlow(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
+    {
+        if (value.isString()) [[likely]] {
+            if (auto* impl = JSC::asString(value)->tryGetValueImpl(); impl && !hasUnpairedSurrogate(*impl)) [[likely]]
+                return JSC::asString(value);
+        }
         auto& vm = JSC::getVM(&globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
         WTF::String string = WebCore::valueToUSVString(globalObject, value);
@@ -501,6 +521,9 @@ struct WebCore::Converter<Bun::Bindgen::IDLRawInterface<JSClass>> : Bun::Default
         ctx.throwTypeMustBe(globalObject, scope, WTF::makeString("an instance of "_s, JSClass::info()->className));
     }
 };
+
+template<typename JSClass>
+struct Bun::IDLHumanReadableName<Bun::Bindgen::IDLRawInstance<JSClass>> : Bun::IDLHumanReadableName<Bun::Bindgen::IDLRawInterface<JSClass>> {};
 
 template<typename JSClass>
 struct WebCore::Converter<Bun::Bindgen::IDLRawInstance<JSClass>> : Bun::DefaultTryConverter<Bun::Bindgen::IDLRawInstance<JSClass>> {

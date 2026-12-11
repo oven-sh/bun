@@ -76,6 +76,7 @@ async function pumpToNode(iterable, writable, finish, { end }) {
   let onresolve: (() => void) | null = null;
 
   const resume = err => {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(resume, err)) return;
     if (err) {
       error = err;
     }

@@ -156,7 +156,7 @@ const cases: Record<string, () => unknown> = {
 
   async "FormData that changes while it is encoded"() {
     const form = new FormData();
-    const parsed: Promise<FormData>[] = [];
+    const parsed: ReturnType<Response["formData"]>[] = [];
     whileChanging(
       step => {
         const name = "k" + (step % 5);

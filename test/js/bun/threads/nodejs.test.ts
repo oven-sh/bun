@@ -58,6 +58,26 @@ function testCases(command: () => string[]) {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.skipIf(isWindows).each(["pipe", "generator", "legacy", "duplex"])(
+    "what waits for stdout to drain goes on in its own thread: %s",
+    async kind => {
+      await using proc = Bun.spawn({
+        cmd: [...command(), "pipes into a full stdout", kind],
+        env: bunEnv,
+        stderr: "pipe",
+        lazy: true,
+      });
+      const stderr = proc.stderr.getReader();
+      expect(Buffer.from((await stderr.read()).value!).toString()).toBe("queued");
+      const [stdout, rest, exitCode] = await Promise.all([proc.stdout.bytes(), stderr.read(), proc.exited]);
+      expect({ length: stdout.length, stderr: Buffer.from(rest.value ?? []).toString(), exitCode }).toEqual({
+        length: 8_000_000,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
   test.concurrent.each(["stdout", "stderr"] as const)("no write to %s is lost or torn", async name => {
     const result = await run([...command(), `writes to ${name}`]);
     expect(result[name === "stdout" ? "stderr" : "stdout"]).toBe("");

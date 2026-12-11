@@ -75,6 +75,7 @@ Stream.prototype.pipe = function (this: $Node.LegacyReadable, dest: $Node.AnyStr
   source.on("data", ondata);
 
   function ondrain() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(ondrain)) return;
     if (source.readable && source.resume) {
       source.resume();
     }

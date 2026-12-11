@@ -197,7 +197,7 @@ function isInsideNodeModules(frameLimit: number): boolean {
   let prevLimit: unknown, prevPrepare: unknown;
   let frames: { getFileName(): string | null }[] | undefined;
   if (USES_THREADS) {
-    frames = require("internal/threads").captureCallSites(frameLimit, isInsideNodeModules);
+    frames = require("internal/threads").captureCallSites(frameLimit ?? 10, isInsideNodeModules);
   } else {
     try {
       prevLimit = Error.stackTraceLimit;

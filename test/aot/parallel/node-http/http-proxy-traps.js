@@ -1,4 +1,5 @@
 // Logs every Proxy trap that node:http triggers on a request, its socket, and the server during live requests.
+// Under: --aot-testing=Threads: the locks and the checks of the thread read nothing more
 const http = require("node:http");
 const net = require("node:net");
 require("node:stream");

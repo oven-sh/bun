@@ -38,23 +38,18 @@ namespace WebCore {
 
 DEFINE_ALLOCATOR_WITH_HEAP_IDENTIFIER(DOMFormData);
 
-DOMFormData::DOMFormData(ScriptExecutionContext* context)
-    : ContextDestructionObserver(context)
+Ref<DOMFormData> DOMFormData::create()
 {
+    return adoptRef(*new DOMFormData);
 }
 
-Ref<DOMFormData> DOMFormData::create(ScriptExecutionContext* context)
-{
-    return adoptRef(*new DOMFormData(context));
-}
-
-ExceptionOr<Ref<DOMFormData>> DOMFormData::create(ScriptExecutionContext* context, StringView urlEncodedString)
+ExceptionOr<Ref<DOMFormData>> DOMFormData::create(StringView urlEncodedString)
 {
     auto form = URLSearchParams::parseURLEncodedForm(urlEncodedString);
     if (form.hasException())
         return form.releaseException();
 
-    auto newFormData = adoptRef(*new DOMFormData(context));
+    auto newFormData = create();
     for (auto& entry : form.returnValue()) {
         auto result = newFormData->append(entry.key, entry.value);
         if (result.hasException()) [[unlikely]]

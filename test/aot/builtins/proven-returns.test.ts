@@ -62,6 +62,8 @@ function typeScriptOfPart(
   receiverType: string | undefined,
   parameters: readonly DumpedParameter[],
 ): string | undefined {
+  // It may be frozen.
+  if (part.part === "Instance" && part.class === "Array") return "readonly unknown[]";
   if (part.part === "Instance") return instanceTypeOf(classesByToken.get(part.class)) ?? "object";
   if (part.part !== "Operand") return undefined;
   if (part.operand === "this") return receiverType;

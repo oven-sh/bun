@@ -492,7 +492,7 @@ export interface PartialConfig {
   webkit?: WebKitMode;
   /**
    * `name=path[,name=path...]` — build these deps from a local checkout
-   * (e.g. `mimalloc=~/code/mimalloc`). `~` expands to $HOME; relative paths
+   * (e.g. `tinycc=~/code/tinycc`). `~` expands to $HOME; relative paths
    * resolve against the repo root. See `Config.localDeps`.
    */
   localDeps?: string;
@@ -1754,7 +1754,7 @@ function parseLocalDeps(spec: string | undefined, cwd: string): Record<string, s
     const eq = entry.indexOf("=");
     if (eq <= 0 || eq === entry.length - 1) {
       throw new BuildError(`--local-deps: expected name=path, got '${entry}'`, {
-        hint: "Example: --local-deps=mimalloc=~/code/mimalloc",
+        hint: "Example: --local-deps=tinycc=~/code/tinycc",
       });
     }
     out[entry.slice(0, eq)] = expandLocalPath(entry.slice(eq + 1), cwd);

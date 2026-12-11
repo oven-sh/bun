@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "StructureProperties.h"
 
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #include <JavaScriptCore/ArgList.h>
@@ -40,7 +41,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
     JSC::Structure* structure = object->structure();
-    if (structure->hasNonReifiedStaticProperties() || !structure->canPerformFastPropertyEnumeration())
+    if (!listsOwnProperties(structure))
         return false;
     structure->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) -> bool {
         if (entry.attributes() & JSC::PropertyAttribute::DontEnum || JSC::PropertyName(entry.key()).isPrivateName())

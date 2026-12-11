@@ -12,5 +12,5 @@ workspace = true
 [dependencies]
 libc.workspace = true
 bun_dispatch.workspace = true
-bun_mimalloc_sys.workspace = true
+bun_malloc.workspace = true
 bun_wyhash.workspace = true

@@ -587,7 +587,7 @@ fn text(value: impl core::fmt::Display) -> Box<[u8]> {
 }
 
 fn sort_dedup_rows(rows: &mut Vec<Row>) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup_by(|a, b| a.name == b.name && a.from == b.from && a.to == b.to);
 }
 
@@ -722,7 +722,7 @@ pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
             )
         })
         .collect();
-    index_sort::sort_vec_unstable_by(&mut kept, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut kept, |a, b| a.cmp(b));
     let log = manager.log;
     for (name, resolution) in kept {
         log.add_warning_fmt(
@@ -1317,7 +1317,7 @@ fn plan_edges(
             moved.push(inst.pkg_id);
         }
     }
-    index_sort::sort_vec_unstable_by(&mut unchecked, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut unchecked, |a, b| a.cmp(b));
     warn_unchecked(manager, msgs_before, &unchecked);
     print_log(manager)?;
 

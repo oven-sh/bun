@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-program-has-threads-if-it-uses-them.test.ts": {
+    "default": 9000,
+    "asan": 36000
+  },
+  "aot/what-threads-share.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000

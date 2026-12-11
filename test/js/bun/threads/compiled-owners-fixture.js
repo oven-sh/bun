@@ -171,6 +171,117 @@ const cases = {
       (map, steps) => same(map.size, Math.min(steps, 8) + 20),
     );
   },
+  piecesOfTextAreKeys() {
+    const names = [
+      "",
+      "a",
+      "abc",
+      "seven_7",
+      "größer_als_sechzehn",
+      Buffer.alloc(40, "long").toString(),
+      Buffer.alloc(60, "longer").toString(),
+    ];
+    const texts = [" ", "日"].map(first => first + names.join("") + "counter0counter1");
+    const cut = [(text, start, end) => text.slice(start, end), (text, start, end) => text.substring(start, end)];
+    let provenTable = new Map();
+    const visit = who =>
+      times(10, (table, i) => {
+        const text = `${texts[i & 1]}`;
+        let start = 1;
+        for (const { length } of names) {
+          const end = (start + length) | 0;
+          same(provenTable.get(text.slice(start, end)), length);
+          same(provenTable.get(text.slice(start, end + 4)), undefined);
+          same(table.get(cut[who](text, start, end)), length);
+          same(table.has(cut[who](text, start, end)), true);
+          same(table.has(cut[who](text, start, end + 4)), false);
+          start = end;
+        }
+        const counter = () => cut[who](text, start + 8 * who, start + 8 * who + 8);
+        table.set(counter(), (table.get(counter()) ?? 0) + 1);
+      });
+    intrude(
+      600,
+      () => {
+        provenTable = new Map();
+        for (const name of names) provenTable.set(name, name.length);
+        return provenTable;
+      },
+      (table, i) => {
+        table.set("key" + i, i);
+        table.delete("key" + (i - 3));
+      },
+      [visit(0), visit(1)],
+      table => same(`${table.get("counter0")} ${table.get("counter1")}`, "10 10"),
+    );
+  },
+  methodsOfAnyReceiver() {
+    const opaque = value => Reflect.get({ value }, JSON.parse('"value"'));
+    const key = {};
+    const own = () => "own";
+    const get = (receiver, argument) => receiver.get(argument());
+    const has = (receiver, argument) => [receiver.has(argument())][0];
+    const slice = (receiver, argument) => String(receiver.slice(argument()));
+    const push = (receiver, argument) => receiver.push(argument());
+    together(() => {
+      for (let i = 0; i < 100; i++) {
+        for (const [call, name, made, argument, expected] of [
+          [get, "get", new Map([[key, 1]]), key, 1],
+          [get, "get", new WeakMap([[key, 2]]), key, 2],
+          [get, "get", { get: () => 3 }, key, 3],
+          [has, "has", new Map([[key, 1]]), key, true],
+          [has, "has", new Set([key]), key, true],
+          [has, "has", new WeakSet(), key, false],
+          [slice, "slice", [1, 2, i], 1, "2," + i],
+          [push, "push", [i], key, 2],
+        ]) {
+          // The method is the one that was there before the argument was evaluated.
+          const receiver = opaque(made);
+          const replacesMethod = () => ((receiver[name] = own), argument);
+          same(call(receiver, replacesMethod), expected);
+          same(call(receiver, replacesMethod), "own");
+        }
+        const list = opaque([i]);
+        same(
+          push(list, () => 1),
+          2,
+        );
+        same(list.push(2.5, key), 4);
+        same(list.pop(), key);
+        same(
+          slice(list, () => 1),
+          "1,2.5",
+        );
+        same(
+          slice(opaque("text" + i), () => 4),
+          String(i),
+        );
+      }
+    });
+  },
+  storesByNameStopAtFreezing() {
+    const opaque = value => Reflect.get({ value }, JSON.parse('"value"'));
+    const makers = [
+      () => ({ stamp: opaque(0) }),
+      () => ({ a: 1, stamp: opaque(0) }),
+      () => ({ b: 1, c: 1, stamp: opaque(0) }),
+      () => ({ d: 1, e: 1, f: 1, stamp: 0 }),
+      () => ({ g: 1, h: 1, i: 1, j: 1, stamp: opaque(0) }),
+    ];
+    let made = 0;
+    let stampWhenFrozen;
+    intrude(
+      3000,
+      () => opaque(makers[made++ % makers.length]()),
+      (object, i) => {
+        try {
+          for (let k = 0; k < 16; k++) object.stamp = 16 * i + k;
+        } catch {}
+      },
+      [object => (stampWhenFrozen = Object.freeze(object).stamp)],
+      object => same(object.stamp, stampWhenFrozen),
+    );
+  },
   tableThatAllReadIsWritten() {
     for (let round = 0; round < 10 * scale; round++) {
       const map = new Map(Array.from({ length: 6 }, (_, i) => ["key" + i, { i }]));

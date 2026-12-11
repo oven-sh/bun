@@ -35,6 +35,7 @@ describe.each([
     "cachedReadSeesNewProperty",
     "dictionaryIsUpdatedWhileItGrows",
     "restrictedObjectsGetNoFields",
+    "methodsOfRestrictedReceivers",
     "atomicsOnIntegers",
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",

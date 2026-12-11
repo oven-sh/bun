@@ -299,6 +299,27 @@ const cases = {
     }).join();
   },
 
+  methodsOfRestrictedReceivers() {
+    for (const [make, call] of [
+      [() => new Map(), o => o.get(1)],
+      [() => new Set(), o => o.has(1)],
+      [() => [1], o => o.push(1)],
+      [() => [1], o => o.pop()],
+    ]) {
+      const restricted = hidden(Thread.restrict(make()));
+      new Thread(() => {
+        for (let i = 0; i < 10; i++) call(hidden(make()));
+        let name;
+        try {
+          call(restricted);
+        } catch (error) {
+          name = error.name;
+        }
+        same(name, "ConcurrentAccessError");
+      }).join();
+    }
+  },
+
   atomicsOnIntegers() {
     const start = 2 ** 31 - 30;
     const count = o => {

@@ -22,12 +22,11 @@ const d = (declaration: string) => `import { v } from "./a";\nexport function d$
 
 // What TypeScript reports for each.
 const programs: Record<string, [files: Record<string, string>, expected: string[]]> = {
+  // No error in TypeScript 7.1. 7.0.2 reports TS7022 for `v` and TS2502 for `a`: the type of `a` resolves the decorator
+  // again inside itself, where 7.0.2 compares `T` with its constraint. 7.1 doesn't.
   "the constraint of a type parameter": [
     { "a.ts": decorated, "c.ts": d("<T extends new (a: (typeof v)[]) => {}>(c: T): void {}") },
-    [
-      `a.ts(2,14): ${implicit("v")}`,
-      "c.ts(2,34): error TS2502: 'a' is referenced directly or indirectly in its own type annotation.",
-    ],
+    [],
   ],
   "the type of a parameter": [
     { "a.ts": decorated, "c.ts": d("(c: new (a: typeof v) => {}): void {}") },

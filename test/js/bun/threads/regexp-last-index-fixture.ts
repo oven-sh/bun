@@ -221,14 +221,66 @@ const cases: Record<string, () => unknown> = {
   "a literal that is given to a method of a string or of an object"() {
     startOtherThread();
     const method = (regExp: RegExp) => [{ index: scan(regExp).join("/") }];
-    const receivers: any[] = [text, { matchAll: method, replaceAll: method }];
+    const receivers: any[] = JSON.parse(JSON.stringify([text, {}]));
+    for (const name of ["match", "replace"]) receivers[1][name + "All"] = method;
     return repeat(() =>
       receivers.flatMap(receiver => {
-        const found = [receiver.replaceAll(/\w+ ?/g, String(receivers.length))[0].index];
+        const found = [receiver.replaceAll(/\w+ ?/g, "-")[0].index];
         for (const match of receiver.matchAll(/\w+ ?/g)) found.push(match.index);
         return found;
       }),
     );
+  },
+
+  "the last store to a contended RegExp"() {
+    startOtherThread();
+    const seen = (regExp: RegExp) => (Atomics.load(mailbox, "isOpen"), Number(regExp.lastIndex));
+    const endings: ((regExp: RegExp) => unknown)[] = [
+      regExp => (regExp.lastIndex = 2),
+      regExp => meanwhile(() => (regExp.lastIndex = 4)),
+      regExp => ((regExp.lastIndex = 3), disturb(regExp), regExp.test(text)),
+      regExp => ((regExp.lastIndex = 3), meanwhile(() => regExp.exec(text))),
+      regExp => text.replace(regExp, ""),
+      regExp => Reflect.set(regExp, "lastIndex", { valueOf: () => 7 }),
+      regExp => (Reflect.set(regExp, "lastIndex", "7"), disturb(regExp)),
+      regExp => (Object.assign(regExp, { name: "", 0: "" }).lastIndex = 8),
+      regExp => ((regExp.lastIndex = 9), disturb(regExp), Object.freeze(regExp)),
+      regExp => (regExp.compile("a").lastIndex = 5),
+    ];
+    const regExps = endings.map(() => /\w+ ?/g);
+    const before = regExps.map((regExp, index) => {
+      for (let i = 0; i < 5; i++) ((regExp.lastIndex = 10), disturb(regExp));
+      endings[index]!(regExp);
+      return seen(regExp);
+    });
+    Bun.gc(true);
+    return [before.join(), regExps.map(seen).join()];
+  },
+
+  // Two threads take turns to count up, by a plain variable.
+  "a contended lastIndex never goes back"() {
+    const state = { count: 0, isDone: false };
+    const writers = [0, 1].map(
+      parity =>
+        new Thread(() => {
+          while (!state.isDone) {
+            const { count } = state;
+            if (count % 2 !== parity) continue;
+            word.lastIndex = count + 1;
+            state.count = count + 1;
+          }
+        }),
+    );
+    let mistakes = 0;
+    for (let i = 0, last = 0; i < 100_000 || last < 100; i++) {
+      const least = Math.max(last, state.count);
+      last = word.lastIndex;
+      if (last < least) mistakes++;
+      if (i % 25_000 === 0) Bun.gc(true);
+    }
+    state.isDone = true;
+    for (const writer of writers) writer.join();
+    return [mistakes, word.lastIndex - state.count];
   },
 
   "matches before the first thread"() {

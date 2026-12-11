@@ -272,7 +272,7 @@ template<> void JSFetchHeadersPrototype::finishCreation(VM& vm)
 
 const ClassInfo JSFetchHeaders::s_info = { "Headers"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSFetchHeaders) };
 
-void JSFetchHeaders::computeMemoryCost()
+ALWAYS_INLINE void JSFetchHeaders::computeMemoryCostImpl()
 {
     Bun::NativeLocker locker { wrapped() };
     size_t previousCost = m_memoryCost;
@@ -281,6 +281,11 @@ void JSFetchHeaders::computeMemoryCost()
     if (diff > 0) {
         globalObject()->vm().heap.reportExtraMemoryAllocated(this, static_cast<uint64_t>(diff));
     }
+}
+
+void JSFetchHeaders::computeMemoryCost()
+{
+    return JSC_CALL_MEMBER_WITH_COPY_FOR_THREADS(computeMemoryCostImpl);
 }
 
 JSObject* JSFetchHeaders::createPrototype(VM& vm, JSDOMGlobalObject& globalObject)

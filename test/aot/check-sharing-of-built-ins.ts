@@ -223,6 +223,10 @@ for (const entry of table.entries) {
   seed = Number(Bun.hash.crc32(entry.path));
   await Bun.write("a", "[1]");
   programs.push([entry.path, programOf((await callsOf(entry, plain, 1)).map(onThread))]);
+  if (entry.overloads.some((overload: any) => overload.parameters.length)) {
+    for (const operand of [spy(), callback])
+      programs.push([entry.path, programOf((await callsOf(entry, [operand], 1)).map(withOperandsOfMain))]);
+  }
   const calls = await callsOf(entry, watchful, 3);
   programs.push([entry.path, programOf([...calls.map(withOperandsOfMain), ...calls.map(besideThread)])]);
 }

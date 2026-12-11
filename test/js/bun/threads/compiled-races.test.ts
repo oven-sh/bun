@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
@@ -181,6 +181,17 @@ test.concurrent.each([
       );`,
   ],
   [
+    "what instanceof calls",
+    (i: number) => `function F${i}() { this.value = 1; }
+      function lay${i}(each) { Object.defineProperty(each, Symbol.hasInstance, { value: () => true }); }
+      race(
+        () => { let sum = 0; for (let i = 0; i < 99; i++) sum += new F${i}() instanceof F${i}; return sum / 99; },
+        // One of five, so that the compiler does not see which, and relies on a guard.
+        () => { for (const each of [F${i}, function () {}, function () {}, function () {}, function () {}]) lay${i}(each); },
+      );
+      if (!({} instanceof F${i})) wrong++;`,
+  ],
+  [
     "a method of a superclass",
     (i: number) => `class A${i} { value = 1; read() { return this.value; } }
       class B${i} extends A${i} { read() { return super.read(); } }
@@ -212,3 +223,29 @@ test.concurrent.each([
   },
   120_000,
 );
+
+// Not concurrent: the termination has to arrive within microseconds of the end of the module.
+test("a Worker with a thread is terminated as its asynchronous module ends", async () => {
+  const result = await compileAndRun(`
+    if (Bun.isMainThread) {
+      await Promise.all([0, 1, 2, 3].map(async () => {
+        for (let i = 0; i < ${isASAN || isDebug ? 20 : 150}; i++) {
+          const worker = new Worker(import.meta.url);
+          await new Promise((resolve, reject) => {
+            let didPost = false;
+            worker.onerror = reject;
+            worker.onmessage = () => { didPost = true; worker.terminate(); };
+            worker.addEventListener("close", () => didPost ? resolve() : reject(new Error("closed early")));
+          });
+        }
+      }));
+      console.log("done");
+    } else {
+      new Thread(() => {});
+      const delay = Math.random() * 0.25;
+      postMessage(1);
+      for (const end = performance.now() + delay; performance.now() < end;);
+    }
+  `);
+  expect(result).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+}, 120_000);

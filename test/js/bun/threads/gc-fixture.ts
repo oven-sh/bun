@@ -113,6 +113,25 @@ const cases: Record<string, () => unknown> = {
     errors.forEach((list, index) => list.forEach((error, i) => assert(error.stack.includes(`gone${index}_${i}`))));
   },
 
+  async "the callbacks for one thread's heap run in collections that another conducts"() {
+    // Nothing here asks for a collection.
+    async function work(index: number) {
+      let finalized = 0;
+      const registry = new FinalizationRegistry(() => finalized++);
+      const errors: Error[] = [];
+      while (finalized < 20) {
+        errors.push(new Function(`return function gone${index}() { return [new Error] }`)()()[0]);
+        registry.register(AbortSignal.any([new AbortController().signal]), 0);
+        const texts = Array.from({ length: 2000 }, (_, i) => JSON.parse(`{"text":"t${i & 63}","list":[${i}]}`).text);
+        assert(texts.every((text, i) => text === `t${i & 63}`));
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      assert(errors.every(error => error.stack!.includes(`gone${index}`)));
+      return registry;
+    }
+    await Promise.all([...[1, 2, 3].map(index => new Thread(work, index).asyncJoin()), work(0)]);
+  },
+
   "the sampling profiler sees a function that another thread has made"() {
     const spin = new Thread(() => {
       return function spinHere() {

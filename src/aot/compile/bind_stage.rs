@@ -1471,11 +1471,6 @@ impl Build<'_> {
                 (application, runtime)
             },
         );
-        if self.thread_use == ThreadUse::Found
-            && !kept_code_can_observe_threads(files.application, &application.left_out)
-        {
-            self.thread_use = ThreadUse::None;
-        }
         self.say_why_forms_under_written_types_are_refused(loaded, &application.graph);
         let page_manifests = self.bundle_pages(loaded, &application.graph);
         if application.graph.errors().is_empty() {
@@ -1998,6 +1993,12 @@ impl Build<'_> {
                     &left_out.files,
                 );
                 steps.end_with(|| format!("{project_name}: warnings"));
+                if self.thread_use == ThreadUse::Found
+                    && !kept_code_can_observe_threads(view.files(), &left_out)
+                {
+                    self.thread_use = ThreadUse::None;
+                    graph.forget_threads();
+                }
                 graph.leave_out_files(&left_out.files, &in_parallel);
                 for &(_, _, entry_point) in &starts_of_workers {
                     if left_out.files.binary_search(&entry_point).is_ok() {

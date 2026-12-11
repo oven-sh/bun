@@ -85,8 +85,6 @@ pub enum ClassSlot {
 pub enum PrivateStatePart {
     Collection,
     Token,
-    /// A list of one element. The thread that pops it stores the other two.
-    Ticket,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

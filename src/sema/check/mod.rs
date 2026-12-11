@@ -164,6 +164,10 @@ struct Provisional {
     /// - 256: a name got a type that isn't `links.resolvedType` (`note_unassigned_type`)
     event_bits: u16,
     serial: u64,
+    /// `Checker::innermost_resolution` when it was stored.
+    resolution: u64,
+    /// How often it was computed while `frames[depth]` was in progress.
+    times: u32,
 }
 
 /// Calls `$each!` with the names of the `Buffered` fields of `Program`. A table whose entries
@@ -7154,6 +7158,11 @@ impl<'p, 's> Checker<'p, 's> {
             && let Some(scope) = self.frames.get(depth)
         {
             let since = |at: u64| u16::from(at >= frame.serial);
+            let before = self
+                .provisional
+                .get(&q)
+                .filter(|it| it.serial == scope.serial);
+            let times = before.map_or(1, |it| it.times.saturating_add(1));
             self.provisional.insert(
                 q,
                 Provisional {
@@ -7174,6 +7183,8 @@ impl<'p, 's> Checker<'p, 's> {
                         | since(self.any_signature_read_at) << 6
                         | u16::from(frame.has_reported) << 7,
                     serial: scope.serial,
+                    resolution: self.innermost_resolution(),
+                    times,
                 },
             );
         }
@@ -7195,6 +7206,8 @@ impl<'p, 's> Checker<'p, 's> {
                 height: self.stack.len() as u32,
                 event_bits: 256,
                 serial: scope.serial,
+                resolution: self.innermost_resolution(),
+                times: 1,
             };
             self.provisional.insert(q, entry);
         }
@@ -7335,6 +7348,22 @@ impl<'p, 's> Checker<'p, 's> {
         above(&self.eager) > above(&self.loop_values)
     }
 
+    /// The serial number of the innermost resolution in progress, or 0 if there's none.
+    fn innermost_resolution(&self) -> u64 {
+        match self.height_of_nearest_resolution(self.stack.len()) {
+            0 => 0,
+            height => self.frames[height - 1].serial,
+        }
+    }
+
+    /// True if `entry` is for an expression that is checked again and again, the last time in the resolution that is still the
+    /// innermost one. `flowTypeCache` keeps what `getTypeOfExpression` found there. If each of the expressions leads to the
+    /// ones before it, they would otherwise be computed uses ^ depth times.
+    fn is_computed_often(&self, entry: &Provisional) -> bool {
+        const OFTEN: u32 = 64;
+        entry.times >= OFTEN && entry.resolution == self.innermost_resolution()
+    }
+
     /// Returns the result that `cache_provisionally` stored for `q`, if it's still valid.
     #[inline]
     fn provisional(&mut self, q: Query) -> Option<u64> {
@@ -7373,6 +7402,7 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.event_bits & 1 != 0
             && entry.from != 0
             && entry.from as usize <= self.resolution_start
+            && !self.is_computed_often(&entry)
             && self.early_parameters.is_empty()
             && match q {
                 Query::Expr(file, e) => {
@@ -7402,6 +7432,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self
                 .highest_frame_with_result()
                 .is_some_and(|at| at >= entry.from as usize)
+            && !self.is_computed_often(&entry)
         {
             return None;
         }

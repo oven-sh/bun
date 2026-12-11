@@ -264,7 +264,13 @@ Bun.serve({
 });
 ```
 
-A body that comes from the network or from a stream is read by the event loop of the thread that has it. The read waits while that thread is blocked, so it must wait with `asyncJoin()`. If it calls `join()` on the reader, or on a thread that waits for the reader in `join()`, the read rejects with an error that starts with `Deadlock`, and the body may have been used up. Bun doesn't detect a wait for the reader in `asyncJoin()`, `Atomics.wait()`, a `Lock` or a `Condition`. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
+A body that comes from the network or from a stream is read by the event loop of the thread that has it. The read waits while that thread is blocked, so it must wait with `asyncJoin()`. If it calls `join()` on the reader, or on a thread that waits for the reader in `join()`, the read rejects with an error that starts with `Deadlock`, and the body may have been used up. Other threads can call `text()`, `json()`, `bytes()`, `arrayBuffer()`, `blob()` and `formData()` on such a body, but can't stream, clone or send it. A download that nothing is reading is aborted when its thread ends. Any other body is shared until one thread reads `.body` or passes the object to an API such as `fetch()`.
+
+The read always goes ahead while the thread that has the body waits with `asyncJoin()`. It hangs without an error when that thread is blocked in one of these ways:
+
+- It waits for the reader in `Atomics.wait()`, a `Lock` or a `Condition`.
+- It calls `join()` on a third thread, which waits for the reader by any means other than `join()`. Change the first `join()` to `asyncJoin()`.
+- It calls `join()` on the reader while it is ending, when a new thread already runs its callbacks.
 
 Any thread can call `controller.abort()`, and all threads see `signal.aborted` at once. A listener runs on the thread that added it, and only that thread can remove it. `AbortSignal.timeout()` and `AbortSignal.any()` depend on the event loop of the thread that called them.
 
@@ -287,8 +293,6 @@ const users = new Thread(() => {
 ```
 
 On macOS, or with SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
-
-A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that is not shared are kept to the thread that created them. Share the `WebAssembly.Module` instead.
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
@@ -320,7 +324,9 @@ createServer(async (req, res) => {
 
 A histogram from `monitorEventLoopDelay()` measures the event loop of the thread that enabled it, and stops when that thread ends.
 
-`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.
+A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
+
+`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
 
 ## Limits
 

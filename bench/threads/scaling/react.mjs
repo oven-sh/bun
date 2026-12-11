@@ -1,4 +1,5 @@
-// Renders a table to HTML. React keeps the current component in module variables, so threads cannot share components with hooks.
+// Renders a table to HTML. This is only valid without hooks and context: React keeps both in module-level state, so on
+// several threads hooks throw and context values cross from one render to another. Do not copy it into a server.
 import { createElement as h } from "react";
 import { renderToString } from "react-dom/server.browser";
 import { count, measure, parallel, scale } from "./harness.mjs";

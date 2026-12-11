@@ -33,6 +33,12 @@ impl SharedSettings {
             overridden_main_lock: SharedStateLock::new(),
         }
     }
+
+    fn publish(&self, current: &mut Settings, vm: &VirtualMachine) {
+        *current = Settings::of(vm);
+        let version = self.version.fetch_add(1, Ordering::Release);
+        vm.realm_settings_version.set(version.wrapping_add(1));
+    }
 }
 
 impl Settings {
@@ -126,8 +132,6 @@ impl VirtualMachine {
             current.copy_to(self);
         }
         change();
-        *current = Settings::of(self);
-        let version = group.settings.version.fetch_add(1, Ordering::Release);
-        self.realm_settings_version.set(version.wrapping_add(1));
+        group.settings.publish(&mut current, self);
     }
 }

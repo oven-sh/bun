@@ -6,8 +6,6 @@ function run(name, loop, end) {
   const list = make();
   const thread = new Thread(loop, list);
   while (list[1] < 1000);
-  Bun.gc(true);
-  for (const seen = list[1]; list[1] < seen + 1000;);
   end(list);
   thread.join();
   console.log(name);
@@ -84,6 +82,20 @@ run(
   },
 );
 
+run(
+  "collections",
+  list => {
+    for (let i = 0; list.length === 64; i = (i + 1) & 63) list[i] += 1;
+  },
+  list => {
+    for (const isFull of [false, true, false]) {
+      Bun.gc(isFull);
+      for (const seen = list[1]; list[1] < seen + 1000; );
+    }
+    list.push(0.5);
+  },
+);
+
 // Each side puts back the value that the other has seen before.
 function rally(ball, mine) {
   for (let hits = 0; hits < 20;) {
@@ -98,3 +110,22 @@ const partner = new Thread(rally, ball, 1);
 rally(ball, 0);
 partner.join();
 console.log(ball);
+
+// The first use of a string takes a lock.
+function rename(names) {
+  for (let i = 0; i < names.length; i++) names[i] = "used nowhere else";
+}
+const names = Array.from({ length: 64 }, (_, i) => `name ${i}`);
+const renamer = new Thread(rename, names);
+rename(names);
+renamer.join();
+console.log(names[63]);
+
+// A view of a resizable buffer is read by the runtime.
+function addView(list, view) {
+  for (let i = 0; i < list.length; i++) list[i] += view[i];
+}
+const sums = make();
+new Thread(addView, sums, new Float64Array(new ArrayBuffer(512, { maxByteLength: 1024 })).fill(1)).join();
+addView(sums, new Float64Array(64).fill(2));
+console.log(sums[63]);

@@ -110,3 +110,34 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
   });
   expect([functionName, result.value, await read(proc.stdout, /collected/)]).toEqual(["work", "main", "collected"]);
 });
+
+test("threads run while a full collection that their allocations have started is marking", async () => {
+  // One long list, which more markers do not make shorter.
+  const program = /* js */ `
+    globalThis.list = null;
+    for (let i = 0; i < 300_000; i++) list = { next: list };
+    function allocate() {
+      const kept = new Array(4000);
+      for (let i = 0; ; i++) kept[i % kept.length] = new Array(600).fill(i);
+    }
+    new Thread(allocate);
+    new Thread(allocate);
+    console.error("threads have started");
+    allocate();
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: { ...bunEnv, BUN_JSC_logGC: "1" },
+    stderr: "pipe",
+  });
+  let log = "";
+  let pauses: string[] = [];
+  for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
+    log += chunk;
+    // The log of a pause ends in "...]" if the collection goes on behind it.
+    const firstPauses = (log.split("threads have started")[1] ?? "").matchAll(/FullCollection.*?(\.\.\.\]|END\])/gs);
+    pauses = Array.from(firstPauses, match => match[1]);
+    if (pauses.includes("...]") || pauses.length >= 20) break;
+  }
+  expect(pauses).toContain("...]");
+}, 60_000);

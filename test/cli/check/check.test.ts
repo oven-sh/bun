@@ -7669,7 +7669,8 @@ export const x: 1 = null! as typeof first | typeof second;
       );
     });
 
-    // Matches TypeScript 7.1. In 7.0 the union gets the alias of whichever is created first.
+    // `Partial<A>` is one type in both, so both have the same members, and the union of them is the one with the alias.
+    // Up to TypeScript 7.1.0 the member of `Partial<A | string>` was another type than `Partial<A>`.
     test("prints `Partial<A | string>` and `Partial<A> | string` the same way in either order", async () => {
       using dir = project({
         "a.ts": `
@@ -7694,24 +7695,56 @@ const sentinel: number = "";
       const { stdout } = await check(dir);
       expect(stdout).toBe(
         `
-a.ts(4,7): error TS2322: Type '(string | Partial<A>)[]' is not assignable to type 'never'.
-a.ts(5,7): error TS2322: Type '(string | Partial<A>)[]' is not assignable to type 'never'.
-a.ts(6,7): error TS2322: Type 'string | Partial<A>' is not assignable to type 'never'.
+a.ts(4,7): error TS2322: Type 'Partial<string | A>[]' is not assignable to type 'never'.
+a.ts(5,7): error TS2322: Type 'Partial<string | A>[]' is not assignable to type 'never'.
+a.ts(6,7): error TS2322: Type 'Partial<string | A>' is not assignable to type 'never'.
   Type 'string' is not assignable to type 'never'.
-a.ts(7,7): error TS2322: Type 'string | Partial<A>' is not assignable to type 'never'.
+a.ts(7,7): error TS2322: Type 'Partial<string | A>' is not assignable to type 'never'.
   Type 'string' is not assignable to type 'never'.
-a.ts(9,7): error TS2322: Type '(Partial<A> | undefined)[]' is not assignable to type 'never'.
-a.ts(10,7): error TS2322: Type 'Partial<A> | undefined' is not assignable to type 'never'.
+a.ts(9,7): error TS2322: Type 'Partial<A | undefined>[]' is not assignable to type 'never'.
+a.ts(10,7): error TS2322: Type 'Partial<A | undefined>' is not assignable to type 'never'.
   Type 'undefined' is not assignable to type 'never'.
-a.ts(13,7): error TS2322: Type '(Partial<A> | Partial<B>)[]' is not assignable to type 'never'.
-a.ts(14,7): error TS2322: Type 'Partial<A> | Partial<B>' is not assignable to type 'never'.
+a.ts(13,7): error TS2322: Type 'Partial<A | B>[]' is not assignable to type 'never'.
+a.ts(14,7): error TS2322: Type 'Partial<A | B>' is not assignable to type 'never'.
   Type 'Partial<A>' is not assignable to type 'never'.
-a.ts(15,45): error TS2322: Type 'Partial<A> | Partial<string | A>' is not assignable to type 'never'.
+a.ts(15,45): error TS2322: Type 'Partial<string | A>' is not assignable to type 'never'.
   Type 'string' is not assignable to type 'never'.
 a.ts(16,7): error TS2322: Type 'Partial<string | A>[]' is not assignable to type 'never'.
 a.ts(17,7): error TS2322: Type 'string' is not assignable to type 'number'.
 `.slice(1, -1),
       );
+    });
+
+    // `Evolver<any>` asks for the constraint of `T`, which is `Evolvable<any>`, and that asks for the constraint of `E`:
+    // `Evolver<any>` again, while the first one is in progress. TypeScript caches the type that the inner one creates
+    // under its type arguments, and the outer one finds it there. `Tree<any>` does the same, but once the outer one has
+    // the constraint of `T`, an array, it maps `any` to an array and stores that. `Tree<string>` instantiates the inner
+    // type in the constraint again and gets the array.
+    test("a mapped type instantiated inside the same instantiation is the outer one, unless that one is an array", async () => {
+      using dir = project({
+        "a.ts": `declare function either<A, B>(a: A, b: B): A | B;
+type Evolvable<E extends Evolver> = { [P in keyof E]: never };
+type Evolver<T extends Evolvable<any> = any> = { [key in keyof Partial<T>]: never };
+type ConstraintOfE<X> = X extends Evolvable<infer Q> ? Q : 0;
+declare const inner: ConstraintOfE<{}>;
+declare const outer: Evolver;
+export const same: never = either(inner, outer);
+export function generic<U>() {
+  type List<X> = X[];
+  type Tree<T extends List<Tree<any>>> = { [K in keyof T]: [T[K], U] };
+  let tree!: Tree<any>;
+  const array: never = tree;
+  let wrong!: Tree<string>;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,14): error TS2322: Type 'Evolver<any>' is not assignable to type 'never'.
+        a.ts(12,9): error TS2322: Type '[any, U][]' is not assignable to type 'never'.
+        a.ts(13,20): error TS2344: Type 'string' does not satisfy the constraint 'List<[any, U][]>'."
+      `);
+      expect(exitCode).toBe(1);
     });
 
     test("prints reverse mapped types in the order of the types they were inferred from", async () => {

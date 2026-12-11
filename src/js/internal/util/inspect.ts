@@ -1084,22 +1084,30 @@ let wellKnownPrototypes:
 let wellKnownFunction: FunctionConstructor;
 const ObjectPrototypeIsPrototypeOf = IS_COMPILED_AHEAD_OF_TIME ? Object.prototype.isPrototypeOf : undefined;
 function initializeWellKnownPrototypes() {
-  const prototypes = new SafeMap();
-  prototypes.set(Array.prototype, { name: "Array", constructor: Array });
-  prototypes.set(ArrayBuffer.prototype, { name: "ArrayBuffer", constructor: ArrayBuffer });
-  prototypes.set(Function.prototype, { name: "Function", constructor: undefined });
+  wellKnownPrototypes = new SafeMap();
+  wellKnownPrototypes.set(Array.prototype, { name: "Array", constructor: Array });
+  wellKnownPrototypes.set(ArrayBuffer.prototype, { name: "ArrayBuffer", constructor: ArrayBuffer });
+  wellKnownPrototypes.set(Function.prototype, { name: "Function", constructor: undefined });
   // Compiled, Function itself is kept nowhere: whoever prints an object would hold an evaluator. `obj` is Function.prototype where its record is found.
   if (!IS_COMPILED_AHEAD_OF_TIME) wellKnownFunction = Function;
-  prototypes.set(Map.prototype, { name: "Map", constructor: Map });
-  prototypes.set(Object.prototype, { name: "Object", constructor: Object });
-  prototypes.set(Set.prototype, { name: "Set", constructor: Set });
-  // prototypes.set(TypedArray.prototype, { name: "TypedArray", constructor: TypedArray });
-  wellKnownPrototypes = prototypes;
+  wellKnownPrototypes.set(Map.prototype, { name: "Map", constructor: Map });
+  wellKnownPrototypes.set(Object.prototype, { name: "Object", constructor: Object });
+  wellKnownPrototypes.set(Set.prototype, { name: "Set", constructor: Set });
+  // wellKnownPrototypes.set(TypedArray.prototype, { name: "TypedArray", constructor: TypedArray });
+}
+
+let hasAllWellKnownPrototypes = false;
+function initializeWellKnownPrototypesOnce() {
+  if (!wellKnownPrototypes) initializeWellKnownPrototypes();
+  hasAllWellKnownPrototypes = true;
 }
 
 function getConstructorName(obj, ctx: Context, recurseTimes: number, protoProps?: string[]): string | null {
   let firstProto;
   const tmp = obj;
+  if (USES_THREADS && !hasAllWellKnownPrototypes) {
+    require("internal/threads").exclusively(initializeWellKnownPrototypesOnce);
+  }
   if (!wellKnownPrototypes) initializeWellKnownPrototypes();
   while (obj || isUndetectableObject(obj)) {
     const wellKnownPrototypeNameAndConstructor = wellKnownPrototypes!.get(obj);

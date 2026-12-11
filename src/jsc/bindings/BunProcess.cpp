@@ -1778,11 +1778,11 @@ extern "C" bool Bun__NODE_NO_WARNINGS();
 
 // All of the bytes, to a descriptor that the process has had from its start. Zero, or the number of the error.
 #if OS(WINDOWS)
-extern "C" bool Bun__Process__writeAllToStdio(int descriptor, const char* bytes, size_t length);
+extern "C" int Bun__Process__writeAllToStdio(int descriptor, const char* bytes, size_t length);
 
 int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 {
-    return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size()) ? 0 : EIO;
+    return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size());
 }
 #else
 bool waitUntilWritable(int descriptor)

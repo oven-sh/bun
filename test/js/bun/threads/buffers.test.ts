@@ -18,6 +18,38 @@ for (const name of Object.keys(cases)) {
   });
 }
 
+test.concurrent("a stream detaches a view while another thread makes its ArrayBuffer", async () => {
+  const script = `
+    const state = { view: new Uint8Array(1), started: false, done: false };
+    const thread = new Thread(() => {
+      state.started = true;
+      while (!state.done) state.view.buffer;
+    });
+    while (!state.started);
+    let attached = 0;
+    for (let i = 0; i < 300; i++) {
+      new ReadableStream({
+        type: "bytes",
+        start(controller) {
+          const view = (state.view = new Uint8Array(i & 1 ? 16 : 4096));
+          for (let spins = 0; spins < i * 20; spins++);
+          controller.enqueue(view);
+          attached += view.length;
+        },
+      });
+    }
+    state.done = true;
+    thread.join();
+    console.log(attached);`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", script],
+    env: { ...bunEnv, BUN_JSC_sleepAroundThreadLocks: "8" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(isWindows || !Bun.which("cc"))("ffi: close() during another thread's call", async () => {
   using dir = tempDir("threads-dlclose", {
     "wait.c": "int wait_for(volatile int* flags) { flags[0] = 1; while (!flags[1]) {} return 7; }",

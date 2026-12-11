@@ -5,6 +5,8 @@ import { join } from "node:path";
 const ofAnyObject = [
   "o.key",
   "o.length",
+  "Object[JSON.parse('\"hasOwn\"')](o, 'key')",
+  "(await Promise.resolve().then(() => o), 1)",
   "o.constructor === Object",
   "o instanceof Point",
   "o instanceof Object",

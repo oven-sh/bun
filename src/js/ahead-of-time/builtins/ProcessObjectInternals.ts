@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9bd3dac5ef4093a22bf10151807241312198d387a164a91e5fe22a536750e98e.
+// Written against that file with the SHA-256 de3a3b61d0ca054b4af83c949073c2bc13c80cb9b7e17cb3300d7108d8980d49.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -545,7 +545,7 @@ export function windowsEnv(
 ) {
   (internalEnv as any)[customInspect] = () => {
     let o = {};
-    for (let k of envMapList) {
+    for (let k of USES_THREADS ? envMapList.slice() : envMapList) {
       o[k] = internalEnv[k.toUpperCase()];
     }
     return o;
@@ -556,7 +556,7 @@ export function windowsEnv(
     // Spreading internalEnv directly would leak the canonical UPPERCASE
     // storage keys into JSON.stringify(process.env) and IPC env echoes.
     let o = {};
-    for (let k of envMapList) {
+    for (let k of USES_THREADS ? envMapList.slice() : envMapList) {
       o[k] = internalEnv[k.toUpperCase()];
     }
     return o;
@@ -569,15 +569,20 @@ export function windowsEnv(
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
     const coerced = coerceForWrite(k, value);
-    // Track the key for enumeration if it isn't already there. Don't gate on
-    // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
-    // always exist as DontEnum CustomAccessors even when the variable was never set.
-    if (!envMapList.includes(p) && !envMapList.some(x => x.toUpperCase() === k)) {
-      envMapList.push(p);
-    }
-    if (internalEnv[k] !== coerced) {
-      editWindowsEnvVar(k, coerced);
-      internalEnv[k] = coerced;
+    if (USES_THREADS) require("internal/threads").lock(envMapList);
+    try {
+      // Track the key for enumeration if it isn't already there. Don't gate on
+      // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
+      // always exist as DontEnum CustomAccessors even when the variable was never set.
+      if (!envMapList.includes(p) && !envMapList.some(x => x.toUpperCase() === k)) {
+        envMapList.push(p);
+      }
+      if (internalEnv[k] !== coerced) {
+        editWindowsEnvVar(k, coerced);
+        internalEnv[k] = coerced;
+      }
+    } finally {
+      if (USES_THREADS) require("internal/threads").unlock(envMapList);
     }
   }
 
@@ -634,15 +639,20 @@ export function windowsEnv(
         return true;
       }
       const k = String(p).toUpperCase();
-      const i = envMapList.findIndex(x => x.toUpperCase() === k);
-      if (i !== -1) {
-        envMapList.splice(i, 1);
+      if (USES_THREADS) require("internal/threads").lock(envMapList);
+      try {
+        const i = envMapList.findIndex(x => x.toUpperCase() === k);
+        if (i !== -1) {
+          envMapList.splice(i, 1);
+        }
+        editWindowsEnvVar(k, null);
+        // internalEnv is a plain object here so `delete internalEnv[k]` never
+        // reaches the CustomAccessor — undo the native side effect explicitly.
+        if (k === "TZ" || k === "NODE_TLS_REJECT_UNAUTHORIZED") resetForDelete(k);
+        return delete internalEnv[k];
+      } finally {
+        if (USES_THREADS) require("internal/threads").unlock(envMapList);
       }
-      editWindowsEnvVar(k, null);
-      // internalEnv is a plain object here so `delete internalEnv[k]` never
-      // reaches the CustomAccessor — undo the native side effect explicitly.
-      if (k === "TZ" || k === "NODE_TLS_REJECT_UNAUTHORIZED") resetForDelete(k);
-      return delete internalEnv[k];
     },
     defineProperty(_, p, attributes) {
       // String(symbol) does not throw (it returns the descriptive string), so

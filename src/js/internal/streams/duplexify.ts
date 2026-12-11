@@ -321,7 +321,8 @@ function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.
       onfinish = callback;
     };
 
-    w!.on("drain", function () {
+    w!.on("drain", function drained() {
+      if (USES_THREADS && require("internal/threads").leavesCallToItsThread(drained)) return;
       if (ondrain) {
         const cb = ondrain;
         ondrain = null;

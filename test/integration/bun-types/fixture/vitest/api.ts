@@ -19,6 +19,7 @@ import type {
   RunnerTestFile,
   RunnerTestSuite,
   SuiteAPI,
+  SuiteCollector,
   TestAPI,
   TestContext,
   TestFunction,
@@ -42,6 +43,7 @@ import {
   onTestFinished,
   suite,
   test,
+  TestRunner,
   vi,
   vitest,
 } from "vitest";
@@ -432,6 +434,21 @@ test("tasks", ({ task }) => {
   if (testCase.result?.state === "fail") void testCase.result.errors?.length;
   if (testCase.mode === "skip") return;
 });
+
+// TestRunner
+{
+  expectTypeOf(TestRunner.getCurrentTest()).toEqualTypeOf<RunnerTestCase | undefined>();
+  const collector: SuiteCollector = TestRunner.getCurrentSuite();
+  expectTypeOf(collector.type).toEqualTypeOf<"collector">();
+  expectTypeOf(collector.suite).toEqualTypeOf<RunnerTestSuite | undefined>();
+  expectTypeOf(collector.file).toEqualTypeOf<RunnerTestFile>();
+  for (const task of collector.tasks) {
+    if (task.type === "collector") expectTypeOf(task).toEqualTypeOf<SuiteCollector>();
+    else expectTypeOf(task).toEqualTypeOf<RunnerTestCase>();
+  }
+  // @ts-expect-error
+  collector.collect;
+}
 
 // vi
 {

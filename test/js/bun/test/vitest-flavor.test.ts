@@ -660,6 +660,304 @@ describe.concurrent("test context", () => {
   });
 });
 
+describe.concurrent("TestRunner.getCurrentSuite()", () => {
+  // Prints a collector or a task on one line. A task that is listed is "type name mode".
+  const show = `
+    const show = (label, value) => console.log(label, JSON.stringify(value, (key, value) =>
+      key === "file" || key === "suite" ? value && value.name
+      : key === "tasks" ? value.map(task => [task.type, task.name, task.mode].join(" "))
+      : value));
+  `;
+
+  test("is the collector of the file, or of the describe() whose callback runs", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        ${show}
+        const { getCurrentSuite } = TestRunner;
+        console.log(Object.keys(TestRunner).join(), getCurrentSuite.name, getCurrentSuite.length);
+        const file = getCurrentSuite();
+        show("file", file);
+        test("top", () => {});
+        console.log(file === TestRunner.getCurrentSuite(), file.tasks === TestRunner.getCurrentSuite().tasks);
+        let inner;
+        describe("outer", () => {
+          const outer = TestRunner.getCurrentSuite();
+          show("outer", outer);
+          console.log(outer === file.tasks[1], outer.file === file.file, outer.suite.type);
+          test.skip("skipped", () => {});
+          test.todo("todo");
+          describe("inner", () => {
+            inner = TestRunner.getCurrentSuite();
+            test("deep", () => {});
+            console.log(inner === outer.tasks[2], inner.suite.suite === outer.suite, inner.suite.suite.suite);
+          });
+          show("outer, before the callback of inner runs", outer);
+        });
+        show("file, before the callback of outer runs", file);
+        describe.skip("skipped block", () => {
+          test("in a skipped block", () => {});
+          show("skipped block", TestRunner.getCurrentSuite());
+        });
+        test("runs last", () => { show("inner", inner); show("file", file); });
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        "getCurrentTest,getCurrentSuite getCurrentSuite 0",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":[]}`,
+        "true true",
+        `file, before the callback of outer runs {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test top run","collector outer run"]}`,
+        `outer {"type":"collector","name":"outer","mode":"run","suite":"outer","file":"a.test.js","tasks":[]}`,
+        "true true suite",
+        `outer, before the callback of inner runs {"type":"collector","name":"outer","mode":"run","suite":"outer","file":"a.test.js","tasks":["test skipped skip","test todo todo","collector inner run"]}`,
+        "true true undefined",
+        `skipped block {"type":"collector","name":"skipped block","mode":"skip","suite":"skipped block","file":"a.test.js","tasks":["test in a skipped block skip"]}`,
+        `inner {"type":"collector","name":"inner","mode":"run","suite":"inner","file":"a.test.js","tasks":["test deep run"]}`,
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test top run","collector outer run","collector skipped block skip","test runs last run"]}`,
+      ],
+      results: [
+        "(pass) top",
+        "(skip) outer > skipped",
+        "(todo) outer > todo",
+        "(pass) outer > inner > deep",
+        "(skip) skipped block > in a skipped block",
+        "(pass) runs last",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("lists the task that the test and its hooks get", async () => {
+    // What the one-argument \`it.layer()\` of @effect/vitest does: the tasks that a block adds, then a hook that looks for them.
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, aroundEach, afterEach, TestRunner } from "vitest";
+        const block = (name, register) => {
+          const collector = TestRunner.getCurrentSuite();
+          const before = new Set(collector.tasks);
+          let added = new Set();
+          aroundEach(async (runTest, { task }) => {
+            const found = [];
+            for (let current = task; current !== undefined; current = current.suite) found.push(added.has(current));
+            console.log(name, "around", task.name, found.join());
+            await runTest();
+          });
+          register();
+          const tasks = collector.tasks.filter(task => !before.has(task));
+          added = new Set(tasks.map(task => (task.type === "collector" ? task.suite : task)));
+          console.log(name, "added", tasks.map(task => [task.type, task.name, task.retry, task.repeats, JSON.stringify(task.id), "result" in task].join(" ")).join(", "));
+        };
+        test("outside", () => {});
+        block("A", () => {
+          test("serial", ({ task }) => { console.log(task.context === TestRunner.getCurrentTest().context, task.id !== "", task.result.state); });
+          test.concurrent("concurrent 1", async () => { await 1; });
+          test.concurrent("concurrent 2", async () => { await 1; });
+          let attempt = 0;
+          test("retried", { retry: 1 }, () => { if (!attempt++) throw new Error("again"); });
+          test("repeated", { repeats: 1 }, () => {});
+          describe("nested", () => {
+            test("in nested", () => {});
+            describe("deeper", () => { test("in deeper", () => {}); });
+          });
+        });
+        describe("suite", () => {
+          test("outside, in suite", () => {});
+          block("B", () => { test("in B", () => {}); });
+        });
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        `A added test serial 0 0 "" false, test concurrent 1 0 0 "" false, test concurrent 2 0 0 "" false, test retried 1 0 "" false, test repeated 0 1 "" false, collector nested    false`,
+        `B added test in B 0 0 "" false`,
+        "A around outside false",
+        "A around serial true",
+        "true true run",
+        "A around concurrent 1 true",
+        "A around concurrent 2 true",
+        "A around retried true",
+        "A around retried true",
+        "A around repeated true",
+        "A around repeated true",
+        "A around in nested false,true",
+        "A around in deeper false,false,true",
+        "A around outside, in suite false,false",
+        "B around outside, in suite false,false",
+        "A around in B false,false",
+        "B around in B true,false",
+      ],
+      results: [
+        "(pass) outside",
+        "(pass) serial",
+        "(pass) concurrent 1",
+        "(pass) concurrent 2",
+        "(pass) retried (attempt 2)",
+        "(pass) repeated (run 2)",
+        "(pass) nested > in nested",
+        "(pass) nested > deeper > in deeper",
+        "(pass) suite > outside, in suite",
+        "(pass) suite > in B",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("keeps the tasks it lists, with their results", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, afterAll, TestRunner } from "vitest";
+        import { heapStats } from "bun:jsc";
+        const { tasks } = TestRunner.getCurrentSuite();
+        test("passes", () => {});
+        test("fails", () => { throw new Error("boom"); });
+        test("skips itself", ({ skip }) => skip("a note"));
+        test.skip("skipped", () => {});
+        for (let i = 0; i < 50; i++) test("test " + i, ({ task }) => { task.meta.index = i; });
+        const state = ({ result }) => result && [result.state, result.errors?.[0].message, result.note].join(" ");
+        const call = (fn) => { try { fn(); return "no error"; } catch (error) { return error.message; } };
+        console.log(call(() => tasks[0].context.skip()), "|", call(() => tasks[0].context.onTestFinished(() => {})));
+        afterAll(() => {
+          Bun.gc(true);
+          console.log(tasks.length, heapStats().objectTypeCounts.TestContext >= 54, tasks[53].meta.index, tasks[53].context.task === tasks[53]);
+          console.log(tasks.slice(0, 5).map(state).join(", "));
+          console.log(call(() => tasks[0].context.skip()), "|", call(() => tasks[3].context.annotate("late")));
+        });
+      `,
+    });
+    expect({ log, results: results.slice(0, 4), exitCode }).toEqual({
+      log: [
+        "Cannot call skip() when its test is not running | Cannot call onTestFinished() when its test is not running",
+        "54 true 49 true",
+        "pass  , fail boom , skip  a note, , pass  ",
+        "Cannot call skip() after its test has finished | Cannot call annotate() when its test is not running",
+      ],
+      results: ["(pass) passes", "(fail) fails", "(skip) skips itself", "(skip) skipped"],
+      exitCode: 1,
+    });
+  });
+
+  test("in a test or a hook, is the collector of the file", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, beforeAll, TestRunner } from "vitest";
+        ${show}
+        let first;
+        test("first", (ctx) => { first = ctx; ctx.task; });
+        test("second", (ctx) => {
+          const file = TestRunner.getCurrentSuite();
+          show("second", file);
+          const [finished, running, later] = file.tasks;
+          console.log(running === ctx.task, running === TestRunner.getCurrentTest(), typeof running.result);
+          // The context of a test that finished before there was a collector is gone.
+          console.log(finished === first.task, JSON.stringify(finished.id), "result" in finished);
+          console.log(JSON.stringify(later.id), "result" in later);
+          globalThis.later = later;
+        });
+        test("third", ({ task }) => { console.log(task === globalThis.later, task.id !== "", task.result.state, Object.keys(task).join()); });
+        describe("block", () => {
+          beforeAll(() => {
+            const file = TestRunner.getCurrentSuite();
+            console.log(file.name === "", file.tasks[3].type, file.tasks[3].tasks.map(task => task.name).join());
+          });
+          test("in the block", ({ task }) => {
+            const [, , , block] = TestRunner.getCurrentSuite().tasks;
+            console.log(block.tasks[0] === task, block.suite === task.suite);
+          });
+        });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: [
+        `second {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test first run","test second run","test third run","collector block run"]}`,
+        "true true object",
+        `false "" false`,
+        `"" false`,
+        "true true run id,type,name,fullTestName,fullName,mode,file,timeout,retry,repeats,meta,annotations,result",
+        "true collector in the block",
+        "true true",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("lists the tests that don't run, in the order they were registered", async () => {
+    const files = {
+      "a.test.js": `
+        import { test, describe, afterAll, TestRunner } from "vitest";
+        import { test as jestTest } from "bun:test";
+        ${show}
+        for (const name of ["a", "b", "c", "d", "e", "f"]) test(name, () => {});
+        jestTest("from bun:test", () => {});
+        describe.only("only block", () => {
+          show("only block", TestRunner.getCurrentSuite());
+          const { suite } = TestRunner.getCurrentSuite();
+          const collector = TestRunner.getCurrentSuite();
+          test("not only", () => {});
+          console.log(suite.mode, collector.mode);
+          test.only("only", () => { show("file", TestRunner.getCurrentSuite()); });
+          console.log(suite.mode, collector.mode);
+        });
+      `,
+    };
+    const [only, filtered] = await Promise.all([
+      runTests(files, ["--randomize", "--seed", "1"]),
+      runTests({ "a.test.js": files["a.test.js"].replaceAll(".only", "") }, ["-t", "^(b|only block only)$"]),
+    ]);
+    expect({ log: only.log, results: only.results, exitCode: only.exitCode }).toEqual({
+      log: [
+        `only block {"type":"collector","name":"only block","mode":"only","suite":"only block","file":"a.test.js","tasks":[]}`,
+        "only only",
+        "run run",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a run","test b run","test c run","test d run","test e run","test f run","test from bun:test run","collector only block run"]}`,
+      ],
+      results: ["(pass) only block > only"],
+      exitCode: 0,
+    });
+    expect({ log: filtered.log, exitCode: filtered.exitCode }).toEqual({
+      log: [
+        `only block {"type":"collector","name":"only block","mode":"run","suite":"only block","file":"a.test.js","tasks":[]}`,
+        "run run",
+        "run run",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b run","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block run"]}`,
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("is of the file that calls it, and throws where there is none", async () => {
+    const file = `
+      import { test, TestRunner } from "vitest";
+      import { current } from "./shared.js";
+      test("in " + current().file.name, () => { console.log(current().file.name, current().tasks[0].name); });
+    `;
+    const { log, errors, exitCode } = await runTests(
+      {
+        "preload.js": `
+          import { TestRunner, beforeEach } from "vitest";
+          try { TestRunner.getCurrentSuite(); } catch (error) { console.log(error.message); }
+          beforeEach(() => console.log("preload beforeEach", TestRunner.getCurrentSuite().file.name));
+        `,
+        "shared.js": `import { TestRunner } from "vitest"; export const current = TestRunner.getCurrentSuite;`,
+        "a.test.js": file,
+        "b.test.js": file,
+      },
+      ["--preload", "./preload.js"],
+    );
+    expect({ log, errors, exitCode }).toEqual({
+      log: [
+        "Cannot use TestRunner.getCurrentSuite() during preload.",
+        "preload beforeEach a.test.js",
+        "a.test.js in a.test.js",
+        "preload beforeEach b.test.js",
+        "b.test.js in b.test.js",
+      ],
+      errors: [],
+      exitCode: 0,
+    });
+  });
+});
+
 describe.concurrent("beforeAll and afterAll", () => {
   test("get ({}, suite)", async () => {
     const { log, exitCode } = await runTests({

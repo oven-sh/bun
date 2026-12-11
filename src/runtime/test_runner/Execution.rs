@@ -255,9 +255,14 @@ impl ExecutionSequence {
         if !self.has_context.replace(false) {
             return;
         }
-        if let Some(test) = self.test(buntest)
-            && test.base.parent.is_none_or(|scope| buntest.scope(scope).collector.get().is_none())
-        {
+        let Some(test) = self.test(buntest) else {
+            return;
+        };
+        if test.base.parent.is_some_and(|scope| buntest.scope(scope).collector.get().is_some()) {
+            if let Some(context) = test.context.get() {
+                TestContext::sync_final_state(context, buntest, self);
+            }
+        } else {
             test.context.clear();
         }
     }

@@ -69,6 +69,11 @@ fn ascii(global: &JSGlobalObject, text: &'static str) -> JsResult<JSValue> {
     BunString::static_(text).to_js(global)
 }
 
+/// `ascii` for a caller that can't fail.
+fn latin1(global: &JSGlobalObject, text: &'static str) -> JSValue {
+    EncodedSlice::latin1(text.as_bytes()).to_js(global)
+}
+
 impl TestContext {
     /// Vitest passes the context where Jest passes `done`, so a Jest-style `done()` call lands here.
     pub(crate) fn call_instance(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -208,6 +213,15 @@ impl TestContext {
         result.put(global, b"retryCount", JSValue::from(test.retry_count - sequence.remaining_retry_count.get()));
         result.put(global, b"repeatCount", JSValue::from(test.repeat_count - sequence.remaining_repeat_count.get()));
         Ok(())
+    }
+
+    /// For a context that a collector keeps after its test. No entry follows the last one to call `sync_result` for it.
+    #[cold]
+    pub(crate) fn sync_final_state(this_value: JSValue, buntest: &BunTest, sequence: &ExecutionSequence) {
+        if let Some(result) = js::result_get_cached(this_value) {
+            let global = jsc::virtual_machine::VirtualMachine::get().global();
+            result.put(global, b"state", latin1(global, sequence.state(buntest)));
+        }
     }
 
     pub(crate) fn record_error(
@@ -620,12 +634,12 @@ pub(crate) fn collect(
     }
 }
 
-/// `only` of `scope` went from `Yes` to `Contains`, which is another `mode` for the `Suite` that `suite_task` cached.
+/// `only` of `scope` went from `Yes` to `Contains`, which is another `mode` for the `Suite` and the collector it has cached.
 #[cold]
 pub(crate) fn suite_mode_changed(scope: &DescribeScope) {
-    if let Some(task) = scope.task.get() {
+    for cached in [scope.task.get(), scope.collector.get()].into_iter().flatten() {
         let global = jsc::virtual_machine::VirtualMachine::get().global();
-        task.get().put(global, b"mode", EncodedSlice::latin1(mode(&scope.base).as_bytes()).to_js(global));
+        cached.get().put(global, b"mode", latin1(global, mode(&scope.base)));
     }
 }
 

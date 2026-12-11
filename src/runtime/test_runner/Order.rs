@@ -99,22 +99,32 @@ impl<'a> Order<'a> {
         };
 
         // shuffle entries if randomize flag is set
-        let mut children = current.entries.take();
+        // Only a copy, because a collector that is created later lists `scope.entries` in the order they were registered.
+        let registered = current.entries.take();
+        let mut shuffled = None;
         match (current.inherited.shuffle, self.cfg.randomize.as_mut()) {
             (Some(false), _) | (None, None) => {}
-            (None, Some(random)) => shuffle_with_index(random, &mut children),
+            (None, Some(random)) => shuffle_with_index(random, shuffled.insert(registered.clone())),
             // Uses its own PRNG, so `--seed` reproduces this order even though it also shuffles everything else.
             (Some(true), _) => {
                 let name = bun_wyhash::hash(current.base.name.as_deref().unwrap_or_default());
                 let mut random = bun_core::rand::DefaultPrng::init(self.cfg.seed.wrapping_add(name));
-                shuffle_with_index(&mut random, &mut children);
+                shuffle_with_index(&mut random, shuffled.insert(registered.clone()));
                 self.shuffled = true;
             }
         }
+        let (children, children_are_entries) = match shuffled {
+            Some(shuffled) => {
+                current.entries.set(registered);
+                (shuffled, false)
+            }
+            None => (registered, true),
+        };
 
         Some(OpenDescribe {
             scope: current,
             children,
+            children_are_entries,
             next_child: 0,
             hooks,
             use_hooks,
@@ -145,7 +155,9 @@ impl<'a> Order<'a> {
             self.generate_all_order(&frame.hooks.around_all_teardown, has_callback);
         }
 
-        frame.scope.entries.set(frame.children);
+        if frame.children_are_entries {
+            frame.scope.entries.set(frame.children);
+        }
     }
 
     /// `open` is the scopes around the test, outermost first.
@@ -243,8 +255,9 @@ impl<'a> Order<'a> {
 /// Tracks a describe scope whose children `generate_order_describe` is still scheduling.
 struct OpenDescribe<'a> {
     scope: &'a DescribeScope,
-    /// `scope.entries`, until `exit_describe` puts them back.
+    /// `scope.entries`, until `exit_describe` puts them back. If they are shuffled, a copy.
     children: Vec<TestScheduleEntry>,
+    children_are_entries: bool,
     next_child: usize,
     hooks: Hooks,
     use_hooks: bool,

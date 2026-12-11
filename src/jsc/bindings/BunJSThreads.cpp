@@ -9,6 +9,7 @@
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
+#include <JavaScriptCore/ThreadMemory.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 
@@ -85,6 +86,11 @@ extern "C" EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalOb
     return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString(), JSValue()));
 }
 
+extern "C" void Bun__JSThreads__releasePages(void* start, size_t length)
+{
+    ThreadMemory::releasePages({ static_cast<uint8_t*>(start), length });
+}
+
 extern "C" const void* Bun__JSThreads__willStartThread(void* bunVM);
 extern "C" void Bun__JSThreads__didFinishThread(const void* group);
 extern "C" void Bun__JSThreads__runNativeThread(const void* group, const ScopedLambda<void()>*);
@@ -94,6 +100,8 @@ extern "C" void Bun__JSThreads__runThread(const ScopedLambda<void()>*);
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
+extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
+extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length));
 extern "C" void* Bun__getVM();
 void willCreateVM();
 void requireCellCage(VM&);
@@ -160,6 +168,16 @@ class ThreadHost final : public ThreadScheduler::Client {
             ConstraintVolatility::GreyedByExecution));
 
         takeGlobalObjectOfRoot(vm);
+        // These 850 KB are rarely used, but the allocator prefers memory that is resident.
+        releaseMemoryOfIdleThread(vm);
+    }
+
+    void releaseMemoryOfIdleThread(VM& vm) final
+    {
+        Bun__JSThreads__releaseEmptyPools(WebCore::clientData(vm)->bunVM);
+        // A Thread can be waiting inside the callback of a socket.
+        if (!vm.groupMember()->thread)
+            uws_for_each_unused_buffer(Bun__JSThreads__releasePages);
     }
 
     // `bun test --isolate` gives the root a new one for each file.

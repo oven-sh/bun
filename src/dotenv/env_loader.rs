@@ -14,6 +14,8 @@ use enumset::EnumSet;
 
 use bun_core::analytics;
 
+use crate::copy_on_write::CopyOnWrite;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum DotEnvFileSuffix {
     Development,
@@ -1295,7 +1297,7 @@ pub type HashTable = bun_collections::StringArrayHashMap<HashTableValue>;
 pub type HashTable = bun_collections::CaseInsensitiveAsciiStringArrayHashMap<HashTableValue>;
 
 pub struct Map {
-    pub map: HashTable,
+    pub map: CopyOnWrite,
 }
 
 impl Map {
@@ -1348,7 +1350,7 @@ impl Map {
     #[inline]
     pub(crate) fn init() -> Map {
         Map {
-            map: HashTable::default(),
+            map: CopyOnWrite::default(),
         }
     }
 
@@ -1434,7 +1436,7 @@ impl Map {
     pub fn clone_with_allocator(&self) -> Result<Map, AllocError> {
         // allocator param dropped — global mimalloc
         Ok(Map {
-            map: self.map.clone()?,
+            map: self.map.try_clone()?,
         })
     }
 

@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bun_collections::HiveArrayFallback;
 use bun_core::scoped::ScopedFlag as _;
 use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
@@ -28,6 +29,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
+    fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
     safe fn Bun__JSThreads__createTask(
@@ -73,6 +75,8 @@ struct Seed {
 impl Group {
     fn new(root: &VirtualMachine) -> Self {
         let options = &root.transpiler.get().options;
+        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_for_worker());
+        env_loader.map.map.share();
         Self {
             root: NonNull::from(root),
             root_handle: root.handle(),
@@ -82,7 +86,7 @@ impl Group {
             seed: Guarded::new(Seed {
                 transform_options: (*options.transform_options).clone(),
                 cli_args: Arc::clone(options.cli_args()),
-                env_loader: bun_core::handle_oom(root.env_loader().clone_for_worker()),
+                env_loader,
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
@@ -484,6 +488,14 @@ fn run_event_loop(vm: &VirtualMachine) {
 unsafe extern "C" fn Bun__JSThreads__didRequestTermination(vm: *const VirtualMachine) {
     // SAFETY: fn contract. The handle is for other threads.
     unsafe { (*vm).handle_ref() }.request_termination();
+}
+
+pub fn release_pages_if_empty<T, const CAPACITY: usize>(pool: &HiveArrayFallback<T, CAPACITY>) {
+    if !pool.is_in_use() {
+        let start = core::ptr::from_ref(pool).cast_mut().cast();
+        // SAFETY: an empty pool is uninitialized slots and bits that are zero, all in cells.
+        unsafe { Bun__JSThreads__releasePages(start, size_of_val(pool)) };
+    }
 }
 
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)

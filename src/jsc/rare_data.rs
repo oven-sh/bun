@@ -449,6 +449,8 @@ impl ProxyEnvSlots {
         self.0 = Default::default();
         for (key, value) in &snapshot.entries {
             match value {
+                // Threads share the map until they write to it.
+                _ if map.get(key) == value.as_deref() => {}
                 Some(value) => bun_core::handle_oom(map.put(key, value)),
                 None => map.remove(key),
             }

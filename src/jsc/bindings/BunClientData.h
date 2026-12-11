@@ -412,8 +412,10 @@ struct SubspaceForInit {
         Destructible,
         Custom } cellType;
     bool hasOutputConstraints;
-    // Other threads post tasks to the one that has made such a cell.
-    bool ownerTakesTasks;
+    // The Thread that has made such a cell: see becomeOwner() in Bindgen/OwningThread.h.
+    enum class Owner : uint8_t { StaysOnVM,
+        TakesTasks,
+        MayMove } owner;
 };
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM&, const SubspaceForInit&, SubspaceSlots, const JSC::HeapCellType& (*getCustomHeapCellType)());
@@ -426,7 +428,9 @@ inline constexpr SubspaceForInit subspaceForInit {
         : std::is_base_of_v<JSC::JSDestructibleObject, T> ? SubspaceForInit::CellType::Destructible
                                                           : SubspaceForInit::CellType::Cell,
     static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(T::visitOutputConstraints) != static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(JSC::JSCell::visitOutputConstraints),
-    requires { requires T::ownerTakesTasks; },
+    requires { requires T::ownerTakesTasks; } ? SubspaceForInit::Owner::TakesTasks
+        : requires { requires T::ownerMayMove; } ? SubspaceForInit::Owner::MayMove
+                                                 : SubspaceForInit::Owner::StaysOnVM,
 };
 
 // Holds only `T::destroy`, so every VM uses the same one.

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import assert from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash, createHmac } from "node:crypto";
 import fs from "node:fs";
 import { PassThrough } from "node:stream";
 
@@ -334,6 +335,30 @@ const cases = {
       for (let round = 0; round < 10; round++) meet();
       const use = makers[i % makers.length]();
       for (let round = 0; round < 5; round++) (meet(), use());
+    });
+  },
+
+  "a Thread moves with objects that any thread can use"() {
+    withEachBarrier((i, meet) => {
+      const [start, url, headers, form] = [performance.now(), new URL("http://a/"), new Headers(), new FormData()];
+      const [blob, encoder, decoder] = [new Blob(["text"]), new TextEncoder(), new TextDecoder()];
+      const hashes = () => [createHash("md5"), createHmac("md5", "key"), new Bun.CryptoHasher("md5")];
+      const [running, keys, glob] = [hashes(), url.searchParams.keys(), new Bun.Glob("*")];
+      for (let round = 0; round < 10; round++) {
+        meet();
+        for (const list of [url.searchParams, headers, form]) list.append(`k${round}`, `${i}`);
+        for (const hash of running) hash.update(`${round}`);
+        assert.strictEqual(keys.next().value, `k${round}`);
+        assert.strictEqual(decoder.decode(encoder.encode(headers.get("k0"))), form.get("k0"));
+        assert.ok(performance.now() >= start && blob.slice(1).size === 3 && glob.match("a"));
+      }
+      assert.deepStrictEqual(
+        running.map(hash => hash.digest("hex")),
+        hashes().map(hash => hash.update("0123456789").digest("hex")),
+      );
+      performance.mark("mark");
+      for (let round = 0; round < 3; round++) meet();
+      assert.strictEqual(performance.getEntriesByName("mark").length, 1);
     });
   },
 

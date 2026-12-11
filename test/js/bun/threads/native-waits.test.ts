@@ -22,6 +22,7 @@ const cases = [
   "SQLite: the busy handler waits for the transaction of another Thread",
   "SQLite: the other Threads run during a query",
   "SQLite: long queries on a shared cache",
+  "SQLite: a busy handler that cannot give way waits for a Thread that computes",
   "FFI: a call waits for another Thread",
   "FFI: each Thread calls from one native thread of its own",
   "FFI: a Thread keeps its native thread when more Threads start",

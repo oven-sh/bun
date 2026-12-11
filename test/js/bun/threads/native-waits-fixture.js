@@ -82,6 +82,31 @@ const cases = {
     assert.deepStrictEqual(await together(...Array(10).fill(query)), Array(10).fill(1e5));
   },
 
+  async "SQLite: a busy handler that cannot give way waits for a Thread that computes"() {
+    const spin = () => {
+      for (const end = Date.now() + 50; Date.now() < end;);
+    };
+    const query = database => database.prepare(countTo(2e5)).get();
+    for (const compute of [spin, query]) {
+      for (const open of waysToOpen) {
+        const [path, state] = [createDatabase(), { hasBegun: 0 }];
+        const hold = () => {
+          const database = open(path);
+          database.exec("pragma busy_timeout = 20000; pragma synchronous = off; begin immediate");
+          Atomics.store(state, "hasBegun", 1);
+          Atomics.notify(state, "hasBegun");
+          compute(database);
+          database.exec("commit");
+        };
+        const wait = () => {
+          Atomics.wait(state, "hasBegun", 0);
+          openWith(SQLITE_OPEN_SHAREDCACHE)(path).exec("pragma busy_timeout = 4000; begin immediate; commit");
+        };
+        await together(hold, wait);
+      }
+    }
+  },
+
   async "FFI: a call waits for another Thread"() {
     const [{ wait_until }, turn] = [library(), new Int32Array(1)];
     const passOn = i => {

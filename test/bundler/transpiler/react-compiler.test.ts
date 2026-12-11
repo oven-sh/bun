@@ -4940,6 +4940,69 @@ test("react-compiler memory does not grow with the square of the size of a compo
   expect(pattern - empty).toBeLessThan(small ? 70 : 300);
 });
 
+// Each statement doubles a string that the compiler knows, and each use of the string was printed whole: 30 of them made
+// an output of 4 GB.
+test.concurrent("react-compiler leaves a string that grows long to the engine", async () => {
+  const doubling = (form: string) => Array(16).fill(form).join(" ");
+  using dir = tempDir("react-compiler-long-string", {
+    "app.jsx": `
+      export function Added({ n }) {
+        let s = "ab";
+        ${doubling("s += s;")}
+        return <div title={s} n={n} />;
+      }
+      export function Template({ n }) {
+        let s = "ab";
+        ${doubling("s = `${s}${s}`;")}
+        return <div title={s} n={n} />;
+      }
+      export function Read({ n }) {
+        const s = "${Buffer.alloc(5000, "x")}";
+        return <div title={[${Array(6).fill("s").join(", ")}].join("")} n={n} />;
+      }
+      export function Short({ n }) {
+        let s = "ab";
+        s += s;
+        s = \`\${s}-\${s}\`;
+        return <div title={s} n={n} />;
+      }
+    `,
+    "main.js": `
+      import { Added, Template, Short, Read } from "./out.js";
+      console.log(Added({ n: 1 }).title.length, Template({ n: 1 }).title.length, Short({ n: 1 }).title, Read({ n: 1 }).title.length);
+    `,
+    "node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+    "node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+  });
+  const run = async (...args: string[]) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+
+  const build = await run(
+    "build",
+    "--react-compiler",
+    "--target=browser",
+    "--external=*",
+    "--outfile=out.js",
+    "app.jsx",
+  );
+  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  const out = await Bun.file(join(String(dir), "out.js")).text();
+  expect(out.length).toBeLessThan(32 * 1024);
+  expect(out).toContain(`"abab-abab"`);
+  expect(await run("main.js")).toEqual({ stdout: "131072 131072 abab-abab 30000\n", stderr: "", exitCode: 0 });
+});
+
 // Each default in a pattern is a join. EnterSSA made a phi at each join for each variable that is read after it, and
 // EliminateRedundantPhi took them out again: 1,000 defaults, half a million phis, 484 MB. Now 150 MB.
 // Not where the empty build takes 330 MB, which is more than either pattern does.

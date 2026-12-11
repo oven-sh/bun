@@ -74,6 +74,8 @@ impl Finder<'_, '_> {
         let would_continue = match self.byte_at(next) {
             // `--` continues nothing, and `-->` is a comment.
             Some(b'-') => self.byte_at(next + 1) != Some(b'-'),
+            // A type assertion is erased: what it stands in front of may continue the line.
+            Some(b'<') => true,
             byte => matches!(byte, Some(b'(' | b'[' | b'`' | b'+' | b'*' | b'/')),
         };
         if start < end && would_continue {

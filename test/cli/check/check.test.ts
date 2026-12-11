@@ -19001,6 +19001,30 @@ export type U2 = Tn<string | boolean, 1000>;
       expect(exitCode).toBe(1);
     });
 
+    // Each of the 56 conditional types compares `M[X]` with the 90,002 members of `U`, and each comparison asks for
+    // the constraint of `M[X]`. TypeScript 7.1 computes it once. It used to take an instantiation each time, and
+    // 5,000,000 in a statement are TS2589. A debug build takes too long for so many comparisons.
+    test.skipIf(isDebug || isASAN)(
+      "computes the constraint of an indexed access type once, however often a statement asks for it",
+      async () => {
+        const each = (part: (i: number) => string) => Array.from({ length: 56 }, (_, i) => part(i)).join(", ");
+        using dir = project({
+          "a.ts": `type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type D9 = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+type U = \`\${D9}\${D}\${D}\${D}\${D}\` | "a" | "b";
+type M = { [P in "a" | "b"]: P };
+export function f<${each(i => `X${i} extends "a" | "b"`)}>() {
+  let c!: [${each(i => `{ p: M[X${i}] } extends { p: U } ? 1 : 2`)}];
+  return c;
+}
+`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toBe("");
+        expect(exitCode).toBe(0);
+      },
+    );
+
     test("computes keyof of a mapped type with an `as` clause again after the intersection it reads is reduced", async () => {
       const filler = [0, 1, 2].map(
         i => `type F${i}<T> = T extends any ? { v${i}: T } : never;\ndeclare let f${i}: F${i}<N>;\n`,

@@ -1262,6 +1262,7 @@ impl<'s> Program<'s> {
             inherited_names: [0; 4],
             inherited_name_set: None,
             cond_distributive_memo: Default::default(),
+            indexed_access_constraint_memo: Default::default(),
             relation_too_complex: false,
             current_source_element: None,
             is_type_checked: false,
@@ -2632,6 +2633,9 @@ pub struct Checker<'p, 's> {
     order_dependent: FxHashMap<Sym, u32>,
     /// `resolvedConstraintOfDistributive`. `None` is `noConstraintType`.
     cond_distributive_memo: FxHashMap<TypeId, Option<TypeId>>,
+    /// `IndexedAccessType.resolvedConstraint`, with `TypeLinks::restrictive_resets` when its computation began. `None`
+    /// is `noConstraintType`.
+    indexed_access_constraint_memo: FxHashMap<TypeId, (Option<TypeId>, u32)>,
     interface_declarations: FxHashMap<Sym, std::rc::Rc<errors_heritage::InterfaceDeclarations>>,
     /// What `check_inherited_properties_are_identical` has answered for an interface.
     identical_inherited_properties: FxHashMap<Sym, bool>,

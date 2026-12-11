@@ -103,7 +103,8 @@ export default function compose(...streams) {
         onfinish = callback;
       };
 
-      head.on("drain", function () {
+      head.on("drain", function drained() {
+        if (USES_THREADS && require("internal/threads").leavesCallToItsThread(drained)) return;
         if (ondrain) {
           const cb = ondrain;
           ondrain = null;

@@ -1048,12 +1048,22 @@ impl SourceProvider for BundlerServices {
         page_bundles::bundle_pages(&self.context, &self.embedded, pages, log)
     }
 
-    fn compile_components(&self, file: &ComponentFile<'_>, observer: &mut dyn Observer) -> bool {
-        components::compile_components(&self.context, file, observer, &mut Log::init())
+    fn compile_components(
+        &self,
+        file: &ComponentFile<'_>,
+        observer: &mut dyn Observer,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        components::compile_components(&self.context, file, observer, log)
     }
 
-    fn expand_globs(&self, file: &ComponentFile<'_>) -> Vec<ExpandedImportMetaGlob> {
-        components::expand_globs(&self.context, file, &mut Log::init())
+    fn expand_globs(
+        &self,
+        file: &ComponentFile<'_>,
+        expanded: &mut Vec<ExpandedImportMetaGlob>,
+        log: &mut Log,
+    ) -> Result<(), Failed> {
+        components::expand_globs(&self.context, file, expanded, log)
     }
 
     fn check_embedded_files(&self, log: &mut Log) -> Result<(), Failed> {

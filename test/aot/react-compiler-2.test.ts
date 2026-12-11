@@ -57,4 +57,32 @@ describe.skipIf(!!unsupported)("compile/aot/react-compiler", () => {
       }),
     600_000,
   );
+
+  // The React Compiler reads a file through Bun's bundler, which rejects hooks.js. The build accepts that file, so it names the
+  // file and the bundler's reason. If the bundler comes to accept hooks.js, give this case another file that only the build accepts.
+  test(
+    "component-file-that-the-bundler-rejects",
+    () =>
+      slot(async () => {
+        const name = "component-file-that-the-bundler-rejects";
+        const options = {
+          entrypoints: [join(programs, name, "main.ts")],
+          target: "bun",
+          reactCompiler: true,
+          reactCompilerOutputMode: "client",
+          compile: { outfile: join(folder, name), aot: true },
+          throw: false,
+        };
+        const build = `const result = await Bun.build(${JSON.stringify(options)});
+console.log(JSON.stringify({ success: result.success, logs: result.logs.map(log => [log.level, log.message, log.position?.file, log.position?.line, log.position?.column]) }));`;
+        const { stdout, signal, exitCode } = await spawned([bunExe(), "-e", build], programs, bunEnv);
+        const skipped = `The React Compiler skips this file, because Bun's bundler rejects it: Cannot use "yield" or "await" here.`;
+        expect({ said: JSON.parse(stdout), signal, exitCode }).toEqual({
+          said: { success: true, logs: [["warn", skipped, join(programs, name, "hooks.js"), 2, 5]] },
+          signal: null,
+          exitCode: 0,
+        });
+      }),
+    600_000,
+  );
 });

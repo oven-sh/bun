@@ -173,6 +173,74 @@ fn other_loaders_are_unsupported() {
     }
 }
 
+fn errors_of(log: &Log) -> Vec<String> {
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let errors = msgs.iter().filter(|it| it.kind == Kind::Err);
+    errors
+        .map(|it| BStr::new(&it.data.text).to_string())
+        .collect()
+}
+
+fn with_component_file<R>(contents: &[u8], then: impl FnOnce(&ComponentFile<'_>) -> R) -> R {
+    let settings = TranspileSettings {
+        jsx: JsxSettings::default(),
+        experimental_decorators: false,
+        emits_decorator_metadata: false,
+        use_define_for_class_fields: None,
+        bun_run_assigns_class_fields: false,
+    };
+    then(&ComponentFile {
+        module: PROGRAM_FILE,
+        contents,
+        loader: Loader::Ts,
+        mode: ReactCompilerMode::Disabled,
+        settings: &settings,
+        is_entry_point: false,
+    })
+}
+
+#[test]
+fn second_parse_that_fails_leaves_an_error_in_the_log() {
+    with_component_file(b"", |file| {
+        let (said, mut log) = (Log::init(), Log::init());
+        said.add_warning_fmt(None, Loc::EMPTY, format_args!("a warning"));
+        assert!(finish_second_parse(file, None, &said, &mut log).is_ok());
+        assert_eq!((log.msgs.len(), log.errors.get()), (1, 0));
+
+        let (said, mut log) = (Log::init(), Log::init());
+        said.add_error_fmt(None, Loc::EMPTY, format_args!("Unexpected )"));
+        assert!(finish_second_parse(file, Some("SyntaxError"), &said, &mut log).is_err());
+        assert_eq!(errors_of(&log), ["Unexpected )"]);
+
+        let (said, mut log) = (Log::init(), Log::init());
+        assert!(finish_second_parse(file, Some("ParserError"), &said, &mut log).is_err());
+        let named = "ParserError while parsing \"/project/a.ts\"";
+        assert_eq!(errors_of(&log), [named]);
+    });
+}
+
+#[test]
+fn default_parser_says_why_it_refuses_a_file_and_keeps_what_it_expanded() {
+    let call = "export const pages = import.meta.glob(\"./pages/*.ts\");\n";
+    let refused_in_its_visit = [call, "const fixed = 1;\nfixed = 2;\n"].concat();
+    let refused_before_its_visit = [call, "export const broken = ;\n"].concat();
+    let constant = "Cannot assign to \"fixed\" because it is a constant";
+    for (text, reason, expanded_count) in [
+        (call, None, 1),
+        (&refused_in_its_visit[..], Some(constant), 1),
+        (&refused_before_its_visit[..], Some("Unexpected ;"), 0),
+    ] {
+        with_component_file(text.as_bytes(), |file| {
+            let (mut expanded, mut log) = (Vec::new(), Log::init());
+            let parsed = WithoutServices.expand_globs(file, &mut expanded, &mut log);
+            assert_eq!(parsed.is_err(), reason.is_some(), "{text}");
+            assert_eq!(expanded.len(), expanded_count, "{text}");
+            let errors = errors_of(&log);
+            assert_eq!(errors.first().map(|it| &it[..]), reason, "{text}");
+        });
+    }
+}
+
 #[test]
 fn embedded_files_are_always_distinct() {
     let mut log = Log::init();

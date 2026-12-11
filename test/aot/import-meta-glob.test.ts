@@ -165,4 +165,28 @@ describe.concurrent.each(modes)("%s", mode => {
     const { said } = await runEntry("entry.test.ts", inTest(mode, code), mode);
     expect(said).toEqual(["SAID own ./dir/a.ts"]);
   });
+
+  // `await` is a name in a CommonJS file. Bun's bundler, which expands the calls, takes it for the keyword there, so it rejects a
+  // file that the build accepts. If the bundler comes to accept this file, give the case another file that only the build accepts.
+  test("a file that Bun's bundler rejects is named by the build", async () => {
+    const body = `
+      console.log("SAID", await);
+      const pages = () => import.meta.glob("./dir/a.ts");`;
+    const code =
+      `var await = "a name";\n` +
+      (mode === "an executable" ? body : `const { test } = require("bun:test");\ntest("it", () => {${body}\n});`) +
+      `\nmodule.exports = await;\n`;
+    const { said, build } = await runEntry("entry.test.cjs", code, mode);
+    const warnings = build.matchAll(/^warn: (import\.meta\.glob\(\) is not expanded .*)\n +at .*:(\d+):(\d+)$/gm);
+    expect({ said, warnings: [...warnings].map(([, message, line, column]) => [message, +line, +column]) }).toEqual({
+      said: ["SAID a name"],
+      warnings: [
+        [
+          `import.meta.glob() is not expanded in this file, because Bun's bundler rejects it: Cannot use "yield" or "await" here.`,
+          1,
+          5,
+        ],
+      ],
+    });
+  });
 });

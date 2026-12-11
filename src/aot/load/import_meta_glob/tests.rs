@@ -14,6 +14,7 @@ use crate::compile::testing::{
 };
 use crate::load::ProjectId;
 use crate::load::host::tests::take_messages;
+use crate::load::react_compiler::tests::{REFUSAL, RefusesEveryFile};
 use crate::load::source_provider::WithoutServices;
 
 const PAGES: [(&str, &str); 2] = [
@@ -33,9 +34,30 @@ fn write_project(test: &str, main: (&str, &str)) -> TemporaryDirectory {
 
 fn with_expanded<R>(
     test: &str,
-    (name, text): (&str, &str),
+    main: (&str, &str),
     module_format: ModuleFormat,
     then: impl for<'s> FnOnce(&File<'s>, &Interner<'s>, &[Vec<u8>]) -> R,
+) -> R {
+    let provider = &WithoutServices;
+    with_asked(
+        test,
+        main,
+        module_format,
+        provider,
+        |change, tree, atoms, warnings| {
+            assert_eq!(change, TreeChange::Changed);
+            then(tree, atoms, warnings)
+        },
+    )
+}
+
+/// Also for a file that stays as it is written, and for another parser.
+fn with_asked<R>(
+    test: &str,
+    (name, text): (&str, &str),
+    module_format: ModuleFormat,
+    provider: &dyn SourceProvider,
+    then: impl for<'s> FnOnce(TreeChange, &File<'s>, &Interner<'s>, &[Vec<u8>]) -> R,
 ) -> R {
     let directory = write_project(test, (name, text));
     let path = [directory.path(), b"/", name.as_bytes()].concat();
@@ -66,7 +88,6 @@ fn with_expanded<R>(
         import_meta_main: None,
     };
     let source = ParsedSource::new(SourceKind::Program, loader);
-    let provider = &WithoutServices;
     let change = expand_calls(
         provider,
         &messages,
@@ -77,8 +98,7 @@ fn with_expanded<R>(
         &source,
         &|_, _| {},
     );
-    assert_eq!(change, TreeChange::Changed);
-    then(&tree, &atoms, &take_messages(&messages))
+    then(change, &tree, &atoms, &take_messages(&messages))
 }
 
 fn count_expressions(tree: &File<'_>, is_counted: impl Fn(ExprKind) -> bool) -> usize {
@@ -214,6 +234,49 @@ fn invalid() {
             let pattern = atoms.intern(b"pattern");
             let is_pattern = |kind| matches!(kind, ExprKind::Ident(name) if name == pattern);
             assert_eq!(count_expressions(tree, is_pattern), 1);
+        },
+    );
+}
+
+const NOT_EXPANDED: &str =
+    "import.meta.glob() is not expanded in this file, because Bun's bundler rejects it: ";
+
+#[test]
+fn calls_of_a_file_that_the_bundler_refuses_stay_as_written_and_the_file_is_named() {
+    let text = "export const lazy = () => import.meta.glob(\"./pages/*.ts\");\n\
+        export const eager = import.meta.glob(\"./pages/a.ts\", { eager: true });";
+    let main = ("main.ts", text);
+    let (format, provider) = (ModuleFormat::Esm, &RefusesEveryFile);
+    with_asked(
+        "glob_refused",
+        main,
+        format,
+        provider,
+        |change, tree, atoms, warnings| {
+            assert_eq!(change, TreeChange::Unchanged);
+            assert_eq!(count_calls_of_glob(tree, atoms), 2);
+            let named = [NOT_EXPANDED, REFUSAL].concat();
+            assert_eq!(warnings, [named.into_bytes()]);
+        },
+    );
+}
+
+#[test]
+fn calls_that_the_parser_expanded_before_it_refused_the_file_stay_expanded() {
+    let text = "export const lazy = import.meta.glob(\"./pages/*.ts\");\n\
+        const fixed = 1;\n\
+        fixed = 2;";
+    let main = ("main.ts", text);
+    let (format, provider) = (ModuleFormat::Esm, &WithoutServices);
+    with_asked(
+        "glob_refused_late",
+        main,
+        format,
+        provider,
+        |change, tree, atoms, warnings| {
+            assert_eq!(change, TreeChange::Changed);
+            assert_eq!(count_calls_of_glob(tree, atoms), 0);
+            assert!(warnings.is_empty(), "{warnings:?}");
         },
     );
 }

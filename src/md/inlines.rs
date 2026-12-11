@@ -666,13 +666,19 @@ impl Parser<'_> {
                     }
                 }
 
-                // Null character
-                if c == 0 {
-                    flush_text!(i);
-                    self.at(base + i, base + i + 1);
-                    self.emit_text(TextType::NullChar, b"")?;
-                    i += 1;
-                    text_start = i;
+                if c <= b' ' {
+                    // Null character
+                    if c == 0 {
+                        flush_text!(i);
+                        self.at(base + i, base + i + 1);
+                        self.emit_text(TextType::NullChar, b"")?;
+                        i += 1;
+                        text_start = i;
+                        continue;
+                    }
+
+                    // A space or a tab is a mark only with `collapse_whitespace`.
+                    (i, text_start) = self.collapse_blank_run(content, base, i, text_start)?;
                     continue;
                 }
 
@@ -758,6 +764,48 @@ impl Parser<'_> {
             }
         }
         self.marks_seen = seen;
+    }
+
+    /// Makes one space of the run of spaces and tabs at `start` of `content`.
+    /// A run before a line ending goes away, but two spaces at its end stay for
+    /// the hard break. Returns the end of the run and where the text that is
+    /// not emitted yet starts. Not inline: the walk is hot without the option.
+    #[inline(never)]
+    fn collapse_blank_run(
+        &mut self,
+        content: &[u8],
+        base: usize,
+        start: usize,
+        text_start: usize,
+    ) -> crate::types::JsResult<(usize, usize)> {
+        debug_assert!(matches!(content[start], b' ' | b'\t'));
+        let mut end = start + 1;
+        while end < content.len() && matches!(content[end], b' ' | b'\t') {
+            end += 1;
+        }
+        let is_tab = content[start] == b'\t';
+        let is_before_line_ending = end < content.len() && content[end] == b'\n';
+        let text_end = if is_before_line_ending {
+            if content[start..end].ends_with(b"  ") {
+                return Ok((end, text_start));
+            }
+            start
+        } else if is_tab {
+            start
+        } else if end > start + 1 {
+            start + 1
+        } else {
+            return Ok((end, text_start));
+        };
+        if text_end > text_start {
+            self.at(base + text_start, base + text_end);
+            self.emit_text(TextType::Normal, &content[text_start..text_end])?;
+        }
+        if is_tab && !is_before_line_ending {
+            self.at(base + start, base + start + 1);
+            self.emit_text(TextType::Normal, b" ")?;
+        }
+        Ok((end, end))
     }
 
     /// Moves `walk` on to `pos` of the block's inline content. Returns where the

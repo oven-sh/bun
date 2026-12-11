@@ -1630,7 +1630,12 @@ declare module "bun" {
       underline?: boolean;
       /** Enable LaTeX math (`$inline$` and `$$display$$`). Default: `false`. */
       latexMath?: boolean;
-      /** Collapse whitespace in text content. Default: `false`. */
+      /**
+       * Replace each run of spaces and tabs in text with one space. A run before
+       * a line ending is removed, but two spaces there still make a hard break.
+       * Code spans, code blocks, raw HTML, and the destination and the title of
+       * a link stay as they are. Default: `false`.
+       */
       collapseWhitespace?: boolean;
       /** Allow ATX headers without a space after `#`. Default: `false`. */
       permissiveAtxHeaders?: boolean;

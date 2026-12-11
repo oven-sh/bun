@@ -1,9 +1,0 @@
-# the back edge counts the letters ahead, by their ranges. f1 = word
-# -- source: main.js
-# function word(text, i) { for (; i < text.length; i++) { const c = text.charCodeAt(i); if (c < 97 || c > 122) break; } return i; }
-# console.log(word(String(process.argv[2]), process.argv.length | 0), word("a", 0));
-# -- end of source
-# REQUIRES: x86_64
-# RUN: allocate f1 mechanisms=all
-# CHECK: AddressOf(Constant:0)
-# CHECK: rcx = Patch

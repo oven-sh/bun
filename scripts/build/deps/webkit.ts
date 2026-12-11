@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "6d09784d1269b0d5ebc95e5928c976d561bbc4d0";
+export const WEBKIT_VERSION = "5004c44b578b246b11b9b1690b91691582d2a987";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.

@@ -102,6 +102,7 @@ extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
 extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, uint64_t threadID);
 extern "C" void Bun__JSThreads__becomeHeir();
+extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
 extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
 #if OS(WINDOWS)
 extern "C" bool Bun__JSThreads__tryWatchLoop(void* loop, JSC::ThreadMailbox*);
@@ -325,6 +326,11 @@ class ThreadHost final : public ThreadScheduler::Client {
             Bindgen::becomeOwner(realm->vm());
             return encodedJSUndefined();
         });
+    }
+
+    uint64_t inheritedOwner(VM&) final
+    {
+        return Bun__JSThreads__ownerOfSeat();
     }
 
     void postTask(VM& vm, void (*function)(VM&)) final

@@ -88,6 +88,16 @@ async function exchange() {
   return { request, response };
 }
 
+// (func (export "answer") (result i32) i32.const 42)
+const wasmBytes = Uint8Array.fromHex("0061736d010000000105016000017f03020100070a0106616e7377657200000a06010400412a0b");
+const instantiate = () => new WebAssembly.Instance(new WebAssembly.Module(wasmBytes)).exports;
+
+function warm(exported) {
+  const call = () => exported() | 0;
+  for (let i = 0; i < 1000; i++) call();
+  return call;
+}
+
 // How to make one, how to use it, and how to let its Thread end.
 const keptToOneThread = {
   "Database": [() => new Database(":memory:"), it => it.run("select 1")],
@@ -118,6 +128,9 @@ const keptToOneThread = {
   "Http2Session": [() => quiet(http2.connect("http://127.0.0.1:1")), it => quiet(it.request()), it => it.destroy()],
   "ws": [() => quiet(new WS("ws://127.0.0.1:1")), it => it.terminate()],
   "SQL": [() => new SQL("sqlite://:memory:"), it => it.close()],
+  "WebAssembly.Instance": [() => warm(instantiate().answer), it => it()],
+  "WebAssembly.Memory": [() => new WebAssembly.Memory({ initial: 0 }), it => it.grow(1)],
+  "WebAssembly.Table": [() => new WebAssembly.Table({ element: "anyfunc", initial: 0 }), it => it.grow(1)],
 };
 
 async function isRefused(use, object) {
@@ -211,6 +224,24 @@ const cases = {
       });
       assert.strictEqual(await response.text(), "text");
     }),
+
+  async "the listener of a Thread that has ended can call its WebAssembly"() {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers();
+    await onThread(async () => {
+      const { answer } = (await WebAssembly.instantiate(wasmBytes)).instance.exports;
+      controller.signal.addEventListener("abort", () => resolve(warm(answer)()));
+    });
+    controller.abort();
+    assert.strictEqual(await promise, 42);
+  },
+
+  async "Threads instantiate WebAssembly asynchronously"() {
+    const call = async () => (await WebAssembly.instantiate(wasmBytes)).instance.exports.answer();
+    await besideAnyThreads(async () =>
+      assert.deepStrictEqual(await Promise.all(Array(20).fill(call).map(onThread)), Array(20).fill(42)),
+    );
+  },
 
   async "a body is read while later Threads serve or compute"() {
     for (const isServing of [true, false]) {

@@ -17,6 +17,8 @@ const cases = [
   "a stream calls back on its own Thread",
   "a body is read by its own Thread",
   "a body is read after its Thread has ended",
+  "the listener of a Thread that has ended can call its WebAssembly",
+  "Threads instantiate WebAssembly asynchronously",
   "a body is read while later Threads serve or compute",
   "a transaction goes on on its own Thread",
   "the listeners of a Thread's signal run where they were added",

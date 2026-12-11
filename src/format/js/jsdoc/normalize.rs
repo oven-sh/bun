@@ -32,32 +32,34 @@ pub(super) fn normalize_tag_kind(kind: &[u8]) -> &[u8] {
     }
 }
 
-/// Returns the index of the `*` that closes the emphasis opened by the `*` at `opener`.
-fn find_emphasis_end(bytes: &[u8], opener: usize) -> Option<usize> {
-    let len = bytes.len();
-    let mut j = opener + 1;
-    while j < len {
-        if bytes[j] == b'`' {
-            // Skip inline code.
-            j += 1;
-            while j < len && bytes[j] != b'`' {
-                j += 1;
-            }
-            if j < len {
-                j += 1;
-            }
-            continue;
+/// True if the delimiter run `bytes[start..end]` can start emphasis with `_`, or end it: there's text on the inner side
+/// and no letter, digit or `_` on the outer side. prettier-plugin-jsdoc doesn't check, so `__dirname` becomes
+/// `**dirname` and `2*3*4` becomes `2_3_4`.
+fn can_delimit_emphasis(bytes: &[u8], start: usize, end: usize, opens: bool) -> bool {
+    let before = last_char(bytes.get(..start).unwrap_or_default()).map(|it| it.0);
+    let after = first_char(bytes.get(end..).unwrap_or_default()).map(|it| it.0);
+    let (inner, outer) = if opens {
+        (after, before)
+    } else {
+        (before, after)
+    };
+    inner.is_some_and(|it| !it.is_whitespace() && it != '_')
+        && outer.is_none_or(|it| !it.is_alphanumeric() && !matches!(it, '_' | '*' | '\\'))
+}
+
+/// Returns the index after the inline code that starts at `start`, or after its backticks if it isn't closed.
+fn end_of_inline_code(bytes: &[u8], start: usize) -> usize {
+    let ticks = |at: usize| (bytes[at..].iter()).take_while(|it| **it == b'`').count();
+    let len = ticks(start);
+    let mut at = start + len;
+    while let Some(next) = strings::index_of_char_usize(&bytes[at..], b'`') {
+        let found = ticks(at + next);
+        at += next + found;
+        if found == len {
+            return at;
         }
-        if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'*') {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'*' && j > opener + 1 && !bytes[j - 1].is_ascii_whitespace() {
-            return Some(j);
-        }
-        j += 1;
     }
-    None
+    start + len
 }
 
 /// `__text__` becomes `**text**`, `*text*` becomes `_text_`.
@@ -66,49 +68,63 @@ pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
         return Cow::Borrowed(text);
     }
     let mut bytes = text.to_vec();
-    let len = bytes.len();
     let mut has_changed = false;
-    let mut in_code = false;
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-        } else if !in_code && bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_') {
-            bytes[i] = b'*';
-            bytes[i + 1] = b'*';
-            has_changed = true;
-            i += 1;
+    for (from, to) in [(&b"__"[..], &b"**"[..]), (b"*", b"_")] {
+        let mut opener = None;
+        let mut i = 0;
+        // An indented block of code.
+        let mut is_in_code = false;
+        let mut is_in_fence = false;
+        while i < bytes.len() {
+            if i == 0 || bytes[i - 1] == b'\n' {
+                let end = strings::index_of_char_usize(&bytes[i..], b'\n')
+                    .map_or(bytes.len(), |at| i + at);
+                let line = strings::trim_unicode_whitespace_start(&bytes[i..end]);
+                let is_after_blank_line = i < 2 || bytes[i - 2] == b'\n';
+                if !line.is_empty() {
+                    is_in_code =
+                        (is_in_code || is_after_blank_line) && bytes[i..end].starts_with(b"    ");
+                }
+                let is_fence = line.starts_with(b"~~~");
+                if is_in_code || is_fence || is_in_fence {
+                    is_in_fence ^= is_fence;
+                    i = (end + 1).min(bytes.len());
+                    continue;
+                }
+            }
+            match bytes[i] {
+                // `{@link a}`
+                b'{' if bytes.get(i + 1) == Some(&b'@') => {
+                    i = strings::index_of_char_usize(&bytes[i..], b'}')
+                        .map_or(bytes.len(), |at| i + at + 1);
+                }
+                b'\\' => i += 2,
+                b'`' => i = end_of_inline_code(&bytes, i),
+                // A paragraph ends here.
+                b'\n' if bytes.get(i + 1) == Some(&b'\n') => {
+                    opener = None;
+                    i += 1;
+                }
+                byte if byte == from[0] => {
+                    let len = (bytes[i..].iter()).take_while(|it| **it == byte).count();
+                    let is_delimiter = len == from.len();
+                    if is_delimiter
+                        && let Some(start) = opener
+                        && can_delimit_emphasis(&bytes, i, i + len, false)
+                    {
+                        for at in [start, i] {
+                            bytes[at..at + len].copy_from_slice(to);
+                        }
+                        has_changed = true;
+                        opener = None;
+                    } else if is_delimiter && can_delimit_emphasis(&bytes, i, i + len, true) {
+                        opener = Some(i);
+                    }
+                    i += len;
+                }
+                _ => i += 1,
+            }
         }
-        i += 1;
-    }
-    in_code = false;
-    i = 0;
-    while i < len {
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            i += 1;
-            continue;
-        }
-        if in_code || bytes[i] != b'*' {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            continue;
-        }
-        // It opens emphasis if it's followed by something other than whitespace.
-        if bytes
-            .get(i + 1)
-            .is_some_and(|next| !next.is_ascii_whitespace())
-            && let Some(closer) = find_emphasis_end(&bytes, i)
-        {
-            bytes[i] = b'_';
-            bytes[closer] = b'_';
-            has_changed = true;
-            i = closer;
-        }
-        i += 1;
     }
     if has_changed {
         Cow::Owned(bytes)
@@ -298,14 +314,48 @@ fn without_strings(type_str: &[u8], transform: impl FnOnce(&[u8]) -> Vec<u8>) ->
     restored
 }
 
+/// `*` becomes `any`, except in a string, a template literal and a comment.
+pub(super) fn replace_any_type(type_str: &[u8]) -> Bytes<'_> {
+    if !strings::contains_char(type_str, b'*') {
+        return Cow::Borrowed(type_str);
+    }
+    let mut result = Vec::with_capacity(type_str.len() + 8);
+    let mut i = 0;
+    while i < type_str.len() {
+        let rest = &type_str[i..];
+        let len = match rest[0] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                let mut len = 1;
+                while len < rest.len() && rest[len] != quote {
+                    len += if rest[len] == b'\\' { 2 } else { 1 };
+                }
+                len + 1
+            }
+            b'/' if rest.starts_with(b"/*") => {
+                strings::index_of(&rest[2..], b"*/").map_or(rest.len(), |at| at + 4)
+            }
+            b'/' if rest.starts_with(b"//") => {
+                strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len())
+            }
+            b'*' => {
+                result.extend_from_slice(b" any ");
+                i += 1;
+                continue;
+            }
+            _ => 1,
+        }
+        .min(rest.len());
+        result.extend_from_slice(&rest[..len]);
+        i += len;
+    }
+    Cow::Owned(result)
+}
+
 fn normalize_type_inner(type_str: &[u8], stack: &Stack) -> Vec<u8> {
     if !stack.has_room() {
         return type_str.to_vec();
     }
-    let replaced: Bytes<'_> = match strings::contains_char(type_str, b'*') {
-        true => Cow::Owned(strings::replace_owned(type_str, b"*", b" any ")),
-        false => Cow::Borrowed(type_str),
-    };
+    let replaced = replace_any_type(type_str);
     let trimmed = strings::trim_unicode_whitespace(&replaced);
     if (trimmed.starts_with(b"\"") && trimmed.ends_with(b"\""))
         || (trimmed.starts_with(b"'") && trimmed.ends_with(b"'"))
@@ -328,7 +378,7 @@ fn normalize_type_inner(type_str: &[u8], stack: &Stack) -> Vec<u8> {
     if let Some(rest) = trimmed.strip_prefix(b"?") {
         let inner = strings::trim_unicode_whitespace(rest);
         if !inner.is_empty() {
-            return [&normalize_type_core(inner, stack)[..], b" | null"].concat();
+            return or_null(&normalize_type_core(inner, stack));
         }
     }
     // `Type?`
@@ -337,9 +387,18 @@ fn normalize_type_inner(type_str: &[u8], stack: &Stack) -> Vec<u8> {
         && !inner.is_empty()
         && !strings::contains_char(inner, b'?')
     {
+        // After a function type it's about what the function returns.
         return [&normalize_type_core(inner, stack)[..], b" | null"].concat();
     }
     normalize_type_core(trimmed, stack)
+}
+
+/// `type_str | null`. `?() => void` is `(() => void) | null`: `() => void | null` is a function that can return `null`.
+fn or_null(type_str: &[u8]) -> Vec<u8> {
+    match ends_with_open_type(type_str) {
+        true => [b"(", type_str, b") | null"].concat(),
+        false => [type_str, b" | null"].concat(),
+    }
 }
 
 /// Normalizes arrays, the dots before `<`, and whitespace. Each member of a union is handled separately.
@@ -375,7 +434,14 @@ fn replace_one_array_pattern(type_str: &[u8], stack: &Stack) -> Option<Vec<u8>> 
         search_start = pos + 5;
         if pos > 0 {
             let prev = type_str[pos - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' || prev > 0x7F {
+            // The `Array` in `a.Array<T>` is another type.
+            let is_member = prev == b'.' && !type_str[..pos].ends_with(b"...");
+            if prev.is_ascii_alphanumeric()
+                || prev == b'_'
+                || prev == b'$'
+                || prev > 0x7F
+                || is_member
+            {
                 continue;
             }
         }
@@ -474,46 +540,66 @@ pub(super) fn strip_optional_type_suffix(type_str: &[u8]) -> (&[u8], bool) {
     (trimmed, false)
 }
 
-fn needs_parens_for_array(type_str: &[u8]) -> bool {
-    if type_str.starts_with(b"(") && type_str.ends_with(b")") {
-        return false;
-    }
-    needs_parens_for_union(type_str) || contains_top_level_arrow(type_str)
-}
-
-fn contains_top_level_arrow(type_str: &[u8]) -> bool {
+/// True if `matches` is true for the text from some position outside of all brackets and strings.
+fn find_top_level(type_str: &[u8], matches: impl Fn(&[u8]) -> bool) -> bool {
     let mut depth = 0i32;
     let mut prev = 0u8;
+    let mut quote = None;
     for (i, &byte) in type_str.iter().enumerate() {
+        if let Some(open) = quote {
+            if byte == open && prev != b'\\' {
+                quote = None;
+            }
+            prev = byte;
+            continue;
+        }
+        if depth == 0 && matches(&type_str[i..]) {
+            return true;
+        }
         match byte {
+            b'"' | b'\'' | b'`' => quote = Some(byte),
             b'(' | b'<' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
             b'>' if prev != b'=' => depth -= 1,
-            b'=' if depth == 0 && type_str.get(i + 1) == Some(&b'>') => return true,
             _ => {}
         }
         prev = byte;
     }
     false
+}
+
+/// True for a function type and a conditional type, whose last part takes in any `| T` after it.
+fn ends_with_open_type(type_str: &[u8]) -> bool {
+    // `function(): A`
+    let is_closure_function = (type_str.strip_prefix(b"function"))
+        .is_some_and(|rest| strings::trim_unicode_whitespace_start(rest).starts_with(b"("));
+    if is_closure_function && find_top_level(type_str, |rest| rest.starts_with(b":")) {
+        return true;
+    }
+    find_top_level(type_str, |rest| {
+        rest.starts_with(b"=>") || rest.starts_with(b" extends ")
+    })
+}
+
+/// True if `type_str[]` would be something else than an array of `type_str`.
+fn needs_parens_for_array(type_str: &[u8]) -> bool {
+    const OPERATORS: [&[u8]; 7] = [
+        b"keyof ",
+        b"readonly ",
+        b"unique ",
+        b"infer ",
+        b"asserts ",
+        b"new ",
+        b"abstract ",
+    ];
+    needs_parens_for_union(type_str)
+        || ends_with_open_type(type_str)
+        || OPERATORS.iter().any(|it| type_str.starts_with(it))
+        || find_top_level(type_str, |rest| rest.starts_with(b"&"))
 }
 
 fn needs_parens_for_union(type_str: &[u8]) -> bool {
-    if type_str.starts_with(b"(") && type_str.ends_with(b")") {
-        return false;
-    }
-    let mut depth = 0i32;
-    let mut prev = 0u8;
-    for &byte in type_str {
-        match byte {
-            b'(' | b'<' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth -= 1,
-            b'>' if prev != b'=' => depth -= 1,
-            b'|' if depth == 0 => return true,
-            _ => {}
-        }
-        prev = byte;
-    }
-    false
+    find_top_level(type_str, |rest| rest.starts_with(b"|"))
 }
 
 /// `Object.<String, Number>` becomes `Object<String, Number>`.

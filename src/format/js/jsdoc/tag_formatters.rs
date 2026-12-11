@@ -4,10 +4,11 @@ use super::embedded::{
     embedded_options, format_embedded_js, format_type_via_formatter, is_js_ts_lang,
     update_template_depth,
 };
+use super::markers::list_marker;
 use super::normalize::{
     append_trailing_dot, capitalize_first, normalize_markdown_emphasis, normalize_type,
-    normalize_type_preserve_quotes, normalize_type_return, strip_jsdoc_stars_preserve_newlines,
-    strip_optional_type_suffix,
+    normalize_type_preserve_quotes, normalize_type_return, replace_any_type,
+    strip_jsdoc_stars_preserve_newlines, strip_optional_type_suffix,
 };
 use super::serialize::{
     JsdocFormatter, format_default_value, is_known_tag, is_named_generic_tag,
@@ -44,6 +45,86 @@ fn dedent_lines(text: &[u8], base_indent: usize) -> Vec<u8> {
     result
 }
 
+/// Returns `code` without the indentation that all its lines share. The lines in a template literal don't count, and stay
+/// as they are: [`JsdocFormatter::push_formatted_code_lines`] doesn't indent them.
+fn dedent_code(code: &[u8]) -> Vec<u8> {
+    let mut template_depth = 0;
+    let lines_with_indent: Vec<(&[u8], Option<usize>)> = lines(code)
+        .map(|line| {
+            let text = strings::trim_unicode_whitespace_start(line);
+            let is_fence = text.starts_with(b"```");
+            let is_outside = is_fence || template_depth == 0;
+            template_depth = if is_fence {
+                0
+            } else {
+                update_template_depth(line, template_depth)
+            };
+            (
+                line,
+                (is_outside && !text.is_empty()).then_some(line.len() - text.len()),
+            )
+        })
+        .collect();
+    let indent = lines_with_indent.iter().filter_map(|it| it.1).min();
+    let mut result = Vec::with_capacity(code.len());
+    for (index, (line, own_indent)) in lines_with_indent.iter().enumerate() {
+        if index > 0 {
+            result.push(b'\n');
+        }
+        let start = own_indent.and(indent).unwrap_or(0);
+        result.extend_from_slice(line.get(start..).unwrap_or(line));
+    }
+    result
+}
+
+/// Returns the description `raw` of a tag, without the indentation that its lines share. Each line after the first is
+/// indented by `continuation` columns once it's formatted.
+pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
+    let raw = strings::trim_unicode_whitespace_end(raw);
+    // The description starts on the line after the tag's.
+    let first_line = (raw.split(|byte| *byte == b'\n').skip(1))
+        .find(|line| !strings::is_all_unicode_whitespace(line))
+        .filter(|_| trim_start_matches(raw, |c| c == ' ').starts_with(b"\n"));
+    if first_line.is_some() {
+        let dedented = dedent_lines(raw, usize::MAX);
+        return strings::trim_unicode_whitespace(&dedented).to_vec();
+    }
+    let raw = strings::trim_unicode_whitespace_start(raw);
+    let Some((first, rest)) = strings::split_once_char(raw, b'\n') else {
+        return raw.to_vec();
+    };
+    let shared = lines(rest)
+        .filter(|line| !strings::is_all_unicode_whitespace(line))
+        .map(|line| line.len() - strings::trim_unicode_whitespace_start(line).len())
+        .min();
+    // If all the lines are indented by this much, they're a block of code. Otherwise they line up with the first.
+    let indent = match shared == Some(continuation + 4) {
+        true => continuation,
+        false => usize::MAX,
+    };
+    [first, b"\n", &dedent_lines(rest, indent)].concat()
+}
+
+/// Returns the description `raw` with its empty lines and indentation if those mean something in Markdown: there are
+/// several paragraphs, code or a nested list. prettier-plugin-jsdoc drops them after most tags.
+fn description_with_blocks(raw: &[u8]) -> Option<Vec<u8>> {
+    let description = dedent_description(raw, JsdocFormatter::CONTINUATION_INDENT.len());
+    if !strings::contains_char(&description, b'\n') {
+        return None;
+    }
+    let has_blocks = lines(&description).any(|line| {
+        let text = strings::trim_unicode_whitespace_start(line);
+        text.is_empty()
+            || starts_with_fence(text)
+            || (text.len() < line.len() && list_marker(text).is_some())
+    });
+    has_blocks.then_some(description)
+}
+
+fn starts_with_fence(text: &[u8]) -> bool {
+    text.starts_with(b"```") || text.starts_with(b"~~~")
+}
+
 /// True if there's an empty line between a tag and `raw`, the text that follows it.
 fn starts_with_blank_line(raw: &[u8]) -> bool {
     let rest = trim_start_matches(raw, |c| c == ' ');
@@ -61,7 +142,10 @@ fn split_dash(text: &[u8]) -> (bool, &[u8]) {
 
 /// Appends `. Default is `value``.
 fn push_default(out: &mut Vec<u8>, value: &[u8]) {
-    if !out.is_empty() {
+    let last_line = strings::last_index_of_char(out, b'\n').map_or(0, |at| at + 1);
+    if starts_with_fence(strings::trim_unicode_whitespace_start(&out[last_line..])) {
+        out.extend_from_slice(b"\n\n");
+    } else if !out.is_empty() {
         out.extend_from_slice(if matches!(out.last(), Some(b'.' | b'!' | b'?')) {
             b" "
         } else {
@@ -76,7 +160,17 @@ fn push_default(out: &mut Vec<u8>, value: &[u8]) {
 impl JsdocFormatter<'_> {
     pub(super) fn format_example_tag(&mut self, normalized_kind: &[u8], tag: JSDocTag<'_>) {
         let raw_text = tag.comment().parsed_preserving_whitespace();
-        let mut code = strings::trim_unicode_whitespace(&raw_text);
+        // It's indented once it's formatted.
+        let dedented;
+        let code = strings::trim_unicode_whitespace(
+            match trim_start_matches(&raw_text, |c| c == ' ').strip_prefix(b"\n") {
+                Some(rest) => {
+                    dedented = dedent_code(rest);
+                    &dedented
+                }
+                None => &raw_text,
+            },
+        );
         let out = self.content_lines.begin_line();
         out.push(b'@');
         out.extend_from_slice(normalized_kind);
@@ -87,7 +181,9 @@ impl JsdocFormatter<'_> {
         {
             out.extend_from_slice(b" <caption>");
             out.extend_from_slice(&rest[..end + END.len()]);
-            code = strings::trim_unicode_whitespace(&rest[end + END.len()..]);
+            let rest = &rest[end + END.len()..];
+            let rest = dedent_code(rest.strip_prefix(b"\n").unwrap_or(rest));
+            return self.format_example_code(strings::trim_unicode_whitespace(&rest));
         }
         self.format_example_code(code);
     }
@@ -96,11 +192,17 @@ impl JsdocFormatter<'_> {
     fn push_formatted_code_lines(&mut self, code: &[u8], indent: &[u8]) {
         let mut template_depth = 0;
         for line in lines(code) {
+            // Text and several fenced blocks, which the fence around this doesn't know about.
+            let is_fence = strings::trim_unicode_whitespace_start(line).starts_with(b"```");
             let out = self.content_lines.begin_line();
-            if !line.is_empty() && template_depth == 0 {
+            if !line.is_empty() && (template_depth == 0 || is_fence) {
                 out.extend_from_slice(indent);
             }
             out.extend_from_slice(line);
+            if is_fence {
+                template_depth = 0;
+                continue;
+            }
             template_depth = update_template_depth(line, template_depth);
         }
     }
@@ -170,7 +272,8 @@ impl JsdocFormatter<'_> {
             };
             match formatted {
                 Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
-                None => self.push_raw_code_lines(inner_code, indent),
+                // The indentation can be part of the language.
+                None => self.push_formatted_code_lines(inner_code, indent),
             }
         }
         self.content_lines.push([indent, closing_fence].concat());
@@ -268,7 +371,7 @@ impl JsdocFormatter<'_> {
                         } else {
                             raw_inner
                         });
-                        strings::replace_owned(&stripped, b"*", b" any ")
+                        replace_any_type(&stripped).into_owned()
                     }
                     false => normalized_type.to_vec(),
                 };
@@ -418,7 +521,11 @@ impl JsdocFormatter<'_> {
         // `@param {Type} name -` and the description on the next line.
         if has_dash && first_text.is_empty() && has_remaining {
             self.content_lines.push([&tag_line[..], b" -"].concat());
-            self.push_wrapped_desc(&remaining_desc);
+            let mut description = strings::trim_unicode_whitespace_end(&remaining_desc).to_vec();
+            if let Some(value) = default_value_for_desc {
+                push_default(&mut description, value);
+            }
+            self.push_wrapped_desc(&description);
             return;
         }
         let mut full_desc = first_text.into_owned();
@@ -431,19 +538,17 @@ impl JsdocFormatter<'_> {
         }
         if let Some(value) = default_value_for_desc {
             // Added even if there's nothing before it.
-            full_desc.extend_from_slice(if matches!(full_desc.last(), Some(b'.' | b'!' | b'?')) {
-                b" "
+            if full_desc.is_empty() {
+                full_desc.extend_from_slice(b". ");
+                full_desc.extend_from_slice(&[b"Default is `", value, b"`"].concat());
             } else {
-                b". "
-            });
-            full_desc.extend_from_slice(b"Default is `");
-            full_desc.extend_from_slice(value);
-            full_desc.push(b'`');
+                push_default(&mut full_desc, value);
+            }
         }
         let first_word_width = strings::split_unicode_whitespace(&full_desc)
             .next()
             .map_or(0, strings::element_length_utf8_into_utf16);
-        if prefix_len + first_word_width > self.wrap_width {
+        if prefix_len + first_word_width > self.wrap_width && !full_desc.starts_with(b"@") {
             if has_dash {
                 tag_line.extend_from_slice(b" -");
             }
@@ -494,7 +599,9 @@ impl JsdocFormatter<'_> {
             self.push_type(&mut tag_line, &normalized_type, has_no_space_before_type);
         }
 
-        let parsed = comment_part.parsed();
+        let with_blocks = description_with_blocks(&comment_part.parsed_preserving_whitespace());
+        let has_blocks = with_blocks.is_some();
+        let parsed = with_blocks.unwrap_or_else(|| comment_part.parsed());
         let desc_normalized =
             normalize_markdown_emphasis(strings::trim_unicode_whitespace(&parsed));
         let desc_text = strings::trim_unicode_whitespace(&desc_normalized);
@@ -526,11 +633,34 @@ impl JsdocFormatter<'_> {
             return;
         }
 
+        if starts_with_fence(&desc_text) {
+            self.content_lines.push(tag_line);
+            self.content_lines.push_empty();
+            // Without a language the code would lose its fence, and with that what sets it off from the tag.
+            let without_language = desc_text.strip_prefix(b"```\n");
+            if let Some(end) = without_language.and_then(|it| strings::index_of(it, b"\n```")) {
+                let end = end + b"```\n".len() + b"\n```".len();
+                self.push_indented_desc(Self::CONTINUATION_INDENT, &desc_text[..end]);
+                let rest = strings::trim_unicode_whitespace(&desc_text[end..]);
+                if !rest.is_empty() {
+                    self.content_lines.push_empty();
+                    self.push_wrapped_desc(rest);
+                }
+                return;
+            }
+            self.push_wrapped_desc_after_blank_line(
+                &desc_text,
+                Self::CONTINUATION_INDENT,
+                self.indented_width(),
+            );
+            return;
+        }
         // The dash isn't a list marker.
         let (has_dash, desc_text) = split_dash(&desc_text);
         let prefix = [&tag_line[..], if has_dash { b" - " } else { b" " }].concat();
         let prefix_len = strings::element_length_utf8_into_utf16(&prefix);
-        if prefix_len + strings::element_length_utf8_into_utf16(desc_text) <= self.wrap_width
+        if (!has_blocks
+            && prefix_len + strings::element_length_utf8_into_utf16(desc_text) <= self.wrap_width)
             || desc_text.is_empty()
         {
             self.content_lines.push([&prefix[..], desc_text].concat());
@@ -539,7 +669,7 @@ impl JsdocFormatter<'_> {
         let first_word_width = strings::split_unicode_whitespace(desc_text)
             .next()
             .map_or(0, strings::element_length_utf8_into_utf16);
-        if prefix_len + first_word_width > self.wrap_width {
+        if prefix_len + first_word_width > self.wrap_width && !desc_text.starts_with(b"@") {
             self.content_lines.push(tag_line);
             self.push_wrapped_desc(desc_text);
         } else {
@@ -571,7 +701,13 @@ impl JsdocFormatter<'_> {
         let desc_starts_on_new_line =
             trim_start_matches(&raw_with_whitespace, |c| c == ' ').starts_with(b"\n");
 
-        let parsed = tag.comment().parsed();
+        let is_unknown = !is_known_tag(normalized_kind);
+        let skip_formatting = should_skip_description_formatting(normalized_kind);
+        let parsed = match skip_formatting || is_unknown {
+            true => None,
+            false => description_with_blocks(&raw_with_whitespace),
+        }
+        .unwrap_or_else(|| tag.comment().parsed());
         let desc_normalized =
             normalize_markdown_emphasis(strings::trim_unicode_whitespace(&parsed));
         let desc_text = strings::trim_unicode_whitespace(&desc_normalized);
@@ -597,14 +733,19 @@ impl JsdocFormatter<'_> {
                 true => find_balanced_brace_end(desc_text),
                 false => strings::index_of_any(desc_text, b" \t\n\x0C\r"),
             };
-            match name_end.map(|end| {
-                (
-                    &desc_text[..end],
-                    strings::trim_unicode_whitespace_start(&desc_text[end..]),
-                )
-            }) {
-                Some((name, description)) if !description.is_empty() => {
-                    Cow::Owned([name, b" ", &capitalize_first(description)].concat())
+            match name_end.map(|end| desc_text.split_at(end)) {
+                Some((name, rest)) if !strings::is_all_unicode_whitespace(rest) => {
+                    let description = strings::trim_unicode_whitespace_start(rest);
+                    let gap: &[u8] = if rest.starts_with(b"\n\n") {
+                        b"\n\n"
+                    } else if rest.starts_with(b"\n")
+                        && (starts_with_fence(description) || list_marker(description).is_some())
+                    {
+                        b"\n"
+                    } else {
+                        b" "
+                    };
+                    Cow::Owned([name, gap, &capitalize_first(description)].concat())
                 }
                 _ => Cow::Borrowed(desc_text),
             }
@@ -613,7 +754,6 @@ impl JsdocFormatter<'_> {
         } else {
             Cow::Borrowed(desc_text)
         };
-        let skip_formatting = should_skip_description_formatting(normalized_kind);
 
         if has_leading_blank_line {
             self.content_lines.push(tag_line);
@@ -631,7 +771,9 @@ impl JsdocFormatter<'_> {
             }
             return;
         }
-        if matches!(normalized_kind, b"remarks" | b"privateRemarks") {
+        // At the start of a line, `@scope/package` would be a tag.
+        if matches!(normalized_kind, b"remarks" | b"privateRemarks") && !desc_text.starts_with(b"@")
+        {
             self.content_lines.push(tag_line);
             self.push_wrapped_desc(&desc_text);
             return;
@@ -654,7 +796,6 @@ impl JsdocFormatter<'_> {
         }
 
         let prefix_len = strings::element_length_utf8_into_utf16(&prefix);
-        let is_unknown = !is_known_tag(normalized_kind);
         let skip_wrapping = skip_formatting || is_unknown;
         if skip_wrapping && desc_starts_on_new_line {
             self.content_lines.push(tag_line);
@@ -681,6 +822,7 @@ impl JsdocFormatter<'_> {
                 .next()
                 .map_or(0, strings::element_length_utf8_into_utf16)
             > self.wrap_width
+            && !desc_text.starts_with(b"@")
         {
             self.content_lines.push(tag_line);
             self.push_wrapped_desc(&desc_text);

@@ -5,6 +5,7 @@ use super::line_buffer::LineBuffer;
 use super::markdown::format_description;
 use super::normalize::normalize_tag_kind;
 use super::param_order::reorder_param_tags;
+use super::tag_formatters::dedent_description;
 use super::text::trim_end_matches;
 use crate::options::{CommentLineStrategy, FormatOptions, IndentStyle, JsdocOptions, QuoteStyle};
 use crate::stack::Stack;
@@ -58,7 +59,7 @@ impl JsdocFormatter<'_> {
                 effective_tags.push((tag, normalized_kind));
                 continue;
             }
-            let parsed = tag.comment().parsed();
+            let parsed = dedent_description(&tag.comment().parsed_preserving_whitespace(), 0);
             let parsed = strings::trim_unicode_whitespace(&parsed);
             if !parsed.is_empty() {
                 if !merged_description.is_empty() {
@@ -78,18 +79,20 @@ impl JsdocFormatter<'_> {
         }
 
         if !merged_description.is_empty() {
+            let prefix: &[u8] = match self.options.description_tag {
+                true => b"@description ",
+                false => b"",
+            };
             let description = format_description(
                 &merged_description,
                 self.wrap_width,
-                0,
+                prefix.len(),
                 self.options.capitalize_descriptions,
                 self.format_options,
                 self.stack,
             );
             let out = self.content_lines.begin_line();
-            if self.options.description_tag {
-                out.extend_from_slice(b"@description ");
-            }
+            out.extend_from_slice(prefix);
             out.extend_from_slice(&description);
         }
 

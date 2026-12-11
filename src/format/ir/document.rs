@@ -63,6 +63,10 @@ struct State {
     last_line: u32,
     last_space: u32,
     last_group_id: u32,
+    /// How many levels of indentation are open.
+    indentation: u32,
+    /// How many alignments are open.
+    alignments: u32,
 }
 
 #[derive(Default)]
@@ -181,18 +185,25 @@ impl Tracker {
                     self.state.is_in_line_suffix = true;
                 }
                 Tag::EndConditionalContent | Tag::EndLineSuffix => self.end_content(index),
-                Tag::StartIndentWithLine(mode) | Tag::EndIndentWithLine(mode) => {
+                Tag::StartIndentWithLine(mode) => {
+                    self.state.indentation += 1;
                     self.line(mode, index)
                 }
+                Tag::EndIndentWithLine(mode) => {
+                    self.state.indentation = self.state.indentation.saturating_sub(1);
+                    self.line(mode, index)
+                }
+                Tag::StartIndent => self.state.indentation += 1,
+                Tag::EndIndent => self.state.indentation = self.state.indentation.saturating_sub(1),
+                Tag::StartIndentIfGroupBreaks(_) => self.state.indentation += 1,
+                Tag::EndIndentIfGroupBreaks(_) => {
+                    self.state.indentation = self.state.indentation.saturating_sub(1)
+                }
+                Tag::StartAlign(_) => self.state.alignments += 1,
+                Tag::EndAlign => self.state.alignments = self.state.alignments.saturating_sub(1),
                 // These only affect indentation, or nothing at all.
-                Tag::StartIndent
-                | Tag::EndIndent
-                | Tag::StartAlign(_)
-                | Tag::EndAlign
-                | Tag::StartDedent(_)
+                Tag::StartDedent(_)
                 | Tag::EndDedent(_)
-                | Tag::StartIndentIfGroupBreaks(_)
-                | Tag::EndIndentIfGroupBreaks(_)
                 | Tag::StartFill
                 | Tag::EndFill
                 | Tag::StartEntry
@@ -201,6 +212,17 @@ impl Tracker {
                 | Tag::EndLabelled => {}
             },
         }
+    }
+
+    /// The columns that a line is indented by that starts after the last element that was recorded, if all groups around
+    /// it break. `None` in content that's written somewhere else later, because it can be indented there.
+    pub(crate) fn indentation(&self, indent_width: u32) -> Option<u32> {
+        let is_captured = self.frames.iter().any(|it| it.kind == FrameKind::Skipped);
+        // Nearly all alignments are by two columns.
+        (!is_captured).then(|| {
+            let state = &self.state;
+            (state.indentation.saturating_mul(indent_width)).saturating_add(state.alignments * 2)
+        })
     }
 
     /// True if `Storage::will_break` is true for the elements written from `start` on. `start` must be inside the
@@ -327,6 +349,8 @@ impl Tracker {
             self.state = State {
                 last_break: self.state.last_break,
                 last_will_break: self.state.last_will_break,
+                indentation: self.state.indentation,
+                alignments: self.state.alignments,
                 ..saved
             };
             if kind == FrameKind::Unknown {

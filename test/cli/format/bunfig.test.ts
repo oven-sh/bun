@@ -488,6 +488,221 @@ export function add(a, b) {}
     expect(over.files["a.js"]).toBe(table.files["a.js"]);
   });
 
+  // What oxfmt prints here means something else than the input, or changes when it's formatted again.
+  test.each<[string, string, string]>([
+    [
+      "types keep their meaning",
+      `/**
+ * @param {Array<A & B>} a
+ * @param {Array<keyof T>} b
+ * @param {Array<readonly string[]>} c
+ * @param {Array<T extends U ? X : Y>} d
+ * @param {Array<(A)|(B)>} e
+ * @param {ns.Array<T>} f
+ * @param {?() => void} g
+ * @param {?function(string): number} h
+ * @param {"a*b"
+ *   | "c"} i
+ * @param {Array<A|B>} j
+ * @param {Array<typeof x>} k
+ * @param {*} l
+ */
+function f(a, b, c, d, e, f, g, h, i, j, k, l) {}
+`,
+      `/**
+ * @param {(A & B)[]} a
+ * @param {(keyof T)[]} b
+ * @param {(readonly string[])[]} c
+ * @param {(T extends U ? X : Y)[]} d
+ * @param {(A | B)[]} e
+ * @param {ns.Array<T>} f
+ * @param {(() => void) | null} g
+ * @param {(function(string): number) | null} h
+ * @param {"a*b" | "c"} i
+ * @param {(A | B)[]} j
+ * @param {typeof x[]} k
+ * @param {any} l
+ */
+function f(a, b, c, d, e, f, g, h, i, j, k, l) {}
+`,
+    ],
+    [
+      "asterisks and underscores that aren't emphasis stay",
+      `/**
+ * 2*3*4 and a*b*c, *x*
+ *
+ * @param {number} a __dirname, __filename, 2*3*4, *x* and __y__
+ */
+function f(a) {}
+`,
+      `/**
+ * 2*3*4 and a*b*c, _x_
+ *
+ * @param {number} a __dirname, __filename, 2*3*4, _x_ and **y**
+ */
+function f(a) {}
+`,
+    ],
+    [
+      "the descriptions of tags keep their paragraphs and code",
+      `/**
+ * @remarks
+ * First.
+ *
+ * Second:
+ *
+ * \`\`\`js
+ * if (a) {
+ *   b();
+ * }
+ * \`\`\`
+ *
+ * @returns {string} First.
+ *
+ * Second:
+ *
+ * \`\`\`yaml
+ * a:
+ *   b: 1
+ * \`\`\`
+ *
+ * @description One.
+ *
+ * Two.
+ */
+function f() {}
+`,
+      `/**
+ * One.
+ *
+ * Two.
+ *
+ * @remarks
+ *   First.
+ *
+ *   Second:
+ *
+ *   \`\`\`js
+ *   if (a) {
+ *     b();
+ *   }
+ *   \`\`\`
+ *
+ * @returns {string} First.
+ *
+ *   Second:
+ *
+ *   \`\`\`yaml
+ *   a:
+ *     b: 1
+ *   \`\`\`
+ */
+function f() {}
+`,
+    ],
+    [
+      "a fenced example keeps its indentation",
+      `/**
+ * @example
+ * \`\`\`
+ * import a from "a";
+ * a(1);
+ * \`\`\`
+ *
+ * @example
+ *   \`\`\`yaml
+ *   a:
+ *     b: 1
+ *   \`\`\`
+ */
+function f() {}
+`,
+      `/**
+ * @example
+ *   \`\`\`
+ *   import a from "a";
+ *   a(1);
+ *   \`\`\`
+ *
+ * @example
+ *   \`\`\`yaml
+ *   a:
+ *     b: 1
+ *   \`\`\`
+ */
+function f() {}
+`,
+    ],
+    [
+      "a default value that follows a description on its own line stays",
+      `/**
+ * @param {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa} [bbbbbbbbbbbbbbbbbb=ccccccccccc] - The value. Default is \`ccccccccccc\`
+ */
+function f(bbbbbbbbbbbbbbbbbb) {}
+`,
+      `/**
+ * @param {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa} [bbbbbbbbbbbbbbbbbb=ccccccccccc] -
+ *   The value. Default is \`ccccccccccc\`
+ */
+function f(bbbbbbbbbbbbbbbbbb) {}
+`,
+    ],
+    [
+      "no line starts with a package's name, which would be a tag",
+      `/**
+ * One two three four five six seven eight nine ten eleven twelve thirteen from @scope/package.
+ */
+function f() {}
+`,
+      `/** One two three four five six seven eight nine ten eleven twelve thirteen from @scope/package. */
+function f() {}
+`,
+    ],
+    [
+      "the width doesn't depend on the indentation in the source",
+      `class A {
+        /**
+         * One two three four five six seven eight nine ten eleven twelve thirteen fourteen.
+         */
+        b() {}
+}
+`,
+      `class A {
+  /**
+   * One two three four five six seven eight nine ten eleven twelve thirteen
+   * fourteen.
+   */
+  b() {}
+}
+`,
+    ],
+    [
+      "a type after `return` that gets several lines doesn't end the statement",
+      `function f(a) {
+  return /** @type {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | Ccccccccc} */ (a);
+}
+`,
+      `function f(a) {
+  return (
+    /**
+     * @type {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+     *   | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+     *   | Ccccccccc}
+     */ (a)
+  );
+}
+`,
+    ],
+  ])("%s", async (_, input, output) => {
+    const [first, second] = await Promise.all([
+      format({ "a.js": input }, ["--jsdoc", "--print-width=80", "a.js"]),
+      format({ "a.js": output }, ["--jsdoc", "--print-width=80", "a.js"]),
+    ]);
+    expect(first.files["a.js"]).toBe(output);
+    expect(second.files["a.js"]).toBe(output);
+    expect(first.exitCode).toBe(0);
+  });
+
   test.each([
     [`jsdoc = "all"`, "expected boolean or object but received string"],
     ["jsdoc = { capitalize = true }", `Unknown key "capitalize" in [fmt.jsdoc]\n`],

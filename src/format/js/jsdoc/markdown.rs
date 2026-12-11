@@ -9,7 +9,7 @@ use super::wrap::{format_table_block, wrap_paragraph, wrap_plain_paragraphs};
 use crate::markdown::ast::{Kind, Node, NodeId, ReferenceType, Tree};
 use crate::options::{FormatOptions, LineWrappingStyle};
 use crate::stack::Stack;
-use crate::text::first_char;
+use crate::text::{first_char, last_char};
 use bun_core::strings;
 use std::borrow::Cow;
 
@@ -357,7 +357,25 @@ impl<'a> Serializer<'a> {
         };
         match node.kind {
             Kind::Text | Kind::Html => out.extend_from_slice(self.str(node.value)),
-            Kind::Emphasis => wrapped(b"_", out),
+            Kind::Emphasis => {
+                // `_` next to a letter doesn't delimit emphasis.
+                let is_part_of_word = |char: Option<(char, usize)>| {
+                    char.is_some_and(|(char, _)| char.is_alphanumeric() || char == '_')
+                };
+                let before = self.source.get(..node.start as usize).unwrap_or_default();
+                let after = self.source.get(node.end as usize..).unwrap_or_default();
+                // Nor does it next to another `_`.
+                let content = (node.start as usize + 1)..(node.end as usize).saturating_sub(1);
+                let content = self.source.get(content).unwrap_or_default();
+                match is_part_of_word(last_char(before))
+                    || is_part_of_word(first_char(after))
+                    || content.starts_with(b"_")
+                    || content.ends_with(b"_")
+                {
+                    true => wrapped(b"*", out),
+                    false => wrapped(b"_", out),
+                }
+            }
             Kind::Strong => wrapped(b"**", out),
             Kind::Delete => wrapped(b"~~", out),
             Kind::InlineCode => {
@@ -864,11 +882,18 @@ impl<'a> Serializer<'a> {
         }
         .map_or(Cow::Borrowed(value), Cow::Owned);
         if lang.is_some_and(|lang| !lang.is_empty()) || self.prefer_code_fences {
-            lines.push([b"```", lang.unwrap_or_default()].concat());
+            // The fence is longer than any run of backticks that starts a line of the code.
+            let longest_run = super::text::lines(&formatted)
+                .map(strings::trim_unicode_whitespace_start)
+                .map(|line| line.iter().take_while(|byte| **byte == b'`').count())
+                .max()
+                .unwrap_or(0);
+            let fence = vec![b'`'; (longest_run + 1).max(3)];
+            lines.push([&fence[..], lang.unwrap_or_default()].concat());
             for line in super::text::lines(&formatted) {
                 lines.push(line);
             }
-            lines.push(b"```");
+            lines.push(fence);
             return;
         }
         // Without a language it's indented by exactly four spaces.

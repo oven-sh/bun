@@ -1729,11 +1729,12 @@ pub struct Provenance<'s> {
     pub origin: UnionOrigin<'s>,
     /// True if `alias` is the enum whose declared type this is (`enumType.flags |= TypeFlagsEnumLiteral`).
     pub is_enum: bool,
-    /// For a mapped type that `instantiateConstituent` created: the key under which
-    /// `getObjectTypeInstantiation` stores the result of that `instantiateMappedType`. `None` means
-    /// it's the type's own key: its type arguments and its alias. Also for a result that's a union
-    /// of such types and couldn't contain type variables, and for a mapped type that's no longer
-    /// under its key (`InstantiationKey::nesting`).
+    /// For a mapped type that isn't under its own key, its type arguments and its alias: the key under which
+    /// `getObjectTypeInstantiation` stores the result of the `instantiateMappedType` that created it. `None` means
+    /// it's the type's own key, where `getMappedTypeConstituentInstantiation` caches what it creates. It caches
+    /// nothing for a type parameter that the mapper maps, so that type has the key of the caller. Also for a result
+    /// that's a union, couldn't contain type variables and has a member with `ObjectFlags::HAS_OTHER_INSTANTIATION`,
+    /// and for a mapped type that's no longer under its key (`InstantiationKey::nesting`).
     pub stored_under: Option<InstantiationKey>,
     /// `ObjectFlagsArrayLiteral`: the clone of a type reference that `createArrayLiteralType`
     /// creates (`cloneTypeReference`), once per reference.
@@ -1763,6 +1764,8 @@ pub struct InstantiationKey {
     /// Number of `getObjectTypeInstantiation` calls with this key that were further up the stack
     /// from the one that created the type. None of them found an entry, and each assigns
     /// `instantiations[key]` when it returns, so the type that stays under the key is the one with 0.
+    /// A type that `getMappedTypeConstituentInstantiation` caches is the result of each of them, unless
+    /// one maps `any` to an array.
     pub nesting: u8,
 }
 

@@ -2763,21 +2763,21 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `hasArrayOrTypeTypeConstraint`, which `instantiateMappedType` calls unless
-    /// `findResolutionCycleStartIndex` finds the base constraint of `type_variable`.
-    fn has_array_or_tuple_type_constraint(&mut self, type_variable: TypeId) -> bool {
+    /// `findResolutionCycleStartIndex` finds the base constraint of `type_variable`. `None` then.
+    fn has_array_or_tuple_type_constraint(&mut self, type_variable: TypeId) -> Option<bool> {
         if self.is_resolving(Query::Constraint(type_variable)) {
             self.task.closed_a_cycle = true;
-            return false;
+            return None;
         }
         self.array_or_tuple_constraint_requests
             .push(self.stack.len());
         let constraint = self.constraint_of_type_param(type_variable);
         self.array_or_tuple_constraint_requests.pop();
-        constraint.is_some_and(|it| self.every_type(it, |c, m| c.is_array_or_tuple(m)))
+        Some(constraint.is_some_and(|it| self.every_type(it, |c, m| c.is_array_or_tuple(m))))
     }
 
     /// `instantiateConstituent`: the mapped type over the keys of `source`, with `t` (not a union)
-    /// substituted for `source`. `given` is `InstantiationKey::alias`.
+    /// substituted for `source`. `mapper` and `given` (`InstantiationKey::alias`) are the key of the caller.
     fn instantiate_mapped_constituent(
         &mut self,
         file: FileId,
@@ -2798,18 +2798,31 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mapped = self.mapped_decl(file, node);
         let one = self.prepend_type_mapping(source, t, mapper);
-        // `instantiateAnonymousType(t, prependTypeMapping(typeVariable, s, m), nil)`
-        let anonymous = |c: &mut Self| {
+        // `getMappedTypeConstituentInstantiation`. `is_any_in_cycle`: `t` is `any`, and the constraint of `source`,
+        // which tells if `any` is mapped as an array, is being resolved.
+        let anonymous = |c: &mut Self, is_any_in_cycle: bool| {
             let created = TypeData::Anon {
                 origin: Origin::Mapped(file, node),
                 mapper: one,
             };
-            // `getObjectTypeInstantiation` stores the result under `m` and the alias.
             let nesting = c.nesting_of_mapped_instantiation();
-            if one == mapper && given.is_none() && nesting == 0 {
+            let is_key_of_caller = one == mapper && given.is_none();
+            // `mapper.Map(typeVariable) == s`. The type is cached under its own key then, `one` and the alias of the
+            // node, so it's the same type for every caller. Otherwise `t` is a type parameter that `mapper` maps, `one`
+            // maps `source` to what that is mapped to, and only `getObjectTypeInstantiation` stores the type, under
+            // the key of the caller.
+            let is_cached = (c.types().map(mapper, t)).is_none_or(|mapped| mapped == t);
+            // An outer call with the same key gets that constraint later. If it maps `any` as an array, it assigns the
+            // array under the key, where an instantiation of this type finds it if the type could contain type
+            // variables.
+            let may_be_replaced = is_any_in_cycle
+                && is_key_of_caller
+                && nesting != 0
+                && c.could_type_arguments_contain_type_variables(mapper);
+            if (is_cached && !may_be_replaced) || (is_key_of_caller && nesting == 0) {
                 return c.intern(created);
             }
-            // It sets its result's flag from the type arguments. For a union member,
+            // `getObjectTypeInstantiation` sets its result's flag from the type arguments. For a union member,
             // `couldContainTypeVariables` computes the flag instead, and it's true for every mapped type.
             let distributed = c.types().map(mapper, source).unwrap_or(source);
             let distributed = c.reduced(distributed);
@@ -2834,7 +2847,7 @@ impl<'p, 's> Checker<'p, 's> {
             )
         };
         if mapped.name_ty.is_some() {
-            return anonymous(self);
+            return anonymous(self, false);
         }
         let param = self.type_param(file, mapped.param);
         // `instantiateMappedTypeTemplate`
@@ -2858,9 +2871,12 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         // `any` for a `T` constrained to arrays or tuples is mapped as an array.
-        let any_as_array = self.has_any_flag(t) && self.has_array_or_tuple_type_constraint(source);
+        let any_as_array = match self.has_any_flag(t) {
+            true => self.has_array_or_tuple_type_constraint(source),
+            false => Some(false),
+        };
         // `instantiateMappedArrayType`
-        if any_as_array || self.array_element(t).is_some() {
+        if any_as_array == Some(true) || self.array_element(t).is_some() {
             let element = template(self, one, TypeId::NUMBER, true);
             if self.is_error_type(element) {
                 return TypeId::ERROR;
@@ -2949,7 +2965,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .collect();
             return self.intersection(&members);
         }
-        anonymous(self)
+        anonymous(self, any_as_array.is_none())
     }
 
     /// `getKnownKeysOfTupleType`: the indexes before the first variable-length element, and the

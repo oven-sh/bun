@@ -6256,7 +6256,8 @@ impl<'p, 's> Checker<'p, 's> {
             // `checkExpressionCached` does store, and then nothing visits the expression or any
             // part of it again, except a visit that's already in progress further down.
             if let Query::Expr(file, e) = q
-                && self.is_checked_by_check_expression_cached(file, e)
+                && (self.is_checked_by_check_expression_cached(file, e)
+                    || self.is_checked_for_assignment_declaration(file, e, at))
                 && !self.quick_initializers.iter().any(|quick| quick.1 == at)
                 && !self.stack[..at].contains(&q)
             {
@@ -6265,6 +6266,41 @@ impl<'p, 's> Checker<'p, 's> {
             self.frames[at].has_read_members_in_place |=
                 matches!(q, Query::Expr(..) | Query::LiteralProp(..));
         }
+    }
+
+    /// True if `getAssignmentDeclarationInitializerType` is what checks `e`, the query at `stack[at]`: an assignment to
+    /// `module.exports` or to a property of `exports` assigns `e`, and the query below isn't the check of the
+    /// assignment. That's a `checkExpressionCached`, whereas `checkBinaryExpression` checks `e` again.
+    fn is_checked_for_assignment_declaration(&self, file: FileId, e: ExprId, at: usize) -> bool {
+        use crate::bind::{JsDeclarationKind, Parent, assignment_declaration_kind};
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let is_assigned_by = |parent: ExprId, value: ExprId| {
+            parent.is_some()
+                && matches!(hir[parent].kind, ExprKind::Assign { value: assigned, .. } if assigned == value)
+        };
+        let Parent::Expr(parent) = bound.parent_of_expr(e) else {
+            return false;
+        };
+        let is_checked_by_assignment =
+            at.checked_sub(1).map(|below| self.stack[below]) == Some(Query::Expr(file, parent));
+        if !is_assigned_by(parent, e) || is_checked_by_assignment {
+            return false;
+        }
+        // `GetRightMostAssignedExpression`
+        let (mut assignment, mut value) = (parent, e);
+        while is_assigned_by(assignment, value) {
+            if matches!(
+                assignment_declaration_kind(hir, assignment),
+                JsDeclarationKind::ModuleExports | JsDeclarationKind::ExportsProperty(_)
+            ) {
+                return true;
+            }
+            let Parent::Expr(outer) = bound.parent_of_expr(assignment) else {
+                return false;
+            };
+            (assignment, value) = (outer, assignment);
+        }
+        false
     }
 
     /// `getTypeOfVariableOrParameterOrProperty` has returned a type that isn't `links.resolvedType`, which a request in between

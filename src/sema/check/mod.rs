@@ -1440,6 +1440,7 @@ impl<'s> Program<'s> {
             is_deferred_node: Default::default(),
             deferred_diagnostics: Vec::new(),
             save_deferred_diagnostics: false,
+            is_producing_deferred_diagnostics: false,
             node_check_flags: Default::default(),
             within_unreachable_code: false,
             reported_unreachable_nodes: Default::default(),
@@ -3555,6 +3556,9 @@ pub struct Checker<'p, 's> {
     /// True from the start of a file's check until `produceDeferredDiagnostics`. A callback that's
     /// added later is never called.
     save_deferred_diagnostics: bool,
+    /// True while `produceDeferredDiagnostics` runs. `checkSourceFile` calls it outside of every source element, so
+    /// `c.currentNode` is nil until a callback enters a `checkExpression`. See `is_current_node_nil`.
+    is_producing_deferred_diagnostics: bool,
     /// `withinUnreachableCode`
     within_unreachable_code: bool,
     /// True if the call that `resolve_signature` is resolving was already being resolved.
@@ -6637,6 +6641,32 @@ impl<'p, 's> Checker<'p, 's> {
                 (file, start, end)
             }
         }
+    }
+
+    /// True if `c.currentNode` is nil where tsgo evaluates what's in progress: in `produceDeferredDiagnostics`, outside of
+    /// every `checkExpression`. A type node that's resolved on demand there has no `checkSourceElement` around it, and a
+    /// comparison doesn't set `currentNode` to its error node.
+    fn is_current_node_nil(&self) -> bool {
+        self.is_producing_deferred_diagnostics
+            && self.eager.len() <= self.loop_values.len()
+            && self.current_source_element.is_none()
+            && self.expression_without_query.is_none()
+            && !(self.stack.iter().zip(&self.frames))
+                .any(|(&q, frame)| !frame.is_quick_type && self.is_check_expression(q))
+    }
+
+    /// `TupleNormalizer.normalize`: the tuple would have 10,000 elements or more. Reports 2799 or 2800 at `c.currentNode`
+    /// and returns the error type. If `currentNode` is nil, nothing is reported, and what's in progress stores its
+    /// result like any other. So a later request from a node finds the error type and reports nothing either. Whether
+    /// a node asks first depends on the files that are checked before, so the task isn't trusted (`note_gave_up`).
+    pub(super) fn tuple_too_large(&mut self) -> TypeId {
+        if self.is_current_node_nil() {
+            self.note_gave_up();
+        } else {
+            let is_type_node = self.is_current_node_part_of_type_node();
+            self.error_at_current_node(if is_type_node { 2799 } else { 2800 });
+        }
+        TypeId::ERROR
     }
 
     /// `instantiateTypeWithAlias`, `getConditionalType`: an instantiation limit was hit. Reports

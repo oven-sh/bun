@@ -181,6 +181,7 @@ async function compile(program, variant) {
     bun,
     "compile",
     ...defines,
+    ...(variant === "workers" ? ["--conditions=pool"] : []),
     ...values["compile-flag"],
     `./${program}.mjs`,
     `--outfile=${executable(program, variant)}`,

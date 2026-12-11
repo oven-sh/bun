@@ -1167,12 +1167,13 @@ impl<'p, 's> Checker<'p, 's> {
     /// `inferToConditionalType`
     fn infer_to_conditional_type(&mut self, n: &mut Inference, source: TypeId, target: TypeId) {
         if matches!(self.data(source), TypeData::Cond { .. }) {
+            let source = self.non_distributed_conditional_type(source);
             for which in 0..4 {
                 let (s, t) = (
                     self.cond_piece(source, which),
                     self.cond_piece(target, which),
                 );
-                self.infer_types(n, self.non_distributed(s), t);
+                self.infer_types(n, s, t);
             }
             return;
         }

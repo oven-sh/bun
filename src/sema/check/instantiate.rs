@@ -603,13 +603,18 @@ impl<'p, 's> Checker<'p, 's> {
         let (scope, in_place) = (self.begin_scope(), self.members_in_place_hits);
         let mut pairs: smallvec::SmallVec<[(TypeId, TypeId); 8]> = smallvec::SmallVec::new();
         for &(param, value) in self.mapping_in_declaration_order(first).iter() {
-            pairs.push((param, self.instantiate(value, second)));
+            let new = match self.is_distributed_pair((param, value)) {
+                true => value,
+                false => self.instantiate(value, second),
+            };
+            pairs.push((param, new));
         }
         for &(param, value) in self.types().mapping(second) {
             if self.types().map(first, param).is_none() {
                 pairs.push((param, value));
             }
         }
+        self.keep_distributed_pairs_of_identity_only(&mut pairs);
         let composed = self.types().mapper_of(&pairs);
         // `resolveObjectTypeMembers` installs the members with the base types it has instantiated,
         // regardless of which members were installed in the meantime. See `members_in_place_hits`.
@@ -650,7 +655,7 @@ impl<'p, 's> Checker<'p, 's> {
                 types.map(second, param).unwrap_or(param)
             } else if types.instantiation_class(value) == InstantiationClass::Unchanged {
                 value
-            } else if instantiated.is_none() {
+            } else if instantiated.is_none() && !self.is_distributed_pair((param, value)) {
                 instantiated = Some(at);
                 value
             } else {
@@ -682,6 +687,10 @@ impl<'p, 's> Checker<'p, 's> {
             smallvec::SmallVec::with_capacity(mapping.len());
         let mut changed = false;
         for &(param, value) in mapping.iter() {
+            // What is left when a type argument changes is no identity instantiation: see `identity_instantiation_mapper`.
+            if self.is_distributed_pair((param, value)) {
+                continue;
+            }
             let new = if value == param {
                 self.types().map(second, param).unwrap_or(param)
             } else {
@@ -694,6 +703,71 @@ impl<'p, 's> Checker<'p, 's> {
             return first;
         }
         self.types().mapper_of(&pairs)
+    }
+
+    /// True if `pair` maps the distributed form of a type parameter back to the type parameter. Only the mapper of an
+    /// identity instantiation has such pairs: see `identity_instantiation_mapper`.
+    #[inline]
+    pub(super) fn is_distributed_pair(&self, pair: (TypeId, TypeId)) -> bool {
+        pair.0 != pair.1
+            && self.types().instantiation_class(pair.0)
+                == InstantiationClass::DistributedTypeParameter
+    }
+
+    /// Removes the pairs for which `is_distributed_pair` from `pairs`, unless every other pair maps a type parameter to
+    /// itself. With a type argument that isn't the type parameter, the pairs are those of an ordinary instantiation.
+    pub(super) fn keep_distributed_pairs_of_identity_only(
+        &self,
+        pairs: &mut SmallVec<[(TypeId, TypeId); 8]>,
+    ) {
+        let (mut has_distributed, mut is_identity) = (false, true);
+        for &pair in pairs.iter() {
+            if self.is_distributed_pair(pair) {
+                has_distributed = true;
+            } else {
+                is_identity &= pair.0 == pair.1;
+            }
+        }
+        if has_distributed && !is_identity {
+            pairs.retain(|pair| !self.is_distributed_pair(*pair));
+        }
+    }
+
+    /// `getObjectTypeInstantiation`, `getConditionalTypeInstantiation`: the instantiation of a type declared at `node`
+    /// with its outer type parameters as the type arguments is the declared type, except in a distributive context.
+    /// There the declared type references distributed type parameters, and the instantiation maps them back.
+    ///
+    /// `new` is the mapper of an instantiation of that type. If it maps every type parameter to itself, this returns
+    /// it with a pair for each distributed type parameter around `node`, which maps that to its type parameter.
+    /// `Types::mapped_type` then maps every distributed type parameter back, and `is_instantiating` holds, as for a
+    /// mapper that isn't nil in tsgo. Any other mapper has no such pair, so one type has one mapper.
+    pub(super) fn identity_instantiation_mapper(
+        &mut self,
+        file: FileId,
+        node: Node,
+        new: MapperId,
+    ) -> MapperId {
+        if new == MapperId::IDENTITY || self.is_instantiating(new) {
+            return new;
+        }
+        let distributed = self.distributed_type_params_around(file, node);
+        if distributed.is_empty() {
+            return new;
+        }
+        let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
+            SmallVec::from_slice(self.types().mapping(new));
+        for param in distributed {
+            pairs.push((param, self.non_distributed(param)));
+        }
+        self.types().mapper_of(&pairs)
+    }
+
+    /// True if a type or a signature has the mapper `new` after it was instantiated with `mapper`, and that makes it the
+    /// identity instantiation of the declared one: every type argument is the type parameter, and `mapper` isn't a
+    /// mapper of identity pairs, which is no mapper in tsgo and leaves the declared one as it is.
+    #[inline]
+    pub(super) fn is_identity_instantiation(&self, new: MapperId, mapper: MapperId) -> bool {
+        new != MapperId::IDENTITY && !self.is_instantiating(new) && self.is_instantiating(mapper)
     }
 
     /// `instantiate` with a mapper that tsgo has just created, so it isn't an active mapper.
@@ -909,6 +983,16 @@ impl<'p, 's> Checker<'p, 's> {
             if part != mapped && !own.contains(&part) {
                 pairs.push((part, mapped));
             }
+        }
+        // Every type parameter here maps to itself, as under `restrictiveMapper` where none has a constraint. That is
+        // still a mapper in tsgo: it maps the distributed check type of a conditional type back, which makes the
+        // identity instantiation of one that isn't instantiated. See `identity_instantiation_mapper`.
+        if pairs.is_empty() {
+            let instantiated = match self.data(t) {
+                TypeData::Cond { .. } => self.non_distributed_conditional_type(t),
+                _ => t,
+            };
+            return (instantiated, MapperId::IDENTITY);
         }
         let mapper = self.types().mapper_of(&pairs);
         (self.instantiate(t, mapper), mapper)
@@ -1609,7 +1693,10 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         };
         let (file, node) = (deferred.file, deferred.node);
-        let new = self.map_mapper(deferred.mapper, mapper);
+        let mut new = self.map_mapper(deferred.mapper, mapper);
+        if self.is_identity_instantiation(new, mapper) {
+            new = self.identity_instantiation_mapper(file, self.hir(file).node(node), new);
+        }
         let arguments = TypeArguments::deferred_in(file, node, new, self.arena);
         let reference = match self.data(ty) {
             TypeData::Ref { target, .. } => TypeData::Ref {
@@ -1694,6 +1781,25 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     _ => self.map_mapper(*own, mapper),
                 };
+                // `declaration` of `getObjectTypeInstantiation`, where the result may be an identity instantiation.
+                let new = match *origin {
+                    _ if !self.is_identity_instantiation(new, mapper) => new,
+                    Origin::TypeLiteral(file, node) | Origin::Mapped(file, node) => {
+                        self.identity_instantiation_mapper(file, self.hir(file).node(node), new)
+                    }
+                    Origin::ObjectLiteral(file, literal, ..)
+                    | Origin::WidenedLiteral(file, literal, ..) => {
+                        self.identity_instantiation_mapper(file, self.hir(file).node(literal), new)
+                    }
+                    Origin::ClassStatic(class) => match self.files().decls_of(class).first() {
+                        Some(&(file, declaration)) => {
+                            let declaration = self.hir(file).node(declaration);
+                            self.identity_instantiation_mapper(file, declaration, new)
+                        }
+                        None => new,
+                    },
+                    _ => new,
+                };
                 // A declared type has no mapper in tsgo. Here it has one of identity pairs.
                 let is_under_its_own_key = (self.types().provenance(ty))
                     .is_none_or(|provenance| provenance.stored_under.is_none());
@@ -1734,6 +1840,17 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     _ => self.map_mapper(*own, mapper),
                 };
+                let new = match decls.first() {
+                    // FOR SPEED: the binder knows the signatures inside a conditional type.
+                    Some(&(file, func))
+                        if (self.trees_of_any_file(file).bound.fns[func.idx()])
+                            .is_in_conditional_type
+                            && self.is_identity_instantiation(new, mapper) =>
+                    {
+                        self.identity_instantiation_mapper(file, self.hir(file).node(func), new)
+                    }
+                    _ => new,
+                };
                 self.intern_key(TypeKey::Fns { decls, mapper: new })
             }
             TypeData::Synth(shape) => {
@@ -1742,9 +1859,22 @@ impl<'p, 's> Checker<'p, 's> {
                 // else they mention. If it maps them to what they're already mapped to, the type is
                 // its own instantiation. See `Shape::mapper`.
                 let (mut shape, mut mapper, mut target) = (shape, mapper, None);
+                let mut new_mapper = shape.mapper;
                 if shape.instantiation_expression().is_some() || shape.mapper != MapperId::IDENTITY
                 {
-                    let new_mapper = self.map_mapper(shape.mapper, mapper);
+                    new_mapper = self.map_mapper(shape.mapper, mapper);
+                    new_mapper = match shape.instantiation_expression() {
+                        _ if !self.is_identity_instantiation(new_mapper, mapper) => new_mapper,
+                        Some(InstantiationExpression::TypeNode(file, node)) => {
+                            let node = self.hir(file).node(node);
+                            self.identity_instantiation_mapper(file, node, new_mapper)
+                        }
+                        Some(InstantiationExpression::Expr(file, e)) => {
+                            let node = self.hir(file).node(e);
+                            self.identity_instantiation_mapper(file, node, new_mapper)
+                        }
+                        None => new_mapper,
+                    };
                     if new_mapper == shape.mapper {
                         return ty;
                     }
@@ -1812,7 +1942,7 @@ impl<'p, 's> Checker<'p, 's> {
                 new.instantiation_target = target;
                 new.is_js_literal = shape.is_js_literal;
                 new.is_object_rest_type = shape.is_object_rest_type();
-                new.mapper = self.map_mapper(shape.mapper, mapper);
+                new.mapper = new_mapper;
                 let stored = self.end_scope_by_counters(scope);
                 if let Some(arguments) = shape.single_signature_arguments() {
                     // `new` has no arguments, so it never equals `shape`.
@@ -1839,7 +1969,11 @@ impl<'p, 's> Checker<'p, 's> {
                 if self.types().mapping(mapper).iter().all(|p| p.0 == p.1) {
                     return ty;
                 }
-                let new = self.map_mapper(*own, mapper);
+                let mut new = self.map_mapper(*own, mapper);
+                if self.is_identity_instantiation(new, mapper) {
+                    let conditional = self.hir(*file).node(*node);
+                    new = self.identity_instantiation_mapper(*file, conditional, new);
+                }
                 self.conditional_type(*file, *node, new)
             }
             // `instantiateReverseMappedType`
@@ -2050,6 +2184,7 @@ impl<'p, 's> Checker<'p, 's> {
             return created;
         };
         let arguments: Vec<TypeId> = (self.mapping_in_declaration_order(*outer).iter())
+            .filter(|pair| !self.is_distributed_pair(**pair))
             .map(|&(param, _)| self.types().map(inferred, param).unwrap_or(param))
             .collect();
         if arguments.is_empty() || !self.has_type_variables(created) {
@@ -2262,10 +2397,16 @@ impl<'p, 's> Checker<'p, 's> {
         if stored.len() + type_params.len() > pairs.inline_size() {
             pairs.reserve_exact(stored.len() + type_params.len());
         }
+        // The pairs of `own` for which `is_distributed_pair`.
+        let mut distributed: SmallVec<[(TypeId, TypeId); 2]> = SmallVec::new();
         if second != MapperId::IDENTITY && self.instantiates_only_type_parameters(stored) {
             let active = self.active_mappers.find(second);
             for &(param, value) in stored {
                 if !type_params.is_empty() && self.is_declared_among(param, file, type_params) {
+                    continue;
+                }
+                if self.is_distributed_pair((param, value)) {
+                    distributed.push((param, value));
                     continue;
                 }
                 let mut new = value;
@@ -2283,7 +2424,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else {
             for &(param, value) in self.mapping_in_declaration_order(own).iter() {
-                if !self.is_declared_among(param, file, type_params) {
+                if self.is_distributed_pair((param, value)) {
+                    distributed.push((param, value));
+                } else if !self.is_declared_among(param, file, type_params) {
                     let new = match self.is_this_of_thisless_interface(value) {
                         true => value,
                         false => self.instantiate(value, second),
@@ -2291,6 +2434,27 @@ impl<'p, 's> Checker<'p, 's> {
                     pairs.push((param, new));
                 }
             }
+        }
+        // The pairs so far map the signature's outer type parameters. See `identity_instantiation_mapper`: a signature
+        // of an identity instantiation stays one until a type argument changes, and the declared signature becomes one
+        // with a mapper that maps none of its type parameters.
+        let is_in_conditional_type =
+            (self.trees_of_any_file(file).bound.fns[func.idx()]).is_in_conditional_type;
+        if (is_in_conditional_type || !distributed.is_empty())
+            && pairs.iter().all(|pair| pair.0 == pair.1)
+        {
+            if distributed.is_empty()
+                && !pairs.is_empty()
+                && !self.is_instantiating(own)
+                && self.is_instantiating(second)
+                && (type_params.iter())
+                    .all(|tp| types.map(second, self.type_param(file, tp)).is_none())
+            {
+                let node = self.hir(file).node(func);
+                let around = self.distributed_type_params_around(file, node);
+                distributed.extend(around.iter().map(|&it| (it, self.non_distributed(it))));
+            }
+            pairs.extend_from_slice(&distributed);
         }
         if type_params.is_empty() {
             // `sig.typeParameters = context.typeParameters`: they're its own, and `own` need not

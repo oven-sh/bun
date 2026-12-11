@@ -34894,6 +34894,49 @@ export const results: never = [infer1(1), infer2({ a: 1 })];
       expect(exitCode).toBe(1);
     });
 
+    // An instantiation maps the new type parameter back, also in the types written inside the conditional type and
+    // also where no type argument changes. `w.set` comes from the constraint of `Wrapped<T>`. `Kept` and `Extract`
+    // compare the restrictive form of their check type, which is such an instantiation.
+    test("a type inside a distributive conditional type has the type parameter itself once it's instantiated", async () => {
+      using dir = project({
+        "a.ts": `declare function make<X>(x: X): X[];
+type Wrapped<T> = T extends unknown ? { list: T[]; set(v: T): void; map<U>(f: (v: T) => U): U; make: typeof make<T> } : never;
+type Kept<X> = X extends object ? X : never;
+export function write<T>(
+  w: Wrapped<T>,
+  kept: Kept<T extends string ? { a: T } : never>,
+  extracted: Extract<T extends string ? { b: T; f(v: T): void } : never, object>,
+  t: T,
+) {
+  w.list.push(t);
+  w.set(t);
+  const mapped: T[] = w.map(v => [v]);
+  const made: T[] = w.make(t);
+  kept.a = t;
+  extracted.b = t;
+  extracted.f(t);
+  const members: never = [w.list, w.set, w.map, w.make];
+  const wrapped: never = w;
+  const inKept: never = kept;
+  const inExtract: never = extracted;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(17,9): error TS2322: Type '(T[] | ((v: T) => void) | (<U>(f: (v: T) => U) => U))[]' is not assignable to type 'never'.
+        a.ts(18,9): error TS2322: Type 'Wrapped<T>' is not assignable to type 'never'.
+          Type '{ list: T[]; set(v: T): void; map<U>(f: (v: T) => U): U; make: (x: T) => T[]; }' is not assignable to type 'never'.
+        a.ts(19,9): error TS2322: Type 'Kept<T extends string ? { a: T; } : never>' is not assignable to type 'never'.
+          Type 'T extends string ? { a: T; } : never' is not assignable to type 'never'.
+            Type '{ a: T; }' is not assignable to type 'never'.
+        a.ts(20,9): error TS2322: Type 'Extract<T extends string ? { b: T; f(v: T): void; } : never, object>' is not assignable to type 'never'.
+          Type 'T extends string ? { b: T; f(v: T): void; } : never' is not assignable to type 'never'.
+            Type '{ b: T; f(v: T): void; }' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     // `U<"a", P>` is true for `"a"`, and TypeScript goes on with `I<P>` in a loop. What it defers there is a new type
     // for every instantiation that it began with. Only what `I<P>` itself is instantiated to is stored for `I`.
     test("a conditional type deferred after a tail call is a type of its own for each instantiation that leads to it", async () => {

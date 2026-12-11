@@ -3906,6 +3906,53 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `isInDistributiveContext(node, nil)`: the distributed form of each type parameter that a conditional type
+    /// distributes over, for the conditional types that `node` is or is contained in, innermost first. It's empty where
+    /// tsgo returns false. A type declared at `node` may reference them.
+    pub(super) fn distributed_type_params_around(
+        &mut self,
+        file: FileId,
+        node: Node,
+    ) -> SmallVec<[TypeId; 2]> {
+        let mut found = SmallVec::new();
+        if !self.files().has_conditional_or_mapped_type(file) {
+            return found;
+        }
+        let (hir, mut at) = (self.hir(file), node);
+        loop {
+            match hir.data(at) {
+                NodeData::Type(conditional) => {
+                    if let TypeNodeKind::Cond { check, .. } = hir[conditional].kind
+                        // `isSimpleIdentifierTypeReference`
+                        && let TypeNodeKind::Ref { name, args } = hir[check].kind
+                        && args.is_empty()
+                        && name.len() == 1
+                        && (self.parenthesized_types_around(file, check, hir[conditional].pos))
+                            .next()
+                            .is_none()
+                    {
+                        let scope = self.bound(file).type_scope[check.idx()];
+                        let symbol = self.resolve_type_reference_name(file, scope, name, true);
+                        if let Some(symbol) = symbol
+                            && (self.files().flags(symbol)).contains(SymFlags::TYPE_PARAMETER)
+                            && let declared = self.declared_type(symbol)
+                            && matches!(self.data(declared), TypeData::TypeParam(..))
+                        {
+                            let distributed =
+                                self.intern(TypeData::Marker(Marker::Distributed(declared)));
+                            if !found.contains(&distributed) {
+                                found.push(distributed);
+                            }
+                        }
+                    }
+                }
+                NodeData::Stmt(_) | NodeData::File | NodeData::None => return found,
+                _ => {}
+            }
+            at = hir.parent(at);
+        }
+    }
+
     /// `getTypeReferenceType(node, getSymbolFromTypeReference(node))`
     pub(super) fn get_type_reference_type(&mut self, file: FileId, node: TypeNodeId) -> TypeId {
         let hir = self.hir(file);

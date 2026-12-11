@@ -2225,15 +2225,18 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// The identity mapper over the same type parameters.
+    /// The identity mapper over the same type parameters: the mapper of the declared type, which an identity
+    /// instantiation isn't (`identity_instantiation_mapper`).
     pub(super) fn identity_of(&mut self, mapper: MapperId) -> MapperId {
         let mapping = self.types().mapping(mapper);
         if mapping.iter().all(|p| p.0 == p.1) {
             return mapper;
         }
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
-        for pair in mapping {
-            pairs.push((pair.0, pair.0));
+        for &pair in mapping {
+            if !self.is_distributed_pair(pair) {
+                pairs.push((pair.0, pair.0));
+            }
         }
         self.types().mapper_of(&pairs)
     }

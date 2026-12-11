@@ -78,6 +78,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::with_capacity(mapping.len() + 1);
         pairs.extend_from_slice(mapping);
         pairs.push((param, ty));
+        self.keep_distributed_pairs_of_identity_only(&mut pairs);
         self.types().mapper_of(&pairs)
     }
 
@@ -150,6 +151,7 @@ impl<'p, 's> Checker<'p, 's> {
             Some(pair) => pair.1 = target,
             None => pairs.push((source, target)),
         }
+        self.keep_distributed_pairs_of_identity_only(&mut pairs);
         self.types().mapper_of(&pairs)
     }
 
@@ -2215,7 +2217,11 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Cond { check, .. } = self.hir(root_file)[root].kind else {
             return Err(declared);
         };
-        let root_mapper = self.map_mapper(own, mapper);
+        let mut root_mapper = self.map_mapper(own, mapper);
+        if self.is_identity_instantiation(root_mapper, mapper) {
+            let conditional = self.hir(root_file).node(root);
+            root_mapper = self.identity_instantiation_mapper(root_file, conditional, root_mapper);
+        }
         let root_check = self.type_from_node(root_file, check);
         let is_distributive = self.is_distributive_conditional(root_file, root);
         // A conditional type nested directly in the false branch is treated as part of the outer
@@ -3332,8 +3338,9 @@ impl<'p, 's> Checker<'p, 's> {
         if own.iter().all(|pair| type_argument(pair) == *pair) {
             return of;
         }
-        let type_arguments: SmallVec<[(TypeId, TypeId); 8]> =
+        let mut type_arguments: SmallVec<[(TypeId, TypeId); 8]> =
             own.iter().map(type_argument).collect();
+        self.keep_distributed_pairs_of_identity_only(&mut type_arguments);
         self.intern(TypeData::Anon {
             origin: Origin::Mapped(file, node),
             mapper: types.mapper_of(&type_arguments),

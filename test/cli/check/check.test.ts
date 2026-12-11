@@ -2000,10 +2000,11 @@ ${lines(800, i => `export function z${i}(x: { a: number; b: string[] }, y = [x.a
     }
   });
 
-  // tsc finds `x = 1` in the function under `extends` only if it gets to that function before it has looked for the
-  // assignments in `f`. That depends on the order of the checks: here `tsc` says `number`, and `tsc --singleThreaded`
-  // says `string | number`.
-  test("ignores an assignment in a function in an `extends` clause on any number of threads", async () => {
+  // TypeScript 7.1 looks for the assignments of `x` in what a class extends too (microsoft/TypeScript#65502), so it
+  // finds `x = 1` in the function under `extends` whichever check gets to that function first. TypeScript 7.0 found it
+  // only if it got there before it had looked for the assignments in `f`: `tsc` said `number`, and
+  // `tsc --singleThreaded` said `string | number`.
+  test("finds an assignment in a function in an `extends` clause on any number of threads", async () => {
     using dir = project({
       "a.ts": `import { f } from "./b";
 const r: never = f()[0];
@@ -2021,15 +2022,20 @@ export function f() {
     });
     const threads = [1, 2, 2, 2, 8, 8, 8];
     for (const { stdout, exitCode } of await Promise.all(threads.map(n => check(dir, ["--threads", String(n)])))) {
-      expect(stdout).toBe("a.ts(2,7): error TS2322: Type 'number' is not assignable to type 'never'.");
+      expect(stdout).toBe(
+        [
+          "a.ts(2,7): error TS2322: Type 'string | number' is not assignable to type 'never'.",
+          "  Type 'string' is not assignable to type 'never'.",
+        ].join("\n"),
+      );
       expect(exitCode).toBe(1);
     }
   });
 
-  // tsc looks for assignments by walking the function that declares the variable, and that walk doesn't enter a type
-  // node or an enum. In the last function tsc says `string | number`: `g()` makes it walk the function under `extends`
-  // on its own, for `p`, before anything asks about `x`.
-  test("ignores an assignment in a function in an `extends` clause or an enum initializer", async () => {
+  // tsc looks for assignments by walking the function that declares the variable. That walk doesn't enter a type node
+  // or an enum. Since TypeScript 7.1 what a class extends is no type node (microsoft/TypeScript#65502), so the walk
+  // finds an assignment in a function there. The assignment of `withoutAFunction` comes before the last one.
+  test("finds an assignment in a function in an `extends` clause, not in an enum initializer", async () => {
     using dir = project({
       "index.ts": `declare function mk(f: (p: string | number) => void): new () => object;
 declare function num(f: (p: string | number) => void): number;
@@ -2044,13 +2050,16 @@ export function walkedOnItsOwn() { let x: string | number = "a"; class C extends
     const { stdout, exitCode } = await check(dir);
     expect(stdout).toBe(
       [
-        "index.ts(3,152): error TS2322: Type 'string' is not assignable to type 'never'.",
-        "index.ts(4,146): error TS2322: Type 'string' is not assignable to type 'never'.",
+        "index.ts(3,152): error TS2322: Type 'string | number' is not assignable to type 'never'.",
+        "  Type 'string' is not assignable to type 'never'.",
+        "index.ts(4,146): error TS2322: Type 'string | number' is not assignable to type 'never'.",
+        "  Type 'string' is not assignable to type 'never'.",
         "index.ts(5,140): error TS2322: Type 'string' is not assignable to type 'never'.",
         "index.ts(6,146): error TS2322: Type 'string' is not assignable to type 'never'.",
         "index.ts(7,137): error TS2322: Type 'string | number' is not assignable to type 'never'.",
         "  Type 'string' is not assignable to type 'never'.",
-        "index.ts(8,194): error TS2322: Type 'string' is not assignable to type 'never'.",
+        "index.ts(8,194): error TS2322: Type 'string | number' is not assignable to type 'never'.",
+        "  Type 'string' is not assignable to type 'never'.",
       ].join("\n"),
     );
     expect(exitCode).toBe(1);

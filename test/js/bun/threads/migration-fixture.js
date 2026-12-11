@@ -84,12 +84,12 @@ const cases = {
   // On ARM64 a callee keeps eight doubles and six integers for its caller.
   "numbers stay in their registers"() {
     function mix(seed, meet) {
-      let [a, b, c, d, e, f, g, h] = [seed + 0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
+      let [a, b, c, d, e, f, g, h] = [seed / 2, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5];
       let [p, q, r, s] = [seed | 0, 1, 2, 3];
       for (let round = 0; round < 20; round++) {
         meet();
-        [a, b, c, d, e, f, g, h] = [b + p, c - a, d + a, e - b, f + c, g - d, h + e, a / 3];
-        [p, q, r, s] = [q ^ round, (r + p) | 0, s ^ q, (p + 7) | 0];
+        ((a -= h / 3), (b -= a), (c -= b), (d -= c), (e -= d), (f -= e), (g -= f), (h -= g / 7));
+        ((p ^= s << 1), (q ^= p), (r ^= q << 1), (s ^= r));
       }
       return a + b + c + d + e + f + g + h + p + q + r + s;
     }

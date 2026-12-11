@@ -31,6 +31,9 @@ unsafe extern "C" {
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
+    #[cfg(windows)]
+    safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
+    #[cfg(not(windows))]
     safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
     safe fn uws_set_loop(loop_: &ThreadLoop);
@@ -52,7 +55,9 @@ struct InboxState {
     polled_loop: Option<&'static ThreadLoop>,
 }
 
-// SAFETY: the mailbox and the loop are only woken, which any thread may do.
+// SAFETY: the mailbox and the loop are only woken, which any thread may do. The mailbox is taken out
+// under the lock before its Thread ends. The loop is freed after the VM has closed, which waits for
+// the `Ticket` or the `VmHandle` access that another thread needs to get here.
 unsafe impl Send for InboxState {}
 
 impl Inbox {
@@ -121,6 +126,20 @@ impl Poller {
         self.loop_.port().is_in_use()
     }
 
+    fn wake_owner_when_ready(&self, vm: &VirtualMachine, id: u64) {
+        #[cfg(not(windows))]
+        Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), id, self.loop_.fd());
+        #[cfg(windows)]
+        {
+            let vm = vm.handle_ref().clone();
+            self.loop_.port().stop_watching();
+            self.loop_.port().try_watch(move || {
+                let task = Bun__JSThreads__createEmptyTask();
+                super::Owner { vm, id }.post::<crate::cpp_task::CppTask>(task);
+            });
+        }
+    }
+
     fn is_in_use(&self) -> bool {
         // A reference counts as both.
         self.has_idle_polls()
@@ -187,6 +206,16 @@ impl Seats {
             self.claim_poller();
         }
         self.current.get().poller.get().is_some()
+    }
+
+    fn create_seat(&self) -> &'static Seat {
+        let mut all = self.all.borrow_mut();
+        let seat = &*Box::leak(Box::new(Seat {
+            id: SeatId::from_index(all.len() as u32),
+            ..Seat::default()
+        }));
+        all.push(seat);
+        seat
     }
 
     fn create_poller(&self, vm: &VirtualMachine) -> &'static Poller {
@@ -297,6 +326,12 @@ pub(super) fn create(vm: &VirtualMachine) {
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
     let seats = seats();
+    // For `visit_others_that_poll`.
+    #[cfg(windows)]
+    for poller in seats.pollers_for_heirs.take().values().flatten() {
+        poller.loop_.port().stop_watching();
+        seats.create_seat().poller.set(Some(poller));
+    }
     let (last, first) = (seats.current.get(), seats.all.borrow()[0]);
     if !ptr::eq(last, first) {
         seats.switch_to(vm, first);
@@ -360,6 +395,8 @@ extern "C" fn Bun__JSThreads__becomeHeir() {
     };
     let mut all = seats.pollers_for_heirs.borrow_mut();
     if let Some(poller) = all.get_mut(&owner).and_then(VecDeque::pop_front) {
+        #[cfg(windows)]
+        poller.loop_.port().stop_watching();
         let unused = seats.replace_poller(vm, poller);
         seats.free_pollers.borrow_mut().push(unused);
     }
@@ -369,7 +406,16 @@ extern "C" fn Bun__JSThreads__becomeHeir() {
 
 pub(super) fn may_have_file_polls() -> bool {
     let poller = seats().poller.get();
-    poller.is_in_use() && poller.had_file_poll.get() && poller.loop_.poll_count() > 0
+    #[cfg(windows)]
+    return poller.loop_.port().has_requests_with_callbacks();
+    #[cfg(not(windows))]
+    return poller.has_idle_polls() && poller.loop_.poll_count() > 0;
+}
+
+/// Those of a port are short, and watching it does not tell when they are over.
+#[cfg(windows)]
+pub(super) fn has_delayed_requests() -> bool {
+    may_have_file_polls() && seats().poller.get().loop_.port().next_due_ns().is_some()
 }
 
 /// The Thread of `owner` has released the seat.
@@ -381,7 +427,7 @@ pub(super) fn leave_file_polls_to_heir(vm: &VirtualMachine, owner: u64) {
         pollers.push_back(seats.replace_poller(vm, seats.take_free_poller(vm)));
     }
     for poller in &pollers {
-        Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), owner, poller.loop_.fd());
+        poller.wake_owner_when_ready(vm, owner);
     }
     if !pollers.is_empty() {
         all.insert(owner, pollers);
@@ -430,15 +476,7 @@ unsafe extern "C" fn Bun__JSThreads__switchToEventLoop(to: *const c_void) {
         free.inbox.state.lock().is_closed = false;
         Some(free)
     });
-    let to = known.unwrap_or_else(|| {
-        let mut all = seats.all.borrow_mut();
-        let seat = &*Box::leak(Box::new(Seat {
-            id: SeatId::from_index(all.len() as u32),
-            ..Seat::default()
-        }));
-        all.push(seat);
-        seat
-    });
+    let to = known.unwrap_or_else(|| seats.create_seat());
     seats.switch_to(vm, to);
     Bun__JSThreads__switchContext(vm.jsc_vm(), from.id.index(), to.id.index());
     if !to.is_claimed.get() {

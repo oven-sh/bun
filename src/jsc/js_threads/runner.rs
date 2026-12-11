@@ -552,6 +552,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         if !vm.script_allowed() {
             break;
         }
+        #[cfg(windows)]
+        if seats::has_delayed_requests() {
+            seats::let_others_run(vm);
+            continue;
+        }
         let owner = seats::owner();
         if try_become_idle(vm) && seats::try_release(false) {
             seats::leave_file_polls_to_heir(vm, owner);

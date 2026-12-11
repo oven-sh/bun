@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "harness";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 
@@ -82,6 +83,14 @@ function testCases(command: () => string[], takesAnyOption = true) {
     });
   });
   test.concurrent.each(["the main thread stays where it is"])("%s", passesWith(eightCarriers));
+  // With one core, no Thread starts beside one that spins until it is overdue.
+  describe.if(availableParallelism() > 1)("two carriers", () => {
+    const names = ["a Thread starts when a server has one carrier and a blocked Thread the other"];
+    // With this time slice no Thread is overdue, which would add the third carrier too early.
+    const twoCarriers = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadTimeSlice: "1000000" };
+    test.concurrent.each(names)("%s", passesWith(twoCarriers));
+    test.concurrent.if(takesAnyOption).each(names)("lending: %s", passesWith({ ...twoCarriers, ...lending }));
+  });
 
   describe.if(takesAnyOption)("lending", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...lending }));

@@ -2645,7 +2645,8 @@ impl<'p, 's> Checker<'p, 's> {
         shape.symbol_declared_at = self.symbol_declaration_of_object_type(ty);
         shape.mapper = self.mapper_of_object_literal_type(ty);
         if let TypeData::Synth(widened) = self.data(ty) {
-            (shape.created_from, shape.spread_rank) = (widened.created_from, widened.spread_rank);
+            (shape.created_from, shape.spread_rank) = (widened.created_from, widened.spread_rank());
+            shape.check_round = widened.check_round();
             shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
             shape.pattern_at = widened.pattern_at();
             shape.default_of = widened.default_of();

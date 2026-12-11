@@ -6174,8 +6174,10 @@ impl<'p, 's> Checker<'p, 's> {
                 ty
             })
         };
+        let round = self.round_of_check();
         let copies_right_alone = left == TypeId::EMPTY_OBJECT
             && *rank == 0
+            && round == 0
             && symbol.is_none()
             && self.can_keep_copies_of_types_by_spread();
         let kept = match copies_right_alone {
@@ -6363,6 +6365,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         b.shape.created_from = Some((left, right));
         b.shape.spread_rank = *rank;
+        b.shape.check_round = round;
         *rank += 1;
         if let Some(symbol) = symbol {
             symbol.put_on(&mut b.shape);

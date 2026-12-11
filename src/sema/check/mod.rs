@@ -680,10 +680,11 @@ pub struct Spare<'s> {
     spare_of_probes: Option<Box<Spare<'s>>>,
 }
 
-/// `Checker::rechecked_exprs` and `Checker::rechecked_members`.
+/// `Checker::rechecked_exprs`, `Checker::rechecked_members` and `Checker::round_of_recheck`.
 type Rechecked = (
     FxHashMap<(FileId, ExprId), TypeId>,
     FxHashMap<(FileId, PropId), TypeId>,
+    u8,
 );
 
 /// What a `Program` reads from the trees of all files, before the first task.
@@ -1106,6 +1107,7 @@ impl<'s> Program<'s> {
             pulls_contextual_types_at: usize::MAX,
             rechecks_at: usize::MAX,
             mode_of_recheck: CheckMode::empty(),
+            round_of_recheck: 0,
             signature_requests_for_inference: Vec::new(),
             type_only_node: None,
             rechecked_exprs: Default::default(),
@@ -3389,6 +3391,9 @@ pub struct Checker<'p, 's> {
     untyped_call_resolved_again: Option<(FileId, ExprId)>,
     /// `checkMode` of the non-memoized check. See `check_mode`.
     mode_of_recheck: CheckMode,
+    /// `Inference::round` of the context that the non-memoized check was started with, and 0 without one. See
+    /// `round_of_check`.
+    round_of_recheck: u8,
     /// The heights of `stack` where `instantiateTypeWithSingleGenericCallSignature` is requesting the signatures of a type.
     signature_requests_for_inference: Vec<usize>,
     /// The flags that the comparisons in progress have set about the reliability of the variance being computed.
@@ -6798,6 +6803,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.mode_of_recheck
         } else {
             CheckMode::empty()
+        }
+    }
+
+    /// `Shape::check_round` for a type that `checkObjectLiteral`, `getSpreadType` or
+    /// `createJsxAttributesTypeFromAttributesProperty` creates now. A cached result is that of a check without an
+    /// inference context.
+    #[inline]
+    fn round_of_check(&self) -> u8 {
+        if self.is_rechecking() {
+            self.round_of_recheck
+        } else {
+            0
         }
     }
 

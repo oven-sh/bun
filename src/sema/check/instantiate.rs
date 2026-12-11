@@ -1757,7 +1757,8 @@ impl<'p, 's> Checker<'p, 's> {
                 );
                 new.symbol_declared_at = shape.symbol_declared_at;
                 new.symbol = shape.symbol();
-                new.spread_rank = shape.spread_rank;
+                new.spread_rank = shape.spread_rank();
+                new.check_round = shape.check_round();
                 new.created_from = shape.created_from.map(|(left, right)| {
                     (
                         self.instantiate(left, mapper),

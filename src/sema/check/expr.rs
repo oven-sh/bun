@@ -3939,7 +3939,7 @@ impl<'p, 's> Checker<'p, 's> {
         in_const_context: bool,
         lazy_type: TypeId,
     ) -> TypeId {
-        let shape = self.build_object_literal_shape(file, e, in_const_context, false);
+        let mut shape = self.build_object_literal_shape(file, e, in_const_context, false);
         let is_empty_resolved_type = shape.props.is_empty() && shape.index.is_empty();
         if is_empty_resolved_type
             || self.inference_contexts.is_empty()
@@ -3949,6 +3949,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return lazy_type;
         }
+        shape.check_round = self.round_of_check();
         self.object_literal_with_shape(lazy_type, shape)
     }
 

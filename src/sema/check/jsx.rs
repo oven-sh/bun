@@ -632,10 +632,13 @@ impl<'p, 's> Checker<'p, 's> {
             literal: run,
             ..Shape::new_in(self.arena)
         };
+        let round = self.round_of_check();
         let flush = |c: &mut Self, spread: &mut Option<TypeId>, pending: &mut Shape<'s>| {
             if pending.props.is_empty() {
                 return;
             }
+            // Next to a spread, `get_spread_type` gives the result its round.
+            pending.check_round = if has_spread { 0 } else { round };
             let segment = c.synth(std::mem::replace(
                 pending,
                 Shape {

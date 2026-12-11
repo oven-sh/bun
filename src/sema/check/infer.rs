@@ -162,6 +162,9 @@ pub(super) struct Inference {
     pub(super) inferred_type_params: Vec<TypeId>,
     /// `intraExpressionInferenceSites`
     pub(super) intra_expression_inference_sites: Vec<(FileId, ExprId, TypeId)>,
+    /// Which of the `inferTypeArguments` calls for one signature, in one `resolveCall`, checks the arguments with this
+    /// context. `choose_overload` numbers them. See `Shape::check_round`.
+    pub(super) round: u8,
 }
 
 impl Inference {
@@ -195,6 +198,7 @@ impl Inference {
             skipped_generic_function: false,
             inferred_type_params: Vec::new(),
             intra_expression_inference_sites: Vec::new(),
+            round: 0,
         };
         // Built in place, because a list of two candidates is 232 bytes.
         (inference.candidates).extend(params.iter().map(|_| Candidate {
@@ -237,6 +241,7 @@ impl Inference {
             skipped_generic_function,
             inferred_type_params,
             intra_expression_inference_sites,
+            round,
         } = self;
         params.clear();
         candidates.clear();
@@ -252,7 +257,7 @@ impl Inference {
         (*contra, *bivariant, *has_reached_contextual_function) = (false, false, false);
         (*any_default, *no_default, *skipped_generic_function) = (false, false, false);
         (*priority, *inference_priority) = (0, PRIORITY_MAX);
-        (*expanding, *depth, *calls) = (0, 0, 0);
+        (*expanding, *depth, *calls, *round) = (0, 0, 0, 0);
         *original_target = TypeId::NEVER;
         (*source_outer_mapper, *conditional_outer_mapper) =
             (MapperId::IDENTITY, MapperId::IDENTITY);

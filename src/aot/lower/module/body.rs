@@ -417,7 +417,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.switch_to(split.not_taken);
         let split = self.split_on_truthiness(split.not_taken_value);
         self.builder.switch_to(split.not_taken);
-        self.jump(takes);
+        // The thread that has begun to make it may still be at it.
+        let uses_threads = self.file.inputs.options.uses_threads;
+        self.jump(if uses_threads { makes } else { takes });
         self.builder.switch_to(split.taken);
         let undefined = self.builder.undefined();
         self.builder.put_module_variable(state, undefined);
@@ -426,7 +428,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let function = self
             .file
             .reference_function(FunctionKey::Instantiation(own_file));
-        self.builder.call_direct(function, &[]);
+        if uses_threads {
+            let instantiation = self.builder.new_closure(function, &[]);
+            self.builder.instantiate_modules(instantiation);
+        } else {
+            self.builder.call_direct(function, &[]);
+        }
         self.jump(takes);
         self.continue_in(takes);
         let is_taken = self.builder.boolean(true);

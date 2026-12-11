@@ -447,7 +447,7 @@ impl ProxyEnvSlots {
     /// the `ProxyEnvStorage` lock, like the setter.
     pub(crate) fn restore(&mut self, map: &mut bun_dotenv::Map, snapshot: &ProxyEnvSnapshot) {
         self.0 = Default::default();
-        for (key, value) in &snapshot.entries {
+        for (key, value) in snapshot.entries.iter() {
             match value {
                 // Threads share the map until they write to it.
                 _ if map.get(key) == value.as_deref() => {}
@@ -463,13 +463,15 @@ impl ProxyEnvSlots {
 /// per-VM env map, which seeds every later global's `process.env`, so
 /// `--isolate` restores them from this between files.
 pub struct ProxyEnvSnapshot {
-    entries: [(&'static [u8], Option<Box<[u8]>>); PROXY_ENV_KEYS.len()],
+    entries: Box<[(&'static [u8], Option<Box<[u8]>>); PROXY_ENV_KEYS.len()]>,
 }
 
 impl ProxyEnvSnapshot {
+    // In the test runner's frame, the unused word of a `None` would keep the first global alive.
+    #[inline(never)]
     pub fn capture(map: &bun_dotenv::Map) -> Self {
         Self {
-            entries: PROXY_ENV_KEYS.map(|key| (key, map.get(key).map(Box::from))),
+            entries: Box::new(PROXY_ENV_KEYS.map(|key| (key, map.get(key).map(Box::from)))),
         }
     }
 }

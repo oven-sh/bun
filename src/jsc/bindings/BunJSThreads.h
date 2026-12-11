@@ -24,7 +24,9 @@ struct ThreadState {
 
 ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)
 {
-    return JSC::threadsEnabled() ? WebCore::clientData(vm)->threadState : nullptr;
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return WebCore::clientData(vm)->threadState;
+    return nullptr;
 }
 
 // Waits while another thread of the realm is exiting, which ends with this one's termination: check for an exception.

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 const helpers = /* js */ `
@@ -24,6 +24,7 @@ const helpers = /* js */ `
 `;
 
 const four = <T>(value: T) => [value, value, value, value];
+const cycle = isDebug || isASAN ? 200 : 3000;
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
@@ -60,6 +61,36 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "dep.mjs": `ran("dep"); until("all", 4); export const one = Object.keys(runs).length;`,
     },
     [four(2), { dep: 1, lib: 1 }],
+  ],
+  [
+    "threads get a large cycle of modules when all of it has run",
+    {
+      "main.mjs": `
+        const ask = () => (until("begun"), signal("asks"), require("./m${cycle - 1}.mjs"), Object.keys(runs).length);
+        const threads = Array.from({ length: 4 }, () => new Thread(ask));
+        require("./m0.mjs");
+        export default threads.map(thread => thread.join());`,
+      ...Object.fromEntries(
+        Array.from({ length: cycle }, (_, k) => [
+          `m${k}.mjs`,
+          `import "./m${(k + 1) % cycle}.mjs"; import "./m${k >> 1}.mjs"; ran(${k}); ${k === cycle - 1 ? `signal("begun"); until("asks", 4);` : ""}`,
+        ]),
+      ),
+    },
+    four(cycle),
+  ],
+  [
+    "a thread that has given up on one member of a cycle still waits for the outer one",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => (until("c has run"), require("./b.cjs"), signal("has b"), require("./c.cjs").a.late));
+        require("./a.cjs");
+        export default thread.join();`,
+      "a.cjs": `require("./b.cjs"); exports.late = 1;`,
+      "b.cjs": `require("./c.cjs"); signal("c has run"); until("has b"); for (let i = 0; i < 20_000; i++) ran("b");`,
+      "c.cjs": `exports.a = require("./a.cjs"); exports.b = require("./b.cjs");`,
+    },
+    1,
   ],
   [
     "a built-in module is evaluated once",

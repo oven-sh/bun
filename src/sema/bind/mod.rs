@@ -995,6 +995,11 @@ impl Parent {
             _ => false,
         }
     }
+
+    /// `isContainedByNamespace` of a statement whose parent this is: it's directly in a `namespace`.
+    pub fn is_namespace(self, hir: &File) -> bool {
+        matches!(self, Parent::Module(m) if matches!(hir[m].name, ModuleName::Ident(_)))
+    }
 }
 
 impl From<DecoratorOwner> for Parent {

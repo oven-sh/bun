@@ -197,6 +197,8 @@ impl Checker<'_, '_> {
             Decl::ExportSpec(item) if !hir[hir[item].export].has_module_specifier => {
                 (bound.export_scope[hir[item].export.idx()], hir[item].local)
             }
+            // `getTargetOfExportAssignment` resolves nothing in a namespace.
+            Decl::ExportExpr(s) if bound.parent_of_stmt(s).is_namespace(hir) => return,
             Decl::ExportExpr(s) => {
                 let (StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)) = hir[s].kind else {
                     return;

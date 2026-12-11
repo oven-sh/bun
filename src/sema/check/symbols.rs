@@ -1408,7 +1408,14 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, decl)) = self.files().declaration_of_alias_symbol(alias) else {
             return AliasTarget::Unknown;
         };
-        let Some(e) = alias_like_expression(self.hir(file), decl) else {
+        let hir = self.hir(file);
+        // `getTargetOfExportAssignment`: an `export =` or `export default` in a namespace has no target.
+        if let Decl::ExportExpr(stmt) = decl
+            && self.bound(file).parent_of_stmt(stmt).is_namespace(hir)
+        {
+            return AliasTarget::Unknown;
+        }
+        let Some(e) = alias_like_expression(hir, decl) else {
             return AliasTarget::Unknown;
         };
         // `resolveAlias`: `e` is checked while every one of them is being resolved.

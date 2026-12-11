@@ -3699,6 +3699,8 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                 self.module_of_specifier_as(file, spec, self.mode_of_require(file))
                     .map(|module| self.required_module_symbol(module))
             }
+            // `getTargetOfExportAssignment`: an `export =` or `export default` in a namespace has no target.
+            Decl::ExportExpr(stmt) if bound.parent_of_stmt(stmt).is_namespace(hir) => return None,
             _ => return self.target_of_alias_like_expression(file, decl),
         };
         self.mark_symbol_of_alias_declaration_if_type_only(node, None, type_only);

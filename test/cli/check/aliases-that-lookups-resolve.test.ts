@@ -1,6 +1,7 @@
 // An import in a function isn't checked, so its circular definition is only reported where something else resolves the alias.
 // What a namespace's `export =` exports is checked since TypeScript 7.1, so a name that isn't found there resolves the
-// aliases around it.
+// aliases around it. The `export =` itself has no target there, so the namespace exports no value and no cycle of
+// aliases goes through it.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -16,8 +17,8 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-type Case = { name: string; a: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2, and those of 7.1 for a missing name after `export =` in a namespace.
+type Case = { name: string; a: string; errors: string[]; options?: object };
+// The errors are those of TypeScript 7.0.2, and those of 7.1 where a namespace has `export =`.
 const cases: Case[] = [
   {
     name: "a class expression in a message",
@@ -257,17 +258,77 @@ import a = N.b;
 `,
     errors: [
       "a.ts(3,3): error TS1063: An export assignment cannot be used in a namespace.",
-      "a.ts(3,3): error TS2303: Circular definition of import alias 'a'.",
-      "a.ts(5,1): error TS2303: Circular definition of import alias 'a'.",
       "a.ts(5,14): error TS2694: Namespace 'N' has no exported member 'b'.",
+    ],
+  },
+  {
+    name: "an alias of a member before `export =` in the namespace",
+    a: `export {};
+import a = N.b;
+namespace N {
+  export = a;
+}
+`,
+    errors: [
+      "a.ts(2,14): error TS2694: Namespace 'N' has no exported member 'b'.",
+      "a.ts(4,3): error TS1063: An export assignment cannot be used in a namespace.",
+    ],
+  },
+  {
+    name: "a member of the namespace that `export =` in another namespace names",
+    a: `export {};
+namespace M {
+  export const y = 1;
+}
+namespace N {
+  export = M;
+}
+import a = N.y;
+const z = N.y;
+`,
+    errors: [
+      "a.ts(6,3): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(8,14): error TS2694: Namespace 'N' has no exported member 'y'.",
+      "a.ts(9,13): error TS2339: Property 'y' does not exist on type 'typeof N'.",
+    ],
+  },
+  {
+    name: "aliases of each other beside `export =` in the namespace",
+    a: `export {};
+namespace N {
+  export import c = a;
+  export = c;
+}
+import a = N.c;
+`,
+    errors: [
+      "a.ts(3,3): error TS2303: Circular definition of import alias 'c'.",
+      "a.ts(4,3): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(6,1): error TS2303: Circular definition of import alias 'a'.",
+      "a.ts(6,14): error TS2694: Namespace 'N' has no exported member 'c'.",
+    ],
+  },
+  {
+    name: "an unused type that `export =` in its namespace names",
+    options: { noUnusedLocals: true },
+    a: `export namespace N {
+  interface I {}
+  export = I;
+  export const q = missing;
+}
+`,
+    errors: [
+      "a.ts(2,13): error TS6196: 'I' is declared but never used.",
+      "a.ts(3,3): error TS1063: An export assignment cannot be used in a namespace.",
+      "a.ts(4,20): error TS2304: Cannot find name 'missing'.",
     ],
   },
 ];
 
-test.concurrent.each(cases)("$name", async ({ a, errors }) => {
+test.concurrent.each(cases)("$name", async ({ a, errors, options }) => {
   using dir = tempDir("check-aliases-that-lookups-resolve", {
     "a.ts": a,
-    "tsconfig.json": JSON.stringify({ compilerOptions }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options } }),
   });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,

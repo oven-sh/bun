@@ -1526,9 +1526,11 @@ impl<'a> RegExpParser<'a> {
             return ClassAtom::None;
         }
         let (ch, size) = decode_rune(&self.text[self.pos..]);
+        // A U+FFFD in the text has length 3. Only the one of length 1 stands for invalid UTF-8.
+        let is_invalid = ch == RUNE_ERROR && size == 1;
         if self.any_unicode_mode {
             self.pos += size;
-            return if ch == RUNE_ERROR {
+            return if is_invalid {
                 ClassAtom::None
             } else {
                 ClassAtom::Char(ch)
@@ -1538,7 +1540,7 @@ impl<'a> RegExpParser<'a> {
             self.pos += size;
             return ClassAtom::Char(std::mem::take(&mut self.pending_low_surrogate));
         }
-        if ch == RUNE_ERROR {
+        if is_invalid {
             // Invalid UTF-8: consume one byte.
             self.pos += 1;
             return ClassAtom::Char(u32::from(self.text[self.pos - 1]));

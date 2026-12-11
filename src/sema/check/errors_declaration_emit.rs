@@ -775,6 +775,9 @@ struct DeclarationEmit<'c, 'p, 's> {
     witnessed_cjs_exports: Vec<Vec<u8>>,
     /// `expandoHosts` for the variables that are emitted as functions, keyed by statement.
     expando_hosts: FxHashMap<StmtId, Vec<Statement>>,
+    /// `expandoHosts` for the function declarations, keyed by statement: the signature, which `transformExpandoHost`
+    /// prints where the first assignment is transformed, outside of the function.
+    expando_host_signatures: FxHashMap<StmtId, Vec<u8>>,
     /// `expandoMembers`, keyed by the host's statement.
     expando_members: FxHashMap<StmtId, Vec<Statement>>,
     /// `deferredExpandoAssignments`, keyed by the host's statement.
@@ -963,6 +966,7 @@ impl<'c, 'p, 's> DeclarationEmit<'c, 'p, 's> {
             cjs_export_members: Vec::new(),
             witnessed_cjs_exports: Vec::new(),
             expando_hosts: FxHashMap::default(),
+            expando_host_signatures: FxHashMap::default(),
             expando_members: FxHashMap::default(),
             deferred_expando_assignments: FxHashMap::default(),
         }
@@ -3697,24 +3701,37 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             return;
         }
-        // `transformExpandoHost`: it's emitted as a function, replacing the whole statement. A function declaration
-        // emits the same when it's visited.
-        if let Some((d, function)) = variable {
-            let statement = bound.var_stmt[d.idx()];
-            if statement.is_some() && !self.expando_hosts.contains_key(&statement) {
-                let saved = self.tracker.get_symbol_accessibility_diagnostic;
-                self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(hir.node(d));
-                let outer = self.indent;
-                self.set_indent(self.indent_of_statements(bound.parent_of_stmt(statement)));
-                let signature = self.transform_signature(function);
-                self.set_indent(outer);
-                self.tracker.get_symbol_accessibility_diagnostic = saved;
+        // `transformExpandoHost`: it's emitted as a function, replacing the whole statement. The signature is printed
+        // here, with the enclosing declaration of the assignments. The rest of a function declaration is emitted when
+        // it's visited.
+        let host_function = match (variable, declaration, root) {
+            (Some((d, function)), ..) => bound.var_stmt[d.idx()]
+                .some()
+                .filter(|statement| !self.expando_hosts.contains_key(statement))
+                .map(|statement| (statement, function, hir.node(d))),
+            (None, Decl::Fn(function), Some(statement)) => {
+                let is_printed = self.expando_host_signatures.contains_key(&statement);
+                (!is_printed).then(|| (statement, function, hir.node(statement)))
+            }
+            _ => None,
+        };
+        if let Some((statement, function, node)) = host_function {
+            let saved = self.tracker.get_symbol_accessibility_diagnostic;
+            self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(node);
+            let outer = self.indent;
+            self.set_indent(self.indent_of_statements(bound.parent_of_stmt(statement)));
+            let signature = self.transform_signature(function);
+            self.set_indent(outer);
+            self.tracker.get_symbol_accessibility_diagnostic = saved;
+            if let Some((d, _)) = variable {
                 let host = self.expando_host(statement, name, &signature);
                 self.expando_hosts.insert(statement, host);
                 if let Some(isolated_declarations) = &mut self.tracker.isolated_declarations {
                     self.c
                         .iso_report_expandos(isolated_declarations, hir.node(d));
                 }
+            } else {
+                self.expando_host_signatures.insert(statement, signature);
             }
         }
         let saved = (
@@ -4368,7 +4385,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 self.enter(bound.fns[f.idx()].scope);
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(hir.node(s));
-                let signature = self.transform_signature(f);
+                let signature = match self.expando_host_signatures.get(&s) {
+                    Some(signature) => signature.clone(),
+                    None => self.transform_signature(f),
+                };
                 if self.expando_members.contains_key(&s) {
                     Some(self.expando_host(s, hir[f].name, &signature))
                 } else {

@@ -2749,7 +2749,7 @@ impl<'p, 's> Checker<'p, 's> {
                 shape.props.push(undefined);
             }
         }
-        self.get_named_members(&mut shape.props, |_| true, &[]);
+        self.get_named_members(&mut shape.props);
         for info in self.structured(members).index_infos() {
             let value = self.instantiate(info.value, members.mapper);
             let value = self.get_widened_type(value);

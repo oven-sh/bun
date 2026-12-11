@@ -1590,11 +1590,6 @@ impl<'s> Checker<'_, 's> {
         self.get_error_range_for_node(file, self.hir(file).node(class))
     }
 
-    /// `node.End()` of a class.
-    pub(super) fn end_of_class(&self, file: FileId, class: ClassId) -> u32 {
-        self.bound(file).class_owner[class.idx()].end(self.hir(file))
-    }
-
     /// `node.End()` of `Base<Args>` in the `extends` clause of a class (`ExpressionWithTypeArguments`). 0 if there's
     /// none.
     pub(super) fn end_of_class_extends(&self, file: FileId, class: ClassId) -> u32 {

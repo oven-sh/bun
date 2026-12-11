@@ -2920,16 +2920,29 @@ impl Bound<'_> {
 
     #[inline(never)]
     fn lookup_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
+    }
+
+    /// The index of `name` in `table`'s entries.
+    pub fn position_in_table(&self, table: TableId, name: Atom) -> Option<usize> {
+        match self.entries_to_scan(table) {
+            Some(entries) => entries.iter().position(|e| e.0 == name),
+            None => self.position_in_large_table(table, name),
+        }
+    }
+
+    #[inline]
+    fn position_in_large_table(&self, table: TableId, name: Atom) -> Option<usize> {
         let entries = self.table(table);
         let first = self.tables[table.idx()] - entries.len() as u32;
         let mut at = name_slot(table, name, self.name_slots.len());
         loop {
             let index = self.name_slots[at].checked_sub(1)?;
             // The index of a name in an earlier table wraps around to one that is out of range.
-            if let Some(entry) = entries.get(index.wrapping_sub(first) as usize)
-                && entry.0 == name
-            {
-                return Some(entry.1);
+            let position = index.wrapping_sub(first) as usize;
+            if entries.get(position).is_some_and(|entry| entry.0 == name) {
+                return Some(position);
             }
             at = (at + 1) & (self.name_slots.len() - 1);
         }

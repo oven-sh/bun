@@ -796,6 +796,11 @@ impl<'s> SymbolMap<'s> {
         self.index_by_name.contains_key(&name)
     }
 
+    /// `Find`: the index of `name` in the order of iteration.
+    pub fn position(&self, name: Atom) -> Option<usize> {
+        self.index_by_name.get(&name).map(|&index| index as usize)
+    }
+
     pub fn insert(&mut self, name: Atom, symbol: Sym) {
         self.put(name, symbol);
     }
@@ -10120,6 +10125,17 @@ impl<'s> Files<'s> {
                 let bound = self.bound(sym.file);
                 let member = bound.lookup(bound.symbol(sym.id).members, name)?;
                 Some(self.sym(sym.file, member))
+            }
+        }
+    }
+
+    /// The index of `name` in `symbol.Members`, whose order is that of insertion.
+    pub fn position_of_member(&self, sym: Sym, name: Atom) -> Option<usize> {
+        match self.merged_members.get(&sym) {
+            Some(table) => table.position(name),
+            None => {
+                let bound = self.bound(sym.file);
+                bound.position_in_table(bound.symbol(sym.id).members, name)
             }
         }
     }

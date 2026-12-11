@@ -4083,7 +4083,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 _ => {}
             }
         }
-        // `getNamedMembers`: what a class declares precedes what it inherits. Its shape already has that order.
+        // `resolved.getProperties()`: the shape of a class or interface is in the order of its member layout, and the
+        // one of a static side in the order of `getNamedMembers`.
         let properties: Vec<&Prop> = match self.c.data(ty) {
             TypeData::Ref { .. }
             | TypeData::Anon {

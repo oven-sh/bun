@@ -3269,7 +3269,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// It isn't nil, so `instantiateType` replaces what has `ObjectFlags::HAS_OTHER_INSTANTIATION`,
     /// and a single signature type, which is never its own instantiation: `has_signatures`.
     /// Only type parameters are looked up in a mapper, so the pair maps nothing.
-    fn mapper_of_context_not_mentioned_in(&self, ty: TypeId, has_signatures: bool) -> MapperId {
+    pub(super) fn mapper_of_context_not_mentioned_in(
+        &self,
+        ty: TypeId,
+        has_signatures: bool,
+    ) -> MapperId {
         let flags = self.types().object_flags(ty);
         if has_signatures || flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION) {
             self.types().mapper_of(&[(TypeId::NEVER, TypeId::UNKNOWN)])
@@ -3483,7 +3487,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `params_mentioned_in`, and whether `ty` has a type with signatures. The traversal stops at
     /// one, and `type_parameters_looked_up_in` traverses those once per type.
-    fn params_looked_up_in(
+    pub(super) fn params_looked_up_in(
         &mut self,
         ty: TypeId,
         params: &[TypeId],
@@ -3510,6 +3514,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Past `Reach::Members`, signatures are traversed too, so the result is always exact. The type
     /// arguments of an object type's alias aren't traversed: `getObjectTypeInstantiation` leaves a
     /// type unchanged if it mentions none of its outer type parameters, whatever it's an alias of.
+    /// See `Reach` for the other aliases.
     pub(super) fn any_type_in(
         &self,
         ty: TypeId,
@@ -3553,10 +3558,18 @@ impl<'p, 's> Checker<'p, 's> {
         match self.data(ty) {
             TypeData::Union(types) | TypeData::Intersection(types) => {
                 left.extend_from_slice(types);
-                if reach == Reach::Lookups
-                    && let Some((_, type_arguments)) = self.stored_alias(ty)
+                if reach != Reach::Signatures
+                    && let Some(provenance) = self.types().provenance(ty)
                 {
-                    left.extend_from_slice(type_arguments);
+                    if let Some((_, type_arguments)) = &provenance.alias {
+                        left.extend_from_slice(type_arguments);
+                    }
+                    // `instantiateTypeWorker` instantiates a union through its origin.
+                    if let UnionOrigin::Union(origin) | UnionOrigin::Intersection(origin) =
+                        &provenance.origin
+                    {
+                        left.extend_from_slice(origin);
+                    }
                 }
             }
             TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args {
@@ -3590,7 +3603,14 @@ impl<'p, 's> Checker<'p, 's> {
                 left.extend(shape.index().iter().map(|i| i.value));
                 left.extend(values(shape.mapper));
             }
-            TypeData::IndexedAccess { obj, index, .. } => left.extend([*obj, *index]),
+            TypeData::IndexedAccess { obj, index, .. } => {
+                left.extend([*obj, *index]);
+                if reach != Reach::Signatures
+                    && let Some((_, type_arguments)) = self.stored_alias(ty)
+                {
+                    left.extend_from_slice(type_arguments);
+                }
+            }
             TypeData::Substitution { base, constraint } => left.extend([*base, *constraint]),
             // `instantiateReverseMappedType` instantiates all three.
             TypeData::ReverseMapped { source, mapped, of } => {
@@ -3639,14 +3659,16 @@ impl<'p, 's> Checker<'p, 's> {
 /// How far `any_type_in` goes into a type.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
-    /// Not into signatures. A type that has one ends the traversal.
+    /// To what `instantiate` asks a mapper for, which a type need not mention: also the type
+    /// arguments of the alias of a union, an intersection or an indexed access
+    /// (`instantiateTypeAlias`), and the origin of a union. Not into signatures: a type that has
+    /// one ends the traversal.
     Members,
-    /// Into signatures too.
+    /// To what the type mentions, in its signatures too.
     Signatures,
-    /// Also to what `instantiate` asks a mapper for that the type need not mention: the type
-    /// arguments of the alias of a union or an intersection (`instantiateTypeAlias`), the outer
-    /// type arguments of a single signature type (`getObjectTypeInstantiation`), and the outer
-    /// mapper of a cloned type parameter of a signature (`instantiate_sig`).
+    /// As `Members`, and into signatures. There a mapper is also asked for the outer type arguments
+    /// of a single signature type (`getObjectTypeInstantiation`) and the outer mapper of a cloned
+    /// type parameter of a signature (`instantiate_sig`).
     Lookups,
 }
 

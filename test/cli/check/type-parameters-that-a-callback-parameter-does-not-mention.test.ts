@@ -244,6 +244,44 @@ export const later: number = made.value;
 `,
     [unknownAt("11,14")],
   ],
+  // The first of each pair has the signature beside it. The second has no signature, and was never fixed.
+  [
+    "that the alias of an indexed access names",
+    `type At<T, K extends keyof T, Tag> = T[K];
+declare function beside<T extends { x: unknown }, Tag>(f: (s: [typeof g, At<T, "x", Tag>]) => void, t: T, k: (x: number) => Tag): Tag;
+const b = beside((s) => {}, { x: 1 }, (x) => x);
+export const later: number = b;
+declare function alone<T extends { x: unknown }, Tag>(f: (s: At<T, "x", Tag>) => void, t: T, k: (x: number) => Tag): Tag;
+const c = alone((s) => {}, { x: 1 }, (x) => x);
+export const without: number = c;
+`,
+    [unknownAt("6,14"), unknownAt("9,14")],
+  ],
+  [
+    "that the alias of a member of a union names",
+    `type Maybe<T> = typeof g | undefined;
+declare function two<B>(f: (s: Maybe<B> | null) => void, k: (x: number) => B): B;
+const b = two((s) => {}, (x) => x);
+export const later: number = b;
+type Nullable<T, U> = T | null;
+declare function plain<A, B>(f: (s: Nullable<A, B>) => void, k: (x: number) => B): B;
+const c = plain((s) => {}, (x) => x);
+export const without: number = c;
+`,
+    [unknownAt("6,14"), unknownAt("10,14")],
+  ],
+  [
+    "that is the type argument of the receiver, in a union of function types and in a this parameter",
+    `declare class Box<X> { fn<P, R>(f: (p: P) => R): (p: P, x: X) => R; }
+function either<B>(h = (null! as Box<B>).fn(<A>(a: A) => a), f: ((s: typeof h) => void) | ((s: typeof h) => string), k: (x: number) => B): B { return null!; }
+const b = either(undefined, (s) => {}, (x) => x);
+export const ofUnion: number = b;
+function bound<B>(h = (null! as Box<B>).fn(<A>(a: A) => a), f: (this: typeof h, n: number) => void, k: (x: number) => B): B { return null!; }
+const c = bound(undefined, function (n) {}, (x) => x);
+export const ofThis: number = c;
+`,
+    [unknownAt("6,14"), unknownAt("9,14")],
+  ],
 ])("a type parameter %s", async (_, source, expected) => {
   const { errors, exitCode } = await check(source);
   expect(errors).toEqual(expected);

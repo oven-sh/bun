@@ -29,6 +29,8 @@ describe.each([
     "sourceIsAssignedOnceToInstance",
     "sourceIsAssignedOnceToUnusedObject",
     "publishedTargetGetsPropertiesInOrder",
+    "newNamesAppearBetweenTheirFields",
+    "targetIsPublishedByBuiltInMethod",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

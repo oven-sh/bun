@@ -66,6 +66,39 @@ const cases = {
     };
     race(() => Object.assign((box.target = { first: 0 }), source), read, read);
   },
+
+  newNamesAppearBetweenTheirFields() {
+    const sources = ['{"one":1,"two":1,"three":1,"four":1}', '{"two":1,"one":1,"three":1,"four":1}'].map(text => JSON.parse(text));
+    const orders = sources.map(source => Object.keys(source));
+    const box = { target: { number: 0, one: 0, four: 0 } };
+    const read = () => {
+      const target = box.target;
+      const has = name => (name === "one" ? target.one : name === "four" ? target.four : name in target);
+      let hasLater = false;
+      for (let i = 4; i--; ) {
+        if (has(orders[target.number][i])) hasLater = true;
+        else if (hasLater) throw new Error(orders[target.number][i] + " came late");
+      }
+    };
+    race(i => Object.assign((box.target = { number: i & 1, one: 0, four: 0 }), sources[i & 1]), read, read);
+  },
+
+  targetIsPublishedByBuiltInMethod() {
+    const source = JSON.parse('{"early":1,"late":2}');
+    const late = Object.keys(source)[1];
+    const targets = [{ early: 0 }];
+    const read = () => {
+      const target = targets[0];
+      if (target && late in target && target.early !== 1) throw new Error("the second property came first");
+    };
+    const write = () => {
+      targets.pop();
+      const target = { early: 0 };
+      targets.push(target);
+      Object.assign(target, source);
+    };
+    race(write, read, read);
+  },
 };
 
 cases[process.argv[2]]();

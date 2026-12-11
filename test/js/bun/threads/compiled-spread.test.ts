@@ -24,7 +24,7 @@ describe.each([
 
   afterAll(() => dir[Symbol.dispose]());
 
-  test.each(["unfinishedCopyLeavesNoField", "unfinishedCopyKeepsDefault"])("%s", async name => {
+  test.each(["unfinishedCopyLeavesNoField", "unfinishedCopyKeepsDefault", "unfinishedCopyPutsBackDefault"])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });

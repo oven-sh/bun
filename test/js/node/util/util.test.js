@@ -958,3 +958,32 @@ it("stripVTControlCharacters() takes linear time", () => {
   const text = Buffer.alloc(160_000, "\x1b]").toString();
   expect(util.stripVTControlCharacters("\x1b]0;title\x07" + text + "\x1b[0m")).toBe(text);
 });
+
+describe("inspect() names the class of a null-prototype object that has many keys", () => {
+  class A {}
+  function makeDictionary() {
+    const object = Object.setPrototypeOf(new A(), null);
+    // More than JSC's Structure::s_maxTransitionLength (128).
+    for (let i = 0; i < 200; i++) object["k" + i] = i;
+    return object;
+  }
+
+  it("and an index", () => {
+    const object = makeDictionary();
+    object[0] = 1;
+    expect(util.inspect(object, { depth: -1 })).toBe("[A: null prototype]");
+  });
+
+  it("and a private method", () => {
+    class ReturnsArgument {
+      constructor(object) {
+        return object;
+      }
+    }
+    class AddsPrivateMethod extends ReturnsArgument {
+      #method() {}
+    }
+    const object = new AddsPrivateMethod(makeDictionary());
+    expect(util.inspect(object, { depth: -1 })).toBe("[A: null prototype]");
+  });
+});

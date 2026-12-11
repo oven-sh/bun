@@ -792,15 +792,14 @@ impl Image {
             )),
             Source::Path(p) => Ok((
                 Input {
-                    path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
+                    path: Some((std::ptr::from_ref::<ZStr>(p.as_zstr()), None)),
                     ..Default::default()
                 },
                 Pin::NONE,
             )),
             Source::PathSlice(p, slice) => Ok((
                 Input {
-                    path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
-                    slice: Some(*slice),
+                    path: Some((std::ptr::from_ref::<ZStr>(p.as_zstr()), Some(*slice))),
                     ..Default::default()
                 },
                 Pin::NONE,
@@ -1472,9 +1471,7 @@ pub(crate) struct Input {
     bytes: bun_ptr::RawSlice<u8>,
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
     // held via BACKREF for the task's lifetime, same as `bytes` above.
-    path: Option<*const ZStr>,
-    /// Of the file at `path`.
-    slice: Option<FileSlice>,
+    path: Option<(*const ZStr, Option<FileSlice>)>,
     /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
     copied: Option<Vec<u8>>,
 }
@@ -1484,7 +1481,6 @@ impl Default for Input {
         Self {
             bytes: bun_ptr::RawSlice::EMPTY,
             path: None,
-            slice: None,
             copied: None,
         }
     }
@@ -1550,7 +1546,7 @@ impl PipelineTask {
         // pinned ArrayBuffer slice (pin lives until `then()` unpins), an owned
         // buffer, or a path to read here.
         let owned_file: Option<Vec<u8>>;
-        let input: &[u8] = if let Some(p) = self.input.path {
+        let input: &[u8] = if let Some((p, slice)) = self.input.path {
             // SAFETY: `p` borrows `image.source.path`, which outlives the task
             // because `this_ref` is held Strong while pending_tasks > 0.
             let p: &ZStr = unsafe { &*p };
@@ -1590,7 +1586,6 @@ impl PipelineTask {
                 return;
             }
             let file_size = u64::try_from(st.st_size.max(0)).expect("int cast");
-            let slice = self.input.slice;
             if slice.map_or(file_size, |it| it.len(file_size)) > MAX_INPUT_FILE_BYTES {
                 self.result = TaskResult::Err(codecs::Error::TooManyPixels);
                 return;

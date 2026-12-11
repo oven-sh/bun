@@ -2602,6 +2602,7 @@ pub struct Checker<'p, 's> {
     /// file: `true` if its 2339 has been created, `false` if only the callback that exists may
     /// create it.
     non_existent_properties: FxHashMap<(FileId, ExprId), bool>,
+    /// Those of `c.typeToStringNodebuilder`.
     serialized_types: print::SerializedTypes,
     /// The `module` and `exports` symbols whose entry was left there.
     unpopped_resolutions: crate::util::FxHashSet<Sym>,

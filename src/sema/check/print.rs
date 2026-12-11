@@ -1210,8 +1210,8 @@ struct SerializedTypeKey {
     infer_type_parameters: Box<[TypeId]>,
 }
 
-/// `links.serializedTypes` of every node, in `c.typeToStringNodebuilder`.
-#[derive(Default)]
+/// `links.serializedTypes` of every node, in a node builder that lasts longer than a `Printer`.
+#[derive(Default, Clone)]
 pub(super) struct SerializedTypes(FxHashMap<SerializedTypeKey, SerializedTypeEntry>);
 
 /// The locals of `visitAndTransformType` that outlive the `transform` call.
@@ -2025,13 +2025,20 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     }
 
     /// `b.links.Get(b.ctx.enclosingDeclaration).serializedTypes`. `typeToStringEx` uses one node builder for the life
-    /// of the checker, every other caller creates a new one, and a synthetic block of `enterNewScope` is a new node.
+    /// of the checker. The `EmitResolver`, which is the only caller with a tracker, uses one for all the declarations
+    /// of a file. Every other caller creates a new one. A synthetic block of `enterNewScope` is a new node, and so is
+    /// the namespace that the declaration transformer creates for each property assigned to a function.
     fn serialized_types_of(
         &mut self,
         key: &SerializedTypeKey,
     ) -> &mut FxHashMap<SerializedTypeKey, SerializedTypeEntry> {
-        if key.enclosing_expression.is_some() && key.enclosing_declaration.fake_scope == 0 {
+        let at = key.enclosing_declaration;
+        if at.fake_scope != 0 || at.is_synthesized {
+            &mut self.serialized_types
+        } else if key.enclosing_expression.is_some() {
             &mut self.c.serialized_types.0
+        } else if self.tracker.is_some() {
+            &mut self.c.emit_resolver_links.serialized_types.0
         } else {
             &mut self.serialized_types
         }

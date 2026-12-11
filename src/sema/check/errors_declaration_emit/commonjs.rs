@@ -280,7 +280,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         // emitted.
         let mut class = None;
         if !names_differ {
+            // TypeScript emits the class once: the second emit starts from what the node builder had printed before
+            // the first.
+            let printed_before = self.c.emit_resolver_links.serialized_types.clone();
             class = Some(self.transform_class_expression(c, &class_name, exported));
+            if self.tracker.class_symbol_tracked {
+                self.c.emit_resolver_links.serialized_types = printed_before;
+            }
         }
         let needs_isolation = names_differ || self.tracker.class_symbol_tracked;
         if needs_isolation {

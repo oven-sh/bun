@@ -4761,10 +4761,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 continue;
             }
             // `IsVariableDeclarationInitializedToRequire`
-            let is_require = is_commonjs
-                && hir.is_js
-                && hir[d].init.is_some()
-                && crate::bind::required_specifier(hir, hir[d].init).is_some();
+            let is_require =
+                is_commonjs && (self.c.external_module_require_argument(self.file(), d)).is_some();
             let mut declared_bindings: Option<Vec<PatId>> = None;
             if is_require {
                 let import = self.transform_cjs_require_variable_declaration(d);

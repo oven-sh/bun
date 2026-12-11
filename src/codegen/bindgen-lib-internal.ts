@@ -3942,7 +3942,7 @@ class SelfType extends Type {
   }
   toCpp(): string {
     throw new TypeError(
-      "b.self is an argument, a result or a getter of the class's own members, used directly or as .optional / .nullable: not in an array",
+      "b.self is an argument, a result or a getter of the class's own members, used directly or as .optional / .nullable / .withValue: not in an array",
     );
   }
   layout(): Layout {
@@ -4144,6 +4144,7 @@ export class ClassType extends NamedType {
     );
     const own = (type: Type): Type => {
       if (type === selfType) return this;
+      if (type instanceof WithValueType && type.inner === selfType) return this.withValue;
       return type instanceof OptionalType && type.inner === selfType ? new OptionalType(this, type.modifier) : type;
     };
     const resolve = <T extends SignatureOptions>(signature: T, isConstruction = false): T => ({

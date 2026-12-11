@@ -80,6 +80,59 @@ async function serveAndAskFromEveryThread(http, tls) {
 }
 
 const cases = {
+  async "of the threads that call listen() on one server, one listens"() {
+    const tls = JSON.parse(process.env.TLS_OPTIONS);
+    const modules = [
+      require("node:net"),
+      require("node:tls"),
+      require("node:http"),
+      require("node:https"),
+      require("node:http2"),
+    ];
+    const attempt = (server, options) => {
+      try {
+        server.listen(options);
+        return "listens";
+      } catch (error) {
+        return error.code;
+      }
+    };
+    const close = server => new Promise(resolve => server.close(resolve));
+    const address = { host: "127.0.0.1", port: 0 };
+    for (const module of modules) {
+      const isSecure = module === require("node:tls") || module === require("node:https");
+      const server = module.createServer(isSecure ? tls : {});
+      // The other thread comes while this one is inside listen(), and has no socket yet.
+      let other;
+      const options = {
+        host: "127.0.0.1",
+        get port() {
+          other ??= new Thread(() => {
+            const outcome = attempt(server, address);
+            if (outcome === "listens") server.close();
+            return outcome;
+          }).join();
+          return 0;
+        },
+      };
+      assert.deepStrictEqual([attempt(server, options), other], ["listens", "ERR_SERVER_ALREADY_LISTEN"]);
+      await close(server);
+      assert.strictEqual(attempt(server, { port: -1 }), "ERR_SOCKET_BAD_PORT");
+      // Its SecureContext keeps it to this thread.
+      if (isSecure) continue;
+
+      const gate = { waiting: 4 };
+      const outcomes = await race(async () => {
+        const outcome = attempt(server, address);
+        if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+        for (let waiting; (waiting = Atomics.load(gate, "waiting")) !== 0;) Atomics.wait(gate, "waiting", waiting);
+        if (outcome === "listens") await close(server);
+        return outcome;
+      });
+      assert.deepStrictEqual(outcomes.sort(), [...Array(3).fill("ERR_SERVER_ALREADY_LISTEN"), "listens"]);
+    }
+  },
+
   async "a tick runs on the thread that queued it, in Node's order, before join() returns"() {
     const order = [];
     process.nextTick(() => order.push("main"));

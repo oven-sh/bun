@@ -28,14 +28,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalOb
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSObject* object = callFrame->argument(0).getObject();
-    if (!object)
-        return throwVMTypeError(globalObject, scope);
-    scope.release();
     auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
     arrival->performPromiseThenWithContext(vm, globalObject, callFrame->argument(1), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
-    postToThreadOf(object, [arrival = Strong<JSPromise>(vm, arrival)] {
+    JSObject* object = callFrame->argument(0).getObject();
+    postToThreadOf(object ? object : arrival, [arrival = Strong<JSPromise>(vm, arrival)] {
         arrival.get()->fulfill(arrival->vm(), jsUndefined());
     });
     return encodedJSUndefined();
@@ -47,7 +43,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject *
     String message = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (!threadsEnabled())
-        return throwVMTypeError(globalObject, scope);
+        return throwVMError(globalObject, scope, createError(globalObject, "ConcurrentAccessError does not exist without threads"_s));
     JSC::throwConcurrentAccessError(globalObject, scope, message);
     return {};
 }

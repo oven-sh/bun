@@ -874,6 +874,7 @@ static JSCommonJSModule* boundModuleOf(JSValue require);
 
 JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject* globalObject, const String& key, const String& from)
 {
+    ModuleLocker moduleLocker;
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto module = findModuleForPath(key);
@@ -979,6 +980,13 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
     // In a test run willSetExtensionLoader() already removed files of this kind from the program.
     if (JSValue loader = reloadsFilesFromDisk() ? JSValue() : loaderOfProgramForFile(globalObject, path)) {
         JSString* key = jsString(vm, path);
+        // A compiled require() on another thread would run the file on an object that is still the loader's. It knows no
+        // path, and waits for the claim of AOT::Modules::claimEvaluation().
+        ModuleClaim claim;
+        if (threadsEnabled()) [[unlikely]] {
+            claim.acquire(vm, Identifier::from(vm, module->index()));
+            RETURN_IF_EXCEPTION(scope, false);
+        }
         // As in `bun run`, the file sees what the loader stored on the object, as its `module`.
         // Until the file runs, the object is like any other of require(): `exports` is empty, and it is a child of the requirer.
         bool isAdopted = tryAdoptModuleObject(globalObject, target, *module, key);
@@ -1660,6 +1668,7 @@ static bool bindExportsVariable(Zig::GlobalObject* globalObject, JSCommonJSModul
     auto scope = DECLARE_THROW_SCOPE(vm);
     const Identifier& exportsName = WebCore::clientData(vm)->builtinNames().exportsPublicName();
     // putDirectCustomAccessor() requires a property that the object does not have, but the object of require() has it.
+    CellLocker threadLocker { module };
     if (JSValue laid = module->getDirect(vm, exportsName)) {
         if (laid.isCustomGetterSetter())
             return true;

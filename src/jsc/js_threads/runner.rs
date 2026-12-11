@@ -29,6 +29,9 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
+    safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
+    safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
+    safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__ownerOf(cell: JSValue) -> NonNull<c_void>;
@@ -42,7 +45,7 @@ unsafe extern "C" {
 
 /// What a root and its threads have in common. Made when the root starts its first thread.
 pub struct Group {
-    root: NonNull<VirtualMachine>,
+    root: Root,
     root_handle: VmHandle,
     root_is_main_thread: bool,
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
@@ -57,14 +60,21 @@ pub struct Group {
     is_root_exiting: AtomicBool,
 }
 
+// The threads get it through C++, where nothing would check this.
+const _: () = {
+    const fn is_shareable<T: Send + Sync>() {}
+    is_shareable::<Group>();
+};
+
+struct Root(NonNull<VirtualMachine>);
+
 // SAFETY: only the VMs of the root and its threads hold it. The root owns it, so it can have no
 // `Ticket`. Instead the root's teardown waits until each thread has its own tickets back
 // (`shut_down_js_threads`), and joins the threads when it destroys its `JSC::VM`, which is before
-// `root` is freed. `root` is read only as `VirtualMachine::root_vm` says. The seed and the settings
-// are only copied, under their locks, and no VM of the group is destroyed while one runs script.
-unsafe impl Send for Group {}
+// the root is freed. It is read only as `VirtualMachine::root_vm` says.
+unsafe impl Send for Root {}
 // SAFETY: as above.
-unsafe impl Sync for Group {}
+unsafe impl Sync for Root {}
 
 struct Seed {
     transform_options: TransformOptions,
@@ -78,7 +88,7 @@ impl Group {
         let mut env_loader = bun_core::handle_oom(root.env_loader().clone_for_worker());
         env_loader.map.map.share();
         Self {
-            root: NonNull::from(root),
+            root: Root(NonNull::from(root)),
             root_handle: root.handle(),
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
@@ -123,7 +133,7 @@ impl VirtualMachine {
     pub unsafe fn root_vm(&self) -> &VirtualMachine {
         match self.js_thread_group() {
             // SAFETY: the root is freed after its threads have ended.
-            Some(group) => unsafe { group.root.as_ref() },
+            Some(group) => unsafe { group.root.0.as_ref() },
             None => self,
         }
     }
@@ -134,7 +144,7 @@ impl VirtualMachine {
         (self.root_handle().try_ticket()).expect("threads end before the root waits for tickets")
     }
 
-    fn root_handle(&self) -> &VmHandle {
+    pub(super) fn root_handle(&self) -> &VmHandle {
         (self.js_thread_group()).map_or_else(|| self.handle_ref(), |group| &group.root_handle)
     }
 
@@ -168,6 +178,14 @@ impl VirtualMachine {
     pub fn wake_when_settled(&self, promise: &JSPromise) {
         if super::enabled() && promise.status() == crate::js_promise::Status::Pending {
             Bun__JSThreads__wakeWhenSettled(self.global(), promise.to_js());
+        }
+    }
+
+    /// 0 if it has anything else to wait for. Otherwise it must not sleep in the poll, which may be for good.
+    pub fn imports_that_alone_keep_js_thread(&self) -> u32 {
+        match Bun__JSThreads__countAwaitedImports(self.jsc_vm()) {
+            count if count > 0 && !self.has_work_left_besides(count) => count,
+            _ => 0,
         }
     }
 
@@ -348,7 +366,7 @@ impl Group {
     /// As `VirtualMachine::root_vm`.
     pub(crate) unsafe fn root(&self) -> &VirtualMachine {
         // SAFETY: the root is freed after its threads have ended.
-        unsafe { self.root.as_ref() }
+        unsafe { self.root.0.as_ref() }
     }
 }
 
@@ -478,7 +496,24 @@ fn run_event_loop(vm: &VirtualMachine) {
         if !vm.script_allowed() || !vm.is_event_loop_alive_despite_errors() {
             break;
         }
-        vm.auto_tick_active();
+        match vm.imports_that_alone_keep_js_thread() {
+            0 => vm.auto_tick_active(),
+            count => wait_for_imports(vm, count),
+        }
+    }
+}
+
+/// See `JSC::AwaitedImports`.
+fn wait_for_imports(vm: &VirtualMachine, count: u32) {
+    let find_deadlock = || Bun__JSThreads__findDeadlockOfImports(vm.jsc_vm(), count);
+    match crate::call_check_slow(vm.global(), find_deadlock) {
+        Ok(true) if !vm.has_work_left_besides(count) => {
+            Bun__JSThreads__giveUpLatestImport(vm.jsc_vm());
+        }
+        Ok(_) => {}
+        Err(termination) => {
+            let _ = crate::task::report_error_or_terminate(vm.global(), termination);
+        }
     }
 }
 

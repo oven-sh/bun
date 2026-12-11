@@ -3493,6 +3493,7 @@ Server.prototype.listen = function listen(port, hostname, backlogArg) {
   }
   return this;
 };
+if (USES_THREADS) require("internal/threads").guardListen(Server.prototype);
 
 function listenWithOptions(server, options, backlog, onListen) {
   addServerAbortSignalOption(server, options);

@@ -10,6 +10,7 @@ use crate::ipc::{
     self as IPC, DecodedIPCMessage, Handle, IsInternal, SendQueue, SerializeAndSendResult,
 };
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::js_threads::SharedCell;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult, Ticket, js_threads};
 use bun_ptr::Attached;
@@ -69,20 +70,18 @@ fn do_send_err(
 
 struct MessageOfThread {
     data: bun_io::StreamBuffer,
-    callbacks: IPC::CallbackList,
+    callback: Option<SharedCell>,
     _main_thread: Ticket,
 }
-
-// SAFETY: whichever thread protects the callback, that is recorded in the main thread's heap, which
-// the ticket keeps alive. Only the main thread takes a message out of the queue.
-unsafe impl Send for MessageOfThread {}
 
 impl MessageOfThread {
     fn send(self, ipc: Option<&SendQueue>, global: &JSGlobalObject) -> JsResult<()> {
         let message = IPC::SendHandle {
             data: self.data,
             handle: None,
-            callbacks: self.callbacks,
+            callbacks: self.callback.map_or(IPC::CallbackList::None, |it| {
+                IPC::CallbackList::Callback(it.get(global.bun_vm()).protected())
+            }),
         };
         SendQueue::send_serialized(ipc, global, message)
     }
@@ -106,10 +105,12 @@ fn send_through_main_thread(
     if IPC::serialize(mode, &mut data, global, message, is_internal).is_err() {
         return SerializeAndSendResult::Failure;
     }
+    let vm = global.bun_vm();
     let message = MessageOfThread {
         data,
-        callbacks: IPC::CallbackList::init(callback, global),
-        _main_thread: global.bun_vm().ticket_of_root(),
+        callback: (callback.is_callable())
+            .then(|| SharedCell::new(vm, callback.with_async_context_if_needed(global))),
+        _main_thread: vm.ticket_of_root(),
     };
     MESSAGES_OF_THREADS.lock().push_back(message);
     js_threads::post_to_root(global, JSValue::UNDEFINED, |global, _| {
@@ -145,7 +146,7 @@ pub(crate) fn send_last_messages_of_threads(vm: &VirtualMachine) {
         for mut message in take_messages_of_threads(vm) {
             let ipc = get_ipc_instance(vm).map(IPCInstance::data);
             if ipc.is_some_and(SendQueue::is_connected) {
-                message.callbacks = IPC::CallbackList::None;
+                message.callback = None;
                 crate::dispatch::fold(message.send(ipc, vm.global()));
             }
         }

@@ -175,9 +175,11 @@ fn has_file_level_tag(content: &[u8]) -> bool {
 
 /// True if `content`, a comment's text, begins a license header.
 pub fn starts_license(content: &[u8]) -> bool {
-    const STARTS: [&[u8]; 8] = [
+    const STARTS: [&[u8]; 10] = [
         b"copyright",
-        b"(c) ",
+        // Without a year it can be the third item of a list.
+        b"(c) 19",
+        b"(c) 20",
         "\u{a9}".as_bytes(),
         b"licensed under ",
         // Apache's
@@ -187,6 +189,7 @@ pub fn starts_license(content: &[u8]) -> bool {
         // GNU's
         b"this file is part of ",
         b"mit license",
+        b"the mit license",
     ];
     let is_star = |byte: &&u8| matches!(byte, b'*') || byte.is_ascii_whitespace();
     let stars = content.iter().take_while(is_star).count();
@@ -240,14 +243,17 @@ fn is_next_line_directive(comment: &Token) -> bool {
 
 /// The same for the `text` of a comment.
 pub fn starts_next_line_directive(text: &[u8]) -> bool {
-    const DIRECTIVES: [&[u8]; 22] = [
+    const DIRECTIVES: [&[u8]; 25] = [
         b"@ts-expect-error",
         b"@ts-ignore",
+        b"@deno-types",
         // `$FlowFixMe`, `$FlowIgnore`, `$FlowExpectedError`, `$FlowIssue`
         b"$Flow",
         b"eslint-disable-next-line",
         b"oxlint-disable-next-line",
         b"tslint:disable-next-line",
+        b"nx-ignore-next-line",
+        b"cspell:disable-next-line",
         b"biome-ignore",
         b"deno-lint-ignore",
         b"deno-fmt-ignore",

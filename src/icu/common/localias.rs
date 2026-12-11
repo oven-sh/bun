@@ -23,6 +23,16 @@ struct AliasReplacer {
     variants: Vec<Vec<u8>>,
 }
 
+/// The subtags that an alias in the table `language` consists of.
+#[derive(Clone, Copy)]
+enum LanguageAlias {
+    LanguageRegionVariant,
+    LanguageRegion,
+    LanguageVariant,
+    Language,
+    Variant,
+}
+
 fn join(subtags: &[&[u8]]) -> SmallChars {
     let mut joined = SmallChars::new();
     for subtag in subtags.iter().filter(|subtag| !subtag.is_empty()) {
@@ -50,23 +60,25 @@ impl AliasReplacer {
 
     /// Applies one alias, the most specific kind first, and returns whether there was one.
     fn replace_one(&mut self) -> Result<bool, UErrorCode> {
-        Ok(self.replace_language(true, true, true)?
-            || self.replace_language(true, true, false)?
-            || self.replace_language(true, false, true)?
-            || self.replace_language(true, false, false)?
-            || self.replace_language(false, false, true)?
-            || self.replace_region()?
-            || self.replace_script()?
-            || self.replace_variant()?)
+        for kind in [
+            LanguageAlias::LanguageRegionVariant,
+            LanguageAlias::LanguageRegion,
+            LanguageAlias::LanguageVariant,
+            LanguageAlias::Language,
+            LanguageAlias::Variant,
+        ] {
+            if self.replace_language(kind)? {
+                return Ok(true);
+            }
+        }
+        Ok(self.replace_region()? || self.replace_script()? || self.replace_variant()?)
     }
 
-    /// The parameters say which subtags the alias consists of.
-    fn replace_language(
-        &mut self,
-        has_language: bool,
-        has_region: bool,
-        has_variant: bool,
-    ) -> Result<bool, UErrorCode> {
+    fn replace_language(&mut self, kind: LanguageAlias) -> Result<bool, UErrorCode> {
+        use LanguageAlias::*;
+        let has_language = !matches!(kind, Variant);
+        let has_region = matches!(kind, LanguageRegionVariant | LanguageRegion);
+        let has_variant = matches!(kind, LanguageRegionVariant | LanguageVariant | Variant);
         let language = if has_language {
             &*self.language
         } else {
@@ -207,12 +219,19 @@ fn replace_transform(value: &[u8]) -> Result<Option<Vec<u8>>, UErrorCode> {
     let (language, mut rest) = split_at_transform_key(value);
     let mut canonical = Vec::new();
     if !language.is_empty() {
-        let (id, length) = ulocimp_for_language_tag(language)?;
+        let Ok((id, length)) = ulocimp_for_language_tag(language) else {
+            return Ok(None);
+        };
         if length != language.len() {
             return Ok(None);
         }
-        let id = via_byte_sink(|sink| canonical_form_to(&id, sink))?;
-        canonical = via_byte_sink(|sink| ulocimp_to_language_tag_to(&id, sink))?;
+        let Ok(id) = via_byte_sink(|sink| canonical_form_to(&id, sink)) else {
+            return Ok(None);
+        };
+        let Ok(tag) = via_byte_sink(|sink| ulocimp_to_language_tag_to(&id, sink)) else {
+            return Ok(None);
+        };
+        canonical = tag;
         canonical.make_ascii_lowercase();
         // The variant `posix` becomes `u-va-posix`, which can't be in a `t`.
         if strings::split(&canonical, b"-").any(|subtag| subtag.len() == 1) {
@@ -293,7 +312,7 @@ pub(crate) fn canonical_form_to(locale_id: &[u8], sink: &mut ByteSink) -> Result
         let value = if value.is_empty() {
             None
         } else if key == b"t" {
-            replace_transform(&value).unwrap_or_default()
+            replace_transform(&value)?
         } else {
             replace_subdivision(&value)
                 .map(|it| try_to_vec(&it))

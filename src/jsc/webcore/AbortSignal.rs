@@ -77,11 +77,26 @@ struct ListenerToRemove {
 struct Algorithm {
     slot: Slot,
     context: WeakDomContext,
+    /// The sources' objects keep this one's, each in a slot: what aborts them aborts this signal.
+    kept_by: Vec<(WeakWrapper<EventTarget>, Slot)>,
+}
+
+impl Algorithm {
+    fn release<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) {
+        EventTarget::release(this, heap, self.slot);
+        for (source, slot) in &self.kept_by {
+            if let Some(source) = source.get(heap) {
+                EventTarget::release(source, heap, *slot);
+            }
+        }
+    }
 }
 
 /// What a listener holds that a signal is to remove. To drop it tells the signal not to.
 pub(super) struct ListenerRemoval {
     signal: Weak<AbortSignal>,
+    /// The same signal if it is dependent: script need not keep it for its sources to abort it.
+    _dependent: Option<AbortSignalRef>,
     id: u64,
 }
 
@@ -273,15 +288,15 @@ impl AbortSignal {
         let Some(links) = self.links.get() else {
             return is_pending && self.has_listener();
         };
-        if self.has_listener() && (is_pending || links.live_sources.get() > 0) {
+        let has_listener = self.has_listener();
+        let has_algorithm = !links.algorithms.borrow().is_empty();
+        let has_dependent = !links.dependents.borrow().is_empty();
+        let has_observer = has_listener || has_algorithm || has_dependent;
+        if (is_pending && has_observer) || (has_listener && links.live_sources.get() > 0) {
             return true;
         }
         links.timeout.borrow().is_some()
-            && (is_pending
-                || self.has_listener()
-                || !links.listeners_to_remove.borrow().is_empty()
-                || !links.algorithms.borrow().is_empty()
-                || !links.dependents.borrow().is_empty())
+            && (is_pending || has_observer || !links.listeners_to_remove.borrow().is_empty())
     }
 
     pub(crate) fn did_gain_observer(&self) {
@@ -423,8 +438,11 @@ impl AbortSignal {
         let to_remove = ListenerToRemove { target, listener };
         links.listeners_to_remove.borrow_mut().push(id, to_remove);
         self.did_gain_observer();
-        let signal = Weak::clone(&self.this);
-        ListenerRemoval { signal, id }
+        ListenerRemoval {
+            signal: Weak::clone(&self.this),
+            _dependent: links.is_dependent.get().then(|| self.ref_()),
+            id,
+        }
     }
 
     // ── to abort ──
@@ -585,7 +603,7 @@ impl Aborting {
         let mut left = algorithms.into_iter().flat_map(Ordered::into_entries);
         while let Some((_, it)) = left.next() {
             let function = EventTarget::kept(target, &cx.heap, it.slot);
-            EventTarget::release(target, &cx.heap, it.slot);
+            it.release(target, &cx.heap);
             if let Some(function) = function
                 && let reason = self.reason(&cx.heap)
                 && let Err(stopped) = run_algorithm(cx, &it.context, function, reason)
@@ -775,10 +793,27 @@ impl AbortSignalRef {
     ) -> Result<'a, JsLocal<'a>> {
         debug_assert!(!self.aborted());
         let function = algorithm.downcast().expect("an algorithm is a function");
-        let slot = EventTarget::keep(this.base(), heap, function)?;
-        let context = WeakDomContext::current(heap);
+        let sources: Vec<_> = (self.links().sources.borrow().iter())
+            .filter_map(|it| it.0.upgrade())
+            .collect();
+        let object = this.as_value().downcast().expect("it is an object");
+        let mut algorithm = Algorithm {
+            slot: EventTarget::keep(this.base(), heap, function)?,
+            context: WeakDomContext::current(heap),
+            kept_by: Vec::new(),
+        };
+        for source in sources.iter().filter_map(|it| it.object(heap)) {
+            let source = source.base();
+            match EventTarget::keep(source, heap, object) {
+                Ok(slot) => algorithm.kept_by.push((source.downgrade(), slot)),
+                Err(error) => {
+                    algorithm.release(this.base(), heap);
+                    return Err(error);
+                }
+            }
+        }
         let id = self.links().next_id();
-        (self.links().algorithms.borrow_mut()).push(id, Algorithm { slot, context });
+        self.links().algorithms.borrow_mut().push(id, algorithm);
         self.did_gain_observer();
         Ok(JsLocal::number(id as f64))
     }
@@ -786,7 +821,7 @@ impl AbortSignalRef {
     pub(crate) fn remove_abort_algorithm<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>, id: f64) {
         let removed = self.links().algorithms.borrow_mut().remove(id as u64);
         if let Some(removed) = removed {
-            EventTarget::release(this.base(), heap, removed.slot);
+            removed.release(this.base(), heap);
             self.did_lose_observer();
         }
     }

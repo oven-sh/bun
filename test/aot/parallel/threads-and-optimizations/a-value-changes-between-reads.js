@@ -107,7 +107,8 @@ race(
   () => {
     const own = [1, 1, 1, 1];
     let wrong = 0;
-    for (let round = 0; round < TURNS; round++) for (let i = 0; i < limit; i++) if (own[i] !== (i < 4 ? 1 : undefined)) wrong++;
+    for (let round = 0; round < TURNS; round++)
+      for (let i = 0; i < limit; i++) if (own[i] !== (i < 4 ? 1 : undefined)) wrong++;
     return wrong;
   },
 );

@@ -934,8 +934,8 @@ impl FetchTasklet {
     fn release_request_body(&self) {
         self.close_request_body_sink();
         self.request_body_streaming_buffer.take();
-        if let body @ HTTPRequestBody::AnyBlob(_) = &mut *self.request_body.borrow_mut() {
-            *body = HTTPRequestBody::default();
+        if matches!(*self.request_body.borrow(), HTTPRequestBody::AnyBlob(_)) {
+            self.request_body.take();
         }
     }
 

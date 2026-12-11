@@ -2776,7 +2776,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// (`fileIndexMap`), then the position. Library files come first.
     pub(super) fn position_in_program_order(&self, file: FileId, pos: u32) -> (bool, u32, u32) {
         let files = self.files();
-        (!files.module(file).is_lib, files.rank_of_file(file), pos)
+        (
+            !files.module(file).is_lib,
+            files.index_in_program(file),
+            pos,
+        )
     }
 
     /// `t.symbol.Declarations[0]` of an object type, as a file and a position.

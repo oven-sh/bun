@@ -105,7 +105,7 @@ impl Program<'_> {
     /// The files that `Requested::All` left without `GetDeclarationDiagnostics`, in program order.
     pub fn take_declarations_left(&self) -> Vec<FileId> {
         let mut left = std::mem::take(&mut *self.declarations_left.lock());
-        left.shared_sort_unstable_by_key(|&file| self.files.rank_of_file(file));
+        left.shared_sort_unstable_by_key(|&file| self.files.index_in_program(file));
         left
     }
 
@@ -647,7 +647,10 @@ impl Checker<'_, '_> {
     /// True if `file`'s declaration transformer waits until every file is checked.
     fn is_declaration_left(&self, file: FileId) -> bool {
         let files = self.files();
-        if !files.options.emits_declarations || !files.components.imports_later_file(file) {
+        // In another order than that of the program, a file is checked before what it imports.
+        let imports_later_file =
+            !files.is_checked_in_program_order() || files.components.imports_later_file(file);
+        if !files.options.emits_declarations || !imports_later_file {
             return false;
         }
         let mut left = self.p.declarations_left.lock();
@@ -2057,7 +2060,8 @@ impl Checker<'_, '_> {
         let first = missing.iter().filter_map(|it| it.1).min();
         if first.is_some() {
             let until = files.rank_of_file(file) as usize;
-            let is_imported = (files.order.iter().take(until.saturating_add(1))).any(|&other| {
+            let mut checked = files.visit_order().iter().take(until.saturating_add(1));
+            let is_imported = checked.any(|&other| {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
@@ -3350,7 +3354,11 @@ pub(crate) enum SpellingSuggestion {
 fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, u32)> {
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
-    Some((!files.module(file).is_lib, files.rank_of_file(file), pos))
+    Some((
+        !files.module(file).is_lib,
+        files.index_in_program(file),
+        pos,
+    ))
 }
 
 /// `getSpellingSuggestionForName`

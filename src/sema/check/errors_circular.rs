@@ -62,9 +62,14 @@ impl Checker<'_, '_> {
     /// `GetDiagnostics` reads a file's diagnostics right after checking it, in program order, so diagnostics that checking
     /// a later file adds to it are never read.
     fn is_checked_before_visited_file(&self, file: FileId) -> bool {
-        let files = self.files();
-        let order = |f: FileId| (!files.module(f).is_lib, files.rank_of_file(f));
+        let order = |f: FileId| self.position_in_check_order(f);
         (self.task.file).is_some_and(|visited| order(file) < order(visited))
+    }
+
+    /// The sort key of `file` in the order in which the files are checked. Library files come first.
+    pub(super) fn position_in_check_order(&self, file: FileId) -> (bool, u32) {
+        let files = self.files();
+        (!files.module(file).is_lib, files.rank_of_file(file))
     }
 
     /// `getResolvedBaseConstraint`: reports 2313 for the key of the mapped type at `mapped`, whose base constraint

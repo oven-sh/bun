@@ -2764,7 +2764,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let (files, hir) = (self.c.files(), self.c.hir(file));
         let class = hir.class_of(hir.get_containing_class(hir.node(declaration)));
         let in_files_bound_before: usize = (files.order.iter())
-            .skip(files.rank_of_file(file) as usize + 1)
+            .skip(files.index_in_program(file) as usize + 1)
             .map(|&later| files.module(later).facts.private_name_class_count as usize)
             .sum();
         let mut in_file = self.c.bound(file).classes_of_private_names.iter();

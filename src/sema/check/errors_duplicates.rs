@@ -728,7 +728,7 @@ impl Checker<'_, '_> {
     fn is_export_of_file_checked_before(&self, id: Atom, symbol: Sym, file: FileId) -> bool {
         let files = self.files();
         let before = files.rank_of_file(file) as usize;
-        files.order.iter().take(before).any(|&other| {
+        files.visit_order().iter().take(before).any(|&other| {
             // The trees of an earlier file may be gone, but never those of a file with an `export *`. Such a file isn't a
             // leaf either, and a leaf's data is freed after its task.
             let module = files.module(other);

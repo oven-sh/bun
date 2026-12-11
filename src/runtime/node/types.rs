@@ -933,10 +933,12 @@ impl PathLikeExt for PathLike<'_> {
                 from_string(str)?
             }
             _ => {
-                if let Some(domurl) = jsc::DOMURL::cast(&arg) {
-                    use jsc::dom_url::ToFileSystemPathError;
-                    let str = match domurl.file_system_path() {
+                if let Some(domurl) = jsc::webcore::DOMURL::cast(arg, ctx) {
+                    use jsc::webcore::ToFileSystemPathError;
+                    let heap = jsc::bindgen::JsHeap::from_global(ctx);
+                    let str = match domurl.file_system_path(heap) {
                         Ok(s) => s,
+                        Err(ToFileSystemPathError::Js(error)) => return Err(error),
                         Err(ToFileSystemPathError::NotFileUrl) => {
                             return Err(ctx
                                 .err(

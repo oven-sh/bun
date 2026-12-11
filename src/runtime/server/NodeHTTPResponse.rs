@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use bitflags::bitflags;
 use bstr::BStr;
 
-use bun_core::ffi::FfiSlice;
 use bun_core::{scoped_log, strings};
 use bun_http::Method as HttpMethod;
 use bun_http1::request::{Field, parse_trailers};
@@ -22,6 +21,7 @@ use crate::node::{Encoding, StringOrBuffer};
 use crate::server::jsc::{
     self, ErrorCode, JSGlobalObject, JSValue, JsResult, StrongOptional, VirtualMachine,
 };
+use crate::server::node_http_headers::CapturedHeaders;
 use crate::server::{AnyServer, AnyServerTag, HTTPStatusText, PendingRequest, Served};
 
 bun_core::declare_scope!(NodeHTTPResponse, visible);
@@ -96,7 +96,7 @@ pub(crate) struct NodeHTTPResponse {
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
     /// JSArray on every request. headersObject reads it and leaves it in
     /// place; takeRawHeaders empties it.
-    pub(crate) raw_request_headers: JsCell<Box<[u8]>>,
+    raw_request_headers: JsCell<CapturedHeaders>,
     pub(crate) bytes_written: Cell<usize>,
 
     /// Number of bytes at the end of `pending_pinned_write_owner` that the socket has not accepted yet.
@@ -210,20 +210,6 @@ unsafe extern "C" {
     // False when no read of this socket is being parsed.
     safe fn Bun__NodeHTTP__notifyWhenReadParsed(ssl: core::ffi::c_int, socket: *mut c_void)
     -> bool;
-
-    // Builds req.rawHeaders' flat [name, value, ...] JSArray from the header
-    // bytes captured at dispatch ([u32 nameLen][u32 valueLen][name][value]...).
-    // `headers` is req.headers if that was built first, for its value strings.
-    safe fn Bun__NodeHTTP__buildRawHeadersArray(
-        global_object: &JSGlobalObject,
-        section: FfiSlice<'_>,
-        headers: JsLocal<'_>,
-    ) -> JSValue;
-    // req.headers from the same bytes, or jsUndefined(): see its definition.
-    safe fn Bun__NodeHTTP__buildHeadersObject(
-        global_object: &JSGlobalObject,
-        section: FfiSlice<'_>,
-    ) -> JSValue;
 
     // `&JSGlobalObject` encodes non-null/aligned; `status_message` is the
     // ptr/len of a Rust `&[u8]` and `response` is a live `uws::Response<SSL>*`
@@ -2702,30 +2688,31 @@ impl NodeHTTPResponse {
     /// or undefined when there were no headers (or they were already taken).
     /// Consumes the captured bytes. `headers` is req.headers when that was
     /// built first.
-    pub(crate) fn take_raw_headers(
+    pub(crate) fn take_raw_headers<'a>(
         &self,
-        cx: &mut JsScope<'_>,
-        headers: JsLocal<'_>,
-    ) -> JsResult<JSValue> {
-        let global_object = cx.global();
-        let section = self.raw_request_headers.replace(Box::default());
-        if section.is_empty() {
-            return Ok(JSValue::UNDEFINED);
+        cx: &mut JsScope<'a>,
+        headers: JsLocal<'a>,
+    ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
+        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        if captured.is_empty() {
+            return Ok(JsLocal::UNDEFINED);
         }
-        bun_jsc::call_zero_is_throw(global_object, || {
-            Bun__NodeHTTP__buildRawHeadersArray(global_object, FfiSlice::new(&section), headers)
-        })
+        captured.to_array(&cx.heap, headers).map(JsLocal::as_value)
     }
 
     /// `handle.headersObject()` — `req.headers` from this request's captured
     /// header section, which it leaves to takeRawHeaders, or undefined.
-    pub(crate) fn headers_object(&self, cx: &mut JsScope<'_>) -> JSValue {
-        let global_object = cx.global();
-        let section = self.raw_request_headers.get();
-        if section.is_empty() {
-            return JSValue::UNDEFINED;
+    pub(crate) fn headers_object<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+    ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
+        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        if captured.is_empty() {
+            return Ok(JsLocal::UNDEFINED);
         }
-        Bun__NodeHTTP__buildHeadersObject(global_object, FfiSlice::new(section))
+        let object = captured.to_object(&cx.heap);
+        self.raw_request_headers.set(captured);
+        Ok(object?.map_or(JsLocal::UNDEFINED, JsLocal::as_value))
     }
 
     /// `handle.takeRequestTrailers()` — this request's captured trailer section
@@ -2832,7 +2819,7 @@ fn expects_continue(value: &[u8]) -> bool {
 }
 
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
-fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Box<[u8]>, Dispatch) {
+fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
     if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;
@@ -2840,15 +2827,9 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Box<[u8]>, Dis
     if request.has_in_connection_or_proxy_connection(b"upgrade") {
         bits |= Dispatch::CONNECTION_UPGRADE;
     }
-    let lengths = request
-        .fields()
-        .map(|field| 8 + field.name.len() + field.value.len());
-    let mut captured = Vec::with_capacity(lengths.sum());
+    let mut captured = CapturedHeaders::with_room_for(request.fields());
     for Field { name, value } in request.fields() {
-        captured.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        captured.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        captured.extend_from_slice(name);
-        captured.extend_from_slice(value);
+        captured.push(name, value);
 
         if name.eq_ignore_ascii_case(b"host") {
             bits |= Dispatch::HAS_HOST;
@@ -2865,7 +2846,7 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Box<[u8]>, Dis
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
     }
-    (captured.into_boxed_slice(), bits)
+    (captured, bits)
 }
 
 /// # Safety

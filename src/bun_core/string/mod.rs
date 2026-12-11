@@ -7,6 +7,7 @@
 
 pub use crate::w;
 
+pub(crate) mod code_units;
 #[path = "escapeRegExp.rs"]
 pub mod escape_reg_exp;
 #[path = "StringBuilder.rs"]
@@ -1345,7 +1346,7 @@ impl<'a> EncodedSlice<'a> {
     }
 
     /// Exact UTF-8 byte length needed to encode this string.
-    pub(crate) fn utf8_byte_length(self) -> usize {
+    pub fn utf8_byte_length(self) -> usize {
         if self.is_utf8() {
             return self.len;
         }
@@ -1476,7 +1477,7 @@ impl<'a> EncodedSlice<'a> {
     }
     /// Clamp `len`, preserving the pointer (and its tag bits) verbatim.
     #[inline]
-    pub(crate) fn trunc(self, len: usize) -> Self {
+    pub fn trunc(self, len: usize) -> Self {
         Self::from_tagged_ptr(self.tagged_ptr(), self.len.min(len))
     }
     /// Borrowed-or-owned UTF-8: borrows when UTF-8-tagged or all-ASCII 8-bit,

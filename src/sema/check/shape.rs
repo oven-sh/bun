@@ -8269,6 +8269,22 @@ impl<'p, 's> Checker<'p, 's> {
         (self.p.constraints).insert_for_every_task(&self.task, ty, (constraint, false), stored);
     }
 
+    /// `repeatsInBaseConstraintWalk`: true if `ty` has the recursion identity of a level in progress and isn't older
+    /// than that level's type. tsgo compares ids, which grow with creation there and not here: it creates a type after
+    /// the types it's built from, and the declared type of a class or interface before any other type with its
+    /// identity. Whether another type is older there depends on what was resolved first, so here it never is.
+    fn repeats_in_base_constraint_walk(
+        &mut self,
+        identity: super::relate::RecursionId,
+        ty: TypeId,
+    ) -> bool {
+        let types = self.types();
+        let repeats = (self.constraint_stack.iter())
+            .any(|&(on_stack, level)| on_stack == identity && !types.is_built_from(level, ty));
+        repeats
+            && !matches!(*self.data(ty), TypeData::Ref { target, .. } if self.declared_type(target) == ty)
+    }
+
     /// `getNextBaseConstraint`: `resolved_base_constraint` as part of the constraint computation in
     /// progress.
     pub(super) fn next_base_constraint(&mut self, ty: TypeId) -> Option<TypeId> {
@@ -8327,7 +8343,7 @@ impl<'p, 's> Checker<'p, 's> {
             let is_cut = depth >= 10
                 && (depth >= 50 || {
                     let identity = self.recursion_identity(ty);
-                    self.constraint_stack.contains(&identity)
+                    self.repeats_in_base_constraint_walk(identity, ty)
                 });
             let (held_back, cuts) = (self.task.held_back(), self.constraint_cuts.get());
             let result = if is_cut {
@@ -8337,7 +8353,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(ty)
             } else {
                 let identity = self.recursion_identity(ty);
-                self.constraint_stack.push(identity);
+                self.constraint_stack.push((identity, ty));
                 let result = self.compute_base_constraint(ty);
                 self.constraint_stack.pop();
                 result
@@ -8386,12 +8402,13 @@ impl<'p, 's> Checker<'p, 's> {
         // `computeBaseConstraint(getSimplifiedType(t, false))`: `{ [P in K]: E }[X]` is `E` with
         // `X` substituted for `P` before anything is replaced by its constraint.
         // The recursion goes at least 10 levels deep and at most 50, and from level 10 on it stops
-        // at an instantiation of the same declaration as an earlier level. The cutoff depends on
-        // the enclosing chain, and `resolvedBaseConstraint` caches the result anyway.
+        // at a type that repeats an earlier level (`repeats_in_base_constraint_walk`). The cutoff
+        // depends on the enclosing chain, and `resolvedBaseConstraint` caches the result anyway.
         let identity = self.recursion_identity(ty);
         let depth = self.constraint_stack.len();
-        let continues = depth < 10 || depth < 50 && !self.constraint_stack.contains(&identity);
-        self.constraint_stack.push(identity);
+        let continues =
+            depth < 10 || depth < 50 && !self.repeats_in_base_constraint_walk(identity, ty);
+        self.constraint_stack.push((identity, ty));
         let cuts = self.constraint_cuts.get();
         let result = if continues {
             let simplified = self.simplified(ty, false);

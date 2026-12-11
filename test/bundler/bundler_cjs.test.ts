@@ -2175,9 +2175,11 @@ describe("bundler", () => {
     });
   }
 
-  // `/loader.cjs` has its own variable. Its first value is the `require` that
-  // the entry point assigned before it loaded the file.
-  itBundled("cjs/require_assignment_in_cjs_entry_point_for_node_before_a_file_with_its_own", {
+  // Beside such an entry point `/loader.cjs` has its own variable: its store is
+  // a top-level statement, so what it reads before that is the `require` from
+  // when it loads, as without the variable. Its store does not reach
+  // `/other.cjs`, which reads the one that the entry point assigned.
+  itBundled("cjs/require_assignment_in_cjs_entry_point_for_node_beside_a_loader", {
     files: {
       "/entry.cjs": /* js */ `
         const { createRequire } = require("node:module");
@@ -2186,8 +2188,8 @@ describe("bundler", () => {
       `,
       "/loader.cjs": /* js */ `
         const before = require("ext");
-        require = require("node:module").createRequire(__filename);
-        module.exports = [before, require("ext")];
+        require = require("node:module").createRequire("/nonexistent/dir/file.js");
+        module.exports = before;
       `,
       "/other.cjs": /* js */ `
         module.exports = () => require("ext");
@@ -2200,36 +2202,50 @@ describe("bundler", () => {
     external: ["ext"],
     target: "node",
     format: "cjs",
-    run: { file: "/run.js", runtime: "node", stdout: '[["ext ok","ext ok"],"ext ok"]' },
+    run: { file: "/run.js", runtime: "node", stdout: '["ext ok","ext ok"]' },
   });
 
-  // `/later.cjs` has its own variable, and its first value is from before the
-  // entry point assigned `require`. It does not follow that assignment.
-  itBundled("cjs/require_assignment_in_cjs_entry_point_for_node_after_a_file_with_its_own", {
-    todo: true,
-    files: {
-      "/entry.cjs": /* js */ `
-        const later = require("./later.cjs");
-        const { createRequire } = require("node:module");
-        require = createRequire(__filename);
-        console.log(later.read());
-      `,
-      "/later.cjs": /* js */ `
-        exports.assign = () => {
-          require = name => "stub " + name;
-        };
-        exports.read = () => require("ext");
-      `,
-      "/run.js": runWithBuiltinsOnly,
-    },
-    runtimeFiles: {
-      "/node_modules/ext/index.js": /* js */ `module.exports = "ext ok";`,
-    },
-    external: ["ext"],
-    target: "node",
-    format: "cjs",
-    run: { file: "/run.js", runtime: "node", stdout: "ext ok" },
-  });
+  // The store of `/later.cjs` is in a function and the store of `/later.mjs`
+  // does not run. A variable of their own would keep the `require` from before
+  // the entry point assigned it, so beside such an entry point they have none.
+  for (const [order, entry] of [
+    [
+      "loaded_before_the_store",
+      `const later = require("./later.cjs");\nrequire = require("node:module").createRequire(__filename);`,
+    ],
+    [
+      "loaded_after_the_store",
+      `require = require("node:module").createRequire(__filename);\nconst later = require("./later.cjs");`,
+    ],
+    ["es_module", `require = require("node:module").createRequire(__filename);\nconst later = require("./later.mjs");`],
+  ] as const) {
+    itBundled(`cjs/require_assignment_in_cjs_entry_point_for_node_reaches_a_file_that_may_assign_${order}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          ${entry}
+          console.log(later.read());
+        `,
+        "/later.cjs": /* js */ `
+          exports.assign = () => {
+            require = name => "stub " + name;
+          };
+          exports.read = () => require("ext");
+        `,
+        "/later.mjs": /* js */ `
+          export const read = () => require("ext");
+          if (globalThis.never) require = name => "stub " + name;
+        `,
+        "/run.js": runWithBuiltinsOnly,
+      },
+      runtimeFiles: {
+        "/node_modules/ext/index.js": /* js */ `module.exports = "ext ok";`,
+      },
+      external: ["ext"],
+      target: "node",
+      format: "cjs",
+      run: { file: "/run.js", runtime: "node", stdout: "ext ok" },
+    });
+  }
 
   // `/a.js` is an entry point, so for node its assignment is one to the
   // `require` of the output file: of its own and of the one of `/b.js`.

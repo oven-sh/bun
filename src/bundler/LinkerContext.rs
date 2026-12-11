@@ -2671,12 +2671,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let owns = target.is_server_side()
             && match output_format {
                 Format::Esm => true,
-                // Node's documentation of single executable applications has the entry point
-                // of a bundle assign `require` for the whole bundle, so that store stays one
-                // into the `require` of the output module.
                 Format::Cjs => {
                     target != Target::Node
-                        || !self.graph.files.items_entry_point_kind()[id].is_entry_point()
+                        || self.owns_require_beside_node_cjs_entry_point(source_index, wrap)
                 }
                 Format::Iife | Format::InternalBakeDev => false,
             };
@@ -2729,6 +2726,48 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Node's documentation of single executable applications has the entry point of a bundle
+    /// assign `require` for the whole bundle, so in cjs output for node that store stays one
+    /// into the `require` of the output module. The file's own variable holds the value from
+    /// when the file loads. Beside such an entry point a file has one only if that is also the
+    /// last moment it reads the module's `require`: its own store is a top-level statement of
+    /// its CommonJS closure.
+    fn owns_require_beside_node_cjs_entry_point(
+        &self,
+        source_index: crate::IndexInt,
+        wrap: WrapKind,
+    ) -> bool {
+        let entry_point_kinds = self.graph.files.items_entry_point_kind();
+        if entry_point_kinds[source_index as usize].is_entry_point() {
+            return false;
+        }
+        let ast_flags = self.graph.ast.items_flags();
+        let targets = self.graph.ast.items_target();
+        let an_entry_point_assigns =
+            self.graph
+                .entry_points
+                .items_source_index()
+                .iter()
+                .any(|&entry| {
+                    ast_flags[entry as usize].contains(AstFlags::ASSIGNS_REQUIRE_REF)
+                        && targets[entry as usize] == Target::Node
+                });
+        if !an_entry_point_assigns {
+            return true;
+        }
+        let is_store = |stmt: &Stmt| {
+            matches!(stmt.data, bun_ast::StmtData::SExpr(expr)
+                if matches!(expr.value.data, bun_ast::ExprData::EBinary(binary)
+                    if binary.op == bun_ast::OpCode::BinAssign
+                        && matches!(binary.left.data, bun_ast::ExprData::ERequireCallTarget)))
+        };
+        wrap == WrapKind::Cjs
+            && self.graph.ast.items_parts()[source_index as usize]
+                .as_slice()
+                .iter()
+                .any(|part| part.stmts.slice().iter().any(is_store))
     }
 
     /// The `require` variable of a file with `OWNS_REQUIRE_REF`, where a live part needs its

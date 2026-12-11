@@ -176,6 +176,8 @@ public:
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
     void addChild(JSC::VM&, JSCommonJSModule* child);
     void createChildrenArray(JSC::JSGlobalObject*);
+    // With threads: searches and appends as one step. False if script has made `children` anything but an ordinary array.
+    static bool tryAddToChildrenArray(JSC::JSGlobalObject*, JSC::JSValue children, JSC::JSObject* child);
 
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;

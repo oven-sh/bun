@@ -293,6 +293,248 @@ const cases = {
     }).join();
   },
 
+  atomicsOnIntegers() {
+    const start = 2 ** 31 - 30;
+    const count = o => {
+      for (let k = 0; k < 20; k++) {
+        Atomics.add(o, "up", 1);
+        Atomics.sub(o, "down", 1);
+        for (let seen; (seen = Atomics.load(o, "swapped")) !== Atomics.compareExchange(o, "swapped", seen, seen + 1););
+        Atomics.add(o, "taken", Atomics.exchange(o, "token", 1));
+        same(Atomics.store(o, "last", k), k);
+        same(Atomics.compareExchange(o, "text", 0, 1), "text");
+      }
+    };
+    const make = i =>
+      i & 1
+        ? { up: start, down: -start, swapped: 0, taken: 0, token: 0, last: "", text: "text" }
+        : { text: "text", last: 0.5, token: 0, taken: 0, swapped: 0, down: -start, up: start, more: i };
+    for (const o of lockstep(make, count, count, count))
+      same([o.up, o.down, o.swapped, o.taken, o.last].join(), [start + 60, -start - 60, 60, 59, 19].join());
+  },
+
+  atomicsOnMoreFieldsThanAreRemembered() {
+    // prettier-ignore
+    const o = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 0, j: 0, k: 0, l: 0, m: 0, n: 0, o: 0, p: 0, q: 0, r: 0, s: 0, t: 0 };
+    const keys = Object.keys(o);
+    const count = () => {
+      for (let round = 0; round < 100; round++)
+        keys.forEach((key, i) => Atomics.add(o, key, i) + Atomics.add(o, key, i));
+    };
+    for (const thread of [new Thread(count), new Thread(count)]) thread.join();
+    keys.forEach((key, i) => same(o[key], 400 * i));
+  },
+
+  atomicsSeeChangedObjects() {
+    const make = () => hidden({ n: 0 });
+    const outcome = o => {
+      try {
+        return Atomics.add(o, "n", 1);
+      } catch (error) {
+        return error.name;
+      }
+    };
+    const restricted = Thread.restrict(make());
+    new Thread(() => {
+      for (const change of [
+        Object.freeze,
+        o => delete o.n,
+        o => Object.defineProperty(o, "n", { writable: false }),
+        o => Object.defineProperty(o, "n", { get: () => 1 }),
+      ]) {
+        const o = make();
+        for (let i = 0; i < 5; i++) same(outcome(o), i);
+        change(o);
+        same(outcome(o), "TypeError");
+      }
+      same(outcome(make()), 0);
+      same(outcome(restricted), "ConcurrentAccessError");
+    }).join();
+  },
+
+  atomicsSynchronize() {
+    const turn = { n: 0 };
+    const above = hidden(Object.create(hidden({ name: "far" })));
+    const o = hidden(Object.create(above));
+    const rounds = 20 * scale;
+    const reader = new Thread(() => {
+      const wrong = [];
+      for (let i = 0; i < rounds; i++) {
+        while (Atomics.load(turn, "n") !== 2 * i + 1);
+        for (let k = 0; k < 200; k++) if (o.name !== (i & 1 ? "far" : "near")) wrong.push(i);
+        Atomics.add(turn, "n", 1);
+        Atomics.notify(turn, "n");
+      }
+      return wrong.join();
+    });
+    for (let i = 0; i < rounds; i++) {
+      if (i % 8 === 7) Bun.gc(true);
+      if (i & 1) delete above.name;
+      else above.name = "near";
+      Atomics.add(turn, "n", 1);
+      while (Atomics.load(turn, "n") & 1) Atomics.wait(turn, "n", 2 * i + 1);
+    }
+    same(reader.join(), "");
+  },
+
+  // A poll and an access by name would take the posted change themselves, so neither lies between the fill and the conversion.
+  conversionAfterAtomicsSeesNewMethod() {
+    for (let round = 0; round < 8 * scale; round++) {
+      class Base {}
+      class Derived extends Base {
+        x = 1;
+      }
+      const change = { isMade: 0 };
+      const turns = new Int32Array(new SharedArrayBuffer(4));
+      const reader = new Thread(() => {
+        const o = hidden(new Derived());
+        const bytes = new Uint8Array(1 << 22);
+        for (let turn = 0; ; turn++) {
+          Atomics.store(turns, 0, turn);
+          bytes.fill(turn);
+          const isMade = Atomics.load(change, "isMade");
+          const number = o * 1;
+          if (isMade) return number;
+        }
+      });
+      while (Atomics.load(turns, 0) < 30);
+      hidden(Base.prototype).valueOf = () => round;
+      Atomics.add(change, "isMade", 1);
+      same(reader.join(), round);
+    }
+  },
+
+  assignedObjectIsPublished() {
+    const read = box => {
+      for (let k = 0; k < 10; k++) {
+        const { copy } = box;
+        if (copy) oneOf(JSON.stringify(copy), '{"a":1,"b":"two","c":[3]}', '{"a":1.5,"b":"two","c":[3]}');
+      }
+    };
+    lockstep(
+      () => ({ source: { a: 1, b: "two" }, copy: null }),
+      box => {
+        for (let k = 0; k < 3; k++) box.copy = Object.assign({ a: 0 }, box.source, { c: [3] });
+      },
+      box => (box.source.a = 1.5),
+      read,
+    );
+    lockstep(
+      () => ({ source: { a: 1 }, calls: 0, copy: null }),
+      box => {
+        box.copy = Object.assign(
+          { a: 0 },
+          box.source,
+          hidden(null),
+          hidden({
+            get b() {
+              return ++box.calls;
+            },
+          }),
+          hidden("x"),
+        );
+        same(JSON.stringify(box.copy), '{"0":"x","a":1,"b":1}');
+      },
+    );
+    // This target is published first, so what another thread adds has to stay.
+    const boxes = lockstep(
+      () => ({ source: { a: 1, b: "two" }, copy: null, added: undefined }),
+      box => {
+        const copy = {};
+        box.copy = copy;
+        Object.assign(copy, box.source, { c: 3 });
+      },
+      box => {
+        for (let k = 0; k < 200 && !box.added; k++) if (box.copy) box.added = box.copy.d = 4;
+      },
+    );
+    for (const { copy, added } of boxes) same(Object.keys(copy).sort().join(""), added ? "abcd" : "abc");
+  },
+
+  // A copy in bulk stores the extra properties before the fields. No branch lies between the literal and the assignment.
+  publishedTargetIsAssignedInOrder() {
+    const source = JSON.parse('{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"last":1}');
+    const box = { target: {}, overlaps: 0, isDone: 0 };
+    const publish = hidden(target => void (box.target = target));
+    const reader = new Thread(() => {
+      const fence = new Int32Array(new SharedArrayBuffer(4));
+      while (!Atomics.load(box, "isDone")) {
+        const { target } = box;
+        for (let k = 0; k < 200; k++) {
+          if (!("last" in target)) continue;
+          Atomics.add(fence, 0, 1);
+          same(Atomics.load(target, "h"), 1);
+          if (k) Atomics.add(box, "overlaps", 1);
+          break;
+        }
+      }
+    });
+    for (let i = 0; i < 100_000 * scale && Atomics.load(box, "overlaps") < 4000 * scale; i++) {
+      const target = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 };
+      publish(target);
+      Object.assign(target, source);
+    }
+    Atomics.store(box, "isDone", 1);
+    reader.join();
+  },
+
+  // The loop comes back with a newer table than the one of this thread's last step.
+  loopGoesOnAfterStepsOfAnotherThread() {
+    const keys = Array.from({ length: 40 }, (_, i) => i);
+    const map = new Map(keys.map(key => [key, key]));
+    const set = new Set(keys);
+    function* keysOfMap() {
+      for (const [key] of map) yield key;
+    }
+    function* keysOfSet() {
+      for (const key of set) yield key;
+    }
+    for (const [loop, remove, add] of [
+      [keysOfMap(), key => map.delete(key), key => map.set(key, key)],
+      [keysOfSet(), key => set.delete(key), key => set.add(key)],
+    ]) {
+      const steps = (from, to) => {
+        for (let key = from; key < to; key++) same(loop.next().value, key);
+      };
+      steps(0, 12);
+      new Thread(() => {
+        for (let key = 0; key < 10; key++) remove(key);
+        for (let key = 40; key < 400; key++) add(key);
+        steps(12, 14);
+      }).join();
+      steps(14, 400);
+    }
+  },
+
+  tablesChangeUnderSteps() {
+    const kept = ["a", "b", "c", "d", "e", "f"];
+    const maps = [],
+      sets = [];
+    const make = () => {
+      maps.push(new Map([["gone", "gone"], ...kept.map(key => [key, key])]));
+      sets.push(new Set(["gone", ...kept]));
+      return {};
+    };
+    const walk = (_, i) => {
+      let seen = "";
+      for (const [key, value] of maps[i]) {
+        same(value, key);
+        if (key.length === 1) seen += key;
+      }
+      for (const key of sets[i]) if (key.length === 1) seen += key;
+      same(seen, "abcdefabcdef");
+    };
+    const change = (_, i) => {
+      maps[i].delete("gone");
+      sets[i].delete("gone");
+      for (let k = 0; k < 12; k++) {
+        maps[i].set(k + 0.5, k + 0.5);
+        sets[i].add(k + 0.5);
+      }
+    };
+    lockstep(make, walk, walk, change).forEach(walk);
+  },
+
   tablesGrow() {
     const insert =
       keyOf =>

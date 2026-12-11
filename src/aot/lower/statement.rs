@@ -12,6 +12,7 @@ use super::control::BreakTargetKind;
 use super::{FunctionLowering, commonjs, dispose, module, scope};
 use crate::builtins::SourceDialect;
 use crate::ir::BlockId;
+use crate::load::objects_created_below::find_moved_initializer;
 use crate::modules::Member;
 
 pub(in crate::lower) fn statements_behind(list: IdList<StmtId>, index: u32) -> IdList<StmtId> {
@@ -73,6 +74,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_file_statements(&mut self) {
         let hir = self.file.hir;
         self.count_file_body();
+        if self.file.inputs.options.uses_threads {
+            self.create_sets_of_requires_for_threads();
+            self.create_tickets_of_private_states();
+        }
         for statement in hir.ids(hir.body) {
             if module::is_moved_to_file_start(self.file, statement)
                 && !self.file.decisions().is_dead_stmt(statement)
@@ -170,7 +175,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | StmtKind::ExportAsNamespace(_) => {}
             StmtKind::Import(import) => self.lower_import(import),
             StmtKind::Expr(expression) => {
-                if !self.try_lower_exports_statement(expression) {
+                let is_part_of_declaration = self.file.inputs.options.uses_threads
+                    && find_moved_initializer(self.file.hir, statement).is_some();
+                if !is_part_of_declaration && !self.try_lower_exports_statement(expression) {
                     self.lower_expression_for_effect(expression);
                 }
             }

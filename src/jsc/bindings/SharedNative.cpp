@@ -18,14 +18,14 @@ extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoo
 
 namespace Bun {
 
-bool hasSpawnedThreadsSlow()
+NEVER_INLINE bool hasSpawnedThreadsSlow()
 {
     JSC::VM* vm = JSC::VMGroup::currentVM();
     return !vm || (vm->group() && vm->group()->hasThreads());
 }
 
 // Top scopes, because the callers test the result and not the exception.
-bool throwIfOfAnotherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
+NEVER_INLINE bool throwIfOfAnotherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
 {
     if (!value || !value.isCell() || value.isString() || value.isSymbol() || value.isHeapBigInt() || !belongsToAnotherThread(value.asCell()))
         return false;
@@ -34,7 +34,7 @@ bool throwIfOfAnotherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue 
     return scope.exception();
 }
 
-bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
+NEVER_INLINE bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
 {
     JSC::VM& vm = globalObject->vm();
     if (!vm.isThreadVM())

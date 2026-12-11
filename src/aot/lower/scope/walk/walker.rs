@@ -63,7 +63,8 @@ pub(in crate::lower::scope) fn walk_file(
         }
         let is_made_at_entry = always_read.binary_search(&read.symbol).is_ok()
             || makers.binary_search(&read.owner).is_ok();
-        if needs_shared_place && is_made_at_entry {
+        // Two threads that find the place empty would each make a function.
+        if needs_shared_place && (is_made_at_entry || input.uses_threads) {
             continue;
         }
         walk.made_at_first_read.push((read.symbol, read.function));

@@ -109,12 +109,13 @@ impl KnownHelpers {
 
     #[cfg(test)]
     pub(crate) fn compute(files: &Files<'_>, in_parallel: InParallel<'_>) -> KnownHelpers {
-        KnownHelpers::compute_below_added_names(files, &[], in_parallel)
+        KnownHelpers::compute_below_added_names(files, &[], false, in_parallel)
     }
 
     pub fn compute_below_added_names(
         files: &Files<'_>,
         names_added_to_builtins: &[(BuiltinId, Atom)],
+        may_use_threads: bool,
         in_parallel: InParallel<'_>,
     ) -> KnownHelpers {
         let file_count = files.modules.len();
@@ -136,8 +137,9 @@ impl KnownHelpers {
         let table = Table::get(&signatures);
         let held_early = OnceLock::new();
         for_each_mut(&mut found, in_parallel, &|(file, candidates, helpers)| {
-            let is_held_early =
-                || held_early.get_or_init(|| find_files_held_early(files))[file.idx()];
+            let is_held_early = || {
+                held_early.get_or_init(|| find_files_held_early(files, may_use_threads))[file.idx()]
+            };
             *helpers = find::find_in_file(
                 files,
                 *file,

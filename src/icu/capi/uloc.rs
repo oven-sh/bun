@@ -4,6 +4,7 @@ use crate::capi::ffi::raw::uloc::IdBuffer;
 use crate::capi::ffi::{self, Dest, ErrorCode, NulStr, Out, UBool};
 use crate::capi::uenum::{self, UEnumeration};
 use crate::common::charstr::ByteSink;
+use crate::common::localias::canonical_form_to;
 use crate::common::locavailable::{uloc_count_available, uloc_get_available};
 use crate::common::locid::uloc_set_default;
 use crate::common::loclikely::{ulocimp_add_likely_subtags_to, ulocimp_minimize_subtags_to};
@@ -138,9 +139,10 @@ fn uloc_getBaseName(locale_id: NulStr<u8>, (name, _): Dest<u8>, err: ErrorCode) 
     write_for_locale(locale_id, name, err, ulocimp_get_base_name_to)
 }
 
+/// Also replaces aliases (`iw`, `SU`), which ICU4C leaves to `Locale::createCanonical` (ICU-21506).
 #[capi]
 fn uloc_canonicalize(locale_id: NulStr<u8>, (name, _): Dest<u8>, err: ErrorCode) -> i32 {
-    write_for_locale(locale_id, name, err, ulocimp_canonicalize_to)
+    write_for_locale(locale_id, name, err, canonical_form_to)
 }
 
 #[capi]

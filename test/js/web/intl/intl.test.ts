@@ -17,7 +17,8 @@ import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "
 // diffs there are expected and not a regression. The structural sweep below
 // runs everywhere.
 const SNAPSHOT_ICU_VERSION = "79.1";
-const snapshotIf = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION ? test : test.skip;
+const hasSnapshotICU = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION;
+const snapshotIf = hasSnapshotICU ? test : test.skip;
 
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-Hant", "ar", "th", "es-419", "pt-PT"] as const;
 
@@ -326,8 +327,77 @@ describe("Intl.getCanonicalLocales", () => {
       mo: Intl.getCanonicalLocales("mo")[0],
       ji: Intl.getCanonicalLocales("ji")[0],
     }).toEqual({ in: "id", iw: "he", mo: "ro", ji: "yi" });
-    // sh/tl/no are kept as-is (ICU ships bundles under both names)
-    expect(Intl.getCanonicalLocales(["sh", "tl", "no"])).toEqual(["sh", "tl", "no"]);
+    expect(Intl.getCanonicalLocales(["no", "yue", "hak"])).toEqual(["no", "yue", "hak"]);
+  });
+
+  // The C API of the system's ICU doesn't replace these.
+  describe.skipIf(!hasSnapshotICU)("replaces aliases", () => {
+    test.each([
+      // Languages
+      ["sh", "sr-Latn"],
+      ["sh-Cyrl", "sr-Cyrl"],
+      ["tl-PH", "fil-PH"],
+      ["cmn-TW", "zh-TW"],
+      ["zh-cmn-Hans-CN", undefined],
+      // A language and a region, or a variant
+      ["sgn-BR", "bzs"],
+      ["no-bokmal", "nb"],
+      ["cel-gaulish", "xtg"],
+      ["hy-arevela", "hy"],
+      // Regions
+      ["en-UK", "en-GB"],
+      ["en-840", "en-US"],
+      ["de-DD", "de-DE"],
+      ["sr-YU", "sr-RS"],
+      // Of several regions, the likely one of the language and the script
+      ["ru-SU", "ru-RU"],
+      ["hy-SU", "hy-AM"],
+      ["und-Armn-SU", "und-Armn-AM"],
+      ["en-SU", "en-RU"],
+      // Scripts
+      ["en-Qaai", "en-Zinh"],
+      // Variants
+      ["ja-Latn-hepburn", "ja-Latn-hepburn"],
+      ["ja-Latn-hepburn-heploc", "ja-Latn-alalc97"],
+      ["en-polytoni-fonipa", "en-fonipa-polyton"],
+      ["sv-aaland", "sv-AX"],
+      // Extensions
+      ["en-u-rg-no23-sd-cn11", "en-u-rg-no50-sd-cnbj"],
+      ["en-u-sd-fra", "en-u-sd-frges"],
+      ["en-u-sd-frg", "en-u-sd-frges"],
+      ["en-t-iw-m0-names", "en-t-he-m0-prprname"],
+      ["en-t-sh-t0-abcd-m0-true", "en-t-sr-latn-m0-true-t0-abcd"],
+      ["sh-x-sh", "sr-Latn-x-sh"],
+      // Neither of these is one
+      ["en-t-en-posix", "en-t-en-posix"],
+      ["no-x-lvariant-bok", "no-x-lvariant-bok"],
+    ] as const)("%s", (tag, canonical) => {
+      if (canonical === undefined) {
+        expect(() => Intl.getCanonicalLocales(tag)).toThrow(RangeError);
+        return;
+      }
+      expect(Intl.getCanonicalLocales(tag)).toEqual([canonical]);
+      expect(new Intl.Locale(tag).toString()).toBe(canonical);
+      expect(Intl.getCanonicalLocales(canonical)).toEqual([canonical]);
+    });
+
+    test("in the properties of a Locale", () => {
+      const { language, script, region, baseName } = new Intl.Locale("sh-YU");
+      expect({ language, script, region, baseName }).toEqual({
+        language: "sr",
+        script: "Latn",
+        region: "RS",
+        baseName: "sr-Latn-RS",
+      });
+      expect(new Intl.Locale("iw").language).toBe("he");
+      expect(new Intl.Locale("und-Armn-SU", { language: "ru" }).toString()).toBe("ru-Armn-AM");
+    });
+
+    test("in what a formatter resolves", () => {
+      expect(new Intl.NumberFormat("cmn-TW").resolvedOptions().locale).toBe("zh-TW");
+      expect(new Intl.DateTimeFormat("sh").resolvedOptions().locale).toBe("sr-Latn");
+      expect(new Intl.DisplayNames("en", { type: "language" }).of("en-840")).toBe("American English");
+    });
   });
 
   test("tags of a language, a script and a region", () => {

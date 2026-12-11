@@ -110,7 +110,7 @@ pub(crate) fn ulocimp_get_region_for_supplemental_data(
     Ok(region)
 }
 
-fn is_valid_region(upper: [u8; 2]) -> bool {
+pub(crate) fn is_valid_region(upper: [u8; 2]) -> bool {
     let [first @ b'A'..=b'Z', second @ b'A'..=b'Z'] = upper else {
         return false;
     };

@@ -732,6 +732,17 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(t) || t.is_never() || self.is_apparent_type_of_intersection_never(t) {
             return None;
         }
+        // `getPropertyOfTypeEx`: a member whose own members are being resolved is asked for what it declares first.
+        if self.is_resolving_object_type(t)
+            && let Some((prop, mapper)) = self.declared_property_of_resolving_type(t, walk.name)
+        {
+            self.add_member_property(builder, t, (std::ptr::from_ref(prop), prop), mapper);
+            return Some(MemberLookup {
+                holder: PropertyHolder::Nothing,
+                is_holder_final: false,
+                missing: None,
+            });
+        }
         let holder = self.apparent_type_or_type_variable(current, t);
         let holder = self.property_holder_of_member(holder, self.union_members.is_listing);
         let is_holder_final = self.non_cacheable_mark() == before;

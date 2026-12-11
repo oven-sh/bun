@@ -8032,8 +8032,15 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return result;
         }
+        // While the members of a class or interface are being resolved, `getPropertyOfType(source, name)` finds what it
+        // declares without resolving them again. `signaturesRelatedTo` does resolve them, if the properties are related.
+        let is_resolving = properties.is_none()
+            && !is_object_literal_kind(td)
+            && self.is_resolving_object_type(source);
         let unlisted = match properties {
-            None if !is_object_literal_kind(td) => self.declared_by_unlisted_class(source),
+            None if !is_object_literal_kind(td) && !is_resolving => {
+                self.declared_by_unlisted_class(source)
+            }
             _ => None,
         };
         // The members of an intersection are its properties alone, and they are not handed back in `both`.
@@ -8047,6 +8054,11 @@ impl<'p, 's> Checker<'p, 's> {
                 (Some(source), unlisted, Some(tm))
             }
             (Some(_), tm) => (by_name, self.members(has_properties), tm),
+            (None, _) if is_resolving => {
+                let tm = self.members(has_target_properties);
+                let nothing = self.synth(Shape::new_in(self.arena));
+                (Some(source), self.members(nothing), tm)
+            }
             (None, _) => (
                 by_name,
                 self.members(has_properties),
@@ -8058,6 +8070,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // A cached shape doesn't change. An intersection has its signatures elsewhere.
         if self.provisional_shapes.len() == provisional
+            && !is_resolving
             && !self.is_intersection(has_properties)
             && !is_target_intersection
             && tm.shape().properties_of().is_none()
@@ -8082,7 +8095,11 @@ impl<'p, 's> Checker<'p, 's> {
                 continue;
             }
             // `shouldReportUnmatchedPropertyError`: a function type that lacks the properties of an
-            // object type is a mismatch of kind, not a missing property.
+            // object type is a mismatch of kind, not a missing property. It asks for the source's signatures.
+            let sm = match is_resolving && REPORT {
+                true => self.members(source).unwrap_or(sm),
+                false => sm,
+            };
             let both_have =
                 |kind| tm.has_signatures_of_kind(kind) && sm.has_signatures_of_kind(kind);
             if REPORT

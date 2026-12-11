@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2f751da71afcd1462435d8fee033d34bdf942d5b727f17ed0bc4d4bb40b28872.
+// Written against that file with the SHA-256 5a6ab82b317f754143998530d43d6f35227931bf8de5375ef0c2c1b0178940fb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -47,7 +47,7 @@ const timers = require("internal/timers");
 const kTimeout: typeof timers.kTimeout = timers.kTimeout;
 const getTimerDuration = timers.getTimerDuration;
 const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString, validateStringWithoutNullBytes } = require("internal/validators"); // prettier-ignore
-const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
+const { isIPv4, isIPv6, isIP, withoutZone, lacksZone } = require("internal/net/isIP");
 const netSymbols = require("internal/net/symbols");
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
@@ -653,6 +653,9 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+type ReadsName = (socket: SocketHandle | null) => $Node.SocketName | undefined;
+const getSockName: ReadsName = $bindgen("socket_body.bind.ts", "getSockName");
+const getPeerName: ReadsName = $bindgen("socket_body.bind.ts", "getPeerName");
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -2886,6 +2889,11 @@ Socket.prototype._reset = function _reset(this: $Node.Socket) {
   return this.destroy();
 };
 
+// Node.js prints a link-local address of a socket with its zone. The getters of the handle print none, so `read` asks the kernel again.
+function withZone(address: string | undefined, read: ReadsName, handle: SocketHandle) {
+  return lacksZone(address) ? (read(handle)?.address ?? address) : address;
+}
+
 Socket.prototype._getpeername = function (this: $Node.Socket) {
   if (!this._handle || this.connecting) {
     return this._peername || {};
@@ -2894,7 +2902,7 @@ Socket.prototype._getpeername = function (this: $Node.Socket) {
     if (!family) return {};
     this._peername = {
       family,
-      address: this._handle.remoteAddress,
+      address: withZone(this._handle.remoteAddress, getPeerName, this._handle),
       port: this._handle.remotePort,
     };
   }
@@ -2909,7 +2917,7 @@ Socket.prototype._getsockname = function (this: $Node.Socket) {
     if (!family) return {};
     this._sockname = {
       family,
-      address: this._handle.localAddress,
+      address: withZone(this._handle.localAddress, getSockName, this._handle),
       port: this._handle.localPort,
     };
   }
@@ -4012,6 +4020,8 @@ Server.prototype.address = function address(this: $Node.NetServer) {
     const out: $Node.SocketName = {};
     const err = this._handle!.getsockname!(out);
     if (err) throw new ErrnoException(err, "address");
+    // Node.js prints a link-local address with its zone, and the listener prints it so only when it is asked to.
+    if (lacksZone(out.address)) this._handle!.getsockname!(out, true);
     return out;
   }
   return null;
@@ -4574,7 +4584,8 @@ function onClusterConnection(this: ClusterFauxHandle, err: number, clientHandle:
   }
   const blockList = self.blockList;
   if (blockList) {
-    const remote = socket.remoteAddress;
+    // A rule names an address, and the zone of a link-local peer is no part of it.
+    const remote = withoutZone(socket.remoteAddress);
     const t = isIP(remote);
     if (t && blockList.check(remote!, `ipv${t}`)) {
       // node's onconnection closes a blocked peer silently; 'drop' is for maxConnections only.

@@ -1661,7 +1661,7 @@ impl<'p, 's> Checker<'p, 's> {
                             .checked_sub(implied_arity)
                             .filter(|&s| s >= start_length)
                         {
-                            let trailing = self.tuple(
+                            let trailing = self.normalized_tuple(
                                 &source_elems[start_index..end_index],
                                 &source_flags[start_index..end_index],
                                 false,

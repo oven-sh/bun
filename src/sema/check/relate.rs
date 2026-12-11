@@ -9028,7 +9028,7 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Tuple { flags, .. } => {
                 let elems = self.type_arguments(rest);
                 let fixed = Self::fixed_length(flags);
-                (fixed != flags.len()).then(|| self.tuple(&elems[fixed..], &flags[fixed..], false))
+                (fixed != flags.len()).then(|| self.slice_tuple(elems, flags, fixed, 0))
             }
             _ if self.is_any(rest) => Some(self.array_of(TypeId::ANY)),
             _ => Some(rest),

@@ -43,6 +43,8 @@ public:
     DECLARE_VISIT_CHILDREN;
     static size_t estimatedSize(JSC::JSCell* cell, JSC::VM& vm);
 
+    void computeMemoryCostImpl();
+
     size_t m_memoryCost { 0 };
     void computeMemoryCost();
 };

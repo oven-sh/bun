@@ -39,7 +39,10 @@ describe.each([
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",
     "atomicsSynchronize",
+    "conversionAfterAtomicsSeesNewMethod",
     "assignedObjectIsPublished",
+    "publishedTargetIsAssignedInOrder",
+    "loopGoesOnAfterStepsOfAnotherThread",
     "tablesChangeUnderSteps",
     "tablesGrow",
   ])("%s", async name => {

@@ -377,6 +377,33 @@ const cases = {
     same(reader.join(), "");
   },
 
+  // A poll and an access by name would take the posted change themselves, so neither lies between the fill and the conversion.
+  conversionAfterAtomicsSeesNewMethod() {
+    for (let round = 0; round < 8 * scale; round++) {
+      class Base {}
+      class Derived extends Base {
+        x = 1;
+      }
+      const change = { isMade: 0 };
+      const turns = new Int32Array(new SharedArrayBuffer(4));
+      const reader = new Thread(() => {
+        const o = hidden(new Derived());
+        const bytes = new Uint8Array(1 << 22);
+        for (let turn = 0; ; turn++) {
+          Atomics.store(turns, 0, turn);
+          bytes.fill(turn);
+          const isMade = Atomics.load(change, "isMade");
+          const number = o * 1;
+          if (isMade) return number;
+        }
+      });
+      while (Atomics.load(turns, 0) < 30);
+      hidden(Base.prototype).valueOf = () => round;
+      Atomics.add(change, "isMade", 1);
+      same(reader.join(), round);
+    }
+  },
+
   assignedObjectIsPublished() {
     const read = box => {
       for (let k = 0; k < 10; k++) {
@@ -422,6 +449,61 @@ const cases = {
       },
     );
     for (const { copy, added } of boxes) same(Object.keys(copy).sort().join(""), added ? "abcd" : "abc");
+  },
+
+  // A copy in bulk stores the extra properties before the fields. No branch lies between the literal and the assignment.
+  publishedTargetIsAssignedInOrder() {
+    const source = JSON.parse('{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"last":1}');
+    const box = { target: {}, overlaps: 0, isDone: 0 };
+    const publish = hidden(target => void (box.target = target));
+    const reader = new Thread(() => {
+      const fence = new Int32Array(new SharedArrayBuffer(4));
+      while (!Atomics.load(box, "isDone")) {
+        const { target } = box;
+        for (let k = 0; k < 200; k++) {
+          if (!("last" in target)) continue;
+          Atomics.add(fence, 0, 1);
+          same(Atomics.load(target, "h"), 1);
+          if (k) Atomics.add(box, "overlaps", 1);
+          break;
+        }
+      }
+    });
+    for (let i = 0; i < 100_000 * scale && Atomics.load(box, "overlaps") < 4000 * scale; i++) {
+      const target = { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 };
+      publish(target);
+      Object.assign(target, source);
+    }
+    Atomics.store(box, "isDone", 1);
+    reader.join();
+  },
+
+  // The loop comes back with a newer table than the one of this thread's last step.
+  loopGoesOnAfterStepsOfAnotherThread() {
+    const keys = Array.from({ length: 40 }, (_, i) => i);
+    const map = new Map(keys.map(key => [key, key]));
+    const set = new Set(keys);
+    function* keysOfMap() {
+      for (const [key] of map) yield key;
+    }
+    function* keysOfSet() {
+      for (const key of set) yield key;
+    }
+    for (const [loop, remove, add] of [
+      [keysOfMap(), key => map.delete(key), key => map.set(key, key)],
+      [keysOfSet(), key => set.delete(key), key => set.add(key)],
+    ]) {
+      const steps = (from, to) => {
+        for (let key = from; key < to; key++) same(loop.next().value, key);
+      };
+      steps(0, 12);
+      new Thread(() => {
+        for (let key = 0; key < 10; key++) remove(key);
+        for (let key = 40; key < 400; key++) add(key);
+        steps(12, 14);
+      }).join();
+      steps(14, 400);
+    }
   },
 
   tablesChangeUnderSteps() {

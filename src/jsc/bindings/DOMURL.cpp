@@ -191,8 +191,12 @@ ExceptionOr<void> DOMURL::setHref(const String& url)
 // reads of m_url (href/fullURL) call this first to reconcile.
 void DOMURL::flushPendingSearchParamsUpdate() const
 {
-    if (!m_searchParams) [[likely]]
-        return;
+    if (m_searchParams && (JSC::threadsEnabled() || m_searchParams->didChange())) [[unlikely]]
+        takeQueryOfSearchParams();
+}
+
+NEVER_INLINE void DOMURL::takeQueryOfSearchParams() const
+{
     Bun::NativeLocker locker { *m_searchParams };
     if (!m_searchParams->takeDidChange())
         return;

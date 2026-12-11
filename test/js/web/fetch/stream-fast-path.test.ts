@@ -120,6 +120,12 @@ describe("single-chunk stream consumers return a fresh buffer", () => {
       expect([...new Uint8Array(out)]).toEqual([9, 8, 7]);
     });
 
+    test.each(["abc", "h\u00e9llo", "\u4f60\u597d", ""])("string chunk %j", async chunk => {
+      const out = await consume(one(chunk));
+      expect(Object.prototype.toString.call(out)).toBe("[object ArrayBuffer]");
+      expect([...new Uint8Array(out)]).toEqual([...Buffer.from(chunk)]);
+    });
+
     test("ArrayBuffer chunk", async () => {
       const src = new Uint8Array([7, 7, 7]).buffer;
       const out = await consume(one(src));

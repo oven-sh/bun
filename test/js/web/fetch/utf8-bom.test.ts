@@ -307,6 +307,9 @@ describe("text() and json() drop one leading UTF-8 BOM", () => {
     ["a BOM in the middle", () => [bytes('"x'), bytes(BOM, 'y"')], '"x\uFEFFy"'],
     ["a string chunk with a BOM", () => ["\uFEFF" + json], json],
     ["a string chunk with a BOM, then bytes", () => ["\uFEFF{", bytes('"ok":"🌎"}')], json],
+    ["bytes, then a string chunk with a BOM", () => [bytes('"x'), '\uFEFFy"'], '"x\uFEFFy"'],
+    ["a string chunk with two BOMs", () => ['\uFEFF\uFEFF"a"'], '\uFEFF"a"'],
+    ["two string chunks with a BOM", () => ["\uFEFF", '\uFEFF"a"'], '\uFEFF"a"'],
   ];
   describe.each(carriers)("%s", (_, carry) => {
     test.each(documents)("%s", async (_, chunks, text) => {

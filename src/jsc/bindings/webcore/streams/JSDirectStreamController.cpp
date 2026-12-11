@@ -493,9 +493,7 @@ static String finishTextSink(JSC::VM& vm, JSGlobalObject* globalObject, JSDirect
             throwOutOfMemoryError(globalObject, scope);
             return String();
         }
-        if (rope.length() && rope[0] == 0xFEFF)
-            return rope.substring(1);
-        return rope;
+        return Bun::WebStreams::withoutUTF8BOM(rope);
     }
 
     // Sizes are recorded at write() time; rejecting even if buffers were detached later is intended.
@@ -536,8 +534,6 @@ static String finishTextSink(JSC::VM& vm, JSGlobalObject* globalObject, JSDirect
             throwOutOfMemoryError(globalObject, scope);
             return String();
         }
-        if (rope[0] == 0xFEFF)
-            rope = rope.substring(1);
         if (!Bun::WebStreams::appendUTF8WithinStringLimit(rope, bytes)) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return String();

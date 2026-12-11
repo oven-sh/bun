@@ -1278,6 +1278,8 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(target) => return target,
                 None => links.immediate_target,
             };
+            // `getExportOfModule` of `getExternalModuleMember`, which comes after `symbolFromVariable`.
+            let mut module_with_exports_to_resolve = self.module_with_exports_to_resolve(at);
             // `symbolFromVariable` of `getExternalModuleMember`, where the result depends on it:
             // the tables have no `symbolFromModule`, or one to combine it with.
             let combined = files.combined_symbol(at);
@@ -1299,6 +1301,9 @@ impl<'p, 's> Checker<'p, 's> {
                         (files.flags(symbol)).intersects(SymFlags::TYPE | SymFlags::NAMESPACE);
                     is_type_or_namespace.then_some(symbol)
                 });
+                if let Some(module) = module_with_exports_to_resolve.take() {
+                    self.resolve_exports_of_module(module);
+                }
                 if !self.leave_alias_targets(&resolving) {
                     return AliasTarget::Unknown;
                 }
@@ -1307,6 +1312,15 @@ impl<'p, 's> Checker<'p, 's> {
                     return AliasTarget::Symbol(symbol);
                 }
                 symbol_from_variable = object.map(|object| (object, name));
+            }
+            if let Some(module) = module_with_exports_to_resolve {
+                if !self.enter_alias_targets(&resolving) {
+                    return AliasTarget::Unknown;
+                }
+                self.resolve_exports_of_module(module);
+                if !self.leave_alias_targets(&resolving) {
+                    return AliasTarget::Unknown;
+                }
             }
             let Some(next) = immediate_target else {
                 let symbol_from_module = self.synthetic_default_from_module(at, &resolving);
@@ -1321,6 +1335,16 @@ impl<'p, 's> Checker<'p, 's> {
                     return AliasTarget::Property(object, name, None);
                 }
                 let Some(next) = symbol_from_module else {
+                    // `getExternalModuleMember`: `errorNoModuleMemberSymbol`
+                    if let Some((file, member)) = self.missing_module_member_of(at) {
+                        if !self.enter_alias_targets(&resolving) {
+                            return AliasTarget::Unknown;
+                        }
+                        self.resolve_exports_for_missing_member(at, file, member);
+                        if !self.leave_alias_targets(&resolving) {
+                            return AliasTarget::Unknown;
+                        }
+                    }
                     return self.resolved_symbol_of_alias_like_expression(at, &resolving);
                 };
                 if dont_resolve_alias {
@@ -2085,25 +2109,91 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `m` and the name `a`, for `symbol_from_variable`.
     fn imported_from_export_equals(&self, sym: Sym) -> Option<(Sym, Atom)> {
-        let file = sym.file;
         let files = self.files();
-        for &decl in files.symbol(sym).decls {
-            let Some((.., name)) = files.external_module_member_of(file, decl) else {
-                continue;
-            };
+        let mut members = self.external_module_members(sym);
+        members.find(|&(module, _)| files.module_value(module) != module)
+    }
+
+    /// The module and the name that `getExternalModuleMember` looks up, for each declaration of `sym` that calls it:
+    /// `import { a } from "m"`, `export { a } from "m"`, `const { a } = require("m")`.
+    fn external_module_members(&self, sym: Sym) -> impl Iterator<Item = (Sym, Atom)> + use<'p, 's> {
+        let (file, files) = (sym.file, self.files());
+        files.symbol(sym).decls.iter().filter_map(move |&decl| {
+            let (.., name) = files.external_module_member_of(file, decl)?;
             // `{ default as d }` is the default import by another spelling, but not in a binding pattern.
             if name == known::default && !matches!(decl, Decl::Require(_)) {
-                continue;
+                return None;
             }
-            let Some(module) = files.module_of_alias_declaration(file, decl) else {
-                continue;
-            };
-            if files.module_value(module) == module {
-                continue;
-            }
-            return Some((module, name));
+            Some((files.module_of_alias_declaration(file, decl)?, name))
+        })
+    }
+
+    /// The module whose exports `getExternalModuleMember` looks `alias` up in (`getExportOfModule`), if
+    /// `resolve_exports_of_module` resolves anything for it.
+    fn module_with_exports_to_resolve(&mut self, alias: Sym) -> Option<Sym> {
+        let files = self.files();
+        if !files.may_resolve_exports_by_types() {
+            return None;
         }
-        None
+        // FOR SPEED: every alias gets here each time it is resolved, and nearly none has such a module. So the ones
+        // of a file are found once.
+        let file = alias.file;
+        if let Some(of_file) = self.aliases_with_exports_to_resolve.get(&file) {
+            let at = of_file.binary_search_by_key(&alias.id, |it| it.0).ok()?;
+            return Some(of_file[at].1);
+        }
+        let mut of_file = Vec::new();
+        for (id, symbol) in self.bound(file).symbols.iter().enumerate() {
+            let id = crate::bind::SymbolId(id as u32);
+            let mut members = self.external_module_members(Sym { file, id });
+            if symbol.flags.contains(SymFlags::ALIAS)
+                && let Some((module, _)) = members.find(|&(_, name)| name.is_some())
+                && files.module_links(module).asks_for_types
+            {
+                of_file.push((id, module));
+            }
+        }
+        let found = of_file.iter().find(|it| it.0 == alias.id).map(|it| it.1);
+        (self.aliases_with_exports_to_resolve).insert(file, of_file.into_boxed_slice());
+        found
+    }
+
+    /// What the first `getExportsOfModule(module)` resolves with types, in the order of `getExportsOfModuleWorker`: an
+    /// `export =`, the two symbols of each name that two `export *` bring (`extendExportSymbols`), and every alias
+    /// that is exported next to an `export =` (`getSymbolFlags`). `Files::module_links` has what the worker returns.
+    pub(super) fn resolve_exports_of_module(&mut self, module: Sym) {
+        let files = self.files();
+        if !files.may_resolve_exports_by_types() {
+            return;
+        }
+        let links = files.module_links(module);
+        if !links.asks_for_types
+            || self.modules_with_resolved_exports.contains(&module)
+            || self.is_stack_low()
+        {
+            return;
+        }
+        let has_export_equals = files.export(module, known::export_equals).is_some();
+        if has_export_equals {
+            self.resolve_external_module_symbol(module);
+        }
+        for collision in links.export_collisions {
+            if collision.needs_types {
+                let (target, source) = collision.symbols;
+                self.resolve_symbol(target);
+                self.resolve_symbol(source);
+            }
+        }
+        if has_export_equals {
+            for (name, symbol) in files.each_export(module) {
+                if name != known::export_equals && files.flags(symbol).contains(SymFlags::ALIAS) {
+                    self.resolve_alias(symbol);
+                    self.get_symbol_flags(symbol);
+                }
+            }
+        }
+        // `links.resolvedExports` is assigned when the worker returns: a call from within it runs the worker again.
+        self.modules_with_resolved_exports.insert(module);
     }
 
     /// The declared type of a mutable location initialized with a value of type `ty`.

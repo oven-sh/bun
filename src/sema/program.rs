@@ -1076,6 +1076,8 @@ pub struct Files<'s> {
     is_merged: bool,
     /// Some alias has a `combined_symbol`.
     has_symbols_to_combine: AtomicBool,
+    /// Some module has `ModuleSymbolLinks::asks_for_types`.
+    resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
     /// then can `T[][0]` be anything but `T`.
     pub arrays_have_numeric_members: bool,
@@ -1148,6 +1150,10 @@ pub struct ModuleSymbolLinks<'s> {
     visited: &'s [Sym],
     /// A clone that nothing was merged into has the same links. See `Files::module_of_clone`.
     is_shared_by_clones: bool,
+    /// `getExportsOfModuleWorker` asks for types on the way: for the two symbols of a name that two `export *` bring,
+    /// where only types tell whether they are the same (`ExportCollision::needs_types`), or for an alias that is
+    /// exported next to an `export =` (`getSymbolFlags`).
+    pub asks_for_types: bool,
 }
 
 impl<'s> ModuleSymbolLinks<'s> {
@@ -1160,6 +1166,7 @@ impl<'s> ModuleSymbolLinks<'s> {
             export_collisions: &[],
             visited: &[],
             is_shared_by_clones: false,
+            asks_for_types: false,
         }
     }
 
@@ -2937,10 +2944,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         let mut resolved_exports = self
             .visit_exports(Some(value), None, false, &mut visit)
             .unwrap_or_else(|| SymbolMap::new_in(arena));
+        let mut asks_for_types = visit.export_collisions.iter().any(|it| it.needs_types);
         // Its other exports are included if they are a type or a namespace and not a value.
         if has_export_equals {
             for (name, symbol) in self.each_export(module) {
-                if name == known::export_equals || resolved_exports.contains_key(name) {
+                if name == known::export_equals {
+                    continue;
+                }
+                // `getSymbolFlags` resolves an alias.
+                asks_for_types |= self.flags(symbol).contains(SymFlags::ALIAS);
+                if resolved_exports.contains_key(name) {
                     continue;
                 }
                 let flags = self.symbol_flags(symbol);
@@ -2961,6 +2974,10 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                 .type_only_export_star_map
                 .retain(|name, _| !non_type_only_names.contains(name));
         }
+        if asks_for_types {
+            self.resolves_exports_by_types
+                .store(true, Ordering::Relaxed);
+        }
         // Then the table follows from the tables of the files alone, and it is what `visit` returned.
         let is_reusable = visit.visited_symbols.len() > 1
             && !visit.found_duplicate_name
@@ -2980,6 +2997,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                 && !has_export_equals
                 && !visit.has_returned
                 && visit.export_collisions.is_empty(),
+            asks_for_types,
         };
         if self.is_merged {
             self.with_merged_exports(links)
@@ -7985,6 +8003,7 @@ impl<'s> Files<'s> {
             no_module_links: ModuleSymbolLinks::empty_in(arena),
             is_merged: false,
             has_symbols_to_combine: AtomicBool::new(false),
+            resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
             ranks: &[],
@@ -12453,6 +12472,11 @@ impl<'s> Files<'s> {
             sym = next;
         }
         None
+    }
+
+    /// False if no module of the program has `ModuleSymbolLinks::asks_for_types`.
+    pub fn may_resolve_exports_by_types(&self) -> bool {
+        self.resolves_exports_by_types.load(Ordering::Relaxed)
     }
 
     /// `moduleSymbolLinks.Get(module)`, filled in by `getExportsOfModule`.

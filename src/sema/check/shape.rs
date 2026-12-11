@@ -5137,6 +5137,8 @@ impl<'p, 's> Checker<'p, 's> {
                 return b.shape;
             }
             Origin::Module(sym) => {
+                // `getExportsOfSymbol(symbol)`
+                self.resolve_exports_of_module(sym);
                 // `setStructuredTypeMembers` assigns `properties` after `getNamedMembers`, which resolves the aliases.
                 let entry = (origin, MembersInPlace::Empty, self.stack.len());
                 self.anonymous_members_in_place.push(entry);

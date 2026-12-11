@@ -186,8 +186,13 @@ pub(super) fn find_files_that_run_again(
             started.push(entry_point.file);
         }
     }
-    let (start_times, settled_times) =
-        walk_startup(&loads, &started, &is_commonjs, &mut possible_loads);
+    let (start_times, settled_times) = walk_startup(
+        &loads,
+        &started,
+        &is_commonjs,
+        input.may_use_threads,
+        &mut possible_loads,
+    );
     add_cyclic_import_loads(
         &loads,
         &modules.compiled_files,
@@ -824,6 +829,8 @@ struct SynchronousWindow {
 struct StartupWalk<'a> {
     loads: &'a Loads,
     is_commonjs: &'a dyn Fn(FileId) -> bool,
+    /// A thread can be handed a file that has only started, or load it after it has thrown.
+    may_use_threads: bool,
     possible_loads: &'a mut Vec<PossibleLoad>,
     time: u32,
     start_times: Vec<u32>,
@@ -843,12 +850,14 @@ fn walk_startup(
     loads: &Loads,
     started: &[FileId],
     is_commonjs: &dyn Fn(FileId) -> bool,
+    may_use_threads: bool,
     possible_loads: &mut Vec<PossibleLoad>,
 ) -> (Vec<u32>, Vec<u32>) {
     let file_count = loads.by_file.len();
     let mut walk = StartupWalk {
         loads,
         is_commonjs,
+        may_use_threads,
         possible_loads,
         time: 0,
         start_times: vec![NEVER; file_count],
@@ -925,7 +934,7 @@ impl StartupWalk<'_> {
         self.start_times[file.idx()] = self.time;
         if !self.windows.is_empty() && (self.is_commonjs)(file) {
             self.files_started_in_windows.push(file);
-        } else if started_by != StartedBy::Require {
+        } else if started_by != StartedBy::Require && !self.may_use_threads {
             self.settled_times[file.idx()] = self.time;
         }
         self.depth_of_starting_file[file.idx()] = depth;

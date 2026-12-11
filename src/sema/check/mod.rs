@@ -417,10 +417,11 @@ pub struct Program<'s> {
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
-    /// See `Checker::modules_that_export`. Built on first use.
-    exporting_modules: std::sync::OnceLock<errors_declaration_emit::ExportingModules>,
+    /// See `Checker::modules_that_export`. The first task that has built one and commits after its file publishes it.
+    exporting_modules:
+        std::sync::OnceLock<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
     /// What `exporting_modules` returns to a task that was discarded.
-    no_exporting_modules: errors_declaration_emit::ExportingModules,
+    no_exporting_modules: std::sync::Arc<errors_declaration_emit::ExportingModules>,
     exporting_modules_stopped_at: std::sync::atomic::AtomicU32,
     #[cfg(any(test, feature = "test_support"))]
     modules_searched_for_exports: std::sync::atomic::AtomicUsize,
@@ -1475,6 +1476,7 @@ impl<'s> Program<'s> {
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
             clones_created: Default::default(),
+            exporting_modules_built: None,
             signatures_resolved_by_walk: 0,
             function_types_resolved_by_walk: Default::default(),
             unions_with_lost_members: 0,
@@ -2801,6 +2803,8 @@ pub struct Checker<'p, 's> {
     /// What the task adds to `Program::clones_created` with the commit that follows a file. True for a place that
     /// `place_created` has returned, which never changes after that.
     clones_created: std::cell::RefCell<FxHashMap<TypeId, (PlaceInCheck, bool)>>,
+    /// What the task makes `Program::exporting_modules` with the commit that follows a file. See `exporting_modules`.
+    exporting_modules_built: Option<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
     /// The number of types that `note_signatures_resolved` has noted in the walk of the visited file.
     signatures_resolved_by_walk: u32,
     /// The function types among them.

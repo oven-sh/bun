@@ -1583,6 +1583,7 @@ impl<'s> Checker<'_, 's> {
         // Before the file counts as checked: the task that is first after it reads them.
         if is_kept && !commits_later {
             (self.p).note_clones_created(self.clones_created.get_mut());
+            self.publish_exporting_modules();
         }
         self.end_evaluations();
         if is_kept && let Some(file) = self.task.file {

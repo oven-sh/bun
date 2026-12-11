@@ -37,6 +37,7 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 mod commonjs;
@@ -2405,14 +2406,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// entered. So the index of a task that was discarded isn't kept. The recheck builds it again and enters the same
     /// cycles, this time from the first file that leads there. What a discarded task prints is dropped, so it gets an
     /// empty index.
-    fn exporting_modules(&mut self) -> &'p ExportingModules {
+    ///
+    /// A task that finds the index resolves no export, so it has to find everything that the build has stored. So the
+    /// index stays with the task that built it until the commit that follows the file (`publish_exporting_modules`),
+    /// which stores all of that first. A task that's discarded by then, or that never commits, takes it along.
+    fn exporting_modules(&mut self) -> Arc<ExportingModules> {
         const MODULES_READ_IN_A_TASK: usize = 1024;
         let program = self.p;
         if let Some(index) = program.exporting_modules.get() {
-            return index;
+            return Arc::clone(index);
         }
         if self.was_discarded() {
-            return &program.no_exporting_modules;
+            return Arc::clone(&program.no_exporting_modules);
+        }
+        if let Some(index) = &self.exporting_modules_built {
+            return Arc::clone(index);
         }
         let files = self.files();
         let stopped_at = program.exporting_modules_stopped_at.load(Relaxed);
@@ -2421,7 +2429,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.add_exports_of_module(&mut ExportingModules::default(), file, stopped_at);
             if self.was_discarded() {
-                return &program.no_exporting_modules;
+                return Arc::clone(&program.no_exporting_modules);
             }
         }
         let mut index = ExportingModules::default();
@@ -2432,12 +2440,21 @@ impl<'p, 's> Checker<'p, 's> {
                 self.add_exports_of_module(&mut index, file, position);
                 if self.was_discarded() {
                     (program.exporting_modules_stopped_at).store(position, Relaxed);
-                    return &program.no_exporting_modules;
+                    return Arc::clone(&program.no_exporting_modules);
                 }
                 position += 1;
             }
         }
-        program.exporting_modules.get_or_init(|| index)
+        let index = Arc::new(index);
+        self.exporting_modules_built = Some(Arc::clone(&index));
+        index
+    }
+
+    /// Call after the commit that follows a file, if it has stored what the task logged. See `exporting_modules`.
+    pub(super) fn publish_exporting_modules(&mut self) {
+        if let Some(index) = self.exporting_modules_built.take() {
+            self.p.exporting_modules.get_or_init(|| index);
+        }
     }
 
     #[cfg(any(test, feature = "test_support"))]

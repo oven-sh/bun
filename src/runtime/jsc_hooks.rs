@@ -4449,6 +4449,8 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     struct OfThread {
         timers: timer::TimersOfThread,
         dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+        #[cfg(target_os = "macos")]
+        dns_sd: Cell<Option<bun_ptr::AliasableBox<crate::dns_jsc::dns_sd::SharedConnection>>>,
         stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
         mysql: bun_sql_jsc::mysql::MySQLContext,
         postgres: bun_sql_jsc::postgres::PostgresSQLContext,
@@ -4464,6 +4466,8 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     state.timer.swap(&other.timers);
     (state.stat_watcher_scheduler).swap(&other.stat_watcher_scheduler);
     swap(&state.dns_resolver, &mut other.dns_resolver);
+    #[cfg(target_os = "macos")]
+    crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
     swap(&state.sql_rare.mysql_context, &mut other.mysql);
     swap(&state.sql_rare.postgresql_context, &mut other.postgres);
 }

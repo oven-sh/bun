@@ -263,6 +263,16 @@ impl Response {
         init.headers.get_or_insert_with(HeadersRef::create_empty)
     }
 
+    fn default_to_json_type(&mut self, global: &JSGlobalObject) -> JsResult<()> {
+        if self.get_init_headers().is_none() {
+            self.set_init_headers(Some(HeadersRef::create_for_json()));
+            return Ok(());
+        }
+        let json = bun_http_types::MimeType::JSON;
+        let value = StringView::ascii(json.value.as_ref());
+        (self.headers_mut()).put_default(HTTPHeaderName::ContentType, &value, global)
+    }
+
     /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
     #[inline]
     pub(crate) fn clone_init_headers(
@@ -765,13 +775,7 @@ impl Response {
             }
         }
 
-        let headers_ref = response.headers_mut();
-        let json_mime = bun_http_types::MimeType::JSON;
-        headers_ref.put_default(
-            HTTPHeaderName::ContentType,
-            &StringView::ascii(json_mime.value.as_ref()),
-            global_this,
-        )?;
+        response.default_to_json_type(global_this)?;
         Ok(RefPtr::new(response).to_js(global_this))
     }
 
@@ -792,12 +796,7 @@ impl Response {
             value.with_mut(|v| v.to_blob_if_possible());
         }
         response.init.set(Init::from_parts(global_this, parts)?);
-        let headers_ref = response.headers_mut();
-        headers_ref.put_default(
-            HTTPHeaderName::ContentType,
-            &StringView::ascii(bun_http_types::MimeType::JSON.value.as_ref()),
-            global_this,
-        )?;
+        response.default_to_json_type(global_this)?;
         Ok(RefPtr::new(response).to_js(global_this))
     }
 

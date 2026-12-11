@@ -340,6 +340,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     // SAFETY: fn contract.
     let group = unsafe { &*group.cast::<Arc<Group>>() };
     bun_core::output::Source::configure_named_thread(bun_core::zstr!("JS Thread"));
+    // Threads that fault in neighboring small pages wait for one lock of the kernel.
+    const HUGE_PAGES_FROM_KIB: isize = 16 << 10;
+    bun_alloc::mimalloc::Opt::HugePagesFrom.set_default(HUGE_PAGES_FROM_KIB);
     if group.root_runs_no_compiled_program {
         bun_core::run_no_compiled_program_on_this_thread();
     }
@@ -470,7 +473,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
             .load(Ordering::Relaxed)
             .cast_unsigned() as usize
         + seats::count_news()
-        + usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get())
+        + seats::count_idle_polls()
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();
     let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();

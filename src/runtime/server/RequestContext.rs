@@ -3483,13 +3483,18 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let blob = self.blob.get();
         let mut needs_content_range = self.flags.needs_content_range();
 
-        let (content_type, needs_content_type) =
-            get_content_type(response.get_init_headers(), blob);
-        let mut has_content_disposition = false;
+        let headers = response.get_init_headers();
+        let given_type = headers.and_then(|it| it.fast_get(jsc::HTTPHeaderName::ContentType));
+        let inferred_type = given_type.is_none().then(|| infer_content_type(blob));
+        let needs_file_name = matches!(blob, AnyBlob::Blob(_))
+            && !headers.is_some_and(|it| it.fast_has(jsc::HTTPHeaderName::ContentDisposition))
+            && (given_type.map(|it| MimeType::init(it.to_utf8().slice()).category))
+                .or_else(|| inferred_type.as_ref().map(|it| it.category))
+                .is_some_and(|it| it.autoset_filename());
         let mut has_content_range = false;
         if let Some(mut headers_) = response.swap_init_headers() {
-            has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
-            has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
+            has_content_range =
+                needs_content_range && headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
             // For .slice()-driven ranges, only promote to 206 if the user
             // also set Content-Range (preserves the old contract). For an
             // incoming Range: header (sendfile.total > 0) we always 206.
@@ -3522,7 +3527,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
         let blob = self.blob.get();
 
-        if needs_content_type
+        if let Some(content_type) = inferred_type
             // do not insert the content type if it is the fallback value
             // we may not know the content-type when streaming
             // `OTHER` is a `const` with no stable address, so compare the bytes.
@@ -3545,7 +3550,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // automatically include the filename when:
         // 1. Bun.file("foo")
         // 2. The content-disposition header is not present
-        if !has_content_disposition && content_type.category.autoset_filename() {
+        if needs_file_name {
             if let Some(filename) = blob.get_file_name() {
                 let basename = bun_paths::basename(&filename);
                 if !basename.is_empty() {
@@ -4335,32 +4340,18 @@ fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
-fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType, bool) {
-    let mut needs_content_type = true;
-
-    let content_type: MimeType = 'brk: {
-        if let Some(headers_) = headers {
-            if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
-                needs_content_type = false;
-
-                break 'brk MimeType::init(content.to_utf8().slice());
-            }
-        }
-
-        if !blob.content_type().is_empty() {
-            MimeType::init(blob.content_type())
-        } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
-            content
-        } else if blob.was_string() {
-            bun_http_types::MimeType::TEXT
-            // TODO: should we get the mime type off of the Blob.Store if it exists?
-            // A little wary of doing this right now due to causing some breaking change
-        } else {
-            bun_http_types::MimeType::OTHER
-        }
-    };
-
-    (content_type, needs_content_type)
+fn infer_content_type(blob: &AnyBlob) -> MimeType {
+    if !blob.content_type().is_empty() {
+        MimeType::init(blob.content_type())
+    } else if let Some(content) = bun_http_types::MimeType::sniff(blob.slice()) {
+        content
+    } else if blob.was_string() {
+        bun_http_types::MimeType::TEXT
+        // TODO: should we get the mime type off of the Blob.Store if it exists?
+        // A little wary of doing this right now due to causing some breaking change
+    } else {
+        bun_http_types::MimeType::OTHER
+    }
 }
 
 static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");

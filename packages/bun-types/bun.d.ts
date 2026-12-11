@@ -10294,7 +10294,8 @@ declare module "bun" {
    *
    * The source ICC colour profile (Display P3, Adobe RGB, Jpegli XYB, etc.)
    * is preserved through re-encode to JPEG, PNG, and WebP so non-sRGB
-   * images don't shift colour. Bun leaves out the profile of a PNG if it is
+   * images don't shift colour. Bun leaves out a profile that is not for RGB,
+   * such as that of a greyscale image, and the profile of a PNG if it is
    * damaged or inflates to more than a JPEG has room for (16,707,345 bytes).
    *
    * @example

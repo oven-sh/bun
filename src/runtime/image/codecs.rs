@@ -445,6 +445,12 @@ impl Default for EncodeOptions {
     }
 }
 
+/// Whether an ICC profile's header says that it describes something other than RGB, such as the gray or the CMYK of the
+/// source, which decoded to RGB.
+fn is_for_other_than_rgb(icc_profile: &[u8]) -> bool {
+    icc_profile.get(36..40) == Some(b"acsp") && icc_profile.get(16..20) != Some(b"RGB ")
+}
+
 /// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG
 /// iCCP, WebP ICCP). `None` ⇒ no profile chunk/marker is written. The
 /// pipeline forwards this from the decode step so a non-sRGB source
@@ -457,6 +463,8 @@ pub(crate) fn encode(
     opts: EncodeOptions,
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
+    // Every encoder writes RGB.
+    let icc = icc.filter(|profile| !is_for_other_than_rgb(profile));
     match opts.format {
         Format::Jpeg => {
             let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);

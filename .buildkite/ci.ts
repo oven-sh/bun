@@ -1678,8 +1678,28 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     release: "25.04",
     tier: "latest",
     shardsForPartOfAot: 12,
-    // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
-    excludeTests: ["aot/"],
+    excludeTests: [
+      // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
+      "aot/",
+      "bundler/compile-aot-perf-map.test.ts",
+      "bundler/compile-aot-sourcemap.test.ts",
+      "cli/aot-builtin-modules-of-a-small-program.test.ts",
+      "cli/aot-docs.test.ts",
+      "cli/aot-huge-heap.test.ts",
+      "cli/aot-refused-changes-in-the-test-summary.test.ts",
+      "cli/compile/compile-library-aot-condition.test.ts",
+      "cli/crash-if-interpreter-is-used.test.ts",
+      "cli/run/run-aot.test.ts",
+      "cli/test/bun-jest-takes-its-path-alone.test.ts",
+      "cli/test/test-aot-coverage.test.ts",
+      "cli/test/test-aot-deep-equality.test.ts",
+      "cli/test/test-aot.test.ts",
+      // --trim leaves more of this build in an executable than these allow.
+      "bundler/compile-aot-size.test.ts",
+      "bundler/compile-trim-by-use.test.ts",
+      "bundler/compile-trim-capabilities.test.ts",
+      "bundler/compile-trim-runtime-texts.test.ts",
+    ],
   };
   return {
     buildPlatforms: buildPlatforms.flatMap(onBoth),

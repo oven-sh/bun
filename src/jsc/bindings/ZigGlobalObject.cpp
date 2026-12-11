@@ -405,6 +405,8 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::heapGrowthMaxIncrease() = 2.0;
             // JSC's allocation-budgeted pacing is now the primary eden driver; engage it sooner (GarbageCollectionController.rs).
             JSC::Options::largeHeapSize() = 8 * 1024 * 1024;
+            // Keeps Threads below the memory of as many Workers.
+            JSC::Options::maxEdenSizePerJSThread() = 10 * 1024 * 1024;
             JSC::Options::useAsyncStackTrace() = true;
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;

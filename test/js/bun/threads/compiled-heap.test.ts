@@ -72,6 +72,18 @@ test.concurrent.each([
   });
 });
 
+test.concurrent.each([
+  [10, ""],
+  [4, "--smol"],
+])("each of four threads adds at most %d MB to eden %s", async (megabytes, BUN_OPTIONS) => {
+  const { stdout, stderr, exitCode } = await run([executable, "garbage"], { BUN_JSC_logGC: "1", BUN_OPTIONS });
+  expect(stdout).toBe("[0,0,0,0]");
+  const edens = Array.from(stderr.matchAll(/ca=(\d+)/g), match => Number(match[1]) / 1024).sort((a, b) => a - b);
+  // A collection can start an eighth late, and later than that if a thread has no core.
+  expect(edens[edens.length >> 1]).toBeLessThan(4 * megabytes * 1.25);
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("out of memory", () => {
   // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
   // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.

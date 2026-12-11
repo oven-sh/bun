@@ -409,6 +409,12 @@ function run() {
       return fillWeakMap();
     case "cells behind cached properties":
       return readThroughDeadStructures();
+    case "garbage":
+      return onThreads(() => {
+        let damaged = 0;
+        for (let i = 0; i < 1000; i++) damaged += sizeOf(makeTree(12)) - 8191;
+        return damaged;
+      });
     case "all fill the cage":
       return fillCageTogether();
     case "garbage of a blocked thread":

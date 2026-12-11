@@ -217,13 +217,13 @@ impl VirtualMachine {
         group.root_handle.request_termination();
         Bun__JSThreads__terminate(self.jsc_vm());
 
-        if !wait_until(PATIENCE, || group.is_root_exiting.load(Ordering::Acquire)) {
+        if !wait_until(PATIENCE, &|| group.is_root_exiting.load(Ordering::Acquire)) {
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
         }
     }
 }
 
-fn wait_until(patience: Duration, is_done: impl Fn() -> bool) -> bool {
+fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
     let _blocking = Blocking::enter();
     let start = Instant::now();
     while !is_done() {
@@ -253,7 +253,7 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
             || (exiting.compare_exchange(nobody, this, Ordering::Acquire, Ordering::Relaxed))
                 .is_ok()
     };
-    if !may_go_on() && !wait_until(PATIENCE, may_go_on) {
+    if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
         exiting.store(this, Ordering::Relaxed);
     }
     true

@@ -1,5 +1,6 @@
 // While the return type of a method is resolved, a comparison of the method takes it as `any`. The result stands until the
-// comparison that asked for the return type goes on. Other comparisons don't ask again, which would be a cycle.
+// comparison that asked for the return type has a result of its own. Other comparisons don't ask again, which would be
+// a cycle.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -71,4 +72,39 @@ export const own = make({
     ["10,28 TS2345", "11,42 TS2345", "12,30 TS2345"],
     1,
   ]);
+});
+
+// The comparison that asked for the return type finds that result too. `rebuild` compares `this` with `B` to reduce its
+// union. That asks for the return type of `b` and so for the one of `rebuild`, where the same comparison takes the
+// return type of `b` as `any` and fails. So the first comparison fails as well: the union keeps `this`, and `K` is no
+// subtype of `B` in a later file either. The errors are those of TypeScript 7.1.
+test.concurrent("a union that is reduced while the return type of a member is resolved", async () => {
+  using dir = tempDir("check-return-types-in-resolution", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ["esnext"], types: [] } }),
+    "a.ts": `
+export interface B { b(): B }
+export declare const B: new () => B;
+export declare const flag: boolean;
+export class K {
+  rebuild() { return flag ? this : new B(); }
+  b() { return this.rebuild(); }
+  again() { const both: number = flag ? this : new B(); }
+}
+`,
+    "b.ts": `
+import { B, K, flag } from "./a";
+declare const k: K;
+export const both: number = flag ? k : new B();
+`,
+  });
+  for (const threads of [1, 8]) {
+    const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
+    const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+    const errors = (stdout + stderr).matchAll(/^(\w+\.ts\(\d+,\d+\)): error TS2322: Type '([^']+)'/gm);
+    expect([threads, [...errors].map(([, at, type]) => `${at} ${type}`), exitCode]).toEqual([
+      threads,
+      ["a.ts(8,19) this | B", "b.ts(4,14) B | K"],
+      1,
+    ]);
+  }
 });

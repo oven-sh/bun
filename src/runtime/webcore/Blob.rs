@@ -589,7 +589,7 @@ impl BlobExt for Blob {
         global_this: &JSGlobalObject,
         form_data: jsc::WrapperGuard<'_, DOMFormData>,
     ) -> bun_sys::Result<Blob> {
-        // To read a file lets go of the lock, while the entries are borrowed.
+        // Other threads do not wait for the lock while this reads files.
         let snapshot;
         let form_data = if jsc::js_threads::enabled() {
             snapshot = form_data.snapshot();

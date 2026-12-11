@@ -24,7 +24,6 @@
 #pragma once
 
 #include "JSDOMCastThisValue.h"
-#include "SharedNative.h"
 #include "JSDOMExceptionHandling.h"
 
 namespace WebCore {
@@ -42,7 +41,6 @@ public:
         if constexpr (shouldThrow == CastedThisErrorBehavior::Assert) {
             ASSERT(castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue)));
             auto* thisObject = uncheckedDowncast<JSClass>(JSC::JSValue::decode(thisValue));
-            [[maybe_unused]] auto locker = Bun::lockWrapped(*thisObject);
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         } else {
             auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
@@ -55,7 +53,6 @@ public:
                     return JSC::JSValue::encode(JSC::jsUndefined());
             }
 
-            [[maybe_unused]] auto locker = Bun::lockWrapped(*thisObject);
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         }
     }

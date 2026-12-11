@@ -11,7 +11,7 @@ use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 use bun_http_types::date::write_utc_string;
 use bun_jsc::bindgen::{
     Error, IntoError, JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper, Result,
-    StringOrJsBytes,
+    StringOrJsBytes, threads,
 };
 use bun_jsc::fetch_headers::is_valid_header_value;
 use bun_jsc::js_threads::SharedStateLock;
@@ -159,7 +159,8 @@ fn convert_expires<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, O
         None => value.to_js().get_unix_timestamp(),
     };
     if time.is_nan() {
-        return parse_expires(cx, value).map(Some);
+        // Its error prints `value`, which locks other objects.
+        return threads::without_locks(|| parse_expires(cx, value)).map(Some);
     }
     Ok(Some(time as i64))
 }

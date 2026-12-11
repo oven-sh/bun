@@ -50,6 +50,16 @@ describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s"
   test.each(names)("%s stay alive", async name => {
     expect(await run([executable, name], { ["BUN_JSC_" + option]: "1" })).toEqual(printing(0, 0, 0, 0));
   });
+  // Threads that have no core each do not help with a pause.
+  test.each(names)("%s stay alive when markers do the work for each heap", async name => {
+    const env = {
+      ["BUN_JSC_" + option]: "1",
+      BUN_JSC_minBytesToMarkInBatches: "0",
+      BUN_JSC_numberOfGCMarkers: "4",
+      WTF_numberOfProcessorCores: "2",
+    };
+    expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));
+  });
   test.each(names)("%s stay alive when they are marked in batches", async name => {
     const env = { ["BUN_JSC_" + option]: "1", BUN_JSC_minBytesToMarkInBatches: "0" };
     expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));

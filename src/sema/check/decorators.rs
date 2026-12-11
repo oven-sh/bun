@@ -4,7 +4,7 @@
 //! Mirrors `getLegacyDecoratorCallSignature`, `getESDecoratorCallSignature`, `resolveDecorator`, `checkDecorator` and
 //! `checkGrammarDecorator` in TypeScript 7.1's checker.go and grammarchecks.go.
 
-use super::call::{CallLike, ExpectsReturn, ResolvedCall};
+use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
@@ -660,11 +660,17 @@ impl<'p, 's> Checker<'p, 's> {
                 self.resolution_start = self.stack.len();
             }
             let outer_errors = self.call_resolution_errors.take();
+            self.last_call_outcome = CallOutcome::Chosen;
             let own = self.resolve_decorator(file, owner, e);
+            let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
             self.call_resolution_errors = outer_errors;
             self.resolution_start = resolution_start;
-            // "this inner resolution sets the resolvedSignature first"
-            let assigned = self.decorators_in_progress[at].resolved;
+            // "this inner resolution sets the resolvedSignature first". For a decorator that no candidate accepts,
+            // `resolveCall` has assigned its own result since ("Preemptively cache the result").
+            let assigned = match outcome {
+                CallOutcome::Chosen => self.decorators_in_progress[at].resolved,
+                _ => None,
+            };
             resolved = assigned.or(own);
             if assigned.is_none() && self.assigns_links_since(serial) {
                 self.decorators_in_progress[at].resolved = resolved;

@@ -85,6 +85,19 @@ const programs: Record<string, [files: Record<string, string>, expected: string[
       "c.ts(2,77): error TS2502: 'z' is referenced directly or indirectly in its own type annotation.",
     ],
   ],
+  // The resolution inside the decorator's own doesn't compare `T` with its constraint and succeeds. The outer one
+  // fails, and TypeScript keeps its signature, which returns the constraint.
+  "a constraint that the class doesn't satisfy": [
+    {
+      "a.ts": `import { d } from "./c";\nexport const v = @d class { static p = 1; static q = v.p };\n`,
+      "c.ts": d("<T extends { q: string }>(c: T): T { return c; }"),
+    },
+    [
+      `a.ts(2,19): ${unresolved}`,
+      "a.ts(2,19): error TS1270: Decorator function return type '{ q: string; }' is not assignable to type 'void | typeof v'.",
+      "a.ts(2,54): error TS2448: Block-scoped variable 'v' used before its declaration.",
+    ],
+  ],
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

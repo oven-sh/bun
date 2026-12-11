@@ -37,7 +37,7 @@ impl HmrSocket {
         header[0] = MessageId::Version.char();
         header[1..].copy_from_slice(&dev.configuration_hash_key);
         let send_status = ws.send(&header, Opcode::Binary, false, true);
-        self.underlying = Some(ws.us_socket());
+        self.underlying = ws.us_socket();
 
         if send_status != SendStatus::Dropped {
             // Notify inspector about client connection

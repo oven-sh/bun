@@ -56,7 +56,8 @@ struct Http3Context {
             }
 
             Http3Request req(s);
-            if (req.isMalformed()) {
+            /* No SETTINGS_ENABLE_CONNECT_PROTOCOL was sent, so :protocol is as undefined as any other pseudo-header (RFC 9220 §3). */
+            if (req.isMalformed() || !req.getProtocol().empty()) {
                 res->writeStatus("400 Bad Request")->end();
                 return;
             }

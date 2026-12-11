@@ -196,7 +196,7 @@ impl FetchHeaders {
         res.with_erased(|kind, res| WebCore__FetchHeaders__toUWSResponse(self, kind, res))
     }
 
-    /// For the 101 response of an HTTP/1 WebSocket upgrade. Skips headers that `upgrade()` writes.
+    /// For the response that accepts a WebSocket: the 101 of HTTP/1.1, or the 200 to an Extended CONNECT. Skips headers that `upgrade()` writes.
     pub fn to_uws_response_for_websocket_upgrade(&self, res: AnyResponse) {
         res.with_erased(|kind, res| {
             WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, kind, res)

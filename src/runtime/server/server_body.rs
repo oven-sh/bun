@@ -1223,9 +1223,6 @@ impl<const SSL: bool> NewServer<SSL> {
         request: JsLocal<'_>,
         options: JsLocal<'_>,
     ) -> JsResult<bool> {
-        use bun_core::Utf8Bytes;
-        use bun_jsc::HTTPHeaderName;
-
         let global = cx.global();
         let request = request.to_js();
 
@@ -1256,15 +1253,29 @@ impl<const SSL: bool> NewServer<SSL> {
             )));
         }
 
-        let Some(upgrader_ptr) = request
-            .request_context
-            .get()
-            .get::<ServerRequestContext<SSL, false>>()
-        else {
-            return Ok(false);
-        };
-        // SAFETY: tagged pointer just matched this monomorphization.
-        let upgrader = unsafe { &*upgrader_ptr };
+        let context = request.request_context.get();
+        if let Some(upgrader) = context.get::<ServerRequestContext<SSL, false>>() {
+            // SAFETY: tagged pointer just matched this monomorphization.
+            self.upgrade_request(global, &request, unsafe { &*upgrader }, options.to_js())
+        } else if let Some(upgrader) = context.get::<ServerRequestContext<SSL, true>>() {
+            // SAFETY: tagged pointer just matched this monomorphization.
+            self.upgrade_request(global, &request, unsafe { &*upgrader }, options.to_js())
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// `upgrade()` for a WebSocket handshake of HTTP/1.1 (RFC 6455 §4.2), which makes the socket a WebSocket, or
+    /// of a multiplexed connection (an Extended CONNECT, RFC 8441 §4), which makes the stream one.
+    fn upgrade_request<const MUX: bool>(
+        &self,
+        global: &JSGlobalObject,
+        request: &Request,
+        upgrader: &ServerRequestContext<SSL, MUX>,
+        options: JSValue,
+    ) -> JsResult<bool> {
+        use bun_core::Utf8Bytes;
+        use bun_jsc::HTTPHeaderName;
 
         if upgrader.is_aborted_or_ended() {
             return Ok(false);
@@ -1301,9 +1312,11 @@ impl<const SSL: bool> NewServer<SSL> {
         // RFC 6455 §4.2.1: a WebSocket handshake needs "websocket" in |Upgrade| and 16
         // base64-encoded bytes in |Sec-WebSocket-Key|. Otherwise fall through so the caller's
         // fetch() can respond. |Connection| isn't checked: it's hop-by-hop, so a proxy may have
-        // rewritten it.
-        if !header_has_token(&upgrade_header, b"websocket")
-            || !is_valid_sec_websocket_key(&sec_websocket_key)
+        // rewritten it. An Extended CONNECT has neither (RFC 8441 §5): its `:protocol` is the
+        // handshake, and only one for "websocket" is pending here.
+        if !MUX
+            && (!header_has_token(&upgrade_header, b"websocket")
+                || !is_valid_sec_websocket_key(&sec_websocket_key))
         {
             return Ok(false);
         }
@@ -1314,11 +1327,12 @@ impl<const SSL: bool> NewServer<SSL> {
             resp.write_status(b"426 Upgrade Required");
             resp.write_header(b"Sec-WebSocket-Version", b"13");
             upgrader.flags.set_has_written_status(true);
-            upgrader.end_without_body(true);
+            // Only this stream of a multiplexed connection.
+            upgrader.end_without_body(!MUX);
             return Ok(false);
         }
 
-        let options = UpgradeOptions::from_js(global, options.to_js())?;
+        let options = UpgradeOptions::from_js(global, options)?;
         let sec_websocket_protocol = options.protocol.as_deref().unwrap_or(&offered_protocols);
 
         // The option getters may have already upgraded, responded to, or closed the request.
@@ -1333,10 +1347,15 @@ impl<const SSL: bool> NewServer<SSL> {
         let cookies_to_write = upgrader.cookies.replace(None);
 
         let mut upgraded: JsResult<bool> = Ok(false);
-        // Cork once for the whole 101 response. `upgrade()` releases the cork.
+        // Cork once for the whole response. `upgrade()` releases the cork.
         resp.corked(|| {
             if options.headers.is_some() || cookies_to_write.is_some() {
-                resp.write_status(b"101 Switching Protocols");
+                let status: &[u8] = if MUX {
+                    b"200"
+                } else {
+                    b"101 Switching Protocols"
+                };
+                resp.write_status(status);
                 if let Some(headers) = options.headers() {
                     headers.to_uws_response_for_websocket_upgrade(resp);
                 }
@@ -1372,6 +1391,13 @@ impl<const SSL: bool> NewServer<SSL> {
             .payload_guard();
             options.data.ensure_still_alive();
 
+            // What the peer of a stream sent ahead of the answer waited as a request body does.
+            let mut early_frames = Vec::new();
+            if MUX {
+                early_frames = upgrader.request_body_buf.replace(Vec::new());
+                upgrader.flags.set_is_waiting_for_request_body(false);
+            }
+
             resp.clear_aborted();
             resp.clear_on_data();
             resp.clear_on_writable();
@@ -1383,16 +1409,17 @@ impl<const SSL: bool> NewServer<SSL> {
             upgrader.reclaim_promise_cell();
             drop(detached);
 
-            // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
-            // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
-            // in. The response is detached from `upgrader`, and `corked` does not access it after the upgrade.
+            // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this server. `ws` is rooted by
+            // `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested in. The
+            // response is detached from `upgrader`, and `corked` does not access it after the upgrade.
             let is_upgraded = unsafe {
-                resp.assert_http1::<SSL>().upgrade(
-                    ws.as_ptr().cast(),
+                resp.upgrade(
+                    ws.as_ptr(),
                     sec_websocket_key.slice(),
                     sec_websocket_protocol,
                     sec_websocket_extensions.slice(),
                     &upgrade_ctx,
+                    early_frames,
                 )
             };
             if !is_upgraded {
@@ -2138,17 +2165,20 @@ impl<const SSL: bool> NewServer<SSL> {
         debug_assert!(!self.vm().jsc_vm().is_entered());
 
         let method = method.or_else(|| http::Method::which(req.method()));
+        // What follows the HEADERS of an Extended CONNECT is the tunnel (RFC 8441 §4), not a body for the handler.
+        let is_websocket_connect = MUX && resp.is_websocket_connect();
 
-        let request_body_length: Option<usize> =
-            if method.unwrap_or(http::Method::OPTIONS).has_request_body() {
-                // uWS enforces `maxRequestBodySize` from here on. It has answered 413 if the Content-Length is already over it.
-                if !resp.accept_request_body() {
-                    return None;
-                }
-                Some(req.content_length().unwrap_or(0) as usize)
-            } else {
-                None
-            };
+        let request_body_length: Option<usize> = if !is_websocket_connect
+            && method.unwrap_or(http::Method::OPTIONS).has_request_body()
+        {
+            // uWS enforces `maxRequestBodySize` from here on. It has answered 413 if the Content-Length is already over it.
+            if !resp.accept_request_body() {
+                return None;
+            }
+            Some(req.content_length().unwrap_or(0) as usize)
+        } else {
+            None
+        };
 
         if !MUX {
             // Earlier responses of this read leave before JavaScript runs, and this one is sent when it completes.
@@ -2174,9 +2204,16 @@ impl<const SSL: bool> NewServer<SSL> {
         // Each caller then calls `respond` and `to_async`, or `save`.
         let ctx = unsafe { ServerRequestContext::create(slot, self, req, resp, method) };
         let ctx_ptr = ctx.as_non_null();
+        let upgrade_ctx = match upgrade_ctx {
+            Some(upgrade_ctx) => Some(bun_ptr::BackRef::new(upgrade_ctx)),
+            // Not one whose peer has ended its side: a WebSocket needs both.
+            None if is_websocket_connect && !resp.request_body_ended() => {
+                self.websocket_upgrade_context()
+            }
+            None => None,
+        };
         if let Some(upgrade_ctx) = upgrade_ctx {
-            ctx.upgrade_context
-                .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
+            ctx.upgrade_context.set(UpgradeState::Pending(upgrade_ctx));
         }
 
         self.vm()
@@ -2237,7 +2274,25 @@ impl<const SSL: bool> NewServer<SSL> {
             }
         }
 
+        if is_websocket_connect && upgrade_ctx.is_some() {
+            // The peer may send frames ahead of the answer. They wait for `upgrade()` where a request body would.
+            ctx.flags.set_is_waiting_for_request_body(true);
+            resp.on_data(
+                |ctx, _, chunk: &[u8], last| {
+                    ServerRequestContext::on_buffered_body_chunk(ctx, chunk, last)
+                },
+                ctx_ptr.as_ptr(),
+            );
+        }
+
         Some((request, ctx))
+    }
+
+    /// The context that `set_routes` gave the WebSocket routes of the app, for a handshake that reaches the server by another route.
+    fn websocket_upgrade_context(&self) -> Option<bun_ptr::BackRef<WebSocketUpgradeContext>> {
+        let behavior = self.config.get().websocket.as_ref()?.to_behavior();
+        let key = bun_ptr::AsCtxPtr::as_ctx_ptr(self).cast::<c_void>();
+        Some((self.app()?.web_sockets()).context::<ServerWebSocket>(key, behavior))
     }
 
     // https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md

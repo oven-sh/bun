@@ -17,8 +17,10 @@ use core::net::SocketAddr;
 
 use bun_http1::request::RequestParser;
 
+use crate::stream_web_socket::StreamWebSocket;
 use crate::thunk;
 use crate::web_socket::AsyncSocket;
+use crate::web_socket::WebSocketUpgradeContext;
 use crate::{UsIoVec, us_socket_t};
 use bun_core::Fd;
 use bun_core::ip_address::IpText;
@@ -645,6 +647,14 @@ impl<'a> AnyResponse<'a> {
         }
     }
 
+    /// The request is an Extended CONNECT for a WebSocket (RFC 8441 §4), which only [`Self::upgrade`] accepts.
+    pub fn is_websocket_connect(self) -> bool {
+        match self {
+            AnyResponse::H2(r) => r.is_websocket_connect(),
+            AnyResponse::SSL(_) | AnyResponse::TCP(_) | AnyResponse::H3(_) => false,
+        }
+    }
+
     pub fn get_buffered_amount(self) -> u64 {
         any_dispatch!(self, |r| r.get_buffered_amount())
     }
@@ -892,9 +902,55 @@ impl<'a> AnyResponse<'a> {
     /// See `Response::can_upgrade`.
     pub fn can_upgrade(self) -> bool {
         match self {
-            AnyResponse::H3(_) | AnyResponse::H2(_) => false,
+            AnyResponse::H3(_) => false,
+            AnyResponse::H2(r) => r.can_upgrade(),
             AnyResponse::SSL(r) => r.can_upgrade(),
             AnyResponse::TCP(r) => r.can_upgrade(),
+        }
+    }
+
+    /// Returns false if the socket or the stream can't be upgraded (see `can_upgrade`). Nothing
+    /// was written and the caller still owns `data`.
+    ///
+    /// A stream has no key, and `early_frames` is what its peer sent before this answer. A socket holds them itself.
+    /// SAFETY: as `Response::upgrade`.
+    pub unsafe fn upgrade<D>(
+        self,
+        data: *mut D,
+        sec_web_socket_key: &[u8],
+        sec_web_socket_protocol: &[u8],
+        sec_web_socket_extensions: &[u8],
+        ctx: &WebSocketUpgradeContext,
+        early_frames: Vec<u8>,
+    ) -> bool {
+        // SAFETY: fn contract.
+        unsafe {
+            match self {
+                // No HTTP/3 request has an upgrade pending, so `server.upgrade()` returns false before reaching here.
+                AnyResponse::H3(_) => unreachable!(),
+                AnyResponse::H2(r) => StreamWebSocket::upgrade(
+                    r,
+                    data.cast(),
+                    sec_web_socket_protocol,
+                    sec_web_socket_extensions,
+                    ctx,
+                    early_frames,
+                ),
+                AnyResponse::SSL(r) => r.upgrade(
+                    data.cast(),
+                    sec_web_socket_key,
+                    sec_web_socket_protocol,
+                    sec_web_socket_extensions,
+                    ctx,
+                ),
+                AnyResponse::TCP(r) => r.upgrade(
+                    data.cast(),
+                    sec_web_socket_key,
+                    sec_web_socket_protocol,
+                    sec_web_socket_extensions,
+                    ctx,
+                ),
+            }
         }
     }
 }

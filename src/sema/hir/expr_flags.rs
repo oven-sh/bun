@@ -198,6 +198,14 @@ impl<S: Storage> FileIn<S> {
         self.ids(list).filter(|&it| !self.is_count_statement(it))
     }
 
+    /// To look at, not to lower in the place of `list`.
+    pub fn declarations_without_counters(
+        &self,
+        list: super::Span<super::VarDeclId>,
+    ) -> impl Iterator<Item = super::VarDeclId> {
+        list.iter().filter(|&it| !self.is_count(self[it].init))
+    }
+
     /// To look at, not to lower in the place of `e`.
     #[inline]
     pub fn without_counters(&self, mut e: ExprId) -> ExprId {
@@ -208,6 +216,16 @@ impl<S: Storage> FileIn<S> {
             && self.is_count(left)
         {
             e = right;
+        }
+        e
+    }
+
+    /// To look at, not to lower in the place of `e`.
+    #[inline]
+    pub fn skip_counters_and_type_assertions(&self, e: ExprId) -> ExprId {
+        let mut e = self.without_counters(e);
+        while let Some(operand) = self.type_assertion_operand(e) {
+            e = self.without_counters(operand);
         }
         e
     }

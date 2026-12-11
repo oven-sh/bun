@@ -140,7 +140,7 @@ fn find_start_of_key(request: &FinishedFile<'_, '_>, key: ExprId) -> Option<Text
     let find_in_test = |test: ExprId| {
         let mut conjuncts: SmallVec<[ExprId; 4]> = SmallVec::from_slice(&[test]);
         while let Some(conjunct) = conjuncts.pop() {
-            let conjunct = hir.skip_type_assertions(conjunct);
+            let conjunct = hir.skip_counters_and_type_assertions(conjunct);
             match hir[conjunct].kind {
                 ExprKind::Binary {
                     op: BinOp::And,

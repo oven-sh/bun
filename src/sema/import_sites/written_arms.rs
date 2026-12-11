@@ -30,7 +30,7 @@ pub fn find_names_folded_by_transpiler(
     let mut names = SmallVec::new();
     let mut pending: SmallVec<[ExprId; 4]> = smallvec![name];
     while let Some(expression) = pending.pop() {
-        let expression = hir.skip_type_assertions(hir.without_counters(expression));
+        let expression = hir.skip_counters_and_type_assertions(expression);
         if decisions.is_dead_expr(expression) {
             continue;
         }
@@ -70,7 +70,7 @@ pub fn find_written_arms(
     let mut followed: SmallVec<[SymbolId; 2]> = SmallVec::new();
     let mut pending: SmallVec<[ExprId; 4]> = smallvec![site.specifier_node];
     while let Some(expression) = pending.pop() {
-        let expression = hir.skip_type_assertions(hir.without_counters(expression));
+        let expression = hir.skip_counters_and_type_assertions(expression);
         if decisions.is_dead_expr(expression) {
             continue;
         }

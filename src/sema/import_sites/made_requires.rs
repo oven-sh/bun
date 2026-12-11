@@ -994,7 +994,7 @@ fn is_answer_of_callee_only_called(hir: &File<'_>, bound: &Bound<'_>, e: ExprId)
 }
 
 pub(super) fn is_nothing(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> bool {
-    let e = hir.skip_type_assertions(e);
+    let e = hir.skip_counters_and_type_assertions(e);
     matches!(
         expr_kind(hir, e),
         Some(ExprKind::Null | ExprKind::Unary { op: UnOp::Void, .. })

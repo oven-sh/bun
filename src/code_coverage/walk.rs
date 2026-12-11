@@ -366,7 +366,7 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn statements(&mut self, list: IdList<StmtId>, at: At) {
-        for s in kept_statements(self.hir, list) {
+        for s in self.hir.ids(list) {
             self.statement(s, self.hir[s].start, at);
         }
     }
@@ -376,8 +376,9 @@ impl<'a, 't> Walk<'a, 't> {
         let range @ (start, end) = (hir[s].start, hir[s].loc.end);
         let at = self.hinted(start, at);
         let known_to = match hir[s].kind {
+            _ if hir.is_erased_statement(s) => return,
             StmtKind::Var(all) => {
-                return self.variables(all, (!at.is_in_with).then_some(place), at);
+                return self.variables(all, place, at);
             }
             StmtKind::Fn(it) => {
                 let range = (hir[it].text_start, end);
@@ -422,7 +423,7 @@ impl<'a, 't> Walk<'a, 't> {
                     match init.some().map(|it| hir[it].kind) {
                         Some(StmtKind::Expr(e)) => self.walk(e, at),
                         Some(StmtKind::Var(all)) => {
-                            self.variables(all, None, self.hinted(hir[init].start, at));
+                            self.variables(all, place, self.hinted(hir[init].start, at));
                         }
                         _ => {}
                     }
@@ -441,7 +442,7 @@ impl<'a, 't> Walk<'a, 't> {
                 match hir[left].kind {
                     StmtKind::Expr(e) => self.walk_target(e, at),
                     StmtKind::Var(all) => {
-                        self.variables(all, None, self.hinted(hir[left].start, at));
+                        self.variables(all, place, self.hinted(hir[left].start, at));
                     }
                     _ => {}
                 }
@@ -472,8 +473,9 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    fn variables(&mut self, all: Span<VarDeclId>, mut start: Option<u32>, at: At) {
+    fn variables(&mut self, all: Span<VarDeclId>, place: u32, at: At) {
         let hir = self.hir;
+        let mut start = (!at.is_in_with).then_some(place);
         for it in all.iter().map(|it| hir[it]) {
             let owner = hir[it.pat].pos;
             let (at, start) = (self.hinted(owner, at), start.take());

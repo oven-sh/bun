@@ -583,7 +583,7 @@ async function report(flags: string[], bunfig = "", project: Record<string, stri
   await using proc = spawn({
     cmd: [bunExe(), "test", ...["text", "lcov", "json"].map(name => `--coverage-reporter=${name}`), ...flags],
     cwd,
-    env: { ...bunEnv, NO_COLOR: "1", BUN_DEBUG_TEST_AOT_WORDS: "check=Validate" },
+    env: { ...bunEnv, NO_COLOR: "1", BUN_DEBUG_TEST_AOT_WORDS: "check=Validate", BUN_TEST_PARALLEL_SCALE_MS: "0" },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -595,7 +595,7 @@ async function report(flags: string[], bunfig = "", project: Record<string, stri
     table: lines.slice(rules[0], rules[2] + 1).join("\n"),
     lcov: readFileSync(join(cwd, "coverage", "lcov.info"), "utf8"),
     json: readFileSync(join(cwd, "coverage", "coverage-final.json"), "utf8").replaceAll(basename(String(dir)), ""),
-    warnings: lines.filter(line => line.startsWith("warn: ") && line.includes("coverage")),
+    warnings: lines.filter(line => /^warn: .*coverage|ran from source/i.test(line)),
     exitCode,
   };
 }
@@ -750,6 +750,140 @@ test("an import finds a getter that is not enumerable, as it does without --cove
   expect((await report(["--aot"], "", project)).exitCode).toBe(0);
 });
 
+async function compile(dir: String, said: RegExp, ...flags: string[]) {
+  await using proc = spawn({
+    cmd: [bunExe(), "test", "--aot", ...flags],
+    cwd: String(dir),
+    env: { ...bunEnv, NO_COLOR: "1", BUN_JSC_logAOTPhaseTimes: "1" },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  return { said: stderr.match(said), exitCode };
+}
+
+test("each variable of a list is counted when its value is evaluated", async () => {
+  const project = {
+    "lists.ts": `// @ts-nocheck
+    const fail = () => null.a;
+    export const a = 1, b = a || 2, { c = 3 } = {}, d = () => {}, E = class {};
+    export namespace N { export const f = 1, g = f; }
+    export const all = [
+      () => { let a, b = 1, c, d = fail(), e = 2; },
+      () => { var a = 1, unread = () => {}, b = class {}; return b.name.length; },
+      () => { outer: for (let i = 0, n = 2; i < n; i++) for (const j = 0, k = 1; ; ) continue outer; },
+      () => { for (var i = fail(), j = 0; ; ); },
+      () => { if (a) var i = 0, j = 1; },
+      () => { using a = null, b = null; },
+      async () => { const a = await 1, b = await fail(), c = 1; },
+    ];
+    export function marked(a: boolean) { let b = 1, c!: boolean = !a; }
+    if (a) declare var erased = 1, too = 2;`,
+    "sloppy.cjs": `const refuses = new Proxy({}, { has(_, name) { if (name === "b") throw name; } });
+    exports.all = [
+      () => { with (refuses) { var a = 1, b = 2; } },
+      () => { with (refuses) for (var b = 1; ; ); },
+      () => { with (refuses) { let a = 1, b = 2; } },
+      () => { for (var a = 1 in { a }); },
+    ];`,
+    "mocked.js": `export default "own";`,
+    "lists.test.js": fourTests(
+      `import { expect, vi } from "bun:test"; import mocked from "./mocked.js";
+      import { all, d, E, marked } from "./lists.ts"; import sloppy from "./sloppy.cjs";
+      const a = "a", b = "b";
+      vi.mock("./mocked.js", () => ({ default: a + b }));`,
+      `expect([mocked, d.name, E.name]).toEqual(["ab", "d", "E"]);
+      expect(String(marked)).toContain("c = !a");
+      return Promise.allSettled([...all, ...sloppy.all].map(async it => it()));`,
+    ),
+  };
+  const bunfig = "[test]\ncoverageSkipTestFiles = false\n";
+  const [plain, compiled] = await Promise.all([report([], bunfig, project), report(["--aot"], bunfig, project)]);
+  const counts = Object.values<any>(JSON.parse(plain.json)).map(it => Object.values(it.s).join(" "));
+  expect(counts.slice(1)).toEqual([
+    "1 12 1 1 1 1 1 1 1 1 4 4 0 4 4 4 4 4 4 4 4 8 8 8 8 4 4 0 4 4 4 4 4 4 4 0 0 0 1 1",
+    "1 12 8 1 4 4 0 4 4 0 4 4 4 4 4",
+  ]);
+  expect(compiled).toEqual(plain);
+  expect(compiled.exitCode).toBe(0);
+});
+
+test("a syntax error in a list of variables is reported as it is without --coverage", async () => {
+  const lists = [
+    `const a = 0, b = function () { var arguments; };`,
+    `for (let a = 0, b = function* () { var yield; }; ; ) break;`,
+    `let a = 0, b! = 1;`,
+    `for (var a = 0, b = 1 of []);`,
+  ];
+  using dir = tempDir("aot-coverage-syntax", {
+    ...Object.fromEntries(lists.map((it, i) => [`${i}.mjs`, it])),
+    ...Object.fromEntries(lists.map((_, i) => [`${i}.test.js`, `import "./${i}.mjs";`])),
+  });
+  const said = /^SyntaxError: .*/gm;
+  const [uncounted, counted] = await Promise.all([compile(dir, said), compile(dir, said, "--coverage")]);
+  expect(uncounted.said).toHaveLength(lists.length);
+  expect(counted).toEqual(uncounted);
+  expect(counted.exitCode).toBe(1);
+});
+
+test("a statement that bun run leaves out is counted", async () => {
+  const project = {
+    "mentions.js": `if (typeof module === "object") {}\n1 ? typeof module : 0;\n`,
+    "members.ts": `enum E { A = 1, B = A ? 2 : 3 }\nif (E.B === 2) {} else module.exports = 1;\n`,
+    "a.test.js": fourTests(`import "./mentions.js"; import "./members.ts";`, ""),
+  };
+  const [plain, compiled] = await Promise.all([report([], "", project), report(["--aot"], "", project)]);
+  expect(plain.lcov.match(/^BRDA:.*,1$/gm)).toEqual(["BRDA:1,0,0,1", "BRDA:2,1,0,1", "BRDA:1,0,0,1", "BRDA:2,1,0,1"]);
+  expect(compiled).toEqual(plain);
+  expect(compiled.exitCode).toBe(0);
+});
+
+test.each([
+  [
+    `Object.prototype[yes ? "k1" : "k2"] = 1;`,
+    `Object.prototype[(no || yes ? "k3" : "k2") as any] = 1;`,
+    `Object.prototype[false || "k4"] = 1;`,
+    `const key = no || yes ? "k5" : "k2"; Object.prototype[key] = 1;`,
+    `const add = (key = "k6") => (Object.prototype[key] = 1); add();`,
+    `const a = 0, make = () => ({ k7: 1 }); Object.assign(Object.prototype, make());`,
+    `for (const make = () => ({ k8: 1 }); ; ) return Object.assign(Object.prototype, make());`,
+    `const add = (key = "k9" as Key) => (Object.prototype[key] = 1); expect(() => add()).toThrow("Cannot assign to");`,
+  ],
+  [
+    `const a = 0, actual = name => jest.requireActual(name); actual("./a.cjs");`,
+    `const a = 0, { jest } = require("bun:test"); jest.requireActual("./b.cjs");`,
+    `jest.requireActual(class { static it = "./c.cjs" }.it);`,
+    `function wrap(it) { return it && it.__esModule ? it : { default: it }; }
+    require(wrap(require("path")).default.join(__dirname, "e.cjs"));`,
+    `const wrap = (this && this.wrap) || function (it) { return (it && it.__esModule) ? it : { default: it }; };
+    require(wrap(require("path")).default.join(__dirname, "f.cjs"));`,
+    `const folder = dirname(require.resolve("./in/d.cjs")) + sep;
+    for (const key of Object.keys(require.cache)) if (yes && key.startsWith(folder)) delete require.cache[key];`,
+  ],
+  [
+    `(no || yes ? jest : jest).requireActual("./a.cjs");`,
+    `(no || yes ? jest : jest).resetModules().requireActual("./b.cjs");`,
+    `const load = yes ? createRequire(import.meta.url) : undefined; load("./c.cjs");`,
+  ],
+])("the build reads what a counted file names as it does without --coverage: %s", async (...bodies) => {
+  using dir = tempDir("aot-coverage-names", {
+    ...Object.fromEntries(["a", "b", "c", "in/d", "e", "f"].map(it => [`${it}.cjs`, ""])),
+    "names.ts": `// @ts-nocheck
+    import { expect, jest } from "bun:test"; import { createRequire } from "node:module"; import { dirname, sep } from "node:path";
+    type Key = string;
+    const yes = Date.now() > 0;
+    const no = !yes;
+    export default [${bodies.map(it => `() => { ${it} }`)}];`,
+    "names.test.js": `import { test } from "bun:test"; import names from "./names.ts";
+    names.forEach((it, i) => test(String(i), () => void it()));`,
+  });
+  const said = /^\(fail\) \d+|^ \d+ pass|scan of \d+ files|sites: .*|every file may load again/gm;
+  const [uncounted, counted] = await Promise.all([compile(dir, said), compile(dir, said, "--coverage")]);
+  expect(uncounted.said?.at(-1)).toBe(` ${bodies.length} pass`);
+  expect(counted).toEqual(uncounted);
+  expect(counted.exitCode).toBe(0);
+});
+
 test("the type errors are those of the code as it is written", async () => {
   using dir = tempDir("test-aot-coverage-types", {
     "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }`,
@@ -795,13 +929,73 @@ test("the type errors are those of the code as it is written", async () => {
   expect(exitCode).toBe(0);
 });
 
+test("the type errors are those of a list of variables as it is written", async () => {
+  using dir = tempDir("test-aot-coverage-types", {
+    "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }`,
+    "node_modules/@types/bun/index.d.ts": `declare module "bun" {}`,
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "types": ["bun"], "allowJs": true } }`,
+    "documented.js": `/** @type {string} */
+    export const /** @type {number} */ one = 1, tagged = "b", /** @type {boolean} */ last = true;
+    /** @satisfies {string} */
+    export let none, satisfied = "d";`,
+    "typed.ts": `import { last, tagged } from "./documented.js";
+    // @ts-expect-error
+    export const first = 1, second = 2;
+    tagged.tag, last.tag;`,
+    "typed.test.js": `import "./typed.ts";`,
+  });
+  expect(await compile(dir, /^warn: .*/gm, "--coverage")).toEqual({
+    said: [
+      "warn: TS2578: Unused '@ts-expect-error' directive.",
+      "warn: TS2339: Property 'tag' does not exist on type 'string'.",
+      "warn: TS2339: Property 'tag' does not exist on type 'boolean'.",
+    ],
+    exitCode: 0,
+  });
+});
+
 test("coverageIgnoreSourcemaps is said to have no effect", async () => {
   const bunfig = "[test]\ncoverageIgnoreSourcemaps = true\n";
   const [plain, compiled] = await Promise.all([report([], "", neverRead), report(["--aot"], bunfig, neverRead)]);
   expect(compiled).toEqual({
     ...plain,
-    warnings: [`warn: "coverageIgnoreSourcemaps" has no effect on the files that --aot compiles`],
+    warnings: [`warn: "coverageIgnoreSourcemaps" has no effect on code that runs compiled`],
   });
+});
+
+const compiledAndFromSource = {
+  "lib/module.ts": `import { join } from "node:path";
+    type Path = string;
+    export const read = (path: Path) => join(path);`,
+  "lib/common.cts": `type Path = string;
+    exports.write = function write(path: Path) {};`,
+  "compiled.test.ts": `import { read } from "./lib/module.ts"; read("a");`,
+  "source.test.ts": fourTests(
+    `import { vi } from "bun:test"; import path from "node:path";
+    vi.spyOn(path, "join"), vi.resetModules();
+    const { read } = await import("./lib/module.ts");`,
+    `read("a"), require("./lib/common.cts").write("a"), delete require.cache[require.resolve("./lib/common.cts")];`,
+  ),
+};
+
+test.each(["--coverage", "--isolate", "--parallel=2"])("a file runs compiled and from source: %s", async flag => {
+  const flags = [flag, "--coverage-include=lib", "./compiled.test.ts", "./source.test.ts"];
+  const [plain, compiled] = await Promise.all([
+    report(flags, "", compiledAndFromSource),
+    report(["--aot", ...flags], "", compiledAndFromSource),
+  ]);
+  expect(plain.lcov.match(/^FNDA:.*/gm)).toEqual(["FNDA:4,write", "FNDA:5,read"]);
+  expect(compiled).toEqual({ ...plain, warnings: [expect.stringMatching(/^2 compiled files ran from source/)] });
+  expect(compiled.exitCode).toBe(0);
+});
+
+test("the counts of a compiled file are not added to those of its transpiled code", async () => {
+  const bunfig = "[test]\ncoverageIgnoreSourcemaps = true\n";
+  const flags = ["--aot", "--isolate", "--coverage-include=lib"];
+  const { table, lcov, exitCode } = await report(flags, bunfig, compiledAndFromSource);
+  expect(table.match(/not measured/g)).toHaveLength(2);
+  expect(lcov).toBe("");
+  expect(exitCode).toBe(0);
 });
 
 test("a bundle is reported as if it had no source map", async () => {

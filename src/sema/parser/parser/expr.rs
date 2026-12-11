@@ -396,17 +396,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn take_count(&mut self) -> Option<ExprId> {
         self.coverage?;
-        self.take_count_slow()
+        self.take_count_to(self.pos())
     }
 
     #[cold]
     #[inline(never)]
-    fn take_count_slow(&mut self) -> Option<ExprId> {
+    pub(crate) fn take_count_to(&mut self, pos: u32) -> Option<ExprId> {
         let start = self.pos();
         let reached = bun_ast::coverage::Event::Reached;
         let counter = self.coverage?.counter_at(start, reached)?;
         (core::mem::replace(&mut self.counted_token, start) != start)
-            .then(|| self.f.add_count(counter, start))
+            .then(|| self.f.add_count(counter, pos))
     }
 
     #[cold]

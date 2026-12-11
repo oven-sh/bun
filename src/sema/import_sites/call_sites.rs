@@ -517,13 +517,14 @@ fn is_export_of_test_runner(
     })
 }
 
-fn find_receiver_of_first_method(hir: &File<'_>, mut object: ExprId) -> Option<ExprId> {
+fn find_receiver_of_first_method(hir: &File<'_>, object: ExprId) -> Option<ExprId> {
+    let mut object = hir.skip_counters_and_type_assertions(object);
     while let Some(ExprKind::Call(call)) = expr_kind(hir, object) {
         let callee = hir.skip_type_assertions(hir[call].callee);
         let Some((receiver, MemberKey::Name(_))) = hir.member_key(callee) else {
             return None;
         };
-        object = hir.skip_type_assertions(receiver);
+        object = hir.skip_counters_and_type_assertions(receiver);
     }
     Some(object)
 }
@@ -719,7 +720,7 @@ pub fn is_name_read_by_transpiler(
 
 pub fn is_name_written_out(hir: &File<'_>, mut name: ExprId) -> bool {
     loop {
-        name = match hir[hir.skip_type_assertions(hir.without_counters(name))].kind {
+        name = match hir[hir.skip_counters_and_type_assertions(name)].kind {
             ExprKind::String(_) => return true,
             ExprKind::Template { exprs } => return hir.ids(exprs).next().is_none(),
             ExprKind::Binary {

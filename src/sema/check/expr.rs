@@ -2176,7 +2176,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `checkCallExpression`: the type of a `require` call is the module.
             // `resolveExternalModuleTypeByLiteral`
             ExprKind::Call(c) if hir[c].close_pos == crate::hir::COUNTS_COVERAGE => {
-                (TypeId::VOID, false)
+                (TypeId::ANY, false)
             }
             ExprKind::Call(_) if self.is_commonjs_require(file, e) => {
                 // `getEmitSyntaxForUsageLocationWorker`. `require`'s argument resolves as CommonJS

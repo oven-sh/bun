@@ -208,7 +208,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut modules: Vec<SpelledModule> = Vec::new();
         let mut stack = vec![root];
         while let Some(alternative) = stack.pop() {
-            let alternative = self.skip_type_syntax(hir.without_counters(alternative));
+            let alternative = hir.skip_counters_and_type_assertions(alternative);
             if let ExprKind::Cond { branches, .. } = hir[alternative].kind {
                 let Branches { yes, no } = hir.branches(branches);
                 stack.extend([no, yes]);
@@ -299,7 +299,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn is_name_read_by_transpiler(&self, name: ExprId) -> bool {
-        let name = (self.hir).skip_type_assertions(self.hir.without_counters(name));
+        let name = self.hir.skip_counters_and_type_assertions(name);
         if (self.decisions()).is_constant_under_minify_syntax(self.hir, name) {
             return true;
         }

@@ -357,12 +357,12 @@ impl<'a, 's> KnownSets<'a, 's> {
     }
 
     fn is_followed(&self, written: ExprId) -> bool {
-        let kind = self.kind_of(self.hir.skip_type_assertions(written));
+        let kind = self.kind_of(self.hir.skip_counters_and_type_assertions(written));
         kind.is_some_and(|kind| matches!(kind, ExprKind::Ident(_)) || combines_values(kind))
     }
 
     fn part(&mut self, written: ExprId) -> Part {
-        let e = self.hir.skip_type_assertions(written);
+        let e = self.hir.skip_counters_and_type_assertions(written);
         if let Some(constant) = self.constant_of(e) {
             return Part::Constant(constant);
         }

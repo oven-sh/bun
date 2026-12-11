@@ -812,6 +812,33 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.add_stmt(StmtKind::Block(list), start, Span::EMPTY)
     }
 
+    /// `a = 1, {} = count, b = 2` leaves the initializer of `b` as it is written.
+    #[cold]
+    #[inline(never)]
+    fn initializer_behind_count(&mut self, name: PatId, kind: VarKind, flags: Flags) -> ExprId {
+        self.next();
+        let takes_pattern = match kind {
+            // The object is asked for the name first, and can throw.
+            VarKind::Var => !self.has_context(ctx::IN_WITH),
+            VarKind::Let | VarKind::Const => true,
+            VarKind::Using | VarKind::AwaitUsing => false,
+        };
+        if takes_pattern
+            && let Some(&Pat { pos, .. }) = self.f.pats.get(name.idx())
+            && let Some(init) = self.take_count_to(pos)
+        {
+            self.s.var_decls.push(VarDecl {
+                pat: self.f.pat(PatKind::Object(Span::EMPTY), pos, pos),
+                ty: TypeNodeId::NONE,
+                init,
+                kind,
+                flags: flags - Flags::DEFINITE,
+                loc: TextRange { pos, end: pos },
+            });
+        }
+        self.assignment_expression()
+    }
+
     fn else_for_coverage(&mut self, start_of_if: u32) -> Option<StmtId> {
         let skipped = bun_ast::coverage::Event::Skipped;
         let counter = self.coverage?.counter_at(start_of_if, skipped)?;
@@ -1061,6 +1088,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let is_name = |it: &Pat| matches!(it.kind, PatKind::Ident(_));
             let init = loop {
                 let token = match self.token() {
+                    T::Equals if self.coverage.is_some() && self.s.var_decls.len() > base => {
+                        break self.initializer_behind_count(pat, kind, flags);
+                    }
                     T::Equals => break self.initializer(),
                     // oxc reports the `?` and continues.
                     T::Question if ty.is_none() && self.reports_like_oxc() => {
@@ -1545,7 +1575,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let object = self.expression_allowing_in();
         let close = self.pos();
         self.expect_matching((T::OpenParen, T::CloseParen), open);
+        let saved = self.enter_context(ctx::IN_WITH, 0);
         let body = self.embedded_statement();
+        self.context = saved;
         let end = self.f.stmts.get(body.idx()).map_or(0, |it| it.loc.end);
         self.f.with_bodies.push((close + 1, end));
         self.add_stmt(StmtKind::With { object, body }, start, Span::EMPTY)

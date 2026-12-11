@@ -394,7 +394,7 @@ impl Resolver<'_, '_> {
     pub(super) fn is_function_reading_this(&self, mut value: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         for _ in 0..=MOST_VARIABLES_FOLLOWED {
-            value = hir.skip_type_assertions(hir.without_counters(value));
+            value = hir.skip_counters_and_type_assertions(value);
             match hir[value].kind {
                 ExprKind::Fn(function) => {
                     return hir[function].kind != FnKind::Arrow && self.reads_this(function);

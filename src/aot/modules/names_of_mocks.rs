@@ -122,8 +122,8 @@ impl MockReader<'_, '_> {
         names: &mut NamesInMock,
     ) -> Option<()> {
         let hir = self.hir;
-        let value = hir.without_counters(value);
-        let ExprKind::Object(properties) = hir[hir.skip_type_assertions(value)].kind else {
+        let ExprKind::Object(properties) = hir[hir.skip_counters_and_type_assertions(value)].kind
+        else {
             return None;
         };
         for property in properties.iter() {

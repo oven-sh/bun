@@ -68,6 +68,8 @@ pub(crate) mod ctx {
     pub(crate) const OUTSIDE_BODIES: u32 = 1 << 15;
     /// The node is strict mode code as far as the parser has read: an enclosing class, or a `"use strict"` directive of the file or of an enclosing function.
     pub(crate) const STRICT: u32 = 1 << 16;
+    /// `NodeFlagsInWithStatement`
+    pub(crate) const IN_WITH: u32 = 1 << 17;
 }
 
 macro_rules! stacks {

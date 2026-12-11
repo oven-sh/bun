@@ -2256,6 +2256,22 @@ fn project_for_coverage(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> bun_code
     }
 }
 
+/// After `Scanner`, which passes over the folders that the resolver has read.
+fn start_coverage(
+    reporter: &'static CommandLineReporter,
+    vm: &VirtualMachine,
+    ctx: &crate::cli::command::ContextData,
+) {
+    if ctx.test_options.coverage.enabled {
+        removable_body!(CodeCoverage, Abort, {
+            vm.coverage.set(Some(reporter.coverage.get_or_init(|| {
+                let project = project_for_coverage(vm, &ctx.preloads);
+                bun_code_coverage::Collector::new(ctx.test_options.coverage.clone(), project)
+            })));
+        });
+    }
+}
+
 /// `codeCoverageForFile()` of `bun:jsc`
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__codeCoverageForFile(
@@ -2526,15 +2542,6 @@ impl TestCommand {
             .zero_delay_is_due_when_idle
             .set(true);
 
-        if ctx.test_options.coverage.enabled {
-            removable_body!(CodeCoverage, Abort, {
-                vm.coverage.set(Some(reporter.coverage.get_or_init(|| {
-                    let project = project_for_coverage(vm, &ctx.preloads);
-                    bun_code_coverage::Collector::new(ctx.test_options.coverage.clone(), project)
-                })));
-            });
-        }
-
         // For tests, we default to UTC time zone
         // unless the user inputs TZ="", in which case we use local time zone
         let mut tz_name: &[u8] =
@@ -2564,6 +2571,7 @@ impl TestCommand {
         if ctx.test_options.test_worker {
             // Worker mode: skip discovery; files arrive over stdin and
             // results go out over fd 3. Never returns.
+            start_coverage(reporter, vm, ctx);
             crate::run_command::start_profilers(vm, ctx);
             ParallelRunner::run_as_worker(reporter, vm, ctx);
         }
@@ -2676,6 +2684,7 @@ impl TestCommand {
         let all_test_files_count = all_test_files.len();
         let search_count = scanner.search_count;
         drop(scanner);
+        start_coverage(reporter, vm, ctx);
 
         // When --changed or --shard filters the discovered test files
         // down to zero, the "No tests found!" error path is suppressed
@@ -2834,7 +2843,7 @@ impl TestCommand {
             if let Some(aot) = (ctx.bundler_options.aot.as_mut()).filter(|aot| !aot.checks_only) {
                 if (vm.coverage.get()).is_some_and(|it| it.ignores_source_maps()) {
                     bun_core::warn!(
-                        "\"coverageIgnoreSourcemaps\" has no effect on the files that --aot compiles"
+                        "\"coverageIgnoreSourcemaps\" has no effect on code that runs compiled"
                     );
                 }
                 aot.covered_files = vm.coverage.get().map(|it| {

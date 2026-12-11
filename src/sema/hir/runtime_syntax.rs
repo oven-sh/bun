@@ -381,7 +381,7 @@ fn can_move_member(hir: &File, member: MemberId) -> bool {
 }
 
 fn can_move_expression(hir: &File, expression: ExprId) -> bool {
-    match hir[hir.skip_type_assertions(hir.without_counters(expression))].kind {
+    match hir[hir.skip_counters_and_type_assertions(expression)].kind {
         ExprKind::Class(class) => can_move_class(hir, class),
         ExprKind::Template { exprs } => exprs.is_empty(),
         ExprKind::Fn(_)

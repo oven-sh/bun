@@ -3448,6 +3448,26 @@ test.concurrent.each<[string, string[], string[]]>([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each([[], ["--parallel=2"], [".test"], ["./other", "./test"]].map(it => [it]))(
+  "the tests beside a preload are found: %j",
+  async flags => {
+    const files = [
+      "other/a.test.ts",
+      "test/b.test.ts",
+      "test/in/c.test.ts",
+      "test/in/in/d.test.ts",
+      "test/in/setup.ts",
+    ];
+    using dir = tempDir("cov-preload-folder", {
+      "bunfig.toml": `[test]\ncoverageSkipTestFiles = false\npreload = "./test/in/setup.ts"`,
+      ...Object.fromEntries(files.map(it => [it, ""])),
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage", ...flags]);
+    expect(rowsOf(stderr).slice(1)).toEqual(files.map(it => `${it}|100.00|100.00|100.00|100.00|`));
+    expect(exitCode).toBe(0);
+  },
+);
+
 // https://github.com/oven-sh/bun/issues/15538
 test.concurrent.each(["--coverage", "--coverage-include=.", "--coverage-include=.."])(
   "%s in a project that is in node_modules",

@@ -1844,7 +1844,7 @@ impl PipelineTask {
         if let Some(r) = p.resize {
             let t = resolve_resize(r, d.width, d.height);
             // Guard the output canvas AND the H-then-V intermediate (always
-            // dst_w × src_h — image_resize.cpp pass order is fixed). A 1×N
+            // dst_w × src_h — image_resize.cpp pass order is fixed, at 8 bytes per pixel with alpha). A 1×N
             // source → resize(W,1) has tiny input AND output canvases yet a
             // W×N intermediate; with W=262143, N=16383 that's a 17 GiB alloc
             // from a ~200-byte PNG. The src_w×dst_h cross-product is bounded

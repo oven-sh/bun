@@ -493,8 +493,9 @@ double radius(int kind)
 // kMaxRoundedTaps that residual would outweigh the taps, so there each tap also
 // takes over the rounding error of those before it.
 constexpr int32_t kMaxRoundedTaps = 128;
-// Only an image that is ten thousand pixels wide or high gets there.
-constexpr double kMaxSupport = 16383.0;
+// Bounds the weights of an axis, which take time and memory, to 4 million. It
+// takes an image of 400,000 pixels on a side to get there.
+double maxSupport(size_t dst_len) { return std::max(127.0, std::floor((1 << 21) / static_cast<double>(dst_len))); }
 constexpr int kFixOne = 1 << 14; // = 1<<kFixShift; mirrored here in the
                                  // HWY_ONCE block (the constexpr above lives
                                  // in HWY_NAMESPACE).
@@ -508,7 +509,7 @@ int buildWeights(int kind, int32_t src_len, int32_t dst_len,
     // pick exactly ONE source sample at any scale (pixel art, label maps),
     // so don't stretch it — fscale=1 keeps support at 0.5 = single tap.
     const double fscale = (kind == 4 || scale >= 1.0) ? 1.0 : scale;
-    const double support = std::min(radius(kind) / fscale, kMaxSupport);
+    const double support = std::min(radius(kind) / fscale, maxSupport(dst_len));
     int max_n = 0;
     for (int32_t i = 0; i < dst_len; i++) {
         const double center = (i + 0.5) / scale - 0.5;
@@ -574,7 +575,7 @@ struct ScratchLayout {
     {
         const double scale = static_cast<double>(dst_len) / src_len;
         const bool stretches = kind != 4 && scale < 1.0;
-        const double support = std::min(radius(kind) / (stretches ? scale : 1.0), kMaxSupport);
+        const double support = std::min(radius(kind) / (stretches ? scale : 1.0), maxSupport(dst_len));
         return std::min(static_cast<size_t>(std::ceil(support)) * 2 + 2, src_len);
     }
 

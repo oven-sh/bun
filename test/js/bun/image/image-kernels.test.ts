@@ -240,6 +240,11 @@ describe("resize filter properties", () => {
       expect(reds(await resizePixels(bar, 3, 1, "box"))).toEqual([255, 153, 255]);
     });
 
+    test("box is the average of 200,000 pixels", async () => {
+      const wide = makePng(200_000, 1, x => (x < 150_000 ? [0, 0, 0, 255] : [255, 255, 255, 255]));
+      expect(reds(await resizePixels(wide, 1, 1, "box"))).toEqual([64]);
+    });
+
     test("box is the average of a column too", async () => {
       const column = makePng(1, 3000, (_, y) => (y >= 1300 && y < 1700 ? [0, 0, 0, 255] : [255, 255, 255, 255]));
       expect(reds(await resizePixels(column, 1, 3, "box"))).toEqual([255, 153, 255]);
@@ -264,10 +269,6 @@ describe("resize filter properties", () => {
 
   // The color of a transparent pixel cannot be seen, so it must not show up in its neighbors.
   describe("transparency", () => {
-    const { backend } = Bun.Image;
-    beforeAll(() => void (Bun.Image.backend = "bun"));
-    afterAll(() => void (Bun.Image.backend = backend));
-
     const mixing = allFilters.filter(it => it !== "nearest");
     type Rgba = [number, number, number, number];
     const pixels = (out: Uint8Array) =>
@@ -320,7 +321,12 @@ describe("resize filter properties", () => {
     test.each(mixing)("%s treats what is opaque as in an opaque image", async filter => {
       // Without extremes, which are clamped between the passes over an opaque image.
       const noise = (x: number, y: number): Rgba => [96 + ((x * 37 + y * 91) & 63), 96 + ((x * y * 11) & 63), 128, 255];
-      const opaque = await resizePixels(makePng(64, 16, noise), 45, 21, filter);
+      // On macOS another backend may resize an opaque image.
+      const { backend } = Bun.Image;
+      Bun.Image.backend = "bun";
+      const opaque = await resizePixels(makePng(64, 16, noise), 45, 21, filter).finally(() => {
+        Bun.Image.backend = backend;
+      });
       const src = makePng(64, 16, (x, y) => (x === 63 && y === 15 ? [0, 0, 0, 0] : noise(x, y)));
       const out = await resizePixels(src, 45, 21, filter);
       for (let i = 0; i < out.length; i++) {

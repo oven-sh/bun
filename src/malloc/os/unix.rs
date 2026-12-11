@@ -310,11 +310,14 @@ unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     !cfg!(miri) && call() == 0
 }
 
-pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
+pub(crate) fn prefer_huge_pages(_start: usize, _size: usize, _prefers: bool) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: this advice does not change what the memory holds.
     unsafe {
-        advise(_start, _size, libc::MADV_HUGEPAGE)
+        match _prefers {
+            true => advise(_start, _size, libc::MADV_HUGEPAGE),
+            false => advise(_start, _size, libc::MADV_NOHUGEPAGE),
+        }
     };
 }
 

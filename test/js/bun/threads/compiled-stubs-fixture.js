@@ -619,6 +619,121 @@ const cases = {
       texts.forEach((text, k) => same(map.get(text)[0] + map.get(k)[0], 2 * k));
     }
   },
+
+  closuresGetPropertiesWhileCalled() {
+    const kinds = [
+      box => (a, b) => box.n,
+      box =>
+        function (a, b) {
+          return box.n;
+        },
+      box => (a, b) => box.n + 0,
+    ];
+    const changes = [
+      f => (f.extra = 1),
+      f => f.prototype,
+      f => Object.create(f),
+      f => Object.defineProperty(f, "other", { value: 1 }),
+      f => (f[0] = 1),
+    ].map(hidden);
+    const uses = [
+      o => o.f(1, 2),
+      o => o.f(),
+      o => o.f(() => o, 2),
+      o => o.f.apply(null, o.list),
+      o => o.view.value,
+      o => o.proxy.value,
+      o => o.f.bind(null)(),
+      o => o.list.map(o.f)[0],
+      o => o.n + o.f.length - 2 + o.f.name.length,
+      o => (typeof o.f === "function" ? Reflect.apply(o.f, null, o.list) : -1),
+    ];
+    for (let round = 0; round < 4; round++) {
+      const objects = lockstep(
+        n => {
+          const f = kinds[n % kinds.length]({ n });
+          const view = Object.defineProperty({}, "value", { get: f });
+          return { arrived: 0, n, f, view, list: [1, 2], proxy: new Proxy({}, { get: f }) };
+        },
+        (o, i) => {
+          meet(o);
+          changes[i % changes.length](o.f);
+          o.f.first = i;
+        },
+        (o, i) => {
+          const use = uses[(i >> 4) % uses.length];
+          meet(o);
+          for (let k = 0; k < (round ? 150 : 0); k++) same(use(o), i);
+          o.f.second = i;
+        },
+      );
+      for (const { f, n } of objects) same(`${f()} ${f.first} ${f.second} ${f.length}`, `${n} ${n} ${n} 2`);
+    }
+  },
+
+  closuresGetPropertiesOnTwoThreads() {
+    const above = () => {};
+    const uses = [
+      f => same(f.prototype.constructor, f),
+      f => same(f.length + f.name, "1"),
+      f => same(Reflect.ownKeys(f).includes("prototype"), true),
+      f => same(new f(1) instanceof f, true),
+      f => same(Object.getOwnPropertyDescriptor(f, "length").value, 1),
+      f => same(Object.create(f).length, 1),
+      f => same(f.bind(null).length, 1),
+      f => same(Object.isFrozen(Object.freeze(f)), true),
+      f => Object.seal(f),
+      f => Reflect.setPrototypeOf(f, above),
+      f => Reflect.set(f, "extra", 1),
+      f => Reflect.defineProperty(f, "other", { value: 1 }),
+      f => Reflect.deleteProperty(f, "extra"),
+      f => class extends f {},
+    ].map(hidden);
+    const make = box =>
+      function (a) {
+        return box.n;
+      };
+    const objects = lockstep(
+      n => ({ arrived: 0, f: make({ n }) }),
+      (o, i) => (meet(o), uses[i % uses.length](o.f)),
+      (o, i) => (meet(o), uses[Math.floor(i / uses.length) % uses.length](o.f)),
+    );
+    objects.forEach(({ f }, n) => same(f.prototype.constructor(), n));
+  },
+
+  inheritedGetterIsReplaced() {
+    const read = o => o.value;
+    for (let round = 0; round < 12 * scale; round++) {
+      const getter = n => ({ get: () => n, configurable: true });
+      const above = hidden(structuredClone(round & 1 ? {} : { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 }));
+      const middle = Object.create(Object.defineProperty(above, "value", getter(1)));
+      const o = hidden(Object.create(middle));
+      const state = { step: 1, seen: 0 };
+      const steps = [
+        () => Object.defineProperty(above, "value", getter(2)),
+        () => Object.defineProperty(above, "value", { value: 3 }),
+        () => Object.defineProperty(above, "value", getter(4)),
+        () => Object.defineProperty(middle, "value", getter(5)),
+        () => Object.defineProperty(o, "value", { value: 6 }),
+      ];
+      const reader = new Thread(() => {
+        try {
+          for (let step = 1; step < 6; Atomics.store(state, "seen", step)) {
+            step = Atomics.load(state, "step");
+            for (let k = 0; k < 300; k++) oneOf(read(o), step, step + 1);
+          }
+        } finally {
+          Atomics.store(state, "seen", 6);
+        }
+      });
+      steps.forEach((change, i) => {
+        while (Atomics.load(state, "seen") <= i);
+        change();
+        Atomics.store(state, "step", i + 2);
+      });
+      reader.join();
+    }
+  },
 };
 
 for (const name of process.argv[2] && process.argv[2] !== "all" ? [process.argv[2]] : Object.keys(cases)) {

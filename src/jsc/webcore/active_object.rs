@@ -82,6 +82,7 @@ impl WeakDomContext {
         &self,
         create: impl FnOnce(Weak<T>, OwnerContext) -> T,
     ) -> Rc<T> {
+        crate::js_threads::runner::will_use_event_loop();
         let object = Rc::new_cyclic(|this: &Weak<T>| {
             let id = self.with_active_objects(|objects| {
                 let id = objects.next_id.replace(objects.next_id.get() + 1);

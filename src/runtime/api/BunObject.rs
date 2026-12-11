@@ -683,6 +683,10 @@ pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::R
             format_args!("argument to sleepSync must not be negative, got {milliseconds}"),
         ));
     };
+    if bun_core::js_threads::enabled() && VirtualMachine::get().is_js_thread() {
+        bun_jsc::js_threads::runner::sleep(VirtualMachine::get(), milliseconds.into())?;
+        return Ok(());
+    }
 
     let _blocking = bun_core::js_threads::Blocking::enter();
     // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.
@@ -973,6 +977,9 @@ pub(crate) fn index_of_line(buffer: &[u8], offset: f64) -> f64 {
 
 pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
     let global_object = cx.global();
+    if global_object.bun_vm().is_js_thread() {
+        bun_alloc::mimalloc::mi_thread_stop_sharing_slabs();
+    }
     // The server is the calling script's.
     let context = global_object.bun_vm().context_of_caller();
     let mut config = crate::server::ServerConfig::from_js(

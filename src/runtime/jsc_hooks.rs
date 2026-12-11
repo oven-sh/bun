@@ -1289,6 +1289,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     timer_min_delay_ms,
     abort_signal_timeout_clock,
     timers_left,
+    epoch_of_program_timers: || try_timer_all().map_or(0, timer::All::epoch_of_program_timers),
     ssl_ctx_cache_get_or_create,
     has_blob_url,
     name_text_of_blob_url,

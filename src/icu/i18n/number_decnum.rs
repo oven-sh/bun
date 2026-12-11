@@ -4,13 +4,11 @@ use crate::common::memory::{defer_oom, try_collect, try_filled, try_to_vec};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
 use crate::common::utypes::*;
 use crate::i18n::double_conversion::digits_to_double;
-use std::cmp::Ordering;
-use std::num::NonZero;
 use std::ops::{Deref, DerefMut};
 
 /// Maximum absolute power of ten of the most significant digit.
 const MAX_MAGNITUDE: i32 = 999_999_999;
-/// The minimum precision of a result. A longer left operand raises it to its own length.
+/// The minimum precision of a parsed number. A longer text raises it to its own length.
 const DEFAULT_DIGITS: usize = 34;
 
 const INLINE_DIGITS: usize = 40;
@@ -50,7 +48,7 @@ impl DerefMut for DigitBytes {
 impl DigitBytes {
     /// Returns at least `count` zeros.
     #[inline]
-    fn zeros(count: usize) -> Result<Self, UErrorCode> {
+    pub(crate) fn zeros(count: usize) -> Result<Self, UErrorCode> {
         if count <= INLINE_DIGITS {
             Ok(Self::Inline([0; _]))
         } else {
@@ -226,147 +224,6 @@ impl DecNum {
         }
     }
 
-    /// Returns `digits` (least significant first) * 10^`exponent`.
-    pub(crate) fn from_digits(
-        digits: &[u8],
-        exponent: i32,
-        is_negative: bool,
-    ) -> Result<Self, UErrorCode> {
-        let count = digits.len();
-        if !(1..=999_999_999).contains(&count)
-            || !is_in_range(i64::from(exponent) + count as i64 - 1)
-        {
-            return Err(U_UNSUPPORTED_ERROR);
-        }
-        Ok(Self {
-            is_negative,
-            exponent,
-            bytes: DigitBytes::copy_of(digits)?,
-            count,
-            ..Self::default()
-        })
-    }
-
-    fn precision(&self) -> usize {
-        self.count.max(DEFAULT_DIGITS)
-    }
-
-    /// Returns the exact product of two finite numbers other than zero. Fails if it exceeds the precision or the range.
-    pub(crate) fn multiply(&self, rhs: &DecNum) -> Result<Self, UErrorCode> {
-        // The product has this many digits or one fewer.
-        let max_digits = self.count + rhs.count;
-        if max_digits - 1 > self.precision() {
-            return Err(U_INTERNAL_PROGRAM_ERROR);
-        }
-        let mut bytes = DigitBytes::zeros(max_digits)?;
-        for (shift, &factor) in rhs.digits().iter().enumerate() {
-            let mut carry = 0;
-            for (sum, &digit) in bytes
-                .iter_mut()
-                .skip(shift)
-                .zip(self.digits().iter().chain(&[0]))
-            {
-                carry += u32::from(*sum) + u32::from(digit) * u32::from(factor);
-                *sum = (carry % 10) as u8;
-                carry /= 10;
-            }
-        }
-        let count = max_digits - usize::from(bytes.at(max_digits - 1) == 0);
-        let exponent = i64::from(self.exponent) + i64::from(rhs.exponent);
-        if count > self.precision() || !is_in_range(exponent + count as i64 - 1) {
-            return Err(U_INTERNAL_PROGRAM_ERROR);
-        }
-        Ok(Self {
-            is_infinite: false,
-            is_negative: self.is_negative != rhs.is_negative,
-            exponent: exponent as i32,
-            bytes,
-            count,
-        })
-    }
-
-    /// Returns the quotient of two finite numbers, rounded half to even. `rhs` has at most 17 digits.
-    pub(crate) fn divide(&self, rhs: &DecNum) -> Result<Self, UErrorCode> {
-        debug_assert!(rhs.count <= 17);
-        let divisor = rhs
-            .digits()
-            .iter()
-            .rev()
-            .fold(0, |divisor, &digit| divisor * 10 + u64::from(digit));
-        let divisor = NonZero::new(divisor).ok_or(U_INTERNAL_PROGRAM_ERROR)?;
-        // Perf: a division of 32 bits is faster.
-        let narrow = NonZero::<u16>::try_from(divisor).map(NonZero::<u32>::from);
-
-        // Long division to one digit more than the precision, most significant digit first.
-        let precision = self.precision();
-        let (mut bytes, mut count) = (DigitBytes::zeros(precision + 1)?, 0);
-        let mut exponent = i64::from(self.exponent) - i64::from(rhs.exponent) + self.count as i64;
-        let (mut dividend, mut remainder) = (self.digits().iter().rev(), 0);
-        while count <= precision {
-            let next = dividend.next();
-            if next.is_none() && remainder == 0 {
-                break;
-            }
-            remainder = remainder * 10 + next.map_or(0, |&digit| u64::from(digit));
-            if remainder >= divisor.get() || count != 0 {
-                let digit = match narrow {
-                    Ok(narrow) => u64::from(remainder as u32 / narrow),
-                    Err(_) => remainder / divisor,
-                };
-                remainder -= digit * divisor.get();
-                bytes.set(count, digit as u8);
-                count += 1;
-            }
-            exponent -= 1;
-        }
-
-        // A subnormal quotient keeps fewer digits, or none. It is an error unless it is also inexact.
-        let magnitude = exponent + count as i64 - 1;
-        let result_exponent =
-            exponent.max(magnitude.max(-i64::from(MAX_MAGNITUDE)) - precision as i64 + 1);
-        let kept = usize::try_from(magnitude - result_exponent + 1);
-        let (head, dropped) = (
-            bytes.slice(..kept.unwrap_or(0)),
-            bytes.slice(kept.unwrap_or(0)..count),
-        );
-        let is_zero = |digits: &[u8]| remainder == 0 && digits.iter().all(|&digit| digit == 0);
-        if magnitude < -i64::from(MAX_MAGNITUDE) && is_zero(dropped) {
-            return Err(U_INTERNAL_PROGRAM_ERROR);
-        }
-        let rounds_up = dropped
-            .split_first()
-            .is_some_and(|(first, rest)| match first.cmp(&5) {
-                Ordering::Less => false,
-                Ordering::Equal => !is_zero(rest) || head.last().is_some_and(|last| last % 2 == 1),
-                Ordering::Greater => true,
-            });
-        count = head.len();
-        let digits = bytes.slice_mut(..count);
-        digits.reverse();
-        if rounds_up && kept.is_ok() {
-            let nines = digits.iter().take_while(|&&digit| digit == 9).count();
-            digits.iter_mut().take(nines).for_each(|nine| *nine = 0);
-            if let Some(digit) = digits.get_mut(nines) {
-                *digit += 1;
-            } else {
-                bytes.set(count, 1);
-                count += 1;
-            }
-        }
-
-        let is_negative = self.is_negative != rhs.is_negative;
-        if result_exponent + count as i64 - 1 > i64::from(MAX_MAGNITUDE) {
-            return Ok(Self::infinity(is_negative));
-        }
-        Ok(Self {
-            is_infinite: false,
-            is_negative,
-            exponent: result_exponent as i32,
-            bytes,
-            count,
-        })
-    }
-
     pub(crate) fn is_negative(&self) -> bool {
         self.is_negative
     }
@@ -382,8 +239,4 @@ impl DecNum {
     pub(crate) fn exponent(&self) -> i32 {
         self.exponent
     }
-}
-
-fn is_in_range(magnitude: i64) -> bool {
-    magnitude.abs() <= i64::from(MAX_MAGNITUDE)
 }

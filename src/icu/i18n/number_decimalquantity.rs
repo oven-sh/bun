@@ -2,7 +2,7 @@
 
 use crate::common::memory::TryClone;
 use crate::common::slice_ext::{SliceExt, slices_equal, to_index, to_int32, to_length};
-use crate::common::utypes::UErrorCode;
+use crate::common::utypes::{U_INTERNAL_PROGRAM_ERROR, UErrorCode};
 use crate::i18n::double_conversion::{POWERS_OF_TEN, digits_to_double, shortest_digits};
 use crate::i18n::number_decnum::{DecNum, DigitBytes};
 use crate::i18n::plurrule::{IFixedDecimal, PluralOperand};
@@ -145,22 +145,81 @@ impl DecimalQuantity {
         magnitude: i32,
         rounding_mode: RoundingMode,
     ) -> Result<(), UErrorCode> {
+        /// 2^56 has 17 digits, so it divides 10^56.
+        const MAX_ZEROS: i32 = 56;
+        if increment == 0 {
+            return Err(U_INTERNAL_PROGRAM_ERROR);
+        }
+        // The fast conversion of a double is off by more than the double.
+        self.round_to_infinity();
         if self.is_zeroish() {
             return Ok(());
         }
-        let mut increment_dq = DecimalQuantity::from_integer(increment);
-        increment_dq.adjust_magnitude(magnitude);
-        let increment_dn = increment_dq.to_dec_num()?;
-        self.set_to_dec_num(&self.to_dec_num()?.divide(&increment_dn)?)?;
-        self.round_to_magnitude(0, rounding_mode);
-        self.multiply_by(&increment_dn)
-    }
+        let zeros = self.scale.saturating_sub(magnitude);
+        if zeros > MAX_ZEROS {
+            let odd = increment >> increment.trailing_zeros();
+            return if 5_u64.pow(24).is_multiple_of(odd) {
+                Ok(())
+            } else {
+                Err(U_INTERNAL_PROGRAM_ERROR)
+            };
+        }
+        // All digits down to 10^`magnitude` and those below.
+        let mut buffer = [0; _];
+        let digits = self.digits(&mut buffer);
+        let (below, kept) = digits.split_soft(to_length(zeros.saturating_neg()).min(digits.len()));
+        let leading = zeros.saturating_neg().saturating_sub(self.precision);
+        let zeros = to_length(zeros);
 
-    fn multiply_by(&mut self, multiplicand: &DecNum) -> Result<(), UErrorCode> {
-        if self.is_zeroish() {
+        // The parity of the quotient is in the remainder for twice the increment.
+        let append = |remainder: u64, &digit: &u8| {
+            let next = u128::from(remainder) * 10 + u128::from(digit);
+            (next % u128::from(2 * increment)) as u64
+        };
+        let remainder = kept.iter().rev().fold(0, append);
+        let remainder = (0..zeros).fold(remainder, |remainder, _| append(remainder, &0));
+        let (is_even, remainder) = (remainder < increment, remainder % increment);
+        if remainder == 0 && below.is_empty() {
             return Ok(());
         }
-        self.set_to_dec_num(&self.to_dec_num()?.multiply(multiplicand)?)
+        // The least significant digit is never 0.
+        let fraction_to_half = match below {
+            [] => Ordering::Less,
+            _ if leading > 0 => Ordering::Less,
+            [.., first] => (*first, below.len() > 1).cmp(&(5, false)),
+        };
+        let has_fraction = !below.is_empty();
+        let to_midpoint = match (2 * remainder).cmp(&increment) {
+            Ordering::Equal if has_fraction => Ordering::Greater,
+            Ordering::Less if 2 * remainder + 1 == increment => fraction_to_half,
+            ordering => ordering,
+        };
+        let is_down = rounding_mode.rounds_toward_zero(is_even, self.is_negative(), to_midpoint);
+
+        let mut carry = if is_down {
+            -(remainder as i64)
+        } else {
+            (increment - remainder) as i64
+        };
+        let count = zeros + kept.len();
+        // The sum can have one digit more than the longer of the two.
+        let mut bytes = DigitBytes::zeros(count.max(17) + 1)?;
+        bytes.copy_at(zeros, kept);
+        let mut precision = 0;
+        for (position, digit) in bytes.iter_mut().enumerate() {
+            carry += i64::from(*digit);
+            *digit = carry.rem_euclid(10) as u8;
+            carry = carry.div_euclid(10);
+            if *digit != 0 {
+                precision = position + 1;
+            }
+        }
+        self.set_bcd_to_zero();
+        self.bcd = Bcd::Bytes(bytes);
+        self.scale = magnitude;
+        self.precision = to_int32(precision);
+        self.compact();
+        Ok(())
     }
 
     pub(crate) fn negate(&mut self) {
@@ -393,10 +452,6 @@ impl DecimalQuantity {
         } else {
             magnitude
         }
-    }
-
-    fn to_dec_num(&self) -> Result<DecNum, UErrorCode> {
-        DecNum::from_digits(self.digits(&mut [0; _]), self.scale, self.is_negative())
     }
 
     /// Rounds to a multiple of 5 * 10^`magnitude`.

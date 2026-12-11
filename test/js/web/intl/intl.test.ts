@@ -17,7 +17,8 @@ import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "
 // diffs there are expected and not a regression. The structural sweep below
 // runs everywhere.
 const SNAPSHOT_ICU_VERSION = "79.1";
-const snapshotIf = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION ? test : test.skip;
+const hasSnapshotICU = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION;
+const snapshotIf = hasSnapshotICU ? test : test.skip;
 
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-Hant", "ar", "th", "es-419", "pt-PT"] as const;
 
@@ -78,6 +79,78 @@ describe("Intl.NumberFormat", () => {
         out[unit][loc] = new Intl.NumberFormat(loc, { style: "unit", unit, unitDisplay: "long" }).format(5);
     }
     expect(out).toMatchSnapshot();
+  });
+});
+
+// The system's ICU is inexact here.
+describe.skipIf(!hasSnapshotICU)("Intl.NumberFormat roundingIncrement", () => {
+  const format = (value: unknown, roundingIncrement: number, digits = 0, roundingMode = "halfExpand") =>
+    new Intl.NumberFormat("en", {
+      roundingIncrement,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+      roundingMode,
+      useGrouping: false,
+    } as Intl.NumberFormatOptions).format(value as any);
+
+  test.each([
+    [2n ** 128n, 2, "340282366920938463463374607431768211456"],
+    [2n ** 128n, 25, "340282366920938463463374607431768211450"],
+    [-(2n ** 128n), 500, "-340282366920938463463374607431768211500"],
+    [10n ** 300n, 250, "1" + Buffer.alloc(300, "0").toString()],
+    [`${10n ** 40n + 13n}.5`, 25, `${10n ** 40n + 25n}`],
+    [`${10n ** 40n + 12n}.5`, 25, `${10n ** 40n + 25n}`],
+    [`${10n ** 40n + 12n}.4999`, 25, `${10n ** 40n}`],
+  ])("%p to a multiple of %d", (value, increment, expected) => {
+    expect(format(value, increment)).toBe(expected);
+  });
+
+  test("more digits than 34 in the fraction", () => {
+    expect(format("1.2345678901234567890123456789012345678901", 2, 40)).toBe(
+      "1.2345678901234567890123456789012345678902",
+    );
+  });
+
+  test("a double that is no exact sum of few powers of ten", () => {
+    expect(format(7719367765821517000, 50)).toBe("7719367765821517000");
+    expect(format(1.7976931348623157e308, 25).replace(/0+$/, "")).toBe("17976931348623157");
+  });
+
+  test.each([
+    ["ceil", 20n, -10n],
+    ["floor", 10n, -20n],
+    ["expand", 20n, -20n],
+    ["trunc", 10n, -10n],
+    ["halfCeil", 20n, -10n],
+    ["halfFloor", 10n, -20n],
+    ["halfExpand", 20n, -20n],
+    ["halfTrunc", 10n, -10n],
+    ["halfEven", 20n, -20n],
+  ])("%s at a midpoint", (mode, positive, negative) => {
+    const base = 10n ** 40n;
+    expect([format(base + 15n, 10, 0, mode), format(-base - 15n, 10, 0, mode)]).toEqual([
+      String(base + positive),
+      String(-base + negative),
+    ]);
+  });
+
+  test("results of other lengths", () => {
+    expect(format(`${10n ** 40n - 1n}`, 2)).toBe(`${10n ** 40n}`);
+    expect(["0.4", "0.5", "-0.4", "9.9", "99.5", "999999.5", "0"].map(it => format(it, 2))).toEqual([
+      "0",
+      "0",
+      "-0",
+      "10",
+      "100",
+      "1000000",
+      "0",
+    ]);
+    expect(["12.49", "12.5", "0.001", "100"].map(it => format(it, 2500, 2))).toEqual([
+      "0.00",
+      "25.00",
+      "0.00",
+      "100.00",
+    ]);
   });
 });
 

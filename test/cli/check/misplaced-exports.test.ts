@@ -208,6 +208,8 @@ export {};
       "main.ts(8,1): TS2304: Cannot find name 'missing'.",
     ],
   ],
+  // TypeScript 7.0.2 also reports TS6196 for `C`, at (2,9). 7.1 checks the expression of a misplaced `export default`,
+  // which reads `C`.
   [
     "names that nothing resolves",
     { noUnusedLocals: true },
@@ -219,7 +221,6 @@ export {};
 export {};
 `,
     [
-      "main.ts(2,9): TS6196: 'C' is declared but never used.",
       "main.ts(3,3): TS1233: An export declaration can only be used at the top level of a namespace or module.",
       "main.ts(4,3): TS1258: A default export must be at the top level of a file or module declaration.",
     ],

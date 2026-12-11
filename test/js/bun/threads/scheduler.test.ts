@@ -43,6 +43,7 @@ const cases = [
   "process.threadCpuUsage() counts what the main thread has used",
   "os.setPriority() changes that of the main thread",
   "the timeout of node:vm ends only its own Thread's script",
+  "a listener uses the WebAssembly memory of its Thread, which has ended",
   "each Thread hears of an abort and of its own garbage",
   "a wait below native code for a Thread of the same stack",
   "waits below native code for Threads whose frames have been copied",

@@ -20,8 +20,6 @@
 
 namespace Bun::Bindgen {
 
-extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
-
 uint64_t becomeOwner(JSC::VM& vm)
 {
     JSC::ThreadScheduler::keepCurrentThreadOnVM(vm);

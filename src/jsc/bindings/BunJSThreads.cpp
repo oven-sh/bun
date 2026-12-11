@@ -311,6 +311,8 @@ class ThreadHost final : public ThreadScheduler::Client {
         return WebCore::clientData(vm)->defaultGlobalObject;
     }
 
+    uint64_t inheritedThreadID(VM&) final { return Bun__JSThreads__ownerOfSeat(); }
+
     JSObject* functionOfRequestedThread(VM& vm) final
     {
         return JSNativeStdFunction::create(vm, realmToResumeIn(vm), 0, emptyString(), [](JSGlobalObject* realm, CallFrame*) {

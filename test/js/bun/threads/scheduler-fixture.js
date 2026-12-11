@@ -507,6 +507,20 @@ const cases = {
     await together(spin, ...["for (;;);", "Atomics.wait(state, 'never', 0)", "new Thread(spin).join()"].map(timesOut));
   },
 
+  async "a listener uses the WebAssembly memory of its Thread, which has ended"() {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers();
+    const memory = new Thread(() => {
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      controller.signal.addEventListener("abort", () => resolve(Promise.try(() => memory.grow(1))));
+      return memory;
+    }).join();
+    assert.throws(() => new Thread(() => memory.grow(1)).join(), ConcurrentAccessError);
+    using keepsAlive = setInterval(() => {}, 1000);
+    controller.abort();
+    assert.strictEqual(await promise, 1);
+  },
+
   async "each Thread hears of an abort and of its own garbage"() {
     const controller = new AbortController();
     const isListening = barrier(7);
@@ -683,7 +697,7 @@ const cases = {
     const asker = new Thread(() => {
       for (let round = 1; round <= 2; round++) {
         // Until the sleeper has tidied up, for which it is woken anyway.
-        for (const end = Date.now() + 200; Date.now() < end; );
+        for (const end = Date.now() + 200; Date.now() < end;);
         Atomics.store(state, "asked", round);
         Atomics.notify(state, "asked");
         while (Atomics.load(state, "answered") < round);
@@ -696,7 +710,7 @@ const cases = {
   "native threads keep their affinity"() {
     const affinityOf = task => fs.readFileSync(`/proc/self/task/${task}/status`, "utf8").match(/Cpus_allowed:.*/)[0];
     const spin = () => {
-      for (const end = performance.now() + 0.02; performance.now() < end; );
+      for (const end = performance.now() + 0.02; performance.now() < end;);
     };
     for (let round = 0; round < 300; round++) joinAll(many(32, spin));
     const meet = barrier(8);

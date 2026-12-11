@@ -430,6 +430,13 @@ To build a CommonJS module, set `format` to `"cjs"`. When you choose `"cjs"`, th
   </Tab>
 </Tabs>
 
+If you set `target` to `"node"`, the bundle ends with a line that lists its exports. The line never runs. Node.js reads it, so `import { add } from "./out/index.js"` works.
+
+```js title="out/index.js" icon="/icons/javascript.svg"
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = { add: null, version: null });
+```
+
 #### format: "iife" - IIFE
 
 To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an immediately invoked function expression and does not support exposing its exports under a global name.
@@ -1355,13 +1362,25 @@ Writes the types of a library beside its JavaScript, without running `tsc`. Bun 
 | `index.d.ts`   | The types of what the source file exports          | One for each source file | Editors, `tsc`, `bun check`    |
 | `index.aot.ts` | `index.js` with the types of your sources put back | One for each entry point | [`bun compile`](/compiler/aot) |
 
-Each `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`. Files in `node_modules` get no `.d.ts` file.
+Bun writes the `.d.ts` file of an entry point beside its bundle. Every other `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`.
+
+Bun copies the hand-written `.d.ts` files that your types import. It adds these files when your types need them:
+
+| File                          | Holds                                                                                              |
+| ----------------------------- | -------------------------------------------------------------------------------------------------- |
+| `data.json.d.cts`             | The type of `data.json`                                                                            |
+| `_.svg.d.ts`                  | The types in your `declare module "*.svg"`                                                         |
+| `env.globals.d.ts`            | The global types in `env.d.ts`                                                                     |
+| `_node_modules/`              | The types of bundled packages                                                                      |
+| `_.._/`                       | The types of files outside `root`                                                                  |
+| `index-2.d.ts`, `index.d.cts` | The types of the entry point, if they don't match the bundle. `index.d.ts` re-exports what matches |
 
 Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun build --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 
 - **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "asset"`.
+- **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
-- **A JavaScript entry point gets a `.d.ts` file only.** Bun infers it from the code and its JSDoc comments.
+- **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.
 
 ```txt

@@ -16,6 +16,27 @@ fn should_consume_binary_operator(operator: T, current_precedence: u8) -> bool {
         || precedence == current_precedence && operator == T::AsteriskAsterisk
 }
 
+/// `unaryOperator` of `parseBinaryExpressionRest`, for a `lastOperand` of `kind` that isn't in parentheses: the operator
+/// of a unary expression, which can't be the left operand of `**`. An update expression can. The only assertion that
+/// `parseUnaryExpressionOrHigher` returns without parentheses is `<T>a`.
+fn unary_operator_before_power(kind: ExprKind) -> Option<T> {
+    match kind {
+        ExprKind::Unary { op, .. } => match op {
+            UnOp::Plus => Some(T::Plus),
+            UnOp::Minus => Some(T::Minus),
+            UnOp::BitNot => Some(T::Tilde),
+            UnOp::Not => Some(T::Exclamation),
+            UnOp::Typeof => Some(T::TypeOf),
+            UnOp::Void => Some(T::Void),
+            UnOp::Delete => Some(T::Delete),
+            UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => None,
+        },
+        ExprKind::Await(_) => Some(T::Await),
+        ExprKind::As { .. } | ExprKind::AsConst(_) => Some(T::LessThan),
+        _ => None,
+    }
+}
+
 #[inline]
 fn binary_operator(token: T) -> BinOp {
     match token {
@@ -737,20 +758,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.is_too_deep() {
             return left;
         }
-        // The precedence of the operator of `left`, or `OperatorPrecedenceHighest` if it has none. Of the binary
-        // expressions, `parseUnaryExpressionOrHigher` only returns `a ** b`.
+        // What an `as` or a `satisfies` reads from `lastOperand`, which is `left` until the loop makes a binary
+        // expression: the precedence of its operator, or `OperatorPrecedenceHighest` if it has none, and its operator
+        // and range if it's a unary expression. Of the binary expressions, `parseUnaryExpressionOrHigher` only returns
+        // `a ** b`.
         let mut last_precedence = u8::MAX;
+        let mut last_unary = None;
         if matches!(self.token(), T::As | T::Satisfies)
-            && matches!(
-                self.f.exprs.get(left.idx()),
-                Some(Expr {
-                    kind: ExprKind::Binary { op: BinOp::Pow, .. },
-                    ..
-                })
-            )
             && !self.is_parenthesized(left)
+            && let Some(&Expr { kind, pos, end }) = self.f.exprs.get(left.idx())
         {
-            last_precedence = T::AsteriskAsterisk.binary_precedence();
+            match kind {
+                ExprKind::Binary { op: BinOp::Pow, .. } => {
+                    last_precedence = T::AsteriskAsterisk.binary_precedence();
+                }
+                _ => last_unary = unary_operator_before_power(kind).map(|it| (it, (pos, end))),
+            }
         }
         loop {
             // "We either have a binary operator here, or we're finished."
@@ -790,20 +813,32 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                             }
                         };
                     left = self.finish_expr(kind, start);
-                    // "Stop if the next operator would bind before the last operator when the
-                    // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
-                    // reports the operator. `bun run` reads `(a + b) * c`, as TypeScript 6 does.
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
                     }
-                    // Before TypeScript 7.1, only a higher precedence counted.
                     let options = self.options;
-                    let binds_before =
-                        match options.dialect.typescript_5 || options.is_before_typescript_7_1 {
-                            true => self.token().binary_precedence() > last_precedence,
-                            false => should_consume_binary_operator(self.token(), last_precedence),
-                        };
-                    if binds_before && !self.is_flow() && !options.compiles {
+                    // `bun run` doesn't look at what's left when the assertion is erased: it reads `(a + b) * c`, as
+                    // TypeScript 6 does, and `(-a) ** b`.
+                    let checks_erasure = !self.is_flow() && !options.compiles;
+                    // Before TypeScript 7.1, only a higher precedence counted, and `-a as T ** b` was no error.
+                    let is_before_7_1 =
+                        options.dialect.typescript_5 || options.is_before_typescript_7_1;
+                    // "Unary expressions cannot be exposed on the left of '**', but update expressions can."
+                    if self.token() == T::AsteriskAsterisk
+                        && let Some((operator, at)) = last_unary
+                        && checks_erasure
+                        && !is_before_7_1
+                    {
+                        self.report_invalid_exponentiation_left_operand(operator, at);
+                    }
+                    // "Stop if the next operator would bind before the last operator when the
+                    // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
+                    // reports the operator.
+                    let binds_before = match is_before_7_1 {
+                        true => self.token().binary_precedence() > last_precedence,
+                        false => should_consume_binary_operator(self.token(), last_precedence),
+                    };
+                    if binds_before && checks_erasure {
                         return left;
                     }
                 }
@@ -838,7 +873,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         right,
                     };
                     left = self.finish_expr(kind, start);
-                    last_precedence = new_precedence;
+                    (last_precedence, last_unary) = (new_precedence, None);
                 }
                 _ => {
                     self.next();
@@ -849,7 +884,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         right,
                     };
                     left = self.finish_expr(kind, start);
-                    last_precedence = new_precedence;
+                    (last_precedence, last_unary) = (new_precedence, None);
                 }
             }
         }
@@ -951,19 +986,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 let precedence = T::AsteriskAsterisk.binary_precedence();
                 return self.binary_expression_rest(precedence, expression, start);
             }
-            self.unary_expression_before_power(operator, start);
+            self.report_invalid_exponentiation_left_operand(operator, (start, self.prev_end()));
         }
         expression
     }
 
-    /// The end of `parseUnaryExpressionOrHigher`, at a `**` after an expression that starts with `operator`.
+    /// `reportInvalidExponentiationLeftOperand`, for the expression at `at`, which starts with `operator`. A `<` is
+    /// that of `<T>a`.
     #[cold]
     #[inline(never)]
-    fn unary_expression_before_power(&mut self, operator: T, start: u32) {
+    fn report_invalid_exponentiation_left_operand(&mut self, operator: T, at: (u32, u32)) {
         if !self.recovers() {
             return self.reject(Rejection::Reported);
         }
-        let at = (start, self.prev_end());
         let text: &[u8] = match operator {
             T::LessThan => return self.error(17007, at, &[]),
             T::Plus => b"+",

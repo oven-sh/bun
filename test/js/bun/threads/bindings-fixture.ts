@@ -54,6 +54,14 @@ function refusedElsewhere(...uses: (() => unknown)[]) {
   }).join();
 }
 
+async function collectUntil(isDone: () => boolean) {
+  for (let collections = 0; !isDone(); collections++) {
+    assert.ok(collections < 1000, String(isDone));
+    Bun.gc(true);
+    await new Promise(setImmediate);
+  }
+}
+
 /** An object and an array whose storage `change` keeps replacing. Every property holds its own name. */
 function shifting() {
   const object: Record<string, string> = {};
@@ -363,19 +371,13 @@ const cases: Record<string, () => unknown> = {
     await new Promise(setImmediate);
     assert.equal(counter(), 0);
     objects.fill(0);
-    while (counter() < objects.length) {
-      Bun.gc(true);
-      await new Promise(setImmediate);
-    }
+    await collectUntil(() => counter() >= objects.length);
 
     // The last reference to the contents goes on another thread.
     const externals: ArrayBuffer[] = Array.from({ length: 4 * objects.length }, () => make_external());
     new Thread(() => externals.forEach(it => it.transfer(0))).join();
     externals.length = 0;
-    while (counter() < 4 * objects.length) {
-      Bun.gc(true);
-      await new Promise(setImmediate);
-    }
+    await collectUntil(() => counter() >= 4 * objects.length);
   },
 
   async "a bundler plugin's promise is settled by another thread"() {

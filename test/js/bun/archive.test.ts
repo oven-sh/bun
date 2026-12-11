@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "path";
+import { paxHeader, paxRecord } from "./archive-golden/observe";
 
 // Minimal ustar tarball builder (pathnames must be <100 bytes). `name` accepts
 // a Buffer so tests can put raw, non-UTF-8 byte sequences into the name field.
@@ -2359,6 +2360,22 @@ describe("Bun.Archive", () => {
 
       expect(file!.lastModified).toBeGreaterThanOrEqual(beforeTime);
       expect(file!.lastModified).toBeLessThanOrEqual(afterTime);
+    });
+
+    test.each([
+      ["-0.1", -1000],
+      ["-1.5", -2000],
+      ["-1.0", -1000],
+      ["1.5", 1000],
+      ["-9223372036854775808", Number(-(1n << 63n)) * 1000],
+    ])("lastModified preserves the whole-second value of a PAX mtime of %s", async (mtime, milliseconds) => {
+      const bytes = Buffer.concat([
+        paxHeader(paxRecord("mtime", mtime)),
+        ustarEntry("a", Buffer.from("x")),
+        Buffer.alloc(1024),
+      ]);
+      const files = await new Bun.Archive(bytes).files();
+      expect(files.get("a")?.lastModified).toBe(milliseconds);
     });
 
     test("lastModified is computed without overflow for any mtime the header can encode", async () => {

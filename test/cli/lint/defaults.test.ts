@@ -2413,6 +2413,16 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       ],
     },
     {
+      rule: "unicorn/prefer-at",
+      kept: "export const f = (a: (() => void)[]) => a[a.length - 1]!();\n",
+      dangerous: "export const f = (a: (() => void)[]) => a.at(-1)!();\n",
+      fixed: [
+        "export const f = (a: (new () => object)[]) => new a[a.length - 1]!();\n",
+        "export const f = (a: (new () => object)[]) => new (a.at(-1))!();\n",
+      ],
+      extension: "ts",
+    },
+    {
       rule: "unicorn/prefer-negative-index",
       kept: "export const f = (a, b) => a[0].slice(b[0].length - 1);\n",
       dangerous: "export const f = (a, b) => a[0].slice(- 1);\n",
@@ -2422,9 +2432,9 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       rule: "unicorn/no-useless-spread",
       // `slice` and `concat` can be a string's, a getter or hole would remain, and `Object.create` sets the prototype.
       // And `new Array("1")` has one element.
-      kept: 'export const f = s => [...s.slice(1)];\nexport const d = s => [...new Array(s)];\nexport const g = s => [...s.concat("x")];\nexport const a = { ...{ get x() { return 1; } } };\nexport const b = p => ({ ...Object.create(p) });\nexport const c = [...[1, , 2]];\n',
+      kept: 'export const f = s => [...s.slice(1)];\nexport const d = s => [...new Array(s)];\nexport const h = s => [...(s ? new Array(2) : [])];\nexport const g = s => [...s.concat("x")];\nexport const a = { ...{ get x() { return 1; } } };\nexport const b = p => ({ ...Object.create(p) });\nexport const c = [...[1, , 2]];\n',
       dangerous:
-        'export const f = s => s.slice(1);\nexport const d = s => new Array(s).fill();\nexport const g = s => s.concat("x");\nexport const a = ({ get x() { return 1; } });\nexport const b = p => (Object.create(p));\nexport const c = [1, , 2];\n',
+        'export const f = s => s.slice(1);\nexport const d = s => new Array(s).fill();\nexport const h = s => (s ? new Array(2) : []);\nexport const g = s => s.concat("x");\nexport const a = ({ get x() { return 1; } });\nexport const b = p => (Object.create(p));\nexport const c = [1, , 2];\n',
       fixed: [
         "export const f = s => [...Object.keys(s)];\nexport const a = { ...{ x: 1 } };\nexport const b = [...new Array(2)];\n",
         "export const f = s => Object.keys(s);\nexport const a = ({ x: 1 });\nexport const b = new Array(2).fill();\n",

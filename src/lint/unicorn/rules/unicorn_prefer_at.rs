@@ -97,8 +97,7 @@ fn report<'a>(
     let report = cx.report(at, PREFER_AT).data("method", method);
     if !get_inner_expression(object).is_ident("arguments") {
         // The fix drops a `?.`, and the `this` of a call.
-        let is_called = matches!(at.parent(), Node::Expr(parent) if parent.tag() != ExprTag::New && parent.callee() == Some(at));
-        let is_safe = || is_same && !uses_optional_chain(at, object) && !is_called;
+        let is_safe = || is_same && !uses_optional_chain(at, object) && !is_called(at);
         report.fix_where_safe(is_safe, |fixer| {
             let text = [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat();
             // `new a.at(-1)()` calls `new a.at(-1)`.
@@ -125,6 +124,23 @@ fn uses_optional_chain<'a>(at: Expr<'a>, object: Expr<'a>) -> bool {
     }
 }
 
+/// `e()`, `e!()`
+fn is_called(e: Expr) -> bool {
+    let mut current = e;
+    while let Node::Expr(parent) = current.parent() {
+        match is_type_wrapper(parent) {
+            true => current = parent,
+            false => return parent.tag() != ExprTag::New && parent.callee() == Some(current),
+        }
+    }
+    false
+}
+
+/// `a!`, `a as B`
+fn is_type_wrapper(e: Expr) -> bool {
+    e.skip_type_wrappers() != e
+}
+
 /// `new e()`, `new e.b()`
 fn is_in_callee_of_new(e: Expr) -> bool {
     let mut current = e;
@@ -134,6 +150,7 @@ fn is_in_callee_of_new(e: Expr) -> bool {
         match parent.kind() {
             ExprKind::New(new) => return new.callee() == current,
             ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if obj == current => current = parent,
+            _ if is_type_wrapper(parent) => current = parent,
             _ => return false,
         }
     }

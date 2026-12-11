@@ -348,7 +348,8 @@ fn is_certainly_new(target: Expr) -> bool {
             ExprKind::New(new) => match new.args().first() {
                 // With any other argument, `new Array(a)` can have one element, which `fill()` replaces.
                 Some(only) if new.args().len() == 1 && get_inner_expression(new.callee()).is_ident("Array") => {
-                    only.tag() == ExprTag::Number
+                    // `[...(a ? new Array(2) : [])]` gets no `fill()`.
+                    only.tag() == ExprTag::Number && e == target
                 }
                 Some(_) => !get_inner_expression(new.callee()).is_ident("Object"),
                 None => true,

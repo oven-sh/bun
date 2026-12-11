@@ -2,8 +2,8 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, FnOwner, Parent, SymbolId};
 use bun_sema::check::aot::{FunctionRef, ObjectMemberKind};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PropKey, PropKind, StmtId,
-    StmtKind,
+    self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PatKind, PropKey, PropKind,
+    StmtId, StmtKind,
 };
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashSet;
@@ -151,12 +151,24 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(object) = self.named_symbol(object) else {
             return false;
         };
+        let is_function = |it: hir::Prop| {
+            matches!(it.key, PropKey::Name(_))
+                && matches!(it.kind, PropKind::Init | PropKind::Method)
+                && matches!(hir[it.value].kind, ExprKind::Fn(_))
+        };
+        let runs_no_code = hir
+            .ids(call.args)
+            .skip(1)
+            .all(|table: ExprId| match hir[table].kind {
+                ExprKind::Object(entries) => entries.iter().all(|it| is_function(hir[it])),
+                _ => false,
+            });
         match self
             .find_shape_of_helper_called(call.callee)
             .map(Shape::helper)
         {
-            Some(Helper::MarkAsModule) => true,
-            Some(Helper::Export) => object != target,
+            Some(Helper::MarkAsModule) => runs_no_code,
+            Some(Helper::Export) => runs_no_code && object != target,
             _ => false,
         }
     }
@@ -166,8 +178,10 @@ impl FileLowering<'_, '_, '_, '_> {
         match hir[statement].kind {
             StmtKind::Directive { .. } | StmtKind::Empty | StmtKind::Fn(_) => true,
             StmtKind::Var(declarations) => {
+                let is_name =
+                    |it: hir::VarDeclId| matches!(hir[hir[it].pat].kind, PatKind::Ident(_));
                 let mut values = declarations.iter().map(|declaration| hir[declaration].init);
-                values.all(|value| {
+                declarations.iter().all(is_name) && values.all(|value| {
                     value.is_none()
                         || matches!(hir[value].kind, ExprKind::Object(properties) if properties.is_empty())
                         || matches!(hir[value].kind, ExprKind::Fn(_))
@@ -344,6 +358,42 @@ impl FileLowering<'_, '_, '_, '_> {
         is_plain.then_some(function)
     }
 
+    fn runs_first_in(&self, call: ExprId, statement: StmtId) -> bool {
+        let hir = self.hir;
+        let mut value = match hir[statement].kind {
+            StmtKind::Expr(value) => value,
+            StmtKind::Var(declarations) => hir[declarations.at(0)].init,
+            _ => return false,
+        };
+        while value.is_some() && value != call {
+            value = match hir[value].kind {
+                ExprKind::Assign {
+                    op: None,
+                    target,
+                    value,
+                } => match hir[target].kind {
+                    ExprKind::Ident(_) => value,
+                    // A global may be a getter.
+                    ExprKind::Dot { obj, .. }
+                        if matches!(hir[obj].kind, ExprKind::Ident(_))
+                            && (self.bound.static_binding(obj))
+                                .is_some_and(|it| it != Binding::Free) =>
+                    {
+                        value
+                    }
+                    _ => return false,
+                },
+                ExprKind::Binary {
+                    op: BinOp::Comma,
+                    left,
+                    ..
+                } => left,
+                _ => hir.type_assertion_operand(value).unwrap_or(ExprId::NONE),
+            };
+        }
+        value == call
+    }
+
     fn runs_helpers_alone(&self, target: SymbolId, declared: StmtId, copied_by: StmtId) -> bool {
         let hir = self.hir;
         let mut between = hir
@@ -401,7 +451,8 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         }
         let declared = bound.var_stmt[declaration.idx()];
-        let runs_helpers_alone = self.runs_helpers_alone(target, declared, copied_by);
+        let runs_helpers_alone = self.runs_first_in(call, copied_by)
+            && self.runs_helpers_alone(target, declared, copied_by);
         let mut literals: Vec<(u32, ExprId)> = Vec::new();
         for mention in (0..hir.exprs.len() as u32).map(ExprId) {
             if !bound.is_evaluated_ident(mention)

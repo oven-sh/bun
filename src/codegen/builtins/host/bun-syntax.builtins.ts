@@ -113,6 +113,7 @@ export default b.declarations(
   b.intrinsic("call", "Member", inlinableCall),
   b.intrinsic("getOwnPropertyNames", "Member", { intrinsic: "PrivateName" }),
   b.intrinsic("getOwnPropertySymbols", "Member", { intrinsic: "PrivateName" }),
+  b.intrinsic("substr", "Member", { intrinsic: "PrivateName" }),
 
   privateGlobalFunctions.flatMap(name => b.intrinsic(name, "Call", privateGlobal)),
   privateGlobalValues.flatMap(name => b.intrinsic(name, "Value", privateGlobal)),

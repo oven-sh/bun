@@ -23,14 +23,14 @@ use crate::node::fs::{
 fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
-    dispatch: impl FnOnce(&A) -> Maybe<R>,
+    dispatch: impl FnOnce(&mut A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
-    let args = <A as FsArgument>::from_js(global, &mut slice)?;
+    let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
-    match dispatch(&args) {
+    match dispatch(&mut args) {
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
     }
@@ -245,7 +245,16 @@ impl Binding {
     /// `callAsync(.readdir)` — `args.recursive` selects
     /// `AsyncReaddirRecursiveTask` instead of the generic `AsyncFSTask`.
     pub(crate) fn readdir(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Promise)
+        self.run_readdir(cx, args, AsyncArm::Promise, args::DirSymlinks::Enter)
+    }
+
+    /// `readdir` for `Dir.read`: a recursive walk lists a symlink to a directory and does not enter it.
+    pub(crate) fn readdir_no_follow(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        self.run_readdir(cx, args, AsyncArm::Promise, args::DirSymlinks::List)
     }
 
     pub(crate) fn readdir_cb(
@@ -253,7 +262,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Callback)
+        self.run_readdir(cx, args, AsyncArm::Callback, args::DirSymlinks::Enter)
     }
 
     fn run_readdir(
@@ -261,16 +270,18 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
         arm: AsyncArm,
+        dir_symlinks: args::DirSymlinks,
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
         let (callback, arguments) = split_callback(global, args, arm)?;
-        let rd_args = match parse_async_args::<args::Readdir<'static>>(global, arguments)? {
+        let mut rd_args = match parse_async_args::<args::Readdir<'static>>(global, arguments)? {
             ParsedAsyncArgs::Args(args) => args,
             ParsedAsyncArgs::Rejected(error) => {
                 return reject_before_schedule(global, callback, error);
             }
         };
+        rd_args.dir_symlinks = dir_symlinks;
         let vm: &VirtualMachine = global.bun_vm();
         // /$bunfs/ is in-memory; readdir_inner handles it (recursive included).
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
@@ -415,6 +426,20 @@ impl Binding {
     }
     // pub const statfs = callAsync(.statfs);
     // pub const statfsSync = callSync(.statfs);
+
+    /// `readdirSync` for `Dir.readSync`: a recursive walk lists a symlink to a directory and does not enter it.
+    pub(crate) fn readdir_no_follow_sync(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        run_sync_with::<ret::Readdir, args::Readdir<'static>>(cx, args, |args| {
+            args.dir_symlinks = args::DirSymlinks::List;
+            self.node_fs.with_mut(|nfs| {
+                NodeFS::dispatch::<_, _, { NodeFSFunctionEnum::Readdir }>(nfs, args, Flavor::Sync)
+            })
+        })
+    }
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {

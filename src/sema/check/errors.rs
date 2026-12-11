@@ -298,6 +298,19 @@ impl PartialEq for Container {
     }
 }
 
+/// See `Checker::module_member_of_alias_declaration`.
+#[derive(Copy, Clone)]
+pub(super) struct ModuleMember {
+    module: Sym,
+    name: Atom,
+    /// Where the name starts in the file of the declaration: `node.PropertyNameOrName()`.
+    start: u32,
+    /// The importing file, and the syntax its specifier is emitted as (`getEmitSyntaxForModuleSpecifierExpression`).
+    usage: (FileId, ResolutionMode),
+    /// The importing file and `GetModeForUsageLocation` of its specifier, for `error_no_module_member_symbol`.
+    node: (FileId, Option<ResolutionMode>),
+}
+
 /// See `Checker::forget_nodes_of_leaf`.
 #[derive(Default)]
 pub(super) struct CheckedLeaves {
@@ -1006,38 +1019,21 @@ impl Checker<'_, '_> {
     /// The errors `getTargetOfAliasDeclaration` reports for `decl`, the declaration in `file` of the alias `sym`, if
     /// its module resolves: `getTargetOfModuleDefault`, `getExternalModuleMember`.
     pub(super) fn check_target_of_alias_declaration(&mut self, file: FileId, sym: Sym, decl: Decl) {
-        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let files = self.files();
         if files.declaration_of_alias_symbol(sym) != Some((file, decl)) {
             return;
         }
-        let member = match decl {
-            Decl::ImportDefault(i) => {
-                let mode = files.mode_of_import(file, hir[i].mode);
-                Some((hir[i].spec, mode, known::default))
-            }
-            _ => files.external_module_member_of(file, decl),
-        };
-        let Some((_, mode, name)) = member.filter(|it| it.2.is_some()) else {
+        let Some(member) = self.module_member_of_alias_declaration(file, decl) else {
             return;
         };
-        let Some(module) = files.module_of_alias_declaration(file, decl) else {
-            return;
-        };
-        // `node.PropertyNameOrName()`, and the specifier's `getEmitSyntaxForModuleSpecifierExpression`.
-        let (start, usage) = match decl {
-            Decl::ImportSpec(s) => (hir[s].imported_pos, files.emit_syntax_of_import(file)),
-            Decl::ExportSpec(s) => (hir[s].local_pos, files.emit_syntax_of_import(file)),
-            Decl::Require(pat) => match bound.pat_parent[pat.idx()] {
-                PatParent::Prop(_, p) => (hir[p].key_pos, ResolutionMode::Require),
-                PatParent::Elem(..) => (hir[pat].pos, ResolutionMode::Require),
-                _ => return,
-            },
-            _ => (0, files.emit_syntax_of_import(file)),
-        };
-        let usage = (file, usage);
+        let ModuleMember {
+            module,
+            name,
+            start,
+            usage,
+            ..
+        } = member;
         let target = files.module_value(module);
-        // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
-        let node = (file, (!matches!(decl, Decl::Require(_))).then_some(mode));
         // This applies in a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
         if name == known::default {
             if self.module_has_default(usage, module) {
@@ -1045,7 +1041,7 @@ impl Checker<'_, '_> {
             }
             match decl {
                 Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
-                _ => self.error_no_module_member_symbol(module, target, node, name, start),
+                _ => self.error_no_module_member_symbol(module, target, member.node, name, start),
             }
         } else if !matches!(decl, Decl::Require(_))
             && files.is_only_importable_as_default(usage, module)
@@ -1056,8 +1052,81 @@ impl Checker<'_, '_> {
         } else if files.alias_links(sym).immediate_target.is_none()
             && self.symbol_from_variable(sym).is_none()
         {
-            self.error_no_module_member_symbol(module, target, node, name, start);
+            self.error_no_module_member_symbol(module, target, member.node, name, start);
         }
+    }
+
+    /// What `getTargetOfModuleDefault` or `getExternalModuleMember` looks up for `decl`, an alias declaration of
+    /// `file`, if its module resolves.
+    fn module_member_of_alias_declaration(&self, file: FileId, decl: Decl) -> Option<ModuleMember> {
+        let (hir, bound, files) = (self.hir(file), self.bound(file), self.files());
+        let member = match decl {
+            Decl::ImportDefault(i) => {
+                let mode = files.mode_of_import(file, hir[i].mode);
+                Some((hir[i].spec, mode, known::default))
+            }
+            _ => files.external_module_member_of(file, decl),
+        };
+        let (_, mode, name) = member.filter(|it| it.2.is_some())?;
+        let module = files.module_of_alias_declaration(file, decl)?;
+        // `node.PropertyNameOrName()`, and the specifier's `getEmitSyntaxForModuleSpecifierExpression`.
+        let (start, usage) = match decl {
+            Decl::ImportSpec(s) => (hir[s].imported_pos, files.emit_syntax_of_import(file)),
+            Decl::ExportSpec(s) => (hir[s].local_pos, files.emit_syntax_of_import(file)),
+            Decl::Require(pat) => match bound.pat_parent[pat.idx()] {
+                PatParent::Prop(_, p) => (hir[p].key_pos, ResolutionMode::Require),
+                PatParent::Elem(..) => (hir[pat].pos, ResolutionMode::Require),
+                _ => return None,
+            },
+            _ => (0, files.emit_syntax_of_import(file)),
+        };
+        Some(ModuleMember {
+            module,
+            name,
+            start,
+            usage: (file, usage),
+            // `TryGetModuleSpecifierFromDeclaration(node)`: nil for a binding element.
+            node: (file, (!matches!(decl, Decl::Require(_))).then_some(mode)),
+        })
+    }
+
+    /// What `getExternalModuleMember` looks up for `alias`, which the tables have no target for, if it calls
+    /// `errorNoModuleMemberSymbol` and `resolve_exports_for_missing_member` hasn't run for `alias` yet. With the file
+    /// of the declaration.
+    pub(super) fn missing_module_member_of(&self, alias: Sym) -> Option<(FileId, ModuleMember)> {
+        let files = self.files();
+        let (file, decl) = files.declaration_of_alias_symbol(alias)?;
+        // A leaf's HIR is freed after its task.
+        if files.options.no_check
+            || matches!(decl, Decl::ImportDefault(_))
+            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.aliases_without_module_member.contains(&alias)
+        {
+            return None;
+        }
+        let member = self.module_member_of_alias_declaration(file, decl)?;
+        let is_binding_element = matches!(decl, Decl::Require(_));
+        // `getTargetOfModuleDefault` looks up a `default` that isn't in a binding pattern, and a module that has only
+        // a default gets 1544.
+        let is_looked_up = is_binding_element
+            || member.name != known::default
+                && !files.is_only_importable_as_default(member.usage, member.module);
+        is_looked_up.then_some((file, member))
+    }
+
+    /// `errorNoModuleMemberSymbol` for `alias`, where `getExternalModuleMember` finds nothing for `member`: the
+    /// aliases that it resolves, which is when `resolveAlias(alias)` runs first. `check_target_of_alias_declaration`
+    /// reports the error.
+    pub(super) fn resolve_exports_for_missing_member(
+        &mut self,
+        alias: Sym,
+        file: FileId,
+        member: ModuleMember,
+    ) {
+        self.aliases_without_module_member.insert(alias);
+        let target = self.files().module_value(member.module);
+        let (module, name, start) = (member.module, member.name, member.start);
+        let _ = self.missing_module_member_error(file, module, target, name, start);
     }
 
     /// `reportNonDefaultExport`

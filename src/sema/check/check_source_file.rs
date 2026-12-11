@@ -1670,6 +1670,15 @@ impl<'s> Checker<'_, 's> {
                 {
                     self.error(file, s, 1294, &[]);
                 }
+                // `checkExternalModuleExports(container)`
+                let container = match bound.parent_of_stmt(s) {
+                    Parent::File => Some(bound.file_symbol),
+                    Parent::Module(m) if is_well_placed => Some(bound.module_symbol[m.idx()]),
+                    _ => None,
+                };
+                if let Some(container) = container.filter(|container| container.is_some()) {
+                    self.resolve_exports_of_checked_module(self.files().sym(file, container));
+                }
             }
             // `checkImportBinding` for the default name, `* as ns` and each name in braces:
             // `checkAliasSymbol` begins with `resolveAlias`. A later statement that uses the alias

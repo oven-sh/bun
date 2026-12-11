@@ -1393,6 +1393,9 @@ impl<'s> Program<'s> {
             last_flow_node: (FileId(u32::MAX), crate::bind::FlowId::NONE, false),
             synthetic_default_import_types: Default::default(),
             union_representatives: Default::default(),
+            modules_with_resolved_exports: Default::default(),
+            aliases_with_exports_to_resolve: Default::default(),
+            aliases_without_module_member: Default::default(),
             types_of_properties_under_keys: Default::default(),
             keys_that_name_no_private_member: Default::default(),
             tracked_names: Default::default(),
@@ -2701,6 +2704,13 @@ pub struct Checker<'p, 's> {
     /// By a union: the index of the constituent whose property list names the properties of the union, or `u32::MAX`
     /// if the lists of all constituents do. See `constituents_naming_properties`.
     union_representatives: FxHashMap<TypeId, u32>,
+    /// `moduleSymbolLinks.resolvedExports != nil`, for the modules for which `getExportsOfModuleWorker` asks for types.
+    /// See `resolve_exports_of_module`.
+    modules_with_resolved_exports: crate::util::FxHashSet<Sym>,
+    /// By a file: its aliases for which `module_with_exports_to_resolve` is some module, and that module. Sorted.
+    aliases_with_exports_to_resolve: FxHashMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>>,
+    /// The aliases that `resolve_exports_for_missing_member` has run for.
+    aliases_without_module_member: crate::util::FxHashSet<Sym>,
     /// By a holder and a union of keys that each name a property of it: the declared types of those properties, each
     /// once. An element access that reads under the union narrows each of them by its own flow.
     types_of_properties_under_keys: FxHashMap<(TypeId, TypeId), std::sync::Arc<[TypeId]>>,

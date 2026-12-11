@@ -649,6 +649,16 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `checkExternalModuleExports(module)` where `checkExportAssignment` calls it: what it resolves on the way.
+    /// `check_external_module_exports` reports its errors.
+    pub(super) fn resolve_exports_of_checked_module(&mut self, module: Sym) {
+        if let Some(export_equals_symbol) = self.files().export(module, known::export_equals) {
+            let _ = self.has_exported_members_of_kind(module, SymFlags::VALUE)
+                || self.has_shadowed_namespace(export_equals_symbol);
+        }
+        self.resolve_exports_of_module(module);
+    }
+
     /// `hasExportedMembersOfKind`
     fn has_exported_members_of_kind(&mut self, module_symbol: Sym, kind: SymFlags) -> bool {
         let mut exports = self.files().each_export(module_symbol);

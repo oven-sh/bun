@@ -2525,7 +2525,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             ExprKind::Object(props) => {
                 self.push_cached_contextual_type(file, e);
+                let checked = self.members_checked_in_literal.len();
                 let ty = self.type_of_object_literal(file, e, props);
+                self.members_checked_in_literal.truncate(checked);
                 self.pop_contextual_type();
                 ty
             }
@@ -4151,6 +4153,13 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(raw) = self.provisional_unassigned_type(query) {
             return TypeId(raw as u32);
         }
+        let literal = self.check_of_literal_around(file, p);
+        if let Some(literal) = literal
+            && let Some(&(.., known)) = (self.members_checked_in_literal.iter())
+                .rfind(|it| it.0 == (file, p) && it.1 == literal)
+        {
+            return known;
+        }
         if !self.enter(query) {
             return TypeId::UNRESOLVED;
         }
@@ -4163,10 +4172,15 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(_) => {
                 self.rechecked_members.insert((file, p), ty);
             }
-            Err(open) if self.has_left_unassigned_type() => {
-                self.cache_provisionally(query, u64::from(ty.0), open);
+            Err(open) => {
+                if self.has_left_unassigned_type() {
+                    self.cache_provisionally(query, u64::from(ty.0), open);
+                }
+                if let Some(literal) = literal {
+                    self.members_checked_in_literal
+                        .push(((file, p), literal, ty));
+                }
             }
-            Err(_) => {}
         }
         let prop = &self.hir(file)[p];
         if matches!(prop.kind, PropKind::Init | PropKind::Method) {
@@ -4174,6 +4188,20 @@ impl<'p, 's> Checker<'p, 's> {
             self.add_intra_expression_inference_site(file, literal, prop.value, ty);
         }
         ty
+    }
+
+    /// If the check of the object literal that `p` is a member of is the innermost query, returns the serial number of its
+    /// frame. `checkObjectLiteral` checks a member once, and the type of the literal and its index signatures get the type
+    /// of that check, whatever a later check of the member would find.
+    fn check_of_literal_around(&self, file: FileId, p: PropId) -> Option<u64> {
+        let owner = self.bound(file).prop_owner[p.idx()];
+        let is_in_check = owner.is_some()
+            && matches!(self.hir(file)[owner].kind, ExprKind::Object(_))
+            && self.stack.last() == Some(&Query::Expr(file, owner));
+        self.frames
+            .last()
+            .filter(|_| is_in_check)
+            .map(|frame| frame.serial)
     }
 
     /// `addIntraExpressionInferenceSite`, guarded by the conditions its three callers test first.

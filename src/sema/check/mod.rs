@@ -1167,6 +1167,7 @@ impl<'s> Program<'s> {
             type_only_node: None,
             rechecked_exprs: Default::default(),
             rechecked_members: Default::default(),
+            members_checked_in_literal: Vec::new(),
             spare_rechecked: Vec::new(),
             inference_contexts: InferenceContexts::default(),
             instantiation_depth: 0,
@@ -2578,6 +2579,9 @@ pub struct Checker<'p, 's> {
     /// expression, and by member of an object literal or JSX attribute.
     rechecked_exprs: FxHashMap<(FileId, ExprId), TypeId>,
     rechecked_members: FxHashMap<(FileId, PropId), TypeId>,
+    /// The members that a recheck of an object literal in progress has checked with a result that isn't valid for every
+    /// caller, with the serial number of the frame of that check and the type. See `check_of_literal_around`.
+    members_checked_in_literal: Vec<((FileId, PropId), u64, TypeId)>,
     /// The types that `type_of_mapped_prop` found in `Program::mapped_prop_types`, keyed by what
     /// decides which entry it reads: the mapped type in the property's source, the property's mapper
     /// and its name. It isn't a `Recent` because the properties of a union of a hundred `Omit<..>`

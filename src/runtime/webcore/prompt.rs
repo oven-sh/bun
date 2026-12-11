@@ -45,13 +45,7 @@ pub(crate) fn alert(message: Option<&[u8]>) {
     Output::flush();
 
     // 7. Optionally, pause while waiting for the user to acknowledge the message.
-    let mut reader = Output::stdin_reader();
-    loop {
-        let Ok(byte) = reader.take_byte() else { break };
-        if byte == b'\n' {
-            break;
-        }
-    }
+    Output::stdin_reader().skip_line();
 
     // 8. Invoke WebDriver BiDi user prompt closed with this and true.
     // *  Again, not necessary in a server context.
@@ -92,60 +86,13 @@ pub(crate) fn confirm(message: Option<&[u8]>) -> bool {
     Output::flush();
 
     // 6. Pause until the user responds either positively or negatively.
-    let mut reader = Output::stdin_reader();
-
-    let Ok(first_byte) = reader.take_byte() else {
-        return false;
-    };
-
     // 7. Invoke WebDriver BiDi user prompt closed with this, and true if
     //    the user responded positively or false otherwise.
     // *  Not relevant in a server context.
 
-    match first_byte {
-        b'\n' => return false,
-        b'\r' => {
-            let Ok(next_byte) = reader.take_byte() else {
-                // They may have said yes, but the stdin is invalid.
-                return false;
-            };
-            if next_byte == b'\n' {
-                return false;
-            }
-        }
-        b'y' | b'Y' => {
-            let Ok(next_byte) = reader.take_byte() else {
-                // They may have said yes, but the stdin is invalid.
-
-                return false;
-            };
-
-            if next_byte == b'\n' {
-                // 8. If the user responded positively, return true;
-                //    otherwise, the user responded negatively: return false.
-                return true;
-            } else if next_byte == b'\r' {
-                // Check Windows style
-                let Ok(second_byte) = reader.take_byte() else {
-                    return false;
-                };
-                if second_byte == b'\n' {
-                    return true;
-                }
-            }
-        }
-        _ => {}
-    }
-
-    while let Ok(b) = reader.take_byte() {
-        if b == b'\n' || b == b'\r' {
-            break;
-        }
-    }
-
     // 8. If the user responded positively, return true; otherwise, the user
     //    responded negatively: return false.
-    false
+    Output::stdin_reader().read_yes()
 }
 
 /// Error set for the read-until-delimiter helpers below.

@@ -1125,6 +1125,23 @@ describe.todoIf(isWindows).concurrent("Bun REPL (Terminal)", () => {
     });
   });
 
+  // The REPL keeps the terminal in raw mode while it evaluates. Enter is a lone CR there.
+  test.each([
+    [`confirm("Sure?")`, "n", "false", "Sure? [y/N] "],
+    [`confirm("Sure?")`, "y", "true", "Sure? [y/N] "],
+    [`confirm("Sure?")`, "", "false", "Sure? [y/N] "],
+    [`alert("Hello")`, "", "undefined", "Hello [Enter] "],
+  ])("%s with %j and Enter is %s", async (expression, keys, result, question) => {
+    await withTerminalRepl(async ({ send, waitFor }) => {
+      send(expression + "\r");
+      await waitFor(question);
+      send(keys + "\r");
+      await waitFor(result);
+      send("40 + 2\r");
+      await waitFor("42");
+    });
+  });
+
   test("require works in terminal", async () => {
     await withTerminalRepl(async ({ send, waitFor }) => {
       send("typeof require\n");

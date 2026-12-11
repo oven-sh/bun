@@ -2215,8 +2215,9 @@ impl BufferedStdin {
     }
 }
 
-/// Unbuffered stdin byte reader.
-/// Each `take_byte` is a 1-byte blocking read on the process stdin.
+/// Unbuffered stdin reader.
+/// Each byte is a 1-byte blocking read on the process stdin, so a read never
+/// takes bytes past the ones it returns or skips.
 pub struct StdinReader {
     fd: Fd,
 }
@@ -2231,10 +2232,49 @@ impl StdinReader {
             _ => Ok(one[0]),
         }
     }
+
+    /// A line ends at its LF. Where Enter is a lone CR, as on a terminal in
+    /// raw mode, the line ends at the CR.
+    fn ends_line(&self, byte: u8) -> bool {
+        byte == b'\n' || (byte == b'\r' && crate::tty::enter_is_cr(self.fd))
+    }
+
+    /// Consume one line, through its end. Stops early on EOF or an I/O error.
+    pub fn skip_line(&mut self) {
+        while let Ok(byte) = self.take_byte() {
+            if self.ends_line(byte) {
+                break;
+            }
+        }
+    }
+
+    /// Consume one line, through its end, and return whether it is `y` or `Y`.
+    /// A CR directly before the LF is part of the line end. A line that EOF or
+    /// an I/O error cuts short is not a yes.
+    pub fn read_yes(&mut self) -> bool {
+        let mut line = [0u8; 2];
+        let mut len: usize = 0;
+        loop {
+            let Ok(byte) = self.take_byte() else {
+                return false;
+            };
+            if self.ends_line(byte) {
+                break;
+            }
+            if let Some(slot) = line.get_mut(len) {
+                *slot = byte;
+            }
+            len = len.saturating_add(1);
+        }
+        matches!(
+            (len, line),
+            (1, [b'y' | b'Y', _]) | (2, [b'y' | b'Y', b'\r'])
+        )
+    }
 }
 
-/// Fresh, unbuffered stdin
-/// reader. Used by `alert()`/`confirm()` which read a handful of bytes.
+/// Fresh, unbuffered stdin reader. Used by `alert()`, `confirm()` and the
+/// y/N questions of the CLI, which must leave the rest of stdin unread.
 #[inline]
 pub fn stdin_reader() -> StdinReader {
     StdinReader { fd: Fd::stdin() }

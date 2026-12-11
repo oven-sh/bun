@@ -1410,7 +1410,7 @@ test.concurrent("bun bake runs the data functions of a page of the default frame
   expect(bundle).not.toContain("server-only-secret");
 });
 
-test.concurrent("useId() gives the same id in the HTML of a page and in the browser", async () => {
+test.concurrent.skipIf(!nodeExe())("useId() gives the same id in the HTML of a page and in the browser", async () => {
   const Id = (name: string) => `
     import { useEffect, useId } from "react";
     export default function ${name}({ children }) {
@@ -1495,6 +1495,10 @@ test.concurrent("an edit to the data function of a page loads the page again", a
   const connected = Promise.withResolvers<void>();
   const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
   socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
   socket.onopen = () => {
     socket.send("sh");
     socket.send("n/");
@@ -1508,13 +1512,13 @@ test.concurrent("an edit to the data function of a page loads the page again", a
     received.resolve();
     received = Promise.withResolvers();
   };
-  await connected.promise;
+  await Promise.race([connected.promise, closed]);
 
   const edit = async (contents: string, expected: string) => {
     updates.length = 0;
     const first = received.promise;
     await save(join(String(dir), "app/pages/index.tsx"), contents);
-    await first;
+    await Promise.race([first, closed]);
     expect(updates[0]).toBe(expected);
   };
   await edit(source("second", "h1"), "route 0");

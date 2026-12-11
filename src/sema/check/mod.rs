@@ -5622,7 +5622,13 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => from,
         };
-        if from < self.stack.len() {
+        // Only base types leave frames above `i` as they are. One that TypeScript wouldn't have requested there (`eager`)
+        // has no result: TypeScript requests it later, and finds the base types resolved or in a cycle.
+        let barrier = (self.eager.iter().copied())
+            .find(|&at| at > i && at < from && !self.loop_values.contains(&at));
+        if let Some(barrier) = barrier {
+            self.mark_tainted_from(barrier);
+        } else if from < self.stack.len() {
             let lowest_taint = self.lowest_taint;
             self.mark_tainted_from(from);
             // A comparison that requested those members began below them, so its result stays.

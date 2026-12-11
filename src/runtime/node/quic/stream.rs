@@ -460,6 +460,17 @@ impl QuicStream {
         }
     }
 
+    /// Resets both directions of a stream that script never gets.
+    pub(super) fn refuse(&self) {
+        // Node's internal error code for raw QUIC.
+        const CODE: u64 = 1;
+        if let Some(s) = self.ls() {
+            s.reset(CODE);
+            s.stop_sending(CODE);
+            s.close();
+        }
+    }
+
     pub(super) fn is_announce_suppressed(&self) -> bool {
         self.announce_suppressed.get()
     }
@@ -704,11 +715,16 @@ impl QuicStream {
                 break;
             }
         }
-        let (empty, end) = {
-            let out = self.outbound.get();
-            (out.data.is_empty(), out.end)
-        };
-        if empty {
+        if self.outbound.get().data.is_empty() {
+            let mut end = self.outbound.get().end;
+            // A body in memory ends the stream before script can set `onwanttrailers`, so ask again here.
+            if end == PendingEnd::Fin
+                && self.with_state(|s| s.wants_trailers != 0)
+                && !self.trailers_requested.get()
+            {
+                end = PendingEnd::Trailers;
+                self.outbound.with_mut(|o| o.end = end);
+            }
             if end == PendingEnd::Fin {
                 self.send_fin(s);
             } else if end == PendingEnd::Trailers && !self.trailers_requested.replace(true) {

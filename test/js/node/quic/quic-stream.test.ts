@@ -1109,7 +1109,7 @@ describe("a resumed client before its handshake is done", () => {
         events: expected,
       });
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 });
@@ -1333,7 +1333,7 @@ describe("stream flow control", () => {
 
       expect(summary(await readAll(receiver))).toEqual(summary(body));
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 
@@ -2656,7 +2656,7 @@ describe.concurrent("a queued body", () => {
     );
 
     const got = await received.promise;
-    client.close();
+    client.destroy(undefined, { code: 0n });
     expect(got.equals(Buffer.concat(chunks))).toBe(true);
   });
 });
@@ -2936,7 +2936,7 @@ describe("QuicStream.opened", () => {
       expect(stream.opened).toBe(stream.opened);
       await expect(stream.opened).resolves.toBeUndefined();
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 
@@ -2961,7 +2961,7 @@ describe("QuicStream.opened", () => {
 
       expect(await opened).toEqual({ pending: false, id: 4n });
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 
@@ -3036,7 +3036,7 @@ describe("QuicStream.onstopsending", () => {
       expect(stream.writer.desiredSize).toBeNull();
       await expect(stream.writer.write(Uint8Array.of(2))).rejects.toBe(error);
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 
@@ -3065,7 +3065,7 @@ describe("QuicStream.onstopsending", () => {
       expect(error).toMatchObject({ code: "ERR_QUIC_APPLICATION_ERROR", errorCode: 11n });
       expect(after).toBeNull();
     } finally {
-      client.close();
+      client.destroy(undefined, { code: 0n });
     }
   });
 
@@ -3099,4 +3099,219 @@ describe("QuicStream.onstopsending", () => {
     }
     await client.closed;
   });
+});
+
+describe("a session's streams", () => {
+  const request = { ":method": "POST", ":path": "/", ":scheme": "https", ":authority": "localhost" };
+  const readAll = async (stream: any) => Buffer.concat((await Array.fromAsync<Uint8Array[]>(stream)).flat()).toString();
+
+  async function pair(onstream: (stream: any) => unknown, serverOptions?: object, clientOptions?: object) {
+    const server = await listen(
+      (session: any) => {
+        session.closed.catch(() => {});
+        session.onstream = (stream: any) => {
+          stream.closed.catch(() => {});
+          return onstream(stream);
+        };
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, ...serverOptions },
+    );
+    const client = await connect(server.address!, {
+      endpoint: new QuicEndpoint(),
+      verifyPeer: "manual",
+      ...clientOptions,
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    await client.opened;
+    return {
+      client,
+      async [Symbol.asyncDispose]() {
+        await client.destroy();
+        await server.destroy();
+      },
+    };
+  }
+  const raw = { alpn: "raw" };
+
+  test("finish before session.close() closes the connection", async () => {
+    const requested = Promise.withResolvers<any>();
+    await using session = await pair(
+      async stream => {
+        await readAll(stream);
+        requested.resolve(stream);
+      },
+      raw,
+      raw,
+    );
+    const { client } = session;
+    const stream: any = await client.createBidirectionalStream({ body: "request" });
+    stream.closed.catch(() => {});
+
+    const closed = client.close();
+    const serverStream = await requested.promise;
+    // The request and its ACK have crossed: only the open stream keeps the connection now.
+    serverStream.writer.writeSync("res");
+    const chunks: string[] = [];
+    for await (const batch of stream) {
+      chunks.push(Buffer.concat(batch).toString());
+      if (chunks.join("") === "res") {
+        serverStream.writer.writeSync("ponse");
+        serverStream.writer.endSync();
+      }
+    }
+    expect(chunks.join("")).toBe("response");
+    await closed;
+    expect(client.destroyed).toBe(true);
+  });
+
+  test("opened by the peer after session.close() are reset", async () => {
+    const arrived = Promise.withResolvers<any>();
+    await using session = await pair(stream => arrived.resolve(stream), raw, raw);
+    const { client } = session;
+    const first: any = await client.createBidirectionalStream({ body: "first" });
+    first.closed.catch(() => {});
+    const serverStream = await arrived.promise;
+    const closed = serverStream.session.close();
+    const second = await client.createBidirectionalStream({ body: "second" });
+    expect(
+      await second.closed.then(
+        () => "finished",
+        (err: any) => err.code,
+      ),
+    ).toBe("ERR_QUIC_APPLICATION_ERROR");
+    serverStream.setBody("response");
+    expect(await readAll(first)).toBe("response");
+    await closed;
+  });
+
+  test("destroying the last stream ends a session.close() that waits for it", async () => {
+    const arrived = Promise.withResolvers<void>();
+    await using session = await pair(() => arrived.resolve(), raw, raw);
+    const { client } = session;
+    const stream = await client.createBidirectionalStream({ body: "request" });
+    stream.closed.catch(() => {});
+    await arrived.promise;
+    let isClosed = false;
+    const closed = client.close().then(() => (isClosed = true));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(isClosed).toBe(false);
+    stream.destroy();
+    await closed;
+  });
+
+  test.each([
+    ["headers that can't be sent", { headers: { ...request, "bad name": "x" }, body: "x" }, "ERR_INVALID_HTTP_TOKEN"],
+    ["an invalid highWaterMark", { highWaterMark: -1 }, "ERR_OUT_OF_RANGE"],
+    ["an invalid callback", { onheaders: 1 }, "ERR_INVALID_ARG_TYPE"],
+  ])("createBidirectionalStream() with %s leaves no stream behind", async (_, options, code) => {
+    await using session = await pair(() => {});
+    const { client } = session;
+    expect(await client.createBidirectionalStream(options as any).then(String, err => err.code)).toBe(code);
+    await client.close();
+    expect(client.destroyed).toBe(true);
+  });
+
+  test("a stream opened with a body takes no second one", async () => {
+    const received = Promise.withResolvers<string>();
+    await using session = await pair(stream => readAll(stream).then(received.resolve), raw, raw);
+    const stream: any = await session.client.createUnidirectionalStream({ body: "first" });
+    expect(() => stream.setBody("second")).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
+    expect(() => stream.writer).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
+    expect(await received.promise).toBe("first");
+  });
+
+  test.each<[string, (stream: any) => void]>([
+    ["a string", stream => stream.setBody("body")],
+    ["a Uint8Array", stream => stream.setBody(Buffer.from("body"))],
+    ["an iterable", stream => stream.setBody(["body"])],
+  ])("onwanttrailers is called after a response body that is %s", async (_, respond) => {
+    await using session = await pair(() => {}, {
+      onheaders(this: any) {
+        this.sendHeaders({ ":status": "200" });
+        respond(this);
+      },
+      onwanttrailers(this: any) {
+        this.sendTrailers({ "x-trailer": "1" });
+      },
+    });
+    const trailers = Promise.withResolvers<object>();
+    const stream = await session.client.createBidirectionalStream({
+      headers: request,
+      onheaders() {},
+      ontrailers: (fields: object) => trailers.resolve({ ...fields }),
+    });
+    stream.closed.then(
+      () => trailers.resolve({}),
+      () => trailers.resolve({}),
+    );
+    expect(await readAll(stream)).toBe("body");
+    expect(await trailers.promise).toEqual({ "x-trailer": "1" });
+  });
+
+  test("onwanttrailers is called after a request body given to createBidirectionalStream()", async () => {
+    const trailers = Promise.withResolvers<object>();
+    await using session = await pair(
+      stream =>
+        stream.closed.then(
+          () => trailers.resolve({}),
+          () => trailers.resolve({}),
+        ),
+      {
+        onheaders(this: any) {
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+        ontrailers: (fields: object) => trailers.resolve({ ...fields }),
+      },
+    );
+    const stream = await session.client.createBidirectionalStream({
+      headers: request,
+      body: "body",
+      onwanttrailers(this: any) {
+        this.sendTrailers({ "x-trailer": "1" });
+      },
+    });
+    stream.closed.catch(() => {});
+    expect(await trailers.promise).toEqual({ "x-trailer": "1" });
+  });
+
+  // Wide enough that a write every `STEP` ms is never late on a loaded machine.
+  const IDLE = 600;
+  const STEP = IDLE / 4;
+
+  test.each([
+    ["server", IDLE],
+    ["client", BigInt(IDLE)],
+  ] as const)(
+    "streamIdleTimeout of a %s doesn't end a stream that its peer keeps writing to",
+    async (side, streamIdleTimeout) => {
+      const timeout = { ...raw, streamIdleTimeout };
+      const opened = Promise.withResolvers<any>();
+      await using session = await pair(
+        opened.resolve,
+        side === "server" ? timeout : raw,
+        side === "client" ? timeout : raw,
+      );
+      const { client } = session;
+      let sender: any = await client.createBidirectionalStream();
+      sender.closed.catch(() => {});
+      sender.writer.writeSync("x");
+      let receiver = await opened.promise;
+      if (side === "client") {
+        const pushed = Promise.withResolvers<any>();
+        client.onstream = pushed.resolve;
+        sender = await receiver.session.createBidirectionalStream();
+        sender.closed.catch(() => {});
+        sender.writer.writeSync("x");
+        receiver = await pushed.promise;
+        receiver.closed.catch(() => {});
+      }
+      const body = readAll(receiver).catch(err => err);
+      for (let i = 0; i < 6; i++) {
+        await Bun.sleep(STEP);
+        sender.writer.writeSync("x");
+      }
+      sender.writer.endSync();
+      expect(await body).toBe("xxxxxxx");
+    },
+  );
 });

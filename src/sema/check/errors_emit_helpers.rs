@@ -713,7 +713,7 @@ impl Checker<'_, '_> {
             // `renamedBindingElementsInTypes`: `checkVariableLikeDeclaration` returns before it gets there.
             if element.is_rest
                 && !(self.is_renamed_binding_element(file, p)
-                    && self.returns_before_type_of_symbol(file, element.value))
+                    && self.is_in_parameter_without_body(file, element.value))
                 && !hir.is_ambient(hir.node(p))
                 && let Some(deferred) = self
                     .emit_helpers_span(file, self.parent_of_node(file, Parent::PatPropDefault(p)))

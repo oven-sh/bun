@@ -503,7 +503,7 @@ impl Checker<'_, '_> {
     }
 
     /// True if `pat` is, or is part of, a parameter of a function without a body.
-    fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
+    pub(super) fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
         use crate::bind::PatParent;
         let (hir, bound) = (self.hir(file), self.bound(file));
         loop {

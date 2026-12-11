@@ -888,6 +888,10 @@ impl<'s> Checker<'_, 's> {
                             }
                         }
                         self.leave_unvisited(file, prop.default);
+                        // `getTypeOfSymbol` comes before the early return, so the check itself
+                        // reports what the type of the name finds, such as its implicit `any` (7031).
+                        self.type_of_pat(file, name);
+                        self.report_on_circular_pat(file, name);
                         continue;
                     }
                     if let PropKey::Computed(key) = prop.key {
@@ -955,7 +959,8 @@ impl<'s> Checker<'_, 's> {
 
     /// True if `checkVariableLikeDeclaration` returns before `getTypeOfSymbol` for the parameter or
     /// the binding element whose name is the identifier `name`. That happens if it's part of a
-    /// parameter of a function without a body, and it's renamed or has an initializer.
+    /// parameter of a function without a body and has an initializer. A renamed element is the
+    /// exception: its type is requested before the early return.
     pub(super) fn returns_before_type_of_symbol(&self, file: FileId, name: PatId) -> bool {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let PatParent::Param(root) = root_declaration(bound, name) else {
@@ -965,7 +970,7 @@ impl<'s> Checker<'_, 's> {
         func.is_some()
             && !has_body(&hir[func])
             && match bound.pat_parent[name.idx()] {
-                PatParent::Prop(_, p) if self.is_renamed_binding_element(file, p) => true,
+                PatParent::Prop(_, p) if self.is_renamed_binding_element(file, p) => false,
                 declaration => declaration.initializer(hir).is_some(),
             }
     }

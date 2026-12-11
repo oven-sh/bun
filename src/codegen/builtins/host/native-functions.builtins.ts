@@ -379,6 +379,14 @@ export default b.declarations(
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionMarkAsOfThisThread"), {
+    args: { object: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { object: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionCallOnThreadOf"), {
     args: { object: b.any, callback: b.any },
     returns: b.undefined,

@@ -125,7 +125,24 @@ func main() {
 			}
 			return total
 		})
-	case "ping", "ping-main":
+	case "stages":
+		measure("ms", func() int {
+			all := channels(2, 1)
+			start(2, func(side int) {
+				for i := 0; i < 1000; i++ {
+					if side == 0 {
+						all[0] <- i
+						fib(25)
+						<-all[1]
+					} else {
+						all[1] <- <-all[0]
+						fib(25)
+					}
+				}
+			}).Wait()
+			return 1
+		})
+	case "ping", "ping-main", "ping-child":
 		measure("ns", func() int {
 			all := channels(2*size(1), 0)
 			start(len(all), func(side int) {
@@ -186,6 +203,16 @@ func main() {
 			})()
 			return 1
 		})
+	case "sleep":
+		count, before, first := size(1e5), rss(), time.Now()
+		var waiting atomic.Int64
+		group := start(count, func(int) { waiting.Add(1); time.Sleep(3 * time.Second) })
+		for waiting.Load() < int64(count) {
+			time.Sleep(time.Millisecond)
+		}
+		started, each := time.Since(first).Milliseconds(), (rss()-before)/float64(count)
+		group.Wait()
+		fmt.Printf("%.2f KB; start %d ms, all %d ms\n", each, started, time.Since(first).Milliseconds())
 	case "park":
 		count, before, last := size(1e6), rss(), time.Now()
 		lap := func() int64 { passed := time.Since(last); last = time.Now(); return passed.Milliseconds() }

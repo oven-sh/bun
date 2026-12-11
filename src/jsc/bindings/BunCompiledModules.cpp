@@ -2008,6 +2008,13 @@ bool isDiagnosingLoadFailure()
     return isDiagnosingFailure;
 }
 
+void setLoadsOfThreadAside(const ScopedLambda<void()>& function)
+{
+    SetForScope transferredRequire(s_transferredRequire, TransferredRequire {});
+    SetForScope isDiagnosing(isDiagnosingFailure, false);
+    function();
+}
+
 // The file is read and parsed as by `require`, but not evaluated.
 static JSValue createLoadError(JSGlobalObject* realm, const String& path)
 {

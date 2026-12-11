@@ -601,7 +601,7 @@ int us_poll_start_rc(struct us_poll_t *p, struct us_loop_t *loop, int events) {
     int ret;
     do {
         ret = epoll_ctl(loop->fd, EPOLL_CTL_ADD, p->state.fd, &event);
-    } while (IS_EINTR(ret));
+    } while (ret == -1 && (loop->fd == -1 ? us_loop_try_open(loop) : errno == EINTR));
     return ret;
 #else
     /* A socket that starts without read interest (LIBUS_SOCKET_OPEN_PAUSED) takes the same
@@ -693,7 +693,39 @@ struct us_internal_async {
 };
 
 #ifdef LIBUS_USE_EPOLL
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop), unsigned int ext_size) {
+    struct us_loop_t *loop = (struct us_loop_t *) us_xcalloc(1, sizeof(struct us_loop_t) + ext_size);
+    loop->fd = -1;
+    us_internal_loop_data_init(loop, pre_cb, post_cb);
+    return loop;
+}
+
+int us_loop_try_open(struct us_loop_t *loop) {
+    if (loop->fd != -1) return 1;
+    struct us_poll_t *p = &loop->data.wakeup_async->p;
+    struct epoll_event event = {EPOLLIN | EPOLLET, {.ptr = p}};
+    int fd = epoll_create1(EPOLL_CLOEXEC);
+    /* It starts out readable, for the wakeups that have been lost so far. */
+    int efd = fd == -1 ? -1 : eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd == -1 || epoll_ctl(fd, EPOLL_CTL_ADD, efd, &event)) {
+        int err = errno;
+        if (fd != -1) close(fd);
+        if (efd != -1) close(efd);
+        errno = err;
+        return 0;
+    }
+    us_poll_init(p, efd, POLL_TYPE_CALLBACK | POLL_TYPE_POLLING_IN);
+    loop->fd = fd;
+    return 1;
+}
+
 struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
+    if (loop->fd == -1) {
+        struct us_internal_async *a = CLEAR_POINTER_TAG(us_xcalloc(1, sizeof(struct us_internal_async)));
+        a->loop = loop;
+        us_poll_init(&a->p, -1, POLL_TYPE_CALLBACK);
+        return a;
+    }
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd == -1) {
         /* EMFILE/ENFILE: us_create_loop unwinds and returns NULL. */

@@ -538,6 +538,7 @@ struct OpenDatabaseOwner {
     JSC::VM* vm;
     // The Bun.ModuleGraph context whose script opened it (0: none): closed when that graph is disposed.
     WebCore::ScriptExecutionContextIdentifier graphContext;
+    uint32_t seat { Bun__JSThreads__currentSeat() };
 };
 static WTF::HashMap<JSDatabaseSync*, OpenDatabaseOwner>& openDatabases()
 {
@@ -550,8 +551,17 @@ static void registerOpenDatabase(JSDatabaseSync* db, JSC::JSGlobalObject* global
     // The destructor is what removes the raw pointer again (via
     // closeInternal), so it must run before the cell's memory is reused.
     static_assert(JSDatabaseSync::needsDestruction == JSC::NeedsDestruction);
-    if (JSC::threadsEnabled()) [[unlikely]]
+    if (auto* state = Bun::threadState(globalObject->vm())) [[unlikely]] {
         Bun__JSThreads__willUseEventLoop();
+        state->isInTransactionOfNodeSQLite = [](JSC::VM& vm) {
+            WTF::Locker locker { openDatabasesLock };
+            for (auto& [each, owner] : openDatabases()) {
+                if (owner.vm == &vm && owner.seat == Bun__JSThreads__currentSeat() && each->connection() && !sqlite3_get_autocommit(each->connection()))
+                    return true;
+            }
+            return false;
+        };
+    }
     WTF::Locker locker { openDatabasesLock };
     openDatabases().set(db, OpenDatabaseOwner { &globalObject->vm(), WebCore::ScriptExecutionContext::ownerOfSQLiteDatabase(globalObject) });
 }
@@ -730,7 +740,7 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
     {
         WTF::Locker locker { openDatabasesLock };
         for (auto& entry : openDatabases()) {
-            if (entry.value.vm == exitingVM)
+            if (entry.value.vm == exitingVM && Bun__JSThreads__isClosingSeat(entry.value.seat))
                 toClose.append(entry.key);
         }
     }

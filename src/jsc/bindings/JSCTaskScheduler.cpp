@@ -6,6 +6,7 @@
 #include <JavaScriptCore/GlobalObjectMethodTable.h>
 #include "JSCTaskScheduler.h"
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "ZigGlobalObject.h"
 #include "GeneratedDomContext.h"
 #include "ModuleGraph.h"
@@ -18,7 +19,7 @@ namespace Bun {
 using namespace JSC;
 
 extern "C" void Bun__eventLoop__refKeepAlive(void* bunVM);
-extern "C" void Bun__queueJSCDeferredWorkTaskConcurrently(const ::BunVmHandleRef*, void* task);
+extern "C" void Bun__queueJSCDeferredWorkTaskConcurrently(const ::BunVmHandleRef*, void* task, const void* addressee);
 
 class JSCDeferredWorkTask {
 public:
@@ -54,7 +55,7 @@ std::optional<JSCTaskScheduler::PendingWork> JSCTaskScheduler::takePendingWork(W
     if (!pending)
         return takeFrom(scheduler.m_pendingTicketsOther);
     holder.unlockEarly();
-    Bun__VmHandle__refKeepAlive(clientData->vmHandle.get(), -1);
+    Bun__VmHandle__refKeepAliveOf(clientData->vmHandle.get(), pending->addressee, -1);
     return pending;
 }
 
@@ -71,6 +72,8 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
         if (context->isForModuleGraph())
             pending.graphContext = context->identifier();
     }
+    if (clientData->threadState) [[unlikely]]
+        pending.addressee = Bun__VmHandle__addressee(clientData->bunVM);
     Locker<Lock> holder { scheduler.m_lock };
     if (scheduler.m_isShuttingDown) [[unlikely]]
         return;
@@ -87,6 +90,7 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
 }
 void JSCTaskScheduler::onScheduleWorkSoon(WebCore::JSVMClientData* clientData, Ref<Ticket>&& ticket, Task&& task)
 {
+    const void* addressee = nullptr;
     auto& scheduler = clientData->deferredWorkTimer;
     {
         Locker<Lock> holder { scheduler.m_lock };
@@ -100,11 +104,13 @@ void JSCTaskScheduler::onScheduleWorkSoon(WebCore::JSVMClientData* clientData, R
             takePendingWork(clientData, ticket.ptr());
             return;
         }
+        if (clientData->threadState) [[unlikely]]
+            addressee = scheduler.m_pendingTicketsKeepingEventLoopAlive.get(ticket.ptr()).addressee ?: scheduler.m_pendingTicketsOther.get(ticket.ptr()).addressee;
     }
     // Outside m_lock (markShuttingDown, on the VM's thread, needs it): a post that
     // still races the shutdown lands on the VM handle, which either queues it for
     // the teardown to release unrun or refuses it.
-    Bun__queueJSCDeferredWorkTaskConcurrently(clientData->vmHandle.get(), new JSCDeferredWorkTask(clientData, WTF::move(ticket), WTF::move(task)));
+    Bun__queueJSCDeferredWorkTaskConcurrently(clientData->vmHandle.get(), new JSCDeferredWorkTask(clientData, WTF::move(ticket), WTF::move(task)), addressee);
 }
 
 void JSCTaskScheduler::onCancelPendingWork(WebCore::JSVMClientData* clientData, Ticket& ticket)

@@ -13,6 +13,13 @@ extern "C" bool Bun__JSThreads__takeTurnToExit(void* bunVM);
 extern "C" void Bun__JSThreads__didNotExit(void* bunVM);
 // The Thread has opened something that is closed when it ends, and that its event loop does not show.
 extern "C" void Bun__JSThreads__willUseEventLoop();
+extern "C" uint32_t Bun__JSThreads__currentSeat();
+extern "C" bool Bun__JSThreads__isClosingSeat(uint32_t);
+// In front of whatever depends on which thread the kernel takes this one to be.
+extern "C" void Bun__JSThreads__keepVMsOnTheirThreads();
+// Names the current Thread among those of its VM. Null if the VM has no others.
+extern "C" const void* Bun__VmHandle__addressee(void* bunVM);
+extern "C" void Bun__VmHandle__refKeepAliveOf(const BunVmHandleRef*, const void* addressee, int32_t delta);
 
 namespace Bun {
 
@@ -22,7 +29,13 @@ struct ThreadState {
     RejectedPromiseQueue rejectedPromises;
     // Stands in for the global object, whose lock every thread would be taking.
     JSC::JSCell* ownerOfRejectedPromises { nullptr };
-    bool isInEventLoop { false };
+    unsigned numberOfEventLoops { 0 };
+    // Pointers, so that a program without these modules links none of their code.
+    void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };
+    bool (*isInTransactionOfBunSQLite)(JSC::VM&) { nullptr };
+    bool (*isInTransactionOfNodeSQLite)(JSC::VM&) { nullptr };
+    // By seat (js_threads/seats.rs). That of the current one is in `context`.
+    Vector<RefPtr<WebCore::ScriptExecutionContext>> otherContexts;
 };
 
 ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)

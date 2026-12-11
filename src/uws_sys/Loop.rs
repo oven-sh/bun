@@ -124,6 +124,22 @@ impl Loop {
         self.fd.get()
     }
 
+    /// The loop of a Thread has no descriptors until it needs them.
+    pub fn try_open(&self) -> bool {
+        c::us_loop_try_open(self) != 0
+    }
+
+    pub fn is_dispatching(&self) -> bool {
+        self.current_ready_poll.get() < self.num_ready_polls.get()
+    }
+
+    /// For whoever waits without a tick.
+    pub fn take_wakeups(&self) -> bool {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: C only accesses it atomically.
+        unsafe { AtomicU32::from_ptr(self.pending_wakeups.as_ptr()) }.swap(0, Ordering::Acquire) > 0
+    }
+
     pub fn iteration_number(&self) -> u64 {
         self.internal_loop_data.iteration_nr.get()
     }
@@ -375,6 +391,7 @@ mod c {
     // whose callbacks reach the same loop via `Loop::get()`, because every field is a `Cell`.
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {
+        pub(super) safe fn us_loop_try_open(loop_: &Loop) -> core::ffi::c_int;
         pub(super) fn us_create_loop(
             pre_cb: Option<LoopCb>,
             post_cb: Option<LoopCb>,

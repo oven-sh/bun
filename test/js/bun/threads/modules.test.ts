@@ -488,6 +488,25 @@ describe("threads load with the settings of the main thread", () => {
   );
 
   prints(
+    "a handler of require.extensions is collected once it is replaced",
+    {
+      "main.cjs": `
+        const handlers = [];
+        function replace() {
+          const handler = module => { module.exports = handlers.length; };
+          handlers.push(new WeakRef((require.extensions[".one"] = handler)));
+        }
+        for (let i = 0; i < 20; i++) replace(), new Thread(replace).join();
+        setImmediate(() => {
+          Bun.gc(true);
+          print([require("./a"), handlers.filter(it => it.deref()).length < 10]);
+        });`,
+      "a.one": "",
+    },
+    [40, true],
+  );
+
+  prints(
     "plugins",
     {
       "main.mjs": `

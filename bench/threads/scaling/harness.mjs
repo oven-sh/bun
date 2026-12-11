@@ -1,0 +1,18 @@
+// run.mjs defines THREADS. Where it is false, the program names nothing of threads and is built without them.
+export const count = Number(process.argv[2] ?? 1);
+export const scale = Number(process.argv[3] ?? 1);
+
+export const newLock = () => (THREADS ? new Lock() : { hold: fn => fn() });
+
+/** Calls `work(index)` on each of `count` threads, and adds up the results. */
+export function parallel(work) {
+  if (!THREADS) return work(0);
+  const threads = Array.from({ length: count }, (_, index) => new Thread(work, index));
+  return threads.reduce((sum, thread) => sum + thread.join(), 0);
+}
+
+export function measure(fn) {
+  const start = performance.now();
+  const checksum = fn();
+  console.log(JSON.stringify({ ms: performance.now() - start, checksum }));
+}

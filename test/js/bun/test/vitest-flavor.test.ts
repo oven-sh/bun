@@ -896,22 +896,40 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
           const collector = TestRunner.getCurrentSuite();
           test("not only", () => {});
           console.log(suite.mode, collector.mode);
-          test.only("only", () => { console.log("in the test:", suite.mode, collector.mode); show("file", TestRunner.getCurrentSuite()); });
+          test.only("only", ({ task }) => {
+            console.log("in the test:", suite.mode, collector.mode, task.mode, collector.tasks.map(task => task.mode).join());
+            show("file", TestRunner.getCurrentSuite());
+          });
           console.log(suite.mode, collector.mode);
         });
       `,
     };
-    const [only, filtered] = await Promise.all([
+    // As in Vitest, a mode is the declared one until the file has registered its tests. A collector keeps that one.
+    const [only, filtered, late] = await Promise.all([
       runTests(files, ["--randomize", "--seed", "1"]),
       runTests({ "a.test.js": files["a.test.js"].replaceAll(".only", "") }, ["-t", "^(b|only block only)$"]),
+      runTests({
+        "a.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          test("left out", () => {});
+          describe.only("block", () => {
+            test.only("only", ({ task }) => {
+              console.log(task.mode, task.suite.mode);
+              const [leftOut, block] = TestRunner.getCurrentSuite().tasks;
+              console.log(leftOut.mode, block.suite.mode, block.tasks.map(task => task.mode).join());
+            });
+            test("beside it", () => {});
+          });
+        `,
+      }),
     ]);
     expect({ log: only.log, results: only.results, exitCode: only.exitCode }).toEqual({
       log: [
         `only block {"type":"collector","name":"only block","mode":"only","suite":"only block","file":"a.test.js","tasks":[]}`,
         "only only",
         "only only",
-        "in the test: run only",
-        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a run","test b run","test c run","test d run","test e run","test f run","test from bun:test run","collector only block only"]}`,
+        "in the test: run only run skip,run",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b skip","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block only"]}`,
       ],
       results: ["(pass) only block > only"],
       exitCode: 0,
@@ -921,11 +939,12 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
         `only block {"type":"collector","name":"only block","mode":"run","suite":"only block","file":"a.test.js","tasks":[]}`,
         "run run",
         "run run",
-        "in the test: run run",
+        "in the test: run run run skip,run",
         `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b run","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block run"]}`,
       ],
       exitCode: 0,
     });
+    expect({ log: late.log, exitCode: late.exitCode }).toEqual({ log: ["run run", "skip run run,skip"], exitCode: 0 });
   });
 
   // The one-argument `it.layer()` of @effect/vitest 4.2.1 (dist/internal/internal.js:127-141 and 237-262), with a log
@@ -972,7 +991,7 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
         named("before");
         layer("A", () => {
           named("one");
-          test.todo("pending", () => { console.log("pending"); throw new Error("not done yet"); });
+          test.todo("pending", ({ task }) => { console.log("pending", task.mode); throw new Error("not done yet"); });
           test.skip("skipped", () => {});
           named("two");
         });
@@ -1022,7 +1041,7 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
         "before",
         "acquire A",
         "one",
-        "pending",
+        "pending run",
         "two",
         "release A",
         "between",
@@ -1052,6 +1071,38 @@ describe.concurrent("TestRunner.getCurrentSuite()", () => {
       log: ["true true run", "passes true pass , fails true fail boom, skipped false  "],
       results: ["(pass) passes", "(fail) fails", "(skip) skipped"],
       exitCode: 1,
+    });
+  });
+
+  test("first called in a test from bun:test, lists the tests that run then with their ids and results", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { TestRunner } from "vitest";
+        import { test, afterAll } from "bun:test";
+        let tasks, secondStarted, firstCalled;
+        const second = new Promise(resolve => { secondStarted = resolve; });
+        const first = new Promise(resolve => { firstCalled = resolve; });
+        const show = () => console.log(tasks.map(task => [task.name, task.id !== "", task.result?.state].join(" ")).join(", "));
+        test.concurrent("calls it", async () => {
+          await second;
+          ({ tasks } = TestRunner.getCurrentSuite());
+          show();
+          try { tasks[0].context.annotate("a note"); } catch (error) { console.log(error.message); }
+          console.log(tasks[0].annotations.length);
+          firstCalled();
+        });
+        test.concurrent("runs beside it", async () => { secondStarted(); await first; });
+        test("starts later", () => {});
+        afterAll(show);
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: [
+        "calls it true run, runs beside it true run, starts later false ",
+        "1",
+        "calls it true pass, runs beside it true pass, starts later true pass",
+      ],
+      exitCode: 0,
     });
   });
 

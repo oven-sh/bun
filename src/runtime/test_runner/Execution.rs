@@ -596,6 +596,22 @@ impl Execution {
         self.groups().get(self.group_index.get())
     }
 
+    /// Gives each test that runs now its context, which a test from "bun:test" doesn't have otherwise.
+    #[cold]
+    pub(crate) fn bind_running_tests(buntest: &BunTestPtr, global: &JSGlobalObject) -> JsResult<()> {
+        let execution = &buntest.execution;
+        let Some(group) = execution.active_group() else {
+            return Ok(());
+        };
+        let group_index = execution.group_index.get();
+        for (sequence_index, sequence) in group.sequences(execution).iter().enumerate() {
+            if sequence.active_entry.get().is_some() && !sequence.started_at.get().eql(&Timespec::EPOCH) {
+                sequence.context(global, buntest, group_index, sequence_index)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_current_and_valid_execution_sequence(
         &self,
         data: &RefDataValue,

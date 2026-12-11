@@ -1153,7 +1153,7 @@ impl BunTest {
                 // A collector's `file` is the root's `Suite`, so only a file with a collector has one this early.
                 if self.scope(ScopeId::ROOT).task.get().is_some() {
                     for index in 0..self.scopes.len() {
-                        test_context::refresh_suite_mode(self.scopes.get(index));
+                        test_context::refresh_modes(self, self.scopes.get(index));
                     }
                 }
 

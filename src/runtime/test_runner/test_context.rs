@@ -292,7 +292,8 @@ impl TestContext {
         task.put(global, b"type", ascii(global, "test")?);
         task.put(global, b"name", bun_string_jsc::create_utf8_for_js(global, name)?);
         put_full_names(global, task, buntest, &test.base)?;
-        task.put(global, b"mode", ascii(global, mode(&test.base, test.base.has_callback.get()))?);
+        let is_running = self.place.get().is_some();
+        task.put(global, b"mode", ascii(global, mode(buntest, &test.base, test.base.has_callback.get(), is_running))?);
         task.put(global, b"file", suite_task(global, buntest, ScopeId::ROOT)?);
         if let Some(parent) = test.base.parent.filter(|&parent| parent != ScopeId::ROOT) {
             task.put(global, b"suite", suite_task(global, buntest, parent)?);
@@ -566,6 +567,10 @@ pub(crate) fn get_current_suite(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         Phase::Collection => buntest.collection.active_scope.get(),
         Phase::Execution | Phase::Done => ScopeId::ROOT,
     };
+    if buntest.phase.get() == Phase::Execution && buntest.scope(scope).collector.get().is_none() {
+        // A test from "bun:test" has no context yet, and one that the collector makes for it is of no sequence.
+        super::execution::Execution::bind_running_tests(&buntest, global)?;
+    }
     collector(global, &buntest, scope)
 }
 
@@ -625,7 +630,7 @@ fn create_collector(global: &JSGlobalObject, buntest: &BunTest, scope: ScopeId) 
     let tasks = JSValue::create_empty_array(global, 0)?;
     object.put(global, b"type", ascii(global, "collector")?);
     object.put(global, b"name", bun_string_jsc::create_utf8_for_js(global, scope.base.name.as_deref().unwrap_or(b""))?);
-    object.put(global, b"mode", ascii(global, mode(&scope.base, runs_todo_scopes()))?);
+    object.put(global, b"mode", ascii(global, declared_mode(&scope.base, runs_todo_scopes()))?);
     if scope.id != ScopeId::ROOT {
         object.put(global, b"suite", suite_task(global, buntest, scope.id)?);
     }
@@ -666,14 +671,27 @@ pub(crate) fn collect(
     append(global, &collector.tasks, task)
 }
 
-/// A `Suite` that was created while the file registered its tests has the `mode` of that moment. A scope's `only` can
-/// change after that, so this gives the `Suite` the `mode` that one created now would have.
+/// For each scope, once the file has registered its tests. A `Suite` and a listed `task` that a collector made before
+/// that have the `mode` they were declared with, and get the one that `mode()` gives from now on.
 #[cold]
-pub(crate) fn refresh_suite_mode(scope: &DescribeScope) {
+pub(crate) fn refresh_modes(buntest: &BunTest, scope: &DescribeScope) {
+    let global = jsc::virtual_machine::VirtualMachine::get().global();
     if let Some(task) = scope.task.get() {
-        let global = jsc::virtual_machine::VirtualMachine::get().global();
-        task.get().put(global, b"mode", latin1(global, mode(&scope.base, runs_todo_scopes())));
+        task.get().put(global, b"mode", latin1(global, mode(buntest, &scope.base, runs_todo_scopes(), false)));
     }
+    if scope.collector.get().is_none() {
+        return;
+    }
+    scope.entries.with_taken(|entries| {
+        for entry in entries.iter() {
+            let &TestScheduleEntry::TestCallback(test) = entry else { continue };
+            let base = &buntest.entry(test).base;
+            let task = buntest.entry(test).context.get().and_then(js::task_get_cached).filter(|task| task.is_object());
+            if let Some(task) = task {
+                task.put(global, b"mode", latin1(global, mode(buntest, base, base.has_callback.get(), false)));
+            }
+        }
+    });
 }
 
 /// Whether `--todo` runs the tests of a `describe.todo`.
@@ -681,8 +699,9 @@ fn runs_todo_scopes() -> bool {
     Jest::runner().is_some_and(|runner| runner.run_todo)
 }
 
-/// Vitest's `mode`. `runs_todo`: the scope or test is `todo`, and `--todo` runs it.
-fn mode(base: &BaseScope, runs_todo: bool) -> &'static str {
+/// Vitest's `mode` of a collector, and of a `Suite` or a `task` while the file registers its tests.
+/// `runs_todo`: it is `todo`, and `--todo` runs it.
+fn declared_mode(base: &BaseScope, runs_todo: bool) -> &'static str {
     match base.mode {
         ScopeMode::Skip | ScopeMode::FilteredOut => "skip",
         ScopeMode::Todo if !runs_todo => "todo",
@@ -691,6 +710,28 @@ fn mode(base: &BaseScope, runs_todo: bool) -> &'static str {
             Only::No | Only::Contains => "run",
         },
     }
+}
+
+/// Vitest's `mode` of a `Suite` or a `task`. Once the file has registered its tests, as in Vitest, `only` is "run" and
+/// what an `only` elsewhere leaves out is "skip". `is_running`: it is a test with a sequence, which nothing left out.
+fn mode(buntest: &BunTest, base: &BaseScope, runs_todo: bool, is_running: bool) -> &'static str {
+    match declared_mode(base, runs_todo) {
+        "only" | "run" if buntest.phase.get() != Phase::Collection => {
+            if !is_running && is_left_out_by_only(buntest, base) { "skip" } else { "run" }
+        }
+        declared => declared,
+    }
+}
+
+/// Whether `Order` doesn't schedule `base`: a scope around it contains an `only` that isn't `base` or around it.
+fn is_left_out_by_only(buntest: &BunTest, base: &BaseScope) -> bool {
+    let mut inner = base.only.get();
+    buntest.scopes_from(base.parent).any(|scope| {
+        let outer = scope.base.only.get();
+        let is_left_out = outer == Only::Contains && inner == Only::No;
+        inner = outer;
+        is_left_out
+    })
 }
 
 fn file_name(buntest: &BunTest) -> Vec<u8> {
@@ -732,7 +773,7 @@ pub(crate) fn suite_task(
     let task = scope.task.get_or_init(|| Strong::create(JSValue::create_empty_object(global, 10), global)).get();
     let base = &scope.base;
     task.put(global, b"type", ascii(global, "suite")?);
-    task.put(global, b"mode", ascii(global, mode(base, runs_todo_scopes()))?);
+    task.put(global, b"mode", ascii(global, mode(buntest, base, runs_todo_scopes(), false))?);
     task.put(global, b"meta", JSValue::create_empty_object_with_null_prototype(global));
     if scope.id == ScopeId::ROOT {
         let name = bun_string_jsc::create_utf8_for_js(global, &file_name(buntest))?;

@@ -161,7 +161,10 @@ impl FileLowering<'_, '_, '_, '_> {
                 replaced.extend(operands.iter().map(|&(start, end)| ReplacedText {
                     start,
                     end,
-                    text: Box::new(*b"0"),
+                    text: match follows_keyword(hir, start) {
+                        true => Box::new(*b" 0"),
+                        false => Box::new(*b"0"),
+                    },
                 }));
                 left_out.extend(&operands);
                 not_evaluated.extend(operands);
@@ -481,6 +484,12 @@ fn remove_parts_inside(replaced: &mut Vec<ReplacedText>, mut left_out: Vec<(u32,
         let stands_behind = part.start >= end && *part.text != *b")";
         is_written_for_stretch || stands_behind || part.end > end
     });
+}
+
+/// No name can stand right in front of an expression.
+pub(super) fn follows_keyword(hir: &File<'_>, start: u32) -> bool {
+    let in_front = hir.text.get((start as usize).wrapping_sub(1));
+    in_front.is_some_and(u8::is_ascii_lowercase)
 }
 
 pub(in crate::lower) fn print_number(number: f64, is_followed_by_dot: bool) -> Vec<u8> {

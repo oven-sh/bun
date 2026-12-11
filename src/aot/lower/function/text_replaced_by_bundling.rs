@@ -11,6 +11,8 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::text::follows_keyword;
+
 pub(super) fn find_text_replaced_by_bundling<'s>(
     hir: &File<'s>,
     bound: &Bound<'s>,
@@ -89,8 +91,7 @@ impl Finder<'_, '_> {
 
     /// `return!0?a:b` must not become `returna`.
     fn keep_apart_from_keyword(&mut self, start: u32) {
-        let in_front = self.byte_at(start.wrapping_sub(1));
-        if in_front.is_some_and(|byte| byte.is_ascii_lowercase()) {
+        if follows_keyword(self.hir, start) {
             self.replace(start, start, Box::new(*b" "));
         }
     }

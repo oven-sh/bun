@@ -9,7 +9,7 @@ use bun_sema::import_sites::{
 use bun_sema::resolve::JsxSettings;
 use rustc_hash::FxHashMap;
 
-use super::text::print_string;
+use super::text::{follows_keyword, print_string};
 
 struct Writer<'a, 's> {
     hir: &'a File<'s>,
@@ -149,10 +149,7 @@ impl Writer<'_, '_> {
         let in_front = self.written_in_front.get(&expression).copied();
         let (in_front, start) = in_front.unwrap_or_else(|| {
             let start = hir[expression].pos;
-            let follows_keyword = hir.text[..start as usize]
-                .last()
-                .is_some_and(u8::is_ascii_lowercase);
-            (if follows_keyword { " " } else { "" }, start)
+            (if follows_keyword(hir, start) { " " } else { "" }, start)
         });
         let mut head = [in_front.as_bytes(), &self.write_callee(callee), b"("].concat();
         let end_of_tag = match element.tag.some() {

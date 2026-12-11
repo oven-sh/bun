@@ -285,13 +285,6 @@ class ThreadHost final : public ThreadScheduler::Client {
         rest();
     }
 
-    bool holdsForeignLock(VM& vm) final
-    {
-        return std::ranges::any_of(std::array { stateOfThisThread->isInTransactionOfBunSQLite, stateOfThisThread->isInTransactionOfNodeSQLite }, [&](auto* test) {
-            return test && test(vm);
-        });
-    }
-
     static NEVER_INLINE Vector<std::pair<JSPromise*, JSObject*>> takeRejections(const ScopedLambda<void(JSValue)>& keep)
     {
         MarkedArgumentBuffer promises;

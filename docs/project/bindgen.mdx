@@ -1142,6 +1142,7 @@ method that arms a timer. Any thread can read an `internalField` property, and a
   `threads::without_locks` lets go of it for long work that no longer needs the struct.
 - An argument is not locked. Take it `.withValue` and use `js_threads::Locker::cell`.
 - Where `None` from a cast would make the value pass for something else, call `value.refuse_if_of_another_thread(..)` first.
+- A class whose instances are given to `js_threads::Owner::of` has `ownerTakesTasks: true`.
 - Hand-written C++ that uses `wrapped()` takes a `JSC::CellLocker` or asks `belongsToAnotherThread()` itself.
 
 An `"owner"` member of a `"claimed"` class claims the instance. A `"forwarded"` method takes no arguments and returns a promise: if another thread has

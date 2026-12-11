@@ -1,6 +1,5 @@
 //! What `Timeout` and `Immediate` share.
 
-use bun_core::js_threads::SeatId;
 use bun_jsc::Debugger::{self, AsyncCallType::DOMTimer};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsThread, ScriptExecutionStatus, ScriptTimer, Strong};
@@ -61,13 +60,13 @@ impl Armed {
 }
 
 /// Keeps the event loop alive until dropped.
-struct LoopHold(WaitsIn, SeatId);
+struct LoopHold(WaitsIn);
 
 impl LoopHold {
     #[inline]
     fn new(vm: &VirtualMachine, waits_in: WaitsIn) -> Self {
         Self::count(vm, waits_in, 1);
-        Self(waits_in, SeatId::current())
+        Self(waits_in)
     }
 
     #[inline]
@@ -83,8 +82,7 @@ impl LoopHold {
 impl Drop for LoopHold {
     #[inline]
     fn drop(&mut self) {
-        let Self(waits_in, seat) = *self;
-        seat.visit(move || Self::count(VirtualMachine::get(), waits_in, -1));
+        Self::count(VirtualMachine::get(), self.0, -1);
     }
 }
 

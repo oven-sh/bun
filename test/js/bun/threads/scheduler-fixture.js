@@ -265,6 +265,25 @@ const cases = {
     );
   },
 
+  async "timers keep their order while other Threads clear and collect them"() {
+    const [meet, doomed] = [barrier(4), []];
+    const run = async () => {
+      const [self, fired, { promise, resolve }] = [Thread.current, [], Promise.withResolvers()];
+      for (let i = 0; i < 200; i++) {
+        AbortSignal.timeout(1 + ((i * 7) % 40));
+        setTimeout(() => fired.push(Thread.current === self && i) === 200 && resolve(), 20);
+        doomed.push(setTimeout(assert.fail, 1e6));
+      }
+      await Bun.sleep(1);
+      meet();
+      Bun.gc(true);
+      doomed.forEach(timer => clearTimeout(timer));
+      await promise;
+      assert.deepStrictEqual(fired, [...fired.keys()]);
+    };
+    await together(run, run, run, run);
+  },
+
   async "a request handler waits for the socket of another Thread"() {
     await together(async () => {
       using server = Bun.serve({

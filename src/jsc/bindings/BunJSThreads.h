@@ -32,10 +32,8 @@ struct ThreadState {
     // For Bindgen::takeOwnership() of the cells of this heap, by any thread.
     std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
     unsigned numberOfEventLoops { 0 };
-    // Pointers, so that a program without these modules links none of their code.
+    // A pointer, so that a program without that module links none of its code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };
-    bool (*isInTransactionOfBunSQLite)(JSC::VM&) { nullptr };
-    bool (*isInTransactionOfNodeSQLite)(JSC::VM&) { nullptr };
     // By seat (js_threads/seats.rs). That of the current one is in `context`.
     Vector<RefPtr<WebCore::ScriptExecutionContext>> otherContexts;
 };

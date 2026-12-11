@@ -2597,36 +2597,37 @@ impl<'p, 's> Checker<'p, 's> {
         true
     }
 
-    /// `eachUnionContains`. A union that has `string` contains `"a"`.
-    pub(super) fn each_union_contains(&self, unions: &[TypeId], t: TypeId) -> bool {
-        for &union in unions {
-            let has = |expected: TypeId| self.contains_type(self.parts(union), expected);
-            if has(t) {
-                continue;
-            }
-            if t == TypeId::MISSING {
-                return has(TypeId::UNDEFINED);
-            }
-            if t == TypeId::UNDEFINED {
-                return has(TypeId::MISSING);
-            }
-            let flags = self.flags(t);
-            let primitive = if flags & tf::STRING_LITERAL != 0 {
-                TypeId::STRING
-            } else if flags & (tf::ENUM | tf::NUMBER_LITERAL) != 0 {
-                TypeId::NUMBER
-            } else if flags & tf::BIGINT_LITERAL != 0 {
-                TypeId::BIGINT
-            } else if flags & tf::UNIQUE_ES_SYMBOL != 0 {
-                TypeId::SYMBOL
-            } else {
-                return false;
-            };
-            if !has(primitive) {
-                return false;
-            }
+    /// `eachUnionContains`: every union has `t` or what matches it.
+    fn each_union_contains(&self, unions: &[TypeId], t: TypeId) -> bool {
+        (unions.iter()).all(|&union| self.union_contains_type(union, t))
+    }
+
+    /// `unionContainsType` with `matchSymbol`. A union that has `string` contains `"a"`, and `undefined` and the missing
+    /// type match each other.
+    pub(super) fn union_contains_type(&self, union: TypeId, t: TypeId) -> bool {
+        let has = |expected: TypeId| self.contains_type(self.parts(union), expected);
+        if has(t) {
+            return true;
         }
-        true
+        if t == TypeId::MISSING {
+            return has(TypeId::UNDEFINED);
+        }
+        if t == TypeId::UNDEFINED {
+            return has(TypeId::MISSING);
+        }
+        let flags = self.flags(t);
+        let primitive = if flags & tf::STRING_LITERAL != 0 {
+            TypeId::STRING
+        } else if flags & (tf::ENUM | tf::NUMBER_LITERAL) != 0 {
+            TypeId::NUMBER
+        } else if flags & tf::BIGINT_LITERAL != 0 {
+            TypeId::BIGINT
+        } else if flags & tf::UNIQUE_ES_SYMBOL != 0 {
+            TypeId::SYMBOL
+        } else {
+            return false;
+        };
+        has(primitive)
     }
 
     pub(super) fn is_unknown_empty_object(&self, ty: TypeId) -> bool {

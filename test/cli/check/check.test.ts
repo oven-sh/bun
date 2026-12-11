@@ -6062,6 +6062,27 @@ export {};
       `);
     });
 
+    // `undefined` and the type of a missing property match each other. Every union has to have one of the two.
+    test("keeps `undefined` among three unions of primitive types only if each of them has it", async () => {
+      using dir = project({
+        "a.ts": `
+declare const o: { a?: 1 };
+const all: never = null! as [typeof o.a & (1 | undefined) & (1 | 2 | undefined)];
+const last: never = null! as [typeof o.a & (1 | undefined) & (1 | 2)];
+const first: never = null! as [(1 | 2) & (1 | undefined) & typeof o.a];
+const swapped: never = null! as [(1 | undefined) & typeof o.a & (1 | 2)];
+export {};
+`,
+      });
+      const { stdout } = await check(dir, ["--exactOptionalPropertyTypes"]);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,7): error TS2322: Type '[1 | undefined]' is not assignable to type 'never'.
+        a.ts(4,7): error TS2322: Type '[1]' is not assignable to type 'never'.
+        a.ts(5,7): error TS2322: Type '[1]' is not assignable to type 'never'.
+        a.ts(6,7): error TS2322: Type '[1]' is not assignable to type 'never'."
+      `);
+    });
+
     // In-progress comparisons are kept in a list that's searched linearly up to 32 entries.
     test.each([3, 31, 32, 33, 34, 70])("compares two rings of %i mutually referencing interfaces", async count => {
       const ring = (last: string) =>

@@ -1963,6 +1963,19 @@ enum EnterOutcome {
     Rejected,
 }
 
+pub(super) static DBG_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
+pub(super) static DBG_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+#[inline]
+pub(super) fn dbg_flags() -> u32 {
+    let v = DBG_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    if v != u32::MAX {
+        return v;
+    }
+    let v = std::env::var("DBG_FLAGS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    DBG_FLAGS.store(v, std::sync::atomic::Ordering::Relaxed);
+    v
+}
+
 /// `Checker.currentNode`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum CurrentNode {
@@ -6820,6 +6833,9 @@ impl<'p, 's> Checker<'p, 's> {
             self.refused_instantiations.push(middle);
         }
         self.note_gave_up();
+        if dbg_flags() & 4 != 0 && self.instantiation_limit_hits % 100000 == 0 {
+            eprintln!("LIMIT hit #{} n={} depth={} cur={:?} discarded={}", self.instantiation_limit_hits, self.instantiation_count, self.instantiation_depth, self.current_node(), self.task.was_discarded());
+        }
         self.instantiation_limit_hits += 1;
         // Nothing the task does from now on is kept. With every instantiation at the limit, it gets to the end of the
         // statement without 5,000,000 more of them.
@@ -6922,7 +6938,17 @@ impl<'p, 's> Checker<'p, 's> {
     /// `c.instantiationCount = 0`. A discarded task stays at the limit (see `instantiation_too_deep`).
     #[inline]
     pub(super) fn reset_instantiation_count(&mut self) {
+        if DBG_MIN.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX - 1 {
+            let v = std::env::var("DBG_COUNT").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(u32::MAX);
+            DBG_MIN.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
         if !self.task.was_discarded() {
+            if dbg_flags() & 4 != 0 {
+                eprintln!("RESET n={} at {:?} src {:?}", self.instantiation_count, self.current_node(), self.current_source_element);
+            }
+            if self.instantiation_count >= DBG_MIN.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("DBG count {} computed {} at {:?} src {:?}", self.instantiation_count, self.instantiations_computed, self.current_node(), self.current_source_element);
+            }
             self.instantiation_count = 0;
         }
     }

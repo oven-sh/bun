@@ -475,7 +475,9 @@ impl Checker<'_, '_> {
     /// one, go to the sink.
     pub fn check_file(&mut self, file: FileId) -> Checked {
         let path = self.files().module(file).file_name();
-        current_work::working_on(current_work::Step::Check, path, || self.run_checks(file))
+        let checked = current_work::working_on(current_work::Step::Check, path, || self.run_checks(file));
+        self.reset_instantiation_count();
+        checked
     }
 
     fn run_checks(&mut self, file: FileId) -> Checked {

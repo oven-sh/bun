@@ -298,6 +298,9 @@ impl<'p, 's> Checker<'p, 's> {
         if count >= 5_000_000 || deepest > self.stack_limit {
             return false;
         }
+        if super::dbg_flags() & 4 != 0 {
+            eprintln!("INC sibling_replay +{}", instantiations);
+        }
         self.instantiation_count = count;
         self.reliability |= reliability;
         if deepest > self.deepest_stack.get() {

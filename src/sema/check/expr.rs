@@ -705,7 +705,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.keep_until_checked();
         }
         let (ty, stored, may_be_nested) = match self.type_of_plain_literal(hir, kind) {
-            Some(ty) => (ty, Some(Stored::new()), true),
+            Some(ty) => {
+                if super::dbg_flags() & 1024 != 0 {
+                    self.reset_instantiation_count();
+                }
+                (ty, Some(Stored::new()), true)
+            }
             None => {
                 // `checkExpressionWithContextualType` has no re-entrancy guard. A visit that began
                 // before the pattern's implied type was requested used the declared types of its
@@ -4824,7 +4829,9 @@ impl<'p, 's> Checker<'p, 's> {
         // `checkObjectLiteral` starts with `getApparentTypeOfContextualType`. Here the shape
         // requests it when it's built, which is too late for the errors the assignment's target
         // reports.
-        if self.pattern_implying_contextual_type(file, e) == Some(PatternKind::Assignment) {
+        if self.pattern_implying_contextual_type(file, e) == Some(PatternKind::Assignment)
+            || super::dbg_flags() & 8192 != 0
+        {
             self.apparent_type_of_contextual_type(file, e, ContextFlags::empty());
         }
         let reads = (self.taints, self.any_signature_reads);

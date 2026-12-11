@@ -1,6 +1,6 @@
 // Counts the words of `size` files into one map for each core, and merges the maps.
 import { counter, elapsed, extra, lines, read, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { endOfWord, hashOf, mix } from "./lib/text.mjs";
 import { threadPerCore } from "./lib/threads.mjs";
 

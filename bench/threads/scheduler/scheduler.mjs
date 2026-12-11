@@ -100,6 +100,26 @@ const expect = (actual, expected) => {
   return 1;
 };
 
+function stages() {
+  const [made, taken] = [new Slot(), new Slot()];
+  const producer = new Thread(() => {
+    let sum = 0;
+    for (let i = 0; i < 1000; i++) {
+      made.put();
+      sum += fib(25);
+      taken.take();
+    }
+    return sum;
+  });
+  let sum = 0;
+  for (let i = 0; i < 1000; i++) {
+    made.take();
+    taken.put();
+    sum += fib(25);
+  }
+  return sum + producer.join();
+}
+
 function parkAll(count, work) {
   const gate = { waiting: 0, open: 0 };
   const run = i => {
@@ -129,6 +149,23 @@ function park(count) {
   console.log(`${each.toFixed(2)} KB; start ${start} ms, full collection ${collect} ms, finish ${lap()} ms`);
 }
 
+// Each Thread waits in its event loop.
+function sleepers(count) {
+  const [start, before] = [performance.now(), process.memoryUsage.rss()];
+  const state = { started: 0 };
+  const run = async () => {
+    Atomics.add(state, "started", 1);
+    await Bun.sleep(3000);
+  };
+  const threads = many(count, () => new Thread(run));
+  while (Atomics.load(state, "started") < count) Bun.sleepSync(1);
+  const [started, each] = [performance.now() - start, (process.memoryUsage.rss() - before) / 1024 / count];
+  for (const thread of threads) thread.join();
+  console.log(
+    `${each.toFixed(2)} KB; start ${started.toFixed(0)} ms, all ${(performance.now() - start).toFixed(0)} ms`,
+  );
+}
+
 const build = depth => (depth ? { left: build(depth - 1), right: build(depth - 1) } : { left: null, right: null });
 let kept;
 
@@ -152,6 +189,19 @@ switch (process.argv[2]) {
   case "ping":
     time(() => joinAll(many(size(1), players).flatMap(play => [new Thread(play, 0), new Thread(play, 1)])));
     break;
+  case "ping-child":
+    time(() =>
+      onThread(() => {
+        const play = players();
+        const other = new Thread(play, 1);
+        return play(0) + other.join();
+      }),
+    );
+    break;
+  // The spawner waits for its child at once, and then both have work.
+  case "stages":
+    time(() => expect(onThread(stages), 2000 * 75025), "ms");
+    break;
   case "ring":
     time(() => ring(size(1000)));
     break;
@@ -170,6 +220,9 @@ switch (process.argv[2]) {
   // Threads that have all started before it is known which of them get work.
   case "uneven":
     time(() => expect(parkAll(size(1024), i => ((i * 7919) % size(1024) < 16 ? fib(36) : 0))(), 16 * 14930352), "ms");
+    break;
+  case "sleep":
+    sleepers(size(1e5));
     break;
   case "park":
     park(size(1e6));

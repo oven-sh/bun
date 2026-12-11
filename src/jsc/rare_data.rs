@@ -247,7 +247,7 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+    pub(crate) spawn_sync_event_loop_: JsCell<Option<Box<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
@@ -283,7 +283,7 @@ impl RareData {
             node_quic_callbacks: JsCell::new(Strong::empty()),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
-            spawn_sync_event_loop_: OnceCell::new(),
+            spawn_sync_event_loop_: JsCell::new(None),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
         }
@@ -811,9 +811,9 @@ impl RareData {
         if self.spawn_sync_event_loop_.get().is_none() {
             // SAFETY: `self` keeps it, and is dropped with the VM.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
-            let _ = self.spawn_sync_event_loop_.set(el);
+            self.spawn_sync_event_loop_.set(Some(el));
         }
-        self.spawn_sync_event_loop_.get().map(|el| &**el)
+        self.spawn_sync_event_loop_.get().as_deref()
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────
@@ -830,7 +830,9 @@ impl RareData {
 
     // ── socket groups: lazy init ──────────────────────────────────────────
     pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
-        lazy_group(&self.spawn_ipc_group, loop_, None, core::ptr::null_mut())
+        let of_thread = crate::js_threads::seats::socket_groups();
+        let group = of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1);
+        lazy_group(group, loop_, None, core::ptr::null_mut())
     }
     pub fn test_parallel_ipc_group(
         &self,

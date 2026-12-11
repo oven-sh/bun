@@ -13,6 +13,8 @@ pub use shared_cell::SharedCell;
 mod loader;
 #[path = "js_threads/runner.rs"]
 pub mod runner;
+#[path = "js_threads/seats.rs"]
+pub mod seats;
 #[path = "js_threads/settings.rs"]
 mod settings;
 #[path = "js_threads/shared_cell.rs"]
@@ -23,6 +25,9 @@ use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 unsafe extern "C" {
     safe fn Bun__JSThreads__areEnabled() -> bool;
     safe fn Bun__JSThreads__enterBlocking() -> u64;
+    safe fn Bun__JSThreads__sharesVM() -> bool;
+    safe fn Bun__JSThreads__keepVMsOnTheirThreads();
+    fn Bun__JSThreads__runElsewhere(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__leaveBlocking(token: u64);
     fn Bun__JSThreads__runBlocking(function: *mut c_void, call: unsafe extern "C" fn(*mut c_void));
     safe fn Bun__JSThreads__lockCell(value: JSValue, shared: bool) -> Option<NonNull<AtomicU8>>;
@@ -43,6 +48,7 @@ pub(crate) fn did_initialize_engine() {
         bun_core::js_threads::did_enable(bun_core::js_threads::BlockingHooks {
             enter: || Bun__JSThreads__enterBlocking(),
             leave: |token| Bun__JSThreads__leaveBlocking(token),
+            visit_seat: seats::visit,
         });
     }
 }
@@ -76,6 +82,39 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     let (mut f, mut result) = (Some(f), None);
     run(&mut || result = f.take().map(|f| f()));
     result.expect("it is called once")
+}
+
+/// Whether other Threads have started on this VM, and would have to wait for a system call.
+#[inline]
+pub fn shares_vm() -> bool {
+    enabled() && Bun__JSThreads__sharesVM()
+}
+
+/// [`blocking`] on another native thread, while the other Threads of this VM run.
+///
+/// # Safety
+/// `f` uses nothing of the VM or of this native thread.
+#[cold]
+pub unsafe fn blocking_elsewhere<R>(f: impl FnOnce() -> R) -> R {
+    unsafe extern "C" fn call(function: *mut c_void) {
+        bun_core::output::Source::configure_thread();
+        // SAFETY: it is the argument below.
+        unsafe { (*function.cast::<&mut dyn FnMut()>())() };
+    }
+
+    let (mut f, mut result) = (Some(f), None);
+    let mut function: &mut dyn FnMut() = &mut || result = f.take().map(|f| f());
+    // SAFETY: fn contract. It has been called when this returns.
+    unsafe { Bun__JSThreads__runElsewhere((&raw mut function).cast(), call) };
+    result.expect("it is called once")
+}
+
+/// In front of whatever depends on which thread the kernel takes this one to be.
+#[inline]
+pub fn keep_vms_on_their_threads() {
+    if enabled() {
+        Bun__JSThreads__keepVMsOnTheirThreads();
+    }
 }
 
 /// [`blocking`] for work on bytes that are borrowed from JavaScript. Another thread can detach them
@@ -186,6 +225,11 @@ pub fn publish(value: JSValue) {
     if enabled() {
         Bun__JSThreads__publish(value);
     }
+}
+
+thread_local! {
+    /// How many runs of the shell are on the current Thread's stack. Only counted with debug assertions.
+    pub static DEBUG_SHELL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Whether this native thread allocated the cell, and so will finalize it. True for what is not a cell.

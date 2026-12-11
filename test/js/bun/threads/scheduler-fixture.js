@@ -1,5 +1,11 @@
 import assert from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { Database } from "bun:sqlite";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import vm from "node:vm";
+import zlib from "node:zlib";
 
 const many = (count, run) => Array.from({ length: count }, (_, i) => new Thread(run, i));
 const joinAll = threads => threads.map(thread => thread.join());
@@ -8,7 +14,7 @@ function barrier(count) {
   const gate = { left: count };
   return () => {
     if (Atomics.sub(gate, "left", 1) === 1) Atomics.notify(gate, "left");
-    for (let left; (left = Atomics.load(gate, "left")); ) Atomics.wait(gate, "left", left);
+    for (let left; (left = Atomics.load(gate, "left"));) Atomics.wait(gate, "left", left);
   };
 }
 
@@ -61,6 +67,91 @@ async function mixedWork(seed) {
     }
   }
   return hash;
+}
+
+// Runs them on Threads that have all started before any goes on.
+function together(...functions) {
+  const meet = barrier(functions.length);
+  return Promise.all(functions.map(run => new Thread(() => (meet(), run())).asyncJoin()));
+}
+
+const sourcesOfEvents = {
+  setTimeout: () => new Promise(resolve => setTimeout(resolve, 2)),
+  setImmediate: () => new Promise(resolve => setImmediate(resolve)),
+  sleep: () => Bun.sleep(2),
+  signal: () => Promise.all([new Promise(resolve => (AbortSignal.timeout(1).onabort = resolve)), Bun.sleep(5)]),
+  stat: () => fs.promises.stat("/"),
+  file: () => Bun.file("/proc/self/stat").text(),
+  gzip: () => new Promise(resolve => zlib.gzip("text", resolve)),
+  digest: () => crypto.subtle.digest("SHA-256", new Uint8Array(10_000)),
+  lookup: () => Bun.dns.lookup("localhost"),
+  asyncJoin: () => new Thread(() => Bun.sleep(1)).asyncJoin(),
+  waitAsync: () => Atomics.waitAsync({ x: 0 }, "x", 0, 2).value,
+  spawn: () => Bun.spawn(["echo", "text"]).stdout.text(),
+  exited: () => Bun.spawn(["true"]).exited,
+  shell: () => Bun.$`echo text | cat`.text(),
+  async port() {
+    const { port1, port2 } = new MessageChannel();
+    await new Promise(resolve => ((port1.onmessage = resolve), port2.postMessage(0)));
+    port1.close();
+  },
+  async serve() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response(String(Thread.current.id)) });
+    const { id } = Thread.current;
+    assert.strictEqual(await (await fetch(server.url)).text(), String(id));
+  },
+  async socket() {
+    const server = net.createServer(socket => socket.end("text"));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    await new Promise(resolve => net.connect(server.address().port, "127.0.0.1").resume().on("close", resolve));
+    server.close();
+  },
+};
+
+const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
+
+// With lending, the main thread's VM ends up on another kernel thread. Says whether it has.
+function tryToMoveMainThread() {
+  const spin = time => {
+    for (const end = performance.now() + time / 5; performance.now() < end;);
+  };
+  for (let i = 0; i < 100 && kernelThread() === process.pid; i++) joinAll(many(3, spin));
+  return kernelThread() !== process.pid;
+}
+
+// Returns how many Threads could be made.
+function takeLockInGetters() {
+  const [lock, threads] = [new Lock(), []];
+  const pause = () => Atomics.wait({ x: 0 }, "x", 0, 0.05);
+  // The first pause lets another Thread get the lock.
+  const nap = () => (pause(), lock.hold(pause));
+  const object = {
+    get property() {
+      return nap();
+    },
+  };
+  lock.hold(() => {
+    try {
+      while (threads.length < 600) threads.push(new Thread(() => [nap(), object.property, nap()]));
+    } catch (error) {
+      assert.ok(error instanceof RangeError);
+    }
+  });
+  return joinAll(threads).length;
+}
+
+async function withPipe(run) {
+  const path = `${os.tmpdir()}/scheduler-${process.pid}`;
+  Bun.spawnSync(["mkfifo", path]);
+  try {
+    const [text] = await together(
+      () => run(path),
+      () => (Bun.sleepSync(20), fs.writeFileSync(path, "text")),
+    );
+    assert.strictEqual(text, "text");
+  } finally {
+    fs.unlinkSync(path);
+  }
 }
 
 const cases = {
@@ -121,20 +212,248 @@ const cases = {
     const state = { isDone: false };
     const blocked = new Thread(() => (meet(), Bun.sleepSync(5), (state.isDone = true)));
     const polling = new Thread(async () => {
-      for (meet(); !state.isDone; ) await new Promise(resolve => setTimeout(resolve, 1));
+      for (meet(); !state.isDone;) await new Promise(resolve => setTimeout(resolve, 1));
     });
     joinAll([blocked, polling]);
   },
 
-  async "Threads that block and then use timers"() {
-    const meet = barrier(4);
-    const threads = many(4, async () => {
+  async "each Thread gets its own events"() {
+    const useAll = async () => {
       const self = Thread.current;
-      meet();
-      await new Promise(resolve => setTimeout(resolve, 5));
-      return Thread.current === self;
+      for (const [name, wait] of Object.entries(sourcesOfEvents)) {
+        await wait();
+        assert.ok(Thread.current === self, name);
+      }
+    };
+    await together(...Array(12).fill(useAll));
+  },
+
+  async "a Thread ends without the others, and closes only its own"() {
+    const [isServing, hasEnded] = [barrier(2), barrier(2)];
+    const state = { lostURL: "" };
+    await together(
+      async () => {
+        const database = new Database(":memory:");
+        const timer = new Promise(resolve => setTimeout(resolve, 1));
+        using server = Bun.serve({ port: 0, fetch: () => new Response("up") });
+        isServing();
+        hasEnded();
+        await timer;
+        assert.deepStrictEqual(database.query("select 1 as one").get(), { one: 1 });
+        assert.strictEqual(await (await fetch(server.url)).text(), "up");
+        await assert.rejects(fetch(state.lostURL));
+      },
+      () => {
+        isServing();
+        new Thread(() => {
+          const server = Bun.serve({ port: 0, fetch: () => new Response("lost") });
+          server.unref();
+          setInterval(() => {}, 1).unref();
+          state.lostURL = server.url.href;
+        }).join();
+        hasEnded();
+      },
+    );
+  },
+
+  async "a Thread clears the timer of another"() {
+    const isSet = barrier(2);
+    const timers = [];
+    await together(
+      () => (timers.push(setTimeout(assert.fail, 1e6), setTimeout(assert.fail, 2e6)), isSet()),
+      async () => (isSet(), await Bun.sleep(5), timers.forEach(timer => clearTimeout(timer.refresh()))),
+    );
+  },
+
+  async "a request handler waits for the socket of another Thread"() {
+    await together(async () => {
+      using server = Bun.serve({
+        port: 0,
+        fetch: () => (new Thread(sourcesOfEvents.socket).join(), new Response("up")),
+      });
+      assert.strictEqual(await (await fetch(server.url)).text(), "up");
     });
-    assert.deepStrictEqual(await Promise.all(joinAll(threads)), [true, true, true, true]);
+  },
+
+  async "many Threads with timers"() {
+    const state = { started: 0 };
+    const threads = many(5000, async () => {
+      for (Atomics.add(state, "started", 1); state.started < 5000;) await Bun.sleep(100);
+    });
+    await Promise.all(joinAll(threads));
+  },
+
+  "readFileSync() waits for another Thread": () => withPipe(path => fs.readFileSync(path, "utf8")),
+  "spawnSync() waits for another Thread": () => withPipe(path => Bun.spawnSync(["cat", path]).stdout.toString()),
+
+  async "WebAssembly spins until another Thread has run"() {
+    // (import "" "m" (memory 1 1 shared)) (func (export "f") (loop (br_if 0 (i32.eqz (i32.atomic.load (i32.const 0))))))
+    const code =
+      "0061736d0100000001040160000002080100016d0203010103020100070501016600000a10010e0003404100fe100200450d000b0b";
+    const m = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const words = new Int32Array(m.buffer);
+    await together(
+      () => new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(code, "hex")), { "": { m } }).exports.f(),
+      () => (Bun.sleepSync(20), Atomics.store(words, 0, 1)),
+    );
+  },
+
+  "process.setgid() returns"() {
+    tryToMoveMainThread();
+    process.setgid(process.getgid());
+    assert.ok(!tryToMoveMainThread());
+  },
+
+  "process.setgid() returns on a Thread"() {
+    tryToMoveMainThread();
+    new Thread(() => process.setgid(process.getgid())).join();
+    assert.ok(!tryToMoveMainThread());
+  },
+
+  "process.threadCpuUsage() counts what the main thread has used"() {
+    const ticks = () => fs.readFileSync("/proc/thread-self/stat", "utf8").split(") ")[1].split(" ").slice(11, 13);
+    while (ticks().reduce((sum, each) => sum + Number(each), 0) < 20);
+    tryToMoveMainThread();
+    const { user, system } = process.threadCpuUsage();
+    assert.ok(user + system >= 200_000);
+  },
+
+  "os.setPriority() changes that of the main thread"() {
+    tryToMoveMainThread();
+    os.setPriority(19);
+    assert.strictEqual(os.getPriority(process.pid), 19);
+  },
+
+  async "the timeout of node:vm ends only its own Thread's script"() {
+    const state = (globalThis.state = { timeouts: 0, never: 0 });
+    const spin = (globalThis.spin = () => {
+      while (Atomics.load(state, "timeouts") < 3);
+    });
+    const timesOut = code => () => {
+      assert.throws(() => vm.runInThisContext(code, { timeout: 20 }), { code: "ERR_SCRIPT_EXECUTION_TIMEOUT" });
+      Atomics.add(state, "timeouts", 1);
+    };
+    await together(spin, ...["for (;;);", "Atomics.wait(state, 'never', 0)", "new Thread(spin).join()"].map(timesOut));
+  },
+
+  async "each Thread hears of an abort and of its own garbage"() {
+    const controller = new AbortController();
+    const isListening = barrier(7);
+    const listen = async () => {
+      const heardOn = [];
+      const registry = new FinalizationRegistry(() => (heardOn[0] = Thread.current));
+      controller.signal.addEventListener("abort", () => (heardOn[1] = Thread.current));
+      isListening();
+      for (; !heardOn[0] || !heardOn[1]; await Bun.sleep(1)) (registry.register({}, 0), Bun.gc(true));
+      assert.ok(heardOn.every(thread => thread === Thread.current));
+    };
+    await together(() => (isListening(), controller.abort()), ...Array(6).fill(listen));
+  },
+
+  "a Lock has waiters below native code and others"() {
+    const [lock, meet] = [new Lock(), barrier(600)];
+    const state = { count: 0 };
+    const add = () => lock.hold(() => void (++state.count % 100 === 1 && Bun.sleepSync(1)));
+    const contend = i => {
+      meet();
+      for (let round = 0; round < 3; round++) (i + round) % 3 ? add() : JSON.parse("0", add);
+    };
+    joinAll(many(600, contend));
+    assert.strictEqual(state.count, 1800);
+  },
+
+  async "a Thread with an event loop is the holder of its asyncHold()"() {
+    const hold = async () => {
+      const [lock, condition] = [new Lock(), new Condition()];
+      const timer = setInterval(() => condition.notify(), 1);
+      await lock.asyncHold(() => {
+        assert.throws(() => lock.hold(() => {}));
+        return condition.asyncWait(lock);
+      });
+      clearInterval(timer);
+    };
+    await together(...Array(12).fill(hold));
+  },
+
+  async "Threads listen until there is no descriptor left"() {
+    const [hasTried, state] = [barrier(300), { failed: 0 }];
+    const listen = async () => {
+      let listener;
+      try {
+        listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      } catch {
+        Atomics.add(state, "failed", 1);
+      }
+      await Bun.sleep(1);
+      hasTried();
+      listener?.stop();
+    };
+    await together(...Array(300).fill(listen));
+    assert.ok(state.failed > 0 && state.failed < 300);
+  },
+
+  async "a Thread has the rest of its turn to handle what another has rejected"() {
+    const handleLate = count => async () => {
+      await Bun.sleep(1);
+      const all = Array.from({ length: count }, () => Promise.withResolvers());
+      if (count % 2) Bun.gc(true);
+      new Thread(() => all.forEach(each => each.reject("late"))).join();
+      await Promise.allSettled(all.map(each => each.promise));
+    };
+    await together(...[1, 2, 20, 600, 5000, 5001].map(handleLate));
+  },
+
+  async "a rejection is reported while the other Threads are blocked"() {
+    const [isReported, state] = [barrier(13), { blocked: 0 }];
+    process.on("unhandledRejection", thread => (assert.ok(thread === Thread.current), isReported()));
+    const block = () => {
+      Array.from({ length: 2000 }, () => void new Promise(() => {}));
+      Atomics.add(state, "blocked", 1);
+      isReported();
+    };
+    const reject = async () => {
+      while (Atomics.load(state, "blocked") < 12) await Bun.sleep(1);
+      // The promise takes the place of a dead one of theirs.
+      Bun.gc(true);
+      Promise.reject(Thread.current);
+    };
+    await together(reject, ...Array(12).fill(block));
+  },
+
+  "a Thread does not end before what it has started"() {
+    const word = new Int32Array(new SharedArrayBuffer(4));
+    const code = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const nap = () => [0, 1].forEach(() => Atomics.wait(word, 0, 0, 0.5));
+    const expectSettled = threads =>
+      joinAll(threads).forEach(each => assert.strictEqual(Bun.peek.status(each), "fulfilled"));
+    for (const start of [
+      () => Atomics.waitAsync(word, 0, 0, 0.3).value,
+      () => WebAssembly.compile(code),
+      () => crypto.subtle.digest("SHA-256", new Uint8Array(100_000)),
+      () => crypto.subtle.digest("SHA-256", code),
+    ]) {
+      for (let round = 0; round < 5; round++) {
+        expectSettled(many(100, async () => (nap(), await start(), nap())));
+        new Thread(() => expectSettled(many(4, start))).join();
+      }
+    }
+  },
+
+  "a getter takes a Lock": () => assert.strictEqual(takeLockInGetters(), 600),
+  "a getter takes a Lock until there is no room for another stack"() {
+    const count = takeLockInGetters();
+    assert.ok(count > 10 && count < 600);
+  },
+  "mapped kilobytes"() {
+    new Thread(() => Bun.gc(true)).join();
+    console.log(/VmData:\s*(\d+)/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]);
+  },
+
+  "the main thread stays where it is": () => assert.ok(!tryToMoveMainThread()),
+
+  "waits below native code for Threads whose frames have been copied"() {
+    const [first, second] = [barrier(2000), barrier(2000)];
+    joinAll(many(2000, () => (first(), JSON.parse("0", second))));
   },
 
   "each Thread ends its own holds"() {

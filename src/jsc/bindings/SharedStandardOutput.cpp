@@ -1,4 +1,5 @@
 #include "root.h"
+#include "BunJSThreads.h"
 #include "SharedStandardOutput.h"
 
 #include "BindingsOfThread.h"
@@ -14,7 +15,7 @@
 
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
 extern "C" void Bun__ConsoleObject__unlockStream(bool isStderr);
-extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
+extern "C" void Bun__VmHandle__postTaskTo(const BunVmHandleRef*, const void* addressee, WebCore::EventLoopTask*);
 #if !OS(WINDOWS)
 extern "C" ptrdiff_t Bun__Process__writeToStdioWithoutWaiting(int fd, bool isSocket, const char* bytes, size_t length);
 #endif
@@ -23,10 +24,10 @@ namespace Bun {
 
 static void settleQueuedOutput(JSC::VM& vm, int fd)
 {
-    auto& unsettled = BindingsOfThread::of(vm).unsettledOutput[fd == 2];
+    auto& unsettled = BindingsOfThread::ofEventLoop(vm).unsettledOutput[fd == 2];
     while (!unsettled.isEmpty() && unsettled.first().output->isDone) {
         auto [output, promise] = unsettled.takeFirst();
-        Bun__VmHandle__refKeepAlive(output->writer.get(), -1);
+        Bun__VmHandle__refKeepAliveOf(output->writer.get(), output->addressee, -1);
         if (output->error)
             promise->reject(vm, createSystemError(promise->realm(), "write"_s, output->error));
         else
@@ -91,7 +92,7 @@ public:
     void append(int fd, StandardOutputKind kind, Ref<QueuedOutput>&& output)
     {
         Locker locker { m_lock };
-        m_isAwaitedByOthers = !m_queue.isEmpty() && (m_isAwaitedByOthers || m_queue.last()->writer != output->writer);
+        m_isAwaitedByOthers = !m_queue.isEmpty() && (m_isAwaitedByOthers || m_queue.last()->writer != output->writer || m_queue.last()->addressee != output->addressee);
         m_queue.append(WTF::move(output));
         if (!std::exchange(m_hasThread, true))
             WTF::Thread::create("Standard output"_s, [this, fd, kind] { run(fd, kind); })->detach();
@@ -108,7 +109,7 @@ private:
 #if !OS(WINDOWS)
                 waitUntilWritable(fd);
 #endif
-                waitForTurnOf(*output->writer);
+                waitForTurnOfWriter(output);
                 if (int error = writeWhatFits(fd, kind, bytes.span(), output->written); error != EAGAIN)
                     output->error = error;
             }
@@ -118,19 +119,19 @@ private:
                 m_didChange.notifyAll();
             }
             output->isDone = true;
-            Bun__VmHandle__postTask(output->writer.get(), new WebCore::EventLoopTask([fd](WebCore::ScriptExecutionContext&) {
+            Bun__VmHandle__postTaskTo(output->writer.get(), output->addressee, new WebCore::EventLoopTask([fd](WebCore::ScriptExecutionContext&) {
                 settleQueuedOutput(*JSC::VMGroup::currentVM(), fd);
             }));
         }
     }
 
-    void waitForTurnOf(const BunVmHandleRef& writer)
+    void waitForTurnOfWriter(QueuedOutput& output)
     {
         Locker locker { m_lock };
         if (m_isAwaitedByOthers)
             return;
         m_hasWriterTurned = false;
-        Bun__VmHandle__postTask(&writer, new WebCore::EventLoopTask([this](WebCore::ScriptExecutionContext&) {
+        Bun__VmHandle__postTaskTo(output.writer.get(), output.addressee, new WebCore::EventLoopTask([this](WebCore::ScriptExecutionContext&) {
             Locker locker { m_lock };
             m_hasWriterTurned = true;
             m_didChange.notifyAll();
@@ -182,7 +183,7 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int 
         return fail(ENOMEM);
 
     auto& backlog = OutputBacklog::of(fd);
-    auto& unsettled = BindingsOfThread::of(vm).unsettledOutput[fd == 2];
+    auto& unsettled = BindingsOfThread::ofEventLoop(vm).unsettledOutput[fd == 2];
     // `bun test --isolate` and ShadowRealm give a thread more than one realm.
     UnsettledOutput* previous = !unsettled.isEmpty() && unsettled.last().promise->realm() == globalObject ? &unsettled.last() : nullptr;
     RefPtr<QueuedOutput> queued;
@@ -198,12 +199,13 @@ JSC::JSValue writeToSharedStandardOutput(JSC::JSGlobalObject* globalObject, int 
             queued->bytes = WTF::move(bytes);
             queued->written = written;
             queued->writer = WebCore::clientData(vm)->vmHandle;
+            queued->addressee = Bun__VmHandle__addressee(WebCore::clientData(vm)->bunVM);
             backlog.append(fd, kind, *queued);
         }
     }
 
     if (queued) {
-        Bun__VmHandle__refKeepAlive(queued->writer.get(), 1);
+        Bun__VmHandle__refKeepAliveOf(queued->writer.get(), queued->addressee, 1);
         auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
         unsettled.append({ queued.releaseNonNull(), JSC::Strong<JSC::JSPromise>(vm, promise) });
         return promise;

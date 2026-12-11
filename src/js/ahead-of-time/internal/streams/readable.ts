@@ -1256,6 +1256,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
       // handler in flow(), but adding and removing repeatedly is
       // too slow.
       ondrain = pipeOnDrain(src, dest);
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
       dest.on("drain", ondrain);
     }
   }
@@ -1331,6 +1332,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
     $debug("unpipe");
     src.unpipe(dest);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(unpipe);
 
   // Tell the dest that it's being piped to.
   dest.emit("pipe", src);

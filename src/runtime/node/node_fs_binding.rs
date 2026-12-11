@@ -23,6 +23,7 @@ use crate::node::fs::{
 fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
+    may_wait_for_peer: bool,
     dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
@@ -38,12 +39,17 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     }
 
     move_waiting_descriptors();
-    let result = js_threads::blocking(|| {
-        crate::jsc_hooks::with_node_fs(vm, |node_fs| {
-            node_fs.vm = Some(vm);
-            dispatch(node_fs, &args)
+    let result = if may_wait_for_peer && js_threads::shares_vm() {
+        // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
+        unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default(), &args)) }
+    } else {
+        js_threads::blocking(|| {
+            crate::jsc_hooks::with_node_fs(vm, |node_fs| {
+                node_fs.vm = Some(vm);
+                dispatch(node_fs, &args)
+            })
         })
-    });
+    };
     match result {
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => {
@@ -69,7 +75,12 @@ fn run_sync<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
 where
     Op<{ F }>: NodeFSDispatch<R, A>,
 {
-    run_sync_with::<R, A>(cx, args, |node_fs, args| {
+    use NodeFSFunctionEnum::{AppendFile, Open, Read, ReadFile, Readv, Write, WriteFile, Writev};
+    let may_wait_for_peer = matches!(
+        F,
+        AppendFile | Open | Read | ReadFile | Readv | Write | WriteFile | Writev
+    );
+    run_sync_with::<R, A>(cx, args, may_wait_for_peer, |node_fs, args| {
         NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
     })
 }
@@ -220,7 +231,7 @@ impl Binding {
 
     /// `callSync(.cp)`.
     pub(crate) fn cp_sync(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        run_sync_with::<(), args::Cp<'static>>(cx, args, |node_fs, args| {
+        run_sync_with::<(), args::Cp<'static>>(cx, args, false, |node_fs, args| {
             node_fs.cp(args, Flavor::Sync)
         })
     }

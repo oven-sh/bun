@@ -42,11 +42,15 @@ bun run.mjs --corpus=path/to/vscode --bun=path/to/bun --cores=4 parse tasks
   version is the same program on one core.
 - **Workers** are running, and each has its copy of the input, before the clock
   starts. They use shared memory, batches and flat encodings where those help.
+- Only Workers import `lib/pool.mjs`, because that slows some programs even when
+  it is unused. Their speedup includes that cost. In a program that has Workers,
+  `--compile-flag=--conditions=pool` imports it into the other variants too.
 - The serial versions run on one core, and the JavaScript has no threads built
   in. A speedup is over the serial version in the same language, so slower code
   gets a better speedup for the same overhead.
 - In `trees`, tuned Go allocates a parent before its children, so its walk reads
   memory in order. The others allocate the children first.
+- In `dag`, each language uses the sort of its own library.
 - `spawn` and `ping` do no work, and are fastest on one core. `fanout` and
   `handoff` do work that is equally fast in both languages. Winning them on time
   takes a speedup of 1.4 on two cores, and of 2 on more.

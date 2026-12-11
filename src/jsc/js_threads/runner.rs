@@ -6,7 +6,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use bun_threading::Guarded;
 
 use super::Blocking;
 use super::loader::SharedLoaderSettings;
+use super::seats;
 use super::settings::SharedSettings;
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{ExitHandler, InitOptions, VirtualMachine, isBunTest, runtime_hooks};
@@ -31,6 +32,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__resume(vm: &VM);
     safe fn Bun__JSThreads__willUseEventLoop();
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
+    safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
@@ -58,7 +60,7 @@ pub struct Group {
     pub(crate) settings: SharedSettings,
     pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
-    exiting: AtomicPtr<VirtualMachine>,
+    exiting: AtomicU64,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -103,7 +105,7 @@ impl Group {
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
-            exiting: AtomicPtr::default(),
+            exiting: AtomicU64::new(NO_THREAD),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -226,14 +228,20 @@ impl VirtualMachine {
     }
 }
 
+const NO_THREAD: u64 = u64::MAX;
+
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
-    let _blocking = Blocking::enter();
+    let vm = VirtualMachine::get();
+    let blocking = (!super::shares_vm() || !vm.script_allowed()).then(Blocking::enter);
     let start = Instant::now();
     while !is_done() {
         if start.elapsed() > patience {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        match blocking {
+            Some(_) => std::thread::sleep(Duration::from_millis(1)),
+            None => seats::let_others_run(vm),
+        }
     }
     true
 }
@@ -247,13 +255,13 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     let Some(Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
         return false;
     };
-    let (nobody, this) = (core::ptr::null_mut(), core::ptr::from_ref(vm).cast_mut());
+    let this = Bun__JSThreads__currentID(vm.jsc_vm());
     if exiting.load(Ordering::Relaxed) == this {
         return false;
     }
     let may_go_on = || {
         !vm.script_allowed()
-            || (exiting.compare_exchange(nobody, this, Ordering::Acquire, Ordering::Relaxed))
+            || (exiting.compare_exchange(NO_THREAD, this, Ordering::Acquire, Ordering::Relaxed))
                 .is_ok()
     };
     if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
@@ -268,7 +276,7 @@ pub fn did_not_exit(vm: &VirtualMachine) {
     if let Some(group) = vm.js_thread_group()
         && vm.script_allowed()
     {
-        (group.exiting).store(core::ptr::null_mut(), Ordering::Release);
+        (group.exiting).store(NO_THREAD, Ordering::Release);
     }
 }
 
@@ -295,6 +303,10 @@ fn exit_if_requested(vm: &VirtualMachine) {
 
 #[cold]
 pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+    if vm.is_js_thread() && !vm.is_shutting_down.get() {
+        vm.is_idle_js_thread.store(true, Ordering::SeqCst);
+        seats::take_news(vm);
+    }
     exit_if_requested(vm);
     if !vm.jsc_vm().is_entered() {
         vm.take_realm_settings();
@@ -359,11 +371,13 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         return unsafe { bun_uws::free_thread_loop() };
     };
     configure(vm);
+    seats::create(vm);
 
     // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
     unsafe {
         Bun__JSThreads__call(body);
         VirtualMachine::free_js_thread(VirtualMachine::get_mut_ptr());
+        seats::destroy();
     }
 }
 
@@ -454,7 +468,12 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
     let tasks = event_loop.queued_task_count()
         + event_loop.immediate_task_count()
         + usize::from(event_loop.has_yield_tasks())
-        + usize::from(event_loop.has_pending_refs())
+        + event_loop
+            .concurrent_ref
+            .load(Ordering::Relaxed)
+            .cast_unsigned() as usize
+        + seats::count_news()
+        + usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get())
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();
     let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();
@@ -483,7 +502,13 @@ pub fn perform_checkpoint(vm: &VirtualMachine) {
 /// `function` is a `ScopedLambda<void()>`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
-    let vm = VirtualMachine::get();
+    // SAFETY: fn contract.
+    with_thread_set_aside(VirtualMachine::get(), || unsafe {
+        Bun__JSThreads__call(function)
+    });
+}
+
+pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
     let flags = [
         &vm.is_inside_deferred_task_queue,
         &vm.suppress_microtask_drain,
@@ -494,18 +519,21 @@ unsafe extern "C" fn Bun__JSThreads__setThreadAside(function: *const c_void) {
     let values = flags.map(|flag| flag.take());
     let context = vm.entered_context.take();
     let count = vm.event_loop().entered_event_loop_count.replace(1);
-    // SAFETY: fn contract.
-    unsafe { Bun__JSThreads__call(function) };
+    let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
+    let result = f();
+    if let Some(depth) = shell_depth {
+        super::DEBUG_SHELL_DEPTH.set(depth);
+    }
     vm.event_loop().entered_event_loop_count.set(count);
     vm.entered_context.set(context);
     for (flag, value) in flags.into_iter().zip(values) {
         flag.set(value);
     }
+    result
 }
 
 // HOST_EXPORT(Bun__JSThreads__runEventLoop, c)
 pub fn run_until_thread_ends(vm: &VirtualMachine) {
-    vm.is_idle_js_thread.store(false, Ordering::Relaxed);
     vm.event_loop().entered_event_loop_count.set(0);
     let group = vm.js_thread_group().expect("a thread has a group");
     loop {
@@ -517,10 +545,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             break;
         }
         close_what_is_left(vm);
-        if !vm.script_allowed() || try_become_idle(vm) {
+        if !vm.script_allowed() || (try_become_idle(vm) && seats::try_release(false)) {
             break;
         }
     }
+    seats::try_release(true);
     vm.close_sqlite_databases_for_exit();
     bun_core::Output::flush();
     vm.event_loop().entered_event_loop_count.set(1);
@@ -538,6 +567,7 @@ fn close_what_is_left(vm: &VirtualMachine) {
         if !vm.script_allowed()
             || !vm.is_event_loop_alive_despite_errors()
             || vm.event_loop().has_concurrent_tasks()
+            || seats::has_news()
         {
             return;
         }
@@ -573,7 +603,7 @@ pub(crate) unsafe fn did_post_task(vm: *const VirtualMachine) {
 fn run_event_loop(vm: &VirtualMachine) {
     while vm.script_allowed() {
         vm.tick();
-        if !vm.script_allowed() || !vm.is_event_loop_alive_despite_errors() {
+        if !vm.script_allowed() || !(vm.is_event_loop_alive_despite_errors() || seats::has_news()) {
             break;
         }
         match vm.imports_that_alone_keep_js_thread() {
@@ -622,6 +652,7 @@ pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
 // HOST_EXPORT(Bun__JSThreads__willDestroyVM, c)
 pub fn will_destroy_vm(vm: &VirtualMachine) {
     vm.event_loop().entered_event_loop_count.set(0);
+    seats::will_destroy_vm(vm);
     vm.stop_js_thread();
 }
 

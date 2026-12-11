@@ -4769,8 +4769,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if is_require {
                 let import = self.transform_cjs_require_variable_declaration(d);
                 match hir[pat].kind {
-                    // A binding with a dynamic property name can't be a named import. Its declaration imports the
-                    // bindings that can be, and declares the others with their types.
+                    // A dynamic, nested or rest binding can't be a named import. Its declaration imports the bindings
+                    // that can be, and declares the others with their types.
                     PatKind::Object(props) if !can_transform_cjs_require_to_import(hir, d) => {
                         partial_imports.extend(import);
                         let declared =

@@ -605,7 +605,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
 /// `canTransformCjsRequireToImport`
 pub(super) fn can_transform_cjs_require_to_import(hir: &hir::File, d: VarDeclId) -> bool {
     match hir[hir[d].pat].kind {
-        PatKind::Object(props) => !props.iter().any(|p| has_dynamic_property_name(hir, p)),
+        PatKind::Object(props) => (props.iter()).all(|p| is_cjs_require_importable_binding(hir, p)),
         _ => true,
     }
 }
@@ -614,10 +614,5 @@ pub(super) fn can_transform_cjs_require_to_import(hir: &hir::File, d: VarDeclId)
 pub(super) fn is_cjs_require_importable_binding(hir: &hir::File, p: PatPropId) -> bool {
     matches!(hir[hir[p].value].kind, PatKind::Ident(_))
         && !hir[p].is_rest
-        && !has_dynamic_property_name(hir, p)
-}
-
-/// `IsDynamicName(elem.PropertyName())` for the binding element `p`.
-fn has_dynamic_property_name(hir: &hir::File, p: PatPropId) -> bool {
-    matches!(hir[p].key, PropKey::Computed(name) if is_dynamic_name(hir, name))
+        && !matches!(hir[p].key, PropKey::Computed(name) if is_dynamic_name(hir, name))
 }

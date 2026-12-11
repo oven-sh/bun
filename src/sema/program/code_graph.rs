@@ -299,7 +299,7 @@ mod tests {
     fn role_follows_tree() {
         for (kind, is_js, expected) in TREES {
             let session = Session::new();
-            let mut hir = hir::File::empty_in(session.arena(), &session);
+            let mut hir = hir::File::empty_in(session.arena());
             hir.kind = kind;
             hir.is_js = is_js;
             assert_eq!(

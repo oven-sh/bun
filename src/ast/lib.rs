@@ -612,16 +612,6 @@ impl Location {
         Ok(())
     }
 
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.file.len();
-        cost += self.namespace.len();
-        if let Some(text) = &self.line_text {
-            cost += text.len();
-        }
-        cost
-    }
-
     pub fn init_or_null(_source: Option<&Source>, r: Range) -> Option<Location> {
         Self::init_or_null_impl(_source, r, None)
     }
@@ -719,15 +709,6 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.text.len();
-        if let Some(loc) = &self.location {
-            cost += loc.memory_cost();
-        }
-        cost
-    }
-
     pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
         &self,
         to: &mut impl fmt::Write,
@@ -970,15 +951,6 @@ impl Default for Msg {
 }
 
 impl Msg {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.data.memory_cost();
-        for note in self.notes.iter() {
-            cost += note.memory_cost();
-        }
-        cost
-    }
-
     // `to_js`/`from_js` live as extension-trait methods in `bun_logger_jsc`.
 
     pub fn write_format<const ENABLE_ANSI_COLORS: bool>(
@@ -1322,10 +1294,6 @@ impl Log {
             text: text.into_text(),
             location,
         }
-    }
-
-    pub fn memory_cost(&self) -> usize {
-        (self.msgs).with_taken(|msgs| msgs.iter().map(Msg::memory_cost).sum())
     }
 
     #[inline]

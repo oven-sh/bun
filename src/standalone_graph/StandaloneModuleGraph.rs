@@ -1099,10 +1099,10 @@ impl File {
                 let mut stored =
                     SourceMap::ParsedSourceMap::from_internal(parts.mapping_blob.into());
 
-                // PERF: `external_source_names` is `Vec<Box<[u8]>>` so we
+                // PERF: `external_source_names` owns its names so we
                 // copy the section bytes. Could switch
                 // the field to `Vec<&'static [u8]>` for the standalone path.
-                let file_names: Vec<Box<[u8]>> = (parts.file_names.iter())
+                let file_names: Box<[Box<[u8]>]> = (parts.file_names.iter())
                     .map(|name| Box::from(serialized.get(name.get()).unwrap_or_default()))
                     .collect();
                 let decompressed_contents_slice: Vec<std::sync::OnceLock<Vec<u8>>> =

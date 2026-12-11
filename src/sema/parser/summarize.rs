@@ -781,7 +781,7 @@ pub fn with_summary<R>(
                 then(*file, atoms)
             }
             Summary::InPlace(file) => {
-                let mut file = file.lend(arena, session);
+                let mut file = file.lend(arena);
                 file.finish_nodes();
                 file.text = std::borrow::Cow::Borrowed(text);
                 then(file, atoms)

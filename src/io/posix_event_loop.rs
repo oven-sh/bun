@@ -66,12 +66,6 @@ use crate::{EventLoopCtx, EventLoopCtxKind, FileType};
 // FilePoll
 // ──────────────────────────────────────────────────────────────────────────
 
-// `KQueueGenerationNumber` is `usize` on macOS-debug, else a zero-size sentinel.
-#[cfg(all(target_os = "macos", debug_assertions))]
-type KQueueGenerationNumber = usize;
-#[cfg(not(all(target_os = "macos", debug_assertions)))]
-type KQueueGenerationNumber = u8; // Note: conceptually zero-width; smallest Rust int is u8. Gated by cfg below.
-
 // Debug-only diagnostic; `Relaxed` (no synchronization implied).
 #[cfg(all(target_os = "macos", debug_assertions))]
 static MAX_GENERATION_NUMBER: core::sync::atomic::AtomicUsize =
@@ -116,21 +110,37 @@ const EV_EOF: u16 = 0x8000;
 pub struct FilePoll {
     fd: Fd,
     flags: Cell<FlagsSet>,
-    owner: Cell<Owner>,
+    state: Cell<State>,
 
     /// We re-use FilePoll objects to avoid allocating new ones.
     ///
     /// That means we might run into situations where the event is stale.
     /// on macOS kevent64 has an extra pointer field so we use it for that
     /// linux doesn't have a field like that
-    generation_number: KQueueGenerationNumber,
-    next_to_free: Cell<*mut FilePoll>,
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    generation_number: usize,
 
     /// Where it is registered and counted, and whose `Store` the slot is from.
     event_loop: EventLoopCtx,
 }
 
+#[derive(Copy, Clone)]
+enum State {
+    Owned(Owner),
+    /// Dropped by its owner: events are ignored. `next` links the slots whose free is deferred.
+    Released {
+        next: *mut FilePoll,
+    },
+}
+
 impl FilePoll {
+    fn generation_number(&self) -> usize {
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        return self.generation_number;
+        #[cfg(not(all(target_os = "macos", debug_assertions)))]
+        0
+    }
+
     pub fn has_flag(&self, flag: Flags) -> bool {
         self.flags.get().contains(flag)
     }
@@ -146,7 +156,14 @@ impl FilePoll {
     /// # Safety
     /// See [`crate::OwnedFilePoll::new`].
     pub(crate) unsafe fn set_owner(&self, owner: Owner) {
-        self.owner.set(owner);
+        self.state.set(State::Owned(owner));
+    }
+
+    pub(crate) fn owner(&self) -> Owner {
+        match self.state.get() {
+            State::Owned(owner) => owner,
+            State::Released { .. } => Owner::NULL,
+        }
     }
 
     fn update_flags(&self, updated: FlagsSet) {
@@ -204,7 +221,8 @@ impl FilePoll {
     fn reset(&self, force_unregister: bool) -> bool {
         let _ = self.unregister(force_unregister);
 
-        self.owner.set(Owner::NULL);
+        let next = ptr::null_mut();
+        self.state.set(State::Released { next });
         self.flags.take().contains(Flags::WasEverRegistered)
     }
 
@@ -329,7 +347,7 @@ impl FilePoll {
         syslog!(
             "register: FilePoll(0x{:x}, generation_number={}) {} ({})",
             std::ptr::from_ref(self) as usize,
-            self.generation_number,
+            self.generation_number(),
             <&'static str>::from(flag),
             fd
         );
@@ -384,7 +402,7 @@ impl FilePoll {
             // SAFETY: `watcher_fd` is the epoll instance of `loop_`, whose dispatch decodes a
             // `Pollable`. `reset` removes the entry, or leaves one that `EPOLLONESHOT` disarmed
             // when it fired, which is not reported again. `Store::put` then holds the slot back,
-            // marked `IgnoreUpdates`, until a tick returns, when no event fetched for it is left.
+            // as `Released`, until a tick returns, when no event fetched for it is left.
             let ctl = unsafe { linux::epoll_ctl(watcher_fd, op, fd.native(), &event) };
             self.set_flag(Flags::WasEverRegistered);
             if let Some(errno) = errno_sys(ctl, sys::Tag::epoll_ctl) {
@@ -411,7 +429,7 @@ impl FilePoll {
                     fflags: 0,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::ADD | one_shot_flag,
-                    ext: [self.generation_number as u64, 0],
+                    ext: [self.generation_number() as u64, 0],
                 },
                 Flags::Writable => kevent64_s {
                     ident: u64::try_from(fd.native()).expect("int cast"),
@@ -420,7 +438,7 @@ impl FilePoll {
                     fflags: 0,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::ADD | one_shot_flag,
-                    ext: [self.generation_number as u64, 0],
+                    ext: [self.generation_number() as u64, 0],
                 },
                 Flags::Process => kevent64_s {
                     ident: u64::try_from(fd.native()).expect("int cast"),
@@ -429,7 +447,7 @@ impl FilePoll {
                     fflags: NOTE::EXIT,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::ADD | one_shot_flag,
-                    ext: [self.generation_number as u64, 0],
+                    ext: [self.generation_number() as u64, 0],
                 },
                 Flags::Machport => kevent64_s {
                     ident: u64::try_from(fd.native()).expect("int cast"),
@@ -438,7 +456,7 @@ impl FilePoll {
                     fflags: 0,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::ADD | one_shot_flag,
-                    ext: [self.generation_number as u64, 0],
+                    ext: [self.generation_number() as u64, 0],
                 },
                 // System-wide memory pressure. ident is always 0; EV_CLEAR so each
                 // transition delivers once (matches libdispatch's registration).
@@ -449,7 +467,7 @@ impl FilePoll {
                     fflags: NOTE::MEMORYSTATUS_PRESSURE_WARN | NOTE::MEMORYSTATUS_PRESSURE_CRITICAL,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::ADD | EV::CLEAR | one_shot_flag,
-                    ext: [self.generation_number as u64, 0],
+                    ext: [self.generation_number() as u64, 0],
                 },
                 _ => unreachable!(),
             };
@@ -640,7 +658,7 @@ impl FilePoll {
         syslog!(
             "unregister: FilePoll(0x{:x}, generation_number={}) {}{} ({})",
             std::ptr::from_ref(self) as usize,
-            self.generation_number,
+            self.generation_number(),
             <&'static str>::from(flag),
             if both_directions { "+writable" } else { "" },
             fd
@@ -827,7 +845,7 @@ impl fmt::Display for FilePoll {
             f,
             "FilePoll(fd={}, generation_number={}) = {}",
             self.fd,
-            self.generation_number,
+            self.generation_number(),
             FlagsFormatter(self.flags.get())
         )
     }
@@ -875,7 +893,6 @@ pub enum Flags {
     Nonblocking,
 
     WasEverRegistered,
-    IgnoreUpdates,
 
     Socket,
     Tty,
@@ -987,7 +1004,10 @@ impl Store {
             let current = next;
             // SAFETY: `put` linked these slots of the hive, and nothing else names them.
             unsafe {
-                next = (*current).next_to_free.get();
+                next = match (*current).state.get() {
+                    State::Released { next } => next,
+                    State::Owned(_) => ptr::null_mut(),
+                };
                 self.hive.put(current);
             }
         }
@@ -1026,11 +1046,8 @@ impl Store {
             self.pending_free_head.set(poll);
         } else {
             // SAFETY: a slot on the list is live until `process_deferred_frees`.
-            unsafe { (*tail).next_to_free.set(poll) };
+            unsafe { (*tail).state.set(State::Released { next: poll }) };
         }
-
-        // SAFETY: caller contract.
-        unsafe { (*poll).set_flag(Flags::IgnoreUpdates) };
 
         vm.free_file_polls_after_tick();
     }
@@ -1056,22 +1073,19 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
         let poll = FilePoll {
             fd,
             flags: Cell::new(FlagsSet::empty()),
-            owner: Cell::new(owner),
-            next_to_free: Cell::new(ptr::null_mut()),
+            state: Cell::new(State::Owned(owner)),
             event_loop,
             #[cfg(all(target_os = "macos", debug_assertions))]
             // Single-threaded event loop so `Relaxed` ordering is sufficient.
             generation_number: MAX_GENERATION_NUMBER
                 .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                 .wrapping_add(1),
-            #[cfg(not(all(target_os = "macos", debug_assertions)))]
-            generation_number: 0,
         };
         let this = Self(event_loop.file_polls().hive.get_init(poll));
         syslog!(
             "FilePoll.init(0x{:x}, generation_number={}, fd={})",
             this.0.addr(),
-            this.generation_number,
+            this.generation_number(),
             fd
         );
         this
@@ -1163,9 +1177,9 @@ unsafe extern "C" fn Bun__internal_dispatch_ready_poll(loop_: &Loop, tagged_poin
     // SAFETY: tag matched FilePoll; pointer was set via Pollable::init in register_impl.
     // Not used once the owner runs, which may free the slot.
     let file_poll = unsafe { &*tag.as_file_poll() };
-    if file_poll.has_flag(Flags::IgnoreUpdates) {
+    let State::Owned(owner) = file_poll.state.get() else {
         return;
-    }
+    };
 
     let ev = loop_.current_ready_event();
 
@@ -1175,7 +1189,7 @@ unsafe extern "C" fn Bun__internal_dispatch_ready_poll(loop_: &Loop, tagged_poin
     let event = file_poll.on_epoll_event(&ev);
 
     // SAFETY: the contract of `OwnedFilePoll::new` and `FilePoll::set_owner`.
-    unsafe { __bun_run_io(file_poll.owner.get(), event) };
+    unsafe { __bun_run_io(owner, event) };
 }
 
 #[cfg(target_os = "macos")]

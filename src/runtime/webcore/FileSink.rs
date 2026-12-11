@@ -46,11 +46,7 @@ pub(crate) struct FileSink {
 
     // TODO: these fields are duplicated on writer()
     // we should not duplicate these fields...
-    pub(crate) pollable: Cell<bool>,
-    pub(crate) nonblocking: Cell<bool>,
     pub(crate) force_sync: Cell<bool>,
-
-    pub(crate) is_socket: Cell<bool>,
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
@@ -535,12 +531,10 @@ impl FileSink {
             return sys::Result::Ok(());
         }
 
-        // reshaped for borrowck — split into a local capture and apply after.
-        // R-2: out-params for `bun_io::open_for_writing` are local then `Cell::set`.
         let mut is_tty_out = false;
-        let mut pollable_out = self.pollable.get();
-        let mut is_socket_out = self.is_socket.get();
-        let mut nonblocking_out = self.nonblocking.get();
+        let mut pollable_out = false;
+        let mut is_socket_out = false;
+        let mut nonblocking_out = false;
         // `OpenForWritingInput` is impl'd for
         // `bun_io::PathOrFileDescriptor`, not `webcore::PathOrFileDescriptor`;
         // bridge by-value here. The borrowed slice is valid for the duration of
@@ -601,10 +595,6 @@ impl FileSink {
                 }
             }
         }
-        self.pollable.set(pollable_out);
-        self.is_socket.set(is_socket_out);
-        self.nonblocking.set(nonblocking_out);
-
         let file = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
@@ -630,10 +620,7 @@ impl FileSink {
             }
         }
 
-        match self
-            .writer
-            .start(self, event_loop, file, self.pollable.get())
-        {
+        match self.writer.start(self, event_loop, file, pollable_out) {
             sys::Result::Err(err) => return sys::Result::Err(err),
             sys::Result::Ok(()) => {
                 // Only keep the event loop ref'd while there's a pending write in progress.
@@ -645,15 +632,15 @@ impl FileSink {
                     let force_sync = self.force_sync.get() || is_tty_out;
                     self.writer.set_force_sync(force_sync);
 
-                    if self.nonblocking.get() {
+                    if nonblocking_out {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
                     }
 
-                    if self.is_socket.get() {
+                    if is_socket_out {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Socket);
                     } else if is_tty_out {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Tty);
-                    } else if self.pollable.get() {
+                    } else if pollable_out {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo);
                     }
                 }
@@ -1315,10 +1302,7 @@ impl FileSink {
             done: Cell::new(false),
             keep_alive_ref: Cell::new(None),
             source_pending_pull: Cell::new(false),
-            pollable: Cell::new(false),
-            nonblocking: Cell::new(false),
             force_sync: Cell::new(false),
-            is_socket: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
             run_pending_armed: Cell::new(false),

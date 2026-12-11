@@ -23,7 +23,7 @@ pub struct ParsedSourceMap {
     /// transpiled on-demand. If there are items, then it means this is a file
     /// loaded without transpilation but with external sources. This array
     /// maps `source_index` to the correct filename.
-    pub external_source_names: Vec<Box<[u8]>>,
+    pub external_source_names: Box<[Box<[u8]>]>,
     /// In order to load source contents from a source-map after the fact,
     /// a handle to the underlying source provider is stored, along with a
     /// load hint recording whether the map is known to be inline or external.
@@ -43,7 +43,7 @@ impl Default for ParsedSourceMap {
         Self {
             mappings: mapping::List::default(),
             internal: None,
-            external_source_names: Vec::new(),
+            external_source_names: Box::default(),
             underlying_provider: SourceContentPtr::NONE,
             standalone_module_graph: None,
         }

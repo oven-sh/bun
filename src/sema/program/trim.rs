@@ -91,7 +91,7 @@ impl<'s> Whole<'s> {
         rename_private_names(&mut hir, &bound, &files.atoms, module.file_name());
         let all = Parsed { hir, bound };
         let lists = arena.alloc(Parsed {
-            hir: hir::File::empty_in(arena, files.session),
+            hir: hir::File::empty_in(arena),
             bound: Bound::empty_in(arena),
         });
         macro_rules! copy {

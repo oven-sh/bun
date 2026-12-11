@@ -317,13 +317,17 @@ impl<C: JobContext> OwnedJob for C {
     }
 }
 
+struct JobVTable {
+    complete: unsafe fn(*mut JobHeader, &JsThread<'_>) -> JsResult<()>,
+    release_unrun: unsafe fn(*mut JobHeader),
+    cancel: unsafe fn(*mut JobHeader, StopReason),
+}
+
 /// The type-erased head of every [`Job<C>`] (one task tag serves every `C`),
 /// linked into its VM's [`JobList`] while the job is live.
 #[repr(C)]
 pub struct JobHeader {
-    complete: unsafe fn(*mut JobHeader, &JsThread<'_>) -> JsResult<()>,
-    release_unrun: unsafe fn(*mut JobHeader),
-    cancel: unsafe fn(*mut JobHeader, StopReason),
+    vtable: &'static JobVTable,
     prev: *mut JobHeader,
     next: *mut JobHeader,
     /// The context whose script scheduled the job: once it stops, the
@@ -374,7 +378,7 @@ impl JobList {
             // SAFETY: as `cancel_all`.
             unsafe {
                 if (*job).context == context {
-                    ((*job).cancel)(job, StopReason::Disposed);
+                    ((*job).vtable.cancel)(job, StopReason::Disposed);
                 }
                 job = (*job).next;
             }
@@ -388,7 +392,7 @@ impl JobList {
             // SAFETY: linked ⇒ live (jobs unlink, on this thread, before they
             // are freed); `cancel` neither frees nor unlinks.
             unsafe {
-                ((*job).cancel)(job, StopReason::VmTeardown);
+                ((*job).vtable.cancel)(job, StopReason::VmTeardown);
                 job = (*job).next;
             }
         }
@@ -439,17 +443,20 @@ impl<C: OwnedJob> Job<C> {
     fn create(cx: &JsThread<'_>, off: C::OffThread, js: C::Js) -> *mut WorkPoolTask {
         let job = heap::into_raw(Box::new(Self {
             header: JobHeader {
-                // SAFETY: (this and the entry below) the erased dispatchers are
-                // only reached through this header, so `p` is this `Job<C>`.
-                complete: |p, cx| unsafe { Self::complete(p.cast::<Self>(), cx) },
-                release_unrun: |p| {
-                    // SAFETY: as above.
-                    let (off, js) = unsafe { Self::take(p.cast::<Self>(), VirtualMachine::get()) };
-                    C::release(off, js);
-                },
-                // SAFETY: linked ⇒ live, and no thread borrows `shared` mutably.
-                cancel: |p, reason| unsafe {
-                    Shared::cancel(&(*p.cast::<Self>()).pooled.shared, reason)
+                vtable: &JobVTable {
+                    // SAFETY: (this and the entry below) the erased dispatchers are
+                    // only reached through this header, so `p` is this `Job<C>`.
+                    complete: |p, cx| unsafe { Self::complete(p.cast::<Self>(), cx) },
+                    release_unrun: |p| {
+                        // SAFETY: as above.
+                        let (off, js) =
+                            unsafe { Self::take(p.cast::<Self>(), VirtualMachine::get()) };
+                        C::release(off, js);
+                    },
+                    // SAFETY: linked ⇒ live, and no thread borrows `shared` mutably.
+                    cancel: |p, reason| unsafe {
+                        Shared::cancel(&(*p.cast::<Self>()).pooled.shared, reason)
+                    },
                 },
                 prev: core::ptr::null_mut(),
                 next: core::ptr::null_mut(),
@@ -639,7 +646,7 @@ impl Taskable for FinishedJob {
     type Payload = Self;
     fn release_unrun(job: Self) {
         // SAFETY: `job` owns it; JS thread with the heap alive.
-        unsafe { ((*job.0).release_unrun)(job.0) }
+        unsafe { ((*job.0).vtable.release_unrun)(job.0) }
     }
     fn context(job: &Self) -> crate::ContextId {
         // SAFETY: `job` owns it, and the field is not written after `create`.
@@ -665,7 +672,7 @@ impl FinishedJob {
             context => vm.context_of(context),
         };
         // SAFETY: as above.
-        unsafe { ((*self.0).complete)(self.0, &global.js_thread(context)) }
+        unsafe { ((*self.0).vtable.complete)(self.0, &global.js_thread(context)) }
     }
 }
 

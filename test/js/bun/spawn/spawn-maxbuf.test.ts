@@ -267,15 +267,14 @@ describe("lazy: true", () => {
 // With a `maxBuffer` that sets a limit, `lazy: true` is read like `lazy: false`.
 // So the same things keep the process alive, and the pipe is closed at its end.
 describe.each([false, true])("Bun.spawn with a maxBuffer and lazy: %p", lazy => {
-  // The child ends when the stdin that it inherits ends. The parent and the
-  // child share a stderr, so the order of their lines shows which ended first.
-  const spawnParent = (afterSpawn: string) =>
+  // The child ends when the stdin that it inherits ends. It shares its stderr with the parent.
+  const spawnParent = (afterSpawn: string, atChildEnd = "") =>
     Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `const child = Bun.spawn({
-          cmd: [process.execPath, "-e", 'await Bun.stdin.text(); console.error("child ended");'],
+          cmd: [process.execPath, "-e", ${JSON.stringify(`await Bun.stdin.text(); ${atChildEnd}`)}],
           stdin: "inherit",
           stdout: "pipe",
           stderr: "inherit",
@@ -297,13 +296,12 @@ describe.each([false, true])("Bun.spawn with a maxBuffer and lazy: %p", lazy => 
     const exitCode = await parent.exited;
     parent.stdin.end();
     const [stdout, stderr] = await Promise.all([parent.stdout.text(), parent.stderr.text()]);
-    // On Windows, and with `--no-orphans`, the child ends with the parent and prints nothing.
-    expect(["parent ended\n", "parent ended\nchild ended\n"]).toContain(stderr);
-    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "parent ended\n", exitCode: 0 });
   });
 
   test.concurrent("a stream that was taken keeps the process alive until its pipe closes", async () => {
-    await using parent = spawnParent("void child.stdout; child.unref();");
+    // The order of the two lines on the shared stderr shows which process ended first.
+    await using parent = spawnParent("void child.stdout; child.unref();", 'console.error("child ended");');
     // The child can end at once. The parent still has to wait for the end of its pipe.
     parent.stdin.end();
     const [stdout, stderr, exitCode] = await Promise.all([parent.stdout.text(), parent.stderr.text(), parent.exited]);
@@ -311,14 +309,24 @@ describe.each([false, true])("Bun.spawn with a maxBuffer and lazy: %p", lazy => 
   });
 
   test.concurrent.skipIf(isWindows)("a stream that was taken and never read releases its fd", async () => {
-    const spawns = 20;
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `const { readdirSync } = require("fs");
-        const openFds = () => readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length;
-        async function once() {
+        `const { fstatSync, readdirSync } = require("fs");
+        // A "pipe" stdio is a socket. Other fds, which can close later than the pipe, are not counted.
+        const isSocket = fd => {
+          try {
+            return fstatSync(Number(fd)).isSocket();
+          } catch {
+            return false;
+          }
+        };
+        const openSockets = () =>
+          readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").filter(isSocket).length;
+        const before = openSockets();
+        let counted = false;
+        for (let i = 0; i < 20; i++) {
           const child = Bun.spawn({
             cmd: ["sh", "-c", "echo hi"],
             stdin: "ignore",
@@ -327,25 +335,21 @@ describe.each([false, true])("Bun.spawn with a maxBuffer and lazy: %p", lazy => 
             lazy: ${lazy},
             maxBuffer: 1000,
           });
+          counted ||= openSockets() > before;
           void child.stdout;
           await child.exited;
         }
-        await once();
-        const before = openFds();
-        for (let i = 0; i < ${spawns}; i++) await once();
         // A pipe can reach its end after the exit of its child.
-        for (let i = 0; i < 100 && openFds() > before; i++) await Bun.sleep(10);
-        console.log(JSON.stringify({ leaked: openFds() - before }));`,
+        for (let i = 0; i < 200 && openSockets() > before; i++) await Bun.sleep(10);
+        console.log(JSON.stringify({ counted, leaked: openSockets() - before }));`,
       ],
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toBe("");
-    // One fd for each spawn stays open when the end of the pipe is not read.
-    expect(JSON.parse(stdout).leaked).toBeLessThan(spawns / 4);
-    expect(exitCode).toBe(0);
+    // One socket for each of the 20 spawns stays open when the end of its pipe is not read.
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: '{"counted":true,"leaked":0}\n', stderr: "", exitCode: 0 });
   });
 });
 

@@ -2254,14 +2254,16 @@ impl<'p, 's> Checker<'p, 's> {
                 if annotation.is_some() {
                     return Some(self.type_from_node(file, annotation));
                 }
+                // `{ a = e }` is a `ShorthandPropertyAssignment`, the parent of `a` and of `e`:
+                // `getContextualTypeForObjectLiteralElement`.
+                if op.is_none()
+                    && matches!(self.bound(file).parent_of_expr(parent), Parent::Prop(p) if hir[p].kind == PropKind::Shorthand)
+                {
+                    return self.contextual_type(file, parent, context_flags);
+                }
                 if e != value || !matches!(op, None | Some(BinOp::Or | BinOp::Nullish | BinOp::And))
                 {
                     return None;
-                }
-                // `{ a = e }` is a `ShorthandPropertyAssignment`: `getContextualTypeForObjectLiteralElement`.
-                if matches!(self.bound(file).parent_of_expr(parent), Parent::Prop(p) if hir[p].kind == PropKind::Shorthand)
-                {
-                    return self.contextual_type(file, parent, context_flags);
                 }
                 let mut leftmost = target;
                 while !is_parenthesized(hir, leftmost) {

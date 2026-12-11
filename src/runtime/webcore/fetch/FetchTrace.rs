@@ -11,6 +11,7 @@ use bun_jsc::{
     StrongOptional, Weak, bun_string_jsc,
 };
 use bun_ptr::RefPtr;
+use bun_sys::net::ZonedIpText;
 
 /// Keep in sync with internal/undici_channels.ts
 #[repr(i32)]
@@ -243,7 +244,9 @@ fn number(event: RequestEvent) -> JSValue {
 
 fn ip_to_js(global: &JSGlobalObject, address: Option<SocketAddr>) -> JsResult<JSValue> {
     match address {
-        Some(address) => BunString::create_format(format_args!("{}", address.ip())).into_js(global),
+        Some(address) => {
+            bun_string_jsc::create_utf8_for_js(global, &ZonedIpText::new(address, None))
+        }
         None => Ok(JSValue::UNDEFINED),
     }
 }

@@ -1,6 +1,6 @@
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::marker::PhantomData;
-use core::net::{IpAddr, SocketAddr};
+use core::net::{IpAddr, SocketAddr, SocketAddrV6};
 use core::ptr::{self, NonNull};
 
 use bun_boringssl_sys::OwnedSslCtx;
@@ -224,24 +224,25 @@ impl us_socket_t {
         Ok(&buf[..usize::try_from(length).expect("int cast")])
     }
 
-    /// One `getsockname()`. `None` when it fails or the address is no IP address.
+    /// One `getsockname()`, with the scope id of an IPv6 address. `None` when it fails or the address is no IP address.
     pub(crate) fn local_endpoint(&self) -> Option<SocketAddr> {
         self.endpoint(c::us_get_local_address_info)
     }
 
-    /// One `getpeername()`. `None` when it fails or the address is no IP address.
+    /// One `getpeername()`, as [`Self::local_endpoint`].
     pub(crate) fn remote_endpoint(&self) -> Option<SocketAddr> {
         self.endpoint(c::us_get_remote_address_info)
     }
 
     fn endpoint(&self, get_address_info: c::GetAddressInfo) -> Option<SocketAddr> {
-        let (mut ip, mut port) = ([0; 16], 0);
-        let ip = match get_address_info(&mut ip, self, &mut port) {
-            4 => IpAddr::from(*ip.first_chunk::<4>()?),
-            16 => IpAddr::from(ip),
+        let (mut ip, mut port, mut scope_id) = ([0; 16], 0, 0);
+        let length = get_address_info(&mut ip, self, &mut port, &mut scope_id);
+        let port = u16::try_from(port).ok()?;
+        Some(match length {
+            4 => SocketAddr::new(IpAddr::from(*ip.first_chunk::<4>()?), port),
+            16 => SocketAddrV6::new(ip.into(), port, 0, scope_id).into(),
             _ => return None,
-        };
-        Some(SocketAddr::new(ip, u16::try_from(port).ok()?))
+        })
     }
 
     pub(crate) fn set_timeout(&self, seconds: u32) {
@@ -490,7 +491,7 @@ pub(crate) mod c {
     use super::*;
 
     pub(super) type GetAddressInfo =
-        extern "C" fn(&mut [u8; 16], &us_socket_t, &mut c_int) -> c_uint;
+        extern "C" fn(&mut [u8; 16], &us_socket_t, &mut c_int, &mut c_uint) -> c_uint;
 
     // Every C-side decl takes `us_socket_r` (= `us_socket_t* nonnull_arg`), so
     // mirror that here — passing null is UB and the typed methods above never do.
@@ -519,11 +520,13 @@ pub(crate) mod c {
             buf: &mut [u8; 16],
             s: &us_socket_t,
             port: &mut c_int,
+            scope_id: &mut c_uint,
         ) -> c_uint;
         pub(super) safe fn us_get_local_address_info(
             buf: &mut [u8; 16],
             s: &us_socket_t,
             port: &mut c_int,
+            scope_id: &mut c_uint,
         ) -> c_uint;
         pub(super) safe fn us_socket_timeout(s: &us_socket_t, seconds: c_uint);
         pub(super) safe fn us_socket_nodelay(s: &us_socket_t, enable: c_int);

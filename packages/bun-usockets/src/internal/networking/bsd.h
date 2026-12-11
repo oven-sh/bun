@@ -212,6 +212,8 @@ char *bsd_addr_get_ip(struct bsd_addr_t *addr);
 int bsd_addr_get_ip_length(struct bsd_addr_t *addr);
 
 int bsd_addr_get_port(struct bsd_addr_t *addr);
+/* sin6_scope_id of an IPv6 address, 0 of any other. */
+unsigned int bsd_addr_get_scope_id(struct bsd_addr_t *addr);
 
 // called by dispatch_ready_poll. shared: another process can accept on fd too.
 LIBUS_SOCKET_DESCRIPTOR bsd_accept_socket(LIBUS_SOCKET_DESCRIPTOR fd, struct bsd_addr_t *addr, int shared);

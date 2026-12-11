@@ -856,6 +856,10 @@ int bsd_addr_get_port(struct bsd_addr_t *addr) {
     return addr->port;
 }
 
+unsigned int bsd_addr_get_scope_id(struct bsd_addr_t *addr) {
+    return addr->mem.ss_family == AF_INET6 ? ((struct sockaddr_in6 *) &addr->mem)->sin6_scope_id : 0;
+}
+
 #ifdef _WIN32
 /* Winsock's accept() on a non-blocking socket is two steps: it polls, then waits for the
  * connection it saw. If another holder of the socket takes that connection in between, the wait

@@ -9,6 +9,7 @@ use bun_http1::Response;
 use bun_jsc::bindgen::{Callable, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{DOMExceptionCode, JSArray, JSObject, JSString, JSValue, JsResult, WeakDomContext};
+use bun_sys::net::ZonedIpText;
 use bun_url::whatwg::URL;
 use bun_uws::SocketTCP;
 use bun_websocket::frame::Opcode;
@@ -51,11 +52,15 @@ fn step<'a>(event: RequestEvent) -> JsLocal<'a> {
     JsLocal::int32(event as i32)
 }
 
-fn address_to_js<'a>(heap: &JsHeap<'a>, address: Option<SocketAddr>) -> (JsLocal<'a>, JsLocal<'a>) {
-    address.map_or((JsLocal::UNDEFINED, JsLocal::UNDEFINED), |it| {
-        let ip = heap.create_latin1_string(it.ip().to_string().as_bytes());
-        (ip.as_value(), JsLocal::int32(it.port().into()))
-    })
+fn address_to_js<'a>(
+    heap: &JsHeap<'a>,
+    address: Option<SocketAddr>,
+) -> Result<'a, (JsLocal<'a>, JsLocal<'a>)> {
+    let Some(it) = address else {
+        return Ok((JsLocal::UNDEFINED, JsLocal::UNDEFINED));
+    };
+    let ip = heap.create_utf8_string(&ZonedIpText::new(it, None))?;
+    Ok((ip.as_value(), JsLocal::int32(it.port().into())))
 }
 
 fn create_strings<'a, 'h>(
@@ -217,11 +222,16 @@ impl WebSocket {
         let Some((request, tracer)) = request.zip(js::request_tracer(this, heap)) else {
             return Ok(());
         };
-        let (remote_address, remote_port) = address_to_js(heap, request.remote);
-        let (local_address, local_port) = address_to_js(heap, request.local);
+        let addresses = address_to_js(heap, request.remote)
+            .and_then(|remote| Ok((remote, address_to_js(heap, request.local)?)));
+        let Some(((remote_address, remote_port), (local_address, local_port))) =
+            allocated(cx, addresses)?
+        else {
+            return Ok(());
+        };
         let arguments = [
             step(RequestEvent::HeadSent),
-            heap.create_latin1_string(&request.head).as_value(),
+            cx.heap.create_latin1_string(&request.head).as_value(),
             JsLocal::int32(1),
             remote_address,
             remote_port,
@@ -313,12 +323,13 @@ impl WebSocket {
         let Some(hook) = self.hook_in(heap) else {
             return Ok(());
         };
-        let values = (heap.create_utf8_string(&handshake.status_text))
-            .and_then(|text| Ok((text, create_strings(heap, handshake.headers.iter())?)));
-        let Some((status_text, fields)) = allocated(cx, values)? else {
+        let values = (heap.create_utf8_string(&handshake.status_text)).and_then(|text| {
+            let fields = create_strings(heap, handshake.headers.iter())?;
+            Ok((text, fields, address_to_js(heap, handshake.local)?))
+        });
+        let Some((status_text, fields, (address, port))) = allocated(cx, values)? else {
             return Ok(());
         };
-        let (address, port) = address_to_js(&cx.heap, handshake.local);
         let arguments = [
             JsLocal::int32(SocketEvent::Open as i32),
             this.as_value().as_value(),

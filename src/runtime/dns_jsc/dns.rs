@@ -1421,8 +1421,9 @@ pub(crate) mod internal {
         (0..len)
             .map(|i| {
                 let address = addresses.get_index(global, i as u32)?.to_utf8(global)?;
-                match bun_core::ip_address::to_ip_address(address.slice()) {
-                    Some(ip) => Ok(Address::from_ip(ip, 0)),
+                // The parse of the connect paths: a `%zone` becomes the scope id.
+                match crate::socket::socket_address::parse_ip_address(address.slice(), 0) {
+                    Some(addr) => Ok(addr),
                     None => Err(global.throw_invalid_arguments(format_args!(
                         "addresses[{i}] is not an IPv4 or IPv6 literal"
                     ))),

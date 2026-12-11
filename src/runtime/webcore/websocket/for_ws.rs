@@ -5,6 +5,7 @@ use bun_jsc::array_buffer::PinnedArrayBuffer;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::fetch_headers::is_valid_header_value;
 use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject, JsResult, WeakDomContext};
+use bun_sys::net::ZonedIpText;
 use bun_url::whatwg::Parsed;
 use bun_websocket::deflate::Params;
 use bun_websocket::frame::Opcode;
@@ -140,7 +141,7 @@ pub(crate) fn detach(socket: Object<'_>) {
 
 pub(crate) fn remote_address(socket: &WebSocketRef) -> Option<WsRemoteAddress> {
     socket.remote_address().map(|it| WsRemoteAddress {
-        address: BunString::create_format(format_args!("{}", it.ip())),
+        address: BunString::clone_utf8(&ZonedIpText::new(it, None)),
         family: match it.is_ipv6() {
             true => WsAddressFamily::IPv6,
             false => WsAddressFamily::IPv4,

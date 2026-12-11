@@ -869,12 +869,13 @@ int us_connecting_socket_get_dns_error(struct us_connecting_socket_t *c) {
     return c->error_is_dns ? c->error : 0;
 }
 
-unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, int *port)
+unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, int *port, unsigned int *scope_id)
 {
     // This function is manual inlining + modification of
     //      us_socket_remote_address
     // To get { ip, port, is_ipv6 } for Bun.serve().requestIP()
     struct bsd_addr_t addr;
+    *scope_id = 0;
     if (bsd_remote_addr(us_poll_fd(&s->p), &addr)) {
         return 0;
     }
@@ -886,13 +887,15 @@ unsigned int us_get_remote_address_info(char *buf, struct us_socket_t *s, int *p
 
     memcpy(buf, bsd_addr_get_ip(&addr), length);
     *port = bsd_addr_get_port(&addr);
+    *scope_id = bsd_addr_get_scope_id(&addr);
 
     return length;
 }
 
-unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, int *port)
+unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, int *port, unsigned int *scope_id)
 {
     struct bsd_addr_t addr;
+    *scope_id = 0;
     if (bsd_local_addr(us_poll_fd(&s->p), &addr)) {
         return 0;
     }
@@ -904,6 +907,7 @@ unsigned int us_get_local_address_info(char *buf, struct us_socket_t *s, int *po
 
     memcpy(buf, bsd_addr_get_ip(&addr), length);
     *port = bsd_addr_get_port(&addr);
+    *scope_id = bsd_addr_get_scope_id(&addr);
 
     return length;
 }

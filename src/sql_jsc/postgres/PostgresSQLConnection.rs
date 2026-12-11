@@ -1,6 +1,7 @@
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope};
 use core::cell::Cell;
+use core::net::SocketAddr;
 use core::sync::atomic::Ordering;
 
 use crate::jsc::api::server_config::SSLConfig;
@@ -1050,33 +1051,32 @@ impl PostgresSQLConnection {
         };
 
         // The address of the peer: its name can resolve to another server by now.
-        let mut hostname = [0u8; 46];
+        let mut hostname = [0u8; "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295".len()];
         let mut hostname_len = 0;
         let mut port = 0;
         if handshake.strings.path().is_empty() {
-            let mut address = [0u8; 16];
-            let (peer, peer_port) = match socket {
-                Socket::SocketTcp(tcp) => (tcp.remote_address(&mut address), tcp.remote_port()),
-                Socket::SocketTls(tls) => (tls.remote_address(&mut address), tls.remote_port()),
+            let peer = match socket {
+                Socket::SocketTcp(tcp) => tcp.remote_endpoint(),
+                Socket::SocketTls(tls) => tls.remote_endpoint(),
             };
-            let (Some(peer), Some(peer_port)) = (peer, peer_port) else {
+            let Some(peer) = peer else {
                 return false;
-            };
-            let ip: std::net::IpAddr = match *peer {
-                [a, b, c, d] => std::net::Ipv4Addr::new(a, b, c, d).into(),
-                _ => match <[u8; 16]>::try_from(peer) {
-                    Ok(v6) => std::net::Ipv6Addr::from(v6).into(),
-                    Err(_) => return false,
-                },
             };
             use std::io::Write as _;
             let mut unwritten = &mut hostname[..];
-            if write!(unwritten, "{ip}").is_err() {
+            let written = match peer {
+                // connect() reaches a link-local peer only with the scope id, which is the index of an interface.
+                SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() != 0 => {
+                    write!(unwritten, "{}%{}", v6.ip(), v6.scope_id())
+                }
+                _ => write!(unwritten, "{}", peer.ip()),
+            };
+            if written.is_err() {
                 return false;
             }
             let unwritten = unwritten.len();
             hostname_len = hostname.len() - unwritten;
-            port = i32::from(peer_port);
+            port = i32::from(peer.port());
         }
 
         // SAFETY: the socket of a session is in a group of its context.

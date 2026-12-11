@@ -64,13 +64,10 @@ const told = "data: (socket, data) => resolve(data)";
 const ofServers = (member: string, classes: string, text: string[]) =>
   Object.fromEntries([`%HTTPServer%.prototype.${member} > ${classes}`].map(key => [key, text]));
 
-const stats = (bigint: boolean) => `import { statSync } from "node:fs";\nconst stats = statSync(".", { bigint: ${bigint} });`;
+const stats = (bigint: boolean) =>
+  `import { statSync } from "node:fs";\nconst stats = statSync(".", { bigint: ${bigint} });`;
 const callsOfFileSystem: Record<string, string[]> = {
-  statSync: [
-    'import { statSync } from "node:fs";\nstatSync(".")',
-    `${stats(false)}\nstats`,
-    `${stats(true)}\nstats`,
-  ],
+  statSync: ['import { statSync } from "node:fs";\nstatSync(".")', `${stats(false)}\nstats`, `${stats(true)}\nstats`],
   lstatSync: [
     'import { lstatSync } from "node:fs";\nlstatSync(".")',
     'import { lstatSync } from "node:fs";\nlstatSync(".", { bigint: true })',
@@ -101,7 +98,9 @@ Object.assign(globalThis, { nativeToJSONOfPerformance: Performance.prototype.toJ
 export const calls: Record<string, string[]> = {
   // The rows under the names of the classes are the constructors'. What native code makes is judged under the methods of the binding, as node:fs hands it on.
   "%Stats%": [`${stats(false)}\nnew stats.constructor(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)`],
-  "%BigIntStats%": [`${stats(true)}\nnew stats.constructor(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n)`],
+  "%BigIntStats%": [
+    `${stats(true)}\nnew stats.constructor(1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n, 14n)`,
+  ],
   // Only the node:fs of a compiled program holds the functions. A function and the method of its name make what they answer in the same code (node_fs.rs).
   ...Object.fromEntries(
     Object.entries(callsOfFileSystem).flatMap(([name, texts]) => [
@@ -118,8 +117,14 @@ export const calls: Record<string, string[]> = {
     ["atime", "birthtime", "ctime", "mtime"].flatMap(name => [
       [`%Stats%.prototype.${name} > Date`, [`${stats(false)}\nconst date = stats.${name};\ndate`]],
       [`%BigIntStats%.prototype.${name} > Date`, [`${stats(true)}\nconst date = stats.${name};\ndate`]],
-      [`%Stats%.prototype.${name}Instant > TemporalInstant`, [`${stats(false)}\nconst instant = stats.${name}Instant;\ninstant`]],
-      [`%BigIntStats%.prototype.${name}Instant > TemporalInstant`, [`${stats(true)}\nconst instant = stats.${name}Instant;\ninstant`]],
+      [
+        `%Stats%.prototype.${name}Instant > TemporalInstant`,
+        [`${stats(false)}\nconst instant = stats.${name}Instant;\ninstant`],
+      ],
+      [
+        `%BigIntStats%.prototype.${name}Instant > TemporalInstant`,
+        [`${stats(true)}\nconst instant = stats.${name}Instant;\ninstant`],
+      ],
     ]),
   ),
   "%Dirent%": ['import { Dirent } from "node:fs";\nnew Dirent("name", 1, "/path")'],
@@ -127,10 +132,14 @@ export const calls: Record<string, string[]> = {
   "PerformanceObserverEntryList.prototype.getEntries": [`${observed}\nlist.getEntries()`],
   "PerformanceObserverEntryList.prototype.getEntriesByName": [`${observed}\nlist.getEntriesByName("fresh-results")`],
   "PerformanceObserverEntryList.prototype.getEntriesByType": [`${observed}\nlist.getEntriesByType("mark")`],
-  "PerformanceObserver.prototype.takeRecords": ['const observer = new PerformanceObserver(() => {});\nobserver.observe({ entryTypes: ["mark"] });\nobserver.takeRecords()'],
+  "PerformanceObserver.prototype.takeRecords": [
+    'const observer = new PerformanceObserver(() => {});\nobserver.observe({ entryTypes: ["mark"] });\nobserver.takeRecords()',
+  ],
   // A mark and a measure have a toJSON() of their own.
   "PerformanceEntry.prototype.toJSON": ['PerformanceEntry.prototype.toJSON.call(performance.mark("fresh-results"))'],
-  "%IntlSegmentIterator%.prototype.next > ": ['const step = new Intl.Segmenter("en").segment("ab")[Symbol.iterator]().next();\nconst value = step.value;\nvalue'],
+  "%IntlSegmentIterator%.prototype.next > ": [
+    'const step = new Intl.Segmenter("en").segment("ab")[Symbol.iterator]().next();\nconst value = step.value;\nvalue',
+  ],
   "%Subprocess%.prototype.stdio": ['const child = Bun.spawn(["true"]);\nawait child.exited;\nchild.stdio'],
   "%ResourceUsage%.prototype.messages": ['const usage = Bun.spawnSync(["true"]).resourceUsage;\nusage.messages'],
   "%Histogram%.prototype.toJSON": ['import { createHistogram } from "node:perf_hooks";\ncreateHistogram().toJSON()'],
@@ -246,7 +255,11 @@ export const calls: Record<string, string[]> = {
   "FormData.prototype.entries": [`${form}\nform.entries()`],
   "FormData.prototype.keys": [`${form}\nform.keys()`],
   "FormData.prototype.values": [`${form}\nform.values()`],
-  "FormData.prototype.getAll": [`${form}\nform.getAll("text")`, `${form}\nform.getAll("file")`, `${form}\nform.getAll("none")`],
+  "FormData.prototype.getAll": [
+    `${form}\nform.getAll("text")`,
+    `${form}\nform.getAll("file")`,
+    `${form}\nform.getAll("none")`,
+  ],
   "FormData.prototype.toJSON": [`${form}\nform.toJSON()`, "new FormData().toJSON()"],
   "FormData.prototype.get > File": [`${form}\nform.get("file")`],
   "FormData.prototype.getAll > File": [`${form}\nform.getAll("file")[0]`],
@@ -421,6 +434,8 @@ export const calls: Record<string, string[]> = {
     'let asked;\nconst server = Bun.serve({\n  port: 0,\n  routes: {\n    "/:name": request => {\n      request.cookies.set("first", "1");\n      asked = request.clone().cookies;\n      return new Response("x");\n    },\n  },\n});\nawait fetch(new URL("/a", server.url));\nawait server.stop(true);\nasked',
   ],
   "%BlockList%": ['import { BlockList } from "node:net";\nnew BlockList()'],
+  "%MIMEParams%": ['import { MIMEParams } from "node:util";\nnew MIMEParams()'],
+  "%MIMEType%": ['import { MIMEType } from "node:util";\nnew MIMEType("text/plain;a=b")'],
   "%ChannelWrap%": ['import { Resolver } from "node:dns";\nnew (new Resolver()._handle.constructor)(-1, 4, 0)'],
   "%SocketAddress%": [
     'import { SocketAddress } from "node:net";\nnew SocketAddress({ address: "127.0.0.1", port: 1 })',
@@ -638,9 +653,12 @@ export const notCalled: Record<string, string> = {
   "%TypedArray%": alwaysThrows,
   "%LinkTimeConstant:arrayFromFastWithoutMapFn%": ofTheEngine,
   "%LinkTimeConstant:asyncFromSyncIteratorCreate%": ofTheEngine,
-  "%AsyncFromSyncIterator%.prototype.next": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
-  "%AsyncFromSyncIterator%.prototype.return": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
-  "%AsyncFromSyncIterator%.prototype.throw": "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.next":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.return":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
+  "%AsyncFromSyncIterator%.prototype.throw":
+    "the engine alone enters it, behind `for await` and `yield*` over an iterator that is not async: no text gets hold of such an object (ECMA-262 27.1.6)",
   "%LinkTimeConstant:iteratorHelperCreate%": ofTheEngine,
   "%LinkTimeConstant:makeTypeError%": ofTheEngine,
   "%LinkTimeConstant:newRejectedPromise%": ofTheEngine,
@@ -657,7 +675,8 @@ export const notCalled: Record<string, string> = {
   "bun:jsc.bytecodeOrderStats": "it answers only where the engine was started to record the order of bytecode",
   "bun:jsc.samplingProfilerStackTraces": "it answers only while the sampling profiler runs",
   "node:module.enableCompileCache": "it lays a folder for a cache into the user's temporary files",
-  "PerformanceServerTiming.prototype.toJSON": "no entry of this process has a server's timing: only a fetched resource has",
+  "PerformanceServerTiming.prototype.toJSON":
+    "no entry of this process has a server's timing: only a fetched resource has",
   "%CompilerHelpers%.arrayOfUndefined": ofTheCompiler,
   "%CompilerHelpers%.filledArray": ofTheCompiler,
   "%CompilerHelpers%.importRejectedByLoader": ofTheCompiler,
@@ -678,9 +697,6 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
   "native:Bindgen:node_util_binding.bind.ts:getDuplicateErrorFrameRanges": ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:parseEnv": ofOneModule("node:util"),
-  "native:NewCppFunction:JSFetchHeaders.cpp:jsFunctionPreviewFetchHeaders": ofOneModule("internal/util/inspect"),
-  "native:NewCppFunction:JSURLSearchParams.cpp:jsFunctionPreviewURLSearchParamsIterator":
-    ofOneModule("internal/util/inspect"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionPreviewEntries": ofOneModule("internal/util/inspect"),
   "native:NewCppFunction:WebLocks.cpp:jsFunctionWebLocksQuery": ofOneModule("internal/locks"),
   "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
@@ -693,7 +709,6 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:internalErrorEntries": ofOneModule("node:util"),
-  "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": ofOneModule("internal/url"),
   "native:NewCppFunction:BunCompiledModules.cpp:jsFunctionCallOwnFunctionsWithoutParameters": ofOneModule(
     "ahead-of-time/internal/primordials",
   ),

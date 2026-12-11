@@ -9,12 +9,11 @@
 #include "JSEnvironmentVariableMap.h"
 #include <JavaScriptCore/ObjectConstructor.h>
 
-#include "JSFetchHeaders.h"
-#include "JSURLSearchParams.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFetchHeaders.h"
+#include "GeneratedDOMURL.h"
+#include "GeneratedFormData.h"
 #include <JavaScriptCore/JSCallbackObject.h>
-#include "JSCookie.h"
-#include "JSCookieMap.h"
+#include "GeneratedCookie.h"
 
 namespace Bun {
 
@@ -126,20 +125,20 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
 #endif
 
         if (type == JSDOMWrapperType) {
-            if (auto* headers = dynamicDowncast<JSFetchHeaders>(value)) {
+            if (auto* headers = dynamicDowncast<Bun::Bindgen::Generated::JSHeaders>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, headers);
+                JSValue internalProperties = headers->toJSON(exec);
                 RETURN_IF_EXCEPTION(scope, {});
                 constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
 
-            if (auto* formData = dynamicDowncast<JSDOMFormData>(value)) {
+            if (auto* formData = dynamicDowncast<Bun::Bindgen::Generated::JSFormData>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, formData);
+                JSValue internalProperties = formData->toJSON(exec);
                 RETURN_IF_EXCEPTION(scope, {});
                 constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
@@ -147,30 +146,30 @@ JSValue BunInjectedScriptHost::getInternalProperties(VM& vm, JSGlobalObject* exe
             }
 
         } else if (type == JSAsJSONType) {
-            if (auto* params = dynamicDowncast<JSURLSearchParams>(value)) {
+            if (auto* params = dynamicDowncast<Bun::Bindgen::Generated::JSURLSearchParams>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, params);
+                JSValue internalProperties = params->toJSON(exec);
                 RETURN_IF_EXCEPTION(scope, {});
                 constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
 
-            if (auto* cookie = dynamicDowncast<JSCookie>(value)) {
+            if (auto* cookie = dynamicDowncast<Bun::Bindgen::Generated::JSCookie>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, cookie);
+                JSValue internalProperties = cookie->toJSON(exec);
                 RETURN_IF_EXCEPTION(scope, {});
                 constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});
                 return array;
             }
 
-            if (auto* cookieMap = dynamicDowncast<JSCookieMap>(value)) {
+            if (auto* cookieMap = dynamicDowncast<Bun::Bindgen::Generated::JSCookieMap>(value)) {
                 auto* array = constructEmptyArray(exec, nullptr);
                 RETURN_IF_EXCEPTION(scope, {});
-                JSValue internalProperties = WebCore::getInternalProperties(vm, exec, cookieMap);
+                JSValue internalProperties = cookieMap->toJSON(exec);
                 RETURN_IF_EXCEPTION(scope, {});
                 constructDataProperties(vm, exec, array, internalProperties);
                 RETURN_IF_EXCEPTION(scope, {});

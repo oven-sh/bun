@@ -24,8 +24,8 @@ use crate::{
 #[path = "bindgen/cells.rs"]
 mod cells;
 pub use cells::{
-    Collection, DirectValue, Fillable, Fresh, FreshIfFillable, Inherits, JsCellClass, JsHandle,
-    JsHidden, OrdinaryElements, Slots, WeakRealm, WeakValue, WeakWrapper,
+    Collection, DirectValue, Fillable, Fresh, FreshIfFillable, HiddenSlots, Inherits, JsCellClass,
+    JsHandle, JsHidden, OrdinaryElements, Slots, WeakObject, WeakRealm, WeakValue, WeakWrapper,
 };
 pub(crate) use cells::{Maybe, OrEmpty};
 #[path = "bindgen/extern_types.rs"]
@@ -104,6 +104,12 @@ impl<'a> JsHeap<'a> {
         self.global_object()
             .vm()
             .report_extra_memory_allocated(owner.0, size);
+    }
+
+    /// Drops `value`. To release a string can run the finalizer of an addon, which can throw.
+    #[inline]
+    pub fn release<T>(&self, value: T) -> crate::JsResult<()> {
+        self.unless_thrown(|| drop(value))
     }
 
     /// For a loop that can take long. `Err` once a timeout or `worker.terminate()` asks the script to stop.
@@ -452,6 +458,43 @@ impl<'a> JsHeap<'a> {
         Error::unthrown(self.global_object().create_type_error_instance(args))
     }
 
+    /// As [`type_error`](Self::type_error), for a message that can hold an unpaired surrogate.
+    #[cold]
+    pub fn type_error_of_parts<const N: usize>(
+        &self,
+        parts: [bun_core::EncodedSlice<'_>; N],
+    ) -> Error<'a> {
+        Error::with_message_of_parts(&parts, |message| {
+            crate::StringJsc::to_type_error_instance(message, self.global_object())
+        })
+    }
+
+    /// As [`error_with_code`](Self::error_with_code), for a message that can hold an unpaired surrogate.
+    #[cold]
+    pub fn error_with_code_of_parts<const N: usize>(
+        &self,
+        code: ErrorCode,
+        parts: [bun_core::EncodedSlice<'_>; N],
+    ) -> Error<'a> {
+        Error::with_message_of_parts(&parts, |message| {
+            code.with_message(self.global_object(), message)
+        })
+    }
+
+    /// As [`type_error`](Self::type_error), with these properties. Aborts if a name is an index.
+    #[cold]
+    pub fn type_error_with(
+        &self,
+        args: core::fmt::Arguments<'_>,
+        properties: impl IntoIterator<Item = (JsLocal<'a, crate::JSAtomString>, JsLocal<'a>)>,
+    ) -> Error<'a> {
+        let error = self.global_object().create_type_error_instance(args);
+        for (name, value) in properties {
+            extern_types::JSC__ErrorInstance__putUnderAtom(error, self, name, value);
+        }
+        Error::unthrown(error)
+    }
+
     /// As [`error`](Self::error), a `RangeError`.
     #[cold]
     pub fn range_error(&self, args: core::fmt::Arguments<'_>) -> Error<'a> {
@@ -480,6 +523,12 @@ impl<'a> JsHeap<'a> {
     #[cold]
     pub fn stack_overflow(&self) -> Error<'a> {
         Error::unthrown(extern_types::JSC__createStackOverflowError(self))
+    }
+
+    /// What `requiredArguments` throws, for a function whose arguments tell how many it takes.
+    #[cold]
+    pub fn not_enough_arguments(&self) -> Error<'a> {
+        Error::unthrown(extern_types::WebCore__createNotEnoughArgumentsError(self))
     }
 
     /// What [`JSGlobalObject::throw_string_too_long`] throws.
@@ -630,6 +679,16 @@ impl<'a> Error<'a> {
         Error(ErrorState::ToThrow(value), PhantomData, PhantomData)
     }
 
+    fn with_message_of_parts(
+        parts: &[bun_core::EncodedSlice<'_>],
+        create: impl FnOnce(&bun_core::String) -> JSValue,
+    ) -> Self {
+        match bun_core::WTFString::try_concat(parts.iter().copied()) {
+            Ok(message) => Self::unthrown(create(&bun_core::String::from_wtf(message))),
+            Err(error) => error.into(),
+        }
+    }
+
     /// `throw value`, once the body has returned.
     #[cold]
     pub fn from_value<T>(value: JsLocal<'a, T>) -> Self {
@@ -653,7 +712,11 @@ impl<'a> Error<'a> {
         match self.0 {
             ErrorState::Pending(error) => crate::host_fn::host_call_error_value(global, error),
             ErrorState::ToThrow(value) => {
-                let _ = global.throw_value(value);
+                if !global.has_exception() {
+                    crate::validation_scope!(scope, global);
+                    extern_types::Bun__Bindgen__throwToCaller(global, value);
+                    scope.assert_exception_presence_matches(true);
+                }
                 JSValue::ZERO
             }
         }
@@ -703,6 +766,12 @@ impl<'a> IntoError<'a> for JsError {
     #[inline(always)]
     fn into_error(self, _: &JsHeap<'a>) -> Error<'a> {
         Error::pending(self)
+    }
+}
+impl<'a> IntoError<'a> for bun_alloc::AllocError {
+    #[cold]
+    fn into_error(self, _: &JsHeap<'a>) -> Error<'a> {
+        self.into()
     }
 }
 impl<'a> IntoError<'a> for Stopped {
@@ -813,7 +882,7 @@ impl<'a, T> JsLocal<'a, T> {
     #[doc(hidden)]
     #[inline(always)]
     pub fn keep_alive(self) {
-        core::hint::black_box(self.0);
+        drop(crate::EnsureStillAlive(self.0));
     }
 }
 
@@ -970,9 +1039,15 @@ impl<'a> JsLocal<'a, JSString> {
     /// The characters of any string. A rope is resolved, which fails when there is no memory for it.
     #[inline]
     pub fn view(self, heap: &JsHeap<'a>) -> Result<'a, crate::JSStringView<'a>> {
-        self.cell()
-            .view(heap.global_object())
-            .map_err(Error::pending)
+        let cell = self.cell();
+        if let Some(characters) = cell
+            .flat_impl()
+            .map(bun_core::WTFStringImplExt::to_encoded_slice)
+        {
+            let (owner, view) = (cell, bun_core::StringView::from_encoded(characters));
+            return Ok(crate::JSStringView { cell, owner, view });
+        }
+        cell.view(heap.global_object()).map_err(Error::pending)
     }
 
     /// The first `N` characters, and 0 for those it does not have. Nothing is resolved.
@@ -1091,6 +1166,20 @@ impl<'a> JsLocal<'a, Callable> {
         let (heap, args) = (&cx.heap, JsLocal::to_js_slice(args).into());
         heap.empty_is_throw(|| {
             extern_types::JSC__JSObject__callDirectly(self, heap, this.as_value(), &args)
+        })
+    }
+
+    /// As [`call`](Self::call), for a loop: it also calls once the VM is stopping, and so ends with the termination.
+    #[inline]
+    pub fn call_in_loop<T, const N: usize>(
+        self,
+        cx: &mut JsScope<'a>,
+        this: JsLocal<'a, T>,
+        args: [JsLocal<'a>; N],
+    ) -> crate::JsResult<JsLocal<'a>> {
+        let (global, args) = (cx.global(), JsLocal::to_js_slice(&args).into());
+        crate::call_null_is_throw(global, || {
+            extern_types::JSC__JSObject__call(self, global, this.as_value(), &args).get()
         })
     }
 
@@ -1589,6 +1678,14 @@ impl<'a, T> JsWrapper<'a, T> {
         unsafe { self.0.byte_add(offset).cast::<&'a T>().read() }
     }
 
+    /// SAFETY: the object has the pointer of the ref that it holds at `offset`, and no member takes `&mut U`.
+    #[doc(hidden)]
+    #[inline]
+    pub unsafe fn guard_wrapped_at<U>(self, offset: usize) -> WrapperGuard<'a, U> {
+        // SAFETY: forwarded.
+        unsafe { WrapperGuard::from_parts(self.to_js(), self.0.byte_add(offset).cast().read()) }
+    }
+
     #[inline(always)]
     pub fn as_value(self) -> JsLocal<'a, JSObject> {
         JsLocal::from_raw(self.to_js())
@@ -1924,14 +2021,25 @@ pub mod to_js {
     ) -> Result<'a, JsLocal<'a>> {
         // SAFETY: forwarded; this cannot throw.
         Ok(JsLocal::from_raw(unsafe {
-            extern_types::Bun__Bindgen__createObject(
-                heap.global_ptr(),
-                first_member_name_index,
-                dictionary_index,
-                has_every_member,
-                values.as_ptr(),
-                values.len(),
-            )
+            match *values {
+                [first, second] if has_every_member => {
+                    extern_types::Bun__Bindgen__createObjectOfTwo(
+                        heap.global_ptr(),
+                        first_member_name_index,
+                        dictionary_index,
+                        first,
+                        second,
+                    )
+                }
+                _ => extern_types::Bun__Bindgen__createObject(
+                    heap.global_ptr(),
+                    first_member_name_index,
+                    dictionary_index,
+                    has_every_member,
+                    values.as_ptr(),
+                    values.len(),
+                ),
+            }
         }))
     }
 
@@ -2021,10 +2129,13 @@ pub fn hold_to_declared_type<'a>(
     member: &'static str,
     declared: &'static str,
 ) -> JSValue {
-    if !holds_results_to_declared_types() || returned.is_empty() || is_declared(returned) {
-        return returned;
+    if holds_results_to_declared_types() {
+        core::hint::cold_path();
+        if !returned.is_empty() && !is_declared(returned) {
+            return throw_outside_declared_type(cx, member, declared);
+        }
     }
-    throw_outside_declared_type(cx, member, declared)
+    returned
 }
 
 #[cold]

@@ -4,15 +4,15 @@
 #include "AsyncContextFrame.h"
 #include "BunProcess.h"
 #include "EventEmitter.h"
+#include "GeneratedDOMURL.h"
 #include "GeneratedDnsInternals.h"
 #include "GeneratedEvent.h"
 #include "GeneratedEventTarget.h"
+#include "GeneratedMIMEType.h"
 #include "GeneratedPerformance.h"
 #include "GeneratedTimer.h"
 #include "InternalModuleRegistry.h"
 #include "JSCommonJSModule.h"
-#include "JSMIMEParams.h"
-#include "JSURLSearchParams.h"
 #include "NodeVM.h"
 #include "RemovableFeatures.h"
 #include "StrongRootBlock.h"
@@ -2302,7 +2302,7 @@ private:
         } else if (info == InternalFieldTuple::info()) {
             put(record, Record::Tuple);
             putFields(operations, state);
-        } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<Bindgen::Generated::JSAbortSignal>() || cell->inherits<WebCore::JSURLSearchParams>() || cell->inherits<WebCore::JSMIMEParams>())) {
+        } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<Bindgen::Generated::JSAbortSignal>() || cell->inherits<Bindgen::Generated::JSURLSearchParams>() || cell->inherits<Bindgen::Generated::JSMIMEParams>())) {
             // How it is made depends on whether the object it is a part of is there.
             // What it holds may be all that leads to that object. These operations are only made to get there.
             for (auto& slot : state.properties) {

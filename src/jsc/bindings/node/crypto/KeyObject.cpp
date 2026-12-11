@@ -1,5 +1,5 @@
 #include "KeyObject.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSPublicKeyObject.h"
 #include "JSPrivateKeyObject.h"
 #include "helpers.h"
@@ -1816,7 +1816,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
 
     // BoringSSL has no STORE loaders.
     auto refusesURL = [&](JSValue value) {
-        if (!isPrivateKeyInput || !value.inherits<WebCore::JSDOMURL>())
+        if (!isPrivateKeyInput || !value.inherits<Bun::Bindgen::Generated::JSURL>())
             return false;
         ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to load private key through an OpenSSL STORE loader"_s);
         return true;

@@ -3173,16 +3173,11 @@ const previewEntries: {
   (value: object): unknown[];
   (value: object, isIterator: true): [entries: unknown[], isKeyValue: boolean];
 } = $newCppFunction("UtilInspect.cpp", "jsFunctionPreviewEntries", 2);
-const previewURLSearchParamsIterator: (value: object) => Key[] | undefined = $newCppFunction(
-  "JSURLSearchParams.cpp",
-  "jsFunctionPreviewURLSearchParamsIterator",
-  1,
+const previewURLSearchParamsIterator: (value: object) => Key[] | undefined = $bindgen(
+  "DOMURL.bind.ts",
+  "previewURLSearchParamsIterator",
 );
-const previewHeaders: (value: object) => Key[] | undefined = $newCppFunction(
-  "JSFetchHeaders.cpp",
-  "jsFunctionPreviewFetchHeaders",
-  1,
-);
+const previewHeaders: (value: object) => Key[] | undefined = $bindgen("FetchHeaders.bind.ts", "previewHeaders");
 function getPromiseDetails(promise: Promise<unknown>): [state: symbol, result: unknown] {
   const state = $peekPromiseStatus(promise);
   if (state !== 0) {

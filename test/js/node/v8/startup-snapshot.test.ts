@@ -464,8 +464,8 @@ test.concurrent("a built-in that makes a native binding for each call", async ()
       count(1);
       const before = count(0);
       const kept = count(100) - before;
-      const [first, second] = [internalBinding("icu"), internalBinding("icu")];`,
-      `return [kept, first === second, second.toASCII("\u00fc.test")]`,
+      const isShared = internalBinding("icu").toASCII === internalBinding("icu").toASCII;`,
+      `return [kept, isShared, internalBinding("icu").toASCII("\u00fc.test")]`,
     ),
   });
   const runWithInternals = (...args: string[]) => run(String(dir), ["--expose-internals", ...args]);

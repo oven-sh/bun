@@ -191,7 +191,10 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "node_cluster_binding.bind.ts", "sendHelperPrimary"),
   ),
 
-  extendAll(["NodeUrl"], ...nativeBindings("Cpp", "NodeURL.cpp", "Bun::createNodeURLBinding")),
+  extendAll(
+    ["NodeUrl"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "domainToASCII", "domainToUnicode", "idnaToASCII"),
+  ),
 
   extendAll(["NodeHttp", "Buffer"], ...nativeBindings("Cpp", "NodeHTTP.cpp", "createNodeHTTPInternalBinding")),
   extendAll(
@@ -428,9 +431,9 @@ export default b.declarations(
       "jsFunctionGetSourceConstructorName",
       "jsFunctionPreviewEntries",
     ),
-    ...nativeBindings("Cpp", "JSMIMEParams.cpp", "createJSMIMEBinding"),
-    ...nativeBindings("NewCppFunction", "JSFetchHeaders.cpp", "jsFunctionPreviewFetchHeaders"),
-    ...nativeBindings("NewCppFunction", "JSURLSearchParams.cpp", "jsFunctionPreviewURLSearchParamsIterator"),
+    ...nativeBindings("Bindgen", "MIMEType.bind.ts", "MIMEParams", "MIMEType"),
+    ...nativeBindings("Bindgen", "FetchHeaders.bind.ts", "previewHeaders"),
+    ...nativeBindings("Bindgen", "DOMURL.bind.ts", "previewURLSearchParamsIterator"),
   ),
   extendAll(
     ["NodeRepl"],

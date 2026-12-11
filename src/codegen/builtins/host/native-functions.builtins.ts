@@ -280,21 +280,6 @@ export default b.declarations(
       implementation: b.hostCall,
     }),
   ),
-  // What util.inspect shows of a Headers and of an iterator of URLSearchParams: strings, in an object and in arrays.
-  [
-    cpp("JSFetchHeaders.cpp", "jsFunctionPreviewFetchHeaders"),
-    cpp("JSURLSearchParams.cpp", "jsFunctionPreviewURLSearchParamsIterator"),
-  ].flatMap(path =>
-    b.static(path, {
-      args: { value: b.any.optional },
-      returns: b.union(b.plainData.fresh, b.undefined),
-      capability: "heap",
-      throws: true,
-      reads: externalState,
-      uses: { value: b.inspected },
-      implementation: b.hostCall,
-    }),
-  ),
   // src/runtime/node/histogram.rs, QrdeJob::to_js().
   b.layout("QuantileDensityEstimate", {
     probabilities: b.instance("Float64Array"),

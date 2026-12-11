@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::api::h2::connection::{Connection, FeedEnd, Sink, lib_error};
+use crate::api::h2::inbound_fields::InboundFields;
 use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
 use crate::api::h2::stream::{
     PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
@@ -32,7 +33,7 @@ use bun_http_types::h2::settings::{self, SettingId, Settings};
 use bun_http_types::h2::stream::{Event as StreamEvent, State};
 use bun_jsc::StringJsc as _;
 use bun_jsc::array_buffer::BinaryType;
-use bun_jsc::bindgen::{Callable, JsBytes, JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::rare_data::H2HeaderScratch;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
@@ -145,18 +146,6 @@ impl NativeSocket {
             self.closed.set(true);
         }
     }
-}
-
-unsafe extern "C" {
-    /// One-call materialization of a decoded header block: returns the
-    /// [rawHeadersArray, headersObject, sensitiveArray|undefined] tuple, or a
-    /// zero JSValue with a JS exception pending. See H2HeadersMaterializer.cpp.
-    fn Bun__h2__materializeHeaders(
-        global_object: &JSGlobalObject,
-        packed: *const u8,
-        meta: *const u32,
-        field_count: usize,
-    ) -> JSValue;
 }
 
 // node's kMaxALTSVC: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/http2/core.js#L241
@@ -671,11 +660,8 @@ pub(crate) struct H2FrameParser {
     /// Promised stream id whose PUSH_PROMISE header block is being delivered by the engine (its
     /// on_headers_complete dispatches onStreamPush instead of onStreamHeaders).
     pending_push: Cell<u32>,
-    /// In-progress decoded header array + sensitive-name array, accumulated across on_header.
-    /// Packed name/value bytes of the header block being decoded (reused per block).
-    hdr_block: JsCell<Vec<u8>>,
-    /// Per-field metadata for `hdr_block`: [nameLen | (sensitive << 31), valueLen].
-    hdr_meta: JsCell<Vec<u32>>,
+    /// The header block that is being decoded.
+    inbound_fields: JsCell<InboundFields>,
 }
 
 impl H2FrameParser {
@@ -2222,13 +2208,7 @@ impl H2FrameParser {
 
     /// Empties the scratch of decoded fields. A large block doesn't keep its size for the life of the session.
     fn reset_header_scratch(&self) {
-        self.hdr_block.with_mut(|block| {
-            if block.capacity() > MAX_BUFFER_SIZE as usize {
-                *block = Vec::new();
-            }
-            block.clear();
-        });
-        self.hdr_meta.with_mut(|meta| meta.clear());
+        (self.inbound_fields).with_mut(|it| it.clear(MAX_BUFFER_SIZE as usize));
     }
 
     /// Runs at the start of a read, before any frame of it is parsed.
@@ -2581,20 +2561,7 @@ impl Sink for H2FrameParser {
     }
 
     fn on_header(&self, _stream_id: u32, name: &[u8], value: &[u8], never_index: bool) {
-        // Accumulate raw bytes; the whole block is materialized into JS values in one
-        // native call at on_headers_complete (see H2HeadersMaterializer.cpp).
-        self.hdr_block.with_mut(|b| {
-            b.extend_from_slice(name);
-            b.extend_from_slice(value);
-        });
-        self.hdr_meta.with_mut(|m| {
-            let mut packed_name_len = name.len() as u32;
-            if never_index {
-                packed_name_len |= 0x8000_0000;
-            }
-            m.push(packed_name_len);
-            m.push(value.len() as u32);
-        });
+        (self.inbound_fields).with_mut(|it| it.push(name, value, never_index));
     }
 
     fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
@@ -2602,23 +2569,12 @@ impl Sink for H2FrameParser {
         if is_request || !self.engine.is_server.get() {
             self.rejected_streams.set(0);
         }
-        // Materialize the accumulated block in a single native pass: the raw array, the
-        // node-shaped headers object, and the sensitive list (a zero-field block yields an
-        // empty array + object, matching the legacy decoder's upfront array).
         let g = self.global();
-        let tuple = self.hdr_block.with_mut(|block| {
-            self.hdr_meta.with_mut(|meta| {
-                let field_count = meta.len() / 2;
-                // `call_zero_is_throw` performs the exception-presence check the JSC
-                // validator requires at this FFI boundary (zero return == throw).
-                // SAFETY: block/meta are live Vec borrows for the call duration; the
-                // returned tuple is rooted by the conservative stack scan until
-                // dispatched below.
-                bun_jsc::call_zero_is_throw(&g, || unsafe {
-                    Bun__h2__materializeHeaders(&g, block.as_ptr(), meta.as_ptr(), field_count)
-                })
-            })
-        });
+        let fields = self.inbound_fields.replace(InboundFields::default());
+        let tuple = (fields.to_js(JsHeap::from_global(&g)))
+            .map(JsLocal::to_js)
+            .map_err(|err| err.into_js_error(&g));
+        self.inbound_fields.set(fields);
         self.reset_header_scratch();
         let Some(tuple) = self.or_stop(tuple) else {
             return;
@@ -4291,8 +4247,7 @@ impl H2FrameParser {
             receiving: Cell::new(false),
             deferred: JsCell::new(VecDeque::new()),
             pending_push: Cell::new(0),
-            hdr_block: JsCell::new(Vec::new()),
-            hdr_meta: JsCell::new(Vec::new()),
+            inbound_fields: JsCell::default(),
         };
         let this: *mut H2FrameParser = if ENABLE_ALLOCATOR_POOL {
             POOL.with_borrow_mut(|pool| {
@@ -4509,8 +4464,7 @@ impl H2FrameParser {
     pub(crate) fn memory_cost(&self) -> usize {
         self.write_buffer.get().capacity()
             + self.inbound_tail.get().capacity()
-            + self.hdr_block.get().capacity()
-            + self.hdr_meta.get().capacity() * core::mem::size_of::<u32>()
+            + self.inbound_fields.get().memory_cost()
             + self.engine.header_block_capacity()
     }
 

@@ -317,16 +317,19 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "BunObject.bind.ts":
     "typeof Bun & { braces: typeof Bun.$.braces; shellEscape: typeof Bun.$.escape; table: typeof Bun.inspect.table }",
   "BunObjectInternals.bind.ts": null,
+  "BunRequest.bind.ts": null,
   "BunTest.bind.ts": null,
   "ByteStream.bind.ts": null,
   "BytecodeOrderRecorder.bind.ts": null,
   "ChromeSocket.bind.ts": null,
+  "Cookie.bind.ts": "typeof Bun",
   "Counters.bind.ts": null,
   "Crypto.bind.ts":
     'typeof Bun & { Crypto: Class<Omit<Crypto, "subtle">>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
   "CryptoHasher.bind.ts": "typeof Bun",
   "CryptoInternals.bind.ts": null,
   "DOMException.bind.ts": "typeof globalThis",
+  "DOMURL.bind.ts": "typeof globalThis & typeof Bun",
   "DevServer.bind.ts": null,
   "DiffObject.bind.ts": "typeof Bun.diff",
   "DomContext.bind.ts": null,
@@ -335,10 +338,11 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "FFIObject.bind.ts": null,
   "FakeTimers.bind.ts":
     'Jest & Pick<Vi, "getMockedSystemTime"> & OfFlavor<"jest", Jest> & OfFlavor<"vi", Vi> & { vitestUseFakeTimers: Vi["useFakeTimers"] }',
+  "FetchHeaders.bind.ts": "typeof globalThis",
   "FetchSession.bind.ts": "typeof Bun",
   "FetchTasklet.bind.ts": null,
   "FileSink.bind.ts": null,
-  "FormData.bind.ts": null,
+  "FormData.bind.ts": "typeof globalThis",
   "FrameworkRouter.bind.ts": null,
   "Glob.bind.ts": "typeof Bun",
   "GlobalScope.bind.ts": "typeof globalThis",
@@ -352,6 +356,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "JSON5Object.bind.ts": "typeof Bun.JSON5",
   "JSONCObject.bind.ts": "typeof Bun.JSONC",
   "Listener.bind.ts": null,
+  "MIMEType.bind.ts": null,
   "MarkdownObject.bind.ts": "typeof Bun.markdown",
   "MarkdownObjectInternals.bind.ts": null,
   "MessagePort.bind.ts": null,
@@ -383,6 +388,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",
   "TextDecoder.bind.ts": "{ TextDecoder: typeof TextDecoder }",
+  "TextEncoder.bind.ts": "typeof globalThis",
   "Timer.bind.ts": null,
   "Transpiler.bind.ts": "typeof Bun",
   "URLPattern.bind.ts": '{ URLPattern: typeof import("node:url").URLPattern }',
@@ -456,6 +462,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "node_quic_binding.bind.ts": null,
   "node_timing.bind.ts": null,
   "node_tls_binding.bind.ts": null,
+  "node_url_binding.bind.ts": null,
   "node_util_binding.bind.ts": null,
   "node_validators.bind.ts": null,
   "node_zip_binding.bind.ts": null,
@@ -676,9 +683,26 @@ describe("@types/bun integration test", () => {
     ).toEqual([
       // `undefined` for a Blob without a store or with bytes. What is published is a BunFile.
       "Blob.bind.ts: file().stat() is Promise<unknown> | undefined, not Promise<Stats>",
+      // Only bun:internal-for-testing hands it out.
+      "Cookie.bind.ts: decodeURIComponentSIMD is not published",
+      // What is published is a `CookieInit`, which promises less.
+      "Cookie.bind.ts: new Cookie().toJSON().name is string, not string | undefined",
+      "Cookie.bind.ts: new Cookie().toJSON().expires is Date | undefined, not string | number | Date | undefined",
+      "Cookie.bind.ts: new Cookie().toJSON().secure is boolean, not boolean | undefined",
+      'Cookie.bind.ts: new Cookie().toJSON().sameSite is "none" | "strict" | "lax", not CookieSameSite | undefined',
       // Of `interface Error`.
       "DOMException.bind.ts: new DOMException() has no stack, cause",
       "DOMException.bind.ts: new QuotaExceededError() has no stack, cause",
+      // A published `URL` lacks `searchParams.length`.
+      "DOMURL.bind.ts: fileURLToPath(url: string | URL): string: url takes string | URL, not string | URL",
+      ...notPublished(
+        "DOMURL.bind.ts: ",
+        "hasHash hasPort hasSearch pathToFileURL().searchParams.length previewURLSearchParamsIterator urlContext",
+      ),
+      "DOMURL.bind.ts: URL.parse() is URL | null, not URL | null",
+      // As `takesEvent`, for the methods of a `Blob`.
+      "DOMURL.bind.ts: URL.createObjectURL(object: Blob): `blob:${string}`: object takes Blob | BuildArtifact, not Blob",
+      "DOMURL.bind.ts: new URLSearchParams().length is not published",
       // `undefined` only with `maxEditLength`, which has an overload of its own. `arrays` does not write to its arguments.
       "DiffObject.bind.ts: lines() is Change[] | undefined, not Change<string>[]",
       "DiffObject.bind.ts: arrays<T>(oldArray: readonly T[], newArray: readonly T[], options?: (Options & { maxEditLength?: undefined; }) | undefined): Change<T[]>[]: oldArray takes any[], not readonly T[]",
@@ -696,6 +720,15 @@ describe("@types/bun integration test", () => {
       `EventTarget.bind.ts: new AbortController().signal${takesEvent}`,
       // Only bun:internal-for-testing hands it out.
       "FakeTimers.bind.ts: fakeLibraryTimers is not published",
+      "FetchHeaders.bind.ts: lowercaseHeaderNameSIMD is not published",
+      "FetchHeaders.bind.ts: previewHeaders is not published",
+      // It is `FormData.from`.
+      "FormData.bind.ts: from is not published",
+      // A `File` is a `Blob` with more members, which C++ adds and no schema describes.
+      "FormData.bind.ts: new FormData().get() is string | Blob | null, not FormDataEntryValue | null",
+      // globals.d.ts does not declare these.
+      ...["toJSON", "length", "[Symbol.iterator]"].map(it => `FormData.bind.ts: new FormData().${it} is not published`),
+      "FormData.bind.ts: FormData.from is not published",
       // globals.d.ts does not declare it.
       "GlobalScope.bind.ts: dispatchEvent is not published",
       // An S3File is a Blob with more members, which C++ adds and no schema describes.

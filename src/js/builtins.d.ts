@@ -424,7 +424,6 @@ declare function $parse(): TODO;
 declare function $path(): TODO;
 declare function $port(): TODO;
 declare function $pull(): TODO;
-declare function $read(): TODO;
 declare function $readable(): TODO;
 declare function $redirect(): TODO;
 declare function $relative(): TODO;

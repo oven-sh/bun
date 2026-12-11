@@ -74,14 +74,6 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `Kind` in src/uws_sys/Response.rs.
-enum class UWSResponseKind : int32_t {
-    TCP = 0,
-    SSL = 1,
-    H2 = 2,
-    H3 = 3,
-};
-
 // `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
 template<typename T>
 struct FfiSlice {
@@ -401,14 +393,6 @@ inline constexpr Encoding Encoding__base64 = 5;
 inline constexpr Encoding Encoding__base64url = 6;
 inline constexpr Encoding Encoding__hex = 7;
 inline constexpr Encoding Encoding__buffer = 8;
-
-#ifndef STRING_POINTER
-#define STRING_POINTER
-typedef struct StringPointer {
-    uint32_t off;
-    uint32_t len;
-} StringPointer;
-#endif
 
 #ifndef __cplusplus
 typedef struct Bun__ArrayBuffer Bun__ArrayBuffer;

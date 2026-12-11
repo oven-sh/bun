@@ -10,7 +10,6 @@
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "ZigGlobalObject.h"
 #include "JSBuffer.h"
-#include "JSTextEncoder.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/PropertyNameArray.h"
 #include "JavaScriptCore/JSArray.h"
@@ -75,7 +74,7 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__callCustomInspectFunction(
     auto callData = JSC::getCallData(functionToCall);
     MarkedArgumentBuffer arguments;
     arguments.append(jsNumber(depth));
-    bool needsNoInspect = WebCore::isInspectFunctionOfBuffer(functionToCall) || WebCore::isInspectFunctionOfTextEncoder(functionToCall);
+    bool needsNoInspect = WebCore::isInspectFunctionOfBuffer(functionToCall);
     if (auto* object = needsNoInspect ? nullptr : thisValue.getObject()) {
         JSValue ofClass = object->getIfPropertyExists(globalObject, WebCore::builtinNames(vm).inspectWithoutUtilPrivateName());
         RETURN_IF_EXCEPTION(scope, {});

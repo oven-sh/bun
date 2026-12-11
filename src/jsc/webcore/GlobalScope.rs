@@ -9,6 +9,7 @@ use crate::bindgen::{Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapp
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
+use crate::js_object::Writable;
 use crate::virtual_machine::VirtualMachine;
 use crate::{JSObject, Stopped, WeakDomContext};
 
@@ -101,6 +102,21 @@ impl GlobalScope {
     pub(super) fn set_default_max_listeners(heap: &JsHeap<'_>, count: f64) {
         let this = Self::of(heap.default_realm()).payload_guard();
         this.default_max_listeners.set(Some(count));
+    }
+
+    // ── Bun.serve() ──
+
+    /// What `request.params` inherits from. No name of a parameter is found there.
+    pub fn request_params_prototype<'a>(heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
+        let realm = heap.default_realm();
+        let this = Self::of(realm);
+        js::request_params_prototype(this, realm).unwrap_or_else(|| {
+            let root = realm.create_object_without_prototype();
+            (root.upcast()).put_to_string_tag(realm, "RequestParams", Writable::Yes);
+            let prototype = realm.create_object_with_prototype(root.as_seen().upcast());
+            js::set_request_params_prototype(this, realm, prototype.as_seen().upcast());
+            prototype.as_seen().upcast()
+        })
     }
 
     // ── node:worker_threads ──

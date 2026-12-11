@@ -360,6 +360,12 @@ extern "C" void Bun__throwInvalidArgType(JSC::JSGlobalObject* globalObject, JSC:
     Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
 }
 
+extern "C" void Bun__throwInvalidArgInstance(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    Bun::ERR::INVALID_ARG_INSTANCE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
+}
+
 // Where code that `bun build --compile --aot` has compiled enters the validators. It passes the empty value for an argument that it leaves out.
 extern "C" SYSV_ABI JSC::EncodedJSValue Bun__NodeValidator__validateInteger(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encodedValue, JSC::EncodedJSValue encodedName, JSC::EncodedJSValue encodedMin, JSC::EncodedJSValue encodedMax)
 {

@@ -47,6 +47,12 @@ extern "C" void JSC__BufferSource__contents(JSObject* bufferOrView, FfiSlice<uin
     contents = { all.data(), all.size() };
 }
 
+extern "C" void* JSC__JSArrayBufferView__bytes(JSArrayBufferView* view, size_t& length)
+{
+    length = view->byteLength();
+    return view->vector();
+}
+
 // Returns how many it wrote. Another thread can write to the source meanwhile.
 extern "C" size_t JSC__BufferSource__copyBytes(JSObject* bufferOrView, uint8_t* destination, size_t capacity)
 {

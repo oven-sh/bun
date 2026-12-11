@@ -740,11 +740,7 @@ export const dgramInternals = {
   closeRawFd: $bindgen("udp_socket.bind.ts", "dgramCloseFd"),
 };
 
-export const decodeURIComponentSIMD = $newCppFunction(
-  "decodeURIComponentSIMD.cpp",
-  "jsFunctionDecodeURIComponentSIMD",
-  1,
-);
+export const decodeURIComponentSIMD = $bindgen("Cookie.bind.ts", "decodeURIComponentSIMD");
 
 export const getDevServerDeinitCount = $bindgen("DevServer.bind.ts", "getDeinitCountForTesting");
 export const getCounters = $bindgen("Counters.bind.ts", "createCountersObject");
@@ -1017,11 +1013,7 @@ export const BunString_makeThreadShareableRefCountDelta: () => number = $newCppF
   0,
 );
 
-export const lowercaseHeaderNameSIMD: (name: string) => string = $newCppFunction(
-  "InternalForTesting.cpp",
-  "jsFunction_lowercaseHeaderNameSIMD",
-  1,
-);
+export const lowercaseHeaderNameSIMD = $bindgen("FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD");
 
 export const emitMemoryPressure: (level: "warning" | "critical") => void = $newCppFunction(
   "InternalForTesting.cpp",
@@ -1286,7 +1278,7 @@ export const readTrimTable = (path: string): import("../../scripts/build/trim/ta
   return table;
 };
 
-/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange` and `$isPrepared` are read and written by these modules alone, `$written`, `$writer` and `$warning` by native code too. One line a question. */
+/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange`, `$isPrepared` and `$written` are read and written by these modules alone, `$writer` and `$warning` by native code too. One line a question. */
 export function membersUnderNamesOfTheRuntime(tag: string): string[] {
   const lines: string[] = [];
   let stored: unknown;

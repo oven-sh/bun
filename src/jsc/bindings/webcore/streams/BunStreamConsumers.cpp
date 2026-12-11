@@ -11,7 +11,7 @@
 #include "GeneratedBlob.h"
 #include "GeneratedSink.h"
 #include "helpers.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFormData.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDirectStreamController.h"
 #include "JSDirectStreamSource.h"
@@ -1571,7 +1571,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToFormDataFulfilled
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue blob = callFrame->argument(0);
     JSValue contentType = callFrame->argument(1);
-    JSValue constructor = JSDOMFormData::getConstructor(vm, globalObject);
+    JSValue constructor = Bun::Bindgen::Generated::JSFormData::getConstructor(vm, globalObject);
     JSValue fromFunction = constructor.get(globalObject, vm.propertyNames->from);
     RETURN_IF_EXCEPTION(scope, {});
     auto callData = JSC::getCallData(fromFunction);

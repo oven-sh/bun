@@ -1,17 +1,18 @@
 //! HTML `FormData` parsing + JS bridge.
 
 use bun_core::{self, declare_scope, scoped_log};
-use bun_core::{EncodedSlice, strings};
+use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
 use bun_http::MimeType;
-use bun_jsc::bindgen::JsHeap;
-use bun_jsc::{DOMFormData, JSGlobalObject, JSValue, JsError, JsResult};
+use bun_jsc::bindgen::{self, JsBytes, JsHeap};
+use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
 use bun_semver::{self, SlicedString};
-use core::ffi::c_void;
+use bun_url::form_urlencoded;
 
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::BlobContentType;
+use crate::webcore::dom_form_data::{DOMFormData, Value};
 
 declare_scope!(FormData, visible);
 
@@ -52,8 +53,7 @@ impl FormData {
     ) -> JsResult<JSValue> {
         match encoding {
             Encoding::URLEncoded => {
-                let query = EncodedSlice::utf8(strings::without_utf8_bom(input));
-                DOMFormData::create_from_url_query(global, &query)
+                to_js_from_url_encoded_data(global, strings::without_utf8_bom(input))
             }
             Encoding::Multipart(boundary) => to_js_from_multipart_data(global, input, boundary)
                 .map_err(|err| match err {
@@ -69,12 +69,32 @@ impl FormData {
     }
 }
 
-/// `FormData.from(input, boundary)`
-pub(crate) fn from_bytes(
-    heap: &JsHeap<'_>,
-    input: &[u8],
+/// `FormData.from(input, boundary)`. The parsers read bytes twice, and another thread can write to a buffer.
+pub(crate) fn from_bytes<'a>(
+    heap: &JsHeap<'a>,
+    input: JsBytes<'a>,
     boundary: Option<&[u8]>,
-) -> JsResult<JSValue> {
+) -> bindgen::Result<'a, JSValue> {
+    let bytes = input.get(heap);
+    if input.to_js().is_string() {
+        return Ok(parse(heap, bytes, boundary)?);
+    }
+    if boundary.is_none_or(<[u8]>::is_empty) && is_too_long(strings::without_utf8_bom(bytes)) {
+        return Err(heap.string_too_long());
+    }
+    Ok(parse(heap, &try_copy(bytes)?, boundary)?)
+}
+
+/// Never inlined, so the compiler can't read `bytes` in place of the copy.
+#[inline(never)]
+fn try_copy(bytes: &[u8]) -> JsResult<Vec<u8>> {
+    let mut copy = Vec::new();
+    (copy.try_reserve_exact(bytes.len())).map_err(|_| JsError::OutOfMemory)?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
+}
+
+fn parse(heap: &JsHeap<'_>, input: &[u8], boundary: Option<&[u8]>) -> JsResult<JSValue> {
     let encoding = match boundary {
         Some(boundary) if !boundary.is_empty() => Encoding::Multipart(Box::from(boundary)),
         _ => Encoding::URLEncoded,
@@ -91,7 +111,7 @@ pub(crate) fn from_blob(
     input: BlobOrBuildArtifact<'_>,
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
-    from_bytes(heap, input.blob().shared_view(), boundary)
+    parse(heap, input.blob().shared_view(), boundary)
 }
 
 fn essence(mime_type: &[u8]) -> &[u8] {
@@ -150,17 +170,38 @@ fn type_over_declared(
     }
 }
 
+fn is_too_long(utf8: &[u8]) -> bool {
+    let max = bun_core::String::max_length();
+    utf8.len() > max && strings::element_length_utf8_into_utf16(utf8) > max
+}
+
+fn decode_utf8(global: &JSGlobalObject, utf8: &[u8]) -> JsResult<WTFString> {
+    if is_too_long(utf8) {
+        return Err(global.throw_string_too_long());
+    }
+    WTFString::try_from_utf8(utf8).map_err(|_| global.throw_string_too_long())
+}
+
+fn to_js_from_url_encoded_data(global: &JSGlobalObject, input: &[u8]) -> JsResult<JSValue> {
+    let decoded;
+    let query = if input.len() <= bun_core::String::max_length() && strings::is_all_ascii(input) {
+        EncodedSlice::latin1(input)
+    } else {
+        decoded = decode_utf8(global, input)?;
+        decoded.to_encoded_slice()
+    };
+    let form = DOMFormData::default();
+    form_urlencoded::parse(query, |name, value| form.push((name, Value::String(value))))
+        .map_err(|_| global.throw_out_of_memory())?;
+    Ok(form.to_js(global))
+}
+
 pub(crate) fn to_js_from_multipart_data(
     global: &JSGlobalObject,
     input: &[u8],
     boundary: &[u8],
 ) -> crate::Result<JSValue> {
-    let form_data_value = DOMFormData::create(global);
-    form_data_value.ensure_still_alive();
-    let Some(form) = DOMFormData::from_js(&form_data_value) else {
-        scoped_log!(FormData, "failed to create DOMFormData.fromJS");
-        return Err(crate::Error::FailedToParseMultipartData);
-    };
+    let form = DOMFormData::default();
 
     struct Wrapper<'a> {
         global: &'a JSGlobalObject,
@@ -175,14 +216,13 @@ pub(crate) fn to_js_from_multipart_data(
             buf: &[u8],
         ) -> JsResult<()> {
             let value_str: &[u8] = field.value;
-            let key = EncodedSlice::utf8(name.slice(buf));
+            let key = decode_utf8(wrap.global, name.slice(buf))?;
 
-            if field.is_file {
+            let value = if field.is_file {
                 let filename_str = field.filename.slice(buf);
 
-                let mut blob = Blob::try_create(value_str, wrap.global, false)
+                let blob = Blob::try_create(value_str, wrap.global, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
-                let filename = EncodedSlice::utf8(filename_str);
 
                 let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
                 // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
@@ -201,17 +241,12 @@ pub(crate) fn to_js_from_multipart_data(
                     blob.content_type_was_set.set(true);
                 }
 
-                wrap.form.append_blob(
-                    wrap.global,
-                    &key,
-                    (&raw mut blob).cast::<c_void>(),
-                    &filename,
-                )
+                Value::file(blob, decode_utf8(wrap.global, filename_str)?)
             } else {
                 // "UTF-8 decode without BOM" skips BOM handling, so a leading U+FEFF is data.
-                let value = EncodedSlice::utf8(value_str);
-                wrap.form.append(wrap.global, &key, &value)
-            }
+                Value::String(decode_utf8(wrap.global, value_str)?)
+            };
+            (wrap.form.push((key, value))).map_err(|_| wrap.global.throw_out_of_memory())
         }
     }
 
@@ -227,7 +262,7 @@ pub(crate) fn to_js_from_multipart_data(
         }
     }
 
-    Ok(form_data_value)
+    Ok(form.to_js(global))
 }
 
 pub(crate) fn for_each_multipart_entry<C>(

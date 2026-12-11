@@ -494,7 +494,7 @@ impl Blob {
     }
 }
 
-/// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
+/// The pointee of a `JSBlob` and of an `IDLBlobRef`. `Blob::from_js` reads the pointer as `&Blob`.
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {

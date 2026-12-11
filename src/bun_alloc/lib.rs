@@ -46,7 +46,7 @@ pub use arena_box::ArenaBox;
 /// allocator handle is kept inline for lifetime checking. Growth/free route
 /// through `<&MimallocArena as Allocator>` (= `mi_heap_realloc_aligned` /
 /// `mi_free`); reclaimed on arena `reset`/`Drop`.
-pub type ArenaVec<'a, T> = BabyVec<'a, T>;
+pub type ArenaVec<'a, T> = BabyVec<T, &'a MimallocArena>;
 pub use mimalloc_arena::{ArenaString, ArenaVecExt};
 
 /// `bumpalo::collections::Vec::from_iter_in` parity for [`ArenaVec`].
@@ -668,24 +668,27 @@ impl WTFStringImplStruct {
     }
     /// Inline port of `WTF::StringImpl::deref()` (StringImpl.h:1193).
     ///
-    /// Hot path is a single `lock xadd`; only the last-ref branch crosses FFI
+    /// Hot path is at most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `fetch_sub(s_refCountIncrement, std::memory_order_release)`, which `setMutableFlags()` and `destroy()` acquire.
     #[inline]
     pub fn deref(&self) {
-        if self.is_static() {
+        let count = self.m_ref_count.load(Ordering::Relaxed);
+        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
         }
-        let old = self
-            .m_ref_count
-            .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
-        debug_assert!(old > 0); // hasAtLeastOneRef
-        if old != Self::S_REF_COUNT_INCREMENT {
-            return;
+        // Nobody can add a reference while this is the only one.
+        if count != Self::S_REF_COUNT_INCREMENT {
+            let old = self
+                .m_ref_count
+                .fetch_sub(Self::S_REF_COUNT_INCREMENT, Ordering::Release);
+            debug_assert!(old > 0); // hasAtLeastOneRef
+            if old != Self::S_REF_COUNT_INCREMENT {
+                return;
+            }
         }
-        // Cold path: last reference dropped — hand the impl to C++ for
+        // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: `old == s_refCountIncrement` ⇒ count is now 0 and we held
-        // the sole ref; `self` is not touched again after this call.
+        // SAFETY: we held the sole ref; `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`

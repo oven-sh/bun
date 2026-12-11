@@ -113,6 +113,7 @@ extern "C" uint32_t Bun__setUmask(uint32_t);
 #endif
 #include "JSNextTickQueue.h"
 #include "SharedStandardOutput.h"
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 #include "ProcessBindingUV.h"
 #include "ProcessBindingNatives.h"
@@ -1409,6 +1410,11 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
         wrapped.emit(uncaughtExceptionIdent, args);
         RETURN_IF_EXCEPTION(emitScope, true);
     } else {
+        if (JSC::threadsEnabled() && vm.group() && !isBunTest) {
+            auto waitScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            vm.group()->scheduler().willPrintFatalError(vm);
+            RETURN_IF_EXCEPTION(waitScope, true);
+        }
         return false;
     }
 

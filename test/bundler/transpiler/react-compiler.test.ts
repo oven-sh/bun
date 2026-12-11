@@ -4755,7 +4755,7 @@ describe("bundler", () => {
             case 1:
               const x = m;
               return <b out={[x]} />;
-            case (() => x)():
+            case x:
           }
           return null;
         }

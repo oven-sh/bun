@@ -423,6 +423,8 @@ struct Raw {
     exclude: List,
     references: List,
     content_mappers: List,
+    /// `contentMappersConfigFile`: the file that writes `content_mappers`, which can be one that this one extends.
+    content_mappers_config_file: Vec<u8>,
     /// `rawConfig.GetOrZero("extends") != nil`
     has_extends: bool,
     /// See `Project::unlisted_files`.
@@ -829,6 +831,7 @@ fn open_config(
     own.exclude = List::of(json.get(b"exclude"));
     own.references = List::of(json.get(b"references"));
     own.content_mappers = List::of(json.get(b"contentMappers"));
+    own.content_mappers_config_file = path.to_vec();
     let extends = json.get(b"extends");
     own.has_extends = extends.is_some_and(|extends| *extends != Json::Null);
     // `getExtendsConfigPathOrArray`. With several `extends`, the last one wins.
@@ -916,6 +919,7 @@ impl PendingConfig {
         // The last extended file that has the property wins, even if its value isn't a list.
         if extended.content_mappers.is_specified {
             inherited.content_mappers = extended.content_mappers;
+            inherited.content_mappers_config_file = extended.content_mappers_config_file;
         }
     }
 
@@ -933,6 +937,7 @@ impl PendingConfig {
         }
         if inherited.content_mappers.items.is_some() && !own.content_mappers.is_specified {
             own.content_mappers = inherited.content_mappers;
+            own.content_mappers_config_file = inherited.content_mappers_config_file;
         }
         merge_parsed_compiler_options(&mut inherited.compiler, &mut own);
         own.compiler = inherited.compiler;
@@ -1238,15 +1243,18 @@ fn project_from_raw(
         ..error
     }));
     let mut problems = Vec::new();
+    // The packages are looked up from the file that writes the mappers.
+    let containing_file = match (&raw.content_mappers_config_file[..], config_path) {
+        (b"", b"") => join(base, b"tsconfig.json"),
+        (b"", config_path) => config_path.to_vec(),
+        (declaring, _) => declaring.to_vec(),
+    };
     options.content_mappers = content_mappers(
         host,
         session,
         &raw.content_mappers,
         &options,
-        &match config_path {
-            b"" => join(base, b"tsconfig.json"),
-            _ => config_path.to_vec(),
-        },
+        &containing_file,
         &mut problems,
     );
     let about_mappers = ConfigError::from_problems(host, session, config_path, &problems);

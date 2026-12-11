@@ -9688,12 +9688,15 @@ impl<'s> Files<'s> {
             // Its buffer is dropped. A lookup that stored the links of an alias would decide where the link enters a
             // cycle of aliases.
             let resolver = AliasResolver::new(self, Some(Resolved::default()));
+            // `getResolvedSymbol`: the local symbol of an export that a block of the file declares comes before the
+            // exports of the merged symbol, also if that export can't merge with another file's.
+            let meaning = SymFlags::VALUE | SymFlags::EXPORT_VALUE;
             let is_hidden = |&&(e, scope): &&(ExprId, ScopeId)| {
                 let ExprKind::Ident(name) = self.hir(file)[e].kind else {
                     return false;
                 };
                 *known.entry((scope, name)).or_insert_with(|| {
-                    (resolver.resolve_name(file, scope, name, SymFlags::VALUE))
+                    (resolver.resolve_name(file, scope, name, meaning))
                         .is_some_and(|found| found.file != file)
                 })
             };
@@ -10222,6 +10225,12 @@ impl<'s> Files<'s> {
     /// True if `file` declares one of `rejected_merges`. There may be thousands of those, and every file queries this.
     pub fn has_rejected_merges(&self, file: FileId) -> bool {
         self.files_with_rejected_merges.contains(&file)
+    }
+
+    /// True if `sym` is an export of a module or a namespace that couldn't merge with the export of the same name in
+    /// another declaration. The merged module or namespace has the other one under the name.
+    pub fn is_rejected_export(&self, sym: Sym) -> bool {
+        self.rejected_exports.contains(&sym)
     }
 
     /// `symbol.Exports`

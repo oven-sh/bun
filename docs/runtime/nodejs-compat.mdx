@@ -135,7 +135,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:net`](https://nodejs.org/api/net.html)
 
-🟢 Fully implemented, including `BlockList`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `new net.Socket({ fd })` cannot read from an existing file descriptor (only write-only wrapping works). `server.listen(handle)` only accepts `{ fd }`. Missing `blockList.toJSON()`/`fromJSON()`.
+🟢 Fully implemented, including `BlockList`, `SocketAddress`, `autoSelectFamily`, Unix domain sockets and `server.listen({ fd })`. `new net.Socket({ fd })` cannot read from an existing file descriptor (only write-only wrapping works). `server.listen(handle)` only accepts `{ fd }`. Missing `blockList.toJSON()`/`fromJSON()`. As in Node.js, a socket uses Nagle's algorithm until `socket.setNoDelay()`. Set `BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE=1` in the environment of the process (a `.env` file is read too late) to give every `node:net` and `node:tls` socket `TCP_NODELAY` when it opens.
 
 ### [`node:perf_hooks`](https://nodejs.org/api/perf_hooks.html)
 

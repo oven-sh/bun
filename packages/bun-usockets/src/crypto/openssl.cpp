@@ -2971,6 +2971,15 @@ int us_internal_ssl_write(struct us_socket_t *s, const char *data, int length) {
   return us_internal_ssl_writev(s, &iov, 1);
 }
 
+/* Whether plaintext is left behind the first `offset` bytes of `iov[0]`. */
+static int ssl_has_more_to_write(const struct us_iovec_t *iov, int count, size_t offset) {
+  if (offset < iov->iov_len) return 1;
+  for (int i = 1; i < count; i++) {
+    if (iov[i].iov_len) return 1;
+  }
+  return 0;
+}
+
 /* The records of every part share one batch, so they reach the kernel in one write. Returns the plaintext bytes taken, in order. */
 int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, int count) {
   while (count && iov->iov_len == 0) iov++, count--;
@@ -3022,6 +3031,9 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
   int total = 0;
   int last_ssl_written = 1;
   size_t part_offset = 0;
+  /* With Nagle's algorithm, the end of one send waits until the peer acknowledges the end of the send before
+   * it, and the peer can delay that. So the sends of one write are corked into one: node:net (LIBUS_SOCKET_LEAVE_NODELAY). */
+  int corked = 0;
   while (count) {
     if (part_offset == iov->iov_len) {
       iov++, count--, part_offset = 0;
@@ -3029,6 +3041,10 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
     }
     size_t part_left = iov->iov_len - part_offset;
     int chunk = part_left > 16384 ? 16384 : (int)part_left;
+    if (!batching && !s->nodelay && !corked && ssl_has_more_to_write(iov, count, part_offset + (size_t)chunk)) {
+      bsd_socket_cork(us_poll_fd(&s->p));
+      corked = 1;
+    }
 #if defined(LIBUS_SOCKET_FAULT_INJECTION) && LIBUS_SOCKET_FAULT_INJECTION
     ssize_t injected = 0;
     int unused = 0;
@@ -3049,6 +3065,7 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
       loop_ssl_data->ssl_write_batching = outer_batching;
       ssl_release_batch(s->group->loop, s);
       s->ssl_pending_detach = 0;
+      if (corked) bsd_socket_flush(us_poll_fd(&s->p));
       us_socket_close(s, s->ssl_pending_close_code, NULL);
       return 0;
     }
@@ -3060,6 +3077,10 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
     if (s->ssl_fatal_error || !us_internal_socket_can_raw_write(s)) break;
     if (s->ssl_spilled) break; /* wire blocked: stop consuming */
     if (batching && loop_ssl_data->ssl_write_batch_len >= 131072) {
+      if (!s->nodelay && !corked && ssl_has_more_to_write(iov, count, part_offset)) {
+        bsd_socket_cork(us_poll_fd(&s->p));
+        corked = 1;
+      }
       if (!ssl_flush_write_batch(loop_ssl_data, s)) break;
       if (s->ssl_fatal_error) break;
     }
@@ -3068,6 +3089,7 @@ int us_internal_ssl_writev(struct us_socket_t *s, const struct us_iovec_t *iov, 
   if (batching) {
     ssl_flush_write_batch(loop_ssl_data, s);
   }
+  if (corked && !us_socket_is_closed(s)) bsd_socket_flush(us_poll_fd(&s->p));
   if (!us_internal_socket_can_raw_write(s)) return 0;
   if (!s->ssl_fatal_error && last_ssl_written <= 0) {
     int err = SSL_get_error(s_ssl(s), last_ssl_written);

@@ -732,11 +732,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             .client_socket_groups_in(cx.context())
             .bun_connect_group::<SSL>(loop_);
         // The loop never closes on a FIN. `on_end` applies `Flags::ENDS_ON_PEER_FIN`.
-        let flags: i32 = uws::LIBUS_SOCKET_ALLOW_HALF_OPEN
-            | match no_delay {
-                NoDelay::OnOpen => 0,
-                NoDelay::OnRequest => uws::LIBUS_SOCKET_LEAVE_NODELAY,
-            };
+        let flags: i32 = uws::LIBUS_SOCKET_ALLOW_HALF_OPEN | no_delay.socket_flags();
         let connect = |target, flags| {
             (group.connect(ssl_ctx.map(|ctx| &**ctx), target, flags, self.clone()))
                 .map_err(|_| sys::SystemErrno::from_raw(sys::last_error() as u16))
@@ -3641,13 +3637,33 @@ impl SocketMode {
     }
 }
 
-/// When a socket that `do_connect` dials or adopts gets TCP_NODELAY.
+/// When a socket that is dialed, adopted or accepted gets TCP_NODELAY.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoDelay {
-    /// As it opens: `Bun.connect`.
+    /// As it opens: `Bun.connect` and `Bun.listen`.
     OnOpen,
     /// At `setNoDelay()`: a `net.Socket` has Nagle's algorithm until then.
     OnRequest,
+}
+
+impl NoDelay {
+    /// For a socket of node:net and node:tls.
+    pub(crate) fn for_node_net() -> Self {
+        use bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE;
+        if BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE.get() == Some(true) {
+            Self::OnOpen
+        } else {
+            Self::OnRequest
+        }
+    }
+
+    /// The `LIBUS_SOCKET_*` option of a dial, an adoption or a listener.
+    pub(crate) fn socket_flags(self) -> i32 {
+        match self {
+            Self::OnOpen => 0,
+            Self::OnRequest => uws::LIBUS_SOCKET_LEAVE_NODELAY,
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────

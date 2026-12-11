@@ -37,6 +37,6 @@ pub(crate) fn do_connect<'a>(
         maybe_tcp,
         maybe_tls,
         options.to_js(),
-        NoDelay::OnRequest,
+        NoDelay::for_node_net(),
     )
 }

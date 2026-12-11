@@ -540,9 +540,8 @@ impl SocketConfig {
         if self.pause_on_connect {
             flags |= uws::LIBUS_SOCKET_OPEN_PAUSED;
         }
-        // A `net.Socket` has Nagle's algorithm until `setNoDelay()`.
         if self.is_net_server() {
-            flags |= uws::LIBUS_SOCKET_LEAVE_NODELAY;
+            flags |= super::NoDelay::for_node_net().socket_flags();
         }
 
         flags

@@ -2468,8 +2468,9 @@ function keepAliveDelayOf(server) {
 
 Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDelayMsecs = 0) {
   // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
-  if (this._parent) {
-    this._parent.setKeepAlive(enable, initialDelayMsecs);
+  const parent = this._parent;
+  if (parent) {
+    parent.setKeepAlive(enable, initialDelayMsecs);
     return this;
   }
   enable = Boolean(enable);
@@ -2496,8 +2497,9 @@ Socket.prototype.setKeepAlive = function setKeepAlive(enable = false, initialDel
 
 Socket.prototype.setNoDelay = function setNoDelay(enable = true) {
   // A TLSSocket over a net.Socket: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L635-L654
-  if (this._parent) {
-    this._parent.setNoDelay(enable);
+  const parent = this._parent;
+  if (parent) {
+    parent.setNoDelay(enable);
     return this;
   }
   // Backwards compatibility: assume true when `enable` is omitted

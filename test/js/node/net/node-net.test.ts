@@ -3160,18 +3160,23 @@ describe.concurrent("TCP_NODELAY", () => {
         #include <sys/syscall.h>
         #include <unistd.h>
 
-        static int calls;
+        static int calls, corks;
         int tcp_nodelay_calls(void) { return calls; }
+        int tcp_cork_calls(void) { return corks; }
         int setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
           if (level == IPPROTO_TCP && name == TCP_NODELAY) calls++;
+          // Only where it is turned on: a writable event turns it off for every socket.
+          if (level == IPPROTO_TCP && name == TCP_CORK && *(const int *)value) corks++;
           return syscall(SYS_setsockopt, fd, level, name, value, length);
         }
       `,
       "count.js": /* js */ `
         const { once } = require("node:events");
         const net = require("node:net");
-        const calls = require("bun:ffi").dlopen(process.env.LD_PRELOAD, { tcp_nodelay_calls: { returns: "int" } })
-          .symbols.tcp_nodelay_calls;
+        const { tcp_nodelay_calls: calls, tcp_cork_calls: corks } = require("bun:ffi").dlopen(process.env.LD_PRELOAD, {
+          tcp_nodelay_calls: { returns: "int" },
+          tcp_cork_calls: { returns: "int" },
+        }).symbols;
         const host = "127.0.0.1";
         const listening = async server => (await once(server.listen(0, host), "listening"), server.address().port);
         async function netPair(options) {
@@ -3211,6 +3216,25 @@ describe.concurrent("TCP_NODELAY", () => {
             listener.stop();
           },
         };
+        // One write of a TLS socket is more than one send() from 128 KiB on.
+        async function corksTLSWrite(setNoDelay) {
+          const tls = require("node:tls");
+          const size = 300 * 1024;
+          const received = Promise.withResolvers();
+          const server = tls.createServer({ key: process.env.TLS_KEY, cert: process.env.TLS_CERT }, socket => {
+            let length = 0;
+            socket.on("data", chunk => (length += chunk.length) === size && received.resolve());
+          });
+          const client = tls.connect({ port: await listening(server), host, rejectUnauthorized: false });
+          await once(client, "secureConnect");
+          if (setNoDelay) client.setNoDelay();
+          const before = corks();
+          client.write(Buffer.alloc(size));
+          await received.promise;
+          client.destroy();
+          server.close();
+          return corks() > before;
+        }
         (async () => {
           const counts = {};
           for (const name in pairs) {
@@ -3218,24 +3242,74 @@ describe.concurrent("TCP_NODELAY", () => {
             await pairs[name]();
             counts[name] = calls() - before;
           }
-          console.log(JSON.stringify(counts));
+          const corked = { "tls": await corksTLSWrite(false), "tls, setNoDelay()": await corksTLSWrite(true) };
+          console.log(JSON.stringify({ counts, corked }));
         })();
       `,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "count.js"],
-      env: { ...bunEnv, LD_PRELOAD: compileFixture(join(String(dir), "shim.c")) },
+      env: {
+        ...bunEnv,
+        LD_PRELOAD: compileFixture(join(String(dir), "shim.c")),
+        TLS_KEY: tlsCert.key,
+        TLS_CERT: tlsCert.cert,
+      },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Both ends of each connection are in the count.
     expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
-      stdout: { "net": 0, "net, noDelay: true": 2, "http": 2, "http2": 2, "Bun.listen and Bun.connect": 2 },
+      stdout: {
+        // Both ends of each connection are in the count.
+        counts: { "net": 0, "net, noDelay: true": 2, "http": 2, "http2": 2, "Bun.listen and Bun.connect": 2 },
+        // With Nagle's algorithm the sends of one write are corked, so the end of none waits for an acknowledgment.
+        corked: { "tls": true, "tls, setNoDelay()": false },
+      },
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  it.skipIf(isWindows)("BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE turns it on as a socket opens", async () => {
+    const script = /* js */ `
+      const { once } = require("node:events");
+      const net = require("node:net");
+      const { dlopen, ptr } = require("bun:ffi");
+      const { getsockopt } = dlopen(process.env.LIBC, {
+        getsockopt: { args: ["int", "int", "int", "ptr", "ptr"], returns: "int" },
+      }).symbols;
+      const noDelay = socket => {
+        const value = new Int32Array(1);
+        if (getsockopt(socket._handle.fd, 6, 1, ptr(value), ptr(new Uint32Array([4]))) !== 0) throw new Error("getsockopt");
+        return value[0] !== 0;
+      };
+      (async () => {
+        const accepted = Promise.withResolvers();
+        const server = net.createServer(accepted.resolve).listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const client = net.connect(server.address().port, "127.0.0.1");
+        await once(client, "connect");
+        console.log(JSON.stringify([noDelay(client), noDelay(await accepted.promise)]));
+        process.exit(0);
+      })();
+    `;
+    async function run(flag: string | undefined) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: { ...bunEnv, LIBC: libcPathForDlopen(), BUN_FEATURE_FLAG_DISABLE_NODE_NET_NAGLE: flag },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout.trim(), stderr, exitCode };
+    }
+    expect(await Promise.all([run(undefined), run("0"), run("1")])).toEqual([
+      { stdout: "[false,false]", stderr: "", exitCode: 0 },
+      { stdout: "[false,false]", stderr: "", exitCode: 0 },
+      { stdout: "[true,true]", stderr: "", exitCode: 0 },
+    ]);
   });
 
   // A worker adopts the descriptor of each connection that the primary accepted for it or sent to it.

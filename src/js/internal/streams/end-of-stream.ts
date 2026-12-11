@@ -84,6 +84,22 @@ function getEosOnCloseError(stream, readable, readableFinished, writable, writab
   return null;
 }
 
+// An Http2Stream is `closed`, and emits 'aborted', when the HTTP/2 stream closes on the wire, and the whole body and
+// its end can be in the readable buffer then. eos() waits for 'end' there. The rule of
+// https://github.com/nodejs/node/blob/db671bb4165a1fc55adba1d70ced798887584088/lib/internal/streams/end-of-stream.js#L110-L118
+// with `destroyed` read last: a stream that holds no end reads what it read before, which
+// test/js/node/stream/node-stream-proxy-traps.test.ts holds it to.
+function isEndPending(stream, rState, readable, readableFinished, writable, writableFinished) {
+  return (
+    readable &&
+    !readableFinished &&
+    rState?.ended === true &&
+    !rState.errored &&
+    (!writable || writableFinished) &&
+    !stream.destroyed
+  );
+}
+
 // Internal only: if eos() can settle immediately, invoke the callback before
 // returning cleanup. Callers must tolerate cleanup yet to be assigned.
 const kEosNodeSynchronousCallback = Symbol("kEosNodeSynchronousCallback");
@@ -129,7 +145,9 @@ function eos(stream, options, callback?) {
    */
   let immediateResult;
   if (isClosed(stream)) {
-    immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
+    if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) {
+      immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
+    }
   } else if (wState?.errorEmitted || rState?.errorEmitted) {
     if (!willEmitClose) {
       immediateResult = getEosErrored(stream);
@@ -270,8 +288,12 @@ function eos(stream, options, callback?) {
   }
 
   // Not all streams will emit 'close' after 'aborted'.
+  let onaborted = onclose;
   if (!willEmitClose && typeof stream.aborted === "boolean") {
-    stream.on("aborted", onclose);
+    onaborted = () => {
+      if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) onclose();
+    };
+    stream.on("aborted", onaborted);
   }
 
   stream.on("end", onend);
@@ -283,7 +305,7 @@ function eos(stream, options, callback?) {
 
   cleanup = () => {
     callback = nop;
-    stream.removeListener("aborted", onclose);
+    stream.removeListener("aborted", onaborted);
     stream.removeListener("complete", onfinish);
     stream.removeListener("abort", onclose);
     stream.removeListener("request", onrequest);

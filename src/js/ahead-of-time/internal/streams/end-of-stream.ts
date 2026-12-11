@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 37d0da3f48bfd3b1ebb228139ace667f7767b8e0228c61acd4db8149d957d27c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -132,6 +132,29 @@ function getEosOnCloseError(
   return null;
 }
 
+// An Http2Stream is `closed`, and emits 'aborted', when the HTTP/2 stream closes on the wire, and the whole body and
+// its end can be in the readable buffer then. eos() waits for 'end' there. The rule of
+// https://github.com/nodejs/node/blob/db671bb4165a1fc55adba1d70ced798887584088/lib/internal/streams/end-of-stream.js#L110-L118
+// with `destroyed` read last: a stream that holds no end reads what it read before, which
+// test/js/node/stream/node-stream-proxy-traps.test.ts holds it to.
+function isEndPending(
+  stream: $Node.AnyStream,
+  rState: $Node.ReadableState | $Node.ForeignState | undefined,
+  readable: boolean,
+  readableFinished: boolean | null,
+  writable: boolean,
+  writableFinished: boolean | null,
+) {
+  return (
+    readable &&
+    !readableFinished &&
+    rState?.ended === true &&
+    !rState.errored &&
+    (!writable || writableFinished) &&
+    !stream.destroyed
+  );
+}
+
 const enum Own {
   Unknown,
   ReadableAlone,
@@ -262,7 +285,9 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
         ? isNodeStreamClosed(stream)
         : isClosed(stream)
   ) {
-    immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
+    if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) {
+      immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
+    }
   } else if (
     (isWritableState(wState) ? (wState[kState] & Flag.ErrorEmitted) !== 0 : wState?.errorEmitted) ||
     (isReadableState(rState) ? (rState[kState] & Flag.ErrorEmitted) !== 0 : rState?.errorEmitted)
@@ -410,8 +435,12 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   }
 
   // Not all streams will emit 'close' after 'aborted'.
+  let onaborted = onclose;
   if (!willEmitClose && typeof stream.aborted === "boolean") {
-    stream.on("aborted", onclose);
+    onaborted = () => {
+      if (!isEndPending(stream, rState, readable, readableFinished, writable, writableFinished)) onclose();
+    };
+    stream.on("aborted", onaborted);
   }
 
   stream.on("end", onend);
@@ -423,7 +452,7 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
 
   cleanup = () => {
     callback = nop;
-    stream.removeListener("aborted", onclose);
+    stream.removeListener("aborted", onaborted);
     stream.removeListener("complete", onfinish);
     stream.removeListener("abort", onclose);
     stream.removeListener("request", onrequest);

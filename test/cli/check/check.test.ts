@@ -118,6 +118,13 @@ async function run(cwd: string, cmd: string[], extra: Record<string, string | un
 const check = (dir: { toString(): string }, args: string[] = [], extra = {}, timeout?: number) =>
   run(String(dir), ["check", ...args], extra, timeout);
 
+// How `run` prints `dir` in a path key, which is how TS18000 names a file. A path key is in lower case on a
+// case-insensitive file system.
+const inPathKey = (dir: { toString(): string }) => {
+  const cwd = String(dir).replaceAll("\\", "/");
+  return isCaseInsensitive ? cwd.toLowerCase().replaceAll(cwd, "<dir>") : "<dir>";
+};
+
 // Some sandboxes have no pseudo-terminals.
 const hasTerminal = (() => {
   try {
@@ -2645,33 +2652,33 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
     expect(exitCode).toBe(1);
   });
 
-  // `tsc` 7 prints `{0}` for the files. TypeScript 6 lists them.
+  // The cycle starts at the file that is extended again. A file that only leads into it isn't listed.
   test("TS18000 lists the tsconfig files that extend each other in a cycle", async () => {
     const options = `"compilerOptions": { "noEmit": true, "types": [], "lib": ["es5"] }`;
     const source = { "a.ts": `const sentinel: number = "";\n` };
     const bad = `a.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.`;
-    const circularity = `error TS18000: Circularity detected while resolving configuration: `;
+    const circularity = (dir: { toString(): string }, ...files: string[]) =>
+      `error TS18000: Circularity detected while resolving configuration: ` +
+      files.map(file => `${inPathKey(dir)}/${file}`).join(" -> ");
     using itself = tempDir("bun-check", { ...source, "tsconfig.json": `{ ${options}, "extends": "./tsconfig.json" }` });
     using three = tempDir("bun-check", {
       ...source,
       "tsconfig.json": `{ ${options}, "extends": "./one.json" }`,
-      // `two.json` is extended twice, and the cycle is reported once.
+      // `three.json` is extended twice, and the cycle is reported once.
       "one.json": `{ "extends": ["./two.json", "./sub/../three"] }`,
       "two.json": `{ "extends": "./three.json" }`,
       "three.json": `{ "extends": "./one.json" }`,
       "sub/keep.txt": "",
     });
-    // The file that closes the cycle is extended a second time but reported once.
+    // Here `one.json` extends `three.json` a second time while `three.json` waits for it. That's a shorter cycle.
     await Bun.write(join(String(three), "again.json"), `{ ${options}, "files": ["a.ts"], "extends": "./three.json" }`);
     const results = await Promise.all([check(itself), check(three), check(three, ["-p", "again.json"])]);
     expect(results.map(it => it.stdout.split("\n"))).toEqual([
-      [circularity + `<dir>/tsconfig.json -> <dir>/tsconfig.json`, bad],
+      [circularity(itself, "tsconfig.json", "tsconfig.json"), bad],
+      [circularity(three, "one.json", "two.json", "three.json", "one.json"), bad],
       [
-        circularity + `<dir>/tsconfig.json -> <dir>/one.json -> <dir>/two.json -> <dir>/three.json -> <dir>/one.json`,
-        bad,
-      ],
-      [
-        circularity + `<dir>/again.json -> <dir>/three.json -> <dir>/one.json -> <dir>/two.json -> <dir>/three.json`,
+        circularity(three, "three.json", "one.json", "three.json"),
+        circularity(three, "three.json", "one.json", "two.json", "three.json"),
         bad,
       ],
     ]);
@@ -2682,10 +2689,7 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
         "b.json": `{ "extends": "./TSCONFIG.json" }`,
       });
       const { stdout } = await check(cased);
-      expect(stdout.split("\n")).toEqual([
-        circularity + `<dir>/tsconfig.json -> <dir>/B.json -> <dir>/TSCONFIG.json`,
-        bad,
-      ]);
+      expect(stdout.split("\n")).toEqual([circularity(cased, "tsconfig.json", "b.json", "tsconfig.json"), bad]);
     }
   });
 
@@ -2767,9 +2771,8 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
             `function unused() {}\nexport function f(x) { return x; }\n` + bad,
           ),
         },
-        // TypeScript 6 lists the files like this. `tsc` 7 prints `{0}` instead.
         [0, 1, 2, 3].flatMap(i => [
-          `error TS18000: Circularity detected while resolving configuration: <dir>/p${i}/tsconfig.json -> ` +
+          `error TS18000: Circularity detected while resolving configuration: ` +
             (i % 2 ? `<dir>/b.json -> <dir>/a.json -> <dir>/b.json` : `<dir>/a.json -> <dir>/b.json -> <dir>/a.json`),
           `p${i}/a.ts(1,10): error TS6133: 'unused' is declared but its value is never read.`,
           badAssignment(i, 3),
@@ -2802,7 +2805,7 @@ ${[...notRelative, ...twoStars].join(",\n")} } }, "files": ["a.ts"] }`,
     ])("%s", async (_, files, expected) => {
       using dir = tempDir("bun-check", files);
       const { stdout, exitCode } = await check(dir, ["-b"]);
-      expect(stdout.split("\n")).toEqual(expected);
+      expect(stdout.replaceAll(inPathKey(dir), "<dir>").split("\n")).toEqual(expected);
       expect(exitCode).toBe(1);
     });
   });

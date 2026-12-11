@@ -666,9 +666,6 @@ struct PendingConfig {
 /// The `extends` cycles that one `parse_config` call has run into.
 #[derive(Default)]
 struct ExtendsCycles {
-    /// The files at which a cycle was closed. TS18000 is reported once for each. TypeScript caches such a file the
-    /// first time, and the cached result has no errors.
-    closed: FxHashSet<Vec<u8>>,
     /// How many times a cycle was hit or an entry of `cached` was used.
     hits: usize,
     /// The files that hit a cycle, with their results for this `parse_config` call. A result depends on where the cycle
@@ -717,12 +714,13 @@ fn open_config(
     let resolved_path = to_path(path, is_case_sensitive).into_owned();
     if stack.contains(&resolved_path) {
         extends_cycles.hits += 1;
-        if extends_cycles.closed.insert(resolved_path) {
-            // typescript-go passes no argument, and prints `{0}`. TypeScript 6 prints the files.
-            let files = waiting.iter().map(|it| &it.path[..]).chain([path]);
-            let files: Vec<_> = files.map(displayed_path).collect();
-            errors.push(ConfigError::unreadable(18000, &[&files.join(&b" -> "[..])]));
-        }
+        // The cycle: `resolutionStack` from `resolvedPath` on, then `resolvedPath` again. These are path keys, so
+        // they're in lower case on a case-insensitive file system.
+        let cycle = waiting.iter().map(|it| &it.resolved_path[..]);
+        let cycle = cycle.skip_while(|it| *it != resolved_path);
+        let cycle = cycle.chain([&resolved_path[..]]);
+        let files: Vec<_> = cycle.map(displayed_path).collect();
+        errors.push(ConfigError::unreadable(18000, &[&files.join(&b" -> "[..])]));
         return None;
     }
     // `convertConfigFileToObject`

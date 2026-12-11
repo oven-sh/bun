@@ -5501,12 +5501,13 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The type of `length` in `ty`, if that's a tuple type whose members aren't known. A type that counts requests the
-    /// length of one tuple type after another, and their members would take time and memory.
+    /// length of one tuple type after another, and their members would take time and memory. Not for a deferred
+    /// tuple: `getPropertyOfType` resolves its elements along with its members.
     pub(super) fn type_of_tuple_length(&mut self, ty: TypeId) -> Option<TypeId> {
         let TypeData::Tuple { flags, .. } = self.data(ty) else {
             return None;
         };
-        if self.p.members.get(&self.task, &ty).is_some() {
+        if self.p.members.get(&self.task, &ty).is_some() || self.types().deferred(ty).is_some() {
             return None;
         }
         // Types that count reach the limit where they do in TypeScript if the index infos aren't included, and earlier if they

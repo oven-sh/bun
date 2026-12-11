@@ -676,7 +676,6 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
     bool becomesMain = mayBecomeMain && !m_mainPath && !Bun::isBuiltinModule(key.string());
     if (becomesMain)
         m_mainPath.set(vm, this, jsString(vm, key.string()));
-    // JSModuleLoader::requestImportModule() after its resolve, which would ask about the key.
     if (vm.isThreadVM()) [[unlikely]] {
         JSPromise* imported = loader->requestImportModuleForKey(globalObject, key, referrer, nullptr, nullptr, /* deferred */ false, /* referrerAsyncOrder */ -1);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -685,6 +684,7 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
         result->pipeFrom(vm, imported);
         return result;
     }
+    // JSModuleLoader::requestImportModule() after its resolve, which would ask about the key.
     JSPromise* loaded = loader->loadModule(globalObject, key, nullptr, nullptr, { ModuleLoadFlag::Evaluate, ModuleLoadFlag::Dynamic });
     if (scope.exception()) [[unlikely]] {
         if (becomesMain)

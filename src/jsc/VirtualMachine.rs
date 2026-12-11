@@ -4949,8 +4949,8 @@ impl VirtualMachine {
             return Ok(Ok(specifier.clone()));
         }
 
-        // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         jsc_vm.take_loader_settings();
+        // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
         if mode == ResolveMode::Esm {

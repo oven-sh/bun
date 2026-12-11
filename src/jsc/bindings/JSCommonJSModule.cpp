@@ -436,9 +436,8 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
 
 bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
-    CellLocker threadLocker { this };
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (this->hasEvaluated || this->sourceCode.isNull()) {
+    if (SharedCellLocker threadLocker { this }; this->hasEvaluated || this->sourceCode.isNull()) {
         return true;
     }
 

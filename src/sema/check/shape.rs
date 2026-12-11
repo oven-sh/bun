@@ -3495,9 +3495,10 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// True if, for the class or interface `sym`, "the members of a base type, instantiated" can
     /// differ from "the members of the instantiated base type". That's the case if a base type is a
-    /// type parameter (`isValidBaseType`), a generic intersection, which `getReducedType` can turn
-    /// into `never`, a tuple with a `...T` (`createNormalizedTupleType`), or an instantiation of
-    /// such a class or interface with a generic type argument.
+    /// type parameter (`isValidBaseType`), an intersection that is generic once its members have the
+    /// `this` argument, which `getReducedType` can turn into `never`, a tuple with a `...T`
+    /// (`createNormalizedTupleType`), or an instantiation of such a class or interface with a
+    /// generic type argument.
     fn inherits_from_type_arguments(&mut self, sym: Sym) -> bool {
         self.inherits_from_type_arguments_past(sym, &mut Default::default())
     }
@@ -3510,7 +3511,13 @@ impl<'p, 's> Checker<'p, 's> {
         for &base in self.base_types(sym).iter() {
             let is_keyed_by_arguments = match self.data(base) {
                 TypeData::TypeParam(..) => true,
-                TypeData::Intersection(_) => self.has_type_variables(base),
+                TypeData::Intersection(_) => {
+                    let this = self
+                        .has_this_type(sym)
+                        .then(|| self.intern(TypeData::ThisParam(sym)));
+                    let with_this = self.inherited_type_with_this(base, this);
+                    self.has_type_variables(with_this)
+                }
                 TypeData::Tuple { flags, .. } => {
                     flags.iter().any(|it| it.contains(ElemFlags::VARIADIC))
                 }
@@ -3789,6 +3796,18 @@ impl<'p, 's> Checker<'p, 's> {
         let bases = self.base_types(sym);
         if resolving.is_some() {
             self.resolving_at_base_types.pop();
+        }
+        // The declared type is its own `this` argument. `getReducedType` turns an intersection into `never` for one
+        // `this` argument and not for another, and no other reference shares the shape of a type with such a base
+        // type (`inherits_from_type_arguments`).
+        if let (Some(this_type), Some(declared)) = (this, resolving)
+            && under == MapperId::IDENTITY
+            && self.declared_type(sym) == declared
+            && bases.iter().any(|&base| {
+                self.is_intersection(base) && self.type_with_this_argument(base, this_type) != base
+            })
+        {
+            this = Some(declared);
         }
         let own = b.shape.props.len();
         let inherits = base_members == BaseMembers::Inherited

@@ -1302,21 +1302,22 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
   async transport => {
     const { key, cert } = tls;
     const listenOn = transport === "unix" ? { unix: "s.sock" } : { hostname: "127.0.0.1", port: await reservedPort() };
-    const source = (comment: string) => `
-      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
-      globalThis.address = ${JSON.stringify(listenOn)};
-      Bun.listen({
-        ...globalThis.address,
-        tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
-        socket: {
-          open: socket => void socket.write("open " + generation + "\\n"),
-          data: socket => void socket.write("data " + generation + "\\n"),
-        },
-      });
-      console.log(JSON.stringify({ generation, ...globalThis.address }));
-      // ${comment}
+    // A save can run twice, and a TLS listener binds again on every call, which drops whoever is connecting.
+    const source = (save: number) => `
+      if (globalThis.save !== ${save}) {
+        globalThis.save = ${save};
+        Bun.listen({
+          ...${JSON.stringify(listenOn)},
+          tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
+          socket: {
+            open: socket => void socket.write("open ${save}\\n"),
+            data: socket => void socket.write("data ${save}\\n"),
+          },
+        });
+        console.log(${save});
+      }
     `;
-    using dir = tempDir("hot-listen", { "index.ts": source("first") });
+    using dir = tempDir("hot-listen", { "index.ts": source(1) });
     await using runner = spawn({
       cmd: [bunExe(), "--hot", "run", "index.ts"],
       env: bunEnv,
@@ -1327,46 +1328,30 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
     });
 
     const runs = lines(runner.stdout);
-    const nextRun = async () => JSON.parse((await runs.next()).value!);
 
-    // Resolves once the server has greeted the connection.
-    async function connect(address: { unix: string } | { hostname: string; port: number }) {
-      while (true) {
-        const stream = new TransformStream<Uint8Array, Uint8Array>();
-        const writer = stream.writable.getWriter();
-        const socket = await Bun.connect({
-          ...("unix" in address ? { unix: join(String(dir), address.unix) } : address),
-          tls: transport === "tls" ? { ca: cert } : undefined,
-          socket: { data: (_socket, chunk) => void writer.write(chunk), close: () => void writer.close() },
-        }).catch(error => {
-          if (error.code !== "ECONNREFUSED") throw error;
-        });
-        // A TLS listener binds again on every run, so nothing listens for an instant. That run reports itself next.
-        if (!socket) {
-          await nextRun();
-          continue;
-        }
-        const replies = lines(stream.readable);
-        const nextReply = async () => (await replies.next()).value;
-        const greeting = await nextReply();
-        // Binding again also drops a connection the old listening socket hasn't accepted yet.
-        if (greeting !== undefined) return { socket, greeting, nextReply };
-      }
+    async function connect() {
+      const stream = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = stream.writable.getWriter();
+      const socket = await Bun.connect({
+        ...("unix" in listenOn ? { unix: join(String(dir), listenOn.unix!) } : listenOn),
+        tls: transport === "tls" ? { ca: cert } : undefined,
+        socket: { data: (_socket, chunk) => void writer.write(chunk), close: () => void writer.close() },
+      });
+      const replies = lines(stream.readable);
+      return { socket, nextReply: async () => (await replies.next()).value };
     }
 
-    const { generation, ...address } = await nextRun();
-    expect(generation).toBe(1);
-    const first = await connect(address);
-    expect(first.greeting).toBe("open 1");
+    expect((await runs.next()).value).toBe("1");
+    const first = await connect();
+    expect(await first.nextReply()).toBe("open 1");
 
-    writeFileSync(join(String(dir), "index.ts"), source("second"));
-    expect((await nextRun()).generation).toBe(2);
+    writeFileSync(join(String(dir), "index.ts"), source(2));
+    expect((await runs.next()).value).toBe("2");
 
-    // A watcher can report one write twice, so a later run may already have taken over.
-    const second = await connect(address);
-    expect(second.greeting).toMatch(/^open [2-9]$/);
+    const second = await connect();
+    expect(await second.nextReply()).toBe("open 2");
     first.socket.write("x");
-    expect(await first.nextReply()).toMatch(/^data [2-9]$/);
+    expect(await first.nextReply()).toBe("data 2");
 
     first.socket.end();
     second.socket.end();

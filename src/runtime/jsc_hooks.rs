@@ -276,8 +276,11 @@ fn ssl_ctx_cache_get_or_create(
 // HOST_EXPORT(Bun__JSThreads__releaseEmptyPools, c)
 pub(crate) fn release_empty_pools(vm: &VirtualMachine) {
     use bun_jsc::js_threads::runner::release_pages_if_empty;
-    release_pages_if_empty(&vm.transpiler_store.store);
-    release_pages_if_empty(&runtime_state().body_value_pool);
+    // SAFETY: each has a `Box` of its own.
+    unsafe {
+        release_pages_if_empty(&vm.transpiler_store.store);
+        release_pages_if_empty(&runtime_state().body_value_pool);
+    }
 }
 
 /// Timer state + body hive-allocator + debugger configuration — everything
@@ -897,7 +900,8 @@ fn auto_tick_active(vm: &VirtualMachine) {
         let has_pending_immediate = has_yielded_tasks
             || uv_idle_started
             || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
+            || el.has_pending_tasks()
+            || (vm.is_js_thread() && vm.imports_that_alone_keep_js_thread() > 0);
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.

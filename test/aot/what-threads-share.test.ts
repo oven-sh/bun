@@ -661,6 +661,43 @@ describe.concurrent("it is found to be shared", () => {
       view[0] = 1; // shared
       thread.join();
       console.log(view.length === 0); // shared`,
+    "what a thread that nobody joins throws, and another reads": `
+      const list = [1];
+      process.on("uncaughtException", thrown => {
+        console.log(thrown.push(2) === 2); // shared
+      });
+      new Thread(() => {
+        return list[0]; // shared
+      });
+      new Thread(() => { throw list; });`,
+    ...Object.fromEntries(
+      ["setImmediate", "Promise.resolve().then", "(async f => f(await 0))", "new Lock().asyncHold"].map(later => [
+        `what a thread that nobody joins throws, and uses after ${later}`,
+        `process.on("uncaughtException", thrown => {
+          console.log(thrown.push(2) > 0); // shared
+        });
+        new Thread(() => {
+          const list = [];
+          ${later}(() => {
+            list.push(1); // shared
+          });
+          throw list;
+        });`,
+      ]),
+    ),
+    ...Object.fromEntries(
+      ["", "async"].map(kind => [
+        `what the main thread may print while the ${kind || "plain"} function's thread goes on`,
+        `const thread = new Thread(${kind} () => {
+          const list = [];
+          setImmediate(() => {
+            list.push(1); // shared
+          });
+          throw list;
+        });
+        await thread.asyncJoin().catch(() => console.log(true));`,
+      ]),
+    ),
     "what a sloppy function finds": {
       "sloppy.cjs": `
         const first = [], second = [];
@@ -789,6 +826,10 @@ describe.concurrent("it is found to be shared", () => {
     ),
     "a property of a built-in method of an untracked object": hidden(`${unknown("[]")}.at.list = list`, `[].at.list`),
     "a property of a class of the host": hidden(`${unknown("URL")}.list = list`, `URL.list`),
+    "a property of a built-in that an untracked function is called on": hidden(
+      `Reflect.apply(${unknown("function () { this.mine = list; }")}, Math, [])`,
+      `Math.mine`,
+    ),
     "a prototype that a generator function gets under a computed name": hidden(
       `function* g() {} g["PROTOTYPE".toLowerCase()] = { list }`,
       `g().list`,

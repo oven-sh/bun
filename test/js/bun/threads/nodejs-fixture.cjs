@@ -323,6 +323,30 @@ const cases = {
     await Promise.all([write(0), ...[1, 2].map(id => new Thread(write, id)).map(thread => thread.join())]);
   },
 
+  async "pipes into a full stdout"() {
+    const { Duplex, Readable, Stream, promises } = require("node:stream");
+    const chunk = Buffer.alloc(500_000, "a");
+    const source = Readable.from(Array(8).fill(chunk));
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    ({
+      pipe: () => source.pipe(process.stdout),
+      generator: () => promises.pipeline(source, copy, process.stdout, { end: false }),
+      legacy: () => Stream.prototype.pipe.call(source, process.stdout, { end: false }),
+      duplex: () => source.pipe(Duplex.from({ writable: process.stdout }), { end: false }),
+    })[process.argv[3]]();
+    // The first chunk has been written by then, and nobody reads yet.
+    await new Promise(setImmediate);
+    await new Thread(async () => {
+      const write = () => new Promise(resolve => process.stdout.write(chunk, resolve));
+      const first = write();
+      require("node:fs").writeSync(2, "queued");
+      await first;
+      for (let i = 1; i < 8; i++) await write();
+    }).asyncJoin();
+  },
+
   async "stdout outlives the thread that made it"() {
     new Thread(() => {
       console.write("a");
@@ -532,7 +556,8 @@ const cases = {
     let closes = 0;
     handle.on("close", () => closes++);
     await race(id => Promise.all(Array.from({ length: 500 }, (_, i) => handle.write(String(id), i * 4 + id))));
-    assert.strictEqual(await handle.readFile("utf8"), Buffer.alloc(2000, "0123").toString());
+    // By its name: on Windows, concurrent writes at positions move the handle's own.
+    assert.strictEqual(require("node:fs").readFileSync("shared.txt", "utf8"), Buffer.alloc(2000, "0123").toString());
     await race(() => handle.close());
     assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
   },
@@ -553,6 +578,14 @@ const cases = {
     });
     assert.strictEqual(new Set(channels.flat()).size, 200);
     assert(!require("node:diagnostics_channel").hasSubscribers("shared"));
+    const { subscribe, unsubscribe, bindStore } = require("node:diagnostics_channel").Channel.prototype;
+    assert.deepStrictEqual([subscribe.length, bindStore.length, unsubscribe.call(undefined)], [1, 2, false]);
+    const heard = [];
+    const proxied = require("node:diagnostics_channel").channel("proxied");
+    proxied.subscribe(() => heard.push(1));
+    new Proxy(proxied, {}).subscribe(() => heard.push(2));
+    proxied.publish();
+    assert.deepStrictEqual(heard, [1, 2]);
   },
 
   async "node:domain"() {

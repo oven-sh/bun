@@ -68,6 +68,14 @@ describe.concurrent.each([
     );
   });
 
+  test("a Condition does not release the asyncHold() of another thread", async () => {
+    const refusal = (name: string) =>
+      `join TypeError: Condition.prototype.${name} requires the lock to be held by this thread`;
+    expect(await spawn(...cmd, "a wait during the asyncHold() of another thread")).toEqual(
+      prints(refusal("asyncWait"), refusal("wait")),
+    );
+  });
+
   test.skipIf(!isLinux || isASAN)("new Thread() throws when its memory cannot be mapped", async () => {
     const limit = Number((await spawn(...cmd, "mapped kilobytes")).stdout) + 400_000;
     expect(

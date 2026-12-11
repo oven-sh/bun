@@ -122,6 +122,7 @@ pub(super) struct CallState<'a> {
     /// pushed for an argument in `CheckModeNormal` is the parameter type of the resolved signature,
     /// so an argument that tsgo checks uncached (`checkExpression`) and again in the deferred check
     /// is checked once. Inferring the type arguments of a generic candidate still checks it uncached.
+    /// Not for a generic candidate while a loop is analyzed: each resolution instantiates it anew.
     pub(super) checks_arguments_once: bool,
     /// `recursiveResolution`
     is_recursive_resolution: bool,
@@ -1823,7 +1824,10 @@ impl<'p, 's> Checker<'p, 's> {
             && matches!(node, CallLike::Call(_) | CallLike::Jsx(_))
             // `getResolvedSignature` resets `resolutionStart` only the first time.
             && self.resolution_start == self.stack.len()
-            && self.stack.last() == Some(&Query::Call(file, call));
+            && self.stack.last() == Some(&Query::Call(file, call))
+            // No signature is kept while a loop is analyzed. The next resolution may infer other type arguments, and
+            // it resolves the calls in the arguments again.
+            && (is_single_non_generic_candidate || !self.is_in_flow_loop());
         let has_context_sensitive_argument = match node {
             CallLike::Decorator(_) => false,
             CallLike::Jsx(j) => self.is_jsx_attributes_context_sensitive(file, j),

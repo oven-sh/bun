@@ -448,7 +448,7 @@ private:
 
         /* Bun.serve: a connection has one response slot. While it's taken, the parser parks the next request instead of parsing it. */
         if constexpr (!IsNodeHttp) {
-            httpResponseData->updateParkAtNextBoundary();
+            httpResponseData->updateParkAtNextBoundary(((AsyncSocket<SSL> *) s)->hasFullyDrained());
         }
 
         /* node:http compat: maintain the headers/request timeout window (see
@@ -714,7 +714,7 @@ private:
                     return stopBehindClosingResponse((us_socket_t *) user, httpResponseData);
                 }
                 if (fin) {
-                    httpResponseData->updateParkAtNextBoundary();
+                    httpResponseData->updateParkAtNextBoundary(((AsyncSocket<SSL> *) user)->hasFullyDrained());
                 }
             }
             return user;

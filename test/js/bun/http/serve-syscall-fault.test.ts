@@ -267,14 +267,16 @@ describe.skipIf(skip || !isLinux)("Bun.serve: resuming a request socket fails in
   });
 });
 
-// A response can end while uWS still holds bytes that the kernel did not take. The connection belongs to that
-// response until they are out: what arrives behind it waits, and an error response goes out behind it.
+// A response can end while uWS, or the TLS layer under it, still holds bytes that the kernel did not take. The
+// connection belongs to that response until they are out: what arrives behind it waits, and an error response goes
+// out behind it.
 describe.skipIf(skip).each([
   ["http", false],
   ["https", true],
 ] as const)("%s: the kernel takes a part of a response that has ended", (_, secure) => {
   const env = { KEY: certs.key, CERT: certs.cert, SECURE: secure ? "1" : "" };
   // "/js" arms `rule` before it answers, so a TLS handshake is over by then. "/small" runs no JavaScript.
+  // "/stop" closes the connection, with what it has not sent.
   const serverSource = (rule: string) => /* js */ `
     const { socketFaultInjection: fault } = require("bun:internal-for-testing");
     const server = Bun.serve({
@@ -282,7 +284,11 @@ describe.skipIf(skip).each([
       hostname: "127.0.0.1",
       tls: process.env.SECURE ? { key: process.env.KEY, cert: process.env.CERT } : undefined,
       routes: { "/small": new Response("small-ok") },
-      fetch() {
+      fetch(req) {
+        if (req.url.endsWith("/stop")) {
+          server.stop(true);
+          return new Response("stopped");
+        }
         fault.set(${rule});
         return new Response("js-ok");
       },
@@ -315,14 +321,16 @@ describe.skipIf(skip).each([
       ? nodeTls.connect({ port, host: "127.0.0.1", ca: certs.cert })
       : net.connect(port, "127.0.0.1");
     let reply = "";
+    let error: string | undefined;
     socket.on("data", chunk => (reply += chunk.toString("latin1")));
-    socket.on("error", () => {});
-    const closed = once(socket, "close");
+    socket.on("error", (e: NodeJS.ErrnoException) => (error = e.code));
+    const closed = Promise.withResolvers<void>();
+    socket.on("close", () => closed.resolve());
     await once(socket, secure ? "secureConnect" : "connect");
     return {
       socket,
-      // Reads to the end of the connection.
-      reply: async () => (await closed, parseReply(reply)),
+      // Reads to the end of the connection. `error` is the code of a socket error: a reset, for one.
+      reply: async () => (await closed.promise, { ...parseReply(reply), error }),
     };
   }
 
@@ -347,7 +355,7 @@ describe.skipIf(skip).each([
     await withServer(serverSource(rule), async port => {
       const client = await connect(port);
       client.socket.write(get("/js") + "garbage\r\n\r\n");
-      expect(await client.reply()).toEqual({ responses: [ok("js-ok"), badRequest], rest: 0 });
+      expect(await client.reply()).toEqual({ responses: [ok("js-ok"), badRequest], rest: 0, error: undefined });
     });
   });
 
@@ -359,13 +367,28 @@ describe.skipIf(skip).each([
     await withServer(serverSource(rule), async port => {
       const client = await connect(port);
       client.socket.write(get("/js") + get("/small") + "garbage\r\n\r\n");
-      expect(await client.reply()).toEqual({ responses: [ok("js-ok"), ok("small-ok"), badRequest], rest: 0 });
+      expect(await client.reply()).toEqual({
+        responses: [ok("js-ok"), ok("small-ok"), badRequest],
+        rest: 0,
+        error: undefined,
+      });
+    });
+  });
+
+  // "/stop" would close the connection over what "/js" has not sent. Over TLS that is ciphertext that the TLS layer holds.
+  test("a request behind it waits for all of it: the kernel takes none of it at first", async () => {
+    await withServer(serverSource(`{ syscall: "send", action: "errno", errno: "EAGAIN", repeat: 4 }`), async port => {
+      const client = await connect(port);
+      client.socket.write(get("/js") + get("/stop"));
+      // A forced stop() can reset the connection, so the socket error is not compared.
+      const { responses, rest } = await client.reply();
+      expect({ responses, rest }).toEqual({ responses: [ok("js-ok")], rest: 0 });
     });
   });
 
   // The first read ends inside the head of "/stop". The response of "/small" leaves the cork at the end of that read,
-  // and the kernel refuses it, so the rest of the head finds it unsent. Over TLS the refused bytes are ciphertext
-  // that the TLS layer holds, and that holds no request back.
+  // and the kernel refuses it, so the rest of the head finds it unsent. Over TLS a short read splits a record and
+  // not the head.
   test.skipIf(secure)("a request whose head started before its bytes were refused waits for them", async () => {
     const source = /* js */ `
       const { socketFaultInjection: fault } = require("bun:internal-for-testing");
@@ -387,7 +410,8 @@ describe.skipIf(skip).each([
     await withServer(source, async port => {
       const client = await connect(port);
       client.socket.write(get("/small") + get("/stop"));
-      expect(await client.reply()).toEqual({ responses: [ok("small-ok")], rest: 0 });
+      const { responses, rest } = await client.reply();
+      expect({ responses, rest }).toEqual({ responses: [ok("small-ok")], rest: 0 });
     });
   });
 });

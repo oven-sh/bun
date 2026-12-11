@@ -331,11 +331,11 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         parkedRequestBytes.append(std::span<const char>(data, length));
     }
 
-    /* The response slot stays taken after the response has ended, while the socket's buffer holds bytes: a request that ran behind them
-     * would buffer its whole response there, and a close on its account would drop them. The cork buffer and the TLS layer are not counted.
-     * Bytes that arrive while others are parked queue behind them. */
-    void updateParkAtNextBoundary() {
-        this->parkAtNextBoundary = (state & HTTP_RESPONSE_PENDING) || !parkedRequestBytes.isEmpty() || this->buffer.length() != 0;
+    /* The response slot stays taken after the response has ended, until the kernel has taken its bytes (AsyncSocket::hasFullyDrained()):
+     * a request that ran behind them would buffer its whole response there, and a close on its account would drop them.
+     * The cork buffer is not counted. Bytes that arrive while others are parked queue behind them. */
+    void updateParkAtNextBoundary(bool fullyDrained) {
+        this->parkAtNextBoundary = (state & HTTP_RESPONSE_PENDING) || !parkedRequestBytes.isEmpty() || !fullyDrained;
     }
 
     /* node:http: requests that were dispatched and whose responses wait for the connection (JSNodeHTTPServerSocket::startResponse). */

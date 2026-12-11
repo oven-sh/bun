@@ -7302,6 +7302,9 @@ describe("requests pipelined behind a response", () => {
       ["https", true],
     ] as const)("%s", (_, secure) => {
       const options = { port: 0, hostname: "127.0.0.1", tls: secure ? tls : undefined };
+      // Winsock takes a send of any size whole when its send buffer has room. Over plain TCP, what uWS holds of the
+      // response then leaves in one send with the next writable event, whether the client reads or not.
+      const takenWhole = isWindows && !secure;
 
       it.each([
         ["bytes that are no request", "garbage\r\n\r\n", badRequest.status],
@@ -7360,7 +7363,7 @@ describe("requests pipelined behind a response", () => {
         });
       });
 
-      it("holds a request that arrives behind it until its bytes are out", async () => {
+      it.skipIf(takenWhole)("holds a request that arrives behind it until its bytes are out", async () => {
         const handler = backedUpHandler();
         using server = serve({ ...options, fetch: handler.fetch });
         using client = await connectQuiet(server, secure);
@@ -7377,7 +7380,7 @@ describe("requests pipelined behind a response", () => {
         expect(handler.hits).toEqual(["/stream", "/probe", "/after"]);
       });
 
-      it("holds the requests that came in the same read as its request", async () => {
+      it.skipIf(takenWhole)("holds the requests that came in the same read as its request", async () => {
         const handler = backedUpHandler();
         using server = serve({ ...options, fetch: handler.fetch });
         using client = await connectQuiet(server, secure);
@@ -7394,7 +7397,7 @@ describe("requests pipelined behind a response", () => {
       });
 
       // The second stream is dispatched from the requests that were held, and holds the rest of them in turn.
-      it("holds a request behind each of two such responses", async () => {
+      it.skipIf(takenWhole)("holds a request behind each of two such responses", async () => {
         const handler = backedUpHandler();
         using server = serve({ ...options, fetch: handler.fetch });
         using client = await connectQuiet(server, secure);
@@ -7470,7 +7473,7 @@ describe("requests pipelined behind a response", () => {
       });
 
       // A graceful stop() gives a connection one more request, as behind a pending response.
-      it("answers one request behind it after a graceful stop()", async () => {
+      it.skipIf(takenWhole)("answers one request behind it after a graceful stop()", async () => {
         const handler = backedUpHandler();
         using server = serve({ ...options, fetch: handler.fetch });
         using client = await connectQuiet(server, secure);
@@ -7493,7 +7496,7 @@ describe("requests pipelined behind a response", () => {
         await stopped;
       });
 
-      it("opens a WebSocket behind it once its bytes are out", async () => {
+      it.skipIf(takenWhole)("opens a WebSocket behind it once its bytes are out", async () => {
         const handler = backedUpHandler();
         let bufferedAtOpen: number | undefined;
         using server = serve({

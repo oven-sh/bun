@@ -201,6 +201,79 @@ describe.concurrent("an executable", () => {
     });
   });
 
+  test.skipIf(!!unsupported)("--aot tells Decimals from objects that have the same methods", async () => {
+    const names = `
+        declare const Decimal: any;
+        class Vector {
+          constructor(readonly x: number) {}
+          add(other: Vector) { return new Vector(this.x + other.x); }
+          multiply(other: Vector) { return new Vector(this.x * other.x); }
+          toString() { return "v" + this.x; }
+        }
+        class Money {
+          constructor(readonly amount: any) {}
+          add(other: Money) { return new Money(this.amount.add(other.amount)); }
+          multiply(factor: any) { return new Money(this.amount.multiply(factor)); }
+          toString() { return "m" + this.amount.toString(); }
+        }
+        const rows: any[] = JSON.parse('[{"price":"1.25"},{"price":"2.5"},{"price":"0.05"}]');
+        const prices = rows.map(row => new Decimal(row.price)), costs = rows.map(row => new Decimal(row.price));
+        const vectors = [new Vector(1), new Vector(2), new Vector(3)];
+        const unseen: any = Reflect.get(globalThis, process.argv[9] ?? "Object");
+        const sum = (list: any[]) => list.reduce((a, b) => a.add(b));
+        function squares(list: any[], total: any) {
+          const kept: any[] = [];
+          for (let i = 0; i < list.length; i++) {
+            kept.push(total);
+            total = total.add(list[i].multiply(list[i]));
+          }
+          return [...kept, total].join();
+        }
+        function twice(value: any) { return value.add(value); }
+        function ofItems(items: any[]) { return items.map(item => item.cost.add(item.cost)).join(); }
+        function outOfSight(value: any) { return value.multiply(value); }
+        function run() {
+          console.log(String(sum(prices)), String(sum(vectors)), String(sum(costs.map(cost => new Money(cost))).multiply(costs[1])));
+          console.log(squares(prices, new Decimal(0)), squares(vectors, new Vector(0)));
+          console.log(String(twice(costs[0])), String(unseen(twice)(vectors[1])));
+          console.log(ofItems(unseen(costs.map(cost => ({ cost })))), ofItems(unseen(JSON.parse('[{"cost":1}]', (key, value) => (key === "cost" ? vectors[2] : value)))));
+          console.log([costs[1], vectors[2], new Money(costs[1]), 1, null].map(value => {
+            try { return outOfSight(unseen(value)); } catch (error: any) { return error.name; }
+          }).join());
+        }
+        run();
+        Reflect.set(Decimal.prototype, "add", () => new Decimal(7));
+        run();
+      `;
+    const sources = { "main.js": `import "./names.ts";`, "names.ts": names };
+    using dir = tempDir("decimal-executable", sources);
+    const cmd = [bunExe(), "build", "--compile", "--aot", "--explain=statistics", "main.js", "--outfile", executable];
+    const built = await spawn(cmd, String(dir));
+    // 5 if the names alone decide.
+    expect(Number(built.stderr.match(/^DecimalRuns (\d+)/m)?.[1])).toBeGreaterThan(15);
+    expect(built.exitCode).toBe(0);
+    const result = isMacOS
+      ? await runCompiled(sources, env)
+      : await spawn([path.join(String(dir), executable)], String(dir), off);
+    expect(result).toEqual({
+      stdout: [
+        "3.8 v6 m9.5",
+        "0,1.5625,7.8125,7.815 v0,v1,v5,v14",
+        "2.5 v4",
+        "2.5,5,0.1 v6",
+        "6.25,v9,TypeError,TypeError,TypeError",
+        "7 v6 m17.5",
+        "0,7,7,7 v0,v1,v5,v14",
+        "7 v4",
+        "7,7,7 v6",
+        "6.25,v9,TypeError,TypeError,TypeError",
+        "",
+      ].join("\n"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   const polyfilled = {
     "main.js": `
       const D = globalThis.Decimal ?? class { toString() { return "polyfill"; } };

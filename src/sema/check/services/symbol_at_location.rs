@@ -759,7 +759,7 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
             }
             if name == known::default && matches!(prop.source, PropSource::Type(_)) {
                 let module = match self.c.data(ty) {
-                    TypeData::Synth(shape) => shape.default_of,
+                    TypeData::Synth(shape) => shape.default_of(),
                     TypeData::Anon {
                         origin:
                             Origin::Namespace {

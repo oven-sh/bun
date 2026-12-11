@@ -15,7 +15,9 @@ unsafe extern "C" {
     safe fn JSC__VM__reportExtraMemoryAllocated(vm: &VM, owner: JSValue, size: usize);
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
+    safe fn Bun__zeroStackBelow();
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
+    safe fn JSC__VM__heapSizes(vm: &VM) -> HeapSizes;
     safe fn JSC__VM__collectAsync(vm: &VM, full: bool);
     safe fn JSC__VM__collectAsyncIdle(vm: &VM);
     safe fn JSC__VM__shrinkFootprintNow(vm: &VM) -> bool;
@@ -23,7 +25,6 @@ unsafe extern "C" {
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
-    safe fn JSC__VM__isTerminatingScript(vm: &VM) -> bool;
     safe fn JSC__VM__terminationException(vm: &VM) -> JSValue;
     safe fn JSC__VM__throwError(vm: &VM, global_object: &JSGlobalObject, value: JSValue);
     safe fn JSC__VM__releaseWeakRefs(vm: &VM);
@@ -34,6 +35,14 @@ unsafe extern "C" {
 bun_opaque::opaque_handle! {
     /// Opaque handle to a `JSC::VM`.
     pub struct VM;
+}
+
+/// Mirrors `Bun::HeapSizes` in NodeV8.h.
+#[repr(C)]
+pub(crate) struct HeapSizes {
+    pub(crate) used: usize,
+    pub(crate) capacity: usize,
+    pub(crate) extra_memory: usize,
 }
 
 impl VM {
@@ -75,11 +84,18 @@ impl VM {
     }
 
     pub fn run_gc(&self, sync: bool) -> usize {
-        JSC__VM__runGC(self, sync)
+        Bun__zeroStackBelow();
+        // A tail call would put its frame above what was zeroed.
+        core::hint::black_box(JSC__VM__runGC(self, sync))
     }
 
     pub(crate) fn heap_size(&self) -> usize {
         JSC__VM__heapSize(self)
+    }
+
+    /// What `v8.getHeapStatistics()` reports. It reads counters, where [`heap_size`](Self::heap_size) walks the heap.
+    pub(crate) fn heap_sizes(&self) -> HeapSizes {
+        JSC__VM__heapSizes(self)
     }
 
     /// Request a concurrent collection; JSC picks the scope unless `full`.
@@ -120,12 +136,6 @@ impl VM {
     /// A script frame is on this VM's stack (JSC::VM::isEntered — a VMEntryScope is live).
     pub fn is_entered(&self) -> bool {
         JSC__VM__isEntered(self)
-    }
-
-    /// The script on the stack is unwinding from a termination, or will at the next check for
-    /// exceptions. This is not one.
-    pub fn is_terminating_script(&self) -> bool {
-        JSC__VM__isTerminatingScript(self)
     }
 
     /// The VM's TerminationException cell (created on demand) — what a pending one reads as; inert

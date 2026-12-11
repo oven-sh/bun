@@ -35,6 +35,7 @@ use bun_sema::program::{
 };
 use bun_sema::resolve::{CodeFailure, ExternalKind};
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::collections::hash_map::Entry;
 
@@ -877,7 +878,7 @@ impl FileScanner<'_, '_> {
     }
 }
 
-fn find_type_attribute(
+pub(crate) fn find_type_attribute(
     files: &Files<'_>,
     hir: &hir::File<'_>,
     site: &ImportSite,
@@ -1145,7 +1146,7 @@ pub(super) fn finish_requests(
         let files = modules.record_files.iter().zip(&finished.files);
         let files = files.filter(|(_, requests)| has_late_star(requests));
         finished.files_with_late_stars = files.map(|(&file, _)| file).collect();
-        finished.files_with_late_stars.sort_unstable();
+        finished.files_with_late_stars.sort_numbers();
     }
     let mut seen = FxHashSet::default();
     for (requests, &file) in finished.files.iter_mut().zip(&modules.record_files) {

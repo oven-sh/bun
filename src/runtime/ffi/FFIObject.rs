@@ -2,7 +2,6 @@ use core::ffi::c_void;
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::host_fn::DomCall;
 use bun_jsc::{self as jsc, ArrayBuffer, JSFunction, JSGlobalObject, JSObject, JSValue, JsResult};
 
 use crate::generated_bindgen::{ffi, ffi_object};
@@ -26,19 +25,19 @@ extern "C" fn noop_bytes_deallocator(_ptr: *mut c_void, _ctx: *mut c_void) {}
 
 // ── Put helpers from ZigGeneratedCode.cpp; each installs a host fn over its `*__slowpath` export ──
 unsafe extern "C" {
-    fn FFI__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__ptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i8__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i16__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__i64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__u64__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__intptr__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f32__put(global: *mut JSGlobalObject, value: JSValue);
-    fn Reader__f64__put(global: *mut JSGlobalObject, value: JSValue);
+    safe fn FFI__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__ptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i8__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i16__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__i64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__u64__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__intptr__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f32__put(global: &JSGlobalObject, object: &JSObject);
+    safe fn Reader__f64__put(global: &JSGlobalObject, object: &JSObject);
 }
 
 fn new_cstring(
@@ -70,12 +69,6 @@ unsafe extern "C" {
     safe fn Bun__FFI__CStringConstructor(global: &JSGlobalObject) -> JSValue;
 }
 
-const DOM_CALL: DomCall = DomCall {
-    class_name: "FFI",
-    function_name: "ptr",
-    put: FFI__ptr__put,
-};
-
 pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
     let fields: [(&str, jsc::JSHostFn); 8] = [
         ("viewSource", ffi::Bun__FFI__viewSource),
@@ -103,8 +96,10 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
         Bun__FFI__CStringConstructor(global_object),
     );
 
-    // SAFETY: `put` is the C++-side `FFI__ptr__put` helper; global_object is live.
-    unsafe { (DOM_CALL.put)(std::ptr::from_ref(global_object).cast_mut(), object) };
+    FFI__ptr__put(
+        global_object,
+        object.get_object().expect("infallible: just created"),
+    );
     object.put(global_object, b"read", reader::to_js(global_object));
 
     object
@@ -113,111 +108,26 @@ pub(crate) fn to_js(global_object: &JSGlobalObject) -> JSValue {
 pub(crate) mod reader {
     use super::*;
 
-    // Same shape as `DOM_CALL` above: the descriptor only needs the `put` extern.
-    const DOM_CALLS: &[(&str, DomCall)] = &[
-        (
-            "u8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u8",
-                put: super::Reader__u8__put,
-            },
-        ),
-        (
-            "u16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u16",
-                put: super::Reader__u16__put,
-            },
-        ),
-        (
-            "u32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u32",
-                put: super::Reader__u32__put,
-            },
-        ),
-        (
-            "ptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "ptr",
-                put: super::Reader__ptr__put,
-            },
-        ),
-        (
-            "i8",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i8",
-                put: super::Reader__i8__put,
-            },
-        ),
-        (
-            "i16",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i16",
-                put: super::Reader__i16__put,
-            },
-        ),
-        (
-            "i32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i32",
-                put: super::Reader__i32__put,
-            },
-        ),
-        (
-            "i64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "i64",
-                put: super::Reader__i64__put,
-            },
-        ),
-        (
-            "u64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "u64",
-                put: super::Reader__u64__put,
-            },
-        ),
-        (
-            "intptr",
-            DomCall {
-                class_name: "Reader",
-                function_name: "intptr",
-                put: super::Reader__intptr__put,
-            },
-        ),
-        (
-            "f32",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f32",
-                put: super::Reader__f32__put,
-            },
-        ),
-        (
-            "f64",
-            DomCall {
-                class_name: "Reader",
-                function_name: "f64",
-                put: super::Reader__f64__put,
-            },
-        ),
+    const PUT_FNS: [extern "C" fn(&JSGlobalObject, &JSObject); 12] = [
+        Reader__u8__put,
+        Reader__u16__put,
+        Reader__u32__put,
+        Reader__ptr__put,
+        Reader__i8__put,
+        Reader__i16__put,
+        Reader__i32__put,
+        Reader__i64__put,
+        Reader__u64__put,
+        Reader__intptr__put,
+        Reader__f32__put,
+        Reader__f64__put,
     ];
 
     pub(crate) fn to_js(global_this: &JSGlobalObject) -> JSValue {
-        let obj = JSValue::create_empty_object(global_this, DOM_CALLS.len());
-        for (_, dc) in DOM_CALLS {
-            // SAFETY: `put` is a C++-side helper; global_this is live for the call.
-            unsafe { (dc.put)(std::ptr::from_ref(global_this).cast_mut(), obj) };
+        let obj = JSValue::create_empty_object(global_this, PUT_FNS.len());
+        let object = obj.get_object().expect("infallible: just created");
+        for put in PUT_FNS {
+            put(global_this, object);
         }
         obj
     }

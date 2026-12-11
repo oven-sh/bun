@@ -59,6 +59,25 @@ describe("tls.connect hostname verification without explicit servername", () => 
     });
   });
 
+  const withIsServer = { host: "127.0.0.1", ca, isServer: true };
+  const clients: Record<string, (port: number) => EventEmitter> = {
+    "tls.connect(options)": port => tls.connect({ ...withIsServer, port }),
+    "tls.connect({ socket })": port => tls.connect({ ...withIsServer, socket: net.connect(port, "127.0.0.1") }),
+    "https.get(options)": port => https.get({ ...withIsServer, port, agent: false }),
+    "http2.connect(authority, options)": port => http2.connect(`https://127.0.0.1:${port}`, withIsServer),
+  };
+  for (const [name, connect] of Object.entries(clients)) {
+    test(`${name} makes a client, whatever options.isServer says`, async () => {
+      await withServer(async port => {
+        const { promise, resolve } = Promise.withResolvers<string | undefined>();
+        connect(port)
+          .on("error", (err: NodeJS.ErrnoException) => resolve(err.code))
+          .on("close", () => resolve("closed with no error"));
+        assert.strictEqual(await promise, "ERR_TLS_CERT_ALTNAME_INVALID");
+      });
+    });
+  }
+
   test("only a check that can see the issuers has them looked up", async () => {
     await withServer(async port => {
       async function connect(options: tls.ConnectionOptions) {
@@ -634,4 +653,34 @@ describe("Bun.connect TLS hostname verification", () => {
       listener.stop(true);
     }
   });
+});
+
+// undici passes `servername: null` when the origin's host is an IP address.
+describe("tls.connect({ servername: null }) to an IP address sends no SNI", () => {
+  for (const wrapsSocket of [false, true]) {
+    test(wrapsSocket ? "over options.socket" : "over its own connection", async () => {
+      const seen = Promise.withResolvers<unknown>();
+      const server = tls.createServer(ipSanCert, socket => {
+        seen.resolve(socket.servername);
+        socket.end();
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const options = { host: "127.0.0.1", port: (server.address() as AddressInfo).port };
+      const raw = wrapsSocket ? net.connect(options) : undefined;
+      try {
+        if (raw) await once(raw, "connect");
+        const socket = tls.connect({ ...options, socket: raw, ca: ipSanCert.cert, servername: null as any });
+        await once(socket, "secureConnect");
+        assert.deepStrictEqual(
+          { server: await seen.promise, client: socket.servername, authorized: socket.authorized },
+          { server: false, client: false, authorized: true },
+        );
+        socket.destroy();
+      } finally {
+        raw?.destroy();
+        server.close();
+      }
+    });
+  }
 });

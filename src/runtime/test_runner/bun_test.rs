@@ -1261,7 +1261,8 @@ impl BunTest {
                 args_slice,
                 move || drop(on_stack),
             )
-            .and_then(|returned| Self::promise_of_thenable(global_this, returned))
+            // A callback that takes `done` ends through it: `then()` of what it also returns is not called.
+            .and_then(|returned| if cfg_done_parameter { Ok(returned) } else { Self::promise_of_thenable(global_this, returned) })
         {
             Ok(v) => v,
             Err(_) => {
@@ -1517,7 +1518,6 @@ impl BunTest {
 
 struct OnStack<'a> {
     cell: &'a Cell<Option<EntryData>>,
-    outer: Option<EntryData>,
 }
 
 impl<'a> OnStack<'a> {
@@ -1526,13 +1526,14 @@ impl<'a> OnStack<'a> {
             RefDataValue::Execution { entry_data, .. } => entry_data,
             _ => None,
         };
-        OnStack { cell, outer: cell.replace(entry) }
+        cell.set(entry);
+        OnStack { cell }
     }
 }
 
 impl Drop for OnStack<'_> {
     fn drop(&mut self) {
-        self.cell.set(self.outer);
+        self.cell.set(None);
     }
 }
 
@@ -1658,8 +1659,8 @@ impl RunTestsTask {
         let this = self;
         // Box drops at end of scope; the Weak drops with it.
         let Some(strong) = this.weak.upgrade() else { return Ok(()) };
-        // Never run tests under JS or while the file loads. `TestCommand::run` drains the queue later.
-        if this.global_this.vm().is_entered() || strong.is_loading.get() {
+        // Never run tests while the file loads. `TestCommand::run` drains the queue later.
+        if strong.is_loading.get() {
             return Ok(());
         }
         if let Err(e) = BunTest::run(&strong, &this.global_this) {

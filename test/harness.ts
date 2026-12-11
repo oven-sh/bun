@@ -18,8 +18,6 @@ import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
 
-export const BREAKING_CHANGES_BUN_1_2 = false;
-
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
 export const isFreeBSD = process.platform === "freebsd";
@@ -54,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -2387,7 +2384,7 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };
@@ -2532,7 +2529,6 @@ export function normalizeBunSnapshot(snapshot: string, optionalDir?: string) {
       // This needs to come before the other version replacements
       .replace(/Bun v[\d.]+(?:-[\w.]+)?(?:\+[\w]+)?(?:\s+\([^)]+\))?/g, "Bun v<bun-version>")
       .replaceAll(Bun.version_with_sha, "<version> (<revision>)")
-      .replaceAll(Bun.version, "<bun-version>")
       .replaceAll(Bun.revision, "<revision>")
       .trim()
   );
@@ -2828,4 +2824,39 @@ export function integersThatNeedRounding(): [string, bigint][] {
   add("0x", Buffer.alloc(100, "0").toString() + "b3c8bf81fdf2247");
   add("0x", "b3c8_bf81_fdf2_247");
   return cases;
+}
+
+/**
+ * For what a timeout of `node:vm` does to a callback. `run` spawns a script that starts with `prelude`, in which
+ * `withTimeout(f)` calls `f` and prints the code of the error, and `hang()` waits for the timeout.
+ * A timeout that comes before `hang()` proves nothing, so `run` is called again with a longer one.
+ */
+export async function withVmTimeout<T extends { exitCode: number }>(run: (prelude: string) => Promise<T>): Promise<T> {
+  const tooEarly = 75;
+  for (let timeout = 100; ; timeout *= 4) {
+    const result = await run(`
+      const vm = require("node:vm");
+      let deadline, hangs;
+      const withTimeout = f => {
+        const [script, context] = [new vm.Script("f()"), vm.createContext({ f })];
+        [deadline, hangs] = [performance.now() + ${timeout}, false];
+        try {
+          script.runInContext(context, { timeout: ${timeout} });
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+          if (!hangs) process.exit(${tooEarly});
+          console.log(error.code);
+        } finally {
+          deadline = undefined;
+        }
+      };
+      const hang = () => {
+        if (deadline === undefined) throw new Error("hang() outside of withTimeout()");
+        if (performance.now() >= deadline) process.exit(${tooEarly});
+        hangs = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+    `);
+    if (result.exitCode !== tooEarly || timeout > 5000) return result;
+  }
 }

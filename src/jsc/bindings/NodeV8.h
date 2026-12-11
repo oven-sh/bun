@@ -18,7 +18,7 @@
 
 namespace Bun {
 
-// The heap numbers behind v8.getHeapStatistics() and worker.getHeapStatistics(). O(1), on the VM's thread only.
+// The heap numbers behind v8.getHeapStatistics() and worker.getHeapStatistics(). O(1), on the VM's thread only. `HeapSizes` in src/jsc/VM.rs mirrors it.
 struct HeapSizes {
     size_t used;
     size_t capacity;

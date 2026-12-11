@@ -745,8 +745,7 @@ impl CreateCommand {
                     package_json_contents.list.as_slice(),
                 );
 
-                // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-                let log: &mut bun_ast::Log = unsafe { ctx.log_mut() };
+                let log = ctx.log;
                 let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
                 let parsed = match JSON::parse_package_json_utf8_with_opts(
                     JSON::JSONOptions {
@@ -759,7 +758,7 @@ impl CreateCommand {
                 ) {
                     Ok(r) => r,
                     Err(_) => {
-                        if log.errors > 0 {
+                        if log.has_errors() {
                             let _ = log.print(Output::error_writer());
                         }
                         break 'process_package_json;
@@ -772,7 +771,7 @@ impl CreateCommand {
                     break 'process_package_json;
                 }
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
 
                     break 'process_package_json;
@@ -1495,18 +1494,15 @@ impl Example {
             repository = &repository[0..i];
         }
 
-        let name = format_args!(
+        let mut name = Vec::new();
+        let _ = bun_core::write_pretty!(
+            name,
+            Output::enable_ansi_colors_stderr(),
             "<d>[github] <b>GET<r> <blue>{}/{}<r>",
             bstr::BStr::new(owner),
-            bstr::BStr::new(repository),
+            bstr::BStr::new(repository)
         );
-        refresher
-            .root()
-            .set_name(&if Output::enable_ansi_colors_stdout() {
-                Output::pretty_fmt::<true>(name)
-            } else {
-                Output::pretty_fmt::<false>(name)
-            });
+        refresher.root().set_name(&name);
         refresher.refresh();
 
         let mut github_api_domain: &[u8] = b"api.github.com";
@@ -1674,8 +1670,7 @@ impl Example {
         refresher.refresh();
         bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(b"package.json", mutable.list.as_slice());
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
         let expr = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
@@ -1683,7 +1678,7 @@ impl Example {
                 refresher.end();
                 refresher.refresh();
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
                     bun_core::pretty_errorln!(
@@ -1695,7 +1690,7 @@ impl Example {
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             refresher.end();
             refresher.refresh();
 
@@ -1827,12 +1822,11 @@ impl Example {
         let source = bun_ast::Source::init_path_string(b"examples.json", mutable.list.as_slice());
         // Process-lifetime: the examples borrow from it.
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let examples_object = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
             Err(err) => {
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
                     bun_core::pretty_errorln!(
@@ -1844,7 +1838,7 @@ impl Example {
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             let _ = log.print(Output::error_writer());
             Global::exit(1);
         }

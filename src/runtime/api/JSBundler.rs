@@ -13,7 +13,6 @@ use bun_bundler::BundleV2;
 use bun_bundler::options;
 use bun_collections::{StringMap, StringSet};
 use bun_core::MutableString;
-use bun_core::Output;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
@@ -24,7 +23,7 @@ use bun_options_types::schema::api; // bun.schema.api
 use bun_options_types::trim::TrimRequest;
 use bun_standalone_graph::StandaloneModuleGraph;
 
-use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask};
+use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
 use crate::cli::compile_command::RequestOrigin;
 use crate::cli::compile_options::{self, CompileFlags, OptionError, TrimFlags};
 
@@ -34,7 +33,9 @@ use bun_bundler_jsc::options_jsc::{compile_target_from_js, compile_target_from_s
 
 pub(crate) mod js_bundler {
     use super::*;
+    use crate::api::native_promise_context;
     use bun_core::Utf8Bytes;
+    use bun_ptr::RefPtr;
     use core::ptr::NonNull;
 
     type OwnedString = MutableString;
@@ -1726,7 +1727,7 @@ pub(crate) mod js_bundler {
                                 this.entry_points.keys(),
                                 bun_resolver::fs::FileSystem::get().top_level_dir(),
                                 Some(&this.files),
-                                &mut bun_ast::Log::init(),
+                                &bun_ast::Log::init(),
                             )
                         });
                         let entry_point: &[u8] = match expanded_entry_points.as_deref() {
@@ -1859,13 +1860,8 @@ pub(crate) mod js_bundler {
             )));
         }
 
-        // Detect and prevent calling Bun.build from within a macro during bundling.
-        // This would cause a deadlock because:
-        // 1. The bundler thread (singleton) is processing the outer Bun.build
-        // 2. During parsing, it encounters a macro and evaluates it
-        // 3. The macro calls Bun.build, which tries to enqueue to the same singleton thread
-        // 4. The singleton thread is blocked waiting for the macro to complete -> deadlock
-        if global_this.bun_vm().macro_mode.get() {
+        // The build that runs the macro keeps its turn (`bundle_thread`) until the macro returns.
+        if global_this.bun_vm().runs_macros() {
             return Err(global_this.throw(format_args!("Bun.build cannot be called from within a macro during bundling.\n\n\
                  This would cause a deadlock because the bundler is waiting for the macro to complete,\n\
                  but the macro's Bun.build call is waiting for the bundler.\n\n\
@@ -1877,11 +1873,49 @@ pub(crate) mod js_bundler {
         match config.get_array(global_this, "plugins")? {
             Some(array) => {
                 let iter = array.array_iterator(global_this)?;
-                continue_build(config, target, array, iter, JSValue::UNDEFINED, None)
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
             }
-            None => start_build(global_this, config, target, None),
+            None => start_build(global_this, config, target, None, None),
         }
     }
+
+    /// `bundle_thread` knows of a call that waits for `setup()` until that settles, can't settle any more, or the context of the caller stops.
+    // (Aligned for `NativePromiseContext`, which packs its tag into the pointer's low bits.)
+    #[derive(bun_ptr::CellRefCounted)]
+    #[repr(align(16))]
+    pub(crate) struct ParkedBuild {
+        ref_count: core::cell::Cell<u32>,
+        call: u64,
+        abort_handle: jsc::AbortHandleOf<Self>,
+    }
+
+    jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {
+        // SAFETY: trait contract — `this` is live.
+        unpark(unsafe { &*this }.call);
+    });
+
+    impl Drop for ParkedBuild {
+        fn drop(&mut self) {
+            bun_removable_features::removable_body_behind_value!(Bundler, { unpark(self.call) });
+        }
+    }
+
+    impl ParkedBuild {
+        fn new(context: &jsc::ScriptExecutionContext) -> RefPtr<Self> {
+            let parked = RefPtr::new(ParkedBuild {
+                ref_count: core::cell::Cell::new(1),
+                call: park(),
+                abort_handle: jsc::AbortHandle::for_owner::<ParkedBuild>(),
+            });
+            parked.abort_handle.set_only_waits_to_be_closed();
+            // SAFETY: it stays where it is until its drop, on this thread, which disarms it.
+            unsafe { jsc::AbortHandle::arm_owner(parked.as_ptr(), context) };
+            parked
+        }
+    }
+
+    /// A call that has returned, and the promise that it returned.
+    type Returned = (RefPtr<ParkedBuild>, JSValue);
 
     /// Plugins must be resolved first as they are allowed to mutate the config JSValue
     fn continue_build(
@@ -1891,8 +1925,10 @@ pub(crate) mod js_bundler {
         mut iter: jsc::JSArrayIterator<'_>,
         onstart_promise_array: JSValue,
         mut plugins: Option<OwnedPlugin>,
+        returned: Option<Returned>,
     ) -> JsResult<JSValue> {
         let global = iter.global;
+        let context = global.bun_vm().context_of_caller();
         let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
             config,
             &mut iter,
@@ -1900,10 +1936,13 @@ pub(crate) mod js_bundler {
             &mut plugins,
         )?
         else {
-            return start_build(global, config, target, plugins);
+            return start_build(global, config, target, plugins, returned);
         };
 
-        let promise = jsc::JSPromise::create(global).to_js();
+        let (parked, promise) = returned.unwrap_or_else(|| {
+            let promise = jsc::JSPromise::create(global).to_js();
+            (ParkedBuild::new(context), promise)
+        });
         let pending = [
             promise,
             config,
@@ -1913,9 +1952,10 @@ pub(crate) mod js_bundler {
             JSValue::js_number(iter.len.into()),
             plugins.unwrap().into_js(),
         ];
+        let pending = JSValue::create_array_from_slice(global, &pending)?;
         setup.then_with_value(
             global,
-            JSValue::create_array_from_slice(global, &pending)?,
+            native_promise_context::create(global, parked, pending),
             Bun__JSBundler__onResolveSetup,
             Bun__JSBundler__onRejectSetup,
         );
@@ -1925,31 +1965,47 @@ pub(crate) mod js_bundler {
     pub(crate) fn on_resolve_setup(
         cx: &mut JsScope<'_>,
         onstart_promise_array: JsLocal<'_>,
-        pending: JsLocal<'_>,
+        (parked, cell): (Option<RefPtr<ParkedBuild>>, JsLocal<'_>),
     ) -> JsResult<()> {
+        let Some(parked) = parked.filter(|it| !it.abort_handle.context_stopped()) else {
+            return Ok(());
+        };
         let global = cx.global();
-        let get = |i| pending.to_js().get_direct_index(global, i);
+        let pending = native_promise_context::take_held(cell.to_js());
+        let get = |i| pending.get_direct_index(global, i);
         let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
         let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
         // SAFETY: `continue_build` put it there.
         let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
-        let promise = promise.as_promise().unwrap();
-        match continue_build(config, target, array, iter, onstart_promise_array, plugins) {
-            Ok(build) => promise.pipe_from(global, build.as_promise().unwrap()),
-            Err(err) => promise.reject(global, Err(err))?,
-        }
-        Ok(())
+        let err = match continue_build(
+            config,
+            target,
+            array,
+            iter,
+            onstart_promise_array,
+            plugins,
+            Some((parked, promise)),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
+                Ok(global.take_error(err))
+            }
+            Err(err) => Err(err),
+        };
+        (promise.as_promise().unwrap()).reject_with_async_stack(global, err)
     }
 
     pub(crate) fn on_reject_setup(
         cx: &mut JsScope<'_>,
         error: JsLocal<'_>,
-        pending: JsLocal<'_>,
+        (parked, cell): (Option<RefPtr<ParkedBuild>>, JsLocal<'_>),
     ) -> JsResult<()> {
+        drop(parked);
         let global = cx.global();
-        let promise = pending.to_js().get_direct_index(global, 0)?;
+        let pending = native_promise_context::take_held(cell.to_js());
+        let promise = pending.get_direct_index(global, 0)?;
         (promise.as_promise().unwrap()).reject(global, Ok(error.to_js()))
     }
 
@@ -1958,17 +2014,25 @@ pub(crate) mod js_bundler {
         config: JSValue,
         target: JSValue,
         plugins: Option<OwnedPlugin>,
+        returned: Option<Returned>,
     ) -> JsResult<JSValue> {
         let context = global_this.bun_vm().context_of_caller().id();
         let config = Config::from_js(global_this, config, target)?;
 
-        let strong = jsc::JSPromiseStrong::init(global_this);
+        let (call, strong) = match returned {
+            Some((parked, promise)) => {
+                let mut strong = jsc::JSPromiseStrong::empty();
+                strong.set(global_this, promise);
+                (Some(parked.call), strong)
+            }
+            None => (None, jsc::JSPromiseStrong::init(global_this)),
+        };
         let promise = strong.value();
         let owner = BuildOwner::Promise {
             promise: strong,
             plugins,
         };
-        JSBundleCompletionTask::schedule(config, global_this, context, owner);
+        JSBundleCompletionTask::schedule(config, global_this, context, owner, call);
         Ok(promise)
     }
 
@@ -2094,6 +2158,7 @@ pub(crate) mod js_bundler {
             // `js_loop_for_plugins` (the plugin host's JS loop)
             // when `Bun.build` runs the bundler on its own Mini event loop.
             let ctx = bv2_ref(self.bv2);
+            ctx.answer_sent();
             // SAFETY: the answer, which frees `self`, goes into the same queue later.
             unsafe {
                 match ctx.any_loop() {
@@ -2507,8 +2572,8 @@ pub(crate) struct BuildArtifact {
 pub(crate) use bun_bundler::options::OutputKind;
 
 /// `JSValue::as(Blob)` BuildArtifact fallback — declared
-/// `extern "Rust"` in `bun_jsc::webcore_types`; link-time resolved.
-#[unsafe(no_mangle)]
+/// with `declare_linked!` in `bun_jsc::webcore_types`; link-time resolved.
+#[bun_core::define_linked(bun_jsc)]
 fn __bun_blob_from_build_artifact(value: JSValue) -> *mut Blob {
     // The caller makes the guard.
     core::mem::ManuallyDrop::new(<BuildArtifact as bun_jsc::JsClass>::from_js(&value))
@@ -2606,11 +2671,7 @@ impl BuildArtifact {
         F: bun_jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        write!(
-            writer,
-            "{}",
-            Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>BuildArtifact "),
-        )?;
+        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>BuildArtifact ")?;
 
         bun_core::write_pretty!(
             writer,
@@ -2688,11 +2749,7 @@ impl BuildArtifact {
                     .expect("unreachable");
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
-                write!(
-                    writer,
-                    "{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>sourcemap<r>: "),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>sourcemap<r>: ")?;
 
                 let sourcemap_value = js::sourcemap_get_cached(this_value);
                 if let Some(sm_value) = sourcemap_value
@@ -2700,11 +2757,7 @@ impl BuildArtifact {
                 {
                     sm.write_format::<F, W, ENABLE_ANSI_COLORS>(sm_value, formatter, writer)?;
                 } else {
-                    write!(
-                        writer,
-                        "{}",
-                        Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<yellow>null<r>"),
-                    )?;
+                    bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<yellow>null<r>")?;
                 }
             }
         }

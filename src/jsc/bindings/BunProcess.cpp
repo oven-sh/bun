@@ -2,6 +2,7 @@
 #include "napi.h"
 
 #include "BunProcess.h"
+#include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
 #include "ObjectBindings.h"
@@ -40,7 +41,7 @@
 #include "JavaScriptCore/MathCommon.h"
 #include "JavaScriptCore/Protect.h"
 #include "JavaScriptCore/PutPropertySlot.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "headers-handwritten.h"
 #include "ZigGlobalObject.h"
 #include "ModuleGraph.h"
@@ -64,7 +65,6 @@
 #include "JSEventListener.h"
 #include <JavaScriptCore/StructureCache.h>
 
-#include <webcore/SerializedScriptValue.h>
 #include "ProcessBindingTTYWrap.h"
 #include "wtf/Threading.h"
 #include "wtf/text/ASCIILiteral.h"
@@ -171,6 +171,7 @@ extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" void Bun__writeProfilesBeforeSelfKill(bool signalEndsProcess);
 #if !OS(WINDOWS)
 extern "C" void onExitSignal(int);
+extern "C" [[noreturn]] void Bun__raiseDefaultAction(int);
 #endif
 extern "C" int32_t bun_stdio_tty[3];
 BUN_DECLARE_FFI_DELETER(DlOpenAction, CrashHandler__endDlOpenAction);
@@ -206,6 +207,7 @@ extern "C" void Bun__closeChildIPC(JSGlobalObject*);
 extern "C" bool Bun__GlobalObject__connectedIPC(JSGlobalObject*);
 extern "C" bool Bun__GlobalObject__hasIPC(JSGlobalObject*);
 extern "C" void Bun__ensureProcessIPCInitialized(JSGlobalObject*);
+extern "C" void Bun__deliverHeldIPCMessage(JSGlobalObject*, EncodedJSValue, EncodedJSValue);
 extern "C" const char* Bun__githubURL;
 extern "C" const char* Bun__sqlite3_version();
 extern "C" const char* Bun__typescript_version();
@@ -301,7 +303,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "openssl", "1.1.0" },
         // Not linked: src/http1/message parses in its place.
         { "llhttp", "9.4.2" },
-        { "mimalloc", BUN_VERSION_MIMALLOC },
+        // Not linked: src/malloc has its interface.
+        { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
         { "webkit", BUN_VERSION_WEBKIT },
         { "zig", BUN_VERSION_ZIG },
@@ -1624,7 +1627,7 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
         return listenerCount;
     for (const String& signalName : names->value) {
         if (signalName != eventName.string())
-            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->vm(), signalName));
+            listenerCount += eventEmitter.listenerCount(Identifier::fromString(eventEmitter.scriptExecutionContext()->globalObject()->vm(), signalName));
     }
     return listenerCount;
 }
@@ -1633,7 +1636,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
-            auto* global = eventEmitter.scriptExecutionContext()->jsGlobalObject();
+            auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
                 if (eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
@@ -1646,7 +1649,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 
         // IPC handlers
         if (eventName == "message" || eventName == "disconnect") {
-            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->jsGlobalObject());
+            auto* global = uncheckedDowncast<GlobalObject>(eventEmitter.scriptExecutionContext()->globalObject());
             auto& vm = JSC::getVM(global);
             auto messageListenerCount = eventEmitter.listenerCount(vm.propertyNames->message);
             auto disconnectListenerCount = eventEmitter.listenerCount(Identifier::fromString(vm, "disconnect"_s));
@@ -1659,6 +1662,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     && totalListenerCount == 1) {
                     JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
                     Bun__refChannelUnlessOverridden(global);
+                    global->processObject()->releaseChannelEvents();
                 }
             } else {
                 if (Bun__GlobalObject__hasIPC(global)
@@ -1684,7 +1688,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 #if OS(LINUX)
             // SIGKILL and SIGSTOP cannot be handled, and JSC needs its own signal handler to
             // suspend and resume the JS thread which we must not override.
-            if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(eventEmitter.scriptExecutionContext()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
+            if (signalNumber != SIGKILL && signalNumber != SIGSTOP && signalNumber != g_wtfConfig.sigThreadSuspendResume && !(eventEmitter.scriptExecutionContext()->globalObject()->vm().hasCompiledCode() && signalNumber == SIGTRAP && Bun__AOT__isRecordingOrder())) {
 #elif OS(DARWIN) || OS(FREEBSD)
             // these signals cannot be handled
             if (signalNumber != SIGKILL && signalNumber != SIGSTOP) {
@@ -1866,7 +1870,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteWarning, (JSC::JSGlobalObject * le
     unsigned stderrAttributes = 0;
     JSValue stderrProperty = process->getDirect(vm, stderrName, stderrAttributes);
     bool isStderrPlaceholder = stderrProperty && stderrAttributes & PropertyAttribute::CustomValue;
-    bool shouldWriteThroughStream = holdsEveryModule || globalObject->nodeWorkerStdioPorts() || process->staticPropertiesReified() || (stderrProperty && !isStderrPlaceholder);
+    bool shouldWriteThroughStream = holdsEveryModule || Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).isObject() || process->staticPropertiesReified() || (stderrProperty && !isStderrPlaceholder);
     if (!shouldWriteThroughStream) {
         readMembersThatMakingStandardErrorReads(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -1967,7 +1971,7 @@ void Process::installDefaultWarningListener(JSC::VM& vm)
         return;
     auto* globalObject = defaultGlobalObject(this->globalObject());
     auto* onWarning = JSFunction::create(vm, globalObject, 1, "onWarning"_s, Process_functionDefaultOnWarning, ImplementationVisibility::Public);
-    wrapped().addListener(builtinNames(vm).warningPublicName(), WebCore::JSEventListener::create(*onWarning, *this, false, globalObject->world()), false, false);
+    wrapped().addListener(builtinNames(vm).warningPublicName(), WebCore::JSEventListener::create(*onWarning, *this, globalObject->world()), false, false);
     // The listener map holds the function weakly and is only marked through this object.
     vm.writeBarrier(this, onWarning);
     wrapped().setThisObject(this);
@@ -4030,7 +4034,7 @@ static JSValue constructLightStdioWriteStream(JSC::JSGlobalObject* globalObject,
 static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC::JSObject* processObject, int fd)
 {
     auto& vm = JSC::getVM(globalObject);
-    if (auto* ports = defaultGlobalObject(globalObject)->nodeWorkerStdioPorts())
+    if (auto* ports = Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).getObject())
         return constructNodeWorkerStdioStream(globalObject, processObject, ports, fd);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
@@ -4175,7 +4179,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStandardOutputStream, (JSGlobalObject * lex
 static JSValue constructStdin(VM& vm, JSObject* processObject)
 {
     auto* globalObject = processObject->globalObject();
-    if (auto* ports = defaultGlobalObject(globalObject)->nodeWorkerStdioPorts())
+    if (auto* ports = Bindgen::Generated::JSGlobalScope::stdioPorts(globalObject).getObject())
         return constructNodeWorkerStdioStream(globalObject, processObject, ports, 0);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSFunction* getStdinStream = JSC::JSFunction::create(vm, globalObject, processObjectInternalsGetStdinStreamCodeGenerator(vm), globalObject);
@@ -4877,6 +4881,11 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(thisObject->m_cachedCwd);
     visitor.append(thisObject->m_onWarning);
     visitor.append(thisObject->m_runsWhenProcessExits);
+    {
+        Locker locker { thisObject->cellLock() };
+        for (auto& message : thisObject->m_heldChannelMessages)
+            visitor.append(message);
+    }
 
     thisObject->m_cpuUsageStructure.visit(visitor);
     thisObject->m_resourceUsageStructure.visit(visitor);
@@ -5643,11 +5652,25 @@ void Process::emitOnNextTick(Zig::GlobalObject* globalObject, ASCIILiteral event
     queueNextTick(globalObject, function, args);
 }
 
+extern "C" void Bun__Process__emitWorkerEvent(JSGlobalObject* lexicalGlobalObject, EncodedJSValue worker)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->processObject()->emitOnNextTick(globalObject, "worker"_s, JSValue::decode(worker));
+}
+
 extern "C" void Bun__Process__queueNextTick1(GlobalObject* globalObject, EncodedJSValue func, EncodedJSValue arg1)
 {
     auto process = globalObject->processObject();
     JSValue function = JSValue::decode(func);
+    JSValue asyncContext;
+    if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(function)) {
+        asyncContext = wrapper->context.get();
+        if (Bun::shouldDropCallbackOfStoppedModuleGraph(globalObject, asyncContext)) [[unlikely]]
+            return;
+        function = wrapper->callback.get();
+    }
 
+    AsyncContextScope asyncContextScope(globalObject, asyncContext);
     process->queueNextTick(globalObject, function, JSValue::decode(arg1));
 }
 extern "C" void Bun__Process__queueNextTick2(GlobalObject* globalObject, EncodedJSValue func, EncodedJSValue arg1, EncodedJSValue arg2)
@@ -5953,12 +5976,12 @@ static bool selfSentSignalEndsProcess(int pid, int ownPid, int signal)
     sigset_t blocked;
     if (pthread_sigmask(SIG_SETMASK, nullptr, &blocked) || sigismember(&blocked, signal))
         return false;
-    // The default action, or Bun's own handler for SIGINT and SIGTERM when stdio is a terminal, which restores the
-    // terminal and raises the signal again with the default action.
+    // The default action, or one of Bun's own handlers, which raise the signal again with the default action: one restores
+    // the terminal first, and one is there since a build wrote an executable.
     struct sigaction current;
     if (sigaction(signal, nullptr, &current) || (current.sa_flags & SA_SIGINFO))
         return false;
-    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal;
+    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal || current.sa_handler == Bun__raiseDefaultAction;
 #endif
 }
 
@@ -6109,23 +6132,25 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionEmitHelper, (JSGlobalObject * globalObj
 
 static constexpr auto kInternalIpcPrefix = "NODE_"_s;
 
+static bool isInternalIpcMessage(VM& vm, JSValue message)
+{
+    auto* object = message ? message.getObject() : nullptr;
+    if (!object)
+        return false;
+    JSValue cmd = object->getDirect(vm, WebCore::builtinNames(vm).cmdPublicName());
+    if (!cmd || !cmd.isString())
+        return false;
+    auto cmdString = JSC::asString(cmd)->tryGetValue();
+    return cmdString->length() > kInternalIpcPrefix.length() && cmdString->startsWith(kInternalIpcPrefix);
+}
+
 extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSValue value, EncodedJSValue handle)
 {
     auto* process = global->processObject();
     auto& vm = JSC::getVM(global);
 
-    auto& names = WebCore::builtinNames(vm);
-    auto ident = vm.propertyNames->message;
     JSValue message = JSValue::decode(value);
-    if (auto* object = message.getObject()) {
-        JSValue cmd = object->getDirect(vm, names.cmdPublicName());
-        if (cmd && cmd.isString()) {
-            auto cmdString = JSC::asString(cmd)->tryGetValue();
-            if (cmdString->length() > kInternalIpcPrefix.length() && cmdString->startsWith(kInternalIpcPrefix)) {
-                ident = names.internalMessagePublicName();
-            }
-        }
-    }
+    auto ident = isInternalIpcMessage(vm, message) ? WebCore::builtinNames(vm).internalMessagePublicName() : vm.propertyNames->message;
 
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
@@ -6138,12 +6163,66 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
 extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
 {
     auto* process = global->processObject();
+    if (process->holdDisconnect())
+        return;
     auto& vm = JSC::getVM(global);
     auto ident = Identifier::fromString(vm, "disconnect"_s);
     if (process->wrapped().hasEventListeners(ident)) {
         JSC::MarkedArgumentBuffer args;
         process->wrapped().emit(ident, args);
     }
+}
+
+void Process::openChannelOfClusterWorker(Zig::GlobalObject* global)
+{
+    // An executable holds what a channel runs only if its program names one.
+    if (Bun::hasCompiledModules() || JSC::isFeatureRemoved(Bun::Feature::ProcessIpc))
+        return;
+    m_holdsChannelEvents = true;
+    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
+}
+
+bool Process::holdMessage(JSValue message, JSValue fd)
+{
+    if (!m_holdsChannelEvents) [[likely]]
+        return false;
+    // An 'internalMessage' does not wait for a 'message' listener.
+    if (isInternalIpcMessage(vm(), fd.isUndefined() ? message : asObject(message)->getDirect(vm(), Identifier::fromString(vm(), "msg"_s))))
+        return false;
+    Locker locker { cellLock() };
+    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, message));
+    m_heldChannelMessages.append(WriteBarrier<Unknown>(vm(), this, fd));
+    return true;
+}
+
+extern "C" bool Process__holdMessage(Zig::GlobalObject* global, EncodedJSValue message, EncodedJSValue fd)
+{
+    return global->processObject()->holdMessage(JSValue::decode(message), JSValue::decode(fd));
+}
+
+// One event a task, so that ticks and microtasks run between them as they do between the messages of a read.
+void Process::releaseChannelEvents()
+{
+    if (!m_holdsChannelEvents) [[likely]]
+        return;
+    wrapped().scriptExecutionContext()->postTask([](ScriptExecutionContext& context) {
+        auto* global = defaultGlobalObject(context.globalObject());
+        auto* process = global->processObject();
+        if (process->m_heldChannelMessages.isEmpty()) {
+            process->m_holdsChannelEvents = false;
+            if (std::exchange(process->m_heldDisconnect, false))
+                Process__emitDisconnectEvent(global);
+            return;
+        }
+        JSValue message, fd;
+        {
+            Locker locker { process->cellLock() };
+            message = process->m_heldChannelMessages.takeFirst().get();
+            fd = process->m_heldChannelMessages.takeFirst().get();
+        }
+        process->releaseChannelEvents();
+        JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__deliverHeldIPCMessage>(global, JSValue::encode(message), JSValue::encode(fd));
+    });
 }
 
 extern "C" void Process__emitMemoryPressureEvent(Zig::GlobalObject* global, int level)

@@ -47,6 +47,7 @@ use bun_sema_driver::{
     RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
     run_on_threads_while,
 };
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -497,7 +498,7 @@ impl Build<'_> {
             .copied()
             .filter(|&file| !reached.is_file_reached(file));
         self.unreached_runtime_files = unreached.collect();
-        self.unreached_runtime_files.sort_unstable();
+        self.unreached_runtime_files.sort_numbers();
         files_to_lower.retain(|&file| reached.is_file_reached(file));
 
         self.clock.start(Stage::Lower);
@@ -838,7 +839,7 @@ impl Build<'_> {
         if paths.is_empty() {
             return;
         }
-        paths.sort();
+        paths.shared_sort();
         paths.dedup();
         let has_no_extension = |path: &&Vec<u8>| bun_paths::extension(path).is_empty();
         let script_kinds: Vec<(Vec<u8>, driver::ScriptKind)> = (paths.iter())
@@ -928,7 +929,7 @@ impl Build<'_> {
                 (errors.map(place_of).collect(), unasked)
             });
         for spans in spans.values_mut() {
-            spans.sort_unstable();
+            spans.sort_numbers();
             let mut furthest = 0;
             for (_, end) in spans {
                 furthest = furthest.max(*end);
@@ -965,7 +966,7 @@ impl Build<'_> {
         let own_modules = (views.list_own_modules)();
         let mut others: Vec<Vec<u8>> = own_modules.keys().cloned().collect();
         others.retain(|path| paths.binary_search(path).is_err());
-        others.sort();
+        others.shared_sort();
         if !others.is_empty() {
             let provided = driver::host::Provided {
                 already_read: read_texts_of_build(),
@@ -998,7 +999,7 @@ impl Build<'_> {
         }
         let candidates = reported_by_project.iter().map(|it| it.path.clone());
         let mut candidates: Vec<Vec<u8>> = candidates.collect();
-        candidates.sort();
+        candidates.shared_sort();
         candidates.dedup();
         let mut already_read = read_texts_of_build();
         already_read.extend(runtime_types::read_all());
@@ -1080,6 +1081,7 @@ impl Build<'_> {
             reparses_function_sources: self.options.reads_back_what_it_writes(),
             removable: self.options.removable,
             minifies_identifiers: self.options.minifies_identifiers,
+            minifies_whitespace: self.options.minifies_whitespace,
             obfuscates: self.options.aot.hides_names(),
             counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
@@ -1197,7 +1199,7 @@ impl Build<'_> {
         };
         let compiled = files.compiled_files().iter().copied();
         let mut files_of_dependencies: Vec<FileId> = compiled.filter(is_in_dependency).collect();
-        files_of_dependencies.sort_unstable();
+        files_of_dependencies.sort_numbers();
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
             && (loaded.can_load_code_at_run_time
@@ -1312,7 +1314,7 @@ fn find_first_reported_early_errors(roles: &RoleDecision) -> Vec<(FileId, u32)> 
     let mut first: Vec<(FileId, u32)> = early
         .filter_map(|(at, it)| Some((it.diagnostic.file?, at)))
         .collect();
-    first.sort_unstable();
+    first.sort_numbers();
     first.dedup_by_key(|entry| entry.0);
     first
 }
@@ -1327,7 +1329,7 @@ fn find_files_nested_too_deeply(files: &Files<'_>, roles: &RoleDecision) -> Vec<
     let mut found: Vec<FileId> = compiled
         .filter(|&file| paths.contains(files.module(file).file_name()))
         .collect();
-    found.sort_unstable();
+    found.sort_numbers();
     found
 }
 

@@ -606,6 +606,7 @@ pub(super) fn import_meta_main(
     let (is_entry_point, count) = (context.is_entry_point(file), context.entry_point_count());
     match (is_entry_point, count) {
         _ if context.host.may_any_file_become_main_module() => None,
+        (false, _) if context.is_entry_point_by_another_loader(file) => None,
         (false, _) => Some(false),
         (true, 1) if file.path.len() != key.path.len() => None,
         // A worker that runs the entry point is not the main module.

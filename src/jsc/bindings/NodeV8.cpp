@@ -16,7 +16,7 @@
 #include <JavaScriptCore/SubspaceInlines.h>
 #include <wtf/StdLibExtras.h>
 
-#include "mimalloc.h"
+#include "bun_malloc.h"
 
 namespace Bun {
 
@@ -29,6 +29,8 @@ HeapSizes heapSizes(JSC::VM& vm)
     // capacity() is live and can be below a size that dates from the last collection. Used is never more than size.
     return { used, std::max(vm.heap.capacity(), used), vm.heap.extraMemorySize() };
 }
+
+extern "C" HeapSizes JSC__VM__heapSizes(JSC::VM* vm) { return heapSizes(*vm); }
 
 // The live global objects of this VM, node:vm contexts and ShadowRealms too. O(globals).
 static size_t countGlobalObjects(JSC::VM& vm)

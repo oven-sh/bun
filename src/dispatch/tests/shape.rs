@@ -64,3 +64,27 @@ fn dispatch_round_trip() {
     hs.label(" / a ", &mut buf);
     assert_eq!(buf, "a circle / a square");
 }
+
+bun_dispatch::link_interface! {
+    pub Label &[Fixed] {
+        fn text() -> &str;
+        fn starts_with(prefix: &str) -> bool;
+    }
+}
+
+struct FixedT(String);
+
+link_impl_Label! {
+    Fixed for FixedT => |this| {
+        text() => &this.0,
+        starts_with(prefix) => this.0.starts_with(prefix),
+    }
+}
+
+#[test]
+fn shared_round_trip() {
+    static OWNER: std::sync::LazyLock<FixedT> = std::sync::LazyLock::new(|| FixedT("ab".into()));
+    let label = Label::from_static::<FixedT>(&OWNER);
+    assert_eq!(label.text(), "ab");
+    assert!(label.starts_with("a"));
+}

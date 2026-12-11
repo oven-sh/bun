@@ -107,6 +107,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
 
         let own_name = node.name.is_some().then(|| {
+            if let Some(key) = self.file.find_key_shown_as_class_name(class) {
+                return PropertyName::Constant(self.file.name_key(key)).into();
+            }
             let binding = self.file.class_binding(class);
             self.file.name_given_by_binding(binding, node.name)
         });

@@ -13,6 +13,7 @@ const ArrayPrototypePush = Array.prototype.push;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectDefineProperties = Object.defineProperties;
 const ObjectFreeze = Object.freeze;
+const ReflectDefineProperty = Reflect.defineProperty;
 const TypedArrayPrototypeFill = Uint8Array.prototype.fill;
 const ArrayPrototypeForEach = Array.prototype.forEach;
 const NumberIsNaN = Number.isNaN;
@@ -1134,6 +1135,11 @@ ObjectDefineProperty(NativeZlib.prototype, "jsref", {
   },
 });
 
+function materialize<T>(name: string, value: T): T {
+  ReflectDefineProperty(zlib, name, { __proto__: null, value } as PropertyDescriptor);
+  return value;
+}
+
 const zlib = {
   crc32,
   Deflate,
@@ -1209,6 +1215,31 @@ const zlib = {
   },
   createZstdDecompress: function (options?: ZlibOptions): $Node.ZlibBase {
     return new ZstdDecompress(options);
+  },
+
+  get ZipEntry() {
+    return materialize("ZipEntry", require("internal/zip").ZipEntry);
+  },
+  get ZipFile() {
+    return materialize("ZipFile", require("internal/zip").ZipFile);
+  },
+  get ZipBuffer() {
+    return materialize("ZipBuffer", require("internal/zip").ZipBuffer);
+  },
+  createZipArchive: function (entries, options?) {
+    return require("internal/zip").createZipArchive(entries, options);
+  },
+  createZipArchiveSync: function (entries, options?) {
+    return require("internal/zip").createZipArchiveSync(entries, options);
+  },
+  zipFiles: function (files, options?) {
+    return require("internal/zip").zipFiles(files, options);
+  },
+  getMaxZipContentSize: function () {
+    return require("internal/zip").getMaxZipContentSize();
+  },
+  setMaxZipContentSize: function (size: number) {
+    return require("internal/zip").setMaxZipContentSize(size);
   },
 };
 

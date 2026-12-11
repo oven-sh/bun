@@ -61,7 +61,7 @@ fn entity_name_to_string(name: &[Name<'_>]) -> Vec<u8> {
     parts.join(&b'.')
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     // ───────────────────────────── helpers ─────────────────────────────
 
     fn name_atom(&mut self, name: &Name<'_>) -> Atom {
@@ -556,7 +556,6 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
                             ty: TypeNodeId::NONE,
                             init: ExprId::NONE,
                             func,
-                            name_pos: tag.name_pos,
                             start: tag.name_pos,
                             loc,
                             ..member
@@ -696,7 +695,8 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
             kind,
             flags: flags | Flags::REPARSED,
             name,
-            name_pos: pos,
+            // `clonedName`: the name of the function the `@overload` tag is on, at its own position.
+            name_pos: like.map_or(pos, |like| like.name_pos),
             type_params,
             params,
             this_param,
@@ -1224,9 +1224,14 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         if let [_] = last.name[..]
             && is_matched.last() == Some(&false)
             && !matches!(last.ty, TagType::None)
-            && !Self::is_array_type(&last.ty)
+            && self.may_refer_to_arguments(func)
         {
             errors.push((&last.name, 8029));
+            if let TagType::Expr(expr) = last.ty {
+                let ty = self.reparse_unchecked_type(expr);
+                let owner = JsDocTypeOwner::Arguments(func);
+                self.f.jsdoc_types.push((owner, ty));
+            }
         }
         push_unmatched_names(&tags, &is_matched, &mut errors);
         for (name, code) in errors {
@@ -1247,16 +1252,9 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         }
     }
 
-    /// `isArrayType`, decided from the syntax of the type.
-    fn is_array_type(ty: &TagType<'_>) -> bool {
-        match *ty {
-            TagType::None => false,
-            TagType::Literal { is_array, .. } => is_array,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::OPTIONAL) => false,
-            TagType::Expr(expr) if expr.shape.contains(TypeShape::VARIADIC) => true,
-            TagType::Expr(expr) => expr
-                .shape
-                .intersects(TypeShape::ARRAY | TypeShape::ARRAY_REFERENCE),
-        }
+    /// False if the text of `func`, which the parser has just read, has no name `arguments`.
+    fn may_refer_to_arguments(&self, func: FnId) -> bool {
+        let text = &self.lx.src[self.f[func].start as usize..self.pos() as usize];
+        bun_core::strings::contains(text, b"arguments") || bun_core::strings::contains(text, b"\\u")
     }
 }

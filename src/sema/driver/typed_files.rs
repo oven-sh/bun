@@ -15,6 +15,7 @@ use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 
 struct Source<'a> {
     path: &'a [u8],
@@ -129,7 +130,7 @@ fn is_covered(sorted_ranges: &[(u32, u32)], start: u32, end: u32) -> bool {
 }
 
 fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
+    ranges.sort_numbers();
     let mut merged: Vec<(u32, u32)> = Vec::new();
     for range in ranges {
         match merged.last_mut() {
@@ -715,7 +716,7 @@ impl<'a, 's> Syntax<'a, 's> {
         let mut starts: Vec<u32> = lists
             .filter_map(|list| Some(self.type_arguments_span(file.list_at(list))?.0))
             .collect();
-        starts.sort_unstable();
+        starts.sort_numbers();
         starts
     }
 
@@ -757,7 +758,7 @@ impl<'a, 's> Syntax<'a, 's> {
                 on_one_line.map(|(_, after)| after.0).collect::<Vec<u32>>()
             })
             .collect();
-        starts.sort_unstable();
+        starts.sort_numbers();
         starts.dedup();
         starts
     }
@@ -2919,7 +2920,7 @@ fn with_comparisons_in_parentheses<'s>(
         }
         let ends = comparisons.iter().flat_map(|&(start, end)| [start, end]);
         let mut offsets: Vec<u32> = ends.collect();
-        offsets.sort_unstable();
+        offsets.sort_numbers();
         mappings.move_behind(&offsets);
         text = insertions.apply(&text);
     }
@@ -3859,7 +3860,7 @@ impl<'a> Transfer<'_, 'a, '_> {
             .iter()
             .map(|&(generated, source, original)| (source, original, generated))
             .collect();
-        by_original.sort_unstable();
+        by_original.sort_numbers();
         let mut ignored: Vec<usize> = Vec::new();
         let templates: Vec<(usize, usize)> = (self.output.file.exprs.iter())
             .filter(|expr| javascript.get(expr.pos as usize) == Some(&b'`'))
@@ -3951,7 +3952,7 @@ impl<'a> Transfer<'_, 'a, '_> {
                     .map_or(javascript.len(), |length| line + length + 1);
             }
         }
-        ignored.sort_unstable();
+        ignored.sort_numbers();
         ignored.dedup();
         for line in ignored {
             let indent = javascript[line..]
@@ -4132,23 +4133,7 @@ impl<'a> Transfer<'_, 'a, '_> {
     }
 }
 
-const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
-    (b".js", b".aot.ts"),
-    (b".mjs", b".aot.mts"),
-    (b".cjs", b".aot.cts"),
-];
-
-pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
-}
-
-pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
-}
+pub use bun_sema::resolve::{javascript_path_beside, typed_path_beside};
 
 fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(path), |path| {

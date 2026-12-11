@@ -731,6 +731,12 @@ describe.concurrent("it is found to be shared", () => {
         log.push(1)); // shared
       new Thread(() => resolve()).join();
       console.log(log.length === 1);`,
+    "a list that a helper of the compiler opens": `
+      let list = [1];
+      const sum = items => { let total = 0; for (const item of items) total += item; return total; };
+      new Thread(() => sum(list) + sum(new Set()) + sum("")).join();
+      list.push(2); // shared
+      console.log(sum(list) === 3);`,
     "an object that a thread makes a prototype": `
       const map = new Map();
       const thread = new Thread(() => Object.create(map));

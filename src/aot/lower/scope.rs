@@ -60,6 +60,7 @@ pub(crate) struct ScopeInput<'x, 's> {
     pub(crate) find_registries: Option<&'x dyn Fn(&[SymbolId]) -> Vec<bool>>,
     pub(crate) max_captures: usize,
     pub(crate) names_lie_on_object_prototype: bool,
+    pub(crate) uses_threads: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

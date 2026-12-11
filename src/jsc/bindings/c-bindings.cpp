@@ -1300,12 +1300,35 @@ struct BlobHeader {
 
 extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
 
+// A payload with compiled code is three sections, one behind the other: the pages that hold the code are executable,
+// the data in front of them and behind them is not.
+static unsigned long sizeOfPayloadSections()
+{
+    static constexpr struct {
+        const char* segment;
+        const char* section;
+    } parts[] = { { "__BUN", "__bun_data" }, { "__BUN_CODE", "__bun_code" }, { "__BUN_DATA", "__bun_data" } };
+
+    unsigned long totalSize = 0;
+    if (getsectiondata(&_mh_execute_header, "__BUN", "__bun", &totalSize)) return totalSize;
+
+    totalSize = 0;
+    const uint8_t* end = nullptr;
+    for (const auto& part : parts) {
+        unsigned long size = 0;
+        const uint8_t* start = getsectiondata(&_mh_execute_header, part.segment, part.section, &size);
+        if (!start || (end && start != end)) break;
+        end = start + size;
+        totalSize += size;
+    }
+    return totalSize;
+}
+
 extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
 {
     // A corrupt file can claim any length, so check it against the section size from the load command.
-    unsigned long sectionSize = 0;
-    uint8_t* sectionData = getsectiondata(&_mh_execute_header, "__BUN", "__bun", &sectionSize);
-    if (!sectionData || sectionSize < sizeof(uint64_t)) return nullptr;
+    unsigned long sectionSize = sizeOfPayloadSections();
+    if (sectionSize < sizeof(uint64_t)) return nullptr;
     if (BUN_COMPILED.size > sectionSize - sizeof(uint64_t)) return nullptr;
     return &BUN_COMPILED.size;
 }
@@ -1329,6 +1352,11 @@ extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr()
 static uint64_t* pe_section_size = nullptr;
 static uint8_t* pe_section_data = nullptr;
 
+static bool hasName(const IMAGE_SECTION_HEADER& section, const char (&name)[9])
+{
+    return memcmp(section.Name, name, 8) == 0;
+}
+
 // Helper function to find and map the .bun section
 static bool initializePESection()
 {
@@ -1345,12 +1373,21 @@ static bool initializePESection()
 
     PIMAGE_SECTION_HEADER sectionHeader = IMAGE_FIRST_SECTION(ntHeaders);
 
-    for (int i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
-        if (memcmp(sectionHeader->Name, ".bun\0\0\0\0", 8) == 0) {
+    const PIMAGE_SECTION_HEADER endOfSections = sectionHeader + ntHeaders->FileHeader.NumberOfSections;
+
+    for (; sectionHeader != endOfSections; sectionHeader++) {
+        if (hasName(*sectionHeader, ".bun\0\0\0\0") || hasName(*sectionHeader, ".bundata")) {
             // Found the .bun section
             // Section format: 8 bytes size (uint64_t) + data
             // A corrupt file can claim any length, but only VirtualSize bytes are mapped.
             uint64_t sectionSize = sectionHeader->Misc.VirtualSize;
+            // A payload with compiled code goes on in the sections behind it: the pages that hold the code are executable,
+            // the data in front of them and behind them is not.
+            for (PIMAGE_SECTION_HEADER next = sectionHeader + 1; next != endOfSections; next++) {
+                if (!hasName(*next, ".buncode") && !hasName(*next, ".bundata")) break;
+                if (next->VirtualAddress != sectionHeader->VirtualAddress + sectionSize) break;
+                sectionSize += next->Misc.VirtualSize;
+            }
             if (sectionSize < sizeof(uint64_t)) return false;
 
             BYTE* sectionData = (BYTE*)hModule + sectionHeader->VirtualAddress;
@@ -1362,7 +1399,6 @@ static bool initializePESection()
             pe_section_data = sectionData + sizeof(uint64_t); // Skip size (8)
             return true;
         }
-        sectionHeader++;
     }
 
     return false;

@@ -34,6 +34,15 @@ struct TrimSections {
 }
 
 pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSummary, TrimError> {
+    apply_to_template(executable, plan, false)
+}
+
+/// As `apply`, to an executable that gets a payload afterwards. `has_code`: the payload has compiled code.
+pub fn apply_to_template(
+    executable: &mut dyn ImageBytes,
+    plan: &TrimPlan,
+    has_code: bool,
+) -> Result<TrimSummary, TrimError> {
     if plan.is_empty() {
         return Ok(TrimSummary {
             removed: FeatureSet::EMPTY,
@@ -46,6 +55,9 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
         });
     }
     let mut editor = ImageEditor::open(executable)?;
+    if has_code {
+        editor.keep_room_for_code();
+    }
     let format = editor.format();
     let sections = find_trim_sections(&editor)?;
     let is_cut_template = check_state_untrimmed(&mut editor, sections.state)?;
@@ -82,7 +94,8 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
     let removed_ranges: Vec<AddressRange> = removable.iter().map(|item| item.range).collect();
     editor.remove_relocations_in(&removed_ranges)?;
     write_removal_state(&mut editor, sections.state, plan)?;
-    let file_bytes_saved = (editor.remove_ranges(&cut_plan.cuts)?).saturating_sub(given_back);
+    let file_bytes_saved =
+        (editor.remove_ranges(&cut_plan.cuts, &cut_plan.fills)?).saturating_sub(given_back);
     Ok(TrimSummary {
         removed: plan.removed(),
         cut_bytes: cut_plan.cut_bytes() - cut_bytes_of_table,

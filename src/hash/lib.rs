@@ -1,4 +1,4 @@
-//! Non-cryptographic hash functions for `Bun.hash` (`HashObject`).
+//! Non-cryptographic hash functions for `Bun.hash` (`HashObject`), and `FxHashMap`, which other crates get as `rustc_hash`.
 //!
 //! JS-visible output is bit-identical to the reference implementation of each
 //! algorithm.
@@ -22,11 +22,13 @@
 
 #![allow(clippy::many_single_char_names)]
 pub mod cityhash;
+mod fx;
 pub mod murmur;
 pub mod rapidhash;
 pub mod xxhash;
 
 pub use cityhash::{CityHash32, CityHash64};
+pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use murmur::{Murmur2_32, Murmur2_64, Murmur3_32};
 pub use rapidhash::RapidHash;
 pub use xxhash::{XxHash32, XxHash64, XxHash64Streaming};

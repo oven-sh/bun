@@ -62,7 +62,7 @@ WTF::String Bun::GlobalScope::defaultLanguage()
         return language;
     if (state == TriState::True)
         language = "en-US"_s;
-    Ref shared = threadShareableCopy(*language.impl());
+    Ref shared = makeThreadShareable(*language.impl());
     WTF::StringImpl* none = nullptr;
     if (known.compare_exchange_strong(none, shared.ptr()))
         shared->ref();

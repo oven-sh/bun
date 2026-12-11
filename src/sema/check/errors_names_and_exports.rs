@@ -6,7 +6,7 @@
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
-use super::errors::is_close;
+use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{Parent, PatParent, ScopeId, SymbolId};
 
@@ -78,7 +78,8 @@ impl Checker<'_, '_> {
             }
             // The loop at the end of `resolveEntityName`: an alias that's merged with a namespace isn't resolved
             // further.
-            let Some(resolved) = files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, self)
+            let Some(resolved) =
+                files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, &mut &mut *self)
             else {
                 return;
             };
@@ -135,12 +136,16 @@ impl Checker<'_, '_> {
             if is_misspelt {
                 {
                     let candidates = exports.iter().filter(|&candidate| is_candidate(candidate));
-                    let get_name = |candidate: &(Atom, Sym)| self.atoms().bytes(candidate.0);
-                    let suggested =
-                        get_spelling_suggestion(text, candidates, get_name, |a, b| a.1.cmp(&b.1));
+                    let candidates = candidates.map(|&(other, sym)| {
+                        (self.atoms().bytes(other), SpellingSuggestion::Symbol(sym))
+                    });
+                    let suggested = get_spelling_suggestion_for_name(files, text, candidates);
                     let arg0 = fully_qualified_name(self, resolved, None);
                     let declaration_name = self.declaration_name_to_string(file, hir.node(right));
-                    let arg2 = suggested.map_or(Arg::Bytes(b""), |s| Arg::Sym(s.1));
+                    let arg2 = match suggested {
+                        Some(SpellingSuggestion::Symbol(sym)) => Arg::Sym(sym),
+                        _ => Arg::Bytes(b""),
+                    };
                     let args = [Arg::Bytes(&arg0), Arg::Bytes(&declaration_name), arg2];
                     let subject = self.member_container(resolved);
                     self.error(file, right, 2724, &args).subject = subject;

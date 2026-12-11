@@ -10,9 +10,6 @@ using namespace JSC;
 class GlobalScope : public JSC::JSGlobalObject {
     using Base = JSC::JSGlobalObject;
 
-protected:
-    void finishCreation(JSC::VM& vm);
-
 public:
     GlobalScope(JSC::VM& vm, JSC::Structure* structure)
         : Base(vm, structure)
@@ -25,7 +22,6 @@ public:
     }
 
     DECLARE_INFO;
-    DECLARE_VISIT_CHILDREN;
 
     static bool setPrototype(JSC::JSObject*, JSC::JSGlobalObject*, JSC::JSValue prototype, bool shouldThrowIfCantSet);
 
@@ -35,20 +31,6 @@ public:
     // The language of the system, or en-US if `--trim` removed its data (bun_icu_default_locale.cpp).
     static WTF::String defaultLanguage();
 #endif
-
-    JSC::Structure* encodeIntoObjectStructure() const { return m_encodeIntoObjectStructure.getInitializedOnMainThread(this); }
-
-    /**
-     * WARNING: You must update visitChildrenImpl() if you add a new field.
-     *
-     * That informs the garbage collector that these fields exist. If you don't
-     * do that, the garbage collector will not know about these fields and will
-     * not trace them. This will lead to crashes and very strange behavior at runtime.
-     *
-     * For example, if you don't add the queueMicrotask functions to visitChildrenImpl(),
-     * those callbacks will eventually never be called anymore. But it'll work the first time!
-     */
-    LazyProperty<JSGlobalObject, Structure> m_encodeIntoObjectStructure;
 };
 
 } // namespace Bun

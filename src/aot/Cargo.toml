@@ -45,7 +45,7 @@ bun_threading.workspace = true
 bun_zstd.workspace = true
 bstr.workspace = true
 bitflags.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 hashbrown.workspace = true
 smallvec.workspace = true
 

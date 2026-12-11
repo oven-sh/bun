@@ -20,7 +20,7 @@ use bun_sema::import_sites::{
 };
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::FxHashMap;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::id::{BuiltinId, RuntimeModule};
@@ -58,7 +58,9 @@ enum ComputedLoad {
         looks_in_cache: bool,
         is_read_by_transpiler: bool,
     },
-    Import,
+    Import {
+        options: Option<ValueId>,
+    },
     Resolve,
 }
 
@@ -403,14 +405,17 @@ fn lower_written_import(
             lowering.lower_arguments_for_effect(args, 2);
             lowering.set_position(position);
             let referrer = lowering.file.module_id();
-            let load = ComputedLoad::Import;
+            let load = ComputedLoad::Import { options };
             let analysis = &lowering.file.compiled.analysis;
             let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
             let written = site.map_or(ImportSpecifier::Unknown, |site| {
                 analysis.import_sites[site].specifier
             });
             let name = (node, written);
-            if options.is_none() {
+            let mut names = analysis.alternatives_of(&written).iter();
+            let is_choice = names.all(|it| matches!(it, ImportSpecifier::Constant(_)));
+            // The loader finds what a test has written to the file. It also knows which type asked for the file first.
+            if options.is_none() || (is_choice && !modules.runs_tests()) {
                 return lowering.emit_computed_load(load, referrer, name, specifier, candidates);
             }
             lowering.emit_behind_test_of_name(load, name, specifier, &mut |this, is_path_alone| {
@@ -2169,24 +2174,20 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let directories = self.emit_own_directories();
         let mut targets = None;
         let written_below = bytes.strip_prefix(b".").unwrap_or(&bytes);
-        let leaves_own_folder = (written_below.strip_prefix(b"/.."))
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"));
-        let spellings: Vec<(ValueId, bool)> = (directories.into_iter())
-            .flat_map(|directory| {
-                let as_joined = Some((directory, true));
-                as_joined
-                    .into_iter()
-                    .chain(leaves_own_folder.then_some((directory, false)))
-            })
+        let steps_up = std::iter::successors(Some(written_below), |below| {
+            let rest = below.strip_prefix(b"/..")?;
+            (rest.is_empty() || rest.starts_with(b"/")).then_some(rest)
+        })
+        .skip(1)
+        .count();
+        // `path.join(__dirname, "..") + "/../a.js"`: the call has taken one of the two steps.
+        let spellings: Vec<(ValueId, usize)> = (directories.into_iter())
+            .flat_map(|directory| (0..=steps_up).rev().map(move |taken| (directory, taken)))
             .collect();
         let count = spellings.len();
-        for (index, (mut directory, is_joined)) in spellings.into_iter().enumerate() {
-            let mut below = written_below;
-            while is_joined
-                && let Some(rest) = below.strip_prefix(b"/..")
-                && (rest.is_empty() || rest.starts_with(b"/"))
-            {
-                below = rest;
+        for (index, (mut directory, steps_taken)) in spellings.into_iter().enumerate() {
+            let below = &written_below[steps_taken * b"/..".len()..];
+            for _ in 0..steps_taken {
                 let separator = self.emit_text(separator);
                 let last_index_of = self.emit_builtin_itself(BuiltinId::StringPrototypeLastIndexOf);
                 let end = call::emit_call(self, last_index_of, Some(directory), &[separator]);
@@ -2295,7 +2296,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         emit_load: &mut dyn FnMut(&mut Self, bool) -> ValueId,
     ) -> ValueId {
         let why = match load {
-            ComputedLoad::Require { .. } | ComputedLoad::Import if node.is_some() => {
+            ComputedLoad::Require { .. } | ComputedLoad::Import { .. } if node.is_some() => {
                 let files = self.file.queries.files();
                 (self.file.inputs.modules).find_why_name_is_path_alone(files, self.file.file, node)
             }
@@ -2314,7 +2315,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let written = self.file.intern_bytes(&written);
         self.continue_in(other);
-        if !matches!(load, ComputedLoad::Import) {
+        if !matches!(load, ComputedLoad::Import { .. }) {
             let error = self.emit_refusal_of_other_path(written, b"MODULE_NOT_FOUND");
             self.builder.throw(error);
             self.continue_in(whole_path);
@@ -2382,7 +2383,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         // import() and process.getBuiltinModule() ask none of them.
         let asks_nobody = matches!(
             load,
-            ComputedLoad::Import
+            ComputedLoad::Import { .. }
                 | ComputedLoad::Require {
                     looks_in_cache: false,
                     ..
@@ -2514,15 +2515,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             strings.push(self.file.intern_atom(spelled.spelling));
             arms.push(self.create_block());
         }
-        let otherwise = self.create_block();
+        let mut otherwise = self.create_block();
         let done = self.create_block();
         let mut edges: Vec<Edge<'static>> = arms.iter().map(|&arm| Edge::to(arm)).collect();
+        let names = spelled_modules.iter();
+        let names = names.map(|it| self.file.queries.atom_bytes(it.spelling).to_vec());
+        let mut cases: Vec<(Vec<u8>, BlockId)> = names.zip(arms.iter().copied()).collect();
         let spelled = match self.file.is_path_from_own_directory(node) {
             true => {
                 let joined = (self.file).find_paths_joined_out_of_own_directory(spelled_modules);
                 for (path, candidate) in joined {
                     strings.push(self.file.intern_bytes(&path));
                     edges.push(Edge::to(arms[candidate]));
+                    cases.push((path, arms[candidate]));
                 }
                 self.emit_path_from_own_directory(specifier)
             }
@@ -2530,6 +2535,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         self.builder
             .switch_string(spelled, &strings, &edges, Edge::to(otherwise));
+        if modules_of_every_value.is_none() && !known_of_name.all_names_are_known {
+            otherwise = self.switch_on_normalized_path(otherwise, spelled, cases);
+        }
 
         for (spelled, &arm) in spelled_modules.iter().zip(&arms) {
             self.continue_in(arm);
@@ -2549,6 +2557,54 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.continue_in(done);
         self.builder.read_variable(result)
+    }
+
+    /// `"./plugins/" + name`, where the name is `./a` or `/a`. Returns the block for a name that is still none of the cases.
+    fn switch_on_normalized_path(
+        &mut self,
+        missed: BlockId,
+        name: ValueId,
+        mut cases: Vec<(Vec<u8>, BlockId)>,
+    ) -> BlockId {
+        // With a NUL at the end of each segment no two matches overlap, so no loop is needed. A name that has a NUL of its own keeps one.
+        const REPLACEMENTS: [[&[u8]; 2]; 4] = [
+            [b"/", b"\0/"],
+            [b"/.\0", b""],
+            [b"/\0", b""],
+            [b"\0/", b"/"],
+        ];
+        // The "exports" of a package may refuse such segments.
+        cases.retain(|(path, _)| matches!(path.first(), Some(b'.' | b'/')));
+        if cases.is_empty() {
+            return missed;
+        }
+        let mut seen = FxHashSet::default();
+        let mut strings: Vec<StringId> = Vec::with_capacity(cases.len());
+        let mut edges: Vec<Edge<'static>> = Vec::with_capacity(cases.len());
+        for (mut path, arm) in cases {
+            for [from, to] in REPLACEMENTS {
+                path = bun_core::strings::replace_owned(&path, from, to);
+            }
+            let text = self.file.intern_bytes(&path);
+            if seen.insert(path) {
+                strings.push(text);
+                edges.push(Edge::to(arm));
+            }
+        }
+
+        let (of_text, otherwise) = (self.create_block(), self.create_block());
+        self.continue_in(missed);
+        let is_text = self.builder.type_test(name, TypeTable::STRING);
+        (self.builder).branch(is_text, Edge::to(of_text), Edge::to(otherwise));
+        self.continue_in(of_text);
+        let replace_all = self.emit_builtin_itself(BuiltinId::StringPrototypeReplaceAll);
+        let mut path = name;
+        for texts in REPLACEMENTS {
+            let arguments = texts.map(|text| self.emit_text(text));
+            path = call::emit_call(self, replace_all, Some(path), &arguments);
+        }
+        (self.builder).switch_string(path, &strings, &edges, Edge::to(otherwise));
+        otherwise
     }
 
     fn emit_load_of_candidate(&mut self, load: ComputedLoad, spelled: &SpelledModule) -> ValueId {
@@ -2579,7 +2635,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let spelling = self.file.intern_atom(written);
                 self.emit_require_of_candidate(module, spelling)
             }
-            ComputedLoad::Import => self.emit_import_through_facade(spelled.module, None),
+            ComputedLoad::Import { options } => {
+                self.emit_import_through_facade(spelled.module, options)
+            }
             ComputedLoad::Resolve => {
                 self.emit_resolve_of_name(spelled.spelling, None, spelled.module, false)
             }
@@ -2599,7 +2657,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_object =
             candidates.form == ResolvedForm::UrlObject && !candidates.spelled_modules.is_empty();
         let (text, specifier) = match load {
-            ComputedLoad::Import if is_object => {
+            ComputedLoad::Import { .. } if is_object => {
                 let text = self.emit_text_of_imported_object(answer, result, done);
                 (text, text)
             }
@@ -2613,7 +2671,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut stands_for: FxHashMap<Vec<u8>, Option<ModuleRef>> = FxHashMap::default();
         for spelled in candidates.spelled_modules {
             let texts = (self.file).find_url_and_name_joined_to_own_url(spelled, is_url);
-            for text in texts.into_iter().flatten() {
+            let escaped = self.file.find_escaped_urls(spelled, is_url);
+            for text in texts.into_iter().flatten().chain(escaped) {
                 let candidate = stands_for.entry(text).or_insert(Some(spelled.module));
                 if *candidate != Some(spelled.module) {
                     *candidate = None;
@@ -2649,8 +2708,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
 
             let [url, joined] = (self.file).find_url_and_name_joined_to_own_url(spelled, is_url);
-            let joined = joined.filter(|it| url.as_ref() != Some(it) && stands_for[it].is_some());
-            if let Some(joined) = joined {
+            let escaped = self.file.find_escaped_urls(spelled, is_url);
+            let texts = joined.into_iter().chain(escaped);
+            for joined in texts.filter(|it| url.as_ref() != Some(it) && stands_for[it].is_some()) {
                 self.continue_in(other);
                 let joined = self.emit_text(&joined);
                 let is_candidate = self.builder.strict_eq(text, joined);
@@ -2717,9 +2777,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 all_are_known,
                 no_library_module,
             ),
-            ComputedLoad::Import => (self.builder).import_dynamic(
+            ComputedLoad::Import { options } => (self.builder).import_dynamic(
                 specifier,
-                None,
+                options,
                 referrer,
                 all_are_known,
                 no_library_module,

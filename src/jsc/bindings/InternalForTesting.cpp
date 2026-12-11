@@ -6,9 +6,6 @@
 #include "JavaScriptCore/JSCast.h"
 #include "JavaScriptCore/JSArrayBufferView.h"
 #include "headers-handwritten.h"
-#include "webcore/HTTPHeaderMap.h"
-#include "webcore/JSWebSocket.h"
-#include "webcore/WebSocket.h"
 #include "node/JSNodeHTTPServerSocket.h"
 #include <wtf/StackTrace.h>
 #include <wtf/text/AtomStringImpl.h>
@@ -42,18 +39,6 @@ extern "C" void BunString__makeThreadShareable(BunString* str);
 namespace Bun {
 
 using namespace JSC;
-
-// Exercises WebCore::lowercaseHeaderName — the Highway-SIMD-backed header-name
-// lowercasing used by the Headers iterator — directly from JS so a test can
-// check it against a scalar reference across lengths and alignments.
-JSC_DEFINE_HOST_FUNCTION(jsFunction_lowercaseHeaderNameSIMD, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto string = callFrame->argument(0).toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSC::JSValue::encode(JSC::jsString(vm, WebCore::lowercaseHeaderName(string)));
-}
 
 JSC_DEFINE_HOST_FUNCTION(jsFunction_arrayBufferViewHasBuffer, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
@@ -441,8 +426,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_spawnThreadsForTesting, (JSC::JSGlobalObject
 extern "C" us_socket_t* Bun__usSocketForTesting(JSC::EncodedJSValue encodedValue)
 {
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (auto* webSocket = dynamicDowncast<WebCore::JSWebSocket>(value))
-        return webSocket->wrapped().usSocket();
     if (auto* socket = dynamicDowncast<Bun::JSNodeHTTPServerSocket>(value))
         return socket->socket;
     return nullptr;

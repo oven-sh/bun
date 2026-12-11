@@ -5,7 +5,7 @@ use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
 };
 
-/// `void (*)(void* bytes, void* deallocatorContext)` called on the JS thread
+/// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
 /// when a zero-copy ArrayBuffer/typed array backing store is collected.
 pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
 
@@ -66,7 +66,7 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
+    pub(crate) safe fn Bun__allocUint8ArrayForCopy(
         global: &JSGlobalObject,
         len: usize,
         out: &mut *mut u8,
@@ -336,7 +336,7 @@ impl ArrayBuffer {
     }
 
     /// Hand this descriptor's bytes to JSC with a caller-supplied finalizer:
-    /// `callback(self.ptr, deallocator)` runs exactly once on the JS thread,
+    /// `callback(self.ptr, deallocator)` runs exactly once on any thread,
     /// when the returned object is collected or before this returns `Err`
     /// (never, if `callback` is `None`).
     ///
@@ -935,7 +935,7 @@ pub use bun_alloc::c_thunks::mi_free_bytes as MarkedArrayBuffer_deallocator;
 
 /// Wrap caller-provided bytes in a JS `ArrayBuffer` without copying. JSC
 /// adopts `ptr..ptr+len` as the backing store of the returned object and
-/// calls `deallocator(ptr, deallocator_context)` exactly once on the JS
+/// calls `deallocator(ptr, deallocator_context)` exactly once on any
 /// thread: when the object is collected, or before this returns `Err`
 /// (a `len` above `MAX_ARRAY_BUFFER_SIZE` is a RangeError). Never, if
 /// `deallocator` is `None`.
@@ -947,7 +947,7 @@ pub use bun_alloc::c_thunks::mi_free_bytes as MarkedArrayBuffer_deallocator;
 ///   lifetime: until the deallocator runs, or indefinitely when `deallocator`
 ///   is `None`. `ptr` may be null only when `len == 0`.
 /// - `deallocator`, if `Some`, must be sound to call once with
-///   `(ptr, deallocator_context)` on the JS thread, and `deallocator_context`
+///   `(ptr, deallocator_context)` on any thread, and `deallocator_context`
 ///   must remain valid until then.
 pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
     global: &JSGlobalObject,
@@ -967,7 +967,7 @@ pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
 
 /// Wrap caller-provided bytes in a JS typed array of `array_type` without
 /// copying. JSC adopts `ptr..ptr+len` as the backing store of the returned
-/// object and calls `deallocator(ptr, deallocator_context)` on the JS thread
+/// object and calls `deallocator(ptr, deallocator_context)` on any thread
 /// when it is collected (never, if `deallocator` is `None`).
 ///
 /// # Safety

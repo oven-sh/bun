@@ -1,6 +1,9 @@
 // This is close to WHATWG URL, but we don't want the validation errors
+#![feature(core_io_borrowed_buf)]
 #![warn(unused_must_use)]
 pub mod error;
+pub mod form_urlencoded;
+pub mod uri_component;
 pub use error::{Error, Result};
 
 use std::borrow::Cow;
@@ -43,7 +46,7 @@ pub mod whatwg {
     use core::marker::PhantomData;
     use core::mem::MaybeUninit;
 
-    use bun_core::EncodedSlice;
+    use bun_core::{EncodedSlice, WTFStringImplStruct};
 
     use super::BunString as String;
     use super::strings;
@@ -58,6 +61,20 @@ pub mod whatwg {
     // `unsafe fn`. `URL__getHrefFromJS` lives in `bun_jsc::URLJsc`.
     unsafe extern "C" {
         fn URL__fromString(storage: *mut URL, str: &String, base: Option<&URL>) -> bool;
+        fn URL__fromStringImpl(storage: *mut URL, string: &WTFStringImplStruct, base: Option<&URL>);
+        fn URL__copy(storage: *mut URL, url: &URL);
+        safe fn URL__isValid(url: &URL) -> bool;
+        safe fn URL__string(url: &URL) -> &WTFStringImplStruct;
+        safe fn URL__hasSpecialScheme(url: &URL) -> bool;
+        safe fn URL__protocolIsInHTTPFamily(url: &URL) -> bool;
+        safe fn URL__isDefaultPort(url: &URL, port: u16) -> bool;
+        safe fn URL__fragmentIdentifierWithLeadingNumberSign(url: &URL) -> EncodedSlice<'_>;
+        safe fn URL__fileSystemPath(url: &URL) -> String;
+        safe fn URL__setHostAndPort(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__setPort(url: &mut URL, port: u16);
+        safe fn URL__removePort(url: &mut URL);
+        safe fn URL__removeQuery(url: &mut URL);
+        safe fn URL__removeFragmentIdentifier(url: &mut URL);
         safe fn URL__protocol(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__href(url: &URL) -> String;
         safe fn URL__username(url: &URL) -> String;
@@ -71,6 +88,11 @@ pub mod whatwg {
         safe fn URL__query(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fragmentIdentifier(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__hasOpaquePath(url: &URL) -> bool;
+        safe fn URL__hasFragmentIdentifier(url: &URL) -> bool;
+        safe fn URL__queryWithLeadingQuestionMark(url: &URL) -> EncodedSlice<'_>;
+        safe fn URL__protocolHostAndPort(url: &URL) -> String;
+        safe fn URL__setProtocol(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__removeCredentials(url: &mut URL);
         safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
@@ -130,6 +152,31 @@ pub mod whatwg {
 
     /// A part that is borrowed is ASCII, in 8-bit or in 16-bit code units.
     impl URL {
+        pub fn is_valid(&self) -> bool {
+            URL__isValid(self)
+        }
+        /// As [`href`](Self::href).
+        pub fn string(&self) -> &WTFStringImplStruct {
+            URL__string(self)
+        }
+        pub fn has_special_scheme(&self) -> bool {
+            URL__hasSpecialScheme(self)
+        }
+        pub fn is_http_or_https(&self) -> bool {
+            URL__protocolIsInHTTPFamily(self)
+        }
+        /// Of its scheme.
+        pub fn is_default_port(&self, port: u16) -> bool {
+            URL__isDefaultPort(self, port)
+        }
+        /// Empty if there is no '#'.
+        pub fn fragment_identifier_with_leading_number_sign(&self) -> EncodedSlice<'_> {
+            URL__fragmentIdentifierWithLeadingNumberSign(self)
+        }
+        /// Empty if it is no `file:` URL, or the path is no UTF-8.
+        pub fn file_system_path(&self) -> String {
+            URL__fileSystemPath(self)
+        }
         /// The URL fragment (the part after `#`), excluding the leading '#'.
         pub fn fragment_identifier(&self) -> EncodedSlice<'_> {
             URL__fragmentIdentifier(self)
@@ -138,8 +185,20 @@ pub mod whatwg {
         pub fn query(&self) -> EncodedSlice<'_> {
             URL__query(self)
         }
+        /// Also if nothing follows the '#'.
+        pub fn has_fragment_identifier(&self) -> bool {
+            URL__hasFragmentIdentifier(self)
+        }
+        /// Empty if there is no '?'.
+        pub fn query_with_leading_question_mark(&self) -> EncodedSlice<'_> {
+            URL__queryWithLeadingQuestionMark(self)
+        }
         pub fn protocol(&self) -> EncodedSlice<'_> {
             URL__protocol(self)
+        }
+        /// What comes before the path, without credentials.
+        pub fn protocol_host_and_port(&self) -> String {
+            URL__protocolHostAndPort(self)
         }
         pub fn href(&self) -> String {
             URL__href(self)
@@ -204,8 +263,34 @@ pub mod whatwg {
         }
     }
 
+    impl Parsed {
+        /// [`is_valid`](URL::is_valid) tells whether `string` has parsed. It is shared if it is in canonical form.
+        #[inline]
+        pub fn from_wtf(string: &WTFStringImplStruct, base: Option<&URL>) -> Self {
+            let mut url = URL(MaybeUninit::uninit(), PhantomData);
+            // SAFETY: as in `from_string_with_base`.
+            unsafe { URL__fromStringImpl(&raw mut url, string, base) };
+            Self(url)
+        }
+    }
+
+    impl Clone for Parsed {
+        fn clone(&self) -> Self {
+            let mut url = URL(MaybeUninit::uninit(), PhantomData);
+            // SAFETY: as in `from_string_with_base`.
+            unsafe { URL__copy(&raw mut url, self) };
+            Self(url)
+        }
+    }
+
     /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty.
     impl Parsed {
+        pub fn set_protocol(&mut self, value: EncodedSlice<'_>) {
+            URL__setProtocol(&mut self.0, &value)
+        }
+        pub fn remove_credentials(&mut self) {
+            URL__removeCredentials(&mut self.0)
+        }
         pub fn set_username(&mut self, value: EncodedSlice<'_>) {
             URL__setUsername(&mut self.0, &value)
         }
@@ -215,6 +300,21 @@ pub mod whatwg {
         /// False if `value` is no host.
         pub fn set_host(&mut self, value: EncodedSlice<'_>) -> bool {
             URL__setHost(&mut self.0, &value)
+        }
+        pub fn set_host_and_port(&mut self, value: EncodedSlice<'_>) {
+            URL__setHostAndPort(&mut self.0, &value)
+        }
+        pub fn set_port(&mut self, port: Option<u16>) {
+            match port {
+                Some(port) => URL__setPort(&mut self.0, port),
+                None => URL__removePort(&mut self.0),
+            }
+        }
+        pub fn remove_query(&mut self) {
+            URL__removeQuery(&mut self.0)
+        }
+        pub fn remove_fragment_identifier(&mut self) {
+            URL__removeFragmentIdentifier(&mut self.0)
         }
         pub fn set_pathname(&mut self, value: EncodedSlice<'_>) {
             URL__setPathname(&mut self.0, &value)

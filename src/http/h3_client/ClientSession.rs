@@ -153,6 +153,7 @@ impl ClientSession {
     }
 
     /// The request on `stream` was aborted.
+    #[inline(never)]
     pub(crate) fn abort_stream(stream: NonNull<Stream>) {
         stream_mut(stream.as_ptr())
             .session_mut()
@@ -160,6 +161,7 @@ impl ClientSession {
     }
 
     /// The producer of the request's stream body has more bytes, or ended it.
+    #[inline(never)]
     pub(crate) fn stream_request_body(stream_ptr: NonNull<Stream>, message: WriteMessageType) {
         let stream = stream_mut(stream_ptr.as_ptr());
         let Some(client) = &mut stream.client else {
@@ -180,6 +182,7 @@ impl ClientSession {
     }
 
     /// See [`crate::HTTPClient::send_held_body`].
+    #[inline(never)]
     pub(crate) fn resume_receive(stream_ptr: NonNull<Stream>) {
         let stream = stream_mut(stream_ptr.as_ptr());
         let Some(client) = &mut stream.client else {

@@ -1,6 +1,5 @@
 //! A struct-of-arrays `MultiArrayList` with the following Bun-specific additions:
 //!
-//! * `reset_to_zeroed` method to zero-initialize memory.
 //! * `memory_cost` method, which returns the memory usage in bytes.
 //!
 //! A MultiArrayList stores a list of a struct type. Instead of storing a
@@ -32,7 +31,6 @@
 //! | [`ColMut::as_mut_slice`]        | `slice::from_raw_parts_mut` |
 //! | [`Columns::scatter`], [`Columns::gather`] | per-field byte copy, `assume_init` |
 //! | [`MultiArrayList::free_allocated_bytes`] | `Allocator::deallocate` |
-//! | [`MultiArrayList::reset_to_zeroed`] | `ptr::write_bytes` |
 //! | [`__mal_split_mut_impl`] macro  | N-way disjoint `from_raw_parts_mut` |
 //!
 //! plus `unsafe impl Send` and the `pub unsafe fn` caller-contract
@@ -997,24 +995,6 @@ impl<T, A: Allocator> MultiArrayList<T, A> {
     /// Returns the amount of memory used by this list, in bytes.
     pub fn memory_cost(&self) -> usize {
         Self::capacity_in_bytes(self.capacity)
-    }
-
-    /// Replaces the elements with `len` zeroed ones.
-    pub fn reset_to_zeroed(&mut self, len: usize) -> Result<(), AllocError>
-    where
-        T: bun_core::Zeroable,
-    {
-        self.ensure_total_capacity(len)?;
-        let n = Self::capacity_in_bytes(self.capacity);
-        if n != 0 {
-            // SAFETY: `bytes` is the start of an allocation of `n` bytes
-            // (`INVARIANT:column_base`, with `capacity > 0` implied by `n > 0`).
-            // Kept as `write_bytes`: `[MaybeUninit<u8>]::fill` is not
-            // memset-specialized.
-            unsafe { ptr::write_bytes(self.bytes.as_ptr(), 0, n) };
-        }
-        self.len = len;
-        Ok(())
     }
 
     /// Free the current backing allocation (if any) and reset `capacity` so a

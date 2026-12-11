@@ -566,8 +566,8 @@ pub(crate) struct Half<'s> {
     earlier: Vec<(u32, Vec<u32>)>,
     /// In a table keyed by node: the entries of `Buffer::shadow`, keyed by `node_word`.
     sparse: Hashed<u64, u32>,
-    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<(u64, T)>` of
-    /// the values with their keys, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
+    /// Type-erased storage: the `S::In` of the table's `Slot<S>`. For an indirect table it's a `LocalVec<T>` of
+    /// the values, indexed by handle without `LOCAL`. For a `ByKey` it's a `Hashed<K, V>`.
     typed: Option<Box<dyn Reusable + Send + 's>>,
 }
 
@@ -787,7 +787,11 @@ impl<'s> Half<'s> {
     #[cold]
     #[inline(never)]
     fn grow_row(&mut self, index: u32) {
-        let cells = (self.nodes as usize).max(index as usize + 1);
+        // `nodes` is too low for a leaf that's parsed in its task.
+        let cells = match index < self.nodes {
+            true => self.nodes as usize,
+            false => (index as usize + 1).next_power_of_two().max(64),
+        };
         match self.dense.is_empty() {
             true => self.dense = vec![0; cells],
             false => self.dense.resize(cells, 0),

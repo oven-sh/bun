@@ -233,6 +233,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined) => Some((unit, Some(Interest::TestedBinding(defined)))),
             Interest::TestedBinding(_)
             | Interest::CalledBinding(..)
+            | Interest::CalledOffNamespace(..)
             | Interest::Evaluation(_)
             | Interest::Require { .. }
             | Interest::AnswerOfLoader(_)
@@ -245,6 +246,7 @@ impl FileScan<'_, '_> {
             | Interest::CalledExport(..)
             | Interest::BoundExport(..)
             | Interest::CalledBoundExport(..)
+            | Interest::NamespaceExport(..)
             | Interest::EveryExport(_)
             | Interest::Name(..)
             | Interest::CalledName(..)
@@ -292,6 +294,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined)
             | Interest::TestedBinding(defined)
             | Interest::CalledBinding(defined, _)
+            | Interest::CalledOffNamespace(defined, _)
             | Interest::KnownMember(defined)
             | Interest::KnownVariable(defined)
             | Interest::Lookup(defined)
@@ -306,6 +309,7 @@ impl FileScan<'_, '_> {
             | Interest::CalledExport(module, _)
             | Interest::BoundExport(module, _)
             | Interest::CalledBoundExport(module, _)
+            | Interest::NamespaceExport(module, _)
             | Interest::EveryExport(module) => self.holds_code_of(module),
             Interest::Evaluation(_)
             | Interest::Require { .. }

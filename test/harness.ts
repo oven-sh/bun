@@ -2306,10 +2306,12 @@ export function waitForFileToExist(path: string, interval_ms: number) {
 /** Linux only. `state` is the third field of `/proc/<pid>/task/<tid>/stat`: "T" is stopped, "Z" is a zombie. */
 export async function untilEveryThreadIs(state: string, pid: number) {
   const states = () =>
-    fs.readdirSync(`/proc/${pid}/task`).map(tid => {
+    fs.readdirSync(`/proc/${pid}/task`).map((tid, _, listed) => {
       try {
         const stat = fs.readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
-        return stat[stat.lastIndexOf(")") + 2];
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        // The listing ends early at a thread that goes away meanwhile.
+        return Number(fields[17]) === listed.length ? fields[0] : "?";
       } catch {
         return "X";
       }

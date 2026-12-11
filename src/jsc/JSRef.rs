@@ -104,7 +104,7 @@ fn hold(wrapper: JSValue, global: &JSGlobalObject) -> Strong {
 
 /// Whoever has the struct gets the wrapper from its `JsRef`.
 fn wrapper_for_js_ref<T: HasJsRef>(wrapper: JSValue) -> JSValue {
-    if !T::STAYS_ON_ITS_THREAD {
+    if T::PUBLISHES_WRAPPER {
         crate::js_threads::publish(wrapper);
     }
     wrapper
@@ -206,8 +206,8 @@ impl JsRef {
 
 /// Generated for a class with `thisValue`. SAFETY: the object's finalizer calls `finalize_js_ref`.
 pub unsafe trait HasJsRef: Sized {
-    /// The bindings let no other `Thread` use the struct.
-    const STAYS_ON_ITS_THREAD: bool = false;
+    /// Another `Thread` may get to the struct without having its wrapper.
+    const PUBLISHES_WRAPPER: bool = true;
 
     fn js_ref(&self) -> &JsCell<JsRef>;
     fn wrapped_by(object: JsWrapper<'_, Self>) -> &Self;

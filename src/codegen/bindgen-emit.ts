@@ -2547,7 +2547,7 @@ const rustImplHasJsRef = (type: ClassType) =>
   type.thisValue
     ? `// SAFETY: see the finalizer.
 unsafe impl bun_jsc::HasJsRef for ${type.rustPath} {
-    const STAYS_ON_ITS_THREAD: bool = ${staysOnItsThread(type)};
+    const PUBLISHES_WRAPPER: bool = ${!type.sharedOnlyByObject && !staysOnItsThread(type)};
     #[inline]
     fn js_ref(&self) -> &bun_jsc::JsCell<bun_jsc::JsRef> {
         &self.${type.thisValue}

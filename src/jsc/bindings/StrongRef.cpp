@@ -82,7 +82,7 @@ extern "C" void Bun__StrongRef__set(StrongRefImpl* _Nonnull ref, JSC::JSGlobalOb
     auto& vm = JSC::getVM(globalObject);
     auto* block = decodeStrongRefBlock(ref);
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (JSC::threadsEnabled() && vm.heap.localCollector()) [[unlikely]] {
+    if (JSC::threadsEnabled() && vm.heap.localCollector() && JSC::Options::publishFromHandles()) [[unlikely]] {
         JSC::Publication::willHoldInHandle(vm, value);
         // That has marked it. To remember the block here would keep it out of its own thread's remembered set.
         if (Bun::Bindgen::belongsToAnotherThread(block) && !vm.heap.mutatorShouldBeFenced())

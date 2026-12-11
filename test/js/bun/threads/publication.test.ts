@@ -12,6 +12,12 @@ async function runWithVerifier(source: string, env: Record<string, string> = {})
   return { stdout: stdout.trim(), stderr, findings, exitCode };
 }
 
+function expectTwoMegabytesToBeLocal(stderr: string) {
+  const most = (pattern: RegExp) => Math.max(...stderr.matchAll(pattern).map(match => Number(match[1])));
+  expect(most(/(\d+) KB local/g)).toBeGreaterThanOrEqual(2048);
+  expect(most(/(\d+) KB shared/g)).toBeLessThan(2048);
+}
+
 // The thread blocks meanwhile, since what it awaited might publish its frame.
 const handOver = (make: string, put: string, get: string) => `
   const holder = ${make}, state = { step: 0 };
@@ -68,7 +74,46 @@ describe.concurrent("the data of an async function stays local while it awaits",
       { BUN_JSC_logPublication: "1" },
     );
     expect({ stdout, findings }).toEqual({ stdout: "262144", findings: [] });
-    expect(Number([...stderr.matchAll(/(\d+) KB local/g)].at(-1)![1])).toBeGreaterThanOrEqual(2048);
+    expectTwoMegabytesToBeLocal(stderr);
     expect(exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("Bun.serve", () => {
+  const serve = (handler: string) => `
+    const server = Bun.serve({ port: 0, fetch: ${handler} });
+    new Thread(async url => {
+      const response = await fetch(url, { method: "POST", headers: { a: "b" }, body: "[1]" });
+      return response.text();
+    }, server.url.href).asyncJoin().then(text => (console.log(text), server.stop(true)));`;
+
+  test("a request, its signal and its response stay local", async () => {
+    const { stdout, stderr, findings, exitCode } = await runWithVerifier(
+      serve(`async request => {
+        const list = (request.list = request.signal.list = new Array(1 << 18).fill(null));
+        const response = Object.assign(Response.json(await request.json()), { list });
+        Bun.gc(true);
+        return response;
+      }`),
+      { BUN_JSC_logPublication: "1" },
+    );
+    expect({ stdout, findings }).toEqual({ stdout: "[1]", findings: [] });
+    expectTwoMegabytesToBeLocal(stderr);
+    expect(exitCode).toBe(0);
+  });
+
+  test("they are published when another thread gets them", async () => {
+    const result = await runWithVerifier(
+      serve(`request => {
+        request.signal.seen = request.headers.seen = [];
+        return new Thread(async () => {
+          request.signal.seen.push(await request.json());
+          request.headers.seen.push(request.headers.get("a"));
+          Bun.gc(true);
+          return Response.json(request.signal.seen);
+        }).asyncJoin();
+      }`),
+    );
+    expect(result).toMatchObject({ stdout: '[[1],"b"]', findings: [], exitCode: 0 });
   });
 });

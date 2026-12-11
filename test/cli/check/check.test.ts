@@ -21561,6 +21561,40 @@ declare function Ov(p: { req: string; children?: string }): JSX.Element; declare
       expect(exitCode).toBe(1);
     });
 
+    // TS2322 prints the name from its declaration, with what is between its two parts. TS2783 prints the property's.
+    test("prints the name of a JSX attribute with a namespace as it is written", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, jsx: "preserve" },
+        }),
+        "jsx.d.ts": `declare namespace JSX {
+  interface Element {}
+  interface IntrinsicElements {
+    div: { id?: string };
+    span: { "a:b": string };
+  }
+}
+`,
+        "a.tsx": `declare const s: { "a:b": string };
+export const a = <div a:b />;
+export const b = <div a : b="x" />;
+export const c = <div a /* c */ : b />;
+export const d = <span a : b="x" {...s} />;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.tsx(2,23): error TS2322: Type '{ "a:b": true; }' is not assignable to type '{ id?: string | undefined; }'.
+          Property 'a:b' does not exist on type '{ id?: string | undefined; }'.
+        a.tsx(3,23): error TS2322: Type '{ "a:b": string; }' is not assignable to type '{ id?: string | undefined; }'.
+          Property 'a : b' does not exist on type '{ id?: string | undefined; }'.
+        a.tsx(4,23): error TS2322: Type '{ "a:b": true; }' is not assignable to type '{ id?: string | undefined; }'.
+          Property 'a /* c */ : b' does not exist on type '{ id?: string | undefined; }'.
+        a.tsx(5,24): error TS2783: 'a:b' is specified more than once, so this usage will be overwritten."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("skips the attributes of a self-closing JSX element if no signature accepts its type arguments", async () => {
       using dir = project({
         "tsconfig.json": `{"compilerOptions": {"strict": true, "noEmit": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "skipLibCheck": true, "jsx": "preserve", "noUnusedLocals": true}}`,

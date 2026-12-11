@@ -462,6 +462,18 @@ const cases = {
     });
   },
 
+  async "every thread is the first to call a native function"() {
+    const predicates = Object.values(require("node:util/types")).filter(value => typeof value === "function");
+    const arrived = new Int32Array(new SharedArrayBuffer(4));
+    await race(id => {
+      predicates.forEach((predicate, i) => {
+        Atomics.add(arrived, 0, 1);
+        for (let spins = 0; spins < 100_000 && Atomics.load(arrived, 0) < (i + 1) * 4; spins++);
+        assert.strictEqual(predicate(id), false);
+      });
+    });
+  },
+
   async "threads share a FileHandle"() {
     const handle = await require("node:fs/promises").open("shared.txt", "w+");
     let closes = 0;

@@ -21,6 +21,7 @@ use bun_websocket::topics::{self, SubscriberId, Topics};
 
 use crate::response::{Http1Response, Response};
 use crate::socket_group::VTable;
+use crate::stream_web_socket::StreamWebSocket;
 use crate::us_socket::c::us_socket_adopt;
 use crate::{
     CloseCode, Loop, Opcode, Request, SendStatus, SocketGroup, SocketKind, UsIoVec, us_socket_t,
@@ -33,7 +34,7 @@ const COMPRESSOR_MASK: i32 = 0x00ff;
 
 /// `LoopData::CORK_COPY_MAX`
 const LONG_MESSAGE_LEN: usize = 16 * 1024;
-const TIMEOUT_REASON: &[u8] = b"WebSocket timed out from inactivity";
+pub(crate) const TIMEOUT_REASON: &[u8] = b"WebSocket timed out from inactivity";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WebSocketBehavior {
@@ -112,15 +113,15 @@ impl WebSocketBehavior {
 
 /// In seconds.
 #[derive(Clone, Copy, Default)]
-struct Timeouts {
-    idle: u16,
+pub(crate) struct Timeouts {
+    pub(crate) idle: u16,
     /// To a Ping, or to the end of the connection.
-    answer: u16,
+    pub(crate) answer: u16,
 }
 
 /// User-data type stored on a WebSocket.
 pub trait WebSocketHandler: Sized + 'static {
-    fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket, event: Event<'_>);
+    fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket<'_>, event: Event<'_>);
 }
 
 /// The `user_data` pointer passed to the upgrade, borrowed for the duration of one event.
@@ -140,8 +141,6 @@ impl<T> core::ops::Deref for UserData<'_, T> {
         unsafe { &*self.0 }
     }
 }
-
-/// False if the request is for the next route.
 pub(crate) fn prepare_upgrade(req: &Request) -> bool {
     if req.header(b"sec-websocket-key").unwrap_or_default().len() != 24 {
         req.set_yield(true);
@@ -163,19 +162,18 @@ pub enum Event<'a> {
     Close(i32, &'a [u8]),
 }
 
-fn emit<T: WebSocketHandler>(ws: &AnyWebSocket, event: Event<'_>) {
-    T::on_event(
-        UserData(ws.state().user_data.cast(), PhantomData),
-        ws,
-        event,
-    )
+/// `user_data` is what the upgrade of `ws` was given.
+fn emit<T: WebSocketHandler>(user_data: *mut c_void, ws: &AnyWebSocket<'_>, event: Event<'_>) {
+    T::on_event(UserData(user_data.cast(), PhantomData), ws, event)
 }
 
 /// What an app has for its WebSockets.
 pub struct WebSockets {
     /// An upgrade in flight points to one, so none goes before the app.
     contexts: RefCell<Vec<Rc<WebSocketUpgradeContext>>>,
-    topics: RefCell<Topics<&'static AnyWebSocket>>,
+    topics: RefCell<Topics<AnyWebSocket<'static>>>,
+    /// The ones over a stream, which no socket group lists.
+    pub(crate) streams: RefCell<Vec<AnyWebSocket<'static>>>,
     shared: OnceCell<&'static SharedDeflate>,
     /// Pinned because the loop, the app and the contexts store pointers to this struct.
     _pin: PhantomPinned,
@@ -194,6 +192,7 @@ impl WebSockets {
         Box::pin(Self {
             contexts: RefCell::default(),
             topics: RefCell::default(),
+            streams: RefCell::default(),
             shared: OnceCell::new(),
             _pin: PhantomPinned,
         })
@@ -212,7 +211,7 @@ impl WebSockets {
         &self,
         key: *const c_void,
         behavior: WebSocketBehavior,
-        emit: fn(&AnyWebSocket, Event<'_>),
+        emit: fn(*mut c_void, &AnyWebSocket<'_>, Event<'_>),
     ) -> BackRef<WebSocketUpgradeContext> {
         extern "C" fn drain(this: *const c_void) {
             // SAFETY: `WebSockets` is pinned, and its `drop` removes this tick handler.
@@ -237,10 +236,10 @@ impl WebSockets {
                 app: BackRef::new(self),
             });
             let owner = Rc::as_ptr(&context).cast_mut().cast();
-            // SAFETY: `VTable<AnyWebSocket>` and `VTable` differ only in the pointee types of `unsafe fn` parameters.
+            // SAFETY: `VTable<SocketWebSocket>` and `VTable` differ only in the pointee types of `unsafe fn` parameters.
             let vtable = unsafe { &*ptr::from_ref(&VTABLE).cast() };
             // SAFETY: `contexts` keeps `context` alive for as long as the app has sockets. Only an upgrade adds
-            // sockets to the group, so the handlers only receive `AnyWebSocket`s.
+            // sockets to the group, so the handlers only receive `SocketWebSocket`s.
             unsafe { context.group.init(Loop::get(), Some(vtable), owner) };
             contexts.push(context);
             contexts.len() - 1
@@ -320,6 +319,13 @@ impl WebSockets {
 
 #[unsafe(no_mangle)]
 extern "C" fn Bun__WebSockets__close(this: &WebSockets, thread_ends: c_int) {
+    // A close handler can close the others, and one over a stream is then gone.
+    let streams = this.streams.borrow().clone();
+    for ws in streams {
+        if this.streams.borrow().contains(&ws) {
+            ws.end(1001, b"Server closed");
+        }
+    }
     for index in 0.. {
         let Some(context) = this.contexts.borrow().get(index).cloned() else {
             break;
@@ -329,7 +335,7 @@ extern "C" fn Bun__WebSockets__close(this: &WebSockets, thread_ends: c_int) {
         let mut socket = context.group.head_sockets.get();
         while !socket.is_null() {
             // SAFETY: only an upgrade adds sockets to the group, and a closed socket is freed when the tick ends.
-            let ws = unsafe { AnyWebSocket::from_us_socket(socket) };
+            let ws = unsafe { SocketWebSocket::from_us_socket(socket) };
             sockets.push(ws);
             socket = c::uws_socket_next(ws.socket());
         }
@@ -350,10 +356,28 @@ extern "C" fn Bun__WebSockets__close(this: &WebSockets, thread_ends: c_int) {
 pub struct WebSocketUpgradeContext {
     group: SocketGroup,
     key: *const c_void,
-    emit: fn(&AnyWebSocket, Event<'_>),
-    behavior: Cell<WebSocketBehavior>,
-    timeouts: Cell<Timeouts>,
-    app: BackRef<WebSockets>,
+    emit: fn(*mut c_void, &AnyWebSocket<'_>, Event<'_>),
+    pub(crate) behavior: Cell<WebSocketBehavior>,
+    pub(crate) timeouts: Cell<Timeouts>,
+    pub(crate) app: BackRef<WebSockets>,
+}
+
+impl WebSocketUpgradeContext {
+    /// The parameters to use and the `Sec-WebSocket-Extensions` to answer with, if the client offered what this context compresses with.
+    pub(crate) fn negotiate_compression(&self, offer: &[u8]) -> Option<(Params, Vec<u8>)> {
+        let compression = self.behavior.get().compression;
+        if compression == 0 {
+            return None;
+        }
+        handshake::negotiate_compression(
+            offer,
+            ((compression & COMPRESSOR_MASK) >> 4) as u8,
+            match compression & !COMPRESSOR_MASK {
+                SHARED_DECOMPRESSOR => 0,
+                dedicated => (dedicated >> 8) as u8,
+            },
+        )
+    }
 }
 
 impl<const SSL: bool> Response<SSL> {
@@ -393,18 +417,8 @@ impl<const SSL: bool> Response<SSL> {
             );
         }
 
-        let compression = ctx.behavior.get().compression;
         let mut deflate_params = None;
-        if compression != 0
-            && let Some((params, response)) = handshake::negotiate_compression(
-                sec_web_socket_extensions,
-                ((compression & COMPRESSOR_MASK) >> 4) as u8,
-                match compression & !COMPRESSOR_MASK {
-                    SHARED_DECOMPRESSOR => 0,
-                    dedicated => (dedicated >> 8) as u8,
-                },
-            )
-        {
+        if let Some((params, response)) = ctx.negotiate_compression(sec_web_socket_extensions) {
             self.write_header(b"Sec-WebSocket-Extensions", &response);
             deflate_params = Some(params);
         }
@@ -465,7 +479,7 @@ impl WebSocketUpgradeContext {
         ssl: bool,
         user_data: *mut c_void,
         deflate_params: Option<Params>,
-    ) -> &'a AnyWebSocket {
+    ) -> &'a SocketWebSocket {
         let state = State::new(user_data, deflate_params, self.behavior.get().compression);
         let group = self.group.initialized().unwrap();
         let kind = if ssl {
@@ -478,7 +492,7 @@ impl WebSocketUpgradeContext {
             state_ptr(socket).write(state);
             let adopted = us_socket_adopt(socket, group, kind as u8, -1, -1);
             assert!(!adopted.is_null());
-            AnyWebSocket::from_us_socket(socket.as_mut_ptr())
+            SocketWebSocket::from_us_socket(socket.as_mut_ptr())
         };
         // Until the socket is closed, which can be long after the close event.
         #[cfg(windows)]
@@ -509,8 +523,8 @@ extern "C" fn Bun__SharedDeflate__create() -> Box<SharedDeflate> {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__SharedDeflate__destroy(_: Box<SharedDeflate>) {}
 
-/// Behind `UpgradedSocketData` (HttpResponse.h). Never dropped: `on_close` empties it, under calls that still read it.
-struct State {
+/// What a WebSocket has on any transport. One of a socket is behind `UpgradedSocketData` (HttpResponse.h) and never dropped: `on_closed` empties it, under calls that still read it.
+pub(crate) struct State {
     user_data: *mut c_void,
     reader: RefCell<Reader>,
     compressor: RefCell<Option<Compressor>>,
@@ -521,13 +535,17 @@ struct State {
     is_close_frame_sent: Cell<bool>,
     has_timed_out: Cell<bool>,
     /// A send reported backpressure, and no drain event has seen an empty buffer since.
-    needs_drain_event: Cell<bool>,
-    /// From a client that didn't wait for the 101 (RFC 6455 4.1). The socket's next event reads them, when `upgrade()` has returned.
-    early_frames: Cell<Box<[u8]>>,
+    pub(crate) needs_drain_event: Cell<bool>,
+    /// From a client that didn't wait for the answer to its handshake (RFC 6455 4.1). They are read when `upgrade()` has returned: by the next event of a socket, and for a stream when the loop has run its handlers.
+    pub(crate) early_frames: Cell<Box<[u8]>>,
 }
 
 impl State {
-    fn new(user_data: *mut c_void, deflate_params: Option<Params>, compression: i32) -> Self {
+    pub(crate) fn new(
+        user_data: *mut c_void,
+        deflate_params: Option<Params>,
+        compression: i32,
+    ) -> Self {
         let is_smallest = compression & COMPRESSOR_MASK == DEDICATED_COMPRESSOR_3KB;
         Self {
             user_data,
@@ -545,7 +563,7 @@ impl State {
         }
     }
 
-    fn is_shutting_down(&self) -> bool {
+    pub(crate) fn is_shutting_down(&self) -> bool {
         self.is_shutting_down.get()
     }
 }
@@ -553,157 +571,186 @@ impl State {
 const STATE_OFFSET: usize = 56;
 const _: () = assert!(size_of::<State>() <= 144 && align_of::<State>() <= 8);
 
-/// `uWS::AsyncSocket`: a socket whose ext data starts with an `AsyncSocketData`.
-#[repr(transparent)]
-pub(crate) struct AsyncSocket(us_socket_t);
+/// A WebSocket of a server: a connection of its own, or one stream of a connection that carries many.
+#[derive(Clone, Copy)]
+pub enum AnyWebSocket<'a> {
+    Socket(&'a SocketWebSocket),
+    H2(StreamWebSocket<crate::h2::Response>),
+    H3(StreamWebSocket<crate::h3::Response>),
+}
 
-impl core::ops::Deref for AsyncSocket {
-    type Target = us_socket_t;
-    fn deref(&self) -> &us_socket_t {
-        &self.0
+impl<'a> From<&'a SocketWebSocket> for AnyWebSocket<'a> {
+    fn from(ws: &'a SocketWebSocket) -> Self {
+        Self::Socket(ws)
     }
 }
 
-fn state_ptr(socket: &us_socket_t) -> *mut State {
-    socket.ext_ptr::<u8>().wrapping_add(STATE_OFFSET).cast()
+impl PartialEq for AnyWebSocket<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_tagged_ptr() == other.to_tagged_ptr()
+    }
 }
 
-/// A socket that has been upgraded to a WebSocket.
-#[repr(transparent)]
-pub struct AnyWebSocket(AsyncSocket);
+/// Keeps `f` out of its caller, and off the path that the caller is laid out for. With the code of every transport
+/// in it, a caller is too large to be inlined itself, which a socket pays for on every message.
+#[cold]
+#[inline(never)]
+fn outlined<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
 
-impl AnyWebSocket {
+/// `$body` for the WebSocket of any transport. What it runs may be the last use of one over a stream.
+macro_rules! each_transport {
+    ($self:expr, $ws:ident => $body:expr) => {
+        match $self {
+            AnyWebSocket::Socket($ws) => $body,
+            AnyWebSocket::H2($ws) => outlined(move || {
+                let _pin = $ws.pin();
+                $body
+            }),
+            AnyWebSocket::H3($ws) => outlined(move || {
+                let _pin = $ws.pin();
+                $body
+            }),
+        }
+    };
+}
+
+impl<'a> AnyWebSocket<'a> {
+    /// Every variant points to something that is aligned to more.
+    const TAG_MASK: usize = 0b11;
+    const H2_TAG: usize = 1;
+    const H3_TAG: usize = 2;
+
+    /// One word for [`Self::from_tagged_ptr`].
+    pub fn to_tagged_ptr(&self) -> *mut c_void {
+        match self {
+            Self::Socket(ws) => ws.us_socket().cast(),
+            Self::H2(ws) => ws.as_ptr().map_addr(|addr| addr | Self::H2_TAG),
+            Self::H3(ws) => ws.as_ptr().map_addr(|addr| addr | Self::H3_TAG),
+        }
+    }
+
+    /// SAFETY: `ptr` is from [`Self::to_tagged_ptr`]. No method is called on the result after uSockets has freed the
+    /// socket, or after the close handler of a stream has returned.
+    pub unsafe fn from_tagged_ptr(ptr: *mut c_void) -> Self {
+        let untagged = ptr.map_addr(|addr| addr & !Self::TAG_MASK);
+        match ptr.addr() & Self::TAG_MASK {
+            // SAFETY: fn contract.
+            0 => Self::Socket(unsafe { SocketWebSocket::from_us_socket(untagged.cast()) }),
+            // SAFETY: `to_tagged_ptr` took it from one of that transport.
+            Self::H2_TAG => Self::H2(unsafe { StreamWebSocket::from_ptr(untagged) }),
+            // SAFETY: as above.
+            _ => Self::H3(unsafe { StreamWebSocket::from_ptr(untagged) }),
+        }
+    }
+
     /// SAFETY: `socket` has been upgraded, and no method is called on the result after uSockets has freed `socket`.
-    pub unsafe fn from_us_socket<'a>(socket: *mut us_socket_t) -> &'a Self {
+    pub unsafe fn from_us_socket(socket: *mut us_socket_t) -> Self {
         // SAFETY: fn contract.
-        unsafe { &*socket.cast() }
+        Self::Socket(unsafe { SocketWebSocket::from_us_socket(socket) })
     }
 
-    pub fn us_socket(&self) -> *mut us_socket_t {
-        self.0.as_mut_ptr()
+    /// SAFETY: as `from_tagged_ptr`, for as long as the result is kept.
+    pub(crate) unsafe fn detach(&self) -> AnyWebSocket<'static> {
+        // SAFETY: only the lifetime differs.
+        unsafe { core::mem::transmute::<AnyWebSocket<'a>, AnyWebSocket<'static>>(*self) }
     }
 
-    fn socket(&self) -> &AsyncSocket {
-        &self.0
-    }
-
-    fn state(&self) -> &State {
-        // SAFETY: initialized by `take_socket`.
-        unsafe { &*state_ptr(&self.0) }
-    }
-
-    fn context(&self) -> &WebSocketUpgradeContext {
-        // SAFETY: the owner of its group, which lasts as long as the app.
-        unsafe { &*self.socket().group_owner() }
-    }
-
-    fn behavior(&self) -> WebSocketBehavior {
-        self.context().behavior.get()
-    }
-
-    fn topics(&self) -> &RefCell<Topics<&'static Self>> {
-        &self.context().app.get().topics
-    }
-
-    fn emit(&self, event: Event<'_>) {
-        (self.context().emit)(self, event);
-    }
-
-    fn set_timeout(&self, seconds: u16) {
-        self.socket().set_timeout(seconds.into());
-    }
-
-    fn restart_idle_timeout(&self) {
-        self.set_timeout(self.context().timeouts.get().idle);
-        self.state().has_timed_out.set(false);
+    /// Of one that is the whole of its connection.
+    pub fn us_socket(&self) -> Option<*mut us_socket_t> {
+        match self {
+            Self::Socket(ws) => Some(ws.us_socket()),
+            Self::H2(_) | Self::H3(_) => None,
+        }
     }
 
     pub fn memory_cost(&self) -> usize {
-        c::uws_socket_buffer_capacity(self.socket())
+        each_transport!(*self, ws => ws.memory_cost())
     }
 
     pub fn get_buffered_amount(&self) -> usize {
-        c::uws_socket_buffered_amount(self.socket())
+        each_transport!(*self, ws => ws.get_buffered_amount())
     }
 
-    pub fn get_remote_address<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-        self.socket().remote_address(buf).ok()
+    pub fn get_remote_address<'b>(&self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+        each_transport!(*self, ws => ws.get_remote_address(buf))
     }
 
-    /// Run `f` while the socket is corked.
+    /// Run `f` while what it sends is held back, to go out at once.
     pub fn cork<R>(&self, f: impl FnOnce() -> R) -> R {
-        if c::uws_socket_is_corked(self.socket()) {
-            return f();
-        }
-        self.cork_always(f)
+        each_transport!(*self, ws => ws.cork(f))
     }
 
-    fn cork_always<R>(&self, f: impl FnOnce() -> R) -> R {
-        // SAFETY: the socket is uncorked below.
-        unsafe { c::uws_socket_cork(self.socket()) };
-        let result = f();
-        c::uws_socket_uncork(self.socket());
-        result
-    }
-
-    /// Stops reading from the socket and suspends its idle timeout.
+    /// Stops reading and suspends the idle timeout. A stream still delivers what its peer may send without being asked to.
     pub fn pause(&self) {
-        if !self.has_stopped_reading() {
-            self.socket().pause();
-            self.set_timeout(0);
-        }
+        each_transport!(*self, ws => ws.pause())
     }
 
     pub fn resume(&self) {
-        if self.is_paused() {
-            self.socket().resume();
-            if !self.socket().is_closed() {
-                self.restart_idle_timeout();
-            }
-        }
+        each_transport!(*self, ws => ws.resume())
     }
 
     pub fn is_paused(&self) -> bool {
-        c::uws_socket_is_paused(self.socket())
+        each_transport!(*self, ws => ws.is_paused())
     }
 
-    fn has_stopped_reading(&self) -> bool {
-        self.socket().is_closed() || self.state().is_shutting_down()
+    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool, fin: bool) -> SendStatus {
+        each_transport!(*self, ws => ws.send(message, opcode, compress, fin))
+    }
+
+    /// Without a closing handshake.
+    pub fn close(&self) {
+        each_transport!(*self, ws => ws.close())
+    }
+
+    pub fn end(&self, code: i32, message: &[u8]) {
+        each_transport!(*self, ws => ws.end(code, message))
+    }
+
+    /// Closes the connection with 1011 after failing to allocate a copy of an incoming message. It must not allocate either.
+    pub fn fail_out_of_memory(&self) {
+        each_transport!(*self, ws => ws.fail_out_of_memory())
+    }
+
+    pub fn subscribe(&self, topic: &[u8]) -> bool {
+        each_transport!(*self, ws => ws.subscribe(topic))
+    }
+
+    pub fn unsubscribe(&self, topic: &[u8]) -> bool {
+        each_transport!(*self, ws => ws.unsubscribe(topic))
+    }
+
+    pub fn is_subscribed(&self, topic: &[u8]) -> bool {
+        each_transport!(*self, ws => ws.is_subscribed(topic))
+    }
+
+    /// `f` must leave the subscriptions of the app as they are.
+    pub fn subscriptions<R>(
+        &self,
+        f: impl FnOnce(&mut dyn ExactSizeIterator<Item = &[u8]>) -> R,
+    ) -> R {
+        each_transport!(*self, ws => ws.subscriptions(f))
+    }
+
+    /// To all but this one.
+    pub fn publish(
+        &self,
+        topic: &[u8],
+        message: &[u8],
+        opcode: Opcode,
+        compress: bool,
+    ) -> SendStatus {
+        each_transport!(*self, ws => ws.publish(topic, message, opcode, compress))
     }
 
     /// What `send` would return now.
     fn send_status(&self) -> SendStatus {
-        let limit = self.behavior().max_backpressure as usize;
-        match self.get_buffered_amount() {
-            0 => SendStatus::Success,
-            buffered if limit != 0 && limit < buffered => SendStatus::Dropped,
-            _ => SendStatus::Backpressure,
-        }
+        each_transport!(*self, ws => ws.send_status())
     }
 
     fn drops_message(&self) -> bool {
-        let drops = self.send_status() == SendStatus::Dropped;
-        if drops && self.behavior().close_on_backpressure_limit {
-            self.socket().shutdown_read();
-        }
-        drops
-    }
-
-    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool, fin: bool) -> SendStatus {
-        if self.drops_message() {
-            return SendStatus::Dropped;
-        }
-        if let Some(subscriber) = self.state().subscriber.get() {
-            self.topics().borrow_mut().drain(subscriber);
-        } else if message.len() >= LONG_MESSAGE_LEN
-            && !compress
-            && self.socket().kind() == SocketKind::UwsWs
-            && self.get_buffered_amount() == 0
-            && !c::uws_socket_has_corked_bytes(self.socket())
-        {
-            return self.write_frame_directly(message, opcode, fin);
-        }
-        self.write_message(message, opcode, compress, fin)
+        each_transport!(*self, ws => ws.drops_message())
     }
 
     fn write_message(
@@ -713,10 +760,168 @@ impl AnyWebSocket {
         compress: bool,
         fin: bool,
     ) -> SendStatus {
+        each_transport!(*self, ws => ws.write_message(message, opcode, compress, fin))
+    }
+}
+
+impl topics::Receiver for AnyWebSocket<'_> {
+    fn receive<'a>(self, messages: impl Iterator<Item = &'a topics::Message>) {
+        each_transport!(self, ws => ws.deliver(messages))
+    }
+}
+
+/// How a connection ends without a closing handshake.
+#[derive(Clone, Copy)]
+pub(crate) enum Abort {
+    Close,
+    Timeout,
+    /// Nothing more is sent, not even what is buffered.
+    Failure,
+}
+
+/// What carries the frames of a WebSocket. The provided methods are the WebSocket on it.
+pub(crate) trait Transport<'a>: Copy + Into<AnyWebSocket<'a>> {
+    fn state(self) -> &'a State;
+
+    fn context(self) -> &'a WebSocketUpgradeContext;
+
+    /// For reading and for writing.
+    fn is_closed(self) -> bool;
+
+    fn memory_cost(self) -> usize;
+
+    fn get_buffered_amount(self) -> usize;
+
+    fn get_remote_address<'b>(self, buf: &'b mut [u8]) -> Option<&'b [u8]>;
+
+    /// Run `f` while what it sends is held back, to go out at once.
+    fn cork<R>(self, f: impl FnOnce() -> R) -> R;
+
+    /// Until [`Self::uncork`].
+    fn cork_for_event(self);
+
+    fn uncork(self);
+
+    /// The timeout handler runs after that many seconds, or never after 0.
+    fn set_timeout(self, seconds: u16);
+
+    fn is_paused(self) -> bool;
+
+    fn pause_reading(self);
+
+    fn resume_reading(self);
+
+    /// For a peer that does not read. The close handler runs later.
+    fn stop_reading(self);
+
+    /// True if some of the frame waits for the peer to read.
+    fn write_frame(self, payload: &[u8], opcode: Opcode, flags: Flags) -> bool;
+
+    /// As [`Self::write_frame`], for a long payload that would otherwise be copied. None if nothing may overtake what is held back.
+    fn write_long_frame(self, _payload: &[u8], _opcode: Opcode, _fin: bool) -> Option<bool> {
+        None
+    }
+
+    /// One that does not count as activity.
+    fn write_ping(self);
+
+    /// Ends the sending side after what is buffered.
+    fn finish(self);
+
+    /// The close handler has run when this returns.
+    fn abort(self, abort: Abort);
+
+    fn behavior(self) -> WebSocketBehavior {
+        self.context().behavior.get()
+    }
+
+    fn topics(self) -> &'a RefCell<Topics<AnyWebSocket<'static>>> {
+        &self.context().app.get().topics
+    }
+
+    fn emit(self, event: Event<'_>) {
+        (self.context().emit)(self.state().user_data, &self.into(), event);
+    }
+
+    fn restart_idle_timeout(self) {
+        self.set_timeout(self.context().timeouts.get().idle);
+        self.state().has_timed_out.set(false);
+    }
+
+    /// Stops reading and suspends the idle timeout.
+    fn pause(self) {
+        if !self.has_stopped_reading() {
+            self.pause_reading();
+            self.set_timeout(0);
+        }
+    }
+
+    fn resume(self) {
+        if self.is_paused() {
+            self.resume_reading();
+            if !self.is_closed() {
+                self.restart_idle_timeout();
+            }
+        }
+    }
+
+    fn has_stopped_reading(self) -> bool {
+        self.is_closed() || self.state().is_shutting_down()
+    }
+
+    /// What `send` would return now.
+    fn send_status(self) -> SendStatus {
+        let limit = self.behavior().max_backpressure as usize;
+        match self.get_buffered_amount() {
+            0 => SendStatus::Success,
+            buffered if limit != 0 && limit < buffered => SendStatus::Dropped,
+            _ => SendStatus::Backpressure,
+        }
+    }
+
+    /// What its topics queued for it.
+    fn deliver<'m>(self, messages: impl Iterator<Item = &'m topics::Message>) {
+        self.cork(|| {
+            for message in messages.take_while(|_| !self.drops_message()) {
+                self.write_message(&message.payload, message.opcode, message.compress, true);
+            }
+        });
+    }
+
+    fn drops_message(self) -> bool {
+        let drops = self.send_status() == SendStatus::Dropped;
+        if drops && self.behavior().close_on_backpressure_limit {
+            self.stop_reading();
+        }
+        drops
+    }
+
+    fn send(self, message: &[u8], opcode: Opcode, compress: bool, fin: bool) -> SendStatus {
+        if self.drops_message() {
+            return SendStatus::Dropped;
+        }
+        if let Some(subscriber) = self.state().subscriber.get() {
+            self.topics().borrow_mut().drain(subscriber);
+        } else if message.len() >= LONG_MESSAGE_LEN
+            && !compress
+            && let Some(has_backpressure) = self.write_long_frame(message, opcode, fin)
+        {
+            return self.after_write(has_backpressure);
+        }
+        self.write_message(message, opcode, compress, fin)
+    }
+
+    fn write_message(
+        self,
+        message: &[u8],
+        opcode: Opcode,
+        compress: bool,
+        fin: bool,
+    ) -> SendStatus {
         if compress && fin {
             self.write_compressed(message, opcode)
         } else {
-            self.write_frame(
+            self.send_frame(
                 message,
                 opcode,
                 if fin { Flags::Final } else { Flags::None },
@@ -725,14 +930,14 @@ impl AnyWebSocket {
     }
 
     #[inline(never)]
-    fn write_compressed(&self, message: &[u8], opcode: Opcode) -> SendStatus {
+    fn write_compressed(self, message: &[u8], opcode: Opcode) -> SendStatus {
         let state = self.state();
         if message.is_empty()
             || !matches!(opcode, Opcode::Text | Opcode::Binary)
             || !state.reader.borrow().allows_compression()
             || self.behavior().compression & COMPRESSOR_MASK == 0
         {
-            return self.write_frame(message, opcode, Flags::Final);
+            return self.send_frame(message, opcode, Flags::Final);
         }
         let shared = self.context().app.get().shared();
         let out = &mut *shared.compressed.borrow_mut();
@@ -741,50 +946,17 @@ impl AnyWebSocket {
             None => shared.compressor.borrow_mut().compress(message, out),
         };
         if is_compressed {
-            self.write_frame(out, opcode, Flags::FinalCompressed)
+            self.send_frame(out, opcode, Flags::FinalCompressed)
         } else {
-            self.write_frame(message, opcode, Flags::Final)
+            self.send_frame(message, opcode, Flags::Final)
         }
     }
 
-    fn write_frame(&self, payload: &[u8], opcode: Opcode, flags: Flags) -> SendStatus {
-        let len = WebsocketHeader::frame_size(payload.len(), false);
-        let mut attribute = 0;
-        // SAFETY: the buffer is filled below, and the socket is uncorked if this call corked it. The buffer is valid
-        // for writes of `len` bytes until the next call on any socket.
-        let buffer = unsafe {
-            let buffer = c::uws_socket_send_buffer(self, len, &mut attribute);
-            core::slice::from_raw_parts_mut(buffer, len)
-        };
-        let (_, rest) = write_unmasked_head(buffer, opcode, payload.len(), flags);
-        rest.write_copy_of_slice(payload);
-        self.after_write(match attribute {
-            c::NEEDS_DRAIN => self.write(b""),
-            c::NEEDS_UNCORK => c::uws_socket_uncork(self.socket()),
-            _ => false,
-        })
+    fn send_frame(self, payload: &[u8], opcode: Opcode, flags: Flags) -> SendStatus {
+        self.after_write(self.write_frame(payload, opcode, flags))
     }
 
-    fn write_frame_directly(&self, payload: &[u8], opcode: Opcode, fin: bool) -> SendStatus {
-        let mut head = [MaybeUninit::uninit(); 10];
-        let flags = if fin { Flags::Final } else { Flags::None };
-        let (head, _) = write_unmasked_head(&mut head, opcode, payload.len(), flags);
-        let at_once = payload.len().min(c_int::MAX as usize - head.len());
-        let written = self.socket().write2(head, &payload[..at_once]) as usize;
-        let has_backpressure = written != head.len() + payload.len();
-        if has_backpressure {
-            for rest in [
-                &head[written.min(head.len())..],
-                &payload[written.saturating_sub(head.len())..],
-            ] {
-                c::uws_socket_buffer(self, &UsIoVec::new(rest));
-            }
-            c::uws_socket_uncork_without_sending(self.socket());
-        }
-        self.after_write(has_backpressure)
-    }
-
-    fn after_write(&self, has_backpressure: bool) -> SendStatus {
+    fn after_write(self, has_backpressure: bool) -> SendStatus {
         if has_backpressure {
             self.state().needs_drain_event.set(true);
             return SendStatus::Backpressure;
@@ -795,26 +967,18 @@ impl AnyWebSocket {
         SendStatus::Success
     }
 
-    /// After what is buffered. True if something still is.
-    fn write(&self, bytes: &[u8]) -> bool {
-        c::uws_socket_write(self.socket(), &UsIoVec::new(bytes))
-    }
-
     /// Without a closing handshake.
-    pub fn close(&self) {
+    fn close(self) {
         if self.has_stopped_reading() {
             return;
         }
         self.drain_topics();
-        c::uws_socket_uncork(self.socket());
+        self.uncork();
         // Callers rely on the close handler having run.
-        self.socket().close(CloseCode::fast_shutdown);
-        if !self.socket().is_closed() {
-            self.socket().close(CloseCode::failure);
-        }
+        self.abort(Abort::Close);
     }
 
-    pub fn end(&self, code: i32, message: &[u8]) {
+    fn end(self, code: i32, message: &[u8]) {
         if self.behavior().is_ws_package {
             self.send_close_frame(code, message);
         } else {
@@ -822,14 +986,14 @@ impl AnyWebSocket {
         }
     }
 
-    fn conclude(&self, code: i32, message: &[u8]) {
+    fn conclude(self, code: i32, message: &[u8]) {
         if self.shut_down(code, message) {
             self.emit(Event::Close(code, message));
         }
     }
 
     /// Only the first call sends it.
-    fn send_close_frame(&self, code: i32, message: &[u8]) {
+    fn send_close_frame(self, code: i32, message: &[u8]) {
         if !self.state().is_close_frame_sent.replace(true) {
             self.drain_topics();
             self.leave_topics();
@@ -841,27 +1005,25 @@ impl AnyWebSocket {
                 0 | 1005 | 1006 => 0,
                 _ => 2 + message.len(),
             };
-            self.write_frame(&payload[..len], Opcode::Close, Flags::Final);
+            self.send_frame(&payload[..len], Opcode::Close, Flags::Final);
         }
-        c::uws_socket_uncork(self.socket());
+        self.uncork();
     }
 
-    /// The Close frame, then the FIN. False if that has begun before.
-    fn shut_down(&self, code: i32, message: &[u8]) -> bool {
+    /// The Close frame, then the end of the sending side. False if that has begun before.
+    fn shut_down(self, code: i32, message: &[u8]) -> bool {
         if self.state().is_shutting_down.replace(true) {
             return false;
         }
         self.send_close_frame(code, message);
-        if self.get_buffered_amount() == 0 {
-            self.socket().shutdown();
-        }
+        self.finish();
         self.set_timeout(self.context().timeouts.get().answer);
-        // To see the peer's FIN.
-        self.socket().resume();
+        // To see the peer end its side.
+        self.resume_reading();
         true
     }
 
-    fn fail(&self, failure: Failure) {
+    fn fail(self, failure: Failure) {
         let (code, reason) = failure.close();
         let reason = if self.behavior().is_ws_package {
             b""
@@ -873,7 +1035,7 @@ impl AnyWebSocket {
         }
     }
 
-    fn emit_failure(&self, failure: Failure) {
+    fn emit_failure(self, failure: Failure) {
         if !self.behavior().is_ws_package {
             return self.emit(Event::Close(1006, failure.close().1));
         }
@@ -884,7 +1046,7 @@ impl AnyWebSocket {
     }
 
     /// Closes the connection with 1011 after failing to allocate a copy of an incoming message. It must not allocate either.
-    pub fn fail_out_of_memory(&self) {
+    fn fail_out_of_memory(self) {
         if self.state().is_shutting_down() {
             return;
         }
@@ -895,24 +1057,24 @@ impl AnyWebSocket {
         // A Close frame would grow the buffer.
         self.state().is_shutting_down.set(true);
         self.emit_failure(Failure::OutOfMemory);
-        self.socket().close(CloseCode::failure);
+        self.abort(Abort::Failure);
     }
 
-    pub fn subscribe(&self, topic: &[u8]) -> bool {
-        if self.socket().is_closed() {
+    fn subscribe(self, topic: &[u8]) -> bool {
+        if self.is_closed() {
             return false;
         }
         let mut topics = self.topics().borrow_mut();
         let slot = &self.state().subscriber;
-        // SAFETY: the socket is open (checked above), and `on_close` removes the subscriber that stores `this`.
-        let this = unsafe { bun_ptr::detach_lifetime_ref(self) };
+        // SAFETY: it is open (checked above), and `on_closed` removes the subscriber that stores `this`.
+        let this = unsafe { self.into().detach() };
         let subscriber = slot.get().unwrap_or_else(|| topics.add_subscriber(this));
         slot.set(Some(subscriber));
         topics.subscribe(subscriber, topic);
         true
     }
 
-    pub fn unsubscribe(&self, topic: &[u8]) -> bool {
+    fn unsubscribe(self, topic: &[u8]) -> bool {
         let Some(subscriber) = self.state().subscriber.get() else {
             return false;
         };
@@ -926,16 +1088,13 @@ impl AnyWebSocket {
         was_subscribed
     }
 
-    pub fn is_subscribed(&self, topic: &[u8]) -> bool {
+    fn is_subscribed(self, topic: &[u8]) -> bool {
         let subscriber = self.state().subscriber.get();
         subscriber.is_some_and(|subscriber| self.topics().borrow().is_subscribed(subscriber, topic))
     }
 
     /// `f` must leave the subscriptions of the app as they are.
-    pub fn subscriptions<R>(
-        &self,
-        f: impl FnOnce(&mut dyn ExactSizeIterator<Item = &[u8]>) -> R,
-    ) -> R {
+    fn subscriptions<R>(self, f: impl FnOnce(&mut dyn ExactSizeIterator<Item = &[u8]>) -> R) -> R {
         match self.state().subscriber.get() {
             Some(subscriber) => f(&mut self.topics().borrow().names(subscriber)),
             None => f(&mut core::iter::empty()),
@@ -943,31 +1102,55 @@ impl AnyWebSocket {
     }
 
     /// To all but this one.
-    pub fn publish(
-        &self,
-        topic: &[u8],
-        message: &[u8],
-        opcode: Opcode,
-        compress: bool,
-    ) -> SendStatus {
+    fn publish(self, topic: &[u8], message: &[u8], opcode: Opcode, compress: bool) -> SendStatus {
         let sender = self.state().subscriber.get();
         let app = self.context().app;
         app.publish_from(sender, topic, message, opcode, compress)
     }
 
-    fn drain_topics(&self) {
+    fn drain_topics(self) {
         if let Some(subscriber) = self.state().subscriber.get() {
             self.topics().borrow_mut().drain(subscriber);
         }
     }
 
-    fn leave_topics(&self) {
+    fn leave_topics(self) {
         if let Some(subscriber) = self.state().subscriber.take() {
             self.topics().borrow_mut().remove_subscriber(subscriber);
         }
     }
 
-    fn read(&self, mut input: &mut [u8]) -> Result<(), Failure> {
+    fn read_early_frames(self) {
+        let mut early_frames = self.state().early_frames.take();
+        if !early_frames.is_empty() {
+            self.on_data(&mut early_frames);
+        }
+    }
+
+    /// The transport read `data`, which the frames are unmasked in.
+    fn on_data(self, data: &mut [u8]) {
+        let state = self.state();
+        if self.has_stopped_reading() {
+            return;
+        }
+        // The rest of what was read before a pause arrives after it too.
+        if !self.is_paused() {
+            self.set_timeout(self.context().timeouts.get().idle);
+        }
+        state.has_timed_out.set(false);
+
+        self.cork_for_event();
+        if let Err(failure) = self.read(data) {
+            state.reader.borrow_mut().release();
+            match failure {
+                Failure::OutOfMemory => self.fail_out_of_memory(),
+                _ => self.fail(failure),
+            }
+        }
+        self.uncork();
+    }
+
+    fn read(self, mut input: &mut [u8]) -> Result<(), Failure> {
         let reader = &self.state().reader;
         let mut room = [MaybeUninit::uninit(); MAX_CONTROL_PAYLOAD];
         while !input.is_empty() {
@@ -988,7 +1171,7 @@ impl AnyWebSocket {
         Ok(())
     }
 
-    fn handle(&self, message: &Message<'_>) -> Result<(), Failure> {
+    fn handle(self, message: &Message<'_>) -> Result<(), Failure> {
         let payload = &*message.payload;
         match message.opcode {
             Opcode::Close => {
@@ -1029,7 +1212,7 @@ impl AnyWebSocket {
         Ok(())
     }
 
-    fn emit_message(&self, message: &[u8], opcode: Opcode) -> Result<(), Failure> {
+    fn emit_message(self, message: &[u8], opcode: Opcode) -> Result<(), Failure> {
         if opcode == Opcode::Text
             && !self.behavior().skip_utf8_validation
             && !strings::is_valid_utf8(message)
@@ -1039,19 +1222,222 @@ impl AnyWebSocket {
         self.emit(Event::Message(message, opcode));
         Ok(())
     }
-}
 
-impl topics::Receiver for &AnyWebSocket {
-    fn receive<'a>(self, messages: impl Iterator<Item = &'a topics::Message>) {
-        self.cork(|| {
-            for message in messages.take_while(|_| !self.drops_message()) {
-                self.write_message(&message.payload, message.opcode, message.compress, true);
-            }
-        });
+    /// The time that [`Self::set_timeout`] set has passed.
+    fn on_timeout(self) {
+        let state = self.state();
+        if self.behavior().send_pings_automatically
+            && !state.is_shutting_down()
+            && !state.has_timed_out.replace(true)
+        {
+            self.set_timeout(self.context().timeouts.get().answer);
+            self.write_ping();
+        } else {
+            self.abort(Abort::Timeout);
+        }
+    }
+
+    /// The transport is gone. `reason` is for a close handler that has not run yet.
+    fn on_closed(self, reason: &[u8]) {
+        let state = self.state();
+        if !state.is_shutting_down.replace(true) {
+            self.leave_topics();
+            self.emit(Event::Close(1006, reason));
+        }
+        self.leave_topics();
+        state.reader.borrow_mut().release();
+        state.compressor.take();
+        state.decompressor.take();
+        state.early_frames.take();
     }
 }
 
-static VTABLE: VTable<AnyWebSocket> = VTable {
+/// `uWS::AsyncSocket`: a socket whose ext data starts with an `AsyncSocketData`.
+#[repr(transparent)]
+pub(crate) struct AsyncSocket(us_socket_t);
+
+impl core::ops::Deref for AsyncSocket {
+    type Target = us_socket_t;
+    fn deref(&self) -> &us_socket_t {
+        &self.0
+    }
+}
+
+fn state_ptr(socket: &us_socket_t) -> *mut State {
+    socket.ext_ptr::<u8>().wrapping_add(STATE_OFFSET).cast()
+}
+
+/// A WebSocket that is the whole of its connection: a socket that has been upgraded.
+#[repr(transparent)]
+pub struct SocketWebSocket(AsyncSocket);
+
+impl SocketWebSocket {
+    /// SAFETY: `socket` has been upgraded, and no method is called on the result after uSockets has freed `socket`.
+    unsafe fn from_us_socket<'a>(socket: *mut us_socket_t) -> &'a Self {
+        // SAFETY: fn contract.
+        unsafe { &*socket.cast() }
+    }
+
+    fn us_socket(&self) -> *mut us_socket_t {
+        self.0.as_mut_ptr()
+    }
+
+    fn socket(&self) -> &AsyncSocket {
+        &self.0
+    }
+
+    /// After what is buffered. True if something still is.
+    fn write(&self, bytes: &[u8]) -> bool {
+        c::uws_socket_write(self.socket(), &UsIoVec::new(bytes))
+    }
+
+    fn cork_always<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the socket is uncorked below.
+        unsafe { c::uws_socket_cork(self.socket()) };
+        let result = f();
+        c::uws_socket_uncork(self.socket());
+        result
+    }
+}
+
+impl<'a> Transport<'a> for &'a SocketWebSocket {
+    fn state(self) -> &'a State {
+        // SAFETY: initialized by `take_socket`.
+        unsafe { &*state_ptr(&self.0) }
+    }
+
+    fn context(self) -> &'a WebSocketUpgradeContext {
+        // SAFETY: the owner of its group, which lasts as long as the app.
+        unsafe { &*self.socket().group_owner() }
+    }
+
+    fn is_closed(self) -> bool {
+        self.socket().is_closed()
+    }
+
+    fn memory_cost(self) -> usize {
+        c::uws_socket_buffer_capacity(self.socket())
+    }
+
+    fn get_buffered_amount(self) -> usize {
+        c::uws_socket_buffered_amount(self.socket())
+    }
+
+    fn get_remote_address<'b>(self, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+        self.socket().remote_address(buf).ok()
+    }
+
+    fn cork<R>(self, f: impl FnOnce() -> R) -> R {
+        if c::uws_socket_is_corked(self.socket()) {
+            return f();
+        }
+        self.cork_always(f)
+    }
+
+    fn cork_for_event(self) {
+        // SAFETY: `on_data` uncorks the socket.
+        unsafe { c::uws_socket_cork(self.socket()) };
+    }
+
+    fn uncork(self) {
+        c::uws_socket_uncork(self.socket());
+    }
+
+    fn set_timeout(self, seconds: u16) {
+        self.socket().set_timeout(seconds.into());
+    }
+
+    fn is_paused(self) -> bool {
+        c::uws_socket_is_paused(self.socket())
+    }
+
+    fn pause_reading(self) {
+        self.socket().pause();
+    }
+
+    fn resume_reading(self) {
+        self.socket().resume();
+    }
+
+    fn stop_reading(self) {
+        self.socket().shutdown_read();
+    }
+
+    // One body with `write_message`, which every message that is sent goes through.
+    #[inline]
+    fn write_frame(self, payload: &[u8], opcode: Opcode, flags: Flags) -> bool {
+        let len = WebsocketHeader::frame_size(payload.len(), false);
+        let mut attribute = 0;
+        // SAFETY: the buffer is filled below, and the socket is uncorked if this call corked it. The buffer is valid
+        // for writes of `len` bytes until the next call on any socket.
+        let buffer = unsafe {
+            let buffer = c::uws_socket_send_buffer(self, len, &mut attribute);
+            core::slice::from_raw_parts_mut(buffer, len)
+        };
+        let (_, rest) = write_unmasked_head(buffer, opcode, payload.len(), flags);
+        rest.write_copy_of_slice(payload);
+        match attribute {
+            c::NEEDS_DRAIN => self.write(b""),
+            c::NEEDS_UNCORK => c::uws_socket_uncork(self.socket()),
+            _ => false,
+        }
+    }
+
+    fn write_long_frame(self, payload: &[u8], opcode: Opcode, fin: bool) -> Option<bool> {
+        if self.socket().kind() != SocketKind::UwsWs
+            || self.get_buffered_amount() != 0
+            || c::uws_socket_has_corked_bytes(self.socket())
+        {
+            return None;
+        }
+        let mut head = [MaybeUninit::uninit(); 10];
+        let flags = if fin { Flags::Final } else { Flags::None };
+        let (head, _) = write_unmasked_head(&mut head, opcode, payload.len(), flags);
+        let at_once = payload.len().min(c_int::MAX as usize - head.len());
+        let written = self.socket().write2(head, &payload[..at_once]) as usize;
+        let has_backpressure = written != head.len() + payload.len();
+        if has_backpressure {
+            for rest in [
+                &head[written.min(head.len())..],
+                &payload[written.saturating_sub(head.len())..],
+            ] {
+                c::uws_socket_buffer(self, &UsIoVec::new(rest));
+            }
+            c::uws_socket_uncork_without_sending(self.socket());
+        }
+        Some(has_backpressure)
+    }
+
+    fn write_ping(self) {
+        self.write(b"\x89\x00");
+    }
+
+    fn finish(self) {
+        if self.get_buffered_amount() == 0 {
+            self.socket().shutdown();
+        }
+    }
+
+    fn abort(self, abort: Abort) {
+        match abort {
+            Abort::Close => {
+                self.socket().close(CloseCode::fast_shutdown);
+                if !self.socket().is_closed() {
+                    self.socket().close(CloseCode::failure);
+                }
+            }
+            Abort::Timeout => {
+                // With a reason, TLS does not wait to send what it holds.
+                let reason = TIMEOUT_REASON.as_ptr().cast_mut().cast();
+                self.socket()
+                    .close_with_reason(CloseCode::fast_shutdown, reason);
+            }
+            Abort::Failure => self.socket().close(CloseCode::failure),
+        }
+    }
+}
+
+static VTABLE: VTable<SocketWebSocket> = VTable {
     on_open: None,
     on_data: Some(on_data),
     on_fd: None,
@@ -1064,51 +1450,19 @@ static VTABLE: VTable<AnyWebSocket> = VTable {
     on_handshake: None,
 };
 
-extern "C" fn on_data(ws: &AnyWebSocket, data: *mut u8, len: c_int) -> *mut us_socket_t {
+extern "C" fn on_data(ws: &SocketWebSocket, data: *mut u8, len: c_int) -> *mut us_socket_t {
     let socket = ws.us_socket();
-    read_early_frames(ws);
+    ws.read_early_frames();
     // SAFETY: the loop lends what it read for the call.
-    read_frames(ws, unsafe {
-        core::slice::from_raw_parts_mut(data, len as usize)
-    });
+    ws.on_data(unsafe { core::slice::from_raw_parts_mut(data, len as usize) });
     socket
 }
 
-fn read_early_frames(ws: &AnyWebSocket) {
-    let mut early_frames = ws.state().early_frames.take();
-    if !early_frames.is_empty() {
-        read_frames(ws, &mut early_frames);
-    }
-}
-
-fn read_frames(ws: &AnyWebSocket, data: &mut [u8]) {
-    let state = ws.state();
-    if ws.has_stopped_reading() {
-        return;
-    }
-    // The rest of a TLS read arrives after a pause too.
-    if !ws.is_paused() {
-        ws.set_timeout(ws.context().timeouts.get().idle);
-    }
-    state.has_timed_out.set(false);
-
-    // SAFETY: the socket is uncorked below.
-    unsafe { c::uws_socket_cork(ws.socket()) };
-    if let Err(failure) = ws.read(data) {
-        state.reader.borrow_mut().release();
-        match failure {
-            Failure::OutOfMemory => ws.fail_out_of_memory(),
-            _ => ws.fail(failure),
-        }
-    }
-    c::uws_socket_uncork(ws.socket());
-}
-
-extern "C" fn on_writable(ws: &AnyWebSocket) -> *mut us_socket_t {
+extern "C" fn on_writable(ws: &SocketWebSocket) -> *mut us_socket_t {
     let socket = ws.us_socket();
     // `resume` polls for writable too.
     if !ws.is_paused() {
-        read_early_frames(ws);
+        ws.read_early_frames();
     }
     if ws.socket().is_closed() || ws.socket().is_shutdown() {
         return socket;
@@ -1137,52 +1491,30 @@ extern "C" fn on_writable(ws: &AnyWebSocket) -> *mut us_socket_t {
     socket
 }
 
-extern "C" fn on_close(ws: &AnyWebSocket, _: c_int, reason: *mut c_void) -> *mut us_socket_t {
+extern "C" fn on_close(ws: &SocketWebSocket, _: c_int, reason: *mut c_void) -> *mut us_socket_t {
     let socket = ws.us_socket();
-    let state = ws.state();
     #[cfg(windows)]
     Loop::get().unref();
     // SAFETY: uSockets calls `on_close` once per socket.
     unsafe { c::uws_socket_on_upgraded_close(ws) };
-    if !state.is_shutting_down.replace(true) {
-        ws.leave_topics();
-        let reason = if reason.is_null() {
-            b""
-        } else {
-            TIMEOUT_REASON
-        };
-        ws.emit(Event::Close(1006, reason));
-    }
-    ws.leave_topics();
-    state.reader.borrow_mut().release();
-    state.compressor.take();
-    state.decompressor.take();
-    state.early_frames.take();
+    ws.on_closed(if reason.is_null() {
+        b""
+    } else {
+        TIMEOUT_REASON
+    });
     c::uws_socket_clear_buffer(ws);
     socket
 }
 
-extern "C" fn on_timeout(ws: &AnyWebSocket) -> *mut us_socket_t {
+extern "C" fn on_timeout(ws: &SocketWebSocket) -> *mut us_socket_t {
     let socket = ws.us_socket();
-    let state = ws.state();
-    if ws.behavior().send_pings_automatically
-        && !state.is_shutting_down()
-        && !state.has_timed_out.replace(true)
-    {
-        ws.set_timeout(ws.context().timeouts.get().answer);
-        ws.write(b"\x89\x00");
-    } else {
-        // With a reason, TLS does not wait to send what it holds.
-        let reason = TIMEOUT_REASON.as_ptr().cast_mut().cast();
-        ws.socket()
-            .close_with_reason(CloseCode::fast_shutdown, reason);
-    }
+    ws.on_timeout();
     socket
 }
 
-extern "C" fn on_end(ws: &AnyWebSocket) -> *mut us_socket_t {
+extern "C" fn on_end(ws: &SocketWebSocket) -> *mut us_socket_t {
     let socket = ws.us_socket();
-    read_early_frames(ws);
+    ws.read_early_frames();
     c::uws_socket_uncork_without_sending(ws.socket());
     ws.socket().close(CloseCode::normal);
     socket
@@ -1206,7 +1538,7 @@ mod c {
         pub(super) safe fn uws_res_end_upgrade_headers(res: &Http1Response);
         pub(super) safe fn uws_res_parked_bytes(res: &Http1Response, len: &mut usize) -> *const u8;
         /// SAFETY: called once per socket, from its `on_close` handler.
-        pub(super) fn uws_socket_on_upgraded_close(socket: &AnyWebSocket);
+        pub(super) fn uws_socket_on_upgraded_close(socket: &SocketWebSocket);
         pub(super) safe fn uws_socket_next(socket: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn uws_socket_is_paused(socket: &us_socket_t) -> bool;
         /// SAFETY: `socket` is open, or the caller uncorks it before uSockets frees it.
@@ -1218,14 +1550,14 @@ mod c {
         /// SAFETY: same contract as `uws_socket_cork`: this call corked `socket` if `attribute` is `NEEDS_UNCORK`.
         /// The caller initializes all `len` bytes.
         pub(super) fn uws_socket_send_buffer(
-            socket: &AnyWebSocket,
+            socket: &SocketWebSocket,
             len: usize,
             attribute: &mut c_int,
         ) -> *mut MaybeUninit<u8>;
         pub(super) safe fn uws_socket_write(socket: &AsyncSocket, bytes: &UsIoVec<'_>) -> bool;
-        pub(super) safe fn uws_socket_buffer(socket: &AnyWebSocket, bytes: &UsIoVec<'_>);
+        pub(super) safe fn uws_socket_buffer(socket: &SocketWebSocket, bytes: &UsIoVec<'_>);
         pub(super) safe fn uws_socket_buffered_amount(socket: &AsyncSocket) -> usize;
         pub(super) safe fn uws_socket_buffer_capacity(socket: &AsyncSocket) -> usize;
-        pub(super) safe fn uws_socket_clear_buffer(socket: &AnyWebSocket);
+        pub(super) safe fn uws_socket_clear_buffer(socket: &SocketWebSocket);
     }
 }

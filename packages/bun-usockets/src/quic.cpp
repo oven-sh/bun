@@ -141,6 +141,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     void (*on_goaway)(us_quic_socket_t *);
     void (*on_close)(us_quic_socket_t *);
     void (*on_released)(us_quic_socket_context_t *);
+    int (*on_pass)(us_quic_socket_context_t *);
     void (*on_stream_open)(us_quic_stream_t *, int);
     void (*on_stream_headers)(us_quic_stream_t *);
     void (*on_stream_data)(us_quic_stream_t *, const char *, unsigned int, int);
@@ -962,9 +963,21 @@ void us_quic_driver_remove_engine(us_quic_driver_t *d, lsquic_engine_t *engine) 
 static void us_quic_after_engine_call(us_quic_driver_t *d);
 
 static int us_quic_context_pass(us_quic_driver_t *d, enum us_quic_pass_point point) {
+    us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) d->owner;
+    int wanted = -1;
+    /* As for a callback of the engine: what on_pass runs can't enter it, so no stream is freed under on_pass, and a
+     * stop of the context waits for us_quic_after_engine_call. */
+    if (ctx->on_pass && us_quic_driver_enter(d)) {
+        wanted = ctx->on_pass(ctx);
+        /* The context may be gone, and then the driver only waits for the end of the walk. */
+        if (!d->pass) return -1;
+        us_quic_driver_leave(d);
+        if (!d->pass) return -1;
+    }
     d->called_owner = 0;
     us_quic_driver_process(d);
-    return point == US_QUIC_BEFORE_POLL && d->called_owner ? 0 : us_quic_driver_next_tick_us(d);
+    int next = point == US_QUIC_BEFORE_POLL && d->called_owner ? 0 : us_quic_driver_next_tick_us(d);
+    return wanted >= 0 && (next < 0 || wanted < next) ? wanted : next;
 }
 
 static us_quic_socket_context_t *us_quic_context_create(struct us_loop_t *loop, us_ssl_ctx_ptr ssl,
@@ -1021,6 +1034,9 @@ us_quic_socket_context_t *us_create_quic_socket_context(
      * 9218 scheduler and the patched determine_bpt short-circuits the O(N)
      * stream-hash walk on every write. */
     settings.es_ext_http_prio = 0;
+    /* Extended CONNECT (RFC 9220) is what the server can do, like HTTP/2's SETTINGS_ENABLE_CONNECT_PROTOCOL: a
+     * server.reload() can add a WebSocket handler later. One that is not accepted never gets a 2xx (Http3Response). */
+    settings.es_h3_connect_protocol = 1;
     if (idle_timeout_s) settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
 
     return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
@@ -1266,12 +1282,15 @@ DEF_CB(on_hsk_done, void (*cb)(us_quic_socket_t *, int))
 DEF_CB(on_goaway, void (*cb)(us_quic_socket_t *))
 DEF_CB(on_close, void (*cb)(us_quic_socket_t *))
 DEF_CB(on_released, void (*cb)(us_quic_socket_context_t *))
+DEF_CB(on_pass, int (*cb)(us_quic_socket_context_t *))
 DEF_CB(on_stream_open, void (*cb)(us_quic_stream_t *, int))
 DEF_CB(on_stream_headers, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_data, void (*cb)(us_quic_stream_t *, const char *, unsigned int, int))
 DEF_CB(on_stream_writable, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_close, void (*cb)(us_quic_stream_t *))
 #undef DEF_CB
+
+void us_quic_socket_context_request_pass(us_quic_socket_context_t *ctx) { ctx->driver->pending = 1; }
 
 int us_quic_stream_write(us_quic_stream_t *s, const char *data, unsigned int len) {
     if (!s->stream) return -1;

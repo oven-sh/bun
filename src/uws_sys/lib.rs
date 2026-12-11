@@ -282,6 +282,8 @@ pub mod socket_group;
 pub mod socket_kind;
 #[path = "SocketOwner.rs"]
 mod socket_owner;
+#[path = "StreamWebSocket.rs"]
+mod stream_web_socket;
 #[path = "thunk.rs"]
 pub mod thunk;
 #[path = "udp.rs"]

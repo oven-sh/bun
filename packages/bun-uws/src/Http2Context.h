@@ -71,6 +71,8 @@ enum ErrorCode : uint32_t {
 enum SettingId : uint16_t {
     SETTINGS_HEADER_TABLE_SIZE = 1, SETTINGS_ENABLE_PUSH = 2, SETTINGS_MAX_CONCURRENT_STREAMS = 3,
     SETTINGS_INITIAL_WINDOW_SIZE = 4, SETTINGS_MAX_FRAME_SIZE = 5, SETTINGS_MAX_HEADER_LIST_SIZE = 6,
+    /* RFC 8441 §3 */
+    SETTINGS_ENABLE_CONNECT_PROTOCOL = 8,
 };
 
 static constexpr uint32_t FRAME_HEADER_SIZE = 9;
@@ -113,6 +115,8 @@ static constexpr size_t MAX_QUEUED_CONTROL = 1u << 20;
 /* RST_STREAM token bucket (CVE-2023-44487 class): burst, refill per second. */
 static constexpr double RESET_BURST = 1000;
 static constexpr double RESET_REFILL_PER_SEC = 33;
+/* How often a connection looks at the deadlines of its tunnels: the granularity of a socket timeout. */
+static constexpr unsigned TUNNEL_DEADLINE_TICK_S = 4;
 
 static constexpr char CLIENT_PREFACE[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 static constexpr uint32_t CLIENT_PREFACE_LEN = 24;
@@ -170,6 +174,14 @@ struct Http2Response {
     uint8_t pausedTimeoutS = 255;
     /* Retired: out of conn->streams, waiting in pendingFree for deletion. */
     bool dead = false;
+    /* The request is an Extended CONNECT for "websocket" (RFC 8441 §4). */
+    bool websocketConnect = false;
+    /* acceptTunnel() answered it: DATA is the tunnel's in both directions, and either side ends its half on its own. */
+    bool tunnel = false;
+    bool tunnelDeadlineArmed = false;
+    /* Listed in conn->readRequests. */
+    bool readRequested = false;
+    std::chrono::steady_clock::time_point tunnelDeadline;
 
     Http2ResponseData data;
 
@@ -213,6 +225,8 @@ struct Http2Response {
     inline Http2Response *writeContinue();
     inline void flushHeaders(bool immediately = false);
     inline bool write(std::string_view chunk, size_t *writtenPtr = nullptr);
+    /* Both parts in one DATA frame if they fit what may be sent now, else one after the other. False if some of it waits. */
+    inline bool writeTunnelFrame(std::string_view head, std::string_view payload);
     void end(std::string_view body = {}, bool closeConnection = false) {
         internalEnd(body, body.length(), false, closeConnection);
     }
@@ -240,6 +254,16 @@ struct Http2Response {
     inline void close(http2::ErrorCode code = http2::ERR_CANCEL);
     inline void setTimeout(uint8_t seconds);
     inline void resetTimeout();
+    /* An Extended CONNECT for "websocket" that is unanswered, with both sides open. */
+    bool canAcceptTunnel() const {
+        return websocketConnect && !tunnel && !dead && !localClosed && !remoteClosed && !(data.state & Http2ResponseData::HTTP_WRITE_CALLED);
+    }
+    /* Answers the Extended CONNECT with 200 and the headers written so far. */
+    inline void acceptTunnel();
+    /* onTimeout runs once, that long from now to within half of TUNNEL_DEADLINE_TICK_S. 0 for no deadline. */
+    inline void setTunnelDeadline(uint16_t seconds);
+    /* inStream runs with no bytes once the handler that is running now has returned, for bytes that were kept from it. */
+    inline void requestRead();
 
     Http2Response *onWritable(void *userData, Http2ResponseData::OnWritableCallback h) {
         data.writableUserData = userData; data.onWritable = h; return this;
@@ -268,6 +292,7 @@ struct Http2Response {
 private:
     inline bool internalEnd(std::string_view body, uint64_t totalSize, bool optional, bool closeConnection);
     inline void markDone();
+    inline void refuseTunnel();
 };
 
 /* Per-connection state; the socket ext block holds a pointer to this. */
@@ -314,6 +339,7 @@ struct Http2Connection {
     uint32_t lastProcessedStreamId = 0;
     bool goawaySent = false;
     bool goawayReceived = false;
+    bool peerEnabledConnectProtocol = false;
     double resetTokens = http2::RESET_BURST;
     std::chrono::steady_clock::time_point resetRefilledAt = std::chrono::steady_clock::now();
 
@@ -365,6 +391,12 @@ public:
     /* An open stream has a timeout of its own, so idleTimeoutS depends on which streams are open. */
     bool customTimeouts = false;
     IdleTimeout idleTimer;
+    /* Streams with tunnelDeadlineArmed. While there are any, the socket timeout is their tick. */
+    unsigned tunnelDeadlines = 0;
+    /* That tick is set. Traffic must not put it off, as it does the idle timeout. */
+    bool tunnelTickArmed = false;
+    /* Streams with readRequested. */
+    std::vector<Http2Response *> readRequests;
 
     Http2Connection(us_socket_t *socket, Http2Context *context) : s(socket), ctx(context) {}
 
@@ -461,6 +493,22 @@ public:
         return sent;
     }
 
+    /* `first` and `second` as one DATA frame, or nothing if the windows, the frame size or the socket don't take both now. */
+    bool writeDataPair(Http2Response *stream, std::string_view first, std::string_view second) {
+        size_t length = first.length() + second.length();
+        if (length > peerMaxFrameSize || length > sendAllowance(stream)) return false;
+        char header[http2::FRAME_HEADER_SIZE];
+        http2::writeFrameHeader(header, (uint32_t) length, http2::DATA, 0, stream->id);
+        out->reserve(out->length() + http2::FRAME_HEADER_SIZE + length);
+        out->append(header, http2::FRAME_HEADER_SIZE);
+        out->append(first.data(), first.length());
+        out->append(second.data(), second.length());
+        stream->sendWindow -= (int32_t) length;
+        connSendWindow -= (int64_t) length;
+        if (length) wroteStreamBytes = true;
+        return true;
+    }
+
     void writeEndStream(Http2Response *stream) {
         writeFrame(http2::DATA, http2::END_STREAM, stream->id, nullptr, 0);
         stream->localClosed = true;
@@ -548,6 +596,10 @@ public:
     inline void retireStream(Http2Response *stream, bool abortNow);
     inline void recomputeIdleTimeout();
     inline void touch();
+    /* Runs onTimeout for the tunnels whose deadline has passed. */
+    inline void expireTunnelDeadlines();
+    /* Runs inStream for the streams that asked for it with requestRead(). */
+    inline void runReadRequests();
     inline void replenishStreamWindow(Http2Response *stream, uint32_t bytes);
 
     /* ── inbound ──────────────────────────────────────────────────────── */
@@ -805,9 +857,12 @@ struct Http2Context {
              * write() per response. */
             if (!conn.isOutermost()) continue;
             conn->borrowSharedOut();
+            conn->runReadRequests();
+            if (conn->closed) continue;
             conn->pump();
             conn->returnSharedOut();
             if (!sweepConnection(conn)) continue;
+            if (!conn->readRequests.empty()) scheduleSweep(conn.get());
             if (conn->drainedAfterGoaway()) conn->finish();
         }
     }
@@ -860,6 +915,7 @@ private:
         conn->streams.clear();
         conn->writable.clear();
         conn->draining.clear();
+        conn->readRequests.clear();
         /* Every holder learns its Http2Response* is going away. The objects
          * themselves are deleted with the connection once no frame of ours
          * is still running (~Http2Connection). */
@@ -878,6 +934,14 @@ private:
      * connection): streams in flight are aborted through onClose. */
     static us_socket_t *onTimeout(us_socket_t *s) {
         Http2Connection::Pin conn(connection(s));
+        if (conn->tunnelDeadlines) {
+            /* A tunnel keeps its connection from idling out (acceptTunnel), so this is only the tick for the deadlines. */
+            conn->tunnelTickArmed = false;
+            conn->borrowSharedOut();
+            conn->expireTunnelDeadlines();
+            if (!conn->closed) conn->touch();
+            return epilogue(conn, s);
+        }
         if (conn->idleTimer.rearmIfPeerStillReads(s, conn->idleTimeoutS)) return s;
         auto open = WTF::map(conn->streams, [](auto &stream) { return stream.get(); });
         for (Http2Response *stream : open) {
@@ -904,9 +968,15 @@ private:
             conn->returnSharedOut();
             return s;
         }
+        conn->runReadRequests();
+        if (conn->closed) {
+            conn->returnSharedOut();
+            return s;
+        }
         conn->pump();
         conn->returnSharedOut();
         if (!sweepConnection(conn)) return s;
+        if (!conn->readRequests.empty()) conn->ctx->scheduleSweep(conn.get());
         if (conn->drainedAfterGoaway()) conn->finish();
         return s;
     }
@@ -932,7 +1002,7 @@ private:
 inline uint32_t Http2Connection::maxHeaderListSize() { return ctx->maxHeaderListSize(); }
 
 inline void Http2Connection::writeSettings() {
-    char payload[6 * 4];
+    char payload[6 * 5];
     char *p = payload;
     auto put = [&](uint16_t id, uint32_t value) {
         p[0] = (char)(id >> 8); p[1] = (char) id; http2::writeU32BE(p + 2, value); p += 6;
@@ -941,13 +1011,46 @@ inline void Http2Connection::writeSettings() {
     put(http2::SETTINGS_INITIAL_WINDOW_SIZE, http2::LOCAL_INITIAL_WINDOW_SIZE);
     put(http2::SETTINGS_MAX_FRAME_SIZE, http2::LOCAL_MAX_FRAME_SIZE);
     put(http2::SETTINGS_MAX_HEADER_LIST_SIZE, maxHeaderListSize());
+    put(http2::SETTINGS_ENABLE_CONNECT_PROTOCOL, 1);
     writeFrame(http2::SETTINGS, 0, 0, payload, (uint32_t)(p - payload));
     writeWindowUpdate(0, http2::LOCAL_CONNECTION_WINDOW_SIZE - http2::DEFAULT_WINDOW_SIZE);
 }
 
 inline void Http2Connection::touch() {
     if (us_socket_is_shut_down(s)) return;
-    idleTimer.arm(s, idleTimeoutS);
+    if (!tunnelDeadlines) {
+        tunnelTickArmed = false;
+        idleTimer.arm(s, idleTimeoutS);
+    } else if (!tunnelTickArmed) {
+        tunnelTickArmed = true;
+        us_socket_timeout(s, http2::TUNNEL_DEADLINE_TICK_S);
+    }
+}
+
+inline void Http2Connection::expireTunnelDeadlines() {
+    /* A socket timeout is as coarse as the tick, so a deadline is met by the tick that is nearest to it. */
+    auto now = std::chrono::steady_clock::now() + std::chrono::seconds(http2::TUNNEL_DEADLINE_TICK_S) / 2;
+    /* A handler may retire any stream. */
+    std::vector<Http2Response *> due;
+    for (auto &stream : streams) {
+        if (stream->tunnelDeadlineArmed && stream->tunnelDeadline <= now) due.push_back(stream.get());
+    }
+    for (Http2Response *stream : due) {
+        if (closed) return;
+        if (stream->dead || !stream->tunnelDeadlineArmed || stream->tunnelDeadline > now) continue;
+        stream->setTunnelDeadline(0);
+        if (stream->data.onTimeout) stream->data.onTimeout(stream, stream->data.userData);
+    }
+}
+
+inline void Http2Connection::runReadRequests() {
+    /* A handler may retire any stream, which takes it off the list. */
+    while (!readRequests.empty() && !closed) {
+        Http2Response *stream = readRequests.back();
+        readRequests.pop_back();
+        stream->readRequested = false;
+        if (stream->data.inStream) stream->data.inStream(stream, "", 0, false, stream->data.userData);
+    }
 }
 
 inline void Http2Connection::recomputeIdleTimeout() {
@@ -1078,6 +1181,14 @@ inline void Http2Connection::retireStream(Http2Response *stream, bool abortNow) 
     }
     stream->data.onWritable = nullptr;
     stream->data.inStream = nullptr;
+    if (stream->tunnelDeadlineArmed) {
+        stream->tunnelDeadlineArmed = false;
+        tunnelDeadlines--;
+    }
+    if (stream->readRequested) {
+        stream->readRequested = false;
+        std::erase(readRequests, stream);
+    }
     if (abortNow && stream->data.onAborted) {
         auto cb = stream->data.onAborted;
         stream->data.onAborted = nullptr;
@@ -1097,7 +1208,7 @@ inline void Http2Connection::streamMaybeClosed(Http2Response *stream) {
     if (stream->dead) return;
     bool localDone = stream->localClosed || stream->reset;
     bool remoteDone = stream->remoteClosed || stream->reset;
-    if (localDone && !remoteDone) {
+    if (localDone && !remoteDone && !stream->tunnel) {
         /* Response complete while the request body is still coming: tell
          * the peer to stop (RFC 9113 §8.1) rather than sink unread bytes. */
         writeRstStream(stream->id, http2::ERR_NO_ERROR);
@@ -1196,6 +1307,11 @@ inline bool Http2Connection::handleSettings(uint8_t flags, const unsigned char *
             break;
         case http2::SETTINGS_ENABLE_PUSH:
             if (value > 1) return connectionError(http2::ERR_PROTOCOL_ERROR);
+            break;
+        case http2::SETTINGS_ENABLE_CONNECT_PROTOCOL:
+            /* RFC 8441 §3: 0 or 1, and never 0 after 1. */
+            if (value > 1 || (peerEnabledConnectProtocol && value == 0)) return connectionError(http2::ERR_PROTOCOL_ERROR);
+            peerEnabledConnectProtocol = value == 1;
             break;
         case http2::SETTINGS_INITIAL_WINDOW_SIZE: {
             if (value > (uint32_t) http2::MAX_WINDOW_SIZE) return connectionError(http2::ERR_FLOW_CONTROL_ERROR);
@@ -1429,7 +1545,8 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         /* A later HEADERS on an open stream is the trailer section: it must
          * end the stream, and trailers aren't surfaced. */
         if (existing->remoteClosed) return streamError(streamId, existing, http2::ERR_STREAM_CLOSED);
-        if (!endStream || tooLarge || !Http2Request::validTrailers(list.data(), list.size())) {
+        /* A tunnel has no trailer section. */
+        if (existing->tunnel || !endStream || tooLarge || !Http2Request::validTrailers(list.data(), list.size())) {
             return streamError(streamId, existing, http2::ERR_PROTOCOL_ERROR);
         }
         existing->remoteClosed = true;
@@ -1481,7 +1598,9 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
     }
 
     Http2Response *stream = openStream(streamId);
-    stream->declaredContentLength = contentLength;
+    /* What follows the HEADERS of an Extended CONNECT is not a body that a Content-Length describes. */
+    stream->declaredContentLength = req.getProtocol().empty() ? contentLength : NO_CONTENT_LENGTH;
+    stream->websocketConnect = req.isWebSocketConnect();
     stream->remoteClosed = endStream;
     progressed = true;
     if (!isKnownMethod(req.getCaseSensitiveMethod())) {
@@ -1496,7 +1615,8 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
         stream->writeContinue();
     }
     ctx->router.getUserData() = {stream, &req};
-    bool routed = ctx->router.route(req.getMethod(), req.getUrl());
+    /* The handshake of a WebSocket is a GET in HTTP/1.1, and that is the route it is registered on. The request keeps its method. */
+    bool routed = ctx->router.route(stream->websocketConnect ? std::string_view("get") : req.getMethod(), req.getUrl());
     if (closed) return false;
     if (!routed && !stream->dead) {
         stream->writeStatus("404 Not Found")->end();
@@ -1535,6 +1655,7 @@ inline void Http2Response::flushHeaders(bool) {
     if (!(data.state & Http2ResponseData::HTTP_WRITE_CALLED)) {
         writeStatus("200");
         writeMark();
+        refuseTunnel();
         conn->writeHeaderBlock(this, false);
         data.state |= Http2ResponseData::HTTP_WRITE_CALLED;
         conn->scheduleFlush();
@@ -1575,6 +1696,7 @@ inline void Http2Response::endWithoutBody() {
     } else {
         writeStatus("200");
         writeMark();
+        refuseTunnel();
         conn->writeHeaderBlock(this, true);
         data.state |= Http2ResponseData::HTTP_WRITE_CALLED;
     }
@@ -1633,6 +1755,7 @@ inline bool Http2Response::internalEnd(std::string_view body, uint64_t totalSize
         if (!(data.state & Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER)) {
             writeHeader("content-length", totalSize);
         }
+        refuseTunnel();
         if (body.empty() && data.offset >= totalSize) {
             c->writeHeaderBlock(this, true);
             data.state |= Http2ResponseData::HTTP_WRITE_CALLED;
@@ -1693,11 +1816,15 @@ inline bool Http2Response::drain() {
     /* One slice per drain pass (see drainWritable); the onWritable handler
      * below is likewise bounded through sendAllowance. */
     size_t budget = conn->drainSlice ? conn->drainSlice : SIZE_MAX;
+    size_t before = data.backpressure.length();
     while (data.backpressure.length() != 0) {
-        if (budget == 0) return false;
         bool last = data.endAfterDrain;
-        size_t w = conn->writeData(this, data.backpressure.data(), std::min(data.backpressure.length(), budget), last && data.backpressure.length() <= budget);
-        if (w == 0) return false;
+        size_t w = budget ? conn->writeData(this, data.backpressure.data(), std::min(data.backpressure.length(), budget), last && data.backpressure.length() <= budget) : 0;
+        if (w == 0) {
+            /* A tunnel counts every byte that leaves as activity, not only the last one. */
+            if (tunnel && data.backpressure.length() < before && data.onWritable) data.onWritable(this, data.offset, data.writableUserData);
+            return false;
+        }
         data.offset += w;
         data.backpressure.erase(w);
         budget -= w;
@@ -1766,6 +1893,54 @@ inline void Http2Response::setTimeout(uint8_t seconds) {
 
 inline void Http2Response::resetTimeout() {
     if (!dead) conn->touch();
+}
+
+/* A 2xx response to CONNECT says that the tunnel is open (RFC 9110 §9.3.6), and what follows it would be read as the
+ * tunnel's bytes. Only acceptTunnel() opens one. */
+inline void Http2Response::refuseTunnel() {
+    if (!websocketConnect || tunnel || data.hdrs.isEmpty()) return;
+    const HeaderRef &status = data.hdrs[0];
+    char *code = data.hdrBuf.mutableSpan().data() + status.valueOff;
+    if (status.valueLen == 3 && code[0] == '2') memcpy(code, "501", 3);
+}
+
+inline void Http2Response::acceptTunnel() {
+    if (!canAcceptTunnel()) return;
+    tunnel = true;
+    /* The deadlines of a tunnel are its own (setTunnelDeadline), and it reads at its own pace. */
+    timeoutS = pausedTimeoutS = 0;
+    conn->recomputeIdleTimeout();
+    flushHeaders();
+    growReceiveWindow();
+}
+
+inline bool Http2Response::writeTunnelFrame(std::string_view head, std::string_view payload) {
+    if (dead || localClosed) return false;
+    if (data.backpressure.length() == 0 && conn->writeDataPair(this, head, payload)) {
+        data.offset += head.length() + payload.length();
+        conn->scheduleFlush();
+        return true;
+    }
+    write(head);
+    return write(payload);
+}
+
+inline void Http2Response::setTunnelDeadline(uint16_t seconds) {
+    if (dead) return;
+    bool wasTicking = conn->tunnelDeadlines != 0;
+    if (tunnelDeadlineArmed != (seconds != 0)) {
+        tunnelDeadlineArmed = seconds != 0;
+        conn->tunnelDeadlines += tunnelDeadlineArmed ? 1 : -1;
+    }
+    if (seconds) tunnelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    if (wasTicking != (conn->tunnelDeadlines != 0)) conn->touch();
+}
+
+inline void Http2Response::requestRead() {
+    if (dead || readRequested) return;
+    readRequested = true;
+    conn->readRequests.push_back(this);
+    conn->scheduleFlush();
 }
 
 inline void Http2Response::close(http2::ErrorCode code) {

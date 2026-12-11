@@ -181,6 +181,12 @@ void us_quic_socket_context_on_close(us_quic_socket_context_t *ctx,
  * with this hook closes its connections if its last UDP socket goes first. */
 void us_quic_socket_context_on_released(us_quic_socket_context_t *ctx,
     void (*on_released)(us_quic_socket_context_t *));
+/* Runs before the engine in every pass of the context, and may reset streams, but none is freed under it.
+ * Returns the µs until it wants the next pass, or -1. */
+void us_quic_socket_context_on_pass(us_quic_socket_context_t *ctx,
+    int (*on_pass)(us_quic_socket_context_t *));
+/* A pass follows once the application yields, whatever the engine has to do. */
+void us_quic_socket_context_request_pass(us_quic_socket_context_t *ctx);
 
 /* Stream-level callbacks */
 void us_quic_socket_context_on_stream_open(us_quic_socket_context_t *ctx,
@@ -219,6 +225,8 @@ void us_quic_stream_reset(us_quic_stream_t *s, uint64_t error_code);
 #define US_QUIC_H3_INTERNAL_ERROR 0x102
 /* RFC 9114 §8.1: the server did no application processing. */
 #define US_QUIC_H3_REQUEST_REJECTED 0x10B
+/* RFC 9114 §8.1: the data of a request is no longer needed. */
+#define US_QUIC_H3_REQUEST_CANCELLED 0x10C
 /* RFC 9114 §4.1.2: a malformed message. */
 #define US_QUIC_H3_MESSAGE_ERROR 0x10E
 /* The code of the last RESET_STREAM or STOP_SENDING on the stream, 0 without one.

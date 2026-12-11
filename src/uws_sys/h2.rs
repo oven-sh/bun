@@ -12,7 +12,8 @@ use crate::response::{
 };
 use crate::router::sealed::{Clear, Sealed};
 use crate::router::{RouteKind, Router, Routes};
-use crate::{AnyResponse, SocketAddress, UsIoVec, thunk, us_socket_t};
+use crate::stream_web_socket::{Handlers, Stream, StreamWebSocket};
+use crate::{AnyResponse, AnyWebSocket, SocketAddress, UsIoVec, thunk, us_socket_t};
 use bun_http_types::Method::Method;
 
 pub use crate::h3::Request;
@@ -115,6 +116,14 @@ impl Response {
     pub fn request_body_ended(&self) -> bool {
         c::uws_h2_res_request_body_ended(self)
     }
+    /// The request is an Extended CONNECT for a WebSocket (RFC 8441 §4). Only an upgrade answers one with a 2xx status.
+    pub fn is_websocket_connect(&self) -> bool {
+        c::uws_h2_res_is_websocket_connect(self)
+    }
+    /// Unanswered, and neither side has ended the stream.
+    pub fn can_upgrade(&self) -> bool {
+        c::uws_h2_res_can_accept_tunnel(self)
+    }
     pub(crate) fn is_corked(&self) -> bool {
         false
     }
@@ -179,6 +188,71 @@ impl Response {
     }
     pub(crate) fn run_corked_with_type<UD>(&self, handler: fn(&UD), ud: &UD) {
         self.corked(move || handler(ud))
+    }
+}
+
+impl Stream for Response {
+    fn web_socket(ws: StreamWebSocket<Self>) -> AnyWebSocket<'static> {
+        AnyWebSocket::H2(ws)
+    }
+
+    fn can_upgrade(&self) -> bool {
+        Response::can_upgrade(self)
+    }
+
+    fn write_status(&self, status: &[u8]) {
+        Response::write_status(self, status)
+    }
+
+    fn write_header(&self, key: &[u8], value: &[u8]) {
+        Response::write_header(self, key, value)
+    }
+
+    fn accept(&self) {
+        c::uws_h2_res_accept_tunnel(self)
+    }
+
+    fn set_handlers(&self, handlers: &Handlers<Self>, user: *mut c_void) {
+        c::uws_h2_res_on_tunnel_data(self, Some(handlers.data), user);
+        c::uws_h2_res_on_writable(self, Some(handlers.writable), user);
+        c::uws_h2_res_on_timeout(self, Some(handlers.deadline), user);
+        c::uws_h2_res_on_aborted(self, Some(handlers.gone), user);
+    }
+
+    fn write_pair(&self, head: &[u8], payload: &[u8]) -> bool {
+        c::uws_h2_res_write_tunnel_frame(self, &UsIoVec::new(head), &UsIoVec::new(payload))
+    }
+
+    fn request_read(&self) {
+        c::uws_h2_res_request_read(self)
+    }
+
+    fn buffered_amount(&self) -> usize {
+        self.get_buffered_amount() as usize
+    }
+
+    fn remote_address<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+        c::uws_h2_res_socket(self).remote_address(buf).ok()
+    }
+
+    fn set_deadline(&self, seconds: u16) {
+        c::uws_h2_res_set_tunnel_deadline(self, seconds)
+    }
+
+    fn pause(&self) {
+        Response::pause(self)
+    }
+
+    fn resume(&self) {
+        Response::resume(self)
+    }
+
+    fn finish(&self) {
+        self.end_stream(false)
+    }
+
+    fn cancel(&self) {
+        c::uws_h2_res_cancel(self)
     }
 }
 
@@ -260,6 +334,23 @@ mod c {
         pub(super) safe fn uws_h2_res_force_close(res: &Response);
         pub(super) safe fn uws_h2_res_is_closed(res: &Response) -> bool;
         pub(super) safe fn uws_h2_res_request_body_ended(res: &Response) -> bool;
+        pub(super) safe fn uws_h2_res_is_websocket_connect(res: &Response) -> bool;
+        pub(super) safe fn uws_h2_res_can_accept_tunnel(res: &Response) -> bool;
+        pub(super) safe fn uws_h2_res_accept_tunnel(res: &Response);
+        pub(super) safe fn uws_h2_res_set_tunnel_deadline(res: &Response, seconds: u16);
+        pub(super) safe fn uws_h2_res_cancel(res: &Response);
+        pub(super) safe fn uws_h2_res_request_read(res: &Response);
+        pub(super) safe fn uws_h2_res_write_tunnel_frame(
+            res: &Response,
+            head: &UsIoVec,
+            payload: &UsIoVec,
+        ) -> bool;
+        // The handler may change the bytes that it gets.
+        pub(super) safe fn uws_h2_res_on_tunnel_data(
+            res: &Response,
+            cb: Option<extern "C" fn(&Response, *mut u8, usize, bool, *mut c_void)>,
+            ud: *mut c_void,
+        );
         pub(super) safe fn uws_h2_res_try_end(
             res: &Response,
             data: &UsIoVec,

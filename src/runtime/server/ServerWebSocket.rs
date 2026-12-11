@@ -283,19 +283,20 @@ impl Drop for DowngradeOnClose<'_> {
 impl ServerWebSocket {
     /// Returns `None` before `attach` and once the WebSocket is closed.
     #[inline]
-    fn websocket(&self) -> Option<&AnyWebSocket> {
+    fn websocket(&self) -> Option<AnyWebSocket<'_>> {
         let flags = self.flags.get();
         if flags.closed() {
             return None;
         }
-        let ptr = flags.packed_websocket_ptr() as usize as *mut bun_uws::us_socket_t;
+        let ptr = flags.packed_websocket_ptr() as usize as *mut core::ffi::c_void;
         // SAFETY: only `attach`, which stores `ptr`, clears `closed`, and the close handler sets it. A closed socket
         // is freed when a tick ends, and no tick ends under a caller.
-        Some(unsafe { AnyWebSocket::from_us_socket(ptr) })
+        Some(unsafe { AnyWebSocket::from_tagged_ptr(ptr) })
     }
 
+    /// `None` once closed, and for one that shares its connection with other streams.
     pub(crate) fn us_socket(&self) -> Option<*mut bun_uws::us_socket_t> {
-        self.websocket().map(AnyWebSocket::us_socket)
+        self.websocket()?.us_socket()
     }
 
     /// R-2 helper: read-modify-write the packed `Cell<Flags>` through `&self`.
@@ -463,7 +464,7 @@ impl ServerWebSocket {
         let Some(ws) = self.websocket() else {
             return Ok(false);
         };
-        Ok(op(ws, topic.to_utf8().slice()))
+        Ok(op(&ws, topic.to_utf8().slice()))
     }
 
     /// Initialize a ServerWebSocket with the given handler, data value, signal, and flags.
@@ -526,10 +527,10 @@ impl ServerWebSocket {
         ws.memory_cost()
     }
 
-    /// Stores the uWS socket pointer and increments the server's open WebSocket count.
+    /// Stores the uWS WebSocket and increments the server's open WebSocket count.
     fn attach(&self, ws: &AnyWebSocket) {
         self.update_flags(|f| {
-            f.set_packed_websocket_ptr(ws.us_socket() as usize as u64);
+            f.set_packed_websocket_ptr(ws.to_tagged_ptr() as usize as u64);
             f.set_closed(false);
         });
         // Live-socket accounting lives on the server (`Cell`), reached
@@ -927,7 +928,7 @@ impl ServerWebSocket {
         let Some(ws) = self.websocket() else {
             return callback.call(global_this, this_value, &[this_value]);
         };
-        call_corked(ws, global_this, callback, this_value, &[this_value])
+        call_corked(&ws, global_this, callback, this_value, &[this_value])
     }
 
     pub(crate) fn send(
@@ -1085,30 +1086,21 @@ impl ServerWebSocket {
     }
 
     pub(crate) fn subscribe(&self, cx: &mut JsScope<'_>, topic: JsLocal<'_>) -> JsResult<bool> {
-        self.topic_dispatch(
-            cx.global(),
-            topic.to_js(),
-            "subscribe",
-            AnyWebSocket::subscribe,
-        )
+        self.topic_dispatch(cx.global(), topic.to_js(), "subscribe", |ws, topic| {
+            ws.subscribe(topic)
+        })
     }
 
     pub(crate) fn unsubscribe(&self, cx: &mut JsScope<'_>, topic: JsLocal<'_>) -> JsResult<bool> {
-        self.topic_dispatch(
-            cx.global(),
-            topic.to_js(),
-            "unsubscribe",
-            AnyWebSocket::unsubscribe,
-        )
+        self.topic_dispatch(cx.global(), topic.to_js(), "unsubscribe", |ws, topic| {
+            ws.unsubscribe(topic)
+        })
     }
 
     pub(crate) fn is_subscribed(&self, cx: &mut JsScope<'_>, topic: JsLocal<'_>) -> JsResult<bool> {
-        self.topic_dispatch(
-            cx.global(),
-            topic.to_js(),
-            "isSubscribed",
-            AnyWebSocket::is_subscribed,
-        )
+        self.topic_dispatch(cx.global(), topic.to_js(), "isSubscribed", |ws, topic| {
+            ws.is_subscribed(topic)
+        })
     }
 
     pub(crate) fn get_subscriptions(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -1137,7 +1129,7 @@ impl ServerWebSocket {
     }
 
     pub(crate) fn get_is_paused(&self) -> bool {
-        self.websocket().is_some_and(AnyWebSocket::is_paused)
+        self.websocket().is_some_and(|ws| ws.is_paused())
     }
 
     pub(crate) fn get_remote_address(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -1222,7 +1214,7 @@ impl WsPackageSocket {
         let websocket = js::data_get_cached(this_value).unwrap_or(JSValue::UNDEFINED);
         let result = match socket.websocket() {
             None => callback.call(global_object, websocket, &args),
-            Some(ws) => call_corked(ws, global_object, callback, websocket, &args),
+            Some(ws) => call_corked(&ws, global_object, callback, websocket, &args),
         };
         if let Err(e) = result {
             let err = global_object.take_error(e);

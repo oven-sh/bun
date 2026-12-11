@@ -3,6 +3,9 @@
 
 #include "HttpRouter.h"
 
+#include <chrono>
+#include <vector>
+
 namespace uWS {
 
 struct Http3Response;
@@ -18,6 +21,14 @@ struct Http3ContextData {
     /* H3App::onReleased */
     void (*onReleased)(void *user) = nullptr;
     void *onReleasedUser = nullptr;
+
+    /* The open streams that acceptTunnel() made tunnels. */
+    std::vector<Http3Response *> tunnels;
+    /* How many of them have tunnelDeadlineArmed, and when a pass looks at the deadlines next. */
+    unsigned tunnelDeadlines = 0;
+    std::chrono::steady_clock::time_point nextTunnelTick;
+    /* Streams with readRequested. */
+    std::vector<Http3Response *> readRequests;
 };
 
 }

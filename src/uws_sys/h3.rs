@@ -14,7 +14,8 @@ use crate::response::{
 use crate::router::sealed::{Clear, Sealed};
 use crate::router::{RouteKind, Router, Routes};
 use crate::socket_context::BunSocketContextOptions;
-use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
+use crate::stream_web_socket::{Handlers, Stream, StreamWebSocket};
+use crate::{AnyResponse, AnyWebSocket, SocketAddress, UsIoVec, thunk};
 use bun_core::CStrRef;
 use bun_http_types::Method::Method;
 
@@ -159,6 +160,14 @@ impl Response {
     pub(crate) fn is_closed(&self) -> bool {
         false
     }
+    /// The request is an Extended CONNECT for a WebSocket (RFC 9220 §3). Only an upgrade answers one with a 2xx status.
+    pub fn is_websocket_connect(&self) -> bool {
+        c::uws_h3_res_is_websocket_connect(self)
+    }
+    /// Unanswered, and neither side has ended the stream.
+    pub fn can_upgrade(&self) -> bool {
+        c::uws_h3_res_can_accept_tunnel(self)
+    }
     pub(crate) fn is_corked(&self) -> bool {
         false
     }
@@ -234,6 +243,78 @@ impl Response {
             move || handler(ud),
             |ctx, callback| c::uws_h3_res_cork(self, ctx, callback),
         )
+    }
+}
+
+impl Stream for Response {
+    fn web_socket(ws: StreamWebSocket<Self>) -> AnyWebSocket<'static> {
+        AnyWebSocket::H3(ws)
+    }
+
+    fn can_upgrade(&self) -> bool {
+        Response::can_upgrade(self)
+    }
+
+    fn write_status(&self, status: &[u8]) {
+        Response::write_status(self, status)
+    }
+
+    fn write_header(&self, key: &[u8], value: &[u8]) {
+        Response::write_header(self, key, value)
+    }
+
+    fn accept(&self) {
+        c::uws_h3_res_accept_tunnel(self)
+    }
+
+    fn set_handlers(&self, handlers: &Handlers<Self>, user: *mut c_void) {
+        c::uws_h3_res_on_tunnel_data(self, Some(handlers.data), user);
+        c::uws_h3_res_on_writable(self, Some(handlers.writable), user);
+        c::uws_h3_res_on_timeout(self, Some(handlers.deadline), user);
+        c::uws_h3_res_on_aborted(self, Some(handlers.gone), user);
+    }
+
+    fn request_read(&self) {
+        c::uws_h3_res_request_read(self)
+    }
+
+    fn write_pair(&self, head: &[u8], payload: &[u8]) -> bool {
+        c::uws_h3_res_write_tunnel_frame(self, &UsIoVec::new(head), &UsIoVec::new(payload))
+    }
+
+    fn buffered_amount(&self) -> usize {
+        self.get_buffered_amount() as usize
+    }
+
+    fn remote_address<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+        let (mut ip, mut port) = ([0; 16], 0);
+        let len = c::uws_h3_res_get_remote_address_info(self, &mut ip, &mut port) as usize;
+        if len == 0 {
+            return None;
+        }
+        let address = buf.get_mut(..len)?;
+        address.copy_from_slice(&ip[..len]);
+        Some(address)
+    }
+
+    fn set_deadline(&self, seconds: u16) {
+        c::uws_h3_res_set_tunnel_deadline(self, seconds)
+    }
+
+    fn pause(&self) {
+        Response::pause(self)
+    }
+
+    fn resume(&self) {
+        Response::resume(self)
+    }
+
+    fn finish(&self) {
+        self.end_stream(false)
+    }
+
+    fn cancel(&self) {
+        c::uws_h3_res_cancel_tunnel(self)
     }
 }
 
@@ -434,6 +515,23 @@ mod c {
         pub(super) safe fn uws_h3_res_end(res: &Response, data: &UsIoVec, close: bool);
         pub(super) safe fn uws_h3_res_end_stream(res: &Response, close: bool);
         pub(super) safe fn uws_h3_res_force_close(res: &Response);
+        pub(super) safe fn uws_h3_res_is_websocket_connect(res: &Response) -> bool;
+        pub(super) safe fn uws_h3_res_can_accept_tunnel(res: &Response) -> bool;
+        pub(super) safe fn uws_h3_res_accept_tunnel(res: &Response);
+        pub(super) safe fn uws_h3_res_set_tunnel_deadline(res: &Response, seconds: u16);
+        pub(super) safe fn uws_h3_res_cancel_tunnel(res: &Response);
+        pub(super) safe fn uws_h3_res_request_read(res: &Response);
+        pub(super) safe fn uws_h3_res_write_tunnel_frame(
+            res: &Response,
+            head: &UsIoVec,
+            payload: &UsIoVec,
+        ) -> bool;
+        // The handler may change the bytes that it gets.
+        pub(super) safe fn uws_h3_res_on_tunnel_data(
+            res: &Response,
+            cb: Option<extern "C" fn(&Response, *mut u8, usize, bool, *mut c_void)>,
+            ud: *mut c_void,
+        );
         pub(super) safe fn uws_h3_res_try_end(
             res: &Response,
             data: &UsIoVec,

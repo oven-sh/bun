@@ -375,19 +375,16 @@ impl Checker<'_, '_> {
     }
 
     /// `checkDeleteExpression`
-    pub(super) fn check_delete_expression(&mut self, file: FileId, e: ExprId, operand: ExprId) {
+    pub(super) fn check_delete_expression(&mut self, file: FileId, operand: ExprId) {
         let hir = self.hir(file);
-        let start = match hir[operand].kind {
-            // `createMissingNode`: a missing operand starts at the end of the previous token.
-            ExprKind::Missing if !is_parenthesized(self.hir(file), operand) => {
-                hir[e].pos + b"delete".len() as u32
-            }
-            _ => self.error_start_inside_parentheses(file, operand),
-        };
-        // A missing node is empty.
-        let end = match hir[operand].kind {
-            ExprKind::Missing if !is_parenthesized(self.hir(file), operand) => start,
-            _ => self.error_end_inside_parentheses(file, operand),
+        let (start, end) = match hir[operand].kind {
+            // `createMissingIdentifier`: a missing operand is empty, at the end of the token before it. That isn't the
+            // keyword in `delete @dec`.
+            ExprKind::Missing => (hir[operand].end, hir[operand].end),
+            _ => (
+                self.error_start_inside_parentheses(file, operand),
+                self.error_end_inside_parentheses(file, operand),
+            ),
         };
         let (obj, name) = match hir.checked_kind(operand) {
             ExprKind::Dot { obj, name, .. } => (obj, Some(name)),

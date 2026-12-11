@@ -6608,7 +6608,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             UnOp::Delete => {
                 self.type_of_expr(file, operand);
-                self.check_delete_expression(file, e, operand);
+                self.check_delete_expression(file, operand);
                 TypeId::BOOLEAN
             }
             UnOp::Not => {

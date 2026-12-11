@@ -27,9 +27,7 @@ impl Checker<'_, '_> {
 
     /// From `checkAssertion`: 1355.
     pub(super) fn check_const_assertion(&mut self, file: FileId, operand: ExprId) {
-        if !matches!(self.hir(file)[operand].kind, ExprKind::Missing)
-            && !self.is_valid_const_assertion_argument(file, operand)
-        {
+        if !self.is_valid_const_assertion_argument(file, operand) {
             self.error(file, self.hir(file).child(operand), 1355, &[]);
         }
     }

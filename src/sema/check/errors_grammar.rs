@@ -412,10 +412,10 @@ impl Checker<'_, '_> {
                 ExprKind::Ident(_) if !is_parenthesized(hir, operand) => {
                     (file, hir[operand].pos, 0)
                 }
-                // A missing operand is a missing identifier, which starts at the end of the keyword
-                // (`createMissingNode`).
-                ExprKind::Missing => {
-                    let start = hir[id].pos + b"delete".len() as u32;
+                // `createMissingIdentifier`: a missing operand is an identifier without text, at the end of the
+                // token before it. That isn't the keyword in `delete @dec`.
+                ExprKind::Missing if !is_parenthesized(hir, operand) => {
+                    let start = hir[operand].end;
                     (file, start, start)
                 }
                 _ => continue,

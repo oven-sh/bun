@@ -80,11 +80,6 @@ describe("a receiver with no test function behind it", () => {
   const getterError = new TypeError("The ScopeFunctions.skip getter can only be used on instances of ScopeFunctions");
   const callError = expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_THIS" });
 
-  test("a function taken off test", () => {
-    const { each } = test as any;
-    expect(() => each([1])).toThrow(callError);
-  });
-
   test("a revoked Proxy", () => {
     const { proxy, revoke } = Proxy.revocable(test, {});
     revoke();

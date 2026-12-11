@@ -217,9 +217,9 @@ pub(super) fn closing_bracket_after(text: &[u8], from: usize) -> u32 {
     text.len() as u32
 }
 
-/// From `parseTag`. True if the parser for the tag `name` consumes a `{` that follows the name, as
-/// `tryParseTypeExpression`, `parseJSDocTypeExpression`,
-/// `parseExpressionWithTypeArgumentsForAugments` and `tryParseImportClause` do.
+/// From `parseTag`. True if the parser for the tag `name` consumes any `{` that follows the name, as
+/// `parseJSDocTypeExpression`, `parseExpressionWithTypeArgumentsForAugments` and
+/// `tryParseImportClause` do.
 fn jsdoc_tag_takes_brace(name: &[u8]) -> bool {
     matches!(
         name,
@@ -227,13 +227,9 @@ fn jsdoc_tag_takes_brace(name: &[u8]) -> bool {
             | b"augments"
             | b"extends"
             | b"this"
-            | b"return"
-            | b"returns"
             | b"template"
             | b"type"
             | b"satisfies"
-            | b"exception"
-            | b"throws"
             | b"import"
     )
 }
@@ -1193,8 +1189,15 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        if self.scanner.token == JSDocToken::OpenBrace && jsdoc_tag_takes_brace(tag_name) {
-            self.parse_jsdoc_type_expression(false);
+        match tag_name {
+            // `parseReturnTag`, `parseThrowsTag`
+            b"return" | b"returns" | b"exception" | b"throws" => {
+                self.try_parse_type_expression();
+            }
+            _ if self.scanner.token == JSDocToken::OpenBrace && jsdoc_tag_takes_brace(tag_name) => {
+                self.parse_jsdoc_type_expression(false);
+            }
+            _ => {}
         }
         self.parse_unknown_tag(start, margin, indent_text)
     }
@@ -1366,11 +1369,19 @@ impl<'a, 's> Reader<'a, 's> {
         }
     }
 
-    /// `tryParseTypeExpression`
+    /// `tryParseTypeExpression`. A `{` that starts an inline link is the tag's comment, not a type.
     fn try_parse_type_expression(&mut self) -> Option<TypeExpr> {
         self.skip_whitespace_or_asterisk();
-        (self.scanner.token == JSDocToken::OpenBrace)
+        (self.scanner.token == JSDocToken::OpenBrace && !self.is_at_jsdoc_link())
             .then(|| self.parse_jsdoc_type_expression(false))
+    }
+
+    /// `lookAhead` of `parseJSDocLinkPrefix`
+    fn is_at_jsdoc_link(&mut self) -> bool {
+        let state = self.scanner;
+        let is_link = self.parse_jsdoc_link_prefix();
+        self.scanner = state;
+        is_link
     }
 
     /// `parseBracketNameInPropertyAndParamTag`
@@ -1450,12 +1461,7 @@ impl<'a, 's> Reader<'a, 's> {
         if parent.is_none_or(|parent| is_property_of(&name, parent)) {
             let indent_text = self.skip_whitespace_or_asterisk();
             if is_name_first {
-                let state = self.scanner;
-                let is_at_link = self.parse_jsdoc_link_prefix();
-                self.scanner = state;
-                if !is_at_link {
-                    type_expression = self.try_parse_type_expression();
-                }
+                type_expression = self.try_parse_type_expression();
             }
             self.parse_trailing_tag_comments(start, self.scanner.full_start, indent, indent_text);
             comment = self.comment_of_nested_tag();
@@ -1915,9 +1921,11 @@ impl<'a, 's> Reader<'a, 's> {
             b"type" if target == PROPERTY && has_syntax => {
                 Some(self.parse_type_tag(&[], start, &tag_name, None, 0))
             }
-            // Its type counts if it's in braces.
+            // Its type counts if it's in braces, which `parseTypeTag` reads as a type even where
+            // they start an inline link.
             b"type" if target == PROPERTY => {
-                let type_expression = self.try_parse_type_expression();
+                let type_expression = (self.scanner.token == JSDocToken::OpenBrace)
+                    .then(|| self.parse_jsdoc_type_expression(false));
                 Some(type_expression.map_or(TagKind::Other, TagKind::Type))
             }
             b"template" if has_syntax => Some(self.parse_template_tag(start, indent, indent_text)),

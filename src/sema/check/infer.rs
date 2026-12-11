@@ -2517,6 +2517,10 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeOfReverseMappedSymbol` for the property `name` of the reverse mapped type `ty`.
     pub(super) fn type_of_reverse_mapped_prop(&mut self, ty: TypeId, name: Atom) -> TypeId {
+        // `links.resolvedType`
+        if let Some(resolved) = (self.p.reverse_mapped_prop_types).get(&self.task, &(ty, name)) {
+            return resolved;
+        }
         let TypeData::ReverseMapped { source, mapped, of } = *self.data(ty) else {
             return TypeId::UNRESOLVED;
         };
@@ -2543,8 +2547,23 @@ impl<'p, 's> Checker<'p, 's> {
                 (mapped, of) = (replaced, obj);
             }
         }
-        self.infer_reverse_mapped_type(property_type, mapped, of)
-            .unwrap_or(TypeId::UNKNOWN)
+        let scope = self.begin_scope();
+        let before = self.interruptions();
+        let resolved = self
+            .infer_reverse_mapped_type(property_type, mapped, of)
+            .unwrap_or(TypeId::UNKNOWN);
+        // `links.resolvedType = ..` at every return, so the outermost call for a property assigns last. What that call
+        // infers later doesn't change a property that was read while it was in progress.
+        let is_cut_short = before != self.interruptions();
+        let stored = match self.end_scope_by_counters(scope) {
+            Ok(stored) if !self.reverse_mapped_source_stack.is_empty() => Some(stored.held_back()),
+            Ok(stored) => Some(stored),
+            Err(_) => (!is_cut_short).then(Stored::new),
+        };
+        if let Some(stored) = stored {
+            (self.p.reverse_mapped_prop_types).rewrite(&self.task, (ty, name), resolved, stored);
+        }
+        resolved
     }
 
     /// `getLimitedConstraint`. Returns the `K` in `{ [P in keyof T & K]: X }`.

@@ -213,7 +213,8 @@ macro_rules! buffered_fields {
             sig_type_params resolved_return_types call_signatures construct_signatures candidate_orders members
             resolved_type_arguments instantiations key_properties composed outer_type_params declared_type_params
             identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
-            awaited_types mapped_prop_types reverse_mapped_cache optional_properties intersected_props
+            awaited_types mapped_prop_types reverse_mapped_cache reverse_mapped_prop_types optional_properties
+            intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
             equivalent_base_types type_param_constraints enum_values type_param_defaults
             circular_type_param_defaults conditionals
@@ -651,6 +652,10 @@ pub struct Program<'s> {
         buffered!(reverse_mapped_cache),
         &'s Session,
     >,
+    /// `getTypeOfReverseMappedSymbol`: `resolvedType` of a property of a reverse mapped type, keyed by that type and the
+    /// property name. It keeps what `reverse_mapped_cache` had when the property was first read.
+    reverse_mapped_prop_types:
+        ByKey<(TypeId, Atom), TypeId, buffered!(reverse_mapped_prop_types), &'s Session>,
     /// See `cached_optional_property`.
     optional_properties: ById<TypeId, TypeId, buffered!(optional_properties), &'s Session>,
     intersected_props: ByKey<(TypeId, Atom), TypeId, buffered!(intersected_props), &'s Session>,
@@ -931,6 +936,7 @@ impl<'s> Program<'s> {
             awaited_types: ById::new_in(session),
             mapped_prop_types: ByKey::new_in(session),
             reverse_mapped_cache: ByKey::new_in(session),
+            reverse_mapped_prop_types: ByKey::new_in(session),
             optional_properties: ById::new_in(session),
             intersected_props: ByKey::new_in(session),
             union_properties: ByKey::new_in(session),

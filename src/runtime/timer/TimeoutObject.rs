@@ -187,6 +187,15 @@ impl TimeoutObject {
     }
 
     fn cancel_from_any_thread(&self, this: JSValue) {
+        if js_threads::enabled() {
+            return self.cancel_with_threads(this);
+        }
+        self.cancel();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cancel_with_threads(&self, this: JSValue) {
         if !self.ask_owner(this, Request::Cancel) {
             self.cancel();
         }

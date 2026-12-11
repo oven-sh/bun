@@ -515,7 +515,8 @@ pub struct Program<'s> {
     base_constructor_types: ByNode<Sym, TypeId, buffered!(base_constructor_types), &'s Session>,
     /// `symbolReferenceLinks`: see `errors_unused::reference_kinds`. What a name resolves to doesn't depend on the
     /// task that resolves it, so tasks write here directly. A task marks a node's symbol before it stores the node's
-    /// type. So the task that checks the file either finds that type and the mark, or makes the mark itself.
+    /// type. So the task that checks the file either finds that type and the mark, or makes the mark itself. It has no
+    /// room for the symbols of a leaf that's parsed when it's checked: see `Checker::late_reference_kinds`.
     reference_kinds: ByNode<Sym, FourFlags, Frozen, &'s Session>,
     /// `GetGlobalDiagnostics`: errors that don't belong to a file, like
     /// `Cannot find global type 'Array'.` Each entry is the code and the message arguments.
@@ -1385,6 +1386,7 @@ impl<'s> Program<'s> {
             types_of_properties_under_keys: Default::default(),
             keys_that_name_no_private_member: Default::default(),
             tracked_names: Default::default(),
+            late_reference_kinds: Default::default(),
             unused_private_members: Vec::new(),
             unused_imports: Vec::new(),
             imports_referenced_in_later_files: Default::default(),
@@ -2689,6 +2691,9 @@ pub struct Checker<'p, 's> {
     /// starts from: the scope, the name and the meaning. `check_unused` of that file resolves it
     /// again.
     tracked_names: FxHashMap<FileId, Vec<(crate::bind::ScopeId, Atom, SymFlags)>>,
+    /// `Program::reference_kinds` of the symbols that it has no room for, by file: those of a leaf that's parsed when
+    /// it's checked (`Files::parse_leaf`). Only the task that checks such a file resolves the names in it.
+    late_reference_kinds: std::cell::RefCell<FxHashMap<FileId, Vec<u8>>>,
     /// `iterationTypesCache`, keyed by the type and `IterationUse::cache_flags`. The flag is true
     /// if tsgo has the entry too (`iterable_types`).
     iteration_types_cache: FxHashMap<(TypeId, u8), (symbols::Iter3, bool)>,

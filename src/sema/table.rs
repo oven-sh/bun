@@ -765,12 +765,14 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, Frozen, A> {
 }
 
 impl<K: NodeKey, A: Alloc> ByNode<K, FourFlags, Frozen, A> {
+    /// `None` if the table has no room for `key`: the file had no such node when the bases were made.
     #[inline]
-    pub fn flags(&self, key: K) -> u8 {
-        self.get(&key).map_or(0, |flags| flags.0)
+    pub fn flags(&self, key: K) -> Option<u8> {
+        let at = self.bases.at(key.file(), key.index())?;
+        Some((self.bits_at(at, Cell::load) & Self::MASK) as u8)
     }
 
-    /// The flags of every key of `file`, in order.
+    /// The flags of every key of `file` that the table has room for, in order.
     pub fn flags_in(&self, file: FileId) -> Vec<u8> {
         let keys = self.bases.range_of(file);
         let mut flags = vec![0; keys.len()];
@@ -788,12 +790,15 @@ impl<K: NodeKey, A: Alloc> ByNode<K, FourFlags, Frozen, A> {
         flags
     }
 
-    /// Any thread may call it at any time. As with `get`, the caller orders it before another thread's read.
+    /// Any thread may call it at any time. As with `get`, the caller orders it before another thread's read. Returns
+    /// false if the table has no room for `key`.
     #[inline]
-    pub fn add(&self, key: K, flags: u8) {
-        if let Some((cell, shift)) = self.field(key) {
-            cell.fetch_or(u32::from(flags) << shift, Ordering::Relaxed);
-        }
+    pub fn add(&self, key: K, flags: u8) -> bool {
+        let Some((cell, shift)) = self.field(key) else {
+            return false;
+        };
+        cell.fetch_or(u32::from(flags) << shift, Ordering::Relaxed);
+        true
     }
 }
 

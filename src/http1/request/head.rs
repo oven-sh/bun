@@ -275,6 +275,8 @@ impl<'a> RequestLine<'a> {
             (b"CONNECT", _) => true,
             (_, [b'/', ..]) => false,
             (b"PRI", [b'*', ..]) => return Err(after_pri(bytes)),
+            // RFC 9112 §3.2.4
+            (b"OPTIONS", [b'*', b' ', ..]) => false,
             _ if rest.len() >= b"https://".len() && skip_scheme(rest).is_some() => false,
             _ if rest.len() < b"https://".len() && split_run(rest, &ABOVE_SPACE).1.is_empty() => {
                 return Err(Stop::Short);

@@ -1059,6 +1059,19 @@ it("answers an absolute-form request target the same when a read ends right behi
   expect(received.match(/HTTP\/1\.1 \d+/g)).toEqual(["HTTP/1.1 200", "HTTP/1.1 200"]);
 });
 
+it("answers OPTIONS * like HTTP/2 and HTTP/3", async () => {
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: req => new Response(`${req.method} ${req.url}`),
+  });
+  const socket = net.connect(server.port!, "127.0.0.1").setEncoding("latin1");
+  socket.write("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\nGET * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+  const received = (await Array.fromAsync(socket)).join("");
+  expect(received.match(/HTTP\/1\.1 \d+/g)).toEqual(["HTTP/1.1 200", "HTTP/1.1 400"]);
+  expect(received).toContain("\r\n\r\nOPTIONS *HTTP/1.1 400");
+});
+
 it("routes absolute-form request targets by path and derives request.url from the Host header", async () => {
   const seen: { matched: string; url: string }[] = [];
   await using server = Bun.serve({

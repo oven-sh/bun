@@ -4929,6 +4929,16 @@ it("req.upgrade is true inside shouldUpgradeCallback like Node.js", async () => 
         return req.url === "/accept";
       },
     },
+  it("OPTIONS * is a request", async () => {
+    await using server = createServer((req, res) => res.end(`${req.method} ${req.url}`));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    socket.write("OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const received = (await Array.fromAsync(socket)).join("");
+    expect(received).toStartWith("HTTP/1.1 200 OK\r\n");
+    expect(received).toEndWith("\r\n\r\nOPTIONS *");
+  });
+
     (req, res) => {
       seen.push(["request", req.url, (req as any).upgrade]);
       res.writeHead(200, { Connection: "close" });

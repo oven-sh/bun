@@ -55,6 +55,11 @@ const fileComments = [
   "// @bun",
   "// Copyright 2026 Someone. MIT license.",
   "// SPDX-License-Identifier: MIT",
+  "// Licensed under the MIT license.",
+  "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n */",
+  "/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. */",
+  "// (c) Someone",
+  "// © Someone",
   "/* @license MIT */",
   "/*! x 1.0 */",
   "/** @jest-environment jsdom */",
@@ -91,6 +96,16 @@ const cases: [name: string, input: string, output: string][] = [
     "keeps every comment above a comment about the file",
     `// Copyright 2026 Someone.\n// See the file LICENSE.\n// @ts-check\n${unsorted}`,
     `// Copyright 2026 Someone.\n// See the file LICENSE.\n// @ts-check\n${sorted}`,
+  ],
+  [
+    "keeps a license on several lines above the imports",
+    `// Copyright (c) Someone.\n// Some rights reserved.\n//\n// See the file LICENSE.\n${unsorted}`,
+    `// Copyright (c) Someone.\n// Some rights reserved.\n//\n// See the file LICENSE.\n${sorted}`,
+  ],
+  [
+    "moves a directive below a license with the first import",
+    `// Copyright (c) Someone.\n// Some rights reserved.\n// @ts-ignore\n${unsorted}`,
+    `// Copyright (c) Someone.\n// Some rights reserved.\nimport a from "a";\n// @ts-ignore\nimport z from "z";\n`,
   ],
   ["changes nothing if the first import stays first", `// @ts-nocheck\n${sorted}`, `// @ts-nocheck\n${sorted}`],
   [

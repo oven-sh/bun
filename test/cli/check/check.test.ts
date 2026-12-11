@@ -12949,6 +12949,41 @@ export function i<T extends string>(x: (\`a\${T}\` & { tag: 1 }) | { k: 1 }) {
       expect(exitCode).toBe(1);
     });
 
+    // A member without a constraint has the constraint `unknown`: no class is derived from it, and every type is a
+    // subtype of it. So only a type guard intersects such a member with its candidate.
+    test("narrows a union with a generic member without a constraint by `instanceof`, `#p in` and a type guard", async () => {
+      using dir = project({
+        "a.ts": `interface I { a: string }
+class C implements I {
+  a = "";
+  #p = 1;
+  static has<T>(x: T | I) { if (#p in x) { const n: never = x; } }
+}
+class H { static [Symbol.hasInstance](v: unknown): v is I { return true; } }
+declare function isC(v: unknown): v is C;
+export function f1<T>(x: T | string) { if (x instanceof C) { const n: never = x; } }
+export function f2<T, K extends keyof T>(x: T[K] | I) { if (x instanceof C) { const n: never = x; } }
+export function f3<T>(x: T | string) { if (x instanceof H) { const n: never = x; } }
+export function f4<T>(x: T | string) { if (isC(x)) { const n: never = x; } }
+export function f5<T>(x: T) { if (x instanceof C) { const n: never = x; } }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(5,39): error TS2322: Type 'T | I' is not assignable to type 'object'.
+          Type 'T' is not assignable to type 'object'.
+        a.ts(5,50): error TS2322: Type 'C' is not assignable to type 'never'.
+        a.ts(9,68): error TS2322: Type '(string | T) & C' is not assignable to type 'never'.
+          Type 'string & C' is not assignable to type 'never'.
+        a.ts(10,85): error TS2322: Type 'C' is not assignable to type 'never'.
+        a.ts(11,68): error TS2322: Type '(string | T) & I' is not assignable to type 'never'.
+          Type 'string & I' is not assignable to type 'never'.
+        a.ts(12,60): error TS2322: Type 'T & C' is not assignable to type 'never'.
+        a.ts(13,59): error TS2322: Type 'T & C' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("narrows `x` with the type guard `x.m(x)` after `x.m` itself was narrowed", async () => {
       using dir = project({
         "a.ts": `type G = (v: unknown) => v is { a: 1 };

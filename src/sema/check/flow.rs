@@ -5535,12 +5535,15 @@ impl<'p, 's> Checker<'p, 's> {
                 return directly_related;
             }
             // Otherwise, the generic members that may turn out to be a candidate once instantiated.
+            // A member without a constraint has the constraint `unknown`, which every type is a
+            // subtype of and no type is derived from.
             c.map_type(ty, |c, t| {
                 if c.maybe_type_of_kind(t, tf::INSTANTIABLE) {
-                    let related = match c.base_constraint_of(t) {
-                        None => true,
-                        Some(constraint) if check_derived => c.is_type_derived_from(n, constraint),
-                        Some(constraint) => c.is_subtype(n, constraint),
+                    let constraint = c.base_constraint_of(t).unwrap_or(TypeId::UNKNOWN);
+                    let related = if check_derived {
+                        c.is_type_derived_from(n, constraint)
+                    } else {
+                        c.is_subtype(n, constraint)
                     };
                     if related {
                         return c.intersection(&[t, n]);

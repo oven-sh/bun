@@ -2050,10 +2050,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         match site.answer {
             SiteAnswer::Module(module) => match site.specifier {
-                ImportSpecifier::Constant(written) if self.is_refused_json(module) => self
-                    .emit_require_of_refused_json(module, written, &mut |this| {
-                        this.emit_require_of_one_module(site, module, false)
-                    }),
+                ImportSpecifier::Constant(written) if self.is_refused_json(module) => {
+                    self.emit_require_of_refused_json(site, module, written)
+                }
                 _ => self.emit_require_of_one_module(site, module, self.is_call_in_tail_position),
             },
             SiteAnswer::Computed(candidates) => {
@@ -2111,14 +2110,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     /// require() puts the path in front of the message. The module keeps its error, which import() gets as it is.
     fn emit_require_of_refused_json(
         &mut self,
+        site: &AnsweredSite<'_>,
         module: ModuleRef,
         written: Atom,
-        emit_require: &mut dyn FnMut(&mut Self) -> ValueId,
     ) -> ValueId {
         let answer = self.builder.create_variable(None);
         let done = self.create_block();
         let handler = self.begin_handler(BlockRole::CatchHandler, None);
-        let required = emit_require(self);
+        let required = self.emit_require_of_one_module(site, module, false);
         self.builder.write_variable(answer, required);
         self.end_handler(handler);
         self.jump(done);
@@ -2692,11 +2691,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     });
                 }
                 let spelling = self.file.intern_atom(written);
-                if self.is_refused_json(module) {
-                    return self.emit_require_of_refused_json(module, written, &mut |this| {
-                        this.emit_require_of_candidate(module, spelling)
-                    });
-                }
                 self.emit_require_of_candidate(module, spelling)
             }
             ComputedLoad::Import { options } => {

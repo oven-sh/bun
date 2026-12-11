@@ -1679,8 +1679,9 @@ impl<'p, 's> Checker<'p, 's> {
                         let mut mapper_for = |c: &mut Self, t| c.fixing_mapper(returned, t);
                         c.instantiate_instantiable_types(contextual_type, &mut mapper_for)
                     });
+                    // `never` from `returnMapper` isn't used either. An intersection that only reduces to `never` is.
                     match ty {
-                        Some(ty) if has_content(c, ty) => c.without_boolean(ty),
+                        Some(ty) if has_content(c, ty) && !ty.is_never() => c.without_boolean(ty),
                         _ => contextual_type,
                     }
                 })

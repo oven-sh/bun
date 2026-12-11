@@ -2215,6 +2215,8 @@ impl<'p, 's> Checker<'p, 's> {
                         PRIORITY_RETURN,
                     );
                 }
+                // `returnMapper`, which instantiates the contextual types of the arguments. At this priority its
+                // candidates are alternatives: several make a union, and the constraint removes those it rejects.
                 let mut return_context = Inference::for_params(&context.params, Some(signature));
                 return_context.any_default = context.any_default;
                 return_context.no_constraint_checks = context.no_constraint_checks;
@@ -2228,7 +2230,7 @@ impl<'p, 's> Checker<'p, 's> {
                     &mut return_context,
                     return_source_type,
                     inference_target_type,
-                    0,
+                    PRIORITY_RETURN,
                 );
                 context.return_context = Self::clone_inferred_part_of_context(&return_context);
             }

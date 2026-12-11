@@ -264,6 +264,16 @@ fn is_attached_to_next_code(comment: &Token) -> bool {
     comment.text().starts_with(b"/**") || is_next_line_directive(comment)
 }
 
+/// True if only whitespace comes before the first line break in `rest`.
+fn is_at_end_of_line(rest: &[u8]) -> bool {
+    let after = strings::trim_js_whitespace_start(rest);
+    let space = rest.strip_suffix(after).unwrap_or_default();
+    after.is_empty()
+        || ["\n", "\r", "\u{2028}", "\u{2029}"]
+            .iter()
+            .any(|it| strings::contains(space, it.as_bytes()))
+}
+
 /// Finds comments in a text that isn't parsed, each in its own place.
 struct CommentFinder<'t> {
     text: &'t [u8],
@@ -286,8 +296,7 @@ impl CommentFinder<'_> {
                 let span = Span::new(at as u32, (at + part.len()) as u32);
                 let rest = self.text.get(at + part.len()..).unwrap_or_default();
                 // `// a` isn't the comment `// ab`.
-                let line = strings::split_once_char(rest, b'\n').map_or(rest, |it| it.0);
-                let is_whole = comment.kind() != TokenKind::Line || line.trim_ascii().is_empty();
+                let is_whole = comment.kind() != TokenKind::Line || is_at_end_of_line(rest);
                 let is_free = at >= self.end
                     || !self
                         .found
@@ -344,7 +353,8 @@ impl<'a> Fixer<'a> {
 
     /// [`Fixer::keeps_comments`], ignoring a comment at `offset`.
     pub(crate) fn keeps_comments_except_at(self, fix: &Fix, offset: Option<u32>) -> bool {
-        if fix.span.is_empty() {
+        // A language's rules know its comments.
+        if fix.span.is_empty() || self.file.parsed().is_some() {
             return true;
         }
         let is_at_offset =
@@ -352,7 +362,13 @@ impl<'a> Fixer<'a> {
         // `/** @type {A} */ (a) && /** @type {A} */ (a).b` -> `/** @type {A} */ (a)?.b`
         let is_repeated_cast = |it: &Token| {
             let mut before = self.file.comments_before(fix.span);
-            it.text().starts_with(b"/** @") && before.any(|before| before.text() == it.text())
+            it.text().starts_with(b"/** @type")
+                && self
+                    .file
+                    .text()
+                    .get(it.end() as usize..)
+                    .is_some_and(|rest| strings::trim_js_whitespace_start(rest).starts_with(b"("))
+                && before.any(|before| before.text() == it.text())
         };
         let mut finder = CommentFinder {
             text: &fix.text,

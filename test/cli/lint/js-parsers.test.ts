@@ -2444,6 +2444,17 @@ describe.concurrent("bun lint with built-in Markdown", () => {
     expect(pretty).toContain("5 | | 1 | é |");
   });
 
+  // In a script, `<!--` starts a JavaScript comment, and so does the URL's `//`.
+  test("--fix fixes a Markdown file that has a `<!--` and a sourceType", async () => {
+    const files = {
+      ...markdownPackage(),
+      "eslint.config.mjs": markdownConfig(`{ languageOptions: { sourceType: "commonjs" } },`, `["no-bare-urls"]`),
+      "a.gfm.md": "<!-- a -->\n\nhttps://example.com\n",
+    };
+    const result = await lint(files, ["--fix", "a.gfm.md"], ["a.gfm.md"]);
+    expect(result.files["a.gfm.md"]).toBe("<!-- a -->\n\n<https://example.com>\n");
+  });
+
   test("--doctor counts the files and the rules as native", async () => {
     const files = { ...few, "package.json": "{}", "a.md": "# a\n", "b.js": "" };
     const result = await lint(files, ["--doctor", "-f", "json"]);

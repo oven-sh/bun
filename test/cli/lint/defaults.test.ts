@@ -2490,6 +2490,21 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       kept: "export function f(a) {\n  if (a) {\n    return 1;\n  } else // two\n  {\n    // two or three\n    return 2;\n  }\n}\n",
       dangerous: "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two or three\n    return 2;\n  \n}\n",
     },
+    {
+      rule: "no-else-return",
+      kept: "export function f(a) {\n  if (a) {\n    return 1;\n  } else /* two */ {\n    return 2;\n  }\n}\n",
+      dangerous: "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    return 2;\n  \n}\n",
+      // A no-break space after the comment.
+      fixed: [
+        "export function f(a) {\n  if (a) {\n    return 1;\n  } else {\n    // two\u00a0\n    return 2;\n  }\n}\n",
+        "export function f(a) {\n  if (a) {\n    return 1;\n  } \n    // two\u00a0\n    return 2;\n  \n}\n",
+      ],
+    },
+    {
+      rule: "@typescript-eslint/method-signature-style",
+      kept: "export interface A {\n  /** @internal */\n  b(): void;\n  /** @internal */\n  b(c: string): void;\n}\n",
+      extension: "ts",
+    },
   ];
 
   test.each(cases)("$rule", async ({ rule, kept, dangerous = kept, fixed, extension = "js" }) => {

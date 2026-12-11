@@ -1711,6 +1711,7 @@ impl Build<'_> {
                 && !self.stays_in_compiled_files,
             helpers_of_tests_name_files: self.options.load.runs_tests
                 && !self.stays_in_compiled_files,
+            may_use_threads: self.uses_js_threads(),
             run: match project {
                 ProjectId::Application => &contents.run,
                 ProjectId::Runtime => &run_of_library,

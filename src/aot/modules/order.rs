@@ -13,7 +13,7 @@ use super::spelled_files::{
 use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules};
 use super::{BindInput, ModuleRef};
 use crate::ir::for_each_mut;
-use crate::load::{EntryPointKind, SourceKind};
+use crate::load::{EntryPoint, EntryPointKind, SourceKind};
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
     Binding, Bound, CodeUnit, CommonJsVariable, FnOwner, Parent, has_mapped_arguments,
@@ -1140,11 +1140,25 @@ pub(super) fn compute_order(
     };
     let seeds = modules.compiled_files.iter().filter(needs_loader_itself);
     let needs_loader = find_reached(&importers, seeds.map(|file| file.0).collect());
-    let required_late = planned.iter().flat_map(|(_, file_sites)| {
+    // A module that awaits, and then its importers, go on on the thread that ends the await, while other modules run.
+    let runs_beside_others = |file: FileId| {
+        let is_main = |entry: &EntryPoint| entry.file == file && entry.kind == EntryPointKind::Main;
+        let runs_last =
+            || importers[file.idx()].is_empty() && input.sources.entry_points().iter().any(is_main);
+        input.may_use_threads && needs_loader[file.idx()] && !runs_last()
+    };
+    let required_late = planned.iter().flat_map(|(file, file_sites)| {
+        let all_are_late = runs_beside_others(*file);
         let sites = file_sites.sites.iter();
-        let late_sites = sites.filter(|site| site.position == SitePosition::Late);
+        let late_sites =
+            sites.filter(move |site| all_are_late || site.position == SitePosition::Late);
         late_sites.map(|site| site.target)
     });
+    let deferred = (modules.compiled_files.iter())
+        .filter(|_| input.may_use_threads)
+        .flat_map(|&file| &scans.of(file).requests)
+        .filter(|request| request.phase == ImportPhase::Defer);
+    let required_late = required_late.chain(deferred.map(|request| request.target));
     let other_loads = planned.iter().flat_map(|it| &it.1.other_loads);
     let other_loads = other_loads.map(|load| load.1);
     let required_candidates = planned.iter().flat_map(|it| &it.1.required_candidates);

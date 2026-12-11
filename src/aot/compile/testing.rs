@@ -522,6 +522,7 @@ fn with_loaded_bind_input<R>(
             runs_in_several_realms: false,
             files_are_named_out_of_sight: false,
             helpers_of_tests_name_files: false,
+            may_use_threads: build.uses_js_threads(),
             run: &contents.run,
             in_parallel: &in_parallel,
             beside: &beside,

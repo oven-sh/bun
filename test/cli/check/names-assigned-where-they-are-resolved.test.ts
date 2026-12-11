@@ -78,6 +78,12 @@ let b: number;
 export const t = "" << (b = 1);
 let c: string;
 export const u = 1 >> (c = "");
+let d: number, e: number, f: number;
+let n = 1;
+n <<= d = 1;
+let s1 = "";
+s1 <<= e = 1;
+export const v = n >>> (f = 1);
 `,
     },
     errors: [
@@ -85,6 +91,8 @@ export const u = 1 >> (c = "");
       "a.ts(4,18): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
       "a.ts(5,5): error TS6133: 'c' is declared but its value is never read.",
       "a.ts(6,23): error TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
+      "a.ts(7,16): error TS6133: 'e' is declared but its value is never read.",
+      "a.ts(11,1): error TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.",
     ],
   },
   {
@@ -92,8 +100,10 @@ export const u = 1 >> (c = "");
     files: {
       "a.ts": `declare const x: { f(): void; g(): void };
 export function test() {
-  let a, b, c, d;
+  let a, b, c, d, e, f;
   if (x.f) {
+    ({ e } = { e: 1 });
+    ({ f: f } = { f: 1 });
     a = () => x.f();
     b = 1;
   }
@@ -105,7 +115,8 @@ export function test() {
     },
     errors: [
       "a.ts(3,10): error TS6133: 'b' is declared but its value is never read.",
-      "a.ts(8,7): error TS2774: This condition will always return true since this function is always defined. Did you mean to call it instead?",
+      "a.ts(3,19): error TS6133: 'e' is declared but its value is never read.",
+      "a.ts(10,7): error TS2774: This condition will always return true since this function is always defined. Did you mean to call it instead?",
     ],
   },
 ];

@@ -638,10 +638,7 @@ impl Checker<'_, '_> {
     fn is_arithmetic_operand(&mut self, file: FileId, e: ExprId) -> bool {
         let ty = self.type_of_expr(file, e);
         let ty = self.non_null_type(ty);
-        self.is_number_like(ty) || {
-            let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
-            self.is_assignable(ty, numeric)
-        }
+        self.is_arithmetic_operand_type(ty)
     }
 
     /// `resolveEntityName(e, SymbolFlagsValue)` for `e` of the form `a.b`.

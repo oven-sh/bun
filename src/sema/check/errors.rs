@@ -4033,6 +4033,15 @@ impl Checker<'_, '_> {
         false
     }
 
+    /// True if `checkArithmeticOperandType` accepts an operand of type `ty`.
+    pub(super) fn is_arithmetic_operand_type(&mut self, ty: TypeId) -> bool {
+        // Most operands are numbers.
+        self.is_number_like(ty) || {
+            let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
+            self.is_assignable(ty, numeric)
+        }
+    }
+
     /// `checkArithmeticOperandType`. Returns true if the operand type is valid.
     pub(super) fn check_arithmetic_operand_type(
         &mut self,
@@ -4042,14 +4051,10 @@ impl Checker<'_, '_> {
         code: u32,
         is_await_valid: bool,
     ) -> bool {
-        // Most operands are numbers.
-        if self.is_number_like(ty) {
+        if self.is_arithmetic_operand_type(ty) {
             return true;
         }
         let numeric = self.union(&[TypeId::NUMBER, TypeId::BIGINT]);
-        if self.is_assignable(ty, numeric) {
-            return true;
-        }
         // `getAwaitedTypeOfPromise`
         let awaited = if is_await_valid {
             self.thenable_value(ty)

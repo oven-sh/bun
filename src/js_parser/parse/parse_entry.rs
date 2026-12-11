@@ -16,6 +16,7 @@ use crate::defines::Define;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::MockHoistOrder;
 use crate::p::P;
+use crate::parser::Runtime::BunPragma;
 use crate::parser::{
     Jest, ParseStatementOptions, RuntimeFeatures, RuntimeImports, ScanPassResult, StatementScope,
     WrapMode,
@@ -234,7 +235,7 @@ impl<'a> Options<'a> {
                 trim_unused_imports: f.trim_unused_imports,
                 auto_polyfill_require: f.auto_polyfill_require,
                 replace_exports: Default::default(),
-                dont_bundle_twice: f.dont_bundle_twice,
+                bun_pragma: f.bun_pragma,
                 code_coverage: f.code_coverage,
                 lists_loads: f.lists_loads,
                 defers_requires: f.defers_requires,
@@ -438,7 +439,11 @@ impl<'a, 'log> Parser<'a, 'log> {
         // remaining compile-time split is TypeScript.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.options.ts {
+            // The module loader hands a `// @bun @bun-cjs` file to JavaScriptCore under any name.
+            if self.options.ts
+                && !(self.options.features.bun_pragma == BunPragma::Unwrap
+                    && Self::is_bun_cjs_file(&self.source.contents))
+            {
                 self._parse::<true>(cache)
             } else {
                 self._parse::<false>(cache)
@@ -900,11 +905,21 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         // Detect a leading "// @bun" pragma
-        if p.options.features.dont_bundle_twice {
-            if let Some(pragma) = Self::has_bun_pragma(&source.contents, !hashbang.is_empty()) {
-                return Ok(crate::Result::AlreadyBundled(pragma));
+        let pragma = match p.options.features.bun_pragma {
+            BunPragma::Ignore => None,
+            BunPragma::Halt | BunPragma::Unwrap => {
+                Self::has_bun_pragma(&source.contents, !hashbang.is_empty())
             }
+        };
+        if let Some(pragma) = pragma
+            && p.options.features.bun_pragma == BunPragma::Halt
+        {
+            return Ok(crate::Result::AlreadyBundled(pragma));
         }
+        let is_bun_cjs_file = matches!(
+            pragma,
+            Some(crate::AlreadyBundled::BunCjs | crate::AlreadyBundled::BytecodeCjs)
+        );
 
         let mut parsed_for_cache: Option<&mut Option<ParsedForCache>> = None;
         // We must check the cache only after we've consumed the hashbang and leading // @bun pragma
@@ -947,7 +962,12 @@ impl<'a, 'log> Parser<'a, 'log> {
         // Which makes sense.
         // June 4: "Parsing took: 18028000"
         // June 4: "Rest of this took: 8003000"
-        let stmts: &'a mut [Stmt] = match p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts) {
+        let parsed = if is_bun_cjs_file {
+            Self::parse_bun_cjs_wrapper(p)
+        } else {
+            p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)
+        };
+        let stmts: &'a mut [Stmt] = match parsed {
             Ok(s) => s.into_bump_slice_mut(),
             Err(e) => {
                 parse_tracer.end();
@@ -2614,12 +2634,140 @@ impl<'a, 'log> Parser<'a, 'log> {
         Ok(crate::Result::Ast(ast))
     }
 
+    /// `// @bun @bun-cjs` or `// @bun @bytecode @bun-cjs`, below an optional hashbang line.
+    fn is_bun_cjs_file(contents: &[u8]) -> bool {
+        matches!(
+            Self::has_bun_pragma(contents, contents.starts_with(b"#!")),
+            Some(crate::AlreadyBundled::BunCjs | crate::AlreadyBundled::BytecodeCjs)
+        )
+    }
+
+    /// Reads the CommonJS module inside `bun_cjs_wrapper`. Any other text is an error.
+    #[cold]
+    #[inline(never)]
+    fn parse_bun_cjs_wrapper<const TS: bool>(
+        p: &mut P<'a, '_, TS>,
+    ) -> Result<BumpVec<'a, Stmt>, Error> {
+        use js_lexer::T;
+
+        macro_rules! expect {
+            ($is_expected:expr, $message:expr) => {
+                if !$is_expected {
+                    p.log()
+                        .add_range_error(Some(p.source), p.lexer.range(), $message);
+                    return Err(Error::SyntaxError);
+                }
+                p.lexer.next()?;
+            };
+        }
+
+        expect!(p.lexer.token == T::TOpenParen, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TFunction, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TOpenParen, bun_cjs_wrapper::EXPECTED);
+        for (i, name) in bun_cjs_wrapper::PARAMS.iter().enumerate() {
+            if i > 0 {
+                expect!(p.lexer.token == T::TComma, bun_cjs_wrapper::EXPECTED);
+            }
+            expect!(
+                p.lexer.is_contextual_keyword(name.as_bytes()),
+                bun_cjs_wrapper::EXPECTED
+            );
+        }
+        // The module loader passes `import.meta` to a sixth parameter.
+        let mut import_meta_name: Option<(&'a [u8], bun_ast::Loc)> = None;
+        if p.lexer.token == T::TComma {
+            p.lexer.next()?;
+            if p.lexer.token == T::TIdentifier {
+                import_meta_name = Some((p.lexer.identifier, p.lexer.loc()));
+                p.lexer.next()?;
+                if p.lexer.token == T::TComma {
+                    p.lexer.next()?;
+                }
+            }
+        }
+        expect!(p.lexer.token == T::TCloseParen, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TOpenBrace, bun_cjs_wrapper::EXPECTED);
+
+        // A function's statements (top-level `return`, `arguments`) stay in one: no export lifting.
+        p.commonjs_named_exports_deoptimized = true;
+        // The pragma decides the type. `Unknown` would guess an ES module for `eval("module")`.
+        p.options.module_type = options::ModuleType::Cjs;
+
+        // Still in the module scope: the five parameters are its CommonJS symbols. The statements
+        // are a function's: a directive prologue, and no `import` or `export` statement.
+        let mut opts = ParseStatementOptions {
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        let mut stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut opts)?;
+
+        if let Some((name, loc)) = import_meta_name {
+            let ref_ = p.declare_symbol(js_ast::symbol::Kind::Hoisted, loc, name)?;
+            p.has_import_meta = true;
+            let decl = G::Decl {
+                binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                value: Some(p.new_expr(E::ImportMeta {}, loc)),
+            };
+            let local = S::Local {
+                kind: js_ast::LocalKind::KVar,
+                decls: G::DeclList::init_one(decl),
+                ..Default::default()
+            };
+            let after_directives = stmts
+                .iter()
+                .position(|stmt| !matches!(stmt.data, js_ast::StmtData::SDirective(_)))
+                .unwrap_or(stmts.len());
+            stmts.insert(after_directives, p.s(local, loc));
+        }
+
+        // The wrapper is not an async function.
+        if p.top_level_await_keyword.len > 0 {
+            p.log().add_range_error(
+                Some(p.source),
+                p.top_level_await_keyword,
+                b"\"await\" can only be used inside an \"async\" function",
+            );
+            return Err(Error::SyntaxError);
+        }
+        // `import.meta` does not make the file an ES module. Released versions write it here.
+        p.esm_import_keyword = bun_ast::Range::NONE;
+
+        const CODE_AFTER: &[u8] =
+            b"Unexpected code after the CommonJS wrapper of a \"// @bun @bun-cjs\" file";
+        p.lexer.next()?;
+        expect!(p.lexer.token == T::TCloseParen, CODE_AFTER);
+        if p.lexer.token == T::TSemicolon {
+            p.lexer.next()?;
+        }
+        if p.lexer.token != T::TEndOfFile {
+            p.log()
+                .add_range_error(Some(p.source), p.lexer.range(), CODE_AFTER);
+            return Err(Error::SyntaxError);
+        }
+        // A legal comment after the wrapper stays in the module, as `parse_stmts_up_to` keeps one.
+        let loc = p.lexer.loc();
+        for comment in p.lexer.comments_to_preserve_before.iter() {
+            stmts.push(p.s(S::Comment { text: comment.text }, loc));
+        }
+        p.lexer.comments_to_preserve_before.clear();
+
+        Ok(stmts)
+    }
+
     // associated fn (was `&self` reading `self.lexer.source.contents`)
     // because `_parse` consumes `self` by value and destructures it before this
     // call site; the source contents are passed explicitly.
     // called from gated `_parse` body above
+    #[inline]
     fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
-        const BUN_PRAGMA: &[u8] = b"// @bun";
+        if !has_hashbang && !contents.starts_with(BUN_PRAGMA) {
+            return None;
+        }
+        Self::read_bun_pragma(contents, has_hashbang)
+    }
+
+    #[inline(never)]
+    fn read_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
         let end = contents.len();
 
         // pragmas may appear after a hashbang comment
@@ -2692,8 +2840,37 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 }
 
+const BUN_PRAGMA: &[u8] = b"// @bun";
+
 #[derive(Default)]
 struct PragmaState {
     seen_cjs: bool,
     seen_bytecode: bool,
+}
+
+/// The wrapper of a `// @bun @bun-cjs` file: the bundler writes it, and the parser reads only it.
+pub mod bun_cjs_wrapper {
+    macro_rules! define {
+        ($first:literal $(, $rest:literal)*) => {
+            /// The parameters, in the order the module loader passes them.
+            pub const PARAMS: &[&str] = &[$first $(, $rest)*];
+            /// The pragma line and the start of the function.
+            pub const HEADER: &[u8] = concat!(
+                "// @bun @bun-cjs\n(function(", $first $(, ", ", $rest)*, ") {"
+            )
+            .as_bytes();
+            /// `HEADER` for a chunk that has a bytecode cache.
+            pub const HEADER_WITH_BYTECODE: &[u8] = concat!(
+                "// @bun @bytecode @bun-cjs\n(function(", $first $(, ", ", $rest)*, ") {"
+            )
+            .as_bytes();
+            pub(crate) const EXPECTED: &[u8] = concat!(
+                "\"// @bun @bun-cjs\" must be followed by the CommonJS wrapper \"(function(",
+                $first $(, ", ", $rest)*,
+                ") {...})\""
+            )
+            .as_bytes();
+        };
+    }
+    define!("exports", "require", "module", "__filename", "__dirname");
 }

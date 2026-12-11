@@ -1222,6 +1222,44 @@ devTest("commonjs forms", {
     await c.expectMessage({ field: "6" });
   },
 });
+// What `bun build --target=bun --format=cjs` writes: the module is in a function that only the module loader calls.
+devTest("commonjs module in the function of a `// @bun @bun-cjs` file", {
+  files: {
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import cjs from "./cjs.cjs";
+      console.log(cjs);
+    `,
+    "cjs.cjs": `// @bun @bun-cjs
+(function(exports, require, module, __filename, __dirname) {"use strict";
+exports.field = "1";
+if (exports.field) return;
+exports.field = "not reached";
+})
+`,
+  },
+  async test(dev) {
+    const wrapper = (body: string) =>
+      `// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {${body}})\n`;
+    await using c = await dev.client("/");
+    await c.expectMessage({ field: "1" });
+    await c.expectReload(async () => {
+      await dev.write("cjs.cjs", wrapper(`module.exports = { field: "2" };`), { dedent: false });
+    });
+    await c.expectMessage({ field: "2" });
+    await dev.write("cjs.cjs", wrapper(`module.exports = { field: "3" };`) + `console.log("after");\n`, {
+      dedent: false,
+      errors: [`cjs.cjs:3:1: error: Unexpected code after the CommonJS wrapper of a "// @bun @bun-cjs" file`],
+    });
+    await c.expectReload(async () => {
+      await dev.write("cjs.cjs", wrapper(`module.exports = { field: "4" };`), { dedent: false });
+    });
+    await c.expectMessage({ field: "4" });
+  },
+});
 
 // --- Barrel optimization tests ---
 

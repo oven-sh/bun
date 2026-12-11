@@ -9,6 +9,7 @@ use bun_collections::HashMap;
 use bun_collections::VecExt;
 use bun_dotenv as dot_env;
 use bun_js_parser as js_ast;
+use bun_js_parser::Runtime::BunPragma;
 use bun_js_parser::lower::defer_requires::is_in_known_package;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
@@ -667,6 +668,8 @@ pub struct ParseOptions<'a, 'b> {
     pub use_define_for_class_fields: bool,
     pub remove_cjs_module_wrapper: bool,
 
+    /// The module loader sets this: stop at a `// @bun` pragma with `AlreadyBundled`, and run the
+    /// file as it is written. Every other reader gets the CommonJS module of a `// @bun @bun-cjs` file.
     pub dont_bundle_twice: bool,
     pub allow_commonjs: bool,
     /// `"type"` from `package.json`. Used to make sure the parser defaults
@@ -1171,7 +1174,14 @@ impl<'a> Transpiler<'a> {
                 opts.features.no_macros = self.options.no_macros;
 
                 // @bun annotation
-                opts.features.dont_bundle_twice = this_parse.dont_bundle_twice;
+                opts.features.bun_pragma = if this_parse.dont_bundle_twice {
+                    BunPragma::Halt
+                } else if self.options.repl_mode {
+                    // A REPL evaluates its input as it is written.
+                    BunPragma::Ignore
+                } else {
+                    BunPragma::Unwrap
+                };
 
                 opts.features.code_coverage = self.options.code_coverage;
 

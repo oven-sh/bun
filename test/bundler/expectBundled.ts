@@ -1692,6 +1692,20 @@ for (const [key, blob] of build.outputs) {
       writeFileSync(path.join(root, file), formattedContents);
     }
 
+    // `bun build` reads the `// @bun @bun-cjs` file that it writes: a change of the one is a change of the other.
+    if (!ESBUILD && target === "bun" && format === "cjs" && !compile) {
+      for (const file of outfile ? [outfile] : outputPaths) {
+        if (!existsSync(file)) continue;
+        const text = readFileSync(file, "utf8");
+        if (!/^(#!.*\n)?\/\/ @bun( @bytecode)? @bun-cjs\n/.test(text)) continue;
+        try {
+          new Bun.Transpiler({ loader: "js", target: "bun" }).transformSync(text);
+        } catch (error) {
+          throw new Error(`bun build does not read ${path.relative(root, file)}, which it wrote: ${error}`);
+        }
+      }
+    }
+
     if (onAfterBundle) {
       await onAfterBundle(api);
     }

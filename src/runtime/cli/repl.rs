@@ -1991,6 +1991,7 @@ impl<'a> Repl<'a> {
         );
         opts.repl_mode = true;
         opts.features.dead_code_elimination = false; // REPL needs all code
+        opts.features.bun_pragma = bun_js_parser::Runtime::BunPragma::Ignore; // as it is written
         opts.features.top_level_await = true; // Enable top-level await in REPL
         // Keep `lower_using` at its default (true) here even though JavaScriptCore
         // supports `using` / `await using` natively. The REPL transform in

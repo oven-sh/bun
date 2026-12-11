@@ -1011,6 +1011,28 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("a `// @bun @bun-cjs` file is compared by the module in its function", async () => {
+    // What `bun build --target=bun --format=cjs` writes. Only the module loader calls the function.
+    const wrapper = (body: string) =>
+      `// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {\n${body}})\n`;
+    const { text, exitCode } = await pretty({
+      "a/package.json": `{"name":"x","version":"1.0.0"}`,
+      "b/package.json": `{"name":"x","version":"1.0.0"}`,
+      "a/same.js": wrapper(`module.exports = function add(a, b) { return a + b; };\n`),
+      "b/same.js": wrapper(`module.exports = function add(a, b) {\n\treturn a + b\n}\n`),
+      "a/other.js": wrapper(`module.exports = function add(a, b) { return a + b; };\n`),
+      "b/other.js": wrapper(`module.exports = function add(a, b) { return import("node:child_process"); };\n`),
+    });
+    expect(text).toMatch(/\nsame\.js ─+ formatting only\n/);
+    expect(text).toMatch(/\nother\.js ─+ \+1 -1\n/);
+    expect(changedLines(text).map(line => line.replace(/^ +[\d:]+ │/, ""))).toEqual([
+      "- module.exports = function add(a, b) { return a + b; };",
+      `+ module.exports = function add(a, b) { return import("node:child_process"); };`,
+    ]);
+    expect(text).toContain("▲ now imports node:child_process (other.js)\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("a directive after a banner comment stays where it is written", async () => {
     const filler = Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("");
     const long = (mul: number) => `module.exports=function(n,t){${filler}return n*${mul}};\n`;

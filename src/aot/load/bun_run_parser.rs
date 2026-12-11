@@ -1,4 +1,5 @@
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Source};
+use bun_js_parser::Runtime::BunPragma;
 use bun_js_parser::{Define, Parser};
 use bun_sema::resolve::TranspileSettings;
 use bun_sema::session::Arena;
@@ -18,6 +19,8 @@ pub(crate) fn parses_in_bun_run(
     let mut options = create_parser_options(loader, settings);
     options.features.commonjs_at_runtime = true;
     options.features.lower_using = false;
+    // `bun run` hands a `// @bun` file to JavaScriptCore as it is written.
+    options.features.bun_pragma = BunPragma::Ignore;
     let define = Define::with_pure_globals(false, true);
     let log = Log::init();
     let parsed =

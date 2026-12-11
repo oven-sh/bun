@@ -63,7 +63,7 @@ For types, add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
-`new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called.
+`new Thread()` throws a `RangeError` when the process has no room for another thread. If that only turns out when the thread is about to run, the thread fails with a `RangeError` and its function is not called. A thread that has already started and finds no memory for its stack waits until there is some, with no timeout.
 
 ### Errors
 

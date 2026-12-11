@@ -2372,6 +2372,7 @@ impl VirtualMachine {
         // SAFETY: fn contract.
         unsafe {
             (*this).finish_teardown(Teardown::JsThread);
+            crate::js_threads::seats::drop_runtime_states();
             bun_core::heap::destroy(this);
         }
         VM.set(None);
@@ -4754,8 +4755,8 @@ impl VirtualMachine {
                             || busted_working_directory
                     };
 
-                    // Only re-query if we previously had something cached.
-                    if busted {
+                    // Only re-query if we previously had something cached. Another thread can have busted it first.
+                    if busted || crate::js_threads::enabled() {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);

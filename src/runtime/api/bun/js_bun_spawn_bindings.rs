@@ -1155,7 +1155,7 @@ fn spawn_maybe_sync(
         weak_file_sink_stdin_ptr: Cell::new(None),
         abort_handle: bun_jsc::AbortHandle::for_owner::<SubprocessT<'static>>(),
         context: cx.context().id(),
-        event_loop_timer_refd: Cell::new(false),
+        event_loop_timer_refd: Cell::new(None),
         event_loop_timer: crate::timer::EventLoopTimer::init_paused(
             crate::timer::EventLoopTimerTag::SubprocessTimeout,
         ),

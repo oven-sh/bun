@@ -335,12 +335,23 @@ pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
         poller.loop_.port().stop_watching();
         seats.create_seat().poller.set(Some(poller));
     }
-    let (last, first) = (seats.current.get(), seats.all.borrow()[0]);
-    if !ptr::eq(last, first) {
-        seats.switch_to(vm, first);
-        Bun__JSThreads__switchContext(vm.jsc_vm(), last.id.index(), first.id.index());
+    let enter = |seat: &'static Seat| {
+        let last = seats.current.get();
+        if !ptr::eq(last, seat) {
+            seats.switch_to(vm, seat);
+            Bun__JSThreads__switchContext(vm.jsc_vm(), last.id.index(), seat.id.index());
+        }
+        close(vm, last);
+    };
+    let all = seats.all.borrow().clone();
+    // The Threads that `process.exit()` has ended have left everything open.
+    if !vm.script_allowed() {
+        for &seat in &all[1..] {
+            enter(seat);
+            vm.close_what_js_thread_left_open();
+        }
     }
-    close(vm, last);
+    enter(all[0]);
 }
 
 /// With that of the current seat, while there still is a `VirtualMachine`.

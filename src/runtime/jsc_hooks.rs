@@ -4462,6 +4462,7 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
         stat_watcher_scheduler: Cell<Option<bun_ptr::RefPtr<StatWatcherScheduler>>>,
         mysql: bun_sql_jsc::mysql::MySQLContext,
         postgres: bun_sql_jsc::postgres::PostgresSQLContext,
+        h2_cork: crate::api::h2_frame_parser_body::CorkOfThread,
     }
 
     fn swap<T: Default>(cell: &JsCell<T>, value: &mut T) {
@@ -4478,4 +4479,5 @@ fn swap_seat(other: &mut Option<Box<dyn core::any::Any>>) {
     crate::dns_jsc::dns_sd::SharedConnection::swap(&other.dns_sd);
     swap(&state.sql_rare.mysql_context, &mut other.mysql);
     swap(&state.sql_rare.postgresql_context, &mut other.postgres);
+    other.h2_cork.swap();
 }

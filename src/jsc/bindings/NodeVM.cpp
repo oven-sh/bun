@@ -1226,9 +1226,9 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
-        if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
+        auto* proxy = dynamicDowncast<ProxyObject>(object);
+        if (JSObject* handler = proxy ? proxy->handler().getObject() : nullptr; handler && !propertyName.isPrivateName()) {
             JSObject* target = proxy->target();
-            JSObject* handler = asObject(proxy->handler());
             CallData callData;
             JSObject* getTrap = proxy->getHandlerTrap(globalObject, handler, callData, vm.propertyNames->get, ProxyObject::HandlerTrap::Get);
             RETURN_IF_EXCEPTION(scope, false);

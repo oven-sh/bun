@@ -1677,6 +1677,7 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     distro: "ubuntu",
     release: "25.04",
     tier: "latest",
+    // None of test/aot runs here: this only picks the number of shards and the kind of machine.
     shardsForPartOfAot: 12,
     excludeTests: [
       // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.

@@ -1,6 +1,7 @@
-// Hands one 16 MiB body to a QUIC stream and exits once the peer has seen the
-// stream, so lsquic was written to at least once with the body still queued.
-// argv[2] picks how the body is handed over. "none" is the baseline.
+// Hands one body of argv[3] MiB to a QUIC stream and waits until the peer has
+// seen the stream, so lsquic was written to at least once with the body still
+// queued. Prints how far that raised the peak RSS of this process as
+// { peakGrowth }. argv[2] picks how the body is handed over.
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +10,16 @@ import { connect, listen, type SessionOptions } from "node:quic";
 const keysDir = join(import.meta.dir, "..", "test", "fixtures", "keys");
 const key = createPrivateKey(readFileSync(join(keysDir, "agent1-key.pem")));
 const cert = readFileSync(join(keysDir, "agent1-cert.pem"));
+
+// On Linux ru_maxrss survives exec: it starts at the peak of the parent. VmHWM starts with this process.
+function peakRSS(): number {
+  if (process.platform === "linux") {
+    const peak = /^VmHWM:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    // gVisor has no VmHWM before google/gvisor 7a15e40b2be3.
+    if (peak) return Number(peak[1]) * 1024;
+  }
+  return process.resourceUsage().maxRSS * 1024;
+}
 
 const mode = process.argv[2];
 const peerGotData = Promise.withResolvers<void>();
@@ -29,12 +40,11 @@ const client = await connect(server.address!, { alpn: "rss-fixture", verifyPeer:
 client.closed.then(closedEarly("the client session"), closedEarly("the client session"));
 await client.opened;
 
-const body = Buffer.alloc(16 * 1024 * 1024, "body");
+// Both peaks come from this process: two processes of a debug build differ by up to 20 MiB in mapped binary pages.
+const body = Buffer.alloc(Number(process.argv[3]) * 1024 * 1024, "body");
+const before = peakRSS();
 let stream: any;
 switch (mode) {
-  case "none":
-    peerGotData.resolve();
-    break;
   case "open":
     stream = await client.createBidirectionalStream({ body });
     break;
@@ -49,9 +59,10 @@ switch (mode) {
   default:
     throw new Error(`unknown mode ${JSON.stringify(mode)}`);
 }
-stream?.closed.then(closedEarly("the stream"), closedEarly("the stream"));
+stream.closed.then(closedEarly("the stream"), closedEarly("the stream"));
 await peerGotData.promise;
+const peakGrowth = peakRSS() - before;
 
-console.log(JSON.stringify({ bodyBytes: body.byteLength, bytesSent: Number(stream?.stats.bytesSent ?? 0) }));
+console.log(JSON.stringify({ bodyBytes: body.byteLength, bytesSent: Number(stream.stats.bytesSent), peakGrowth }));
 client.destroy();
 server.destroy();

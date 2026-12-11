@@ -2,7 +2,16 @@
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  expectRssDeltaBelow,
+  isASAN,
+  isDebug,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -2590,23 +2599,22 @@ test("a stream that reuses a destroyed stream's allocation doesn't get its queue
 }, 30_000);
 
 describe.concurrent("a queued body", () => {
-  async function peakRSS(mode: string) {
-    const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({
-      cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode],
-      env: withoutAsanQuarantine(bunEnv),
-    });
-    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    return { maxRSS, ...(JSON.parse(stdout) as { bodyBytes: number; bytesSent: number }) };
-  }
-  let baseline: ReturnType<typeof peakRSS> | undefined;
+  // A debug or ASAN build maps several MiB of its own binary while the fixture waits, so its body is larger.
+  const bodyMiB = isASAN || isDebug ? 64 : 16;
 
   test.each(["open", "setBody", "writer"])(
     "is held once natively while lsquic drains it (%s)",
     async mode => {
-      const [none, queued] = await Promise.all([(baseline ??= peakRSS("none")), peakRSS(mode)]);
-      expect(queued.bytesSent).toBeGreaterThan(0);
-      // About 1 with one queue, about 2 if each write copies the queue first.
-      expect((queued.maxRSS - none.maxRSS) / queued.bodyBytes).toBeLessThan(1.5);
+      // Spawned from a small process: where the fixture has to read ru_maxrss, that starts at the peak of its parent.
+      const { stdout, stderr, exitCode } = await runCommandMaxRSS({
+        cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode, String(bodyMiB)],
+        env: withoutAsanQuarantine(bunEnv),
+      });
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const { bodyBytes, bytesSent, peakGrowth } = JSON.parse(stdout);
+      expect(bytesSent).toBeGreaterThan(0);
+      // About 1 with one queue, about 2 if each write copies it first, about 0 if the reading does not show the queue.
+      expect(peakGrowth / bodyBytes).toBeWithin(0.5, 1.5);
     },
     20_000,
   );

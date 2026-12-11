@@ -1787,7 +1787,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let is_head = method == Some(Method::HEAD);
         for any_method in [false, true] {
             // Of two routes for one method, the app has the one that is registered last: a static one.
-            let static_route = (self.config.get().static_routes.iter()).find(|entry| {
+            let static_route = (self.config.get().static_routes.iter().rev()).find(|entry| {
                 &*entry.path == b"/*"
                     && match &entry.method {
                         server_config::MethodOptional::Any => any_method,

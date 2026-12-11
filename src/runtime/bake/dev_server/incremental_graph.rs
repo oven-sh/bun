@@ -340,9 +340,6 @@ impl Graphs {
         route: RouteIndexAndRecurseFlag,
     ) -> Result<(), bun_alloc::AllocError> {
         let gop = self.route_lookup.get_or_put(file)?;
-        if !gop.found_existing {
-            *gop.value_ptr = Vec::new();
-        }
         if !gop.value_ptr.contains(&route) {
             gop.value_ptr.push(route);
         }

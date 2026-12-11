@@ -1,5 +1,5 @@
 // Maps and Sets that threads contend for. Prints the name of each case that has passed. Arguments: [case] [scale].
-// All but the first are for BUN_JSC_contendedWritesToStripeMap=1 and BUN_JSC_pauseFactorAfterSettlingMap=0.
+// All but the first four are for BUN_JSC_contendedWritesToStripeMap=1 and BUN_JSC_pauseFactorAfterSettlingMap=0.
 import { edenGC, heapStats, releaseWeakRefs } from "bun:jsc";
 
 const scale = Number(process.argv[3] ?? 1);
@@ -112,6 +112,63 @@ const cases = {
     same([...map].length, 20000);
   },
 
+  soughtStringsStripeAtNextWrite() {
+    const keys = Array.from({ length: 10000 }, (_, i) => "k" + i);
+    const map = new Map(keys.map((key, i) => [key, i]));
+    const before = numberOfStripedTables();
+    onThreads(1, () => {
+      for (let round = 0; round < 8; round++) keys.forEach((key, i) => same(map.get(key), i));
+      same(numberOfStripedTables(), before);
+      for (let round = 0; round < 8; round++) for (const key of keys) map.set(key, map.get(key) + 1);
+    });
+    same(numberOfStripedTables() > before, true);
+    same([...map].join(), keys.map((key, i) => [key, i + 8]).join());
+  },
+
+  // Steps take no lock, while the table under them loses entries and is replaced.
+  iterationsBesideWriter() {
+    for (const window of [5, 40, 600]) {
+      const map = new Map([[0, 1]]);
+      const state = { isDone: false };
+      onThreads(3, reads => {
+        for (let key = 1; !reads && key < 100000 * scale; key++) {
+          map.set(key, key + 1);
+          if (key > window) map.delete(key - window);
+        }
+        while (reads && !state.isDone) {
+          let last = -1;
+          for (const [key, value] of map) {
+            same(value, key + 1);
+            same(last < 0 ? key === 0 : key > last, true);
+            last = key;
+          }
+        }
+        state.isDone = true;
+      });
+    }
+  },
+
+  // The writer works on the few entries that the readers are at.
+  iterationsBesideDeletions() {
+    for (const threads of [3, 8]) {
+      const state = { map: new Map(), isDone: false };
+      onThreads(threads, reads => {
+        for (let round = 0; !reads && round < 40000 * scale; round++) {
+          const map = new Map();
+          for (let key = 0; key < 12; key++) map.set(key, key + 1);
+          map.keys().next();
+          state.map = map;
+          if (round & 1) for (let key = 12; key < 24; key++) map.set(key, key + 1);
+          else for (let key = 12; key--;) map.delete(key);
+        }
+        while (reads && !state.isDone) {
+          for (const [key, value] of state.map) same(value, key + 1);
+        }
+        state.isDone = true;
+      });
+    }
+  },
+
   // No other thread has these, so their code takes no lock.
   codeForOneThreadSeesTheEntries() {
     const map = new Map();
@@ -163,6 +220,32 @@ const cases = {
   settledAgainAndAgain() {
     const map = striped(new Map());
     followModels(map, () => map.keys().next());
+  },
+
+  // Large enough for helper threads, with columns of each width, and with and without room for the stamps in the index.
+  largeTablesAreSettledInOrder() {
+    const text = i => "k" + i;
+    const number = i => Math.imul(i, i) + i * 2 ** 32;
+    const flag = i => i % 3 === 0;
+    for (const [count, keyAt, valueAt] of [
+      [180000, number, number],
+      [130000, text, flag],
+      [100000, text, number],
+      [100000, number, flag],
+    ]) {
+      const map = new Map(Array.from({ length: 30000 }, (_, i) => [keyAt(i), valueAt(i)]));
+      const iterator = map.keys();
+      for (let i = 0; i < 20000; i++) iterator.next();
+      onThreads(1, () => {
+        striped(map);
+        for (let i = 30000; i < count; i++) map.set(keyAt(i), valueAt(i));
+        for (let i = 0; i < count; i += 7) map.delete(keyAt(i));
+      });
+      for (let i = 20000; i < count; i++) if (i % 7) same(iterator.next().value, keyAt(i));
+      same(iterator.next().done, true);
+      Bun.gc(true);
+      for (let i = 0; i < count; i++) same(map.get(keyAt(i)), i % 7 ? valueAt(i) : undefined);
+    }
   },
 
   overwritesSurviveSplitsAndSettling() {
@@ -381,6 +464,15 @@ const cases = {
       });
       for (let i = 0; i < count; i++) same(String(map.get(keyAt(i))), String(valueAt(i)));
     }
+  },
+
+  segmentsOfNumbersKeepNewValues() {
+    const map = striped(new Map(Array.from({ length: 100 }, (_, i) => [i, i])));
+    onThreads(1, () => map.size);
+    const references = Array.from({ length: 100 }, (_, i) => new WeakRef(map.set(i, {}).get(i)));
+    releaseWeakRefs();
+    Bun.gc(true);
+    references.forEach((reference, i) => same(reference.deref() === map.get(i), true));
   },
 
   deletedEntriesAreCollected() {

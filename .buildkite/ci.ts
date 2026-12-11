@@ -1142,6 +1142,7 @@ function getReleaseStep(releasePlatforms: Platform[], kind: "canary" | "draft"):
     label: getBuildkiteEmoji("rocket"),
     agents: getEc2Agent(buildHostPlatform, { instanceType: "c8g.large" }),
     depends_on: releasePlatforms.map(platform => `${getTargetKey(platform)}-build-bun`),
+    timeout_in_minutes: 30,
     command: `node .buildkite/scripts/upload-release.ts ${kind}`,
   };
 }

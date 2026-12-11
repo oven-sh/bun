@@ -472,6 +472,22 @@ pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool 
     false
 }
 
+/// [`check_x509_server_identity`] for the HTTP/3 client in quic.cpp.
+///
+/// # Safety
+/// `host_ptr[..host_len]` must be readable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__X509__checkServerIdentity(
+    x509: &boring::X509,
+    host_ptr: *const u8,
+    host_len: usize,
+) -> bool {
+    // SAFETY: caller contract.
+    check_x509_server_identity(x509, unsafe {
+        core::slice::from_raw_parts(host_ptr, host_len)
+    })
+}
+
 /// OpenSSL `X509_CHECK_FLAG_*` values. BoringSSL defines four of these as `0`
 /// (the behaviour was removed), so `X509Certificate#checkHost` keeps its own
 /// copy and calls [`Bun__X509__checkHost`] instead of `X509_check_host`.
@@ -768,6 +784,45 @@ pub fn write_server_identity_mismatch_reason(
         Some(cn) => write!(out, "Host: {host}. is not cert's CN: {}", NameBytes(&cn)),
         None => out.write_str(NO_DNS),
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AlpnOffer {
+    H1,
+    H2Only,
+    H1OrH2,
+}
+
+/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
+/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
+/// before a TLS socket's first handshake. It must run even when the hostname is an
+/// IP literal (with empty SNI) so ALPN is still advertised.
+pub fn configure_http_client_with_alpn(
+    ssl: &boring::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
+    offer: AlpnOffer,
+) {
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boring::SSL_set_tlsext_host_name(ssl, hostname);
+    }
+    boring::SSL_clear_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+    boring::SSL_set_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boring::SSL_enable_signed_cert_timestamps(ssl);
+    boring::SSL_enable_ocsp_stapling(ssl);
 }
 
 pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool {

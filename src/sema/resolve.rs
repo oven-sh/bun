@@ -162,6 +162,17 @@ pub trait Host: Sync {
         atoms: &crate::atom::Interner<'s>,
         options: ParseOptions,
     ) -> crate::hir::File<'s>;
+    /// `parse` up to the last statement that can name another file or declare something global.
+    fn parse_head<'s>(
+        &self,
+        _arena: &'s crate::session::Arena,
+        _path: &[u8],
+        _text: &[u8],
+        _atoms: &crate::atom::Interner<'s>,
+        _options: ParseOptions,
+    ) -> Option<crate::hir::File<'s>> {
+        None
+    }
     /// `parse` for a caller that reads the top level of the file alone: a function may have an empty body in the place of its own.
     fn parse_top_level<'s>(
         &self,
@@ -246,8 +257,8 @@ pub trait Host: Sync {
             work(index);
         }
     }
-    /// Called once a program is loaded. `parse` isn't called again before the program is checked,
-    /// so whatever the threads retain for the next file can be freed. Called outside `parallel`.
+    /// Called once a program is loaded. Only the check of a large program calls `parse` again, so whatever the threads
+    /// retain for the next file can be freed. Called outside `parallel`.
     fn loaded(&self) {}
     /// The number of threads `parallel` uses.
     fn threads(&self) -> usize {
@@ -454,7 +465,7 @@ impl Options {
     }
 
     /// `outputDtsToProjectReference`, for the file with this name.
-    fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
+    pub(crate) fn referenced_output_dts(&self, name: &[u8]) -> Option<&ProjectFile> {
         let files = self.project_files.as_ref()?;
         self.with_path(name, |path| {
             let sources = files.outputs.get(path)?.iter();
@@ -817,8 +828,12 @@ pub struct Options {
     /// Root files that nothing outside them can see unless it names them. They keep their numbers and are read when a file
     /// names them.
     pub roots_read_when_named: FxHashSet<Vec<u8>>,
+    /// Whoever checks a leaf calls `Files::parse_leaf` first, if it `awaits_parse`.
+    pub parses_leaves_when_checked: bool,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
     pub declarations_of_last_resort: Vec<u8>,
+    /// See `Files::is_earlier_output`.
+    pub build_files: crate::program::BuildFiles,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.
     pub type_root_of_last_resort: Option<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.
@@ -916,6 +931,9 @@ pub struct Options {
     pub is_incremental: bool,
     /// `Build`: the program belongs to a `tsc -b` run. Set for a project with `references` and for every project it references.
     pub is_build: bool,
+    /// Set for a referenced project that's checked but not built. Errors about emitting it aren't reported, as under
+    /// `noEmit`. Unlike under `noEmit`, other projects read its declaration files.
+    pub is_only_checked: bool,
     /// `GetBuildInfoFileName`, set together with `is_build`. Any other program has `noEmit`, so nothing reads it.
     pub build_info_file_name: Vec<u8>,
     /// `noErrorTruncation`
@@ -1466,6 +1484,7 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 }
 
 /// True if two file names have the same `tspath.Path`.
+#[inline(never)]
 pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
     a == b
         || !is_case_sensitive
@@ -1537,7 +1556,7 @@ pub fn ancestors(dir: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The directory that `path` is in. `/` is its own.
-#[inline]
+#[inline(never)]
 pub fn parent_directory(mut path: &[u8]) -> &[u8] {
     loop {
         match strings::last_index_of_char(path, b'/') {
@@ -1901,7 +1920,7 @@ fn normalized_url(rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `HasTrailingDirectorySeparator`
-fn has_trailing_directory_separator(path: &[u8]) -> bool {
+pub(crate) fn has_trailing_directory_separator(path: &[u8]) -> bool {
     matches!(path.last(), Some(b'/' | b'\\'))
 }
 
@@ -2453,6 +2472,24 @@ pub fn output_declaration_file_name(
     }
 }
 
+const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
+    (b".js", b".aot.ts"),
+    (b".mjs", b".aot.mts"),
+    (b".cjs", b".aot.cts"),
+];
+
+pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
+    TYPED_EXTENSIONS
+        .iter()
+        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
+}
+
+pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
+    TYPED_EXTENSIONS
+        .iter()
+        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
+}
+
 /// `SupportedDeclarationExtensions`, `SupportedTSImplementationExtensions`, `SupportedJSExtensionsFlat`
 const SUPPORTED_DECLARATION_EXTENSIONS: [&[u8]; 3] = [b".d.ts", b".d.cts", b".d.mts"];
 const SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS: [&[u8]; 4] = [b".ts", b".tsx", b".mts", b".cts"];
@@ -2543,7 +2580,7 @@ pub(crate) fn known_extension(path: &[u8]) -> &'static [u8] {
 }
 
 /// `RemoveFileExtension`
-pub(crate) fn remove_file_extension(path: &[u8]) -> &[u8] {
+pub fn remove_file_extension(path: &[u8]) -> &[u8] {
     &path[..path.len() - known_extension(path).len()]
 }
 
@@ -2588,6 +2625,18 @@ pub fn get_declaration_file_extension(path: &[u8]) -> &[u8] {
     match strings::index_of(base, b".d.") {
         Some(index) if base.ends_with(b".ts") => &base[index..],
         _ => b"",
+    }
+}
+
+/// Whether `importer` may load the file at `path` by a `name` that it makes when it runs. Code of an installed package may load only files of its own package by their paths.
+pub fn may_load_computed(importer: &[u8], name: &[u8], path: &[u8]) -> bool {
+    let is_path = is_relative(name) || root_length(name) != 0 || name.starts_with(b"file:");
+    let find_end_of_package = |path: &[u8]| node_module_path_parts(path).map(|parts| parts.2);
+    match find_end_of_package(importer) {
+        Some(end) if is_path => {
+            find_end_of_package(path) == Some(end) && path[..end] == importer[..end]
+        }
+        Some(_) | None => true,
     }
 }
 
@@ -2671,6 +2720,7 @@ impl<'h> Resolver<'h> {
 
     /// Copies `bytes` into the calling thread's arena, where it lives as long as the resolver.
     /// Meant for what's stored after a cache miss, which costs system calls anyway.
+    #[inline(never)]
     pub fn keep(&self, bytes: &[u8]) -> &'h [u8] {
         if bytes.is_empty() {
             return &[];
@@ -4443,7 +4493,7 @@ impl<'h> Resolver<'h> {
             .iter()
             .filter(|e| strings::count_char(&e.0, b'*') == 1 || e.0.ends_with(b"/"))
             .collect();
-        keys.shared_sort_by(|a, b| compare_pattern_keys(&a.0, &b.0));
+        keys.shared_sort_by_as_go(|a, b| compare_pattern_keys(&a.0, &b.0));
         // The first matching key is used, whatever its target resolves to.
         for (key, target) in keys {
             let (subpath, is_pattern) = if let Some(matched) = match_pattern(key, name) {
@@ -5179,7 +5229,7 @@ fn compare_pattern_keys(a: &[u8], b: &[u8]) -> Ordering {
         .then(b.len().cmp(&a.len()))
 }
 
-fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
+pub fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
     let star = strings::index_of_char_usize(pattern, b'*')?;
     let (prefix, suffix) = (&pattern[..star], &pattern[star + 1..]);
     if text.len() >= prefix.len() + suffix.len()
@@ -5209,7 +5259,7 @@ fn parse_node_module_from_path(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// `@scope/name/sub/path` is (`@scope/name`, `sub/path`).
-fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
     let mut slash = strings::index_of_char_usize(spec, b'/');
     if spec.starts_with(b"@")
         && let Some(first) = slash

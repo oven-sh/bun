@@ -6,7 +6,7 @@ use crate::local::is_local_number;
 use crate::session::Session;
 use crate::types::{OwnStore, Sharing};
 use crate::util::memory::Cells;
-use crate::util::{AppendVec, GrowingSlots, SHARDS, spread_hash};
+use crate::util::{AppendVec, GrowingSlots, SHARDS, out_of_bounds, spread_hash};
 use smallvec::SmallVec;
 use std::alloc::Global;
 use std::hint::cold_path;
@@ -144,7 +144,10 @@ impl std::ops::Deref for Text {
     #[inline]
     fn deref(&self) -> &[u8] {
         match self {
-            Text::Short { len, bytes } => &bytes[..usize::from(*len)],
+            Text::Short { len, bytes } => match bytes.get(..usize::from(*len)) {
+                Some(text) => text,
+                None => out_of_bounds(),
+            },
             Text::Long(text) => text,
         }
     }
@@ -937,13 +940,20 @@ impl<'s> Interner<'s> {
         self.find_in_base(spread, text).or_else(own)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn bytes(&self, atom: Atom) -> &[u8] {
+        self.bytes_inline(atom)
+    }
+
+    /// `bytes`, for a loop.
+    #[inline]
+    pub fn bytes_inline(&self, atom: Atom) -> &[u8] {
         debug_assert!(!atom.is_own(), "only `Atoms` can read a task-local atom");
-        match atom.0.checked_sub(self.first) {
-            Some(own) => self.tables.texts.get(own),
-            None => self.base.texts.get(atom.0),
-        }
+        let (tables, number) = match atom.0.checked_sub(self.first) {
+            Some(own) => (self.tables, own),
+            None => (self.base, atom.0),
+        };
+        tables.texts.get(number)
     }
 
     /// Returns the property name for `[Symbol.name]` (`getPropertyNameForKnownSymbolName`). Given
@@ -1020,12 +1030,12 @@ impl<'p, 's> Atoms<'p, 's> {
         self.own.atom_bytes(atom)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn bytes(&self, atom: Atom) -> &'p [u8] {
         if atom.is_own() {
             self.own_bytes(atom)
         } else {
-            self.published.bytes(atom)
+            self.published.bytes_inline(atom)
         }
     }
 
@@ -1035,7 +1045,7 @@ impl<'p, 's> Atoms<'p, 's> {
     }
 
     /// Returns `class_of` for `atom`'s text.
-    #[inline]
+    #[inline(never)]
     fn class(&self, atom: Atom) -> u32 {
         if atom.is_own() {
             cold_path();

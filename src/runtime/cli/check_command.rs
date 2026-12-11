@@ -14,6 +14,8 @@ use super::content_mapper_process::{KillSwitch, Programs};
 use bun_bundler::options::{TypeChecked, loaders_from_transform_options};
 use bun_clap as clap;
 use bun_core::{Global, Output, ZStr, env_var};
+use bun_options_types::context::ContextData;
+use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
 use bun_sema_driver::format::{self, Layout, Style};
 use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, Transport, check_entry_point_dirs};
@@ -33,8 +35,9 @@ mod declarations;
 mod typed_files;
 
 pub(crate) use declarations::{
-    DeclarationFile, check_and_emit_declarations, check_and_emit_declarations_for_build_command,
-    check_and_emit_declarations_with_external_code, take_declaration_files, take_module_types,
+    DeclarationFile, Origin, check_and_emit_declarations,
+    check_and_emit_declarations_for_build_command, check_and_emit_declarations_with_external_code,
+    declaration_file_beside, take_declaration_files, take_module_types,
 };
 pub(crate) use typed_files::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, typed_files_for_build,
@@ -263,9 +266,18 @@ pub(crate) fn is_allowed_to_run_code(args: &[&ZStr], passed_on: usize) -> bool {
         .any(bun_sema_driver::is_run_external_code_flag)
 }
 
+/// `ContextData::runs_external_code` of the command that started the process, for where there is no `ContextData`:
+/// the check of `bun build` runs on the bundler's thread, and any VM reads `process.execArgv`.
+static COMMAND_RUNS_EXTERNAL_CODE: AtomicBool = AtomicBool::new(false);
+
+/// Called where `ContextData::runs_external_code` is set. Nothing but the command line sets it.
+pub(crate) fn set_command_runs_external_code(runs_external_code: bool) {
+    COMMAND_RUNS_EXTERNAL_CODE.store(runs_external_code, Ordering::Relaxed);
+}
+
 /// `is_allowed_to_run_code`, for a command that takes `--check`.
 pub(crate) fn command_runs_external_code() -> bool {
-    bun_options_types::context::try_get().is_some_and(|ctx| ctx.runs_external_code)
+    COMMAND_RUNS_EXTERNAL_CODE.load(Ordering::Relaxed)
 }
 
 /// `Provided::content_mapper_transport`. A check starts the programs it needs, and all of them have exited when it ends.
@@ -393,11 +405,11 @@ fn run<R>(
     );
     let first_frame = ResetEvent::default();
     std::thread::scope(|scope| {
-        let progress_thread = scope.spawn(|| {
+        let progress_thread = std::thread::Builder::new().spawn_scoped(scope, || {
             show_progress(&progress, &is_done, &style, initial_delay, &first_frame);
         });
         // Without a delay, the check starts once the line is drawn, however late its thread runs.
-        if initial_delay.is_zero() {
+        if initial_delay.is_zero() && progress_thread.is_ok() {
             first_frame.wait();
         }
         let progress = Some(&progress);
@@ -411,9 +423,11 @@ fn run<R>(
             provided,
             |report| {
                 is_done.store(true, Ordering::Release);
-                progress_thread.thread().unpark();
-                // Wait until the progress line is erased before printing anything else.
-                let _ = progress_thread.join();
+                if let Ok(progress_thread) = progress_thread {
+                    progress_thread.thread().unpark();
+                    // Wait until the progress line is erased before printing anything else.
+                    let _ = progress_thread.join();
+                }
                 then(report)
             },
         )
@@ -559,7 +573,7 @@ const HAS_TYPESCRIPT_TEST_RUNNER: bool =
     bun_core::Environment::IS_CANARY || bun_core::Environment::IS_DEBUG;
 
 impl CheckCommand {
-    pub(crate) fn exec(args: &[&ZStr]) -> ! {
+    pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
         if HAS_TYPESCRIPT_TEST_RUNNER
             && let [first, rest @ ..] = args
             && first.as_bytes() == b"--run-typescript-tests"
@@ -568,26 +582,28 @@ impl CheckCommand {
             let passed = bun_sema_baselines::run_from_command_line(&rest);
             Global::exit(u32::from(!passed));
         }
-        Self::exec_with(&parse(args))
+        Self::exec_with(ctx, &parse(args))
     }
 
     /// `bun --check` without an entry point behaves like `bun check` without arguments. `bun` has
     /// already parsed its own arguments.
-    pub(crate) fn exec_without_arguments() -> ! {
-        Self::exec_with(&Options {
+    pub(crate) fn exec_without_arguments(ctx: &mut ContextData) -> ! {
+        let options = Options {
             command_line: CommandLine {
-                project: tsconfig_override().map(<[u8]>::to_vec),
+                project: ctx.args.tsconfig_override.as_deref().map(<[u8]>::to_vec),
                 ..Default::default()
             },
-            runs_external_code: command_runs_external_code(),
+            runs_external_code: ctx.runs_external_code,
             ..Default::default()
-        })
+        };
+        Self::exec_with(ctx, &options)
     }
 
-    fn exec_with(options: &Options) -> ! {
+    fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(options)
+            compile_check::exec(ctx, options)
         }
+        bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
         let (cwd, command_line) = (working_directory(), &options.command_line);
         // The closure returns the report so that it's never dropped. The process exits instead.
@@ -687,12 +703,14 @@ impl<'a> EntryPoint<'a> {
 
 /// Type-checks `entry_points` and everything they import before they run. Returns true if there are
 /// no errors. Errors go to stderr, so stdout stays the program's.
-pub(crate) fn check_before(entry_points: &[EntryPoint], before_read: Option<BeforeRead>) -> bool {
+pub(crate) fn check_before(
+    args: &TransformOptions,
+    entry_points: &[EntryPoint],
+    before_read: Option<BeforeRead>,
+) -> bool {
     let cwd = working_directory();
     // `--loader`, `--conditions`
-    let args = bun_options_types::context::try_get().map(|ctx| &ctx.args);
-    let loaders = args.and_then(|args| args.loaders.as_ref());
-    let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun);
+    let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
     let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
@@ -713,14 +731,14 @@ pub(crate) fn check_before(entry_points: &[EntryPoint], before_read: Option<Befo
         paths: &paths,
         script_kinds: &script_kinds,
         script_kinds_by_extension: &by_extension,
-        conditions: args.map_or(&[][..], |args| &args.conditions[..]),
+        conditions: &args.conditions,
     };
-    check_and_report(&Paths::EntryPoints(entries), provided)
+    check_and_report(args, &Paths::EntryPoints(entries), provided)
 }
 
 fn can_check(cwd: &[u8], entry_points: &[Vec<u8>]) -> bool {
-    let mut log = bun_ast::Log::init();
-    let can_check = check_entry_point_dirs(cwd, entry_points, &mut log);
+    let log = bun_ast::Log::init();
+    let can_check = check_entry_point_dirs(cwd, entry_points, &log);
     let _ = log.print(Output::error_writer());
     Output::flush();
     can_check
@@ -783,7 +801,7 @@ fn already_read(cwd: &[u8], sources: &mut dyn Iterator<Item = (&[u8], &[u8])>) -
 }
 
 /// `BundleOptions::type_check` for `bun build --check`.
-pub(crate) fn check_for_build_command(checked: TypeChecked, log: &mut bun_ast::Log) -> bool {
+pub(crate) fn check_for_build_command(checked: TypeChecked, log: &bun_ast::Log) -> bool {
     let build = Build {
         shows_progress: true,
         content_mappers: command_runs_external_code().then(KillSwitch::default),
@@ -792,7 +810,7 @@ pub(crate) fn check_for_build_command(checked: TypeChecked, log: &mut bun_ast::L
 }
 
 /// `BundleOptions::type_check` for `Bun.build({ check: true })`. Prints nothing.
-pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &mut bun_ast::Log) -> bool {
+pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &bun_ast::Log) -> bool {
     let build = Build {
         shows_progress: false,
         content_mappers: None,
@@ -803,7 +821,7 @@ pub(crate) fn check_for_bun_build(checked: TypeChecked, log: &mut bun_ast::Log) 
 /// `check_for_bun_build` for `check: { runExternalCode: true }`. The command line of the process has no say in it.
 pub(crate) fn check_for_bun_build_with_external_code(
     checked: TypeChecked,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> bool {
     use crate::api::js_bundle_completion_task::kill_switch_of;
     let build = Build {
@@ -821,7 +839,7 @@ struct Build {
 
 /// Doesn't reread the bundle's files (`sources`). Adds the errors to `log`, which the build reports
 /// like its own. Runs on the bundler's thread.
-fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, build: Build) -> bool {
+fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bool {
     let TypeChecked {
         cwd,
         tsconfig,
@@ -830,22 +848,20 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, build: Build) -
         entry_points,
         sources,
         completion: _,
+        outdir,
+        ..
     } = checked;
     let by_extension = script_kinds_by_extension(loaders);
     // The bundler knows each file's loader. Files in `node_modules` always go by their extension.
     let mut script_kinds: Vec<(Vec<u8>, ScriptKind)> = Vec::new();
-    let mut sources = sources.map(|(path, text, loader)| {
+    let sources = sources.map(|(path, text, loader)| {
         let script_kind = script_kind_of(loader).filter(|it| it.differs_from_name(path));
         if !bun_core::strings::contains(path, bun_paths::NODE_MODULES_NEEDLE) {
             script_kinds.extend(script_kind.map(|it| (path.to_vec(), it)));
         }
         (path, text)
     });
-    let provided = Provided {
-        already_read: already_read(cwd, &mut sources),
-        content_mapper_transport: content_mapper_transport(build.content_mappers),
-        ..Default::default()
-    };
+    let sources: Vec<(&[u8], &[u8])> = sources.collect();
     // Excludes files like `App.svelte`, which a plugin turns into TypeScript.
     let is_source = |path: &&[u8]| {
         has_types_with(&by_extension, path) || script_kinds.iter().any(|it| it.0 == **path)
@@ -860,6 +876,18 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, build: Build) -
     if !check_entry_point_dirs(cwd, &paths, log) {
         return false;
     }
+    let build_files = declarations::build_files(
+        cwd,
+        outdir,
+        &mut paths.iter().map(Vec::as_slice),
+        &mut sources.iter().map(|it| it.0),
+    );
+    let provided = Provided {
+        already_read: already_read(cwd, &mut sources.iter().copied()),
+        build_files,
+        content_mapper_transport: content_mapper_transport(build.content_mappers),
+        ..Default::default()
+    };
     let paths = Paths::EntryPoints(Entries {
         paths: &paths,
         script_kinds: &script_kinds,
@@ -878,8 +906,8 @@ fn check_for_build(checked: TypeChecked, log: &mut bun_ast::Log, build: Build) -
             Category::Suggestion | Category::Message => continue,
         };
         match kind {
-            bun_ast::Kind::Err => log.errors += 1,
-            _ => log.warnings += 1,
+            bun_ast::Kind::Err => log.errors.update(|n| n + 1),
+            _ => log.warnings.update(|n| n + 1),
         }
         log.add_msg(bun_ast::Msg {
             kind,
@@ -1003,13 +1031,13 @@ fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
         return Vec::new();
     };
     let source = bun_ast::Source::init_path_string(&page[..], &contents[..]);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     // The scanner resolves `/src/main.tsx` against `FileSystem`'s top-level directory, which
     // `bun ./index.html` hasn't initialized yet.
     if bun_resolver::fs::FileSystem::init(None).is_err() {
         return Vec::new();
     }
-    let records = bun_bundler::html_scanner::scan_import_records(&mut log, &source);
+    let records = bun_bundler::html_scanner::scan_import_records(&log, &source);
     let directory = bun_paths::dirname_or_root(&page);
     let is_url = |path: &[u8]| path.starts_with(b"//") || bun_core::strings::contains(path, b"://");
     (records.unwrap_or_default().iter())
@@ -1022,7 +1050,10 @@ fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
 /// Type-checks the project containing the working directory, like `bun check`, before running one
 /// of its scripts or `bun bake`'s app. For `before_read`, see `watching`.
 #[inline(never)]
-pub(crate) fn check_project_before(before_read: Option<BeforeRead>) -> bool {
+pub(crate) fn check_project_before(
+    args: &TransformOptions,
+    before_read: Option<BeforeRead>,
+) -> bool {
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
         before_read,
@@ -1030,24 +1061,24 @@ pub(crate) fn check_project_before(before_read: Option<BeforeRead>) -> bool {
         ..Default::default()
     };
     can_check(&working_directory(), &[])
-        && check_and_report(&Paths::EntryPoints(Entries::default()), provided)
-}
-
-/// `bun`'s `--tsconfig-override`. The runtime resolves with this tsconfig instead of any other.
-fn tsconfig_override() -> Option<&'static [u8]> {
-    bun_options_types::context::try_get()?
-        .args
-        .tsconfig_override
-        .as_deref()
+        && check_and_report(args, &Paths::EntryPoints(Entries::default()), provided)
 }
 
 /// Returns true if there are no errors.
 #[inline(never)]
-fn check_and_report(paths: &Paths, provided: Provided) -> bool {
+fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) -> bool {
     bun_removable_features::removable_definition!(Check, check_and_report);
     let cwd = working_directory();
     let then = |report| report;
-    let report = run(&cwd, tsconfig_override(), paths, &[], 0, provided, then);
+    let report = run(
+        &cwd,
+        args.tsconfig_override.as_deref(),
+        paths,
+        &[],
+        0,
+        provided,
+        then,
+    );
     if report.diagnostics.is_empty() && report.incomplete.is_empty() {
         return report.is_ok();
     }

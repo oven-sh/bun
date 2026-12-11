@@ -470,6 +470,14 @@ impl Decoder {
         !matches!(self.state, State::Failed(_)) && self.ring.unflushed_len() != 0
     }
 
+    /// Whether a call with so much room decodes nothing.
+    pub fn only_flushes(&self, room: usize) -> bool {
+        match self.state {
+            State::RingLimit(_) => self.ring.is_full() && self.ring.unflushed_len() > room,
+            state => matches!(state, State::Done),
+        }
+    }
+
     /// Advances `input` by what it consumed. After an error, every call returns that error.
     #[inline(never)]
     pub fn decompress(

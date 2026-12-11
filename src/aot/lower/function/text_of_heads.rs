@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::cell::Cell;
 
 use bun_sema::erasure::ReplacedText;
@@ -31,7 +32,7 @@ struct Token {
 
 fn merge_ranges_of(replaced: &[ReplacedText]) -> Vec<(u32, u32)> {
     let mut others: Vec<(u32, u32)> = replaced.iter().map(|it| (it.start, it.end)).collect();
-    others.sort_unstable();
+    others.sort_numbers();
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(others.len());
     for (start, end) in others {
         match merged.last_mut() {
@@ -414,7 +415,7 @@ impl Head<'_, '_> {
             self.add_pattern(parameter.pat);
             self.add_expression(parameter.default);
         }
-        self.expressions.sort_unstable();
+        self.expressions.sort_numbers();
 
         self.tokens.clear();
         let mut next_expression = 0;

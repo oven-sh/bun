@@ -18,7 +18,7 @@ impl StoredValue {
         }
     }
 
-    fn written_as(self, name: Atom) -> StoredValue {
+    fn written_as(self, name: PrivateNameId) -> StoredValue {
         StoredValue {
             written: Some(name),
             ..self
@@ -53,7 +53,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         class: ClassId,
         object: ValueId,
         error: RuntimeErrorKind,
-        field: Option<Atom>,
+        field: Option<PrivateNameId>,
     ) {
         let is_class_object = self.emit_class_object_comparison(class, object);
         let admitted = self.create_block();
@@ -64,7 +64,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(name) = field {
             let split = self.split_on_type(object, TypeTable::NULLISH);
             self.builder.switch_to(split.taken);
-            let key = self.file.name_key(name);
+            let key = self.file.shown_private_key(name);
             self.builder.prop_get(split.taken_value, key, false, false);
             self.builder.unreachable();
             self.builder.switch_to(split.not_taken);
@@ -180,8 +180,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 call::emit_call(self, getter, Some(object), &[])
             }
             PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
-                let written = self.file.bound.private_name(name).name;
-                let stored = StoredValue::of_name(binding, member).written_as(written);
+                let stored = StoredValue::of_name(binding, member).written_as(name);
                 self.emit_stored_read(stored, object)
             }
             PrivateMembers::Method(member) => {
@@ -237,8 +236,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 call::emit_call(self, setter, Some(object), &[value]);
             }
             PrivateMembers::Field(member) | PrivateMembers::AutoAccessor(member) => {
-                let written = self.file.bound.private_name(name).name;
-                let stored = StoredValue::of_name(binding, member).written_as(written);
+                let stored = StoredValue::of_name(binding, member).written_as(name);
                 self.emit_stored_write(stored, object, value, source);
             }
             PrivateMembers::Method(_) => {
@@ -309,8 +307,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         let split = self.split_on_type(object, TypeTable::OBJECT);
         self.builder.switch_to(split.not_taken);
-        let name = self.file.bound.private_name(name).name;
-        let key = self.file.name_key(name);
+        let key = self.file.shown_private_key(name);
         self.builder.prop_has(split.not_taken_value, key);
         self.builder.unreachable();
         self.builder.switch_to(split.taken);

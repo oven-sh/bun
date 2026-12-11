@@ -22,6 +22,12 @@ impl FileLowering<'_, '_, '_, '_> {
             }
             _ => Binding::Free,
         };
+        if func.kind == FnKind::Expr
+            && let FnOwner::Expr(value) = self.bound.fns[function.idx()].owner
+            && let Some(key) = self.find_key_shown_as_name(value, binding)
+        {
+            return self.intern_atom(key);
+        }
         self.intern_function_name(binding, func.name)
     }
 

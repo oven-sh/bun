@@ -1,6 +1,7 @@
 use super::*;
 use crate::atom::known;
 use crate::util::number_repeated;
+use bun_sort::SortByNumber;
 
 mod runtime_hooks;
 
@@ -343,6 +344,8 @@ pub(super) struct Binder<'f, 's> {
     by_alias: bool,
     /// Type literal nesting depth of the type being bound.
     type_literal_depth: u32,
+    /// Same for conditional types.
+    conditional_type_depth: u32,
     /// The nodes being bound are in the type arguments of an import type.
     is_in_import_type_arguments: bool,
     /// The function whose parameters are being visited, with no node in between that
@@ -357,6 +360,8 @@ pub(super) struct Binder<'f, 's> {
     chain_answers: std::cell::RefCell<Vec<u8>>,
     has_chain_answers: std::cell::Cell<bool>,
     has_decorated_statements: bool,
+    /// For `Bound::has_signature_that_names_a_local`. `resolve` sets it.
+    has_signature_that_names_a_local: std::cell::Cell<bool>,
     stack_check: bun_core::StackCheck,
 }
 
@@ -444,6 +449,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow_after_name: FlowId::NONE,
             by_alias: false,
             type_literal_depth: 0,
+            conditional_type_depth: 0,
             is_in_import_type_arguments: false,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
@@ -451,6 +457,7 @@ impl<'f, 's> Binder<'f, 's> {
             chain_answers: Default::default(),
             has_chain_answers: Default::default(),
             has_decorated_statements: has_decorated_statements(f),
+            has_signature_that_names_a_local: Default::default(),
             // Same limit as the parser. The checker walks whatever gets bound, and its time can be
             // quadratic or cubic in the depth.
             stack_check: bun_core::StackCheck::init()
@@ -2025,7 +2032,7 @@ impl<'f, 's> Binder<'f, 's> {
             self.b.expando_declarations.push(e);
         }
         self.expando_assignments = assignments;
-        self.b.expando_declarations.sort_unstable();
+        self.b.expando_declarations.sort_numbers();
     }
 
     fn list_nested_names(&mut self) {
@@ -2112,6 +2119,12 @@ impl<'f, 's> Binder<'f, 's> {
                 ) || b.is_visible_from(from, b.symbols[symbol.idx()].flags, SymFlags::VALUE))
             {
                 let local = &b.symbols[symbol.idx()];
+                if let ScopeKind::TypeParamList(_) | ScopeKind::Param(_) | ScopeKind::ReturnType(_) =
+                    from
+                    && !local.flags.contains(SymFlags::PARAMETER)
+                {
+                    self.has_signature_that_names_a_local.set(true);
+                }
                 let is_exported =
                     local.flags.contains(SymFlags::EXPORT_VALUE) && local.export_symbol.is_some();
                 return Some(if is_exported {
@@ -2154,6 +2167,7 @@ impl<'f, 's> Binder<'f, 's> {
                     .intersects(SymFlags::TYPE | SymFlags::FUNCTION_SCOPED_VARIABLE)
             {
                 cold_path();
+                self.has_signature_that_names_a_local.set(true);
                 return Some(symbol);
             }
             if name == known::arguments
@@ -2399,6 +2413,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.idents = idents;
+        self.b.has_signature_that_names_a_local = self.has_signature_that_names_a_local.get();
         let assigned = std::mem::take(&mut self.assigned);
         for &expr in &assigned {
             let symbol = self.b.expr_symbol[expr.idx()];
@@ -2408,21 +2423,21 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.assigned = assigned;
-        self.b.assignments.sort_unstable_by_key(|a| (a.0.0, a.1.0));
-        self.b.type_query_operands.sort_unstable();
+        self.b.assignments.sort_numbers();
+        self.b.type_query_operands.sort_numbers();
         // A pattern with a default is gone through for its own assignment and for the pattern around it.
-        self.b.assignment_patterns.sort_unstable();
+        self.b.assignment_patterns.sort_numbers();
         self.b.assignment_patterns.dedup();
         self.b.lists_assignment_patterns = true;
-        self.b.unchecked_exprs.sort_unstable();
-        self.b.unchecked_types.sort_unstable();
-        self.b.resolved_on_demand.sort_unstable();
-        self.b.free_idents.sort_unstable_by_key(|f| f.0);
-        self.b.yields.sort_unstable_by_key(|it| it.0);
-        self.b.exits.sort_unstable_by_key(|it| it.0);
-        self.b.alias_idents.sort_unstable_by_key(|a| a.0);
-        (self.b.idents_out_of_namespaces).sort_unstable_by_key(|it| it.0);
-        self.b.arguments_objects.sort_unstable();
+        self.b.unchecked_exprs.sort_numbers();
+        self.b.unchecked_types.sort_numbers();
+        self.b.resolved_on_demand.sort_numbers();
+        self.b.free_idents.sort_by_number(|f| f.0);
+        self.b.yields.sort_by_number(|it| it.0);
+        self.b.exits.sort_by_number(|it| it.0);
+        self.b.alias_idents.sort_by_number(|a| a.0);
+        (self.b.idents_out_of_namespaces).sort_by_number(|it| it.0);
+        self.b.arguments_objects.sort_numbers();
         // `checkUnmatchedJSDocParameters`: a function that refers to `arguments` is checked less
         // strictly.
         let f = self.f;
@@ -2461,7 +2476,7 @@ impl<'f, 's> Binder<'f, 's> {
             // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
             // on the order in which a hash map yields its entries.
             if !is_sorted {
-                self.b.entries[start..].sort_unstable_by_key(|e| e.1);
+                self.b.entries[start..].sort_short_by_number(|e| e.1);
             }
             debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
             self.b.tables.push(self.b.entries.len() as u32);
@@ -2494,7 +2509,7 @@ impl<'f, 's> Binder<'f, 's> {
         let dynamic =
             uses.filter(|u| u.kind.is_dynamic() && !u.kind.is_source_phase() && u.spec.is_some());
         let mut dynamic: Vec<(u32, Atom)> = dynamic.map(|u| (u.pos, u.spec)).collect();
-        dynamic.sort_by_key(|dynamic| dynamic.0);
+        dynamic.sort_by_number(|dynamic| dynamic.0);
         let dynamic = dynamic.iter().map(|dynamic| dynamic.1);
         self.b.specifiers.extend(dynamic);
         let mut seen = crate::util::FxHashSet::with_capacity_and_hasher(
@@ -2709,7 +2724,12 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Module(m) => self.module(m),
+            StmtKind::Module(m) => {
+                let outside = self.returns.len();
+                self.module(m);
+                // `forEachReturnStatement` doesn't visit a namespace.
+                self.returns.truncate(outside);
+            }
             StmtKind::Return(e) => {
                 self.returns.push(id.0);
                 let is_reached = self.flow != UNREACHABLE;
@@ -3061,6 +3081,12 @@ impl<'f, 's> Binder<'f, 's> {
                 self.flow_call(e);
             }
         }
+    }
+
+    fn call_flow_of_comma_operand(&mut self, e: ExprId) {
+        let before = self.flow;
+        self.maybe_call_flow(e);
+        self.b.has_calls_in_comma_expressions |= self.flow != before;
     }
 
     fn switch(&mut self, id: StmtId, expr: ExprId, cases: Span<CaseId>) {
@@ -3930,9 +3956,15 @@ impl<'f, 's> Binder<'f, 's> {
         if this_ty.is_some() {
             self.ty(this_ty);
         }
+        let mut may_infer_parameter_types = false;
         for p in f.params.iter() {
             self.b.param_fn[p.idx()] = id;
             let param = &self.f[p];
+            may_infer_parameter_types |= param.flags.contains(Flags::REST)
+                && !matches!(f.body, FnBody::None)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || !matches!(self.f[param.pat].kind, PatKind::Ident(_) | PatKind::Missing));
             // `bindParameterFlow`: the modifiers come first.
             let modifiers = self.f.param_modifiers(p);
             if self.has_decorators(modifiers) {
@@ -3985,14 +4017,19 @@ impl<'f, 's> Binder<'f, 's> {
                 self.pop_scope();
             }
         }
-        // `FullSignature`
-        if !self.f.jsdoc_types.is_empty() && self.f.jsdoc_type(JsDocTypeOwner::Fn(id)).is_some() {
-            if has_body_locals {
-                self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
-            }
-            self.jsdoc_type(JsDocTypeOwner::Fn(id));
-            if has_body_locals {
-                self.pop_scope();
+        if !self.f.jsdoc_types.is_empty() {
+            // `FullSignature`, `checkUnmatchedJSDocParameters`
+            for owner in [JsDocTypeOwner::Fn(id), JsDocTypeOwner::Arguments(id)] {
+                if self.f.jsdoc_type(owner).is_none() {
+                    continue;
+                }
+                if has_body_locals {
+                    self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
+                }
+                self.jsdoc_type(owner);
+                if has_body_locals {
+                    self.pop_scope();
+                }
             }
         }
         match f.body {
@@ -4036,7 +4073,9 @@ impl<'f, 's> Binder<'f, 's> {
             returns: IdList::new(rs, rl),
             end,
             contains_this: self.seen_this,
+            is_in_conditional_type: self.conditional_type_depth > 0,
             is_context_sensitive: false,
+            may_infer_parameter_types,
         };
         if yl != 0 {
             self.b.yields.push((id, IdList::new(ys, yl)));
@@ -4832,6 +4871,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.note_infer(self.f[expected].ty, InferPosition::MappedTemplate(checked));
                 }
+                self.conditional_type_depth += 1;
                 self.ty(check);
                 // `Resolve`: the `infer` type parameters can only be referenced in the true branch.
                 // Types in the `extends` type are still generic in them (`getOuterTypeParameters`),
@@ -4845,6 +4885,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(yes);
                 self.pop_scope();
                 self.ty(no);
+                self.conditional_type_depth -= 1;
             }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless
@@ -5697,11 +5738,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // Each side of a comma may be a call that asserts something or never returns.
             if op == BinOp::Comma {
-                self.maybe_call_flow(left);
+                self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
             if op == BinOp::Comma {
-                self.maybe_call_flow(right);
+                self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {
                 Parent::Expr(parent) if node != root => node = parent,

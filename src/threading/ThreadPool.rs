@@ -973,13 +973,6 @@ fn exit_spawn_failed(err: &std::io::Error) -> ! {
     bun_core::Global::crash()
 }
 
-// NOTE: a `prewarm_mimalloc_numa()` helper was tried here to call
-// `_mi_os_numa_node_count()` once on the spawning thread so workers don't race
-// the `/sys/devices/system/node/node%u` slow path, but mimalloc is built as
-// `-x c++` (see scripts/build/deps/mimalloc.ts `lang: "cxx"`) so that internal
-// symbol is C++-mangled (`_Z22_mi_os_numa_node_countv`) and not reachable via
-// `extern "C"`. Left for a follow-up that adds an `extern "C"` shim.
-
 impl ThreadPool {
     /// Warm the thread pool up to the given number of threads.
     /// https://www.youtube.com/watch?v=ys3qcbO5KWw
@@ -1374,21 +1367,11 @@ fn now_ns() -> u64 {
     // CLOCK_MONOTONIC nanoseconds; only used when `stats_enabled()`.
     #[cfg(unix)]
     {
-        // `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-        // (thin non-null pointer to a `#[repr(C)]` struct); the type encodes
-        // the only pointer-validity precondition, so `safe fn` discharges the
-        // link-time proof and the call needs no `unsafe` block.
-        unsafe extern "C" {
-            safe fn clock_gettime(
-                clk_id: libc::clockid_t,
-                tp: &mut libc::timespec,
-            ) -> core::ffi::c_int;
-        }
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        bun_core::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         (ts.tv_sec as u64)
             .wrapping_mul(1_000_000_000)
             .wrapping_add(ts.tv_nsec as u64)
@@ -1417,14 +1400,6 @@ impl Thread {
 
     /// Thread entry point which runs a worker for the ThreadPool
     fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Task>>) {
-        // No args, no preconditions; marks this OS thread as a mimalloc
-        // threadpool worker so deferred frees are processed eagerly. `safe fn`
-        // (Rust 2024) discharges the link-time proof so no `unsafe` block.
-        unsafe extern "C" {
-            safe fn mi_thread_set_in_threadpool();
-        }
-        mi_thread_set_in_threadpool();
-
         {
             let mut counter_buf = [0u8; 100];
             let int = COUNTER.fetch_add(1, Ordering::SeqCst);

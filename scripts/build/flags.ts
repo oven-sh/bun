@@ -13,7 +13,7 @@
 
 import { join } from "node:path";
 import { bunExeName, linksWithLld, type Config } from "./config.ts";
-import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./deps/mimalloc.ts";
+import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./darwin-allocator.ts";
 import { quote, slash } from "./shell.ts";
 import { loadFeatures } from "./trim/features.ts";
 import { ucrtServicingLibDir } from "./winsysroot.ts";
@@ -295,7 +295,7 @@ export const globalFlags: Flag[] = [
   {
     // cmake's Release/RelWithDebInfo build types append this to
     // CMAKE_<LANG>_FLAGS_<TYPE> automatically. Deps only see globalFlags, so
-    // it must be here — otherwise every assert() in boringssl/mimalloc/etc.
+    // it must be here — otherwise every assert() in boringssl/lsquic/etc.
     // stays live in release. (bun's own NDEBUG in `defines` below is
     // redundant after this, but harmless.)
     flag: "-DNDEBUG",
@@ -467,11 +467,6 @@ export const globalFlags: Flag[] = [
     flag: "-fno-stack-protector",
     when: c => c.unix && !c.darwin && !c.hardened,
     desc: "No stack protector (pin the toolchain-independent default)",
-  },
-  {
-    flag: "-DENABLE_AOT=0",
-    when: c => !c.aot,
-    desc: "No ahead-of-time compiler and no run time for its programs (wtf/PlatformEnable.h turns it on wherever the FTL is on)",
   },
   {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
@@ -653,7 +648,7 @@ export const globalFlags: Flag[] = [
     // EnableSplitLTOUnit flag or lld dies with "inconsistent LTO Unit
     // splitting". -fwhole-program-vtables (above) defaults the split ON for
     // C++ on ELF targets but it's a cxx-only flag, so the C modules
-    // (lsquic, mimalloc, boringssl's .c files, ...) would disagree. Force it
+    // (lsquic, boringssl's .c files, ...) would disagree. Force it
     // OFF everywhere instead of on: split LTO units shunt every module's
     // vtables + type metadata into a merged regular-LTO half — a serial
     // merged module, which is exactly what ThinLTO is supposed to avoid.
@@ -1114,7 +1109,7 @@ export const linkerFlags: Flag[] = [
     // (no source inputs, /link separator), so on arm64 lld-link would
     // autodetect x64 and reject every arm64 input. CMake's Windows-MSVC
     // platform module always set /machine: from CMAKE_SYSTEM_PROCESSOR,
-    // which is why the pre-ninja build never needed this in BuildBun.cmake.
+    // which is why the CMake build never needed this in BuildBun.cmake.
     flag: c => `/machine:${c.arm64 ? "arm64" : "x64"}`,
     when: c => c.windows,
     desc: "Target machine type for lld-link (required on arm64; x64 hosts default correctly but explicit is harmless)",
@@ -1168,7 +1163,7 @@ export const linkerFlags: Flag[] = [
       // equivalent). Helps .rdata the same way --icf handles .rodata.cst on ELF.
       "/OPT:lldtailmerge",
       // 512-byte section file alignment (default is 4 KB). Was present in
-      // the pre-ninja CMake config; harmless to page-in cost since sections
+      // the old CMake config; harmless to page-in cost since sections
       // are few and large.
       "/FILEALIGN:0x200",
       "/DEBUG:FULL",
@@ -1418,7 +1413,7 @@ export const linkerFlags: Flag[] = [
     // BunSignalActions.cpp: __wrap_abort puts the crash handler back, so that a
     // failed assertion is reported under a listener for SIGABRT.
     flag: "-Wl,--wrap=abort",
-    when: c => c.aot && (c.linux || c.freebsd) && !c.asan,
+    when: c => (c.linux || c.freebsd) && !c.asan,
     desc: "Report abort() in a compiled program whatever handles SIGABRT",
   },
   {
@@ -1593,7 +1588,7 @@ export const linkerFlags: Flag[] = [
 
   // ─── Symbols / exports ───
   // These reference files on disk — linkDepends() lists the same paths
-  // so ninja relinks when they change (cmake's LINK_DEPENDS equivalent).
+  // so a change to one relinks (cmake's LINK_DEPENDS equivalent).
   {
     flag: c => `/DEF:${slash(join(c.cwd, "src/symbols.def"))}`,
     when: c => c.windows,
@@ -1770,7 +1765,7 @@ export function orderFilePath(cfg: Pick<Config, "buildDir">): string {
 /**
  * Whether the link writes its map(s); mirrors the map flags above (linux and
  * freebsd: the `-Map` entry, darwin: `-dead_strip`, windows: `/lldmap` + `/map`).
- * `linkerMapOutputs()` names them: bun.ts declares those to ninja as the link's
+ * `linkerMapOutputs()` names them: bun.ts declares those as the link's
  * outputs, and ci.ts ships them in the profile zip — on windows the trace-order
  * step cannot work without them (see the `/lldmap` entry).
  */
@@ -1810,12 +1805,9 @@ export function versionScriptPath(cfg: Pick<Config, "cwd" | "freebsd">): string 
   return join(cfg.cwd, "src", cfg.freebsd ? "linker-freebsd.lds" : "linker.lds");
 }
 
-/**
- * Whether BunSignalActions.cpp defines functions of libc: with the ahead-of-time compiler's run time, on glibc and musl.
- * A sanitizer's run time defines them itself.
- */
-export function definesLibcFunctions(cfg: Pick<Config, "aot" | "linux" | "abi" | "asan">): boolean {
-  return cfg.aot && cfg.linux && cfg.abi !== "android" && !cfg.asan;
+/** Whether BunSignalActions.cpp defines functions of libc: on glibc and musl. A sanitizer's run time defines them itself. */
+export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">): boolean {
+  return cfg.linux && cfg.abi !== "android" && !cfg.asan;
 }
 
 /** A second, anonymous version script: the names in it are exported without a version. */
@@ -1834,8 +1826,8 @@ export function exportListPath(cfg: Pick<Config, "buildDir">): string {
 }
 
 /**
- * Files the linker reads via flags above. Return as implicit inputs so
- * ninja relinks when exported symbols / version script change.
+ * Files the linker reads via flags above. Return as implicit inputs, to
+ * relink when exported symbols / version script change.
  * CMake tracks these via set_target_properties LINK_DEPENDS.
  *
  * The release symbol ordering file is one of them on every target that uses
@@ -1933,6 +1925,7 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "src/jsc/bindings/v8"),
     join(cwd, "src/jsc/modules"),
     join(cwd, "src/js/builtins"),
+    join(cwd, "src/malloc/include"),
     join(cwd, "src/runtime/napi"),
     join(cwd, "src/uws_sys"),
     // The uv_* ABI that native addons are compiled against.
@@ -1941,10 +1934,6 @@ export function bunIncludes(cfg: Config): string[] {
     vendorDir,
     // NODEJS_HEADERS_PATH comes from the nodejs dep; added separately
   ];
-
-  if (cfg.windows) {
-    includes.push(join(cwd, "src/jsc/bindings/windows"));
-  }
 
   return includes;
 }
@@ -1977,18 +1966,6 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,
     desc: "Defines the C functions that trimming cuts to remove TLS",
-  },
-  {
-    file: "packages/bun-usockets/src/quic.cpp",
-    extraFlags: keepTrimmedFunctions,
-    when: c => c.trimmable && c.lto,
-    desc: "Defines the C functions that trimming cuts to remove HTTP/3",
-  },
-  {
-    file: "src/jsc/bindings/windows/rescle.cpp",
-    extraFlags: "/EHsc",
-    when: c => c.windows,
-    desc: "Vendored electron/rcedit; VersionInfo ctor throws std::system_error caught in OnEnumResourceLanguage. Self-contained throw/catch — already excluded from PCH",
   },
   {
     file: "src/jsc/bindings/highway_brotli.cpp",

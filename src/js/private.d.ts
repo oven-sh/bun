@@ -25,27 +25,6 @@ declare module "bun" {
         foundRows?: boolean;
         transform?: any;
       };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the sqlite path
-     */
-    type DefinedSQLiteOptions = Define<Bun.SQL.SQLiteOptions> & {
-      filename: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the postgres, mysql or mariadb path
-     */
-    type DefinedPostgresOrMySQLOptions = Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
-      sslMode: import("internal/sql/options").SSLMode;
-      channelBinding: ChannelBinding;
-      foundRows: boolean;
-      query: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
   }
 }
 
@@ -89,8 +68,8 @@ declare module "bun" {
   namespace Serve {
     interface NodeHTTPServeOptions<WebSocketData> extends HostnamePortServeOptions<WebSocketData> {
       unix?: string;
+      fd?: number;
       onNodeHTTPRequest(
-        bunServer: Server<WebSocketData>,
         url: string,
         method: string,
         dispatchBits: number,
@@ -334,11 +313,13 @@ declare module "node:net" {
       connectionListener?: () => void,
     ): this;
     server: Server | null;
+    _server: Server | undefined;
   }
 
   interface Server {
     _handle: Bun.SocketListener<Socket> | null;
     _connections: number;
+    _emitCloseIfDrained(): void;
   }
 }
 
@@ -436,7 +417,7 @@ declare var TextEncoder: {
 
 // Host classes under their public names: the built-ins table binds a native class to the path of its type.
 
-// src/jsc/bindings/webcore/JSEventTarget.cpp
+// src/jsc/webcore/EventTarget.rs
 interface EventTarget {
   addEventListener<E>(
     type: string,
@@ -455,7 +436,7 @@ declare var EventTarget: {
   prototype: EventTarget;
 };
 
-// src/jsc/bindings/webcore/JSAbortSignal.cpp
+// src/jsc/webcore/AbortSignal.rs
 interface AbortSignal extends EventTarget {
   readonly aborted: boolean;
   readonly reason: unknown;
@@ -471,7 +452,7 @@ declare var AbortSignal: {
   any(signals: Iterable<AbortSignal>): AbortSignal;
 };
 
-// src/jsc/bindings/webcore/JSAbortController.cpp
+// src/jsc/webcore/AbortController.rs
 interface AbortController {
   readonly signal: AbortSignal;
   abort(reason?: unknown): void;
@@ -610,7 +591,7 @@ declare var ReadableStreamDefaultReader: {
   new <R = any>(stream: ReadableStream<R>): ReadableStreamDefaultReader<R>;
 };
 
-// src/jsc/bindings/webcore/JSMessagePort.cpp
+// src/jsc/webcore/MessagePort.rs
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
@@ -630,7 +611,7 @@ declare var MessagePort: {
   new (): MessagePort;
 };
 
-// src/jsc/bindings/webcore/JSMessageChannel.cpp
+// src/jsc/webcore/MessageChannel.rs
 interface MessageChannel {
   readonly port1: MessagePort;
   readonly port2: MessagePort;
@@ -640,7 +621,7 @@ declare var MessageChannel: {
   new (): MessageChannel;
 };
 
-// src/jsc/bindings/webcore/JSWebSocket.cpp
+// src/runtime/webcore/WebSocket.rs
 interface WebSocket extends EventTarget {
   readonly url: string;
   readonly readyState: number;
@@ -1117,6 +1098,8 @@ declare namespace $Node {
     /** -2: shut down, -1: detached, 0: closed, 1: established, 2: connecting. */
     readonly readyState: number;
     readonly bytesWritten: number;
+    /** The bytes that the kernel has not taken yet, sealed TLS records too. */
+    readonly writeQueueSize: number;
     readonly fd: number;
     readonly listener: ListenerHandle | undefined;
     readonly authorized: boolean;
@@ -1209,20 +1192,26 @@ declare namespace $Node {
 
   /** The native `H2FrameParser` of `node:http2`: src/runtime/api/bun/h2_frame_parser.bind.ts, h2_frame_parser.rs. */
   interface H2FrameParser {
-    /** The stream's id, or -1. `undefined` where the session has gone. */
     request(
       streamId: number,
       context: unknown,
       headers: object,
       sensitiveNames: object,
       options?: object,
-    ): number | undefined;
-    setNativeSocket(socket: unknown): void;
-    /** `false`: too many pings wait for their acknowledgement. */
-    ping(payload: ArrayBufferView): boolean;
-    altsvc(origin: string, alt: string, streamId: number): void;
-    origin(origins: string | string[]): void;
-    goaway(code: number, lastStreamId?: number, opaqueData?: ArrayBufferView): void;
+      informational?: boolean,
+    ): undefined;
+    /** Throws what `request()` would throw for these headers. */
+    validateRequest(headers: object): undefined;
+    setNativeSocket(socket: unknown): undefined;
+    /** Adds `entry` to `pending` in the order of the frames. `false`: too many pings wait for their acknowledgement, or the session is over. */
+    ping<T>(payload: ArrayBuffer | SharedArrayBuffer | ArrayBufferView, pending: T[], entry: T): boolean;
+    altsvc(origin: string, alt: string, streamId: number): undefined;
+    origin(origins: string | string[]): undefined;
+    goaway(
+      code: number,
+      lastStreamId: number,
+      opaqueData: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
+    ): undefined;
     getCurrentState(): {
       effectiveLocalWindowSize: number;
       effectiveRecvDataLength: number;
@@ -1235,14 +1224,17 @@ declare namespace $Node {
       outboundQueueSize: number;
     };
     getFrameCounters(): { framesReceived: number; framesSent: number };
-    settings(settings: object): boolean;
-    setLocalWindowSize(windowSize: number): void;
-    read(data: ArrayBufferView): void;
-    /** How many bytes still wait. */
-    flush(): number;
-    detach(): void;
-    rstStream(streamId: number, code: number): true | undefined;
-    /** `false`: there is no such stream. Otherwise what became of the write. */
+    /** Adds `entry` to `pending` in the order of the frames. */
+    settings<T>(settings: object, pending: T[], entry: T): undefined;
+    setLocalWindowSize(windowSize: number): undefined;
+    read(data: ArrayBuffer | SharedArrayBuffer | ArrayBufferView): undefined;
+    /** Parses now what arrived inside a write and waits for its turn. */
+    readHeldInput(): undefined;
+    /** How many bytes still wait. `socketDrained`: a socket written in JS takes bytes again. */
+    flush(socketDrained?: boolean): number;
+    detach(keepOutput?: boolean): undefined;
+    rstStream(streamId: number, code: number): undefined;
+    /** `false`: no such stream can send, and the parser calls `callback`. Otherwise what became of the write. */
     writeStream(
       streamId: number,
       data: string | ArrayBufferView,
@@ -1251,27 +1243,34 @@ declare namespace $Node {
       callback: (error?: Error | null) => void,
       deferCallback?: boolean,
     ): number | false;
-    sendTrailers(streamId: number, headers: object, sensitiveNames: object): void;
-    noTrailers(streamId: number): void;
-    setStreamReading(streamId: number, reading: boolean): void;
+    sendTrailers(streamId: number, headers: object, sensitiveNames: object): undefined;
+    noTrailers(streamId: number): undefined;
+    setStreamReading(streamId: number, reading: boolean): undefined;
     getStreamContext(streamId: number): unknown;
-    setStreamContext(streamId: number, context: unknown): void;
-    getEndAfterHeaders(streamId: number): boolean;
-    getStreamState(streamId: number): {
-      localWindowSize: number;
-      state: number;
-      localClose: number;
-      remoteClose: number;
-      sumDependencyWeight: number;
-      weight: number;
-    };
+    setStreamContext(streamId: number, context: unknown): undefined;
+    /** `undefined`: there is no such stream. */
+    getStreamState(streamId: number):
+      | {
+          localWindowSize: number;
+          state: number;
+          localClose: number;
+          remoteClose: number;
+          sumDependencyWeight: number;
+          weight: number;
+        }
+      | undefined;
+    hasOpenStreams(): boolean;
+    hasRejectedSend(): boolean;
+    isStreamClosed(streamId: number): boolean;
+    /** `unread`: the stream is closed and waits for a reader. */
+    releaseStream(streamId: number, unread?: boolean): boolean;
     bufferSize(): number;
-    setNextStreamID(id: number): void;
-    /** Calls `callback` with the context of every stream that has one. */
-    forEachStream(callback: (stream: never) => void, thisValue?: unknown): void;
-    emitErrorToAllStreams(code: number): void;
-    emitAbortToAllStreams(): void;
-    /** -1 when the ids have run out. */
+    setNextStreamID(id: number): undefined;
+    /** `unread`: the streams released as such that are still alive. Otherwise those whose close was not delivered yet. Only streams with a context. */
+    forEachStream(callback: (stream: never, isClosed: boolean) => void, unread?: boolean): undefined;
+    emitErrorToAllStreams(code: number): undefined;
+    refusePushesAbove(lastStreamId: number): undefined;
+    /** -1: the ids have run out. 0: the peer's limit of concurrent streams is reached. */
     getNextStream(): number;
     /** The promised id, or -1. */
     pushPromise(streamId: number, promisedId: number, headers: object, sensitiveNames: object): number;
@@ -1315,6 +1314,9 @@ declare namespace $Node {
   /** The native `SecureContext`, an SSL_CTX: src/runtime/api/bun/SecureContext.bind.ts, SecureContext.rs. */
   interface NativeSecureContext {
     addCACert(pem: string | ArrayBufferView): void;
+    getTicketKeys(): ArrayBuffer | ArrayBufferView;
+    setSessionIdContext(name: string): void;
+    setTicketKeys(keys: ArrayBuffer | SharedArrayBuffer | ArrayBufferView): void;
   }
   interface NativeSecureContextConstructor {
     new (options?: object): NativeSecureContext;
@@ -1420,7 +1422,6 @@ interface $BunModules {
   "internal/html": $ModuleValue<typeof import("./internal/html")>;
   "internal/http": $ModuleValue<typeof import("./internal/http")>;
   "internal/http/FakeSocket": $ModuleValue<typeof import("./internal/http/FakeSocket")>;
-  "internal/http1_server_fallback": $ModuleValue<typeof import("./internal/http1_server_fallback")>;
   "internal/inspector/cdp": $ModuleValue<typeof import("./internal/inspector/cdp")>;
   "internal/linkedlist": $ModuleValue<typeof import("./internal/linkedlist")>;
   "internal/net/isIP": $ModuleValue<typeof import("./internal/net/isIP")>;
@@ -1520,6 +1521,7 @@ interface $BunModules {
   "internal/webstreams_adapters": $ModuleValue<typeof import("./internal/webstreams_adapters")>;
   "internal/worker/messaging": $ModuleValue<typeof import("./internal/worker/messaging")>;
   "internal/worker/stdio": $ModuleValue<typeof import("./internal/worker/stdio")>;
+  "internal/zip": $ModuleValue<typeof import("./internal/zip")>;
   "isomorphic-fetch": $ModuleValue<typeof import("./thirdparty/isomorphic-fetch")>;
   "node-fetch": $ModuleValue<typeof import("./thirdparty/node-fetch")>;
   "node:_http_agent": $ModuleValue<typeof import("./node/_http_agent")>;
@@ -2325,16 +2327,14 @@ declare namespace $Node {
     [name: string]: string | string[] | undefined;
   }
 
-  /** What `ServerResponse` calls on the object that puts its bytes on the wire: a `NodeHTTPResponse`, or the stand-in of `internal/http1_server_fallback`. */
+  /** What `ServerResponse` calls on the object that puts its bytes on the wire. */
   interface HttpResponseHandle {
     /** `NodeHTTPResponseFlags` */
     readonly flags: number;
     readonly finished: boolean;
-    readonly aborted: boolean;
     readonly bufferedAmount: number;
     get onwritable(): HttpDrainCallback | undefined;
     set onwritable(callback: HttpDrainCallback | null | undefined);
-    cork(callback: () => void): void;
     writeContinue(): void;
     writeInformational(chunk: HttpChunk, encoding?: string | null): void;
     writeHead(
@@ -2355,6 +2355,18 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number;
+    /** The head and the first chunk. The answer is that of `write()`. */
+    writeHeadAndWrite(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      callback: HttpDrainCallback | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number;
     /** Negative when the socket did not take all of it: `callback` runs once it has drained. */
     write(
       chunk: HttpChunk | null | undefined,
@@ -2362,12 +2374,7 @@ declare namespace $Node {
       callback: HttpDrainCallback | null | undefined,
       strictContentLength: number | undefined,
     ): number;
-    end(
-      chunk: HttpChunk | null | undefined,
-      encoding: string | null | undefined,
-      callback: undefined,
-      strictContentLength: number | undefined,
-    ): number;
+    end(chunk?: HttpChunk | null, encoding?: string | null, callback?: undefined, strictContentLength?: number): number;
     flushHeaders(): void;
     abort(): void;
   }
@@ -2385,19 +2392,30 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number | undefined;
+    /** `writeHeadAndWrite` where the arguments are the usual ones. `undefined`: nothing was written. */
+    writeFirstChunk(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number | undefined;
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody(strictContentLength: number | undefined): number | undefined;
     /** `NodeHTTPBodyReadState` */
     readonly hasBody: number;
-    readonly upgraded: boolean;
     /** `event` is a `NodeHTTPResponseAbortEvent`. */
     ondata: ((chunk: Buffer | undefined, isLast: boolean, event: number) => void) | undefined;
     onabort: ((event: number) => void) | undefined;
-    getBytesWritten(): number;
-    ref(): void;
-    unref(): void;
     pause(): boolean;
     resume(): boolean;
-    pauseReads(): void;
     notifyWhenReadParsed(): boolean;
+    setTrailers(trailers: string): void;
+    /** The turn of a pipelined response: it takes the connection and sends what it held. False if it can't be sent. */
+    start(): boolean;
     takeRequestTrailers(lenient: boolean): string[] | undefined;
     takeRawHeaders(headers: IncomingHttpHeaders | null): string[] | undefined;
     headersObject(): IncomingHttpHeaders | undefined;
@@ -2407,48 +2425,37 @@ declare namespace $Node {
 
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
-    onclose: (() => void) | undefined;
-    ondrain: (() => void) | undefined;
-    ondata: ((chunk: Buffer | undefined, last: boolean) => void) | undefined;
+    /** With the socket: the connection is open, and it's the socket's from here on. */
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
-    readonly bytesWritten: number;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;
-    readonly remoteAddress: SocketAddressInfo | null;
-    readonly localAddress: SocketAddressInfo | null;
-    readonly secureEstablished: boolean;
-    readonly servername: string | null;
-    readonly authorizationError: string | null;
-    readonly peerCertVerified: boolean;
-    readonly hasQueuedTunnelReads: boolean;
-    readonly closedWithUnsentData: boolean | undefined;
     readonly closeError: (Error & { errno: number; code: string }) | undefined;
     readonly peerEnded: boolean;
     /** The FIN of `end()` has left, rather than waiting for queued bytes. */
     readonly finSent: boolean;
-    /** No member of the native class. The server asks for it where it reports a dropped connection. */
-    readonly localPort?: number;
+    /** A close can wait for ciphertext that the peer doesn't take. */
+    readonly mayCloseLate: boolean;
     close(): void;
-    reset(): void;
-    /** Whether the kernel took all of it. */
-    write(data: HttpChunk | undefined, encoding?: string | null): boolean | number;
-    end(destroySoon?: boolean): void;
-    upgradeToTunnel(hasBody: boolean, response: NodeHTTPResponse): void;
-    readStop(): void;
-    readStart(): void;
-    setResponseTrailers(trailers: string): void;
+    leaveHttp(resumes: boolean): boolean;
+    leaveHttpAfterBody(): void;
+    setRawReads(enabled: boolean): void;
     isRequestTimedOut(headersTimeout: number, requestTimeout: number): boolean;
-    startPipelinedResponse(response: HttpResponseHandle, isAncient: boolean, connectionClose: boolean): boolean;
     stopParsing(): void;
-    closeWhenDrained(): void;
+    detachParser(restOfReadTaken: boolean): void;
+    detachParserAfterRead(): void;
+    /** Whether the connection ended in the middle of a message. */
+    finishParsing(): boolean;
     closeIfIdle(): boolean;
+    /** Defines the first three accessors of `from` on `to`. */
+    copyAccessors(to: object, from: object): void;
   }
 
   interface Timeout {
     _idleTimeout: number;
   }
 
-  /** What `Bun.serve()` returns: the native classes `HTTPServer`, `HTTPSServer`, `DebugHTTPServer`, `DebugHTTPSServer`. */
+  /** What `Bun.serve()` returns: the native classes `HTTPServer` and `HTTPSServer`. */
   interface NativeHTTPServer {
     readonly address: SocketAddressInfo | string | null;
     readonly hostname: string | undefined;
@@ -2574,7 +2581,7 @@ declare module "node:string_decoder" {
 }
 // #endregion node:http
 
-// src/jsc/bindings/webcore/JSPerformance*.cpp.
+// src/jsc/webcore/Performance*.rs
 interface PerformanceEntry {
   readonly name: string;
   readonly entryType: string;
@@ -2678,7 +2685,7 @@ declare namespace $Bindgen {
   }
 }
 
-// src/jsc/bindings/webcore/JSWorker.cpp
+// src/jsc/webcore/Worker.rs
 interface Worker extends EventTarget {
   readonly threadId: number;
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
@@ -2779,7 +2786,7 @@ declare namespace $Bindgen {
     destroy(error?: unknown): void;
     sendHeaders(kind: number, headers: unknown, flags: number): boolean;
     stopSending(code: bigint | number): void;
-    resetStream(code: bigint | number): void;
+    resetStream(code: bigint | number): boolean;
     abortForDestroy(stopCode: bigint | number | undefined, resetCode: bigint | number | undefined): void;
     setPriority(packed: number): void;
     getPriority(): number;

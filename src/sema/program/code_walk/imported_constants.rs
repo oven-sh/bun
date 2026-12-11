@@ -5,7 +5,7 @@ use crate::hir::ExprFlags;
 use crate::hir::ImportPhase;
 use crate::module_format::ModuleFormat;
 use crate::resolve::{CodeResolution, SiteResolution};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -642,7 +642,7 @@ fn find_files_stored_by_mocks<'s>(
     };
     whole.retain(|file| !has_every_export(file));
     variables.retain(|(file, _)| !has_every_export(file) && !whole.contains(file));
-    variables.sort_unstable();
+    variables.sort_numbers();
     let whole = whole.into_iter();
     let mut found: Vec<_> = whole.map(|it| (it, StoredByMocks::EveryExport)).collect();
     for of_file in variables.chunk_by(|variable, next| variable.0 == next.0) {
@@ -653,7 +653,7 @@ fn find_files_stored_by_mocks<'s>(
         };
         let mut all: Vec<SymbolId> = known.to_vec();
         all.extend(of_file.iter().map(|variable| variable.1));
-        all.sort_unstable();
+        all.sort_numbers();
         all.dedup();
         let all = slice_in(&all, context.session.arena());
         found.push((file, StoredByMocks::Variables(all)));

@@ -162,7 +162,7 @@ pub enum ReadState {
     /// Received a 0-byte read, or the reader's limit or byte budget is used up: nothing more will be read
     Eof,
 
-    /// Received an EAGAIN
+    /// Received an EAGAIN, or a socket has had its share of this turn of the event loop
     Drained,
 }
 

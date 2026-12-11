@@ -207,8 +207,11 @@ impl Checker<'_, '_> {
 
     /// Marks `start` to `end` as a range `checkSourceFile` never visits. Diagnostics that a pass reports there are
     /// removed.
-    pub(super) fn never_check(&self, start: u32, end: u32) {
-        self.never_checked.borrow_mut().push((start, end));
+    pub(super) fn never_check(&self, file: FileId, start: u32, end: u32) {
+        // Not where a query checks an expression of another file.
+        if self.task.file == Some(file) {
+            self.never_checked.borrow_mut().push((start, end));
+        }
     }
 
     /// The ranges of `never_check` in the file that was checked last, where `Files::brings_declarations`. In a build they hold
@@ -318,6 +321,7 @@ impl Checker<'_, '_> {
         let specifiers = hir.specifier_expressions.iter().copied();
         for specifier in specifiers.chain(required.filter(|e| e.is_some())) {
             self.never_check(
+                file,
                 self.start_of(file, specifier),
                 self.end_of_expr(file, specifier),
             );
@@ -336,7 +340,7 @@ impl Checker<'_, '_> {
         let mut visited = Vec::new();
         self.ranges_visited_by_queries(file, node, &mut visited);
         for (from, to) in parts_outside(range, visited) {
-            self.never_check(from, to);
+            self.never_check(file, from, to);
         }
     }
 
@@ -371,6 +375,7 @@ impl Checker<'_, '_> {
                             self.never_check_deferred_types(file, hir.node(argument));
                         } else {
                             self.never_check(
+                                file,
                                 hir[argument].pos,
                                 self.end_of_type_node(file, argument),
                             );
@@ -652,7 +657,7 @@ impl Checker<'_, '_> {
         s: StmtId,
         decls: Span<VarDeclId>,
     ) {
-        if !self.check_grammar_modifiers(file, s)
+        if (self.hir(file).stmt_modifiers(s).is_empty() || !self.check_grammar_modifiers(file, s))
             && !self.check_grammar_variable_declaration_list(file, s, decls)
         {
             self.check_grammar_for_disallowed_block_scoped_variable_statement(file, s, decls);
@@ -1065,6 +1070,14 @@ impl Checker<'_, '_> {
     /// diagnostics are kept. Runs after all passes.
     pub(super) fn remove_diagnostics_in_unchecked_ranges(&mut self, file: FileId) {
         let hir = self.hir(file);
+        // Whether something has resolved the type node depends on which files were checked before.
+        let is_unvisited = |start| {
+            let mut nodes = self.unvisited_type_nodes.iter();
+            nodes.any(|&node| (hir[node].pos..hir[node].end).contains(&start))
+        };
+        if (self.reported.iter()).any(|d| d.file == file && is_unvisited(d.start)) {
+            self.discard_task_unless_it_sees_earlier_visits(file);
+        }
         let discarded = self.ranges_checked_discarding(file);
         let never_checked = [&self.never_checked.borrow()[..], &discarded[..]].concat();
         let mut drops_discarded = false;

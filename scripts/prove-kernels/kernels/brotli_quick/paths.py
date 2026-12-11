@@ -11,6 +11,7 @@ from prover.ir.semantics import bits_of, zeros_in_front
 from prover.ir.staged import Stage, resized
 from prover.values import Value, formula
 
+from .search import follows
 from .world import CHUNK, MARGIN, PATH_END, PATHS, Step, down, least, log2, most, number, order
 from .world import by_induction, provided, up, wide
 
@@ -42,6 +43,45 @@ class Rework(Step):
     def are_few(self, a, count, at, early):
         """Each takes two bytes."""
         return And(UGE(at + MARGIN, a.chunk_start), ULE(2 * (count - 2) + a.chunk_start, 2 * early + at + MARGIN))
+
+
+class Absorb(Step):
+    writes = PATHS[:3]
+
+    def pre(self, s, a):
+        facts = self.w.frame(a) | {"some": ULT(vars(a)["from"], a.to)}
+        return facts | self.w.path(s, a, "path", vars(a)["from"], a.to, 0)
+
+    def post(self, s, a, new, result):
+        return self.w.path(s, a, "path", vars(a)["from"], result, 0)
+
+    def cuts(self, a):
+        w, from_, names = self.w, vars(a)["from"], " ".join(PATHS[:3])
+
+        def outer(s):
+            i, last = now(s, "i last")
+
+            def is_left(it):
+                match = w.get(s, "path.ends", If(it == i, last, it - 1)), *(w.get(s, part, it) for part in PATHS[:3])
+                is_fine = follows(w, *match, most(a.covered, a.mark), a.chunk_start - 256, a.top)
+                return Implies(order(i, it, a.to - 1), And(w.have(s, names, it), is_fine))
+
+            facts = {"i": order(wide(from_), s["last"], s["i"] - 1, wide(a.to) - 1)} | self.post(s, a, a, last + 1)
+            return facts | w.each(s, names, is_left, " left")
+
+        def extending(s):
+            (start, distance), first = now(s, "start distance"), w.get(s, "path.starts", resized(s["i"]))
+            return {"start": And(ULE(s["start"], wide(first)), w.is_before(distance, start), ULE(s["back"], 32))}
+
+        def dropping(s):
+            is_earlier = ULE(w.get(s, "path.ends", resized(s["last"])), w.get(s, "path.ends", resized(s["began"])))
+            return {"last": And(order(wide(from_), s["last"], s["began"]), is_earlier)}
+
+        return [
+            Loop("i < to;", outer, up("i"), note=lambda s: {"began": s["last"]}),
+            Loop("start -= back)", extending, lambda s: s["start"] + s["back"], defined=["start", "back"]),
+            Loop("while (last > from", dropping, lambda s: s["last"]),
+        ]
 
 
 class CopyMatches(Step):
@@ -609,4 +649,4 @@ class AddWords(Rework):
         ]
 
 
-STEPS = [CopyMatches, Join, AddRuns, FillGap, FindPromising, Repeat, SplitAtDictionaryEnd, AddWords]
+STEPS = [Absorb, CopyMatches, Join, AddRuns, FillGap, FindPromising, Repeat, SplitAtDictionaryEnd, AddWords]

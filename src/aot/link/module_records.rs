@@ -21,10 +21,12 @@ use crate::ir::{
     DataId, FunctionId, Id, IdMap, InParallel, LayoutId, LayoutKey, ModuleId, StringId,
     StringTable, VariableId, VariableKey, for_each_mut,
 };
+use crate::load::loaders::BY_NAME;
+use crate::load::module_paths::requested_loader;
 use crate::load::sources::parsed_source;
 use crate::load::{PerProject, ProgramFile, ProjectId, SourceKind};
 use crate::lower::{KeptBetweenWays, find_file_that_asks_mock};
-use crate::module_keys::type_attribute_of;
+use crate::module_keys::{has_form_suffix, type_attribute_of};
 use crate::modules::{
     self, ExportBinding, ExportLookup, ImportBinding, Interop, ModuleFailureKind, ModuleGraph,
     ModuleKind, ModuleRef, Shape, Spelling, SyntheticExportRule, compare_code_units,
@@ -36,6 +38,7 @@ use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -1239,6 +1242,19 @@ impl RecordBuilder<'_, '_, '_> {
                 let own = ModuleRef::File(file.file);
                 record.flags |= self.planned_flags(file.project, own);
                 record.exposes_global_object = graph.exposes_global_object(own);
+                let file_name = files.module(file.file).file_name();
+                let with_query =
+                    parsed_source(files, file.file).and_then(|it| it.file_with_query.as_ref());
+                let query = with_query.map_or(&b""[..], |it| &*it.query);
+                let asked_for = files.compiled(file.file).map_or(BY_NAME, |it| it.loader);
+                let loader =
+                    requested_loader(asked_for, with_query.map_or(file_name, |it| &*it.file));
+                if sources.is_second_form(file.file)
+                    && has_form_suffix(sources.public_path(file.file), file_name, query, loader)
+                {
+                    let attribute = type_attribute_of(loader).as_bytes();
+                    record.type_attribute = Some(self.strings.intern(attribute));
+                }
                 record.data = find_program_id(fragment.data, &ids.data);
                 self.fill_export_table_record(file, &mut record);
             }
@@ -1283,6 +1299,21 @@ impl RecordBuilder<'_, '_, '_> {
             }
             ModuleKind::Runtime | ModuleKind::External => {
                 unreachable!("a file is never a Runtime or External module")
+            }
+        }
+        // The engine refuses code that names a variable of a module to which no request or load leads. This request evaluates nothing.
+        for &named in &fragment.files_named_without_load {
+            let target = input.id_of(file.project, ModuleRef::File(named));
+            if !record.requests.iter().any(|it| it.target == target) {
+                record.requests.push(generated::ModuleRequest {
+                    target,
+                    phase: ImportPhase::Evaluation,
+                    is_dynamic_star_export: false,
+                    kind: ModuleRequestKind::Require,
+                    completes: false,
+                    is_hoisted: false,
+                    star_place: None,
+                });
             }
         }
         record
@@ -1438,7 +1469,7 @@ impl RecordBuilder<'_, '_, '_> {
         if says_nothing_new || places.contains(&modules::NO_STAR_PLACE) {
             places.clear();
         }
-        places.sort_unstable();
+        places.sort_numbers();
         let rank_of = |request: &modules::ModuleRequest| {
             let is_ranked = is_star(request) && !places.is_empty();
             is_ranked.then(|| places.partition_point(|&place| place < request.star_place) as u32)

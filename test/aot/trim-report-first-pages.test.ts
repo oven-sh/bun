@@ -232,7 +232,7 @@ describe.concurrent("a signal that exists brings what a listener that throws nee
   });
 });
 
-// Whoever adds a listener brings the warning about too many of them (JSEventTarget.cpp), and what that needs of `process`.
+// Whoever adds a listener brings the warning about too many of them (EventTarget.rs), and what that needs of `process`.
 describe.concurrent("a listener that is added brings the warning about too many listeners", () => {
   const inServer = (handler: string) => `Bun.serve({ port: 3000, ${handler} });`;
   test.each([

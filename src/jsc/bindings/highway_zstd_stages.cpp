@@ -34,7 +34,9 @@ template<class T, size_t N> using Lanes __attribute__((ext_vector_type(N))) = T;
 using U8x8 = Lanes<uint8_t, 8>;
 using U8x16 = Lanes<uint8_t, 16>;
 using U8x32 = Lanes<uint8_t, 32>;
+using I8x16 = Lanes<int8_t, 16>;
 using I8x32 = Lanes<int8_t, 32>;
+using U16x8 = Lanes<uint16_t, 8>;
 using U16x16 = Lanes<uint16_t, 16>;
 using I16x16 = Lanes<int16_t, 16>;
 using U32x8 = Lanes<uint32_t, 8>;
@@ -43,15 +45,17 @@ using F32x8 = Lanes<float, 8>;
 
 // See src/highway/zstd_stages.rs, which also checks the values.
 struct Effort {
-    bool is_single, is_narrow;
-    uint8_t short_len, cut;
+    bool is_single, is_hasty, is_narrow;
+    uint8_t short_len, cut, wide_below;
     uint16_t narrow_from, all_from, second_from, repeats_from, records_from;
 };
 
 struct Trend {
-    uint32_t repeating, idle;
+    uint32_t repeating, idle, hashed;
     uint16_t per_bit;
+    uint8_t short_len;
     bool is_covered, is_poor, is_dense, is_text, is_rich, walks;
+    uint8_t doubt;
 };
 
 struct Table {
@@ -134,7 +138,11 @@ inline constexpr auto kSetBits = Tabulate<256>([](size_t bits) {
         all = bits >> bit & 1 ? all << 8 | bit : all;
     return all;
 });
-alignas(16) inline constexpr auto kKeptBytes = Tabulate<256>([](size_t i) { return uint8_t(4 * (kSetBits[i / 16] >> i / 4 % 4 * 8) + i % 4); });
+constexpr size_t kKeptLen = HWY_ARCH_ARM_A64 ? 32 : 16;
+alignas(32) inline constexpr auto kKeptBytes = Tabulate<(kKeptLen << kKeptLen / 4)>([](size_t i) { return uint8_t(4 * (kSetBits[i / kKeptLen] >> i % kKeptLen / 4 * 8) + i % 4); });
+// With what makes a lookup of bytes leave zeros between them.
+alignas(16) inline constexpr auto kWideSetBits = Tabulate<8 * 256>([](size_t i) { return uint16_t(kSetBits[i / 8] >> i % 8 * 8 | 0xFF00); });
+inline constexpr auto kBitCounts = Tabulate<256>([](size_t bits) { return uint8_t(std::popcount(bits)); });
 inline constexpr auto kReversed = Tabulate<256>([](size_t bits) { return __builtin_bitreverse8(bits); });
 
 // By an eighth of the length of a match less 3, or of a number of literals plus 16.
@@ -170,11 +178,11 @@ static HWY_INLINE size_t HighHalf(const uint32_t* of) { return Load<uint16_t>(re
 static HWY_INLINE U16x16 Pair(uint16_t low, uint16_t high) { return As<U16x16>(U32x8(low | uint32_t { high } << 16)); }
 static HWY_INLINE I32x8 Shr(I32x8 lanes, int by) { return As<I32x8>(As<U32x8>(lanes) >> by); }
 static HWY_INLINE uint32_t LowBits(uint32_t value, uint32_t count) { return value & ((1u << count) - 1); }
-static HWY_INLINE U32x8 SetBits(size_t mask) { return To<U32x8>(As<U8x8>(kSetBits.data()[mask])); }
+static HWY_INLINE U32x8 SetBits(size_t mask) { return HWY_ARCH_ARM_A64 ? To<U32x8>(Load<U16x8>(kWideSetBits.data() + 8 * mask)) : To<U32x8>(As<U8x8>(kSetBits.data()[mask])); }
 static HWY_INLINE I32x8 LaneNumbers() { return I32x8 { 0, 1, 2, 3, 4, 5, 6, 7 }; }
-template<size_t N> static HWY_INLINE I8x32 OneInEvery()
+template<size_t N, size_t kFrom = 0> static HWY_INLINE I8x32 OneInEvery()
 {
-    return As<I8x32>(Tabulate<32>([](size_t i) { return int8_t(i % N == 0); }));
+    return As<I8x32>(Tabulate<32>([](size_t i) { return int8_t((kFrom + i) % N == 0); }));
 }
 
 // Or else the compiler makes a loop count, and addresses with an index take Intel's CPUs more steps.
@@ -183,6 +191,10 @@ template<class T> static HWY_INLINE T Opaque(T value)
     asm("" : "+r"(value));
     return value;
 }
+
+#if HWY_ARCH_ARM_A64
+static HWY_INLINE uint32_t* Opaque(uint32_t* value) { return value; }
+#endif
 
 template<class T> static HWY_INLINE T LeadingZeros(T value)
 {
@@ -222,28 +234,71 @@ static HWY_INLINE I32x8 Select(I32x8 mask, I32x8 yes, I32x8 no)
 #endif
 }
 
-static HWY_INLINE uint32_t Signs(I32x8 of) { return As<uint8_t>(To<Lanes<bool, 8>>(of < 0)); }
+// Of 8.
+static HWY_INLINE size_t CountBits(size_t mask) { return HWY_ARCH_ARM_A64 ? kBitCounts.data()[mask] : std::popcount(mask); }
 
 #if HWY_ARCH_ARM_A64
+// Of lanes that are 0 or -1.
+static HWY_INLINE uint32_t Bits(U16x8 of) { return vaddvq_u16(As<uint16x8_t>(of & U16x8 { 1, 2, 4, 8, 16, 32, 64, 128 })); }
+static HWY_INLINE uint32_t Bits(I32x8 of) { return Bits(U16x8(As<U16x16>(of).odd)); }
+static HWY_INLINE uint32_t Signs(I32x8 of) { return Bits(As<U16x8>(As<I16x16>(of).odd < 0)); }
+static HWY_INLINE uint32_t Bits(I8x16 of)
+{
+    auto bits = As<uint8x16_t>(of & As<I8x16>(Lanes<uint64_t, 2>(0x8040201008040201)));
+    for (size_t i = 0; i < 3; i++)
+        bits = vpaddq_u8(bits, bits);
+    return As<U16x8>(bits).x;
+}
+static HWY_INLINE I8x16 Blend(I8x16 mask, I8x16 yes, I8x16 no) { return (yes & mask) | (no & ~mask); }
+// By one lane.
+static HWY_INLINE I8x16 Behind(I8x16 before, I8x16 lanes) { return __builtin_shufflevector(before, lanes, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30); }
+// The low ones of 8 entries, and the high ones.
+static HWY_INLINE std::array<U16x8, 2> Halves(const uint32_t* from) { return As<std::array<U16x8, 2>>(vld2q_u16(reinterpret_cast<const uint16_t*>(from))); }
+// Each has one in every `N` bytes.
+template<size_t N> static HWY_INLINE std::array<I8x16, N> Apart(const void* from)
+{
+    if constexpr (N == 2)
+        return As<std::array<I8x16, N>>(vld2q_s8(static_cast<const int8_t*>(from)));
+    else if constexpr (N == 3)
+        return As<std::array<I8x16, N>>(vld3q_s8(static_cast<const int8_t*>(from)));
+    else
+        return As<std::array<I8x16, N>>(vld4q_s8(static_cast<const int8_t*>(from)));
+}
 // Every byte has the bits of two, which are 0 or -1.
 static HWY_INLINE V<uint8_t> PairBits(I8x32 of)
 {
     const U8x32 bits = As<U8x32>(of) & As<U8x32>(Lanes<uint64_t, 4>(0x8040201008040201));
     return V<uint8_t>(vpaddq_u8(As<uint8x16_t>(U8x16(bits.lo)), As<uint8x16_t>(U8x16(bits.hi))));
 }
-static HWY_INLINE uint64_t Signs(I8x32 low, I8x32 high)
+static HWY_INLINE uint64_t Bits(I8x32 low, I8x32 high)
 {
-    const uint8x16_t bits = vpaddq_u8(PairBits(low >> 7).raw, PairBits(high >> 7).raw);
+    const uint8x16_t bits = vpaddq_u8(PairBits(low).raw, PairBits(high).raw);
     return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(bits, bits)), 0);
 }
-static HWY_INLINE uint32_t Signs(I8x32 of) { return Signs(of, of); }
+static HWY_INLINE uint32_t Bits(I8x32 of) { return Bits(of, of); }
+static HWY_INLINE auto Signs(std::same_as<I8x32> auto... of) { return Bits(I8x32(of >> 7)...); }
 #else
+static HWY_INLINE uint32_t Signs(I32x8 of) { return As<uint8_t>(To<Lanes<bool, 8>>(of < 0)); }
 static HWY_INLINE uint32_t Signs(I8x32 of) { return As<uint32_t>(To<Lanes<bool, 32>>(of < 0)); }
 static HWY_INLINE uint64_t Signs(I8x32 low, I8x32 high) { return Signs(low) | uint64_t { Signs(high) } << 32; }
+static HWY_INLINE auto Bits(auto... of) { return Signs(of...); }
 #endif
 
-static HWY_INLINE I8x32 Same(I8x32 a, I8x32 b) { return As<I8x32>(a == b); }
-static HWY_INLINE I8x32 Above(I8x32 a, I8x32 b) { return As<I8x32>(a > b); }
+// Or else the compiler narrows the results of comparisons to combine them, and widens them again.
+template<class T, size_t N> static HWY_INLINE Lanes<T, N> Mask(auto holds)
+{
+    auto parts = As<std::array<decltype(V<uint8_t>::raw), sizeof(holds) / sizeof(V<uint8_t>)>>(holds);
+    for (auto& part : parts) {
+#if HWY_ARCH_ARM_A64
+        asm("" : "+w"(part));
+#else
+        asm("" : "+x"(part));
+#endif
+    }
+    return As<Lanes<T, N>>(parts);
+}
+template<class T, size_t N> static HWY_INLINE Lanes<T, N> Same(Lanes<T, N> a, std::type_identity_t<decltype(a)> b) { return Mask<T, N>(a == b); }
+template<class T, size_t N> static HWY_INLINE Lanes<T, N> Above(std::type_identity_t<Lanes<T, N>> a, Lanes<T, N> b) { return Mask<T, N>(a > b); }
 static HWY_INLINE I8x32 Same(const void* a, const void* b) { return Same(Load<I8x32>(a), Load<I8x32>(b)); }
 
 // Which lanes to keep.
@@ -258,6 +313,16 @@ struct Kept {
     HWY_INLINE void Put(uint32_t* to, U32x8 all) const
     {
         Store(to, hn::TableLookupLanes(As<V<uint32_t>>(all), hn::IndicesFromVec(D<uint32_t>(), As<V<uint32_t>>(lanes))));
+    }
+#elif HWY_ARCH_ARM_A64
+    U8x32 bytes;
+    HWY_INLINE Kept(size_t mask)
+        : bytes(Load<U8x32>(kKeptBytes.data() + 32 * mask))
+    {
+    }
+    HWY_INLINE void Put(uint32_t* to, U32x8 all) const
+    {
+        Store(to, Natively<U8x32>(bytes, bytes, [&](auto at, auto) HWY_ATTR { return vqtbl2q_u8(As<uint8x16x2_t>(all), at.raw); }));
     }
 #else
     U8x32 bytes;
@@ -296,7 +361,14 @@ static HWY_INLINE U32x8 Shr(U32x8 lanes, U32x8 by)
 }
 
 // Of positive numbers with no more than 24 significant bits.
-template<class T> static HWY_INLINE T Log2(Lanes<decltype(T {}.x), 8> of) { return As<T>((As<U32x8>(To<F32x8>(As<I32x8>(of))) >> 23) - 127); }
+template<class T> static HWY_INLINE T Log2(Lanes<decltype(T {}.x), 8> of)
+{
+#if HWY_ARCH_ARM_A64
+    return 31 - Natively<T>(of, of, [](auto a, auto) HWY_ATTR { return hn::LeadingZeroCount(a); });
+#else
+    return As<T>((As<U32x8>(To<F32x8>(As<I32x8>(of))) >> 23) - 127);
+#endif
+}
 
 // 0 for indices from 128 on. The others are below 16.
 static HWY_INLINE U16x16 LookUp(std::array<uint8_t, 16> table, U16x16 indices)
@@ -305,28 +377,20 @@ static HWY_INLINE U16x16 LookUp(std::array<uint8_t, 16> table, U16x16 indices)
     return Natively<U16x16>(twice, As<U8x32>(indices), [](auto a, auto b) HWY_ATTR { return hn::TableLookupBytesOr0(a, b); });
 }
 
-// The sums of the products of neighbours, which fit in 16 bits.
+#if HWY_ARCH_X86
+// The sums of the products of neighbours.
 static HWY_INLINE I32x8 Dot(I16x16 a, I16x16 b)
 {
-#if HWY_ARCH_X86
     return Natively<I32x8>(a, b, [](auto a, auto b) HWY_ATTR { return hn::WidenMulPairwiseAdd(D<int32_t>(), a, b); });
-#else
-    const auto products = As<U32x8>(a * b);
-    return As<I32x8>(products + (products << 16)) >> 16;
-#endif
 }
 
 // For every two bytes, of which one may be -1 and not 0: -1 less its number, or 0.
 static HWY_INLINE I16x16 NumberPairs(I8x32 marks)
 {
     const auto numbers = As<U8x32>(Tabulate<32>([](size_t i) { return uint8_t(i + 1); }));
-#if HWY_ARCH_X86
     return Natively<I16x16>(numbers, marks, [](auto a, auto b) HWY_ATTR { return hn::SatWidenMulPairwiseAdd(D<int16_t>(), a, b); });
-#else
-    const auto marked = As<U16x16>(numbers & As<U8x32>(marks));
-    return -As<I16x16>((marked | marked << 8) >> 8);
-#endif
 }
+#endif
 
 #if HWY_TARGET == HWY_AVX2
 // Every third lane of each.
@@ -359,6 +423,9 @@ static HWY_INLINE void StoreSequences(uint8_t* to, U32x8 a, U32x8 b, U32x8 c)
     Store(to, Thirds(a, b, c));
     Store(to + 32, Thirds(c, a, b));
     Store(to + 64, Thirds(b, c, a));
+#elif HWY_ARCH_ARM_A64
+    vst3q_u32(reinterpret_cast<uint32_t*>(to), (uint32x4x3_t { a.lo, b.lo, c.lo }));
+    vst3q_u32(reinterpret_cast<uint32_t*>(to + 48), (uint32x4x3_t { a.hi, b.hi, c.hi }));
 #else
     const auto ab = __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
     const auto cc = __builtin_shufflevector(c, c, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -397,8 +464,14 @@ struct Chunk {
 static HWY_INLINE size_t Extend(const Chunk& c, size_t at, uint32_t offset, size_t limit)
 {
     for (; at + 32 <= limit; at += 32) {
-        if (const uint32_t differ = ~Signs(Same(c.origin + at, c.origin + at - offset)))
+#if HWY_ARCH_ARM_A64
+        const auto same = As<U16x16>(Same(c.origin + at, c.origin + at - offset)) >> 4;
+        if (const auto low = As<uint64_t>(To<U8x8>(same.lo)), high = As<uint64_t>(To<U8x8>(same.hi)); ~(low & high))
+            return at + Either(~low, 0, 16) + __builtin_ctzll(~Either(~low, low, high)) / 4;
+#else
+        if (const uint32_t differ = ~Bits(Same(c.origin + at, c.origin + at - offset)))
             return at + __builtin_ctz(differ);
+#endif
     }
     while (at < limit && c.origin[at] == *(c.origin + at - offset))
         at++;
@@ -410,37 +483,83 @@ static HWY_NOINLINE void Rank(const Chunk& c)
 {
     const auto rank = [bytes = c.origin, ranks = c.Bytes<int8_t>(kRanks)](size_t at) HWY_ATTR { Store(ranks + at, Load<U8x32>(bytes + at) - Load<U8x32>(bytes + at + 1)); };
     const size_t end = c.end + 7, last = std::min(end, c.limit - 33);
+#pragma unroll 2
     for (size_t at = 0; at < last; at += 32)
         rank(at);
     rank(end - 32);
     memset(c.Bytes<int8_t>(kRanks) + end, 0, 64);
 }
 
-// Lists the positions for which the lowest of the ranks from `kBefore` earlier on is in the middle. Returns how many there are.
-template<size_t kRadius, size_t kBefore = kRadius + 1> static HWY_NOINLINE size_t Pick(const Chunk& c)
+// Lists the positions for which the rank that is `later`, by -1 to 2, is the lowest around. Returns how many there are.
+template<int kRadius> static HWY_NOINLINE size_t Pick(const Chunk& c, int later)
 {
-    const uint32_t first = std::max<uint32_t>(c.start, kBefore);
-    const int8_t* ranks = c.Bytes<int8_t>(kRanks) - kBefore;
+    constexpr size_t kTies = kRadius == 2 ? 6 : 8;
+    const uint32_t first = std::max<int>(c.start, kRadius - later);
+    const int8_t* ranks = c.Bytes<int8_t>(kRanks) + (later - kRadius);
     uint32_t *const list = c.scratch + kPositions, *to = list;
+    uintptr_t ahead = reinterpret_cast<uintptr_t>(c.origin) + kChunk;
+#if HWY_ARCH_ARM_A64
+    // A lane has as many positions as have one winner at most, and each of them has a vector.
+    constexpr size_t kWidth = kRadius + 1, kStep = 16 * kWidth, kLate = kRadius == 1 ? 0 : kWidth;
+    const I8x16 ties = OneInEvery<kTies / kWidth>().lo, firsts = As<I8x16>(Tabulate<16>([](size_t i) { return int8_t(kWidth * i); }));
+    Lanes<uint32_t, 4> before = c.index + first - kLate - kStep;
+    I8x16 numbers = 0, last[4] = { 0, ranks[first], ranks[first + 1], ranks[first + 2] }, last_falls = 0;
+    const I8x16 bits[] = { Mask<int8_t, 16>(I8x16(127)), Mask<int8_t, 16>(I8x16(63)), Mask<int8_t, 16>(I8x16(31)) };
+    size_t mask = 0;
+    const auto put = [&] HWY_ATTR {
+        for (const auto [some, bits] : { std::pair { numbers, mask % 256 }, { I8x16(numbers.s89abcdef01234567), mask / 256 } }) {
+            Store(to, before.s01230123 + To<U32x8>(As<U16x8>(vqtbl1q_u8(As<uint8x16_t>(some), Load<uint8x16_t>(kWideSetBits.data() + 8 * bits)))));
+            to = Opaque<>(to + CountBits(bits));
+        }
+    };
+#pragma unroll 2
+    for (const int8_t *at = ranks + first, *end = ranks + c.end + kLate; at < end; at += kStep, before += kStep, ahead += kStep) {
+        put();
+        I8x16 wins;
+        if constexpr (kRadius == 1) {
+            const auto [a, b] = Apart<2>(at);
+            const auto [d, e] = Apart<2>(at + 2);
+            const I8x16 falls = Above(b, d);
+            wins = Blend(falls, Mask<int8_t, 16>(e >= d), Above(a, Less(b, ties))), numbers = firsts - falls;
+        } else {
+            // What is behind the positions of a lane is in front of those of the next one.
+            const auto next = Apart<kWidth>(at + kRadius);
+            I8x16 own[4];
+            for (size_t i = 0; i < kWidth; i++)
+                own[i] = Behind(std::exchange(last[i], next[i]), next[i]);
+            const I8x16 low = kRadius == 2 ? own[2] : Min(own[2], own[3]), high = Min(next[0], next[1]);
+            const I8x16 lowest[4] = { Min(own[1], low), Min(low, next[0]), kRadius == 2 ? high : Min(own[3], high), Min(high, next[2]) };
+            I8x16 falls = Above(lowest[0], Less(next[0], ties)), loses = Above(own[0], lowest[0]);
+            for (size_t i = 1; i < kWidth; i++)
+                falls = Blend(bits[i - 1], Above(lowest[i], next[i]), falls), loses = Blend(bits[i - 1], Above(own[i], lowest[i]), loses);
+            wins = Behind(std::exchange(last_falls, falls), falls) & ~loses;
+            numbers = firsts + As<I8x16>(vclzq_s8(As<int8x16_t>(wins))), wins = ~Same(wins, 0);
+        }
+        mask = Bits(wins);
+        __builtin_prefetch(reinterpret_cast<const void*>(ahead), 0, 2);
+    }
+    put();
+#else
     U32x8 before = c.index + first - 1, waiting = 0, pending = 0;
     I32x8 waiting_numbers = 0;
     Kept kept(0);
     size_t kept_count = 0;
+    std::array ties = { OneInEvery<kTies>(), OneInEvery<kTies, 32>(), OneInEvery<kTies, 64>() };
     const auto add = [&](I32x8 numbers) HWY_ATTR {
         // In later steps, or the CPU would fill up with instructions that wait.
         kept.Put(to, pending);
         to += kept_count;
         const uint32_t mask = Signs(waiting_numbers);
-        pending = waiting, kept = Kept(mask), kept_count = std::popcount(mask);
+        pending = waiting, kept = Kept(mask), kept_count = CountBits(mask);
         waiting = before - As<U32x8>(numbers), waiting_numbers = numbers;
     };
-    uintptr_t ahead = reinterpret_cast<uintptr_t>(c.origin) + kChunk;
     for (const int8_t *at = ranks + first, *end = ranks + c.end; at < end; at = Opaque(at + 32), before += 32, ahead += 32) {
         I8x32 left = Load<I8x32>(at), middle = Load<I8x32>(at + kRadius), right = Load<I8x32>(at + kRadius + 1);
         for (size_t next = 1; next < kRadius; next++)
             left = Min(left, Load<I8x32>(at + next)), right = Min(right, Load<I8x32>(at + kRadius + 1 + next));
         // Where all are the same, some win. They come first in their lane, so no two winners share one.
-        I8x32 wins = Above(left, Less(middle, OneInEvery<8>())) & ~Above(middle, right);
+        I8x32 wins = Above(left, Less(middle, ties[0])) & ~Above(middle, right);
+        ties = { ties[1], ties[2], ties[0] };
         const I16x16 numbers = NumberPairs(wins);
         if (kRadius >= 3) {
             add(Dot(numbers, 1));
@@ -452,6 +571,7 @@ template<size_t kRadius, size_t kBefore = kRadius + 1> static HWY_NOINLINE size_
     }
     add(0);
     add(0);
+#endif
     while (to != list && to[-1] - c.index >= c.end)
         to--;
     return to - list;
@@ -469,21 +589,43 @@ static HWY_NOINLINE size_t PickAny(const Chunk& c, uint16_t step)
 }
 
 // Lists the distances, which are negative unless the hashes differ.
-template<uint32_t kLen> static HWY_NOINLINE void Exchange(const Chunk& c, Table table, size_t count)
+template<uint32_t kLen> static HWY_NOINLINE void Exchange(const Chunk& c, Table table, uint64_t factor, size_t count)
 {
-    const auto one = [bytes = reinterpret_cast<uintptr_t>(c.origin) - c.index, entries = table.entries, shift = 64 - table.log](uint32_t* at) HWY_ATTR {
-        const uint32_t index = at[kPositions];
+    // As many hashes as there are registers for go ahead, or the CPU would fill up with instructions that wait.
+    constexpr size_t kAhead = HWY_ARCH_ARM_A64 ? 8 : 6;
+    const auto prepare = [bytes = reinterpret_cast<uintptr_t>(c.origin) - c.index, factor](uint32_t index) HWY_ATTR {
         const auto* from = reinterpret_cast<const void*>(bytes + index);
-        const uint64_t word = kLen == 4 ? Load<uint32_t>(from) : Load<uint64_t>(from) & ~uint64_t { 0 } >> (64 - 8 * kLen), hash = word * kMultiplier;
-        const uint32_t entry = (uint32_t(hash) & ~0u << kIndexBits) + index;
-        at[kDistances] = std::exchange(entries[hash >> shift], entry) - entry;
+        const uint64_t word = kLen == 4 ? Load<uint32_t>(from) : Load<uint64_t>(from) & ~uint64_t { 0 } >> (64 - 8 * kLen), hash = word * factor;
+        return (hash & ~uint64_t { 0 } << kIndexBits) + index;
     };
-    uint32_t* at = c.scratch;
-    HWY_DASSERT(std::is_sorted(at + kPositions, at + kPositions + count, std::less_equal<>()) && (!count || at[kPositions + count - 1] - c.index < c.end));
-    for (uint32_t* end = at + count / 4 * 4; at != end; at = Opaque(at + 4))
-        one(at), one(at + 1), one(at + 2), one(at + 3);
-    for (size_t i = 0; i < count % 4; i++)
-        one(at + i);
+    const auto exchange = [entries = table.entries, shift = 64 - table.log](uint64_t hash) HWY_ATTR { return std::exchange(entries[hash >> shift], uint32_t(hash)) - uint32_t(hash); };
+    uint32_t *at = c.scratch, *const end = at + count;
+    HWY_DASSERT(std::is_sorted(at + kPositions, end + kPositions, std::less_equal<>()) && (!count || end[kPositions - 1] - c.index < c.end));
+    if (count >= kAhead) {
+        uint64_t hashes[kAhead];
+        for (size_t i = 0; i < kAhead; i++)
+            hashes[i] = prepare(at[kPositions + i]);
+        for (const uint32_t* last = end - kAhead; (at = Opaque(at + kAhead)) <= last;) {
+            for (size_t i = 0; i < kAhead; i += 2) {
+                const uint32_t low = exchange(hashes[i]), high = exchange(hashes[i + 1]);
+                at[kDistances - kAhead + i] = low, at[kDistances - kAhead + i + 1] = high;
+                hashes[i] = prepare(at[kPositions + i]), hashes[i + 1] = prepare(at[kPositions + i + 1]);
+            }
+        }
+        for (size_t i = 0; i < kAhead; i++)
+            at[kDistances - kAhead + i] = exchange(hashes[i]);
+    }
+    for (; at != end; at++)
+        at[kDistances] = exchange(prepare(at[kPositions]));
+}
+
+// From 6 bytes on, it shifts out what follows.
+static HWY_INLINE uint64_t FactorFor(uint32_t len) { return kMultiplier << (len < 6 ? 0 : 64 - 8 * len); }
+static HWY_INLINE void ExchangeLong(const Chunk& c, const Request& r, size_t count) { Exchange<8>(c, r.tables[0], kMultiplier, count); }
+static HWY_INLINE void ExchangeShort(const Chunk& c, const Request& r, uint32_t len, size_t count)
+{
+    (len == 4 ? Exchange<4> : len == 5 ? Exchange<5>
+                                       : Exchange<8>)(c, r.tables[1], FactorFor(len), count);
 }
 
 // Leaves the positions with a new candidate, which is earlier, and listed in place of the offset. There are `kBack` bytes before it, except at an edge.
@@ -496,23 +638,56 @@ template<uint32_t kBack> static HWY_NOINLINE size_t Filter(const Chunk& c, uint3
     uint32_t* to = c.scratch;
     for (uint32_t *at = to, *end = at + count; at < end; at = Opaque(at + 8)) {
         const auto entries = As<I32x8>(Eight(at + kPositions) - index), distances = Eight<I32x8>(at + kDistances);
-        I32x8 positions = entries, is_known = distances == Eight<I32x8>(at + kDistances - 1);
+        I32x8 positions = entries, is_known = Same(distances, Eight<I32x8>(at + kDistances - 1));
         if (kBack == kBackShort)
-            positions &= 0xFFFF, is_known &= entries == positions;
+            positions &= 0xFFFF, is_known &= Same(entries, positions);
         const auto candidates = As<U32x8>(positions) + As<U32x8>(distances);
-        const uint32_t mask = Signs(distances & ~((farthest > distances) | (lowest > As<I32x8>(candidates)) | is_known));
+#if HWY_ARCH_ARM_A64
+        const uint32_t mask = Bits(As<I32x8>(Above(As<U32x8>(distances), As<U32x8>(farthest - 1))) & ~Above(lowest, As<I32x8>(candidates)) & ~is_known);
+#else
+        const uint32_t mask = Signs(distances & ~(Above(farthest, distances) | Above(lowest, As<I32x8>(candidates)) | is_known));
+#endif
         const Kept kept(mask);
         kept.Put(to + kPositions, As<U32x8>(entries));
         kept.Put(to + kOffsets, candidates);
-        to += std::popcount(mask);
+        to += CountBits(mask);
     }
     return to - c.scratch;
 }
 
 template<uint32_t kBack> static HWY_INLINE uint64_t SameAround(const uint8_t* a, const uint8_t* b)
 {
-    return kBack == kBackShort ? Signs(Same(a, b)) : Signs(Same(a, b), Same(a + 32, b + 32));
+    return kBack == kBackShort ? Bits(Same(a, b)) : Bits(Same(a, b), Same(a + 32, b + 32));
 }
+
+#if HWY_ARCH_ARM_A64
+static HWY_INLINE U8x16 LeastOfPairs(U8x16 a, U8x16 b) { return As<U8x16>(vpminq_u8(As<uint8x16_t>(a), As<uint8x16_t>(b))); }
+
+// How many bytes are between the position and those that differ, or 255. The first `kBack / 2` lanes are for what is before it.
+template<uint32_t kBack> static HWY_INLINE U8x16 GapsAround(const uint8_t* a, const uint8_t* b)
+{
+    static constexpr auto kGaps = Tabulate<4 * kBack>([](size_t i) { return int8_t(i < kBack ? kBack - 1 - i : i - kBack); });
+    const auto same = [&](size_t at) HWY_ATTR { return Same(Load<I8x16>(a + at), Load<I8x16>(b + at)); };
+    const auto gaps = [&](size_t at) HWY_ATTR { return Load<I8x16>(kGaps.data() + at); };
+    I8x16 rest = same(4 * kBack - 16) | gaps(4 * kBack - 16);
+    for (size_t at = 4 * kBack - 32; at; at -= 16)
+        rest = Blend(same(at), rest, gaps(at));
+    return LeastOfPairs(As<U8x16>(same(0) | gaps(0)), As<U8x16>(rest));
+}
+
+template<uint32_t kBack> static HWY_INLINE void CompareEight(uintptr_t bytes, uint32_t* at)
+{
+    const auto from = [&](ptrdiff_t position) HWY_ATTR { return reinterpret_cast<const uint8_t*>(bytes + position); };
+    const auto four = [&](uint32_t* at) HWY_ATTR {
+        const auto one = [&](size_t i) HWY_ATTR { return GapsAround<kBack>(from(kBack == kBackShort ? LowHalf(at + kPositions + i) : at[kPositions + i]), from(Opaque<int32_t>(at[kOffsets + i]))); };
+        return LeastOfPairs(LeastOfPairs(one(0), one(1)), LeastOfPairs(one(2), one(3)));
+    };
+    U8x16 low = four(at), high = four(at + 4), lens = LeastOfPairs(low, high);
+    if (kBack == kBackShort)
+        lens = Min(As<U8x16>(As<U16x8>(lens) | 255), __builtin_shufflevector(low, high, 0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29));
+    Store(at + kSpans, To<U16x16>(lens));
+}
+#endif
 
 // With nothing the same outside of the input.
 template<uint32_t kBack> static HWY_NOINLINE uint64_t SameAtEdge(const Chunk& c, ptrdiff_t position, ptrdiff_t offset)
@@ -532,23 +707,34 @@ template<uint32_t kBack> static HWY_NOINLINE uint64_t SameAtEdge(const Chunk& c,
 // Lists in place of the spans how many bytes are the same before and from each position.
 template<uint32_t kBack, bool kIsAtEdge> static HWY_NOINLINE void Compare(const Chunk& c, size_t count)
 {
-    using Bits = std::conditional_t<kBack == kBackShort, uint32_t, uint64_t>;
-    const auto one = [&c, bytes = c.origin, lowest = ptrdiff_t(kBack - c.base), highest = ptrdiff_t(c.limit - 3 * kBack)](uint32_t* at) HWY_ATTR {
+    using Word = std::conditional_t<kBack == kBackShort, uint32_t, uint64_t>;
+    const ptrdiff_t lowest = kBack - c.base, highest = c.limit - 3 * kBack;
+    const auto one = [=, &c, bytes = c.origin](uint32_t* at) HWY_ATTR {
         const ptrdiff_t position = LowHalf(at + kPositions), candidate = int32_t(at[kOffsets]);
-        Bits same;
+        Word same;
         if (kIsAtEdge && HWY_UNLIKELY(candidate < lowest || position > highest))
             same = SameAtEdge<kBack>(c, position, position - candidate);
         else
             same = SameAround<kBack>(bytes + position - kBack, bytes + candidate - kBack);
-        const Bits differ = std::rotr(Bits(~same), kBack);
+        const Word differ = std::rotr(Word(~same), kBack);
         Store<uint16_t>(at + kSpans, LeadingZeros(differ));
         Store<uint16_t>(reinterpret_cast<uint8_t*>(at + kSpans) + 2, std::countr_zero(differ));
     };
     uint32_t* at = c.scratch;
+#if HWY_ARCH_ARM_A64
+    const uintptr_t bytes = Opaque(reinterpret_cast<uintptr_t>(c.origin) - kBack);
+    for (uint32_t* end = at + count; at != end;) {
+        if (end - at < 8 || (kIsAtEdge && Bits(Above(lowest, Eight<I32x8>(at + kOffsets)) | Above(Eight<I32x8>(at + kPositions) & 0xFFFF, I32x8(highest)))))
+            one(at++);
+        else
+            CompareEight<kBack>(bytes, at), at += 8;
+    }
+#else
     for (uint32_t* end = at + count / 2 * 2; at != end; at = Opaque(at + 2))
         one(at), one(at + 1);
     if (count % 2)
         one(at);
+#endif
 }
 
 // Makes spans and offsets what they are called. One new span at most ends more than 48 bytes behind the chunk.
@@ -562,16 +748,27 @@ template<uint32_t kBack> static HWY_NOINLINE void Span(const Chunk& c, size_t co
     for (uint32_t *at = c.scratch, *end = at + count; at < end;) {
         uint32_t* const group = at;
         uint64_t go_on = 0;
+#pragma nounroll
         for (size_t shift = 0; shift < 64 && at < end; shift += 8, at = Opaque(at + 8)) {
+#if HWY_ARCH_ARM_A64
+            const auto [position, known] = Halves(at + kPositions);
+            const auto [back, forth] = Halves(at + kSpans);
+            U16x8 ends = position + Min(forth, most.y), goes_on = Above(forth, U16x8(most.y - 1));
+            if (kBack == kBackShort)
+                ends = Max(ends, known), goes_on &= Same(known, 0);
+            vst2q_u16(reinterpret_cast<uint16_t*>(at + kSpans), (uint16x8x2_t { position - Min(back, most.x), ends }));
+            const U32x8 positions = kBack == kBackShort ? To<U32x8>(position) : Eight(at + kPositions);
+#else
             const U32x8 entries = Eight(at + kPositions), positions = kBack == kBackShort ? entries & 0xFFFF : entries;
             const U16x16 lens = Min(Eight<U16x16>(at + kSpans), most);
             U16x16 spans = As<U16x16>(positions | entries << 16) + lens * Pair(0xFFFF, 1);
-            auto goes_on = As<I32x8>(lens == most);
+            auto goes_on = As<I32x8>(Same(lens, most));
             if (kBack == kBackShort)
-                spans = Max(spans, As<U16x16>(entries ^ positions)), goes_on &= entries == positions;
+                spans = Max(spans, As<U16x16>(entries ^ positions)), goes_on &= As<I32x8>(Same(entries, positions));
             Store(at + kSpans, spans);
+#endif
             Store(at + kOffsets, positions - Eight(at + kOffsets));
-            go_on |= uint64_t { Signs(goes_on) } << shift;
+            go_on |= uint64_t { Bits(goes_on) } << shift;
         }
         for (; go_on && covered <= far; go_on &= go_on - 1) {
             uint32_t* entry = group + __builtin_ctzll(go_on);
@@ -596,7 +793,27 @@ template<uint32_t kBack> static HWY_INLINE size_t Measure(const Chunk& c, uint32
 // Each of the chosen matches ends at least `kMatchMin` behind its start, the one before, and `covered`.
 template<bool kIsFinal> static HWY_NOINLINE size_t Choose(const Chunk& c, uint16_t per_bit, uint32_t covered, size_t count)
 {
-    constexpr size_t kLimits = kPositions, kEnds = kDistances;
+    constexpr size_t kLimits = kPositions;
+#if HWY_ARCH_ARM_A64
+    // Whole spans are compared with the limits, which are in the high halves.
+    constexpr size_t kEnds = kSpans;
+    covered <<= 16;
+    const auto prepare = [per_bit](uint32_t* at) HWY_ATTR {
+        const auto [starts, ends] = Halves(at + kSpans);
+        U16x8 len = 7, own = 5;
+        if (kIsFinal) {
+            own = (To<U16x8>(Log2<U32x8>(Eight(at + kOffsets))) + 5) * per_bit >> 8;
+            len = Max(own, kMatchMin - 1);
+        }
+        U16x8 limits = Less(ends, len);
+        for (size_t next = 1; next <= 2 + kIsFinal; next++) {
+            const auto [later_starts, later_ends] = Halves(at + kSpans + next);
+            limits = Min(limits, Less(later_starts, Min(later_ends - (ends + 1), own)) | Mask<uint16_t, 8>(later_ends <= ends));
+        }
+        Store(at + kLimits, To<U32x8>(limits & Above(limits, starts)) << 16);
+    };
+#else
+    constexpr size_t kEnds = kDistances;
     const auto prepare = [per_bit = Pair(per_bit, 0)](uint32_t* at) HWY_ATTR {
         const I32x8 spans = Eight<I32x8>(at + kSpans), ends = Shr(spans, 16);
         // A match has to cover more than `len` bytes, and more than `own` that no later one does.
@@ -613,6 +830,7 @@ template<bool kIsFinal> static HWY_NOINLINE size_t Choose(const Chunk& c, uint16
         Store(at + kLimits, limits & (limits > (spans & 0xFFFF)));
         Store(at + kEnds, ends);
     };
+#endif
     uint32_t* to = c.scratch;
     prepare(to);
     for (uint32_t *at = to, *end = at + count; at < end; at = Opaque(at + 8)) {
@@ -630,14 +848,15 @@ template<bool kIsFinal> static HWY_NOINLINE size_t Choose(const Chunk& c, uint16
         taken = kReversed.data()[taken];
 #else
         for (size_t i = 0; i < 8; i++) {
-            taken |= size_t { covered < at[kLimits + i] } << i;
+            taken += taken + (covered < at[kLimits + i]);
             covered = Either(covered < at[kLimits + i], at[kEnds + i], covered);
         }
+        taken = __builtin_bitreverse64(taken) >> 56;
 #endif
         const Kept kept(taken);
         kept.Put(to + kChosenSpans, Eight(at + kSpans));
         kept.Put(to + kChosenOffsets, Eight(at + kOffsets));
-        to += std::popcount(taken);
+        to += CountBits(taken);
     }
     return to - c.scratch;
 }
@@ -647,7 +866,7 @@ static HWY_NOINLINE size_t StartSooner(const Chunk& c, size_t lowest)
 {
     const size_t offset = c.scratch[kChosenOffsets];
     const uint8_t *at = c.origin + LowHalf(c.scratch + kChosenSpans), *first = c.origin - c.base + std::max(lowest, offset);
-    while (at - first >= 32 && Signs(Same(at - 32, at - 32 - offset)) == ~0u)
+    while (at - first >= 32 && Bits(Same(at - 32, at - 32 - offset)) == ~0u)
         at -= 32;
     while (at > first && at[-1] == *(at - 1 - offset))
         at--;
@@ -681,20 +900,59 @@ template<Share kShare> static HWY_NOINLINE size_t ListOpen(const Chunk& c, uint3
     if (count)
         from = std::min<uint32_t>(from, HighHalf(spans) - kMatchMin);
     spans[-1] = from << 16, spans[count] = to + cut;
+    const U32x8 last = c.end - 1;
     for (size_t i = 0; i <= count; i += 8) {
-        const U32x8 start = Min(Eight(spans + i - 1) >> 16, c.end);
+        const U32x8 start = Min(Eight(spans + i - 1) >> 16, last + 1);
         Store(starts + i, start);
-        Store(stops + i, Max(Min(As<U32x8>(Less(Eight<U16x16>(spans + i), Pair(cut, 0xFFFF))), c.end - 1), start));
+        Store(stops + i, Max(Min(As<U32x8>(Less(Eight<U16x16>(spans + i), Pair(cut, 0xFFFF))), last), start));
     }
+    constexpr uint8_t kStop = HWY_ARCH_ARM_A64 ? 8 : 64;
     uint8_t* borders = c.Bytes<uint8_t>(kSpans);
-    memset(borders, 0, c.end + 64);
+    memset(borders, 0, c.end + 72);
     for (size_t i = 0; i < count; i++) {
         HWY_DASSERT(stops[i] + (i + 1 < count) < starts[i + 1]);
-        borders[starts[i]] = 128, borders[stops[i] + size_t { 1 }] = 64;
+        borders[starts[i]] = 128, (borders + 1)[stops[i]] = kStop;
     }
-    borders[starts[count]] |= 128, borders[stops[count] + 1] = 64;
+    borders[starts[count]] |= 128, borders[stops[count] + 1] = kStop;
 
     uint32_t* words = c.scratch + kMasks;
+#if HWY_ARCH_ARM_A64
+    const I8x16 bits[] = { Mask<int8_t, 16>(I8x16(0x22)), Mask<int8_t, 16>(I8x16(0x44)), Mask<int8_t, 16>(I8x16(-0x78)) };
+    constexpr size_t kLate = kShare == kEighth ? 2 : 1;
+    const int8_t* ranks = c.Bytes<int8_t>(kRanks);
+    I8x16 last_ranks[2] = { ranks[0], ranks[kLate - 1] };
+    uint64_t early = uint64_t { borders[0] } << 56, open = 0;
+#pragma unroll 2
+    for (const uint8_t *at = borders + 1, *end = at + c.end; at <= end; at += 64, ranks += 64, words += 2) {
+        uint64_t share = ~uint64_t { 0 };
+        if (kShare != kAll) {
+            const auto [a, b, d, e] = Apart<4>(ranks + kLate);
+            const I8x16 all[] = { Behind(std::exchange(last_ranks[0], d), d), Behind(std::exchange(last_ranks[1], e), e), a, b, d, e }, *rank = all + 2 - kLate;
+            I8x16 fours = 0;
+            for (size_t i = 0; i < 4; i++) {
+                I8x16 is_in = Above(rank[i], Less(rank[i + 1], int8_t { i == 0 }));
+                if (kShare == kEighth)
+                    is_in = Mask<int8_t, 16>(is_in & ~(Above(rank[i + 1], rank[i + 2]) | Mask<int8_t, 16>(((rank[i] ^ rank[i + 2]) & 3) != 0)));
+                fours = i ? Blend(bits[i - 1], is_in, fours) : is_in;
+            }
+            share = As<uint64_t>(To<U8x8>(As<U16x8>(fours) >> 4));
+        }
+        // Each byte gets four bits for starts above four for stops, and then neighbours swap.
+        const auto [a, b, d, e] = As<std::array<U8x16, 4>>(Apart<4>(at));
+        const auto [even, odd] = As<std::array<uint64_t, 2>>(U8x16((e + (d >> 1) + ((b + (a >> 1)) >> 2)).s02468ace13579bdf));
+        const uint64_t swapped = (even >> 4 ^ odd) & 0x0F0F0F0F0F0F0F0F, last = even ^ swapped << 4, carried = std::exchange(early, odd ^ swapped) >> 63;
+        open = last - (early << 1 | carried) - (open >> 63);
+        Store(words, (open & share) | last);
+    }
+    memset(words, 0, 64);
+    Lanes<uint32_t, 4> before = 0;
+    for (uint32_t* at = c.scratch; at + kMasks < words; at += 4) {
+        const Lanes<uint32_t, 4> counts = vpaddlq_u16(vpaddlq_u8(vcntq_u8(Load<uint8x16_t>(at + kMasks)))), none = 0;
+        const auto pairs = counts + __builtin_shufflevector(none, counts, 3, 4, 5, 6), sums = pairs + __builtin_shufflevector(none, pairs, 2, 3, 4, 5);
+        Store(at + kListed, before + sums - counts);
+        before += sums.wwww;
+    }
+#else
     uint32_t before = 0;
     int64_t borrow = 0;
     for (const uint8_t *at = borders, *end = at + c.end; at <= end; at = Opaque(at + 32)) {
@@ -706,25 +964,26 @@ template<Share kShare> static HWY_NOINLINE size_t ListOpen(const Chunk& c, uint3
         const int64_t open = int64_t { last } - Signs(Load<I8x32>(at)) + borrow;
         borrow = open >> 63;
         *(words - (kMasks - kListed)) = before;
-        before += std::popcount(*words++ = (open & Signs(share)) | last);
+        before += std::popcount(*words++ = (open & Bits(share)) | last);
     }
     memset(words, 0, 64);
+#endif
 
     const uint8_t* masks = c.Bytes<uint8_t>(kMasks);
-    uint32_t* const scratch = c.scratch;
-    const uint32_t index = c.index;
-    size_t listed = 0;
+    uint32_t* listed = c.scratch + kPositions;
+    const uint32_t index = c.index - (HWY_ARCH_ARM_A64 ? 0xFF00 : 0);
     const auto list = [&](size_t at, U32x8 first) HWY_ATTR {
         const size_t mask = masks[at];
-        Store(scratch + kPositions + listed, SetBits(mask) + first);
-        listed += std::popcount(mask);
+        Store(listed, SetBits(mask) + first);
+        listed = Opaque<>(listed + CountBits(mask));
     };
     for (size_t first = 0; first <= c.end / 8; first += 64) {
-        uint64_t used = ~Signs(Same(Load<I8x32>(masks + first), 0), Same(Load<I8x32>(masks + first + 32), 0));
+        uint64_t used = ~Bits(Same(Load<I8x32>(masks + first), 0), Same(Load<I8x32>(masks + first + 32), 0));
         if (std::popcount(used) > 32) {
-            U32x8 positions = uint32_t(index + 8 * first);
+            Lanes<uint32_t, HWY_TARGET == HWY_AVX2 ? 8 : 4> positions = uint32_t(index + 8 * first);
+#pragma unroll 4
             for (size_t at = first; at < first + 64; at++, positions += 8)
-                list(at, positions);
+                list(at, __builtin_shufflevector(positions, positions, 0, 1, 2, 3, 4, 5, 6, 7));
             continue;
         }
         for (; used; used &= used - 1) {
@@ -732,7 +991,7 @@ template<Share kShare> static HWY_NOINLINE size_t ListOpen(const Chunk& c, uint3
             list(at, uint32_t(index + 8 * at));
         }
     }
-    return listed - 1;
+    return listed - (c.scratch + kPositions + 1);
 }
 
 // The chosen matches become candidates whose end is known.
@@ -757,7 +1016,7 @@ static HWY_NOINLINE uint32_t FindPeriod(const Chunk& c)
     uint32_t best = 80 << 4;
     for (const uint32_t period : { 1, 2, 3, 4, 8 }) {
         const auto same = [&](size_t i) HWY_ATTR { return Same(c.origin + c.start + 8 + i * step, c.origin + c.start + 8 + i * step - period); };
-        best = std::max(best, (std::popcount(Signs(same(1), same(2))) + std::popcount(Signs(same(3), same(4)))) << 4 | (15 - period));
+        best = std::max(best, (std::popcount(Bits(same(1), same(2))) + std::popcount(Bits(same(3), same(4)))) << 4 | (15 - period));
     }
     return (15 - best % 16) % 15;
 }
@@ -791,9 +1050,9 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, const Sink& sink, int32
     const int32_t from = period - c.base, late = std::clamp(period - 1, 0, 2);
     for (; step != steps + 24 * kStepsMax; step += 24) {
         if (period)
-            second = Select(is_useful | (recent == period) | (from > at), second, period);
-        const I32x8 is_active = (stop > next) & (last > at);
-        if (!Signs(is_active))
+            second = Select(is_useful | Same(recent, period) | Above(from, at), second, period);
+        const I32x8 is_active = Above(stop, next) & Above(last, at);
+        if (!Bits(is_active))
             break;
         Store(notes, at & is_active);
         Store(notes + 8, (at - recent) & is_active);
@@ -801,12 +1060,23 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, const Sink& sink, int32
         Store(notes + 24, next);
         // Through memory, which is quicker than taking vectors apart.
         asm volatile("" : : : "memory");
-        for (size_t lane = 0; lane < 8; lane++) {
+        for (size_t lane = 0; lane < 8; lane++)
             HWY_DASSERT(notes[lane] + 32 <= c.limit && c.base + int32_t(notes[8 + lane]) <= c.base + notes[lane] && c.base + int32_t(notes[16 + lane]) <= c.base + notes[lane]);
+#if HWY_ARCH_ARM_A64
+        const auto both = [&](size_t lane) HWY_ATTR {
             const auto window = Load<I8x32>(bytes + notes[lane]);
-            notes[32 + lane] = Signs(Same(window, Load<I8x32>(bytes + int32_t(notes[8 + lane]))));
-            notes[40 + lane] = Signs(Same(window, Load<I8x32>(bytes + int32_t(notes[16 + lane]))));
+            const auto by = [&](size_t note) HWY_ATTR { return PairBits(Same(window, Load<I8x32>(bytes + Opaque<int32_t>(notes[note + lane])))).raw; };
+            return vpaddq_u8(by(8), by(16));
+        };
+        const auto in_turns = As<Lanes<int32_t, 16>>(std::array { vpaddq_u8(both(0), both(1)), vpaddq_u8(both(2), both(3)), vpaddq_u8(both(4), both(5)), vpaddq_u8(both(6), both(7)) });
+        const I32x8 by_recent = in_turns.even, by_second = in_turns.odd;
+#else
+        for (size_t lane = 0; lane < 8; lane++) {
+            const auto window = Load<I8x32>(bytes + notes[lane]);
+            notes[32 + lane] = Bits(Same(window, Load<I8x32>(bytes + int32_t(notes[8 + lane]))));
+            notes[40 + lane] = Bits(Same(window, Load<I8x32>(bytes + int32_t(notes[16 + lane]))));
         }
+#endif
         const I32x8 spans = gather(kChosenSpans, notes + 24), offsets = gather(kChosenOffsets, notes + 24);
         asm volatile("" : : : "memory");
         // The bit where four bytes in a row start that are the same.
@@ -814,30 +1084,32 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, const Sink& sink, int32
             const I32x8 twos = same & Shr(same, 1), fours = (twos & Shr(twos, 2) & ((1 << (kWindow - 3)) - 1)) | 1 << (kWindow - 1);
             return fours & -fours;
         };
+#if !HWY_ARCH_ARM_A64
         const auto by_recent = Eight<I32x8>(notes + 32), by_second = Eight<I32x8>(notes + 40);
+#endif
         const I32x8 recent_run = run_in(by_recent), second_run = run_in(by_second);
-        const I32x8 is_second = recent_run > second_run, run = Min(recent_run, second_run);
+        const I32x8 is_second = Above(recent_run, second_run), run = Min(recent_run, second_run);
         const I32x8 same = Select(is_second, by_second, by_recent) & ((1 << kWindow) - 1);
         const I32x8 repeated = Select(is_second, second, recent), after = (same + run) & ~same;
         const I32x8 match_start = Max(spans & 0xFFFF, at), match_end = Shr(spans, 16);
         I32x8 start = at + Log2<I32x8>(run), end = at + Log2<I32x8>(after);
-        const I32x8 is_early = is_active & (Min(match_start + 2 + ((repeated == period) & late), at + (kWindow - 2)) > start);
-        const I32x8 is_match = (repeated == offsets) & (end > match_start);
+        const I32x8 is_early = is_active & Above(Min(match_start + 2 + (Same(repeated, period) & late), at + (kWindow - 2)), start);
+        const I32x8 is_match = Same(repeated, offsets) & Above(end, match_start);
         end = Max(end, match_end & is_match);
         for (uint32_t go_on = Signs(after << 1 & is_early & ~is_match); go_on; go_on &= go_on - 1) {
             const size_t lane = __builtin_ctz(go_on);
             end[lane] = Extend(c, end[lane], repeated[lane], limit);
         }
-        const I32x8 repeats = is_early & ((match_start > start) | (end > match_end - (kBonus + 1)));
-        const I32x8 fits = is_active & (match_end > match_start + 3);
+        const I32x8 repeats = is_early & (Above(match_start, start) | Above(end, match_end - (kBonus + 1)));
+        const I32x8 fits = is_active & Above(match_end, match_start + 3);
         const I32x8 offset = Select(repeats, repeated, Select(fits, offsets, recent));
         at = Select(repeats, end, Max(match_end & fits, at));
         Store(step, Select(repeats, start, match_start) | at << 16);
         Store(step + 8, offset);
         Store(step + 16, (repeats | fits) & 1);
         is_useful = repeats;
-        second = Select(offset == recent, second, recent), recent = offset;
-        next -= is_active & (at + 4 > match_end);
+        second = Select(Same(offset, recent), second, recent), recent = offset;
+        next -= is_active & Above(at + 4, match_end);
     }
 
     uint32_t* to = scratch;
@@ -860,15 +1132,15 @@ static HWY_NOINLINE size_t PreferRepeats(const Chunk& c, const Sink& sink, int32
 
 // Fills the spans and offsets by going from match to match, which leaves in the tables where matches start and end.
 template<size_t ways>
-static HWY_NOINLINE size_t Walk(Chunk& c, const Request& r, const Sink& sink, uint32_t short_len)
+static HWY_NOINLINE size_t Walk(Chunk& __restrict c, const Request& __restrict r, const Sink& sink, uint32_t short_len)
 {
     using Offsets = std::array<uint32_t, ways>;
     const uint8_t* const bytes = c.origin;
     const size_t limit = std::min(c.limit, kEndMax);
-    const uint64_t short_mask = ~uint64_t { 0 } >> (64 - 8 * short_len);
+    const uint64_t short_mask = ~uint64_t { 0 } >> (64 - 8 * short_len), short_factor = FactorFor(short_len);
     const auto entry_of = [&](uint64_t hash, size_t at) HWY_ATTR { return uint32_t((uint32_t(hash) & ~0u << kIndexBits) + c.index + at); };
     const auto exchange_short = [&](size_t at) HWY_ATTR {
-        const uint64_t hash = (Load<uint64_t>(bytes + at) & short_mask) * kMultiplier;
+        const uint64_t hash = (Load<uint64_t>(bytes + at) & short_mask) * short_factor;
         return entry_of(hash, at) - std::exchange(r.tables[1].entries[hash >> (64 - r.tables[1].log)], entry_of(hash, at));
     };
     // The latest entry is where the stages look for it.
@@ -889,7 +1161,7 @@ static HWY_NOINLINE size_t Walk(Chunk& c, const Request& r, const Sink& sink, ui
         size_t start = at, end = 0;
         uint32_t offset = 0;
         int32_t best = 0;
-        const auto offer = [&](size_t from, uint32_t candidate, int32_t cost) HWY_ATTR {
+        const auto offer = [&](size_t from, uint32_t candidate, int32_t cost) HWY_ATTR __attribute__((always_inline)) {
             if (candidate - 1 >= std::min<size_t>(r.max_distance, c.base + from) || !is_same(from, candidate))
                 return;
             if (best && (end == limit || !is_same(end - 3, candidate)))
@@ -898,7 +1170,7 @@ static HWY_NOINLINE size_t Walk(Chunk& c, const Request& r, const Sink& sink, ui
             if (const int32_t gain = 4 * int32_t(until - from) - cost; gain > best)
                 best = gain, start = from, end = until, offset = candidate;
         };
-        const auto offer_all = [&](size_t from, const Offsets& candidates, int32_t cost) HWY_ATTR {
+        const auto offer_all = [&](size_t from, const Offsets& candidates, int32_t cost) HWY_ATTR __attribute__((always_inline)) {
             for (const uint32_t candidate : candidates)
                 offer(from, candidate, Log2(candidate | 1) + cost);
         };
@@ -933,6 +1205,58 @@ static HWY_NOINLINE size_t Walk(Chunk& c, const Request& r, const Sink& sink, ui
     return to - c.scratch;
 }
 
+// The same, but it takes the first match that it comes across, and leaves the table for long ones alone.
+static HWY_NOINLINE size_t Hurry(Chunk& __restrict c, const Request& __restrict r, const Sink& sink, uint32_t short_len)
+{
+    const uint8_t* const bytes = c.origin;
+    const size_t limit = std::min(c.limit, kEndMax);
+    const uint64_t mask = ~uint64_t { 0 } >> (64 - 8 * short_len), factor = FactorFor(short_len);
+    const auto exchange = [&](size_t at) HWY_ATTR {
+        const uint64_t hash = (Load<uint64_t>(bytes + at) & mask) * factor;
+        const uint32_t entry = (uint32_t(hash) & ~0u << kIndexBits) + c.index + at;
+        return entry - std::exchange(r.tables[1].entries[hash >> (64 - r.tables[1].log)], entry);
+    };
+    const auto is_same = [&](size_t at, uint32_t offset) HWY_ATTR { return Load<uint32_t>(bytes + at) == Load<uint32_t>(bytes + at - offset); };
+    size_t anchor = Less(sink.anchor, c.base), at = std::max<size_t>({ anchor, c.start, 1 });
+    const auto usable = [&](uint32_t offset) HWY_ATTR { return offset - 1 < std::min<size_t>(r.max_distance, c.base + at) ? offset : 1; };
+    uint32_t recent = usable(sink.repeats[0]), second = usable(sink.repeats[1]), *to = c.scratch;
+    // A multiple of it would go on repeating.
+    if (const uint32_t period = recent - 2 < 15 ? FindPeriod(c) : 0)
+        recent = second = usable(period);
+    while (at + 2 < c.end) {
+        uint32_t offset = exchange(at);
+        size_t found = at;
+        if (is_same(at, second)) {
+            offset = second;
+        } else {
+            for (const size_t last = std::min<size_t>(c.end - 2, at + 128);; offset = exchange(found = at)) {
+                if (is_same(at + 2, recent)) {
+                    found = at + 2, offset = recent;
+                    break;
+                }
+                if (offset - 1 < std::min<size_t>(r.max_distance, c.base + at) && !((Load<uint64_t>(bytes + at) ^ Load<uint64_t>(bytes + at - offset)) << 24)) {
+                    if (Load<uint64_t>(bytes + at + 2) == Load<uint64_t>(bytes + at + 2 - second))
+                        found = at + 2, offset = second;
+                    break;
+                }
+                if (++at == last) {
+                    c.end = at + 2;
+                    return to - c.scratch;
+                }
+            }
+        }
+        const size_t end = Extend(c, found + kMatchMin, offset, limit);
+        while (found > anchor && c.base + found > offset && bytes[found - 1] == *(bytes + found - 1 - offset))
+            found--;
+        to[kSpans] = found | end << 16, to++[kOffsets] = offset;
+        second = Either(offset == recent, second, recent), recent = offset;
+        if (end + 8 <= c.limit)
+            exchange(at + 1), exchange(at + 2), exchange(end - 2);
+        at = anchor = end;
+    }
+    return to - c.scratch;
+}
+
 // Lists the lengths of literals, as far as they are behind the origin, and matches, and the offsets as the format has them.
 // Returns how many repeat. It may miss some in the chosen matches.
 template<size_t kFromSpans, size_t kFromOffsets> static HWY_NOINLINE uint32_t Number(const Chunk& c, size_t anchor, uint32_t (&repeats)[3], size_t count)
@@ -946,22 +1270,32 @@ template<size_t kFromSpans, size_t kFromOffsets> static HWY_NOINLINE uint32_t Nu
     HWY_DASSERT(count + 8 + 3 <= kFewer);
     for (const uint32_t* at = scratch + kFromSpans; HWY_IS_DEBUG_BUILD && at != end + kFromSpans; at++)
         HWY_DASSERT(std::max(LowHalf(at), HighHalf(at - 1)) + kMatchMin <= HighHalf(at));
-    U32x8 earlier = { anchor < c.base };
-    I32x8 repeating = 0;
+    using Narrow = Lanes<std::conditional_t<HWY_ARCH_ARM_A64, int16_t, int32_t>, 8>;
+    const auto same = [](I32x8 a, I32x8 b) HWY_ATTR { return Mask<decltype(Narrow {}.x), 8>(To<Narrow>(Same(a, b))); };
+    const auto number = [](Narrow is_repeat, Narrow repeat, I32x8 offset) HWY_ATTR {
+        return HWY_ARCH_ARM_A64 ? As<I32x8>(Min(To<U32x8>(repeat | ~is_repeat), As<U32x8>(offset + 3))) : Select(To<I32x8>(is_repeat), To<I32x8>(repeat), offset + 3);
+    };
+    Narrow earlier = { anchor < c.base }, repeating = 0;
     for (uint32_t* at = scratch; at < end; at = Opaque(at + 8), earlier = 0) {
+#if HWY_ARCH_ARM_A64
+        const auto [starts, ends] = Halves(at + kFromSpans);
+        const U16x8 before = Halves(at + kFromSpans - 1)[1], literals = Less(starts, before);
+        const auto lens = vzipq_u16(literals, ends - Max(starts, before));
+#else
         const U32x8 before = Eight(at + kFromSpans - 1) >> 16;
         const U16x16 spans = Max(Eight<U16x16>(at + kFromSpans), As<U16x16>(before));
-        const auto lens = As<U32x8>(spans - As<U16x16>(before | As<U32x8>(spans) << 16));
+        const auto lens = As<U32x8>(spans - As<U16x16>(before | As<U32x8>(spans) << 16)), literals = lens << 16;
+#endif
         const auto back = [&](size_t by) HWY_ATTR { return Eight<I32x8>(at + kFromOffsets - by); };
-        const I32x8 follows = (lens << 16 | earlier) == 0, is_recent = back(0) == back(1);
+        const Narrow follows = Same(As<Narrow>(literals) | earlier, 0), is_recent = same(back(0), back(1));
         Store(at + kLens, lens);
         if (kFromSpans == kSpans) {
-            Store(at + kValues, 3 + follows + 2 * (is_recent & ~follows));
+            Store(at + kValues, To<I32x8>(3 + follows + 2 * (is_recent & ~follows)));
         } else {
-            const I32x8 is_second = back(0) == back(2), is_third = (back(0) == back(3)) & ~(is_recent | is_second | (back(1) == back(2)));
-            const I32x8 is_older = (is_second & ~is_recent) | is_third, is_repeat = (is_recent & ~follows) | is_older;
+            const Narrow is_second = same(back(0), back(2)), is_third = same(back(0), back(3)) & ~(is_recent | is_second | same(back(1), back(2)));
+            const Narrow is_older = (is_second & ~is_recent) | is_third, is_repeat = (is_recent & ~follows) | is_older;
             repeating -= is_repeat;
-            Store(at + kValues, Select(is_repeat, 1 - is_third - (is_older & ~follows), back(0) + 3));
+            Store(at + kValues, number(is_repeat, 1 - is_third - (is_older & ~follows), back(0)));
         }
     }
 
@@ -975,11 +1309,11 @@ template<size_t kFromSpans, size_t kFromOffsets> static HWY_NOINLINE uint32_t Nu
         c.Clear(kSeconds + count, 8);
         c.Clear(kThirds + count, 8);
         for (uint32_t* at = scratch; at < end; at = Opaque(at + 8)) {
-            const auto offsets = Eight<I32x8>(at + kOffsets), numbers = Eight<I32x8>(at + kValues);
-            const I32x8 stays = numbers == 1, is_second = offsets == Eight<I32x8>(at + kSeconds);
-            const I32x8 is_repeat = stays | is_second | (offsets == Eight<I32x8>(at + kThirds));
+            const auto offsets = Eight<I32x8>(at + kOffsets);
+            const Narrow numbers = To<Narrow>(Eight<I32x8>(at + kValues)), stays = Same(numbers, 1), is_second = same(offsets, Eight<I32x8>(at + kSeconds));
+            const Narrow is_repeat = stays | is_second | same(offsets, Eight<I32x8>(at + kThirds));
             repeating -= is_repeat;
-            Store(at + kValues, Select(is_repeat, numbers + (is_second & ~stays), offsets + 3));
+            Store(at + kValues, number(is_repeat, numbers + (is_second & ~stays), offsets));
         }
     } else {
         // What is before three new offsets in a row does not matter.
@@ -1022,6 +1356,20 @@ static HWY_NOINLINE void Emit(const Chunk& c, Sink& sink, size_t spans, size_t s
         uint32_t* const first = at;
         uint8_t *const first_to = to, *groups[8];
         for (size_t group = 0; group < 8 && at < end; group++, at = Opaque(at + 8), ends += 8, to += 8 * kSequenceLen) {
+#if HWY_ARCH_ARM_A64
+            const auto look_up = [](std::array<uint8_t, 16> table, U8x16 at) HWY_ATTR { return As<U8x16>(vqtbl1q_u8(As<uint8x16_t>(table), As<uint8x16_t>(at))); };
+            const auto shift = [](U8x16 lanes, U8x16 by) HWY_ATTR { return As<U8x16>(vshlq_u8(As<uint8x16_t>(lanes), As<int8x16_t>(by))); };
+            auto lens = To<U8x16>(Min(Eight<U16x16>(at + kLens), 255));
+            redone |= uint64_t { Bits(Mask<uint16_t, 8>(As<U16x8>(Less(lens, As<U8x16>(U16x8(130 << 8 | kCopied)))) != 0)) } << 8 * group;
+            lens = Min(lens, As<U8x16>(U16x8(130 << 8 | 111))) + As<U8x16>(U16x8(253 << 8 | 16));
+            const U8x16 widths = look_up(kExtraBits, lens >> 3), shifted = shift(lens, -widths);
+            const auto rests = As<U16x8>(lens - shift(shifted, widths)), sums = As<U16x8>(vpaddlq_u8(As<uint8x16_t>(widths)));
+            const auto extra = To<U32x8>((rests & 255) | As<U16x8>(vshlq_u16(As<uint16x8_t>(rests >> 8), As<int16x8_t>(widths)))), bits = To<U32x8>(sums);
+            const U32x8 logs = Log2<U32x8>(Eight(at + kValues)), values = Eight(at + kValues) ^ Shl(1, logs);
+            const U8x16 codes = shifted + look_up(kCodeBases, lens >> 3) + As<U8x16>(U16x8(128 << 8 | uint8_t(-16)));
+            const auto others = As<U8x16>((To<U16x8>(logs) + sums) << 8 | To<U16x8>(logs) | 64);
+            const auto symbols = As<U32x8>(vzipq_u8(As<uint8x16_t>(codes), As<uint8x16_t>(others)));
+#else
             U16x16 lens = Eight<U16x16>(at + kLens);
             redone |= uint64_t { Signs(As<I32x8>(Less(lens, Pair(kCopied, 130))) == 0) ^ 255 } << 8 * group;
             lens = Min(lens + Pair(16, -3), 127);
@@ -1032,8 +1380,9 @@ static HWY_NOINLINE void Emit(const Chunk& c, Sink& sink, size_t spans, size_t s
             const auto bits = As<U32x8>(Dot(As<I16x16>(LookUp(kExtraBits, eighths)), 1));
             const U32x8 logs = Log2<U32x8>(Eight(at + kValues)), values = Eight(at + kValues) ^ Shl(1, logs);
             const U32x8 symbols = As<U32x8>(shifted + LookUp(kCodeBases, eighths)) + (kFirstSymbols - 16) + (logs << 8 | (bits + logs) << 24);
+#endif
             Store(at + kSymbols, symbols);
-            StoreSequences(to, extra | Shl(values, bits), Shr(values, 32 - bits), symbols);
+            StoreSequences(to, extra + Shl(values, bits), Shr(values, 32 - bits), symbols);
             groups[group] = literals;
             if (HWY_UNLIKELY(at + careful_within > end)) {
                 const size_t tail_start = c.limit - kCopied;
@@ -1043,10 +1392,18 @@ static HWY_NOINLINE void Emit(const Chunk& c, Sink& sink, size_t spans, size_t s
                     Store(literals, Load<U8x32>(from > tail_start ? reinterpret_cast<const uint8_t*>(tail) + (from - tail_start) : bytes + from));
                 }
             } else {
+#if HWY_ARCH_ARM_A64
+                for (size_t i = 0; i < 8; i += 2) {
+                    const size_t spans[] = { Opaque<size_t>(ends[i]), Opaque<size_t>(ends[i + 1]) }, both[] = { Opaque<size_t>(at[kLens + i]), Opaque<size_t>(at[kLens + i + 1]) };
+                    for (size_t next = 0; next < 2; literals = Opaque(literals + both[next++] % 65536))
+                        Store(literals, Load<U8x32>(bytes + (spans[next] >> 16)));
+                }
+#else
                 for (size_t i = 0; i < 8; i++) {
                     Store(literals, Load<U8x32>(bytes + HighHalf(ends + i)));
                     literals = Opaque(literals + LowHalf(at + kLens + i));
                 }
+#endif
             }
         }
         if (at >= end && anchor != last_end)
@@ -1110,9 +1467,10 @@ static HWY_NOINLINE void Count(const Chunk& c, Sink& sink, Tally& tally, size_t 
     if (sink.sequence_count > kSampledFrom) {
         auto [a, b, d, e, f] = tally.seen;
         for (; at + 128 <= end; at += 128) {
-            for (size_t i = 0; i < 128; i += 32) {
-                const U32x8 symbols = Load<U32x8>(at + i), literals = symbols & 63, matches = symbols >> 16 & 63;
-                a |= Shl(1, literals), b |= Shl(1, literals ^ 32), d |= Shl(1, symbols >> 8 & 63), e |= Shl(1, matches), f |= Shl(1, matches ^ 32);
+            for (size_t i = 32; i < 128; i += 32) {
+                // NEON only looks at the lowest byte.
+                const U32x8 symbols = Load<U32x8>(at + i) & 0x3F3F3F, literals = symbols & (HWY_ARCH_ARM_A64 ? ~0u : 63), matches = symbols >> 16;
+                a |= Shl(1, literals), b |= Shl(1, literals ^ 32), d |= Shl(1, As<U32x8>(As<U16x16>(symbols) >> 8)), e |= Shl(1, matches), f |= Shl(1, matches ^ 32);
             }
             for (size_t i = 0; i < 32; i += 8)
                 add(counts, at + i, 4), add(more, at + i + 4, 4);
@@ -1146,12 +1504,32 @@ static HWY_INLINE void Settle(uint32_t* counts, const Tally& tally)
     }
 }
 
+// How many bytes to hash from `at` on. What is in the table is lost with a change, or has yet to get there.
+static HWY_NOINLINE uint32_t ChooseLen(const Request& r, Trend& trend, uint32_t len, size_t at, uint32_t done, bool is_crowded)
+{
+    static constexpr uint32_t kSome = 4000, kMany = 1 << 16, kPatience[] = { kMany, kMany, kMany, 3 * kMany, kSome };
+    // Where literals take few bits, short matches save nothing.
+    if (trend.short_len == 8 ? trend.per_bit >= 72 : is_crowded && trend.per_bit >= 84)
+        len = 8;
+    trend.hashed = __builtin_elementwise_add_sat(trend.hashed, done);
+    if (len == trend.short_len || (trend.short_len != 8 && trend.hashed < kPatience[len - 4]))
+        return std::clamp<uint32_t>(trend.short_len, 4, 8);
+    for (size_t from = Less(at, (trend.short_len ? 12 : 64) * kChunk); trend.hashed >= kMany && at > kMargin && from + 8 < at; from += kChunk) {
+        const Chunk c(r, from, std::min(kChunk, at - 8 - from));
+        Rank(c);
+        ExchangeShort(c, r, len, Pick<3>(c, 1 + (len > 4)));
+    }
+    trend.hashed = std::exchange(trend.short_len, len) ? 0 : kSome;
+    return len;
+}
+
+// A hasty search does it by itself.
 static void Index(const Request* r, size_t from)
 {
-    for (; from + 8 < r->len; from += kChunk) {
+    for (; !r->efforts->is_hasty && from + 8 < r->len; from += kChunk) {
         const Chunk c(*r, from, kChunk);
         Rank(c);
-        Exchange<8>(c, r->tables[0], (r->efforts->is_narrow ? Pick<1> : Pick<3>)(c));
+        ExchangeLong(c, *r, (r->efforts->is_narrow ? Pick<1> : Pick<3>)(c, -1));
     }
 }
 
@@ -1176,7 +1554,7 @@ static HWY_INLINE void TakeLongMatch(const Chunk& c, Sink& sink, Tally& tally)
     for (size_t first = 1; first < 128 && !sink.anchor; first += 32) {
         constexpr size_t kHeader = 16;
         const auto same = [&](size_t at) HWY_ATTR { return Same(Load<I8x32>(c.origin + at + first), c.origin[at]); };
-        uint32_t periods = Signs(same(kHeader) & same(kHeader + 1) & same(kHeader + 40));
+        uint32_t periods = Bits(same(kHeader) & same(kHeader + 1) & same(kHeader + 40));
         while (periods && !take(kHeader + first + __builtin_ctz(periods), first + __builtin_ctz(periods)))
             periods &= periods - 1;
     }
@@ -1192,23 +1570,13 @@ static void Search(const Request* r, Sink* out)
     if (r->len - sink.anchor >= kLongLen)
         TakeLongMatch(Chunk(*r, sink.anchor, 0), sink, tally);
     if (r->len - sink.anchor >= kSampleLen) {
+        // For hasty searches, UTF-8 is text.
         uint32_t others = 0;
         for (size_t at = sink.anchor, step = (r->len - at) / 8; at + step <= r->len; at += step)
-            others += Signs(Above(9, Load<I8x32>(r->bytes + at))) != 0;
+            others += Bits(Above(9, Load<I8x32>(r->bytes + at)) & ~Above(r->efforts->is_hasty ? -8 : -128, Load<I8x32>(r->bytes + at))) != 0;
         trend.is_text = others <= (trend.is_text ? 4 : 1);
     }
     const Effort& effort = r->efforts[trend.is_text];
-    const auto exchange_short = effort.short_len == 4 ? Exchange<4> : effort.short_len == 5 ? Exchange<5>
-                                                                                            : Exchange<6>;
-    // Indexes a little of what the last match covers, for when what it copies is out of reach.
-    const auto cover = [&](size_t from) HWY_ATTR {
-        for (from = std::max(from, Less(sink.anchor, sink.repeats[0])); from + kLongLen <= sink.anchor; from += 1536) {
-            const Chunk c(*r, from, 96);
-            Rank(c);
-            effort.is_single ? exchange_short(c, r->tables[1], Pick<1, 0>(c)) : Exchange<8>(c, r->tables[0], Pick<3>(c));
-        }
-    };
-    cover(first);
     bool looks_random = false;
     if (trend.repeating == kUnknown && trend.idle == 0 && r->len - sink.anchor >= kSampleLen) {
         const uint8_t *first = r->bytes + sink.anchor, *last = r->bytes + r->len - 64;
@@ -1222,7 +1590,30 @@ static void Search(const Request* r, Sink* out)
         // Runs do not end up as literals.
         if (bits >= 14)
             trend.per_bit = std::max(4096 / (bits + 10), 48u);
+        // So that it shows soon if hashes are too short.
+        looks_random |= effort.is_hasty && trend.per_bit >= 84 && last - first > 8192;
     }
+    uint32_t short_len, repeats_from;
+    int later;
+    const auto choose_len = [&](size_t at, uint32_t done, bool is_crowded) HWY_ATTR {
+        short_len = effort.is_hasty ? ChooseLen(*r, trend, effort.short_len, at, done, is_crowded) : effort.short_len;
+        repeats_from = short_len == 8 ? std::max<uint32_t>(80, trend.per_bit) : effort.repeats_from;
+        later = effort.is_single ? 1 + (short_len > 4) : -1;
+    };
+    choose_len(first, 0, false);
+    const auto by_repeats = [&](bool is_often, size_t seldom, size_t often) HWY_ATTR { return is_often ? often - (trend.repeating >= 128) * often / 4 : seldom; };
+    const auto exchange = [&](const Chunk& c, size_t count) HWY_ATTR { effort.is_single ? ExchangeShort(c, *r, short_len, count) : ExchangeLong(c, *r, count); };
+    // Indexes a little of what the last match covers, for when what it copies is out of reach.
+    const auto cover = [&](size_t from) HWY_ATTR {
+        for (from = std::max(from, Less(sink.anchor, sink.repeats[0])); from + kLongLen <= sink.anchor; from += 1536) {
+            if (effort.is_hasty && Bits(Same(r->bytes + from, r->bytes + from + 12)) == ~0u)
+                continue;
+            const Chunk c(*r, from, 96);
+            Rank(c);
+            exchange(c, (effort.is_single && !effort.is_hasty ? Pick<1> : Pick<3>)(c, later));
+        }
+    };
+    cover(first);
     size_t sampled_at = kSampleLen;
     for (size_t from = Less(sink.anchor, 8), open_from = from; from + 8 < r->len;) {
         const bool is_probe = std::exchange(looks_random, false) || (trend.idle > 2 && trend.idle % 4 == 0), is_thin = trend.idle >= 2 && !is_probe && r->len - from >= kChunk / 2;
@@ -1234,20 +1625,24 @@ static void Search(const Request* r, Sink* out)
 
         const uint8_t* const literals_before = sink.literals;
         const size_t anchor_before = sink.anchor;
-        // Whether there are that many bytes per match, as which 8 literals count.
+        // Whether there are that many bytes per match, as which 8 literals count, or fewer in a walk of short steps.
         const auto is_sparse = [&](size_t count, size_t bytes) HWY_ATTR {
             const size_t end = std::max(sink.anchor, c.base + c.end);
-            return (8 * count + (sink.literals - literals_before) + end - sink.anchor) * bytes <= 8 * (end - anchor_before);
+            return (8 * count + (sink.literals - literals_before + end - sink.anchor) * (trend.walks && trend.is_text && bytes <= 12 ? 3 : 1)) * bytes <= 8 * (end - anchor_before);
         };
         if (trend.walks) {
-            const size_t found = (effort.is_narrow ? Walk<4> : Walk<1>)(c, *r, sink, effort.short_len);
+            const size_t found = (effort.is_narrow ? Walk<4> : effort.is_hasty && trend.is_rich ? Hurry
+                                                                                                : Walk<1>)(c, *r, sink, short_len);
             if (found) {
                 trend.repeating = Number<kSpans, kOffsets>(c, sink.anchor, sink.repeats, found) * 256 / uint32_t(found);
                 Emit(c, sink, kSpans, 0, found);
                 Count(c, sink, tally, found);
             }
-            trend.walks = c.end - c.start == len && is_sparse(found, 32);
+            trend.walks = c.end - c.start == len && is_sparse(found, effort.is_hasty ? by_repeats(trend.repeating >= std::clamp(repeats_from, 48u, 128u), 28, 12) : 32);
+            if (effort.is_hasty)
+                trend.is_rich = !is_sparse(found, 36 << trend.is_rich);
             from = open_from = c.base + c.end;
+            choose_len(from, len, false);
             if (sink.anchor > from + 64)
                 cover(std::exchange(from, sink.anchor - 32));
             continue;
@@ -1255,11 +1650,15 @@ static void Search(const Request* r, Sink* out)
         if (!is_thin)
             Rank(c);
         size_t count;
-        if (effort.is_single || is_thin)
-            exchange_short(c, r->tables[1], count = is_thin || trend.is_dense ? PickAny(c, is_thin ? step : 1) : Pick<1, 0>(c));
+        if (is_thin || (effort.is_single && trend.is_dense))
+            count = PickAny(c, is_thin ? step : 1);
+        else if (effort.is_hasty)
+            count = (is_probe || !(trend.is_poor || trend.is_covered) ? Pick<1> : trend.is_poor ? Pick<3>
+                                                                                                : Pick<2>)(c, later);
         else
-            Exchange<8>(c, r->tables[0], count = (trend.is_dense || effort.is_narrow ? Pick<1> : Pick<3>)(c));
-        count = Measure<kBackLong>(c, r->max_distance, count);
+            count = (effort.is_single || trend.is_dense || effort.is_narrow ? Pick<1> : Pick<3>)(c, later);
+        is_thin ? ExchangeShort(c, *r, short_len, count) : exchange(c, count);
+        const size_t tried = std::exchange(count, Measure<kBackLong>(c, r->max_distance, count));
         size_t chosen = (has_second ? Choose<false> : Choose<true>)(c, trend.per_bit, covered, count);
         if (is_thin && chosen) {
             // Where there are some, there are more. A long one may only be found like this.
@@ -1269,7 +1668,8 @@ static void Search(const Request* r, Sink* out)
         }
         const uint32_t open_len = OpenLen(c, std::max(covered, c.start), chosen), open = open_len * 256 / len;
         // The demands of a first round leave more.
-        trend.is_covered = open_len * 64 < effort.second_from * (has_second ? 4 : 3) * chosen;
+        if (!effort.is_hasty)
+            trend.is_covered = open_len * 64 < effort.second_from * (has_second ? 4 : 3) * chosen;
 
         if (has_second) {
             while (chosen > 1 && c.scratch[kChosenSpans + chosen - 2] >> 16 >= c.end)
@@ -1279,7 +1679,7 @@ static void Search(const Request* r, Sink* out)
             const uint32_t first = std::max({ uint32_t(Less(open_from, c.base)), covered, c.start / 4 });
             count = (trend.is_poor ? ListOpen<kEighth> : open >= effort.all_from || (trend.is_rich && open >= 190) ? ListOpen<kAll>
                                                                                                                    : ListOpen<kHalf>)(c, first, to, effort.cut, chosen);
-            exchange_short(c, r->tables[1], count);
+            ExchangeShort(c, *r, short_len, count);
             Rejoin(c, chosen);
             const size_t had = std::exchange(chosen, Choose<true>(c, trend.per_bit, covered, Measure<kBackShort>(c, r->max_distance, count)));
             trend.is_poor = Less(chosen, had) * 32 + had < count;
@@ -1287,16 +1687,22 @@ static void Search(const Request* r, Sink* out)
             open_from = c.base + to;
         }
 
-        size_t spans = kChosenSpans, sooner = 0;
-        const uint32_t period = chosen * 128 >= len || trend.repeating >= effort.repeats_from ? FindPeriod(c) : 0;
-        if (chosen && trend.repeating == kUnknown) {
+        size_t spans = kChosenSpans, sooner = 0, plain_cost = 0;
+        const uint32_t period = chosen * 128 >= len || trend.repeating >= repeats_from ? FindPeriod(c) : 0;
+        const auto count_repeats = [&] HWY_ATTR {
             uint32_t repeats[3] = { sink.repeats[0], sink.repeats[1], sink.repeats[2] };
-            trend.repeating = Number<kChosenSpans, kChosenOffsets>(c, sink.anchor, repeats, chosen) * 384 / uint32_t(chosen);
-        }
-        if (chosen && trend.idle >= 2)
+            return Number<kChosenSpans, kChosenOffsets>(c, sink.anchor, repeats, chosen);
+        };
+        const auto cost = [&](size_t repeats, size_t literals) HWY_ATTR { return (24 * chosen - 14 * repeats) * trend.per_bit + 256 * literals; };
+        if (chosen && trend.repeating == kUnknown)
+            trend.repeating = count_repeats() * 384 / uint32_t(chosen);
+        if (chosen && trend.idle >= 2) {
             sooner = StartSooner(c, sink.anchor + 1);
-        else if (chosen && (period || trend.repeating >= effort.repeats_from))
+        } else if (chosen && (period || trend.repeating >= std::max(repeats_from, 128u * (trend.doubt > 128)))) {
+            if (effort.is_hasty && trend.is_text)
+                plain_cost = cost(count_repeats(), open_len);
             spans = kSpans, chosen = PreferRepeats(c, sink, period, chosen);
+        }
         if (chosen) {
             trend.repeating = (spans == kSpans ? Number<kSpans, kOffsets> : Number<kChosenSpans, kChosenOffsets>)(c, sink.anchor, sink.repeats, chosen) * 256 / uint32_t(chosen);
             Emit(c, sink, spans, sooner, chosen);
@@ -1307,16 +1713,30 @@ static void Search(const Request* r, Sink* out)
             }
         }
 
+        if (effort.is_hasty) {
+            trend.doubt -= trend.doubt > 128;
+            if (plain_cost) {
+                const size_t literals = sink.literals - literals_before + Less(c.base + c.end, sink.anchor) - Less(c.base + c.start, anchor_before);
+                trend.doubt = (trend.doubt + std::min<size_t>(Less(cost(trend.repeating * chosen / 256, literals) * 1024 / plain_cost, 864), 160)) / 2;
+            }
+            // What one in 3 positions would have left.
+            const uint32_t narrowly = open * (8 - trend.is_covered - trend.is_poor) / 8;
+            trend.is_poor = narrowly < effort.wide_below || (open >= 200 && chosen * 128 < len && from / kChunk % 4) || short_len == 8;
+            trend.is_covered = narrowly < effort.narrow_from;
+            trend.is_rich = !is_sparse(chosen, 72);
+        }
+        const bool has_words = effort.is_hasty && !trend.is_text && short_len == 4 && spans != kSpans && (trend.is_dense ? chosen * 8 >= len : open >= 120 && chosen * 12 >= len);
         if (effort.is_single)
-            trend.is_dense = open >= effort.all_from && chosen * 64 >= len;
+            trend.is_dense = has_words || (open >= effort.all_from && chosen * (short_len > 4 ? 32 : 64) >= len);
         else
             trend.is_dense = open >= effort.narrow_from >> trend.is_dense && chosen * 12 >= len;
-        trend.idle = (is_thin ? !chosen && c.end - c.start == len : chosen <= len / 512 && open > 240) ? trend.idle + 1 : 0;
+        trend.idle = (is_thin ? !chosen && c.end - c.start == len : chosen <= len / (effort.is_hasty && is_probe ? 256 : 512) && open > 240) ? trend.idle + 1 : 0;
         // Nothing else tells what literals are like here.
         if (trend.idle && !is_thin && len >= kSampleLen)
             trend.per_bit = 4096 / (BitsPerLiteral(c.origin + c.end - kSampleLen) + 10);
-        trend.walks = !trend.idle && is_sparse(chosen, 48);
+        trend.walks = !trend.idle && is_sparse(chosen, effort.is_hasty ? by_repeats(spans == kSpans && trend.repeating >= 128u * trend.is_text, 36, 16) : 48);
         from = c.base + c.end;
+        choose_len(from, len, count * 4 > tried * 3);
         if (sink.anchor > from + 64)
             cover(std::exchange(from, sink.anchor - 32));
     }
@@ -1324,9 +1744,9 @@ static void Search(const Request* r, Sink* out)
 }
 
 // The three states of the stream of sequences go ahead by a batch, and vectors put together what they leave behind.
-constexpr size_t kBatch = 64, kStates = kBatch + 8, kCounts = 3 * kStates, kLow = kCounts + kBatch, kHigh = kLow + kBatch;
+constexpr size_t kBatch = 64, kStates = kBatch + 8, kCounts = 3 * kStates, kLow = kCounts + kBatch, kHigh [[maybe_unused]] = kLow + kBatch;
 // A cell has the next state above this many bits, which tell how many bits of the old one to write.
-constexpr uint32_t kStateShift = 4, kLogMax = 9;
+constexpr uint32_t kStateShift = HWY_ARCH_ARM_A64 ? 6 : 4, kLogMax = 9;
 
 struct Cells {
     // By kind and symbol. The lowest 5 bits of an address tell how far to shift a cell for the index of the next one.
@@ -1344,7 +1764,7 @@ static HWY_INLINE bool Fill(Cells& all, const Codes& codes)
         return unused - len;
     };
     for (size_t kind = 0; kind < 3; kind++) {
-        if (codes.logs[kind] > kLogMax)
+        if (codes.logs[kind] > kLogMax - (kind == 1))
             return false;
         const uint16_t size = 1 << codes.logs[kind];
         uint8_t* none = take(31, 2);
@@ -1379,12 +1799,48 @@ static size_t WriteSequences(const Codes* codes, const uint8_t* sequences, size_
     // Without a shift per lane, it does not pay.
     if ((HWY_ARCH_X86 && HWY_TARGET != HWY_AVX2) || progress->position > room || !Fill(all, *codes))
         return left;
-    alignas(32) uint32_t batch[kHigh + kBatch], cells[3];
-    memset(batch + kCounts, 0, 3 * kBatch * 4);
+    std::conditional_t<HWY_ARCH_ARM_A64, uint64_t, uint32_t> cells[3];
     for (size_t kind = 0; kind < 3; kind++)
         cells[kind] = (LowBits(progress->states[kind], codes->logs[kind]) | 1 << codes->logs[kind]) << kStateShift;
     uint8_t* to = out + progress->position;
     uint64_t bits = progress->bits, bit_count = progress->bit_count % 8;
+#if HWY_ARCH_ARM_A64
+    // At the top. There is room for 7 that are left, 26 of states, and 31 more.
+    bits = std::rotr(bits, bit_count);
+    const auto add = [&](uint64_t more, uint64_t count) HWY_ATTR {
+        bits = bits >> count % 64 | more;
+        bit_count += count % 64;
+        Store(to, bits >> -bit_count % 64);
+        to += bit_count / 8;
+        bit_count %= 8;
+    };
+    for (size_t some; (some = std::min(left, size_t(out + room - to) / 32));) {
+        const uint8_t* from = sequences + kSequenceLen * left;
+        left -= some;
+#pragma unroll 2
+        for (const uint8_t* end = sequences + kSequenceLen * left; from != end;) {
+            const uint64_t extra = Load<uint64_t>(from -= kSequenceLen);
+            uint64_t more = 0, count = 0;
+            for (size_t kind : { 1, 2, 0 }) {
+                const uintptr_t row = all.rows[kind][from[8 + kind]];
+                more = (more & ~uint64_t { 1023 }) | (cells[kind] >> kStateShift & 1023);
+                count += cells[kind] = Opaque<uint64_t>(Load<uint16_t>(reinterpret_cast<const void*>(row + 2 * size_t { uint32_t(cells[kind]) >> row % 32 })));
+                more = std::rotr(more, cells[kind]);
+            }
+            const uint64_t extra_count = from[11];
+            if (HWY_UNLIKELY(extra_count & 32)) {
+                add(more & ~uint64_t { 1023 }, count);
+                add(extra << 32, 32);
+                add(std::rotr(extra >> 32, extra_count - 32), extra_count - 32);
+            } else {
+                add(std::rotr((more & ~uint64_t { 0 } << 32) | uint32_t(extra), extra_count), count + extra_count);
+            }
+        }
+    }
+    bits = bits >> 1 >> (63 - bit_count);
+#else
+    alignas(32) uint32_t batch[kHigh + kBatch];
+    memset(batch + kCounts, 0, 3 * kBatch * 4);
     // Up to 56.
     const auto add = [&](uint64_t more, uint32_t count) HWY_ATTR {
         Store(to, bits |= more << bit_count);
@@ -1443,7 +1899,8 @@ static size_t WriteSequences(const Codes* codes, const uint8_t* sequences, size_
     }
     for (size_t at = has_pending ? kBatch : 0; at--;)
         add_entry(batch + at / 8 * 8, at % 8);
-    *progress = { size_t(to - out), bits, uint32_t(bit_count), { cells[0] >> kStateShift, cells[1] >> kStateShift, cells[2] >> kStateShift } };
+#endif
+    *progress = { size_t(to - out), bits, uint32_t(bit_count), { uint32_t(cells[0] >> kStateShift), uint32_t(cells[1] >> kStateShift), uint32_t(cells[2] >> kStateShift) } };
     return left;
 }
 
@@ -1480,7 +1937,7 @@ static uint32_t EstimateCounts(const uint8_t* bytes, size_t len, size_t weight, 
         Store(seen + half, To<U8x16>(bits));
     }
     uint32_t largest = __builtin_reduce_max(most) * weight, last_byte = __builtin_reduce_max(last);
-    if (weight == 1 || Signs(Same(Load<I8x32>(seen), -1)) == ~0u)
+    if (weight == 1 || Bits(Same(Load<I8x32>(seen), -1)) == ~0u)
         return largest << 8 | last_byte;
     if (largest + 1024 >= len)
         return 0;
@@ -1491,8 +1948,8 @@ static uint32_t EstimateCounts(const uint8_t* bytes, size_t len, size_t weight, 
             return As<I8x32>(bit & (LookUp(seen[0], index) | LookUp(seen[1], index ^ 0x8080)));
         };
         const I8x32 low = known(Load<U16x16>(from)), high = known(Load<U16x16>(from + 32));
-        if (HWY_UNLIKELY(Signs(Same(As<I8x32>(Min(As<U8x32>(low), As<U8x32>(high))), 0)))) {
-            for (uint64_t missed = Signs(Same(low, 0), Same(high, 0)); missed; missed &= missed - 1) {
+        if (HWY_UNLIKELY(Bits(Same(As<I8x32>(Min(As<U8x32>(low), As<U8x32>(high))), 0)))) {
+            for (uint64_t missed = Bits(Same(low, 0), Same(high, 0)); missed; missed &= missed - 1) {
                 const uint8_t byte = from[__builtin_ctzll(missed)];
                 seen[byte / 128][byte % 16] |= 1 << byte / 16 % 8;
                 counts[byte] = weight / 2;
@@ -1630,7 +2087,7 @@ static uint32_t AssignCodes(const uint32_t* counts, size_t used, uint32_t limit,
         const U16x16 logs = log(To<Lanes<int32_t, 16>>(Load<U16x16>(shares + at))) >> kStepLog;
         Store(lens + at, To<U8x16>((uint16_t(limit + 127) - logs) & As<U16x16>(logs != 0) & 15));
     }
-    const auto with_len = [&](size_t at, int8_t len) HWY_ATTR { return Signs(Same(Load<I8x32>(lens + at), len), Same(Load<I8x32>(lens + at + 32), len)); };
+    const auto with_len = [&](size_t at, int8_t len) HWY_ATTR { return Bits(Same(Load<I8x32>(lens + at), len), Same(Load<I8x32>(lens + at + 32), len)); };
     uint64_t next_codes[16] = {}, code = 0;
     uint32_t longest = 0;
     Store<U16x16>(per_len, 0);

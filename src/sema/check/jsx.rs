@@ -44,7 +44,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn jsx_opening_like(&self, file: FileId, e: ExprId) -> Node {
         let hir = self.hir(file);
         let node = hir.node(e);
-        match hir.kind(node) {
+        match hir.kind_uncached(node) {
             Kind::JsxSelfClosingElement => node,
             _ => node.with(Part::Opening),
         }
@@ -773,7 +773,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.synth(Shape {
                     literal: Literalness::JsxAttributes,
-                    ..(**shape).clone_in(self.arena)
+                    ..shape.to_shape(self.arena)
                 })
             }
             // A generic type isn't spread but intersected with the rest.

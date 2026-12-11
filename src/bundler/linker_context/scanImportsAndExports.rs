@@ -59,7 +59,7 @@ fn specifier_for_require<'a>(specifier: &'a [u8], arena: &'a bun_alloc::Arena) -
 
 pub(crate) fn scan_imports_and_exports(
     this: &mut LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> Result<(), ScanImportsAndExportsError> {
     let _outer_trace = perf::trace("Bundler.scanImportsAndExports");
     let output_format = this.options.output_format;
@@ -527,7 +527,7 @@ pub(crate) fn scan_imports_and_exports(
                         &mut member_resolutions,
                     );
 
-                    if log.errors > 0 {
+                    if log.has_errors() {
                         return Err(ScanImportsAndExportsError::ImportResolutionFailed);
                     }
                 }
@@ -740,21 +740,7 @@ pub(crate) fn scan_imports_and_exports(
                 break 'brk count;
             };
 
-            // Allocate the identifier-name buffer from the linker arena so it is
-            // reclaimed when the link pass ends.
-            // The slices handed out below are stored in `Symbol.original_name: *const [u8]`,
-            // which is arena-lifetime by construction.
-            let string_buffer: &mut [u8] = arena.alloc_slice_fill_default::<u8>(string_buffer_len);
-            // `StringBuilder::drop` reconstructs a `Box<[u8]>` from
-            // `ptr`/`cap` and frees it via the global arena. Here the
-            // backing buffer is arena-owned (bumpalo), so dropping would hand
-            // mimalloc a pointer it never allocated. Wrap in `ManuallyDrop` —
-            // the arena reclaims the storage on reset.
-            let mut builder = core::mem::ManuallyDrop::new(bun_core::StringBuilder {
-                len: 0,
-                cap: string_buffer.len(),
-                ptr: core::ptr::NonNull::new(string_buffer.as_mut_ptr()),
-            });
+            let mut remaining: &mut [u8] = arena.alloc_slice_fill_default(string_buffer_len);
 
             // Pre-generate symbols for re-exports CommonJS symbols in case they
             // are necessary later. This is done now because the symbols map cannot be
@@ -766,10 +752,13 @@ pub(crate) fn scan_imports_and_exports(
 
                 debug_assert_eq!(aliases.len(), copies.len());
                 for (alias, copy) in aliases.iter().zip(copies.iter_mut()) {
-                    let original_name = builder.fmt(format_args!(
-                        "export_{}",
-                        bun_core::fmt::fmt_identifier(alias)
-                    ));
+                    let len = bun_core::fmt::buf_print_len(
+                        remaining,
+                        format_args!("export_{}", bun_core::fmt::fmt_identifier(alias)),
+                    );
+                    let original_name = remaining
+                        .split_off_mut(..len.expect("unreachable"))
+                        .unwrap();
                     *copy = crate::linker_graph::generate_new_symbol(
                         &mut this.graph.symbols,
                         ast.module_scope,
@@ -781,17 +770,19 @@ pub(crate) fn scan_imports_and_exports(
                 meta.cjs_export_copies[id] = copies;
             }
 
+            let mut prefixed_ident = |prefix: &[u8]| {
+                let name = remaining
+                    .split_off_mut(..prefix.len() + ident.len())
+                    .unwrap();
+                &*bun_core::concat_into(name, &[prefix, ident])
+            };
+
             // Use "init_*" for ESM wrappers instead of "require_*"
             if wrap == WrapKind::Esm {
                 let r#ref = ast.wrapper_ref[id];
                 if r#ref.is_valid() {
-                    let start = builder.len;
-                    builder.append(b"init_");
-                    builder.append(ident);
-                    let end = builder.len;
-                    let original_name = &builder.allocated_slice()[start..end];
                     this.graph.symbols.get_mut(r#ref).unwrap().original_name =
-                        bun_ast::StoreStr::new(original_name);
+                        prefixed_ident(b"init_");
                 }
             }
 
@@ -804,16 +795,8 @@ pub(crate) fn scan_imports_and_exports(
                 && export_kind != ExportsKind::Cjs
                 && output_format != Format::InternalBakeDev
             {
-                let start = builder.len;
-                builder.append(b"exports_");
-                builder.append(ident);
-                let end = builder.len;
-                let exports_name = bun_ast::StoreStr::new(&builder.allocated_slice()[start..end]);
-                let start = builder.len;
-                builder.append(b"module_");
-                builder.append(ident);
-                let end = builder.len;
-                let module_name = bun_ast::StoreStr::new(&builder.allocated_slice()[start..end]);
+                let exports_name = prefixed_ident(b"exports_");
+                let module_name = prefixed_ident(b"module_");
 
                 if exports_ref.is_valid() {
                     if let Some(s) = this.graph.symbols.get_mut(exports_ref) {
@@ -829,7 +812,7 @@ pub(crate) fn scan_imports_and_exports(
 
             // End-of-scope assert; relies on there being no
             // early returns inside this block.
-            debug_assert!(builder.len == builder.cap);
+            debug_assert!(remaining.is_empty());
 
             // Include the "__export" symbol from the runtime if it was used in the
             // previous step. The previous step can't do this because it's running in
@@ -1004,9 +987,27 @@ pub(crate) fn scan_imports_and_exports(
                 id
             );
 
+            // Several of them are awaited together. A file with a wrapper has the use in its part.
+            let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
+                let other = record.source_index;
+                record.kind == ImportKind::Stmt && other.is_valid() && {
+                    let other_flags = meta.flags[other.get() as usize];
+                    other_flags.wrap == WrapKind::Esm
+                        && other_flags.is_async_or_has_async_dependency == is_async
+                }
+            };
+            let records = ast.import_records[id].as_slice();
+            let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
+            let mut stars = ast.export_star_import_records[id].iter();
+            let waits_for_several = wrap == WrapKind::None
+                && async_dependencies.next().is_some()
+                && (async_dependencies.next().is_some()
+                    || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
+
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
+                let mut promise_all_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
                 let mut preload_uses: u32 = 0;
@@ -1141,6 +1142,14 @@ pub(crate) fn scan_imports_and_exports(
                     let other_export_kind = ast.exports_kind[other_id];
                     let other_source_index = other_id as u32;
 
+                    if waits_for_several
+                        && kind == ImportKind::Stmt
+                        && other_flags.wrap == WrapKind::Esm
+                        && other_flags.is_async_or_has_async_dependency
+                    {
+                        promise_all_uses += 1;
+                    }
+
                     if other_flags.wrap != WrapKind::None {
                         // Depend on the automatically-generated require wrapper symbol
                         let wrapper_ref = ast.wrapper_ref[other_id];
@@ -1199,10 +1208,17 @@ pub(crate) fn scan_imports_and_exports(
                             // and subtle set of transpiler interop issues. See for example
                             // https://github.com/evanw/esbuild/issues/1591.
                             if kind == ImportKind::Require {
+                                let returns_module_exports =
+                                    meta.resolved_exports[other_id].contains(b"module.exports");
+                                let flag = if returns_module_exports {
+                                    ImportRecordFlags::RETURNS_MODULE_EXPORTS
+                                } else {
+                                    to_common_js_uses += 1;
+                                    ImportRecordFlags::WRAP_WITH_TO_COMMONJS
+                                };
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
-                                    .insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
-                                to_common_js_uses += 1;
+                                    .insert(flag);
                             }
                         }
                     } else if kind == ImportKind::Stmt
@@ -1300,9 +1316,16 @@ pub(crate) fn scan_imports_and_exports(
                             Index::source(source_index),
                         )?;
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
-                        ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                            .flags
-                            .insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        let record_flags = &mut ast.import_records[id].as_mut_slice()
+                            [import_record_index as usize]
+                            .flags;
+                        record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        // "import * as ns from 'path'; __reExport(exports, ns)"
+                        if rec_source_index.is_invalid()
+                            && output_format.keep_es6_import_export_syntax()
+                        {
+                            record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                        }
                         re_export_uses += 1;
                     }
                 }
@@ -1347,6 +1370,13 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__preload",
                         preload_uses,
+                    )?;
+
+                    uses.generate_runtime_symbol_import_and_use(
+                        source_index,
+                        Index::part(part_index as u32),
+                        b"__promiseAll",
+                        promise_all_uses,
                     )?;
                 }
             }
@@ -1658,7 +1688,7 @@ mod __css_validation {
 
     pub(super) fn validate_css_import_composes<'bump>(
         symbols: &symbol::Map,
-        log: &mut Log,
+        log: &Log,
         id: usize,
         css_asts: &CssAsts<'bump>,
         import_records_list: &[ImportRecordList<'bump>],
@@ -1746,7 +1776,7 @@ mod __css_validation {
     /// We should find a way to do this without incurring performance penalties to the common cases.
     fn validate_composes_from_properties<'bump>(
         all_symbols: &symbol::Map,
-        log: &mut Log,
+        log: &Log,
         index: IndexInt,
         root_css_ast: &BundlerStyleSheet,
         all_import_records: &[ImportRecordList<'bump>],
@@ -1772,9 +1802,9 @@ mod __css_validation {
             stack: Vec<Frame>,
             all_import_records: &'a [ImportRecordList<'bump>],
             all_css_asts: &'a CssAsts<'bump>,
-            all_symbols: &'a symbol::Map,
+            all_symbols: &'a symbol::Map<'a>,
             all_sources: &'a [Source<'a>],
-            log: &'a mut Log,
+            log: &'a Log,
         }
 
         impl<'a, 'bump: 'a> Visitor<'a, 'bump> {
@@ -1801,12 +1831,7 @@ mod __css_validation {
                     return;
                 }
 
-                let local_original_name: &[u8] = self
-                    .all_symbols
-                    .get_const(local)
-                    .unwrap()
-                    .original_name
-                    .slice();
+                let local_original_name = self.all_symbols.get_const(local).unwrap().original_name;
 
                 let _ = self.log.add_msg(bun_ast::Msg {
                     kind: bun_ast::Kind::Err,

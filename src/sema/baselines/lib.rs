@@ -242,50 +242,9 @@ impl Bundle {
     }
 }
 
-/// Owns a `Bundle` and the bytes it points into. `Host::read` returns file contents as `'static`,
-/// so both are borrowed as `'static` and freed here.
-struct OwnedBundle {
-    bundle: *mut Bundle,
-    bytes: *mut [u8],
-}
-
-impl OwnedBundle {
-    /// `None` if the file cannot be read or is malformed.
-    fn read(path: &str) -> Option<OwnedBundle> {
-        let bytes = Box::into_raw(read_file(path)?.into_boxed_slice());
-        // SAFETY: `bytes` comes from `Box::into_raw`. It's freed below, or in `drop` after
-        // `bundle`.
-        let Some(bundle) = Bundle::parse(unsafe { &*bytes }) else {
-            // SAFETY: same as above, and nothing refers to it.
-            drop(unsafe { Box::from_raw(bytes) });
-            return None;
-        };
-        let bundle = Box::into_raw(Box::new(bundle));
-        Some(OwnedBundle { bundle, bytes })
-    }
-
-    /// # Safety
-    /// The reference, and any slice read through it, must not be used after `self` is dropped.
-    unsafe fn get(&self) -> &'static Bundle {
-        // SAFETY: `bundle` comes from `Box::into_raw` and is freed in `drop`.
-        unsafe { &*self.bundle }
-    }
-}
-
-impl Drop for OwnedBundle {
-    fn drop(&mut self) {
-        // SAFETY: both come from `Box::into_raw`. `get`'s contract guarantees nothing still refers
-        // to them.
-        unsafe {
-            drop(Box::from_raw(self.bundle));
-            drop(Box::from_raw(self.bytes));
-        }
-    }
-}
-
 /// An in-memory file system, except for the default library and `tests/lib`, which are read from
 /// the bundle, or else from disk.
-pub struct Virtual {
+pub struct Virtual<'a> {
     /// Keyed by path. On a case-insensitive file system, keyed by the lowercased path, with the
     /// original path alongside.
     files: BTreeMap<Vec<u8>, (Vec<u8>, Cow<'static, [u8]>)>,
@@ -296,18 +255,18 @@ pub struct Virtual {
     is_case_sensitive: bool,
     /// Path prefixes that are mapped to the bundle or the disk, and their locations there.
     mounted: Vec<(Vec<u8>, Vec<u8>)>,
-    bundle: Option<&'static Bundle>,
+    bundle: Option<&'a Bundle>,
     disk: bun_sema_driver::host::Disk,
     /// `@runExternalCode: true`: the content mappers of `content_mappers`.
     content_mapper_processes: Option<bun_sema::content_mapper::Processes>,
 }
 
-impl Virtual {
+impl<'a> Virtual<'a> {
     fn new(
         is_case_sensitive: bool,
         mounted: Vec<(Vec<u8>, Vec<u8>)>,
-        bundle: Option<&'static Bundle>,
-    ) -> Virtual {
+        bundle: Option<&'a Bundle>,
+    ) -> Virtual<'a> {
         Virtual {
             bundle,
             files: BTreeMap::new(),
@@ -386,7 +345,7 @@ impl Virtual {
     }
 }
 
-impl Host for Virtual {
+impl Host for Virtual<'_> {
     fn script_kind(&self, _path: &[u8]) -> Option<bun_sema::resolve::ScriptKind> {
         None
     }
@@ -484,6 +443,16 @@ impl Host for Virtual {
         options: bun_sema::resolve::ParseOptions,
     ) -> bun_sema::hir::File<'s> {
         self.disk.parse(arena, path, text, atoms, options)
+    }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s bun_sema::session::Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &bun_sema::atom::Interner<'s>,
+        options: bun_sema::resolve::ParseOptions,
+    ) -> Option<bun_sema::hir::File<'s>> {
+        self.disk.parse_head(arena, path, text, atoms, options)
     }
     fn parse_package_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
         self.disk.parse_package_json(arena, text)
@@ -1372,7 +1341,7 @@ pub struct Suite<'a> {
 pub struct Setup<'a> {
     /// The paths of the libraries, tests and baselines are paths in this bundle, or on disk if
     /// `None`.
-    pub bundle: Option<&'static Bundle>,
+    pub bundle: Option<&'a Bundle>,
     /// The directory with `lib.*.d.ts`.
     pub lib_dir: &'a str,
     /// TypeScript's `tests/lib`.
@@ -2046,7 +2015,7 @@ fn run_one(
     declarations.retain(|it| !blocked.contains(&&it.2[..]));
     // `newCompilationResult`: in the order of the inputs, then "any unhandled outputs, ordered by
     // unit name".
-    declarations.shared_sort_by(|a, b| match (a.1, b.1) {
+    declarations.shared_sort_by_as_go(|a, b| match (a.1, b.1) {
         (true, true) => a.0.cmp(&b.0),
         (false, false) => a.2.cmp(&b.2),
         (a_is_found, _) => (!a_is_found).cmp(&a_is_found),
@@ -2463,7 +2432,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                                                 setup.lib_dir,
                                             ),
                                             false => {
-                                                name.rsplit(|&b| b == b'/').next().unwrap().to_vec()
+                                                strings::after_last_char(name, b'/').to_vec()
                                             }
                                         };
                                         [b"//// [", &name[..], b"]\r\n", &text[..]].concat()
@@ -2603,7 +2572,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
         }
     });
     let mut outcomes = std::mem::take(&mut *outcomes.lock());
-    outcomes.shared_sort_by(|a, b| a.name.cmp(&b.name));
+    outcomes.shared_sort_by_as_go(|a, b| a.name.cmp(&b.name));
     outcomes
 }
 
@@ -2682,21 +2651,19 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         return false;
     };
     let (only, out) = (flag("only"), flag("out"));
-    // Declared before everything that reads from it, so it's dropped last.
-    let bundle = match flag("bundle") {
-        None => None,
-        Some(path) => match OwnedBundle::read(&path) {
-            Some(bundle) => Some(bundle),
-            None => {
-                error_line!("cannot read {path}");
-                return false;
-            }
-        },
-    };
+    let bundle_path = flag("bundle");
+    let bundle_bytes = bundle_path.as_deref().and_then(read_file);
+    let bundle = bundle_bytes.as_deref().and_then(|bytes| {
+        // SAFETY: `Host::read` returns file contents as `'static`. Everything that reads them is
+        // dropped before `bundle_bytes`, and `run`'s threads are scoped.
+        Bundle::parse(unsafe { &*std::ptr::from_ref(bytes) })
+    });
+    if let (Some(path), None) = (&bundle_path, &bundle) {
+        error_line!("cannot read {path}");
+        return false;
+    }
     let setup = Setup {
-        // SAFETY: `setup` and the outcomes are dropped before `bundle`, and `run`'s threads are
-        // scoped.
-        bundle: bundle.as_ref().map(|bundle| unsafe { bundle.get() }),
+        bundle: bundle.as_ref(),
         lib_dir: &lib_dir,
         test_lib: &test_lib,
         only: only.as_deref(),

@@ -16,16 +16,19 @@ it.todoIf(isWindows)("spawning a bun package script should inherit the ipc fd", 
   );
 
   let testMessage;
+  const disconnected = Promise.withResolvers<void>();
 
   const child = spawn([bunExe(), "run", "test"], {
     ipc: message => {
       testMessage = message;
     },
+    onDisconnect: () => disconnected.resolve(),
     stdio: ["inherit", "inherit", "inherit"],
     cwd: x,
   });
 
-  await child.exited;
+  // The exit can be reported ahead of the last message.
+  await Promise.all([child.exited, disconnected.promise]);
   expect(testMessage).toBe("hello");
 });
 

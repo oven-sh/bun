@@ -13,6 +13,14 @@
   "src/jsc/Debugger.rs": {
     "thread spawn": 1
   },
+  "src/jsc/JSArrayBuffer.rs": {
+    "unsafe impl Send": [
+      "ArrayBufferContents"
+    ],
+    "unsafe impl Sync": [
+      "ArrayBufferContents"
+    ]
+  },
   "src/jsc/JSSecrets.rs": {
     "unsafe impl Send": [
       "SecretsOptions"
@@ -24,8 +32,28 @@
       "AlignedBlob"
     ]
   },
+  "src/jsc/ProcessEnv.rs": {
+    "unsafe impl Send": [
+      "SharedEnvStore"
+    ]
+  },
   "src/jsc/RuntimeTranspilerStore.rs": {
     "WorkPool::schedule*": 1
+  },
+  "src/jsc/WebAssembly.rs": {
+    "unsafe impl Send": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ],
+    "unsafe impl Sync": [
+      "SharedWasmMemory",
+      "WasmModule"
+    ]
+  },
+  "src/jsc/compiled_program.rs": {
+    "unsafe impl Send": [
+      "ReservedPages"
+    ]
   },
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
@@ -36,9 +64,16 @@
     ]
   },
   "src/jsc/web_worker.rs": {
-    "thread spawn": 1,
-    "unsafe impl Send": [
-      "OwnedByThread"
+    "thread spawn": 1
+  },
+  "src/jsc/webcore/BroadcastChannel.rs": {
+    "VmBound<": [
+      "Cell"
+    ]
+  },
+  "src/jsc/webcore/message_pipe.rs": {
+    "VmBound<": [
+      "Weak"
     ]
   },
   "src/jsc/webcore_types.rs": {
@@ -66,6 +101,9 @@
     "unsafe impl Sync": [
       "DotenvSingleton"
     ]
+  },
+  "src/runtime/cli/check_command.rs": {
+    "thread spawn": 1
   },
   "src/runtime/cli/content_mapper_process.rs": {
     "thread spawn": 1,
@@ -182,9 +220,6 @@
   "src/runtime/read_ahead.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [
-      "Template"
-    ],
-    "unsafe impl Sync": [
       "Template"
     ]
   },

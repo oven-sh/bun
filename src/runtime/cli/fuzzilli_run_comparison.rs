@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use bun_core::{ZBox, strings, zstr};
+use bun_sys::posix::{Rlimit, RlimitResource, setrlimit};
 use bun_sys::{Fd, File};
 
 pub(crate) struct Limits {
@@ -326,13 +327,8 @@ fn resident_bytes_of(process: libc::pid_t) -> u64 {
     pages.unwrap_or(0) * 4096
 }
 
-fn set_limit(resource: libc::__rlimit_resource_t, soft: u64, hard: u64) {
-    let limit = libc::rlimit {
-        rlim_cur: soft,
-        rlim_max: hard,
-    };
-    // SAFETY: the kernel reads one `rlimit`.
-    unsafe { libc::setrlimit(resource, &raw const limit) };
+fn set_limit(resource: RlimitResource, cur: u64, max: u64) {
+    let _ = setrlimit(resource, Rlimit { cur, max });
 }
 
 /// Starts Bun with `arguments` and this process's environment, less the variables that start with one of `removed`.
@@ -375,12 +371,12 @@ fn run(
     let child = unsafe { libc::fork() };
     if child == 0 {
         set_limit(
-            libc::RLIMIT_CPU,
+            RlimitResource::CPU,
             u64::from(limits.cpu_seconds),
             u64::from(limits.cpu_seconds) + 1,
         );
         set_limit(
-            libc::RLIMIT_FSIZE,
+            RlimitResource::FSIZE,
             MAX_OUTPUT_BYTES as u64,
             MAX_OUTPUT_BYTES as u64,
         );
@@ -416,8 +412,7 @@ fn run(
     let mut pause = Duration::from_micros(200);
     let mut hit_a_limit = child < 0;
     let mut status = 0;
-    // SAFETY: the kernel writes one integer.
-    while child > 0 && unsafe { libc::waitpid(child, &raw mut status, libc::WNOHANG) } == 0 {
+    while child > 0 && bun_spawn::ffi::waitpid(child, Some(&mut status), libc::WNOHANG) == 0 {
         std::thread::sleep(pause);
         pause = (pause * 5 / 4).min(Duration::from_millis(10));
         if !hit_a_limit

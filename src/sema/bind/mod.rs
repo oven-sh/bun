@@ -31,7 +31,7 @@ use crate::atom::{Atom, known};
 use crate::fold::{DefineRoot, PathInPlace};
 use crate::hir::*;
 use crate::session::{Arena, ArenaVec, transfer_arena};
-use crate::util::{FxHashMap, SharedSort};
+use crate::util::{FxHashMap, SharedSort, out_of_bounds};
 use smallvec::SmallVec;
 use std::hint::cold_path;
 use std::ops::ControlFlow;
@@ -1513,8 +1513,12 @@ pub struct FnInfo {
     /// `NodeFlagsContainsThis`: it contains a `this` expression or type, possibly inside arrow
     /// functions, function types or signatures.
     pub contains_this: bool,
+    /// It's a signature or a function type inside a conditional type.
+    pub is_in_conditional_type: bool,
     /// `isContextSensitiveFunctionLikeDeclaration`
     pub is_context_sensitive: bool,
+    /// A parameter without a type annotation has a default or a pattern for a name, or the function has a rest parameter and a body.
+    pub may_infer_parameter_types: bool,
 }
 
 /// The syntactic position of an `infer T`, for the positions `getInferredTypeParameterConstraint`
@@ -1610,6 +1614,8 @@ pub struct BoundIn<S: Storage> {
     pub is_unbound: bool,
     /// These are the side tables of `Host::read_part_seen_by_every_file`.
     pub is_bound_in_part: bool,
+    /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
     /// Each table is a contiguous range of `entries`, in symbol creation order. This is where it ends. It starts where
@@ -1666,12 +1672,12 @@ pub struct BoundIn<S: Storage> {
     /// `node.Symbol` of a `Decl::Expando` and of an object literal, where `NONE` means it hasn't
     /// been created yet. See `symbol_of_expando_initializer`.
     pub expr_symbol: S::Ids<SymbolId>,
-    pub expr_parent: S::List<PackedParent>,
+    pub expr_parent: S::Trimmable<PackedParent>,
     /// The flow node at a name, a `this`, a `super`, and a narrowable `a.b` or `a[b]`
     /// (`isNarrowableReference`).
     /// `UNREACHABLE` for everything else.
     pub expr_flow: S::Ids<FlowId>,
-    pub stmt_parent: S::List<PackedParent>,
+    pub stmt_parent: S::Trimmable<PackedParent>,
     /// The enclosing scope of a statement.
     pub stmt_scope: S::Ids<ScopeId>,
     /// The enclosing scope of a type.
@@ -1814,7 +1820,7 @@ pub struct BoundIn<S: Storage> {
     /// nothing in this file declares it.
     pub names_resolved_for_arguments: S::Few<(Node, ScopeId, SymbolId)>,
 
-    pub flow: S::List<Flow>,
+    pub flow: S::Trimmable<Flow>,
     pub flow_edges: S::List<FlowId>,
     /// `FlowFlagsShared`, one bit per node of `flow`. Set if the node is the antecedent of more
     /// than one node.
@@ -1829,6 +1835,8 @@ pub struct BoundIn<S: Storage> {
     /// the cached type depends on which reference was checked first. `has_loop_types_that_depend_on_order`, the function,
     /// lists the ways that can happen.
     pub has_loop_types_that_depend_on_order: bool,
+    /// A `Flow::Call` is an operand of a comma operator.
+    pub has_calls_in_comma_expressions: bool,
     /// Only [`bind_for_lint_in`] fills in this field and the ones after it. Otherwise they're
     /// empty.
     ///
@@ -1947,8 +1955,10 @@ impl<S: Storage> BoundIn<S> {
 
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> Symbol<'_> {
-        let symbol = self.symbols.get(id.idx());
-        symbol.expect("the symbol belongs to this file")
+        match self.symbols.get(id.idx()) {
+            Some(symbol) => symbol,
+            None => out_of_bounds(),
+        }
     }
 
     #[inline]
@@ -2052,21 +2062,33 @@ impl<S: Storage> BoundIn<S> {
 
     #[inline]
     pub fn symbol_flags(&self, id: SymbolId) -> SymFlags {
-        let flags = self.symbols.flags(id.idx());
-        flags.expect("the symbol belongs to this file")
+        match self.symbols.flags(id.idx()) {
+            Some(flags) => flags,
+            None => out_of_bounds(),
+        }
     }
 
     /// Returns the parent of `e`, or `Parent::None` if `e` isn't an expression of this file.
     #[inline]
     pub fn parent_of_expr(&self, e: ExprId) -> Parent {
-        let parent = self.expr_parent.get(e.idx()).copied();
+        let parent = self.expr_parent.item(e.idx()).copied();
         parent.unwrap_or_default().get()
+    }
+
+    /// Returns the expression that `e` is a part of, if it's a part of one. For the value of a property, that's the object
+    /// literal.
+    pub fn parent_expr(&self, e: ExprId) -> Option<ExprId> {
+        match self.parent_of_expr(e) {
+            Parent::Expr(parent) => Some(parent),
+            Parent::Prop(p) => Some(self.prop_owner[p.idx()]),
+            _ => None,
+        }
     }
 
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.
     #[inline]
     pub fn parent_of_stmt(&self, s: StmtId) -> Parent {
-        let parent = self.stmt_parent.get(s.idx()).copied();
+        let parent = self.stmt_parent.item(s.idx()).copied();
         parent.unwrap_or_default().get()
     }
 
@@ -3038,6 +3060,7 @@ impl BoundBuilder {
             ran_out_of_stack,
             is_unbound,
             is_bound_in_part,
+            has_signature_that_names_a_local,
             symbols,
             scopes,
             tables,
@@ -3133,6 +3156,7 @@ impl BoundBuilder {
             context_sensitive,
             flow_depth,
             has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions,
             expr_kinds,
             expr_kind_counts,
             kind_counts,
@@ -3141,6 +3165,7 @@ impl BoundBuilder {
         *ran_out_of_stack = Default::default();
         *is_unbound = Default::default();
         *is_bound_in_part = Default::default();
+        *has_signature_that_names_a_local = Default::default();
         symbols.clear();
         scopes.clear();
         tables.clear();
@@ -3236,6 +3261,7 @@ impl BoundBuilder {
         context_sensitive.clear();
         *flow_depth = Default::default();
         *has_loop_types_that_depend_on_order = Default::default();
+        *has_calls_in_comma_expressions = Default::default();
         expr_kinds.clear();
         expr_kind_counts.clear();
         kind_counts.clear();
@@ -3254,10 +3280,19 @@ impl BoundBuilder {
         room += Narrow::room_for(&self.stmt_scope) + Narrow::room_for(&self.stmt_flow);
         let mut block = ListBlock::new_in(arena, room);
         let mut bound = Bound {
+            // First in the block, next to the HIR's, so that `Files::trim_bodies` frees whole pages.
+            expr_parent: block.take(&mut self.expr_parent, arena).into(),
+            stmt_parent: block.take(&mut self.stmt_parent, arena).into(),
+            flow: block.take(&mut self.flow, arena).into(),
+            expr_symbol: Narrow::moved_into(&mut block, arena, &mut self.expr_symbol),
+            expr_flow: Narrow::moved_into(&mut block, arena, &mut self.expr_flow),
+            stmt_scope: Narrow::moved_into(&mut block, arena, &mut self.stmt_scope),
+            stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
             block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
             is_unbound: self.is_unbound,
             is_bound_in_part: self.is_bound_in_part,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: {
                 let exact = Symbols::of(&self.symbols, arena);
                 self.symbols.clear();
@@ -3290,11 +3325,6 @@ impl BoundBuilder {
             ambient_specifiers: few_in_arena(std::mem::take(&mut self.ambient_specifiers), arena),
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
-            expr_symbol: Narrow::moved_into(&mut block, arena, &mut self.expr_symbol),
-            expr_parent: block.take(&mut self.expr_parent, arena),
-            expr_flow: Narrow::moved_into(&mut block, arena, &mut self.expr_flow),
-            stmt_parent: block.take(&mut self.stmt_parent, arena),
-            stmt_scope: Narrow::moved_into(&mut block, arena, &mut self.stmt_scope),
             type_scope: block.take(&mut self.type_scope, arena),
             type_by_alias: block.take(&mut self.type_by_alias, arena),
             this_in_type_literal: ArenaFewMap::from_iter_in(
@@ -3351,7 +3381,6 @@ impl BoundBuilder {
                 arena,
             ),
             case_stmt: block.take(&mut self.case_stmt, arena),
-            stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
             case_fallthrough: block.take(&mut self.case_fallthrough, arena),
             hoisted_vars: few_in_arena(std::mem::take(&mut self.hoisted_vars), arena),
             yields: few_in_arena(std::mem::take(&mut self.yields), arena),
@@ -3384,12 +3413,12 @@ impl BoundBuilder {
                 std::mem::take(&mut self.names_resolved_for_arguments),
                 arena,
             ),
-            flow: block.take(&mut self.flow, arena),
             flow_edges: block.take(&mut self.flow_edges, arena),
             flow_shared: block.take(&mut self.flow_shared, arena),
             context_sensitive: block.take(&mut self.context_sensitive, arena),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
             expr_kinds: block.take(&mut self.expr_kinds, arena),
             expr_kind_counts: block.take(&mut self.expr_kind_counts, arena),
             kind_counts: block.take(&mut self.kind_counts, arena),
@@ -3409,6 +3438,7 @@ impl Bound<'_> {
             ran_out_of_stack: self.ran_out_of_stack,
             is_unbound: self.is_unbound,
             is_bound_in_part: self.is_bound_in_part,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: self.symbols.copy_in(arena),
             scopes: Fixed::shared(&self.scopes),
             tables: Fixed::shared(&self.tables),
@@ -3441,9 +3471,9 @@ impl Bound<'_> {
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
             expr_symbol: self.expr_symbol.shared(),
-            expr_parent: Fixed::shared(&self.expr_parent),
+            expr_parent: Fixed::shared(&self.expr_parent).into(),
             expr_flow: self.expr_flow.shared(),
-            stmt_parent: Fixed::shared(&self.stmt_parent),
+            stmt_parent: Fixed::shared(&self.stmt_parent).into(),
             stmt_scope: self.stmt_scope.shared(),
             type_scope: Fixed::shared(&self.type_scope),
             type_by_alias: Fixed::shared(&self.type_by_alias),
@@ -3558,12 +3588,13 @@ impl Bound<'_> {
                 self.names_resolved_for_arguments.iter().cloned(),
                 arena,
             ),
-            flow: Fixed::shared(&self.flow),
+            flow: Fixed::shared(&self.flow).into(),
             flow_edges: Fixed::shared(&self.flow_edges),
             flow_shared: Fixed::shared(&self.flow_shared),
             context_sensitive: Fixed::shared(&self.context_sensitive),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
             expr_kinds: Fixed::shared(&self.expr_kinds),
             expr_kind_counts: Fixed::shared(&self.expr_kind_counts),
             kind_counts: Fixed::shared(&self.kind_counts),
@@ -3595,11 +3626,12 @@ impl<'s> Bound<'s> {
         macro_rules! empty {
             ($($list:ident),*) => {
                 return Bound {
-                    $($list: Fixed::default(),)*
+                    $($list: Default::default(),)*
                     block: ListBlock::default(),
                     ran_out_of_stack: false,
                     is_unbound: false,
                     is_bound_in_part: false,
+                    has_signature_that_names_a_local: false,
                     symbols: Symbols::of(&[], arena),
                     file_symbol: Default::default(),
                     export_stars: Default::default(),
@@ -3651,6 +3683,7 @@ impl<'s> Bound<'s> {
                     names_resolved_for_arguments: Default::default(),
                     flow_depth: 0,
                     has_loop_types_that_depend_on_order: false,
+                    has_calls_in_comma_expressions: false,
                     runtime: Default::default(),
                 }
             };

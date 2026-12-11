@@ -65,8 +65,6 @@ const methodTakingObjects = (path: b.BuiltinPath, taken: readonly number[]) => {
 // What the code of the function answers.
 const resultsOfBindingsChangingNothing: Readonly<Record<b.BuiltinPath, b.TableType>> = {
   "native:Cpp:NodeURL.cpp:Bun::createNodeURLBinding": b.string,
-  // JSEventTargetNode.cpp: a new list of the functions that the program has registered.
-  "native:NewCppFunction:JSEventTargetNode.cpp:jsFunctionNodeEventsGetEventListeners": b.instance("Array"),
   "native:NewCppFunction:NodeTLS.cpp:loadExtraCACertificates": b.undefined,
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": b.instance("Array").holding({ element: b.string }).fresh,
   "native:NewCppFunction:decodeURIComponentSIMD.cpp:jsFunctionDecodeURIComponentSIMD": b.union(b.string, b.undefined),
@@ -274,10 +272,7 @@ export default b.declarations(
     filledWithBytes,
   ),
   // markAsUncloneable and markAsUntransferable put a mark on the object under a private name.
-  binding("native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding", [
-    ...retainedByNativeCode,
-    b.definesName(b.anyKey, b.bool),
-  ]),
+  binding("native:Bindgen:Worker.bind.ts:binding", [...retainedByNativeCode, b.definesName(b.anyKey, b.bool)]),
   // An error that is reported gets its stack, and with it the position before the source map: a string or what Error.prepareStackTrace of the program has answered, and two numbers.
   // No test holds those kinds, so the row says only that native code makes no object for them.
   binding(
@@ -347,26 +342,6 @@ export default b.declarations(
   handlerOf("Bun.RedisClient.prototype.onclose", { this: b.operand("this"), args: [b.any] }),
   // It also answers the callback of a write that has not gone out whole, which was handed over like any operand.
   responseHandler("onwritable", { this: b.undefined, args: [b.f64] }),
-  // What the callback writes goes out in one piece when it returns.
-  b.method("%NodeHTTPResponse%.prototype.cork", {
-    args: { callback: b.callable },
-    returns: b.callbackResult("callback"),
-    capability: "js",
-    throws: true,
-    uses: {
-      this: retainedByNativeCode,
-      callback: [
-        b.called({
-          afterwards: "TouchesOnlyWhatRowNames",
-          times: "Once",
-          this: b.undefined,
-          args: [],
-          result: "Returned",
-        }),
-      ],
-    },
-    implementation: b.hostCall,
-  }),
 
   // Each own member of the object is read and turned into a string.
   b.method("%ParsedShellScript%.prototype.setEnv", {

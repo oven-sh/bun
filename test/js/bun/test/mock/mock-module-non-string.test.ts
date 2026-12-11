@@ -39,9 +39,8 @@ test("mock.module does not crash on specifiers that are not valid npm package na
 });
 
 test("mock.module throws TypeError without resolving when callback is missing", () => {
-  // The resolver can reach the package-manager auto-install path and reentrantly
-  // tick the JS event loop. When the caller forgets the callback, we must throw
-  // before running the resolver at all.
+  // The resolver can reach the package-manager auto-install path. When the caller
+  // forgets the callback, we must throw before running the resolver at all.
   const specifiers = [
     // valid npm package name — bypasses the isNPMPackageName gate in the resolver
     "PbQ",

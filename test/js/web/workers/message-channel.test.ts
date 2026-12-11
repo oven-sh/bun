@@ -332,10 +332,7 @@ test("cloneable and non-transferable equals (net.BlockList)", async () => {
   await promise;
 });
 
-// close() sets m_isDetached and then queues the 'close' event as a task. While that
-// task is pending, hasPendingActivity() must keep the JS wrapper alive: otherwise a
-// GC in that window severs the JSEventListener weak and the dispatch hits a dead
-// wrapper (debug: ASSERTION FAILED: m_wrapper).
+// close() queues the 'close' event as a task, which must keep the port and its listeners alive.
 test("a pending close event survives GC after the port becomes unreachable", async () => {
   let fired = 0;
   for (let i = 0; i < 50; i++) {
@@ -411,9 +408,7 @@ test("explicitly-closed close-listener ports are collected; open ones are pinned
   expect(count() - afterClosed).toBeGreaterThanOrEqual(40);
 });
 
-// registerCloseContext()'s retroactive peer-Closed check posts a peerClosed task before
-// attach()'s drain when on('close') precedes on('message'); peerClosed() must still flush
-// the queued messages first so 'close' stays terminal.
+// With on('close') first, the news of the closed peer is queued ahead of the messages.
 test("on('close') before on('message') still delivers queued messages before 'close'", async () => {
   require("worker_threads"); // installs .on/.off on MessagePort
   const { port1, port2 } = new MessageChannel();
@@ -431,10 +426,7 @@ test("on('close') before on('message') still delivers queued messages before 'cl
   expect(order).toEqual(["m1", "m2", "close"]);
 });
 
-// A 'message' handler running inside peerClosed()'s flush can transfer this port; the
-// remaining inbox belongs to the new owner and must not be popped-and-dropped by the
-// stale port. flushQueuedMessagesBeforeClose() breaks on m_isDetached to guard this.
-test("transferring a port from inside peerClosed()'s flush preserves the remaining inbox", async () => {
+test("transferring a port while it gets the last messages of a closed peer preserves the remaining inbox", async () => {
   require("worker_threads");
   const { port1, port2 } = new MessageChannel();
   const carrier = new MessageChannel();
@@ -456,4 +448,32 @@ test("transferring a port from inside peerClosed()'s flush preserves the remaini
   await done.promise;
   // m1 delivered to the old owner; m2/m3 buffered for the new owner.
   expect(seen).toEqual(["old:m1", "new:m2", "new:m3"]);
+});
+
+test("a message listener whose signal is aborted does not start the port", async () => {
+  const { receiveMessageOnPort } = require("worker_threads");
+  const { port1, port2 } = new MessageChannel();
+  port1.addEventListener("message", () => {}, { signal: AbortSignal.abort() });
+  port2.postMessage("kept");
+  // A started port has its turn before one that is posted to later.
+  const later = new MessageChannel();
+  await new Promise(resolve => {
+    later.port1.onmessage = resolve;
+    later.port2.postMessage(null);
+  });
+  expect(receiveMessageOnPort(port1)).toEqual({ message: "kept" });
+  port1.close();
+  later.port1.close();
+});
+
+test("ref() works on a port whose peer arrived where script cannot reach it", async () => {
+  const { receiveMessageOnPort } = require("worker_threads");
+  const carrier = new MessageChannel();
+  const { port1, port2 } = new MessageChannel();
+  carrier.port1.postMessage("no reference to it", [port2]);
+  expect(receiveMessageOnPort(carrier.port2)).toEqual({ message: "no reference to it" });
+  (port1 as any).ref();
+  expect((port1 as any).hasRef()).toBe(true);
+  port1.close();
+  carrier.port1.close();
 });

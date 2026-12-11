@@ -250,6 +250,7 @@ impl Json {
     }
 
     /// If a key is repeated the last entry wins, as with `JSON.parse`.
+    #[inline(never)]
     pub fn get(&self, key: &[u8]) -> Option<&Json> {
         match self {
             Json::Object(entries) => entries.iter().rfind(|e| e.0 == key).map(|e| &e.1),

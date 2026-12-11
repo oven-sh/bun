@@ -6,9 +6,9 @@
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
-use super::errors::is_close;
+use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
-use crate::bind::{PatParent, ScopeId, SymbolId};
+use crate::bind::{Parent, PatParent, ScopeId, SymbolId};
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -77,11 +77,16 @@ impl Checker<'_, '_> {
             }
             // The loop at the end of `resolveEntityName`: an alias that's merged with a namespace isn't resolved
             // further.
-            let Some(resolved) = files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, self)
+            let Some(resolved) =
+                files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, &mut &mut *self)
             else {
                 return;
             };
-            if !files.flags(resolved).intersects(SymFlags::NAMESPACE) {
+            // A local symbol has none of the exports of its `exportSymbol`, whose meanings count where it is found.
+            if !files
+                .flags(resolved)
+                .intersects(SymFlags::NAMESPACE | SymFlags::EXPORT_VALUE)
+            {
                 return;
             }
             let is_last = i + 1 == names.len();
@@ -130,12 +135,16 @@ impl Checker<'_, '_> {
             if is_misspelt {
                 {
                     let candidates = exports.iter().filter(|&candidate| is_candidate(candidate));
-                    let get_name = |candidate: &(Atom, Sym)| self.atoms().bytes(candidate.0);
-                    let suggested =
-                        get_spelling_suggestion(text, candidates, get_name, |a, b| a.1.cmp(&b.1));
+                    let candidates = candidates.map(|&(other, sym)| {
+                        (self.atoms().bytes(other), SpellingSuggestion::Symbol(sym))
+                    });
+                    let suggested = get_spelling_suggestion_for_name(files, text, candidates);
                     let arg0 = fully_qualified_name(self, resolved, None);
                     let declaration_name = self.declaration_name_to_string(file, hir.node(right));
-                    let arg2 = suggested.map_or(Arg::Bytes(b""), |s| Arg::Sym(s.1));
+                    let arg2 = match suggested {
+                        Some(SpellingSuggestion::Symbol(sym)) => Arg::Sym(sym),
+                        _ => Arg::Bytes(b""),
+                    };
                     let args = [Arg::Bytes(&arg0), Arg::Bytes(&declaration_name), arg2];
                     let subject = self.member_container(resolved);
                     self.error(file, right, 2724, &args).subject = subject;
@@ -314,6 +323,7 @@ impl Checker<'_, '_> {
             };
             if is_valid_type_only_alias_use_site(hir, hir.node(e))
                 || self.is_never_checked(hir[e].pos)
+                || self.is_left_of_misplaced_export(file, e, sym)
             {
                 continue;
             }
@@ -327,6 +337,22 @@ impl Checker<'_, '_> {
                 symbol.name,
             );
         }
+    }
+
+    /// True if `e` is `a` in `export = a.b` or `export default a.b` in a function or block, and the alias `a` is
+    /// `unknownSymbol`. `resolveEntityName` returns that for `a.b`, so `a.b` isn't checked.
+    fn is_left_of_misplaced_export(&mut self, file: FileId, e: ExprId, alias: Sym) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut whole = e;
+        while let Parent::Expr(parent) = bound.parent_of_expr(whole)
+            && matches!(hir[parent].kind, ExprKind::Dot { obj, .. } if obj == whole)
+        {
+            whole = parent;
+        }
+        let is_misplaced = matches!(bound.parent_of_expr(whole), Parent::Stmt(s)
+            if matches!(hir[s].kind, StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_))
+                && !matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)));
+        whole != e && is_misplaced && self.flags_of_alias_target(alias).is_none()
     }
 }
 

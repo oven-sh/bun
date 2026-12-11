@@ -168,10 +168,9 @@ function handle(conn: number, header: Buffer, data: Buffer, errorFds: number[]) 
   if (errorFd === undefined) throw new Error(`request with op ${op} came without a descriptor for its status`);
   writeSync(errorFd, status);
   closeSync(errorFd);
-  for (const { after, bytes } of replies) {
-    if (after === undefined) writeSync(conn, bytes);
-    else held.push({ conn, after, bytes });
-  }
+  // In one write: to the client, a reply with nothing behind it is the last.
+  writeSync(conn, Buffer.concat(replies.filter(({ after }) => after === undefined).map(({ bytes }) => bytes)));
+  for (const { after, bytes } of replies) if (after !== undefined) held.push({ conn, after, bytes });
 }
 
 const listener = listenOn(socketPath);

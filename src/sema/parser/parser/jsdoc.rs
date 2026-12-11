@@ -316,7 +316,7 @@ fn is_jsdoc_only_token(at: JSDocScannerState) -> bool {
 
 // ───────────────────────────── calls from jsdoc.go into parser.go ─────────────────────────────
 
-impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
     fn next_token(&mut self, from: usize) -> JSDocScannerState {
         if self.has_failed() {
             return self.rejected_state();
@@ -445,7 +445,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, C
     }
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// The lexer's `ScannerState`.
     fn state(&self) -> JSDocScannerState {
         if self.has_failed() {
@@ -610,17 +610,13 @@ impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS
         let mut shape = TypeShape::empty();
         match node.kind {
             TypeNodeKind::Array(_) => shape |= TypeShape::ARRAY,
-            TypeNodeKind::Ref { name, args } if name.len() == 1 => {
-                match self.f.texts(name).next() {
-                    Some(known::Array | known::ReadonlyArray) => {
-                        shape |= TypeShape::ARRAY_REFERENCE;
-                    }
-                    // A `ParenthesizedType` has no node of its own. It starts before its type's node.
-                    Some(known::r#const) if args.is_empty() && node.pos == pos => {
-                        shape |= TypeShape::CONST;
-                    }
-                    _ => {}
-                }
+            // A `ParenthesizedType` has no node of its own. It starts before its type's node.
+            TypeNodeKind::Ref { name, args }
+                if args.is_empty()
+                    && node.pos == pos
+                    && self.f.texts(name).eq([known::r#const]) =>
+            {
+                shape |= TypeShape::CONST;
             }
             _ => {}
         }

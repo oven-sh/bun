@@ -60,7 +60,7 @@ function openServer(createOptions: () => object): Open {
   };
 }
 
-// What node:http is handed for a request: at 4 the response handle.
+// What node:http is handed for a request: at 3 the response handle.
 function openNodeHTTPHandle(position: number): Open {
   return async () => {
     const { promise, resolve } = Promise.withResolvers<object>();
@@ -294,13 +294,51 @@ const openIntervalHistogram: Open = () => {
   return { value: histogram, close: () => histogram.disable() };
 };
 
+function openZip(make: (zip: (name: string) => any, member: any) => object): Open {
+  return realm => {
+    const zip = (name: string) => bindingOf(realm, `native:Bindgen:node_zip_binding.bind.ts:${name}`);
+    return { value: make(zip, zip("createMember")("a.txt", "", false, 0o644, 0)), close: noop };
+  };
+}
+
+// The method is read at once: the call that is checked may give the value another prototype.
+function closing<T extends { close(): void }>(value: T, ...others: T[]): Opened {
+  const { close } = value;
+  return { value, close: () => [value, ...others].forEach(it => Reflect.apply(close, it, [])) };
+}
+
+const openMessagePort: Open = () => {
+  const { port1, port2 } = new MessageChannel();
+  return closing(port1, port2);
+};
+
+// What the package `ws` makes for a stream of the program.
+const openWebSocketOverStream: Open = realm => {
+  const binding = (name: string) => bindingOf(realm, `native:Bindgen:WebSocket.bind.ts:${name}`);
+  const options = { isServer: false, url: "", protocol: "", extensions: "", maxPayload: 1024, autoPong: false, skipUTF8Validation: false };
+  const names = ["message", "ping", "pong", "drain", "handshake", "body", "open", "error", "conclude", "close", "write", "end", "destroy"];
+  const value = binding("createWebSocketOverStream")(options, {}, Object.fromEntries(names.map(name => [name, noop])));
+  return { value, close: () => binding("streamClosed")(value) };
+};
+
+const openEntryList: Open = async () => {
+  const { promise, resolve } = Promise.withResolvers<object>();
+  const observer = new PerformanceObserver(resolve);
+  observer.observe({ type: "mark" });
+  performance.mark("native-contract");
+  performance.clearMarks("native-contract");
+  const value = await promise;
+  observer.disconnect();
+  return { value, close: noop };
+};
+
 const openers: (Open & { className?: string })[] = [
   openTLSSocket,
   openServer(() => ({ development: false })),
   openServer(() => ({ development: false, tls: createTLSOptions() })),
   openServer(() => ({ development: true })),
   openServer(() => ({ development: true, tls: createTLSOptions() })),
-  openNodeHTTPHandle(4),
+  openNodeHTTPHandle(3),
   openSubprocess,
   openResourceUsage,
   openFileSink,
@@ -315,6 +353,11 @@ const openers: (Open & { className?: string })[] = [
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZlib", 1, handle => handle.init(15, 6, 8, 0, new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeBrotli", 9, handle => handle.init(new Uint32Array(10), new Uint32Array(2), noop, undefined)),
   openCompressor("native:Bindgen:node_zlib_binding.bind.ts:NativeZstd", 10, handle => handle.init(new Uint32Array(10).fill(-1), undefined, new Uint32Array(2), noop)),
+  openZip((_, member) => member),
+  openZip((_, member) => member.reader(false, true)),
+  openZip((zip, member) => zip("createEncoder")(member.streamed(8, 0))),
+  openZip(zip => zip("createWriter")()),
+  openZip(zip => zip("readIndex")(zip("createWriter")().finish(0, Buffer.alloc(0)))),
   openFrameParser,
   openResolver,
   constructBinding("native:Bindgen:SocketAddress.bind.ts:SocketAddress", { address: "127.0.0.1", port: 1, family: "ipv4" }),
@@ -353,6 +396,17 @@ const openers: (Open & { className?: string })[] = [
   openMatcherContext(context => context),
   openMatcherContext(context => context.utils),
   () => ({ value: expectWithMatchers().nativeContractAsymmetric(), close: noop }),
+  openMessagePort,
+  () => closing(new BroadcastChannel("native-contract")),
+  openWebSocketOverStream,
+  () => ({ value: new MessageEvent("a", { data: {} }), close: noop }),
+  () => ({ value: new CloseEvent("a"), close: noop }),
+  () => ({ value: new CustomEvent("a", { detail: {} }), close: noop }),
+  () => ({ value: new ErrorEvent("a", { error: {} }), close: noop }),
+  () => ({ value: new PerformanceMark("a", { detail: {} }), close: noop }),
+  () => ({ value: performance.measure("native-contract", { start: 0, detail: {} }), close: () => performance.clearMeasures() }),
+  () => ({ value: new PerformanceObserver(noop), close: noop }),
+  openEntryList,
 ];
 
 // Makes one of each, tells the realm their prototypes, and adds the candidates.

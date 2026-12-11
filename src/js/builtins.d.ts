@@ -9,7 +9,6 @@ type TODO = any;
 declare module "bun" {
   interface Socket {
     $write(data: string | BufferSource, encoding?: string): boolean | number;
-    $end(data?: string | BufferSource, encoding?: string): boolean;
   }
 }
 
@@ -189,7 +188,7 @@ declare var $alwaysInline;
 
 interface ReadableStream<R = any> extends _ReadableStream<R> {
   /** The native source behind a Bun-created stream: `undefined` when there is none, `-1` once it is detached. */
-  $bunNativePtr: TODO | undefined;
+  readonly $bunNativePtr: TODO | undefined;
 }
 
 declare var ReadableStream: {
@@ -372,7 +371,6 @@ declare const $asyncContext: InternalFieldObject<[import("./node/async_hooks").F
 // We define our intrinsics in ./BunBuiltinNames.h. Some of those are globals.
 
 declare var $_events: TODO;
-declare function $addAbortAlgorithmToSignal(signal: AbortSignal, algorithm: () => void): TODO;
 declare function $autoAllocateChunkSize(): TODO;
 declare function $basename(): TODO;
 declare function $body(): TODO;
@@ -411,7 +409,6 @@ declare function $hostname(): TODO;
 declare function $ignoreBOM(): TODO;
 declare function $importer(): TODO;
 declare function $internalRequire(id: string, parent: JSCommonJSModule, requireMap: RequireMap): TODO;
-declare function $isAbortSignal(signal: unknown): signal is AbortSignal;
 declare function $isAbsolute(): TODO;
 declare function $join(): TODO;
 declare function $main(): TODO;
@@ -425,7 +422,6 @@ declare function $port(): TODO;
 declare function $pull(): TODO;
 declare function $read(): TODO;
 declare function $readable(): TODO;
-declare function $removeAbortAlgorithmFromSignal(signal: AbortSignal, algorithmIdentifier: number): TODO;
 declare function $redirect(): TODO;
 declare function $relative(): TODO;
 declare function $require(): TODO;
@@ -645,9 +641,10 @@ declare function $ERR_HTTP2_STATUS_INVALID(code: number): RangeError;
 declare function $ERR_HTTP2_INVALID_PSEUDOHEADER(name: string): TypeError;
 declare function $ERR_HTTP2_STREAM_ERROR(code): Error;
 declare function $ERR_HTTP2_SESSION_ERROR(code): Error;
-declare function $ERR_HTTP2_TOO_MANY_ORIGINS(max: number): Error;
 declare function $ERR_HTTP2_PAYLOAD_FORBIDDEN(status): Error;
 declare function $ERR_HTTP2_INVALID_INFO_STATUS(code): RangeError;
+declare function $ERR_HTTP2_UNSUPPORTED_PROTOCOL(protocol: string): Error;
+declare function $ERR_HTTP2_TOO_MANY_ORIGINS(maxOriginSetSize: number): Error;
 declare function $ERR_INVALID_URL(input, base?): TypeError;
 declare function $ERR_INVALID_CHAR(name, field?): TypeError;
 declare function $ERR_HTTP_INVALID_HEADER_VALUE(value: string, name: string): TypeError;
@@ -670,6 +667,12 @@ declare function $ERR_ASYNC_CALLBACK(name): TypeError;
 declare function $ERR_AMBIGUOUS_ARGUMENT(arg, message): TypeError;
 declare function $ERR_INVALID_FD_TYPE(type): TypeError;
 declare function $ERR_IP_BLOCKED(ip): Error;
+declare function $ERR_ZIP_ARCHIVE_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_ENTRY_NOT_FOUND(quotedName: string): Error;
+declare function $ERR_ZIP_ENTRY_TOO_LARGE(message: string): RangeError;
+declare function $ERR_ZIP_INVALID_ARCHIVE(message: string): Error;
+declare function $ERR_ZIP_NOT_WRITABLE(): TypeError;
+declare function $ERR_ZIP_UNSUPPORTED_FEATURE(message: string): Error;
 
 declare function $ERR_IPC_CHANNEL_CLOSED(): Error;
 declare function $ERR_IPC_DISCONNECTED(): Error;
@@ -736,6 +739,7 @@ declare function $ERR_HTTP2_OUT_OF_STREAMS(): Error;
 declare function $ERR_HTTP_BODY_NOT_ALLOWED(): Error;
 declare function $ERR_HTTP_TRAILER_INVALID(): Error;
 declare function $ERR_HTTP_SOCKET_ASSIGNED(): Error;
+declare function $ERR_HTTP_SOCKET_ENCODING(): Error;
 declare function $ERR_DIR_CLOSED(): Error;
 declare function $ERR_SOCKET_CONNECTION_TIMEOUT(): Error;
 declare function $ERR_TLS_HANDSHAKE_TIMEOUT(): Error;

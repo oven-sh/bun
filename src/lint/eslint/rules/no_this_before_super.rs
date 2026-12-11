@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use super::constructor_super::first_super_statement;
 use bun_core::strings;
 use bun_lint::code_path::{Event, Step};
@@ -135,7 +136,7 @@ fn switches_with_early_default<'a>(file: &'a File<'a>) -> Vec<u32> {
     };
     let with_early_default = file.stmts_of_kind(StmtTag::Switch).filter(has_early_default);
     let mut starts: Vec<u32> = with_early_default.map(|it| it.span().start).collect();
-    starts.sort_unstable();
+    starts.sort_numbers();
     starts
 }
 

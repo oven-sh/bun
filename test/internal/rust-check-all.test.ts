@@ -1,3 +1,4 @@
+// Runs alone: macOS checks new executables one at a time, and these scripts waited over 30 seconds behind those of other files.
 /**
  * `bun run rust:check-all` (scripts/rust-check-all.ts) runs `cargo check` for
  * every triple in allRustTargets. It only asks `rustup` what is installed and

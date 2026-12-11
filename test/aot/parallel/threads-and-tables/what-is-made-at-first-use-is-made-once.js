@@ -79,5 +79,11 @@ function useEach() {
   });
 }
 const results = Array.from({ length: count }, () => new Thread(useEach)).map(thread => thread.join());
-uses.forEach((use, index) => console.log(index, typeof use(), results.every(result => result[index] === use())));
+uses.forEach((use, index) =>
+  console.log(
+    index,
+    typeof use(),
+    results.every(result => result[index] === use()),
+  ),
+);
 console.log(stamped.every(object => stamps.every(Stamp => Stamp.has(object))));

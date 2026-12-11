@@ -62,5 +62,7 @@ class Late extends Root {
     return "late " + super.describe();
   }
 }
-const checkers = [0, 1].map(() => new Thread(() => `${classes.filter(works).length} ${new Late().describe()} ${Late.instances}`));
+const checkers = [0, 1].map(
+  () => new Thread(() => `${classes.filter(works).length} ${new Late().describe()} ${Late.instances}`),
+);
 console.log(checkers.map(thread => thread.join()).join());

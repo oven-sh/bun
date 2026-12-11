@@ -513,7 +513,11 @@ pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> 
     let values = flags.map(|flag| flag.take());
     let context = vm.entered_context.take();
     let count = vm.event_loop().entered_event_loop_count.replace(1);
+    let shell_depth = cfg!(debug_assertions).then(|| super::DEBUG_SHELL_DEPTH.take());
     let result = f();
+    if let Some(depth) = shell_depth {
+        super::DEBUG_SHELL_DEPTH.set(depth);
+    }
     vm.event_loop().entered_event_loop_count.set(count);
     vm.entered_context.set(context);
     for (flag, value) in flags.into_iter().zip(values) {

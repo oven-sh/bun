@@ -105,10 +105,14 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
-    /// For an expression that Bun prints as one of its operands.
-    pub(super) fn skip_replaced_texts_beside(&mut self, operand: ExprId, expression: ExprId) {
+    /// For an expression that Bun prints as one of its operands. Returns true if the operand would be a reference there.
+    pub(super) fn skip_replaced_texts_beside(
+        &mut self,
+        operand: ExprId,
+        expression: ExprId,
+    ) -> bool {
         if self.whole.replaced.is_empty() {
-            return;
+            return false;
         }
         let hir = self.file.hir;
         let (operand_start, operand_end) = (start_of(hir, operand), end_of_expr(hir, operand));
@@ -116,15 +120,20 @@ impl Printer<'_, '_, '_, '_, '_> {
             |part: &&&ReplacedText| part.end == operand_start && *part.text == *b"0, ";
         let replaced = self.whole.replaced;
         let behind = replaced.partition_point(|part| part.start < operand_start);
-        if replaced[..behind]
-            .last()
-            .is_some_and(|part| calls_without_this(&part))
-            && !(self.file.decisions()).is_decimal_literal_in_bun_run(hir, operand)
-        {
-            return;
-        }
         self.skip_replaced_texts(start_of(hir, expression), operand_start);
         self.skip_replaced_texts(operand_end, end_of_expr(hir, expression));
+        let start = start_of(hir, expression);
+        let mut in_front = replaced[..behind]
+            .iter()
+            .rev()
+            .take_while(|part| part.start >= start);
+        in_front.any(|part| calls_without_this(&part))
+    }
+
+    pub(super) fn reference_as_value(&mut self, reference: ExprId) {
+        self.text.extend_from_slice(b"(0,");
+        self.expression(reference, Level::Comma, Around::default());
+        self.text.push(b')');
     }
 }
 
@@ -837,7 +846,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 is_await,
             } => {
                 self.word(if is_await { b"for await(" } else { b"for(" });
+                let start = self.text.len();
                 self.head_of_loop(left);
+                // `for (async of` begins an arrow function.
+                if !is_await && self.text[start..] == *b"async" {
+                    self.text.insert(start, b'(');
+                    self.text.push(b')');
+                }
                 self.word(b"of");
                 self.expression(expr, Level::Comma, Around::default());
                 self.text.push(b')');
@@ -1195,6 +1210,29 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.text.push(b'}');
     }
 
+    /// `text` is made to stand among the written parentheses and spaces, which are not printed.
+    fn replaced_expression(&mut self, text: &[u8], level: Level) {
+        let wraps = match text.first() {
+            Some(b'{') => self.brace_would_open_block(),
+            Some(b'-') => level >= Level::Prefix,
+            _ => false,
+        };
+        if wraps {
+            self.text.push(b'(');
+        }
+        self.space_before_name();
+        if text.starts_with(b"-") && self.text.ends_with(b"-") {
+            self.text.push(b' ');
+        }
+        self.text.extend_from_slice(text);
+        if text.iter().all(u8::is_ascii_digit) {
+            self.end_of_number = self.text.len();
+        }
+        if wraps {
+            self.text.push(b')');
+        }
+    }
+
     /// Returns false if the expression is printed as in a quoted text.
     pub(super) fn expression_of_function(&mut self, expression: ExprId, level: Level) -> bool {
         let hir = self.file.hir;
@@ -1205,8 +1243,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             return true;
         }
         if let Some(text) = self.find_replaced_text(start, end) {
-            self.space_before_name();
-            self.text.extend_from_slice(text);
+            self.replaced_expression(text, level);
             return true;
         }
         let wraps = match hir[expression].kind {

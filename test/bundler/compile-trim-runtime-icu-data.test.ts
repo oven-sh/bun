@@ -1,8 +1,12 @@
+import { readTrimTable } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, isGlibc, isLinux, isMacOS, isWindows } from "harness";
+import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { sharedBuilds, sizeOf } from "../aot/harness/shared-builds";
-import { canTrim, featureNamed, saysFeatureWasRemoved, withoutFeatures } from "./compile-trim-features";
+import { type DataFiles, dataFiles, hasVersion } from "../js/web/intl/intl-golden/observe";
+import { canTrim, featureNamed, model, saysFeatureWasRemoved, withoutFeatures } from "./compile-trim-features";
 
 async function run(cmd: string[], cwd: string, env: Record<string, string | undefined> = bunEnv) {
   await using child = Bun.spawn({ cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -119,6 +123,13 @@ const files = {
       show(locale, () => [at.toLocaleString(locale, { timeZone: "UTC", dateStyle: "full", timeStyle: "full" }), at.toLocaleString(locale, { timeZone: "Asia/Kolkata", timeZoneName: "longGeneric" })]);
     }
   `,
+  "compares-after-setlocale.ts": `
+    import { dlopen } from "bun:ffi";
+    const { setlocale } = dlopen("libc.so.6", { setlocale: { args: ["i32", "cstring"], returns: "cstring" } }).symbols;
+    const LC_CTYPE = 0;
+    console.log(String(setlocale(LC_CTYPE, Buffer.from(process.argv[2] + "\\0"))));
+    console.log(new Intl.Collator("eu", { collation: "emoji" }).resolvedOptions().locale, "ä".localeCompare("z", "eu"));
+  `,
   "uses-IntlSegmenter.ts": `console.log([...new Intl.Segmenter("en", { granularity: "word" }).segment("two words")].length);`,
   "uses-IntlDisplayNames.ts": `console.log(new Intl.DisplayNames("de", { type: "region" }).of("US"));`,
   "uses-IntlOther.ts": `console.log(new Intl.ListFormat("de").format(["a", "b"]));`,
@@ -218,6 +229,38 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
     expect(stderr).toContain("aot: trim: locales: de, en, es, fr, ja, ru, sv, zh");
   });
 
+  // glibc sets a locale of any name if LOCPATH has its files. Intl.Collator takes its default locale in place of eu.
+  describe.skipIf(!isGlibc || !existsSync("/usr/lib/locale/C.utf8"))(
+    "a program with only the data of collation",
+    () => {
+      async function compare(system: string, env: Record<string, string> = {}) {
+        const flags = ["--aot", "--trim-locales=eu", ...withoutFeatures(without("IntlCollation"))];
+        const { executable } = await shared.build("compares-after-setlocale.ts", ...flags);
+        const LOCPATH = join(folder, "locales", crypto.randomUUID());
+        mkdirSync(LOCPATH, { recursive: true });
+        symlinkSync("/usr/lib/locale/C.utf8", join(LOCPATH, system));
+        return run([executable, system], folder, { ...bunEnv, LOCPATH, ...env });
+      }
+      const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0, signalCode: null });
+
+      test("compares in English where the system's language was removed", async () => {
+        expect(await compare("sv_SE")).toEqual(prints("sv_SE\nen-US -1\n"));
+      });
+
+      test.skipIf(!hasVersion)("stays with a language that ICU_DATA brings back", async () => {
+        const files: DataFiles = JSON.parse(Buffer.from(Bun.gunzipSync(await Bun.file(dataFiles).bytes())).toString());
+        const collation = Buffer.from(files["collation-case-level"]["icudt79l/coll/en.res"], "base64");
+        await Bun.write(join(folder, "icu-data", "icudt79l", "coll", "sv.res"), collation);
+        expect(await compare("sv_SE", { ICU_DATA: join(folder, "icu-data") })).toEqual(prints("sv_SE\nsv-SE -1\n"));
+      });
+
+      // ICU lists the collations of its own default locale in place of eu_ES. coll/de_ and coll/es_ stay without their parents.
+      test.each(["de@euro", "es@valencia"])("doesn't fall back to LC_ALL=%s", async LC_ALL => {
+        expect(await compare("eu_ES", { LC_ALL })).toEqual(prints("eu_ES\neu-ES -1\n"));
+      });
+    },
+  );
+
   for (const feature of without("IntlUnits")) {
     test(`${feature}: with it forced out, the executable says so`, async () => {
       const failed = await run([(await build(`uses-${feature}.ts`, [feature])).executable], folder);
@@ -241,4 +284,101 @@ const without = (...kept: string[]) => features.filter(feature => !kept.includes
       });
     },
   );
+});
+
+// `is_language_removed` in src/icu counts on this.
+test("the data by language", () => {
+  const byLocale = model.icuData.filter(each => each.byLocale);
+  expect(byLocale.map(each => each.itemClass + (each.exceptWindows ? ", except on Windows" : ""))).toEqual([
+    "collation",
+    "currency",
+    "language-names",
+    "region-names",
+    "unit",
+    "zone, except on Windows",
+    "locale, except on Windows",
+  ]);
+  const featuresOf = (...classes: string[]) =>
+    new Set(byLocale.filter(each => classes.includes(each.itemClass)).flatMap(each => each.features));
+  expect(featuresOf("zone", "locale").isSubsetOf(featuresOf("currency"))).toBe(true);
+});
+
+// A new version of ICU can change these. src/trim/locales.rs and src/trim/features/icu-data.def list them.
+describe.skipIf(!canTrim || isMacOS)("the languages that lead to another one", () => {
+  const isSupportedBy = (service: { supportedLocalesOf(tag: string): string[] }, tag: string) =>
+    service.supportedLocalesOf(tag).length > 0;
+
+  test.each([
+    "DateTimeFormat",
+    "DisplayNames",
+    "DurationFormat",
+    "ListFormat",
+    "NumberFormat",
+    "PluralRules",
+    "RelativeTimeFormat",
+    "Segmenter",
+  ] as const)("Intl.%s supports all languages of the data but three", service => {
+    const languages = readTrimTable(bunExe()).icuLanguages.map(({ name }) => name);
+    expect(languages.filter(language => !isSupportedBy(Intl[service], language))).toEqual(["ars", "sh", "tl"]);
+  });
+
+  test("Intl doesn't support four variants", () => {
+    const variants = [
+      "aaland",
+      "arevela",
+      "arevmda",
+      "bokmal",
+      "guoyu",
+      "hakka",
+      "lojban",
+      "nynorsk",
+      "saaho",
+      "xiang",
+    ];
+    const tags = readTrimTable(bunExe())
+      .icuLanguages.filter(({ name }) => isSupportedBy(Intl.NumberFormat, name))
+      .flatMap(({ name }) => variants.map(variant => `${name}-${variant}`));
+    expect(tags.filter(tag => !isSupportedBy(Intl.NumberFormat, tag))).toEqual([
+      "hy-arevmda",
+      "zh-guoyu",
+      "zh-hakka",
+      "zh-xiang",
+    ]);
+  });
+
+  function outOfGroup(languages: string[], replace: (language: string) => string) {
+    const groupOf = new Map(readTrimTable(bunExe()).icuLanguages.map(({ name, group }) => [name, group]));
+    const pairs = [...new Set([...languages, ...groupOf.keys()])].map(from => [from, replace(from)]);
+    return Object.fromEntries(pairs.filter(([from, to]) => groupOf.get(from) !== groupOf.get(to)));
+  }
+
+  test("three old codes are not in the group of the new one", () => {
+    const letters = [..."abcdefghijklmnopqrstuvwxyz"];
+    const twoLetters = letters.flatMap(first => letters.map(second => first + second));
+    expect(outOfGroup(twoLetters, old => Intl.getCanonicalLocales(old)[0])).toEqual({ in: "id", iw: "he", mo: "ro" });
+  });
+
+  test("maximize() leaves the group only for the target of an alias", () => {
+    expect(outOfGroup([], language => new Intl.Locale(language).maximize().language)).toEqual({
+      in: "id",
+      iw: "he",
+      mo: "ro",
+      tl: "fil",
+    });
+  });
+
+  test("Intl.Collator supports a language if its group has collations", () => {
+    const { icuLanguages, icuPackages, sets } = readTrimTable(bunExe());
+    const collation = model.features.find(({ name }) => name === "IntlCollation")!.index;
+    const withCollations = new Set(
+      icuPackages
+        .flatMap(({ runs }) => runs)
+        .filter(run => sets[run.set].includes(collation))
+        .map(run => run.localeGroup),
+    );
+    const exceptions = icuLanguages
+      .filter(({ name, group }) => withCollations.has(group) !== isSupportedBy(Intl.Collator, name))
+      .map(({ name }) => name);
+    expect(exceptions).toEqual(["ars", "sh", "yue"]);
+  });
 });

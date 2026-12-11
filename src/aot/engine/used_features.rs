@@ -120,9 +120,13 @@ fn used_locales(
 ) -> UsedLocales {
     let mut tags = Vec::with_capacity(locales.len());
     for (index, record) in locales.iter().enumerate() {
+        // The engine reads a key such as "calendar" as a tag.
+        let is_key = builtin_of(record.builtin) == Some(BuiltinId::IntlSupportedValuesOf);
         match record.kind {
-            LocaleUseKind::Constant => tags.push(LocaleTag(text_of(record.tag).into_boxed_slice())),
-            LocaleUseKind::HostDefault | LocaleUseKind::Unknown => {
+            LocaleUseKind::Constant if !is_key => {
+                tags.push(LocaleTag(text_of(record.tag).into_boxed_slice()));
+            }
+            LocaleUseKind::Constant | LocaleUseKind::HostDefault | LocaleUseKind::Unknown => {
                 return UsedLocales::Unknown(witness_at(index));
             }
         }

@@ -16,7 +16,7 @@ function count() {
 const counter = new Thread(count);
 while (Counters.turns < 1000);
 console.log(Object.keys(Counters).join());
-for (const before = Counters.turns; Counters.turns < before + 1000; );
+for (const before = Counters.turns; Counters.turns < before + 1000;);
 Counters.stop = true;
 const turns = counter.join();
 console.log(Counters.turns === turns, Object.getOwnPropertyDescriptor(Counters, "turns").value === turns);

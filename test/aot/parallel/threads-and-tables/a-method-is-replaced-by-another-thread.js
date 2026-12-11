@@ -38,7 +38,10 @@ const cases = {
   value: [() => legacy.size, () => (Legacy.prototype.size = 2)],
   prototype: [() => new Replaced().generation, () => (Replaced.prototype = { generation: 2 })],
   instanceof: [() => (plain instanceof Legacy ? 2 : 1), () => Object.setPrototypeOf(Plain.prototype, Legacy.prototype)],
-  hasInstance: [() => (plain instanceof Hidden ? 2 : 1), () => Object.defineProperty(Hidden, Symbol.hasInstance, { value: () => true })],
+  hasInstance: [
+    () => (plain instanceof Hidden ? 2 : 1),
+    () => Object.defineProperty(Hidden, Symbol.hasInstance, { value: () => true }),
+  ],
   toPrimitive: [() => (`${hidden}` === "2" ? 2 : 1), () => store(Hidden.prototype, Symbol.toPrimitive, () => "2")],
   toJSON: [() => (JSON.stringify(square) === "2" ? 2 : 1), () => store(Shape.prototype, "toJSON", () => 2)],
   setter: [
@@ -65,6 +68,10 @@ const cases = {
   ],
   global: [() => setting, () => store(globalThis, "setting", 2)],
   "absent global": [() => (typeof arrival === "undefined" ? 1 : 2), () => store(globalThis, "arrival", 0)],
+  "own global": [
+    () => ([plain, globalThis].some(object => "mark" in object && Object.hasOwn(object, "mark")) ? 2 : 1),
+    () => store(globalThis, "mark", 0),
+  ],
   "built-in": [() => (btoa("a") === "2" ? 2 : 1), () => (globalThis.btoa = () => "2")],
 };
 

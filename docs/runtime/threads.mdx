@@ -23,7 +23,9 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
-An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`.
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
+
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. The compiler doesn't track values through `node:` modules, proxies, `globalThis`, `eval` and most Bun APIs. Once a thread uses one of those, everything that any thread passes to them counts as shared.
 
 For types, add this line to one file of your project:
 
@@ -43,7 +45,22 @@ For types, add this line to one file of your project:
 
 Each thread has its own event loop. It finishes when `fn` has returned and it has no timers, I/O or other work left to wait for. The process keeps running until every thread has finished.
 
-An exception that `fn` throws goes to whoever joins the thread. If nobody does, it isn't reported.
+`new Thread()` throws a `RangeError` when the process has no room for another thread.
+
+### Errors
+
+An exception that `fn` throws, or rejects with, goes to whoever joins the thread. If nobody does, it's an uncaught exception: `process` emits `"uncaughtException"` on the main thread, and without a listener Bun prints the error and exits with code 1. In a `Worker`, it's an error of that `Worker`.
+
+As with an unhandled rejection, you have until the next turn of the event loop. Once a thread has failed, the thread that started it checks whether anybody has called `join()` or `asyncJoin()`. If the starter has finished, the main thread checks. A later `join()` still throws the exception.
+
+```ts
+// In time: the event loop doesn't turn before every thread is joined.
+for (const thread of threads) thread.join();
+await Promise.all(threads.map(thread => thread.asyncJoin()));
+
+// Too late if the second thread fails while you await the first.
+for (const thread of threads) await thread.asyncJoin();
+```
 
 ## Share objects
 
@@ -86,7 +103,7 @@ lock.hold(() => {
 
 `hold()` blocks until the lock is free, and releases it when the function returns or throws. Taking a lock that you already hold throws.
 
-`asyncHold(fn)` waits without blocking. If `fn` returns a promise, the lock is held until it settles. Without `fn`, it resolves to a function that releases the lock.
+`asyncHold(fn)` waits without blocking. If `fn` returns a promise, the lock is held until it settles. Without `fn`, it resolves to a function that releases the lock. While it has the lock, `hold()` on the same thread throws.
 
 ### Condition
 

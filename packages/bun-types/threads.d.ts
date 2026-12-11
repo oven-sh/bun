@@ -33,6 +33,11 @@ declare var Thread: {
   /**
    * Starts a thread that calls `fn(...args)`. Nothing is copied.
    *
+   * If `fn` throws or rejects, and nobody has called `join()` or `asyncJoin()` by the next turn of the calling thread's
+   * event loop, `process` emits `"uncaughtException"` on the main thread. A later `join()` still throws.
+   *
+   * @throws {RangeError} If the process has no room for another thread.
+   *
    * @example
    * ```ts
    * const sum = new Thread((a, b) => a + b, 1, 2).join();
@@ -53,7 +58,11 @@ declare var Thread: {
  * @experimental
  */
 interface Lock {
-  /** Blocks until the lock is free, then calls `fn` with it held. It is released when `fn` returns or throws. */
+  /**
+   * Blocks until the lock is free, then calls `fn` with it held. It is released when `fn` returns or throws.
+   *
+   * Throws if the calling thread has the lock, also through {@link asyncHold}.
+   */
   hold<T>(fn: () => T): T;
 
   /** Like {@link hold}, without blocking. If `fn` returns a promise, the lock is held until that settles. */

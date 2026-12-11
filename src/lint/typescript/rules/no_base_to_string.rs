@@ -70,6 +70,10 @@ pub struct Certainties<'a> {
     known: [IdMap<Type<'a>, Usefulness>; 2],
     /// tsgolint's `resolving`: the types whose `toStringMemo` entry is being computed.
     resolving: IdSet<Type<'a>>,
+    /// The number of types in `resolving`.
+    depth: usize,
+    /// True if a type turned out to be infinite. Nothing else in the expression's type is examined then.
+    is_infinite: bool,
 }
 
 /// tsgolint's `isBuiltInStringCall` checks the callee's type, not what its scope declares.
@@ -425,11 +429,21 @@ impl NoBaseToString {
         if let Some(&certainty) = memo.known[0].get(ty) {
             return certainty;
         }
-        if !bun_core::StackCheck::init().is_safe_to_recurse() || !memo.resolving.insert(ty) {
+        match memo.depth {
+            0 => memo.is_infinite = false,
+            MAX_PARTS => memo.is_infinite = true,
+            _ => {}
+        }
+        if memo.is_infinite || !bun_core::StackCheck::init().is_safe_to_recurse() || !memo.resolving.insert(ty) {
             return Usefulness::Always;
         }
+        memo.depth += 1;
         let certainty = self.tsgolint_to_string_certainty(ty, visited, memo);
+        memo.depth -= 1;
         memo.resolving.remove(ty);
+        if memo.is_infinite {
+            return Usefulness::Always;
+        }
         memo.known[0].insert(ty, certainty);
         certainty
     }

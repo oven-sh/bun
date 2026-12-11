@@ -148,12 +148,16 @@ impl<'a> TypeCache<'a> {
             }
             open.push((entered, parts_of(entered)));
             if open.len() % (2 * MAX_NESTED_INSTANTIATIONS) == 0 {
-                let mut instantiations: FxHashMap<TsSymbol<'a>, usize> = FxHashMap::default();
-                for alias in open.iter().filter_map(|it| it.0.alias_symbol()) {
-                    *instantiations.entry(alias).or_insert(0) += 1;
+                let mut instantiations: FxHashMap<Option<TsSymbol<'a>>, usize> = FxHashMap::default();
+                for (part, _) in &open {
+                    *instantiations.entry(part.alias_symbol()).or_insert(0) += 1;
                 }
-                let infinite = instantiations.into_iter().filter(|it| it.1 >= MAX_NESTED_INSTANTIATIONS);
-                self.infinite_aliases.extend(infinite.map(|it| it.0));
+                instantiations.retain(|_, count| *count >= MAX_NESTED_INSTANTIATIONS);
+                // What a conditional type resolves to has no alias.
+                if instantiations.contains_key(&None) {
+                    break;
+                }
+                self.infinite_aliases.extend(instantiations.into_keys().flatten());
             }
             // Find the next part that isn't cached yet.
             entered = loop {

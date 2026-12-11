@@ -135,8 +135,8 @@ struct UsageCounter<'a, 'c> {
     without_type_parameters: &'c mut TypesWithoutTypeParameters<'a>,
     /// The number of type parameters found, plus the number of times something wasn't walked.
     found_or_skipped: u32,
-    /// The symbols of the types currently being walked, each with how many of the types have it.
-    open: FxHashMap<TsSymbol<'a>, u32>,
+    /// The symbols of the types currently being walked, each with how many of the types have it. A tuple has none.
+    open: FxHashMap<Option<TsSymbol<'a>>, u32>,
     /// True if a type turned out to be infinite. Nothing else is walked then.
     is_infinite: bool,
 }
@@ -176,7 +176,7 @@ impl<'a> UsageCounter<'a, '_> {
             return;
         }
         let before = self.found_or_skipped;
-        let symbol = (usages == 1).then(|| ty.alias_symbol().or_else(|| ty.symbol())).flatten();
+        let symbol = (usages == 1).then(|| ty.alias_symbol().or_else(|| ty.symbol()));
         if let Some(symbol) = symbol {
             let instantiations = self.open.entry(symbol).or_insert(0);
             *instantiations += 1;
@@ -550,7 +550,7 @@ impl Rule for NoUnnecessaryTypeParameters {
                 let mut counts = Counts::default();
                 let is_finite =
                     collect_type_parameter_usage_counts(ts_node, &mut counts, false, without_type_parameters);
-                Rc::new(is_finite.then_some(counts).unwrap_or_default())
+                Rc::new(if is_finite { counts } else { Counts::default() })
             };
             match ts_node.kind() {
                 SyntaxKind::CallSignature | SyntaxKind::Constructor => count(),
@@ -580,7 +580,7 @@ impl Rule for NoUnnecessaryTypeParameters {
             let is_finite = type_parameters.iter().all(|it| collect(it.ts_node()))
                 && clauses.all(|clause| clause.children().all(&mut collect))
                 && members.all(|it| collect(it.ts_node()));
-            Rc::new(is_finite.then_some(counts).unwrap_or_default())
+            Rc::new(if is_finite { counts } else { Counts::default() })
         });
     }
 }

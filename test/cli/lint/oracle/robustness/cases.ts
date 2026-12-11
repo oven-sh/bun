@@ -767,6 +767,17 @@ export {};
         "type A<O = {}> = readonly [O, A<readonly [O]>, A<{ readonly a: O }>];\nexport function f(a: A) {}\n",
         0,
       ],
+      // What a conditional type resolves to doesn't know its alias.
+      [
+        "no-unnecessary-type-parameters",
+        "type A<O = {}> = O extends string ? 0 : readonly [O, A<[O]>, A<{ a: O }>];\nexport const f = <T extends A>(x: T) => x;\n",
+        0,
+      ],
+      [
+        "no-unsafe-enum-assignment",
+        "type A<O = {}> = O extends string ? 0 : readonly [O, A<[O]>, A<{ a: O }>];\ndeclare const a: A;\nexport const b: A<1> = a;\n",
+        0,
+      ],
       [
         "no-base-to-string",
         "type A<O = 1> = readonly [O, A<readonly [O]>, A<readonly [O, O]>];\ndeclare const a: A;\nString(a);\n",
@@ -784,6 +795,18 @@ export {};
     ...(reports && { matches: /the expected enum 'E'\./ }),
     exitCode: reports,
   })),
+
+  {
+    name: "no-base-to-string with an infinite type, like oxlint",
+    file: "a.ts",
+    text: () =>
+      "type A<O = 1> = readonly [O, A<readonly [O]>, A<readonly [O, O]>];\ndeclare const a: A;\nString(a);\n`${{}}`;\n",
+    rules: { "typescript/no-base-to-string": "error" },
+    args: typed,
+    compilerOptions: { strict: true },
+    reports: { "@typescript-eslint/no-base-to-string": 1 },
+    exitCode: 1,
+  },
 
   // ── the type checker runs out of stack while answering a rule's query, with no file checked before it's linted ──
   {

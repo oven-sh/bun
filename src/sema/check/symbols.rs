@@ -1108,6 +1108,10 @@ impl<'p, 's> Checker<'p, 's> {
                     break;
                 }
             }
+            // `couldContainTypeVariables` is false for the type of a module wrapper symbol, so it's never instantiated.
+            if self.files().is_module_wrapper_symbol(sym) {
+                mapper = MapperId::IDENTITY;
+            }
             return self.intern(TypeData::Anon {
                 origin: Origin::Function(sym),
                 mapper,
@@ -1924,7 +1928,10 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => None,
             });
         let mut mapper = MapperId::IDENTITY;
-        if let Some((file, c)) = class {
+        // `couldContainTypeVariables` is false for the type of a module wrapper symbol, so it's never instantiated.
+        if let Some((file, c)) = class
+            && !self.files().is_module_wrapper_symbol(sym)
+        {
             let scope = self.bound(file).class_scope[c.idx()];
             if scope.is_some() {
                 let outer_scope = self.bound(file).scopes[scope.idx()].parent;

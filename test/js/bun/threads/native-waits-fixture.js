@@ -188,6 +188,22 @@ const cases = {
     assert.strictEqual(await thread.asyncJoin(), "ok");
   },
 
+  async "FFI: a call that is given the memory of WebAssembly is made from the same native thread"() {
+    const { address_of_errno, set_errno, call_back } = library();
+    const haveCalled = barrier(20);
+    const call = i => {
+      const [self, errno] = [Thread.current, address_of_errno()];
+      const words = new Int32Array(new WebAssembly.Memory({ initial: 1 }).buffer);
+      words[0] = 1000 + i;
+      set_errno(words);
+      assert.strictEqual(read.i32(errno), 1000 + i);
+      const check = callback(() => (Bun.sleepSync(1), +(Thread.current === self && address_of_errno() === errno)));
+      assert.strictEqual(call_back(words, 3, check.ptr), 3);
+      haveCalled();
+    };
+    await together(...Array(20).fill(call));
+  },
+
   async "FFI: a call has megabytes of stack"() {
     const { use_stack } = library();
     assert.deepStrictEqual(await together(...Array(20).fill(() => use_stack(3000))), Array(20).fill(3000));

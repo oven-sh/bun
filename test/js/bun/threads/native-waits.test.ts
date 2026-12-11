@@ -29,6 +29,7 @@ const cases = [
   "FFI: a callback runs on the calling Thread, and can block, call and throw",
   "FFI: a string argument outlasts the calls of other Threads",
   "FFI: a task wakes a Thread that has made a call",
+  "FFI: a call that is given the memory of WebAssembly is made from the same native thread",
   "FFI: a call has megabytes of stack",
 ];
 

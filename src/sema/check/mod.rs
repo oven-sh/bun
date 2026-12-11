@@ -4269,7 +4269,8 @@ impl<'p, 's> Checker<'p, 's> {
             self.task.hold_back();
             let members = self.stack[hidden..].iter().map(crate::util::fx_hash);
             let ring = hidden..self.stack.len();
-            (self.task).enter_ring_silently(|| self.is_reachable_only_by_importers(ring), members);
+            let is_reachable_only_by_importers = || self.is_reachable_only_by_importers(ring);
+            (self.task).enter_ring_silently(is_reachable_only_by_importers, hidden, members);
         }
         at
     }

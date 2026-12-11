@@ -11083,6 +11083,36 @@ export function g() { return u = [1]; }
       expect(exitCode).toBe(1);
     });
 
+    // The text of a signature names the property `[D.k]` with the type parameters of `D`. Those of a function are what
+    // `getTypeParametersFromDeclaration` reads: one for two of one name, and those of the `@type` tag in JavaScript.
+    test("a function that qualifies a name in the text of a signature has the type parameters of its `@type` tag", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+        }),
+        "global.d.ts": `declare namespace J { const k: unique symbol; }\n`,
+        "j.js": `/** @type {<V>(x: V) => V} */\nfunction J(x) { return x; }\n`,
+        "a.ts": `function D<T, T>(x: T) { return x; }
+namespace D { export declare const k: unique symbol; }
+declare let d1: { d: 1 };
+declare let d2: (x: { [D.k]: 1 }) => void;
+d2 = d1;
+declare let j1: { j: 1 };
+declare let j2: (x: { [J.k]: 1 }) => void;
+j2 = j1;
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(1,15): error TS2300: Duplicate identifier 'T'.
+        a.ts(5,1): error TS2322: Type '{ d: 1; }' is not assignable to type '(x: { [D.k]: 1; }) => void'.
+          Type '{ d: 1; }' provides no match for the signature '(x: { [D<T>.k]: 1; }): void'.
+        a.ts(8,1): error TS2322: Type '{ j: 1; }' is not assignable to type '(x: { [J.k]: 1; }) => void'.
+          Type '{ j: 1; }' provides no match for the signature '(x: { [J<V>.k]: 1; }): void'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("TS7053 prints an aliased intersection with a class by its members", async () => {
       using dir = project({
         "a.ts": `class User { id = 1 }

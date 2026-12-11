@@ -457,11 +457,7 @@ impl<'p, 's> Checker<'p, 's> {
         enclosing_declaration: Enclosing,
         tracker: &mut dyn SymbolTracker<'p>,
     ) -> Vec<u8> {
-        // `getTypeParametersFromDeclaration`
-        let type_parameters = match self.full_signature(file, signature_declaration) {
-            Some(signature) => self.sig_type_params(signature).into_vec(),
-            None => Vec::new(),
-        };
+        let type_parameters = self.type_parameters_from_declaration(file, signature_declaration);
         if type_parameters.is_empty() {
             return Vec::new();
         }
@@ -478,6 +474,21 @@ impl<'p, 's> Checker<'p, 's> {
                 cat!(b"<", declarations.join(&b", "[..]), b">")
             },
         )
+    }
+
+    /// `getTypeParametersFromDeclaration`
+    fn type_parameters_from_declaration(&mut self, file: FileId, function: FnId) -> Vec<TypeId> {
+        if let Some(signature) = self.full_signature(file, function) {
+            return self.sig_type_params(signature).into_vec();
+        }
+        let mut type_parameters = Vec::new();
+        for tp in self.hir(file)[function].type_params.iter() {
+            let declared = self.declared_type_of_type_parameter(file, tp);
+            if !type_parameters.contains(&declared) {
+                type_parameters.push(declared);
+            }
+        }
+        type_parameters
     }
 
     /// `NodeBuilder.TypeToTypeNode`
@@ -2538,9 +2549,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             } else if flags.contains(SymFlags::FUNCTION)
                 && let Some((file, Decl::Fn(function))) = files.value_declaration(symbol)
             {
-                let type_params = self.c.hir(file)[function].type_params;
-                let declared = |tp| self.c.declared_type_of_type_parameter(file, tp);
-                type_params.iter().map(declared).collect()
+                self.c.type_parameters_from_declaration(file, function)
             } else {
                 Vec::new()
             };

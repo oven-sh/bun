@@ -50,10 +50,11 @@ use crate::resolve::{
     ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers, ResolvedModule, Resolver,
     ScriptKind, ScriptTarget, Tracer, ancestors, contains_path, displayed_path,
     file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
-    get_lib_file_name, has_trailing_directory_separator, has_ts_implementation_extension, inside,
-    is_javascript, is_javascript_file, is_refused_network_path, is_relative, is_same_path, join,
-    parent_directory, path_is_relative, remove_file_extension, run_with_current_helpers,
-    supported_extensions, to_file_name_lower_case, to_path, to_path_in, typescript_path,
+    get_lib_file_name, get_relative_path_from_directory, has_trailing_directory_separator,
+    has_ts_implementation_extension, inside, is_javascript, is_javascript_file,
+    is_refused_network_path, is_relative, is_same_path, join, known_extension, parent_directory,
+    path_is_relative, remove_file_extension, run_with_current_helpers, supported_extensions,
+    to_file_name_lower_case, to_path, to_path_in, typescript_path,
 };
 use crate::session::{
     Arena, ArenaBox, ArenaHashMap, ArenaHashSet, ArenaVec, Session, map_in, set_in, transfer_arena,
@@ -961,6 +962,8 @@ pub struct Files<'s> {
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,
     /// reported at the reference in another file. Each has that file and the span.
     include_errors: &'s [(FileId, u32, u32, Problem)],
+    /// `getContentMapperModuleFormatDiagnostic` of the files that have one, sorted by file.
+    module_format_errors: &'s [(FileId, Problem)],
     /// `DirectoriesByRealpath`: each directory that is known to be a symlink target, with a symlink
     /// to it, in order. The `package.json` of each is in `package_jsons` under the path of the
     /// symlink.
@@ -6000,10 +6003,16 @@ fn output_path_errors(
     } else {
         b""
     };
+    // `getContentMapperModuleFormatDiagnostic` asks for the declaration file of a mapped file, whether one is emitted
+    // or not.
+    let has_module_format_check = !options.declaration_dir.is_empty()
+        && (modules.iter())
+            .any(|module| module.redirect_for_resolution.is_none() && has_module_format_check(module));
     let depends_on_common_directory = !options.out_dir.is_empty()
         || !options.root_dir.is_empty()
         || options.specifies_source_or_map_root
-        || !declaration_dir.is_empty();
+        || !declaration_dir.is_empty()
+        || has_module_format_check;
     if options.no_emit && !options.composite && !depends_on_common_directory {
         return (errors, None);
     }
@@ -6173,6 +6182,71 @@ fn output_path_errors(
         verify(options.build_info_file_name.clone());
     }
     (errors, common)
+}
+
+/// True if `getContentMapperModuleFormatDiagnostic` compares the module formats of the file: a content mapper produced
+/// its text, which isn't JSON, from a file on disk.
+fn has_module_format_check(module: &Module) -> bool {
+    module.facts.kind != FileKind::Json
+        && (module.content_mapped)
+            .is_some_and(|mapped| mapped.span_map.is_some() && mapped.canonical_file_name.is_none())
+}
+
+/// `getContentMapperModuleFormatDiagnostic` for every file: TS18125 for a file whose `VirtualFileName` has another
+/// module format than the declaration file that's emitted for it. `common`: `CommonSourceDirectory`.
+fn content_mapper_module_format_errors(
+    included: &Included,
+    resolver: &Resolver,
+    common: Option<&[u8]>,
+) -> Vec<(FileId, Problem)> {
+    let is_case_sensitive = included.host.is_case_sensitive();
+    let mut errors = Vec::new();
+    for (at, module) in included.modules.iter().enumerate() {
+        let Some(mapped) = module.content_mapped.filter(|_| has_module_format_check(module)) else {
+            continue;
+        };
+        // A file of a referenced project is emitted by that project.
+        let (options, common) = match module.redirect_for_resolution {
+            Some(redirect) => (
+                redirect,
+                Some(match redirect.root_dir.as_slice() {
+                    b"" => parent_directory(&redirect.config_path),
+                    root_dir => root_dir,
+                }),
+            ),
+            None => (included.options, common),
+        };
+        // `GetOutputDeclarationFileNameWorker`
+        let directory = match options.declaration_dir.as_slice() {
+            b"" => options.out_dir.as_slice(),
+            declaration_dir => declaration_dir,
+        };
+        let path = module.file_name();
+        let moved = match common {
+            Some(common) if !directory.is_empty() => {
+                let relative = get_relative_path_from_directory(common, path, is_case_sensitive);
+                join(directory, &relative)
+            }
+            _ => path.to_vec(),
+        };
+        let declaration_path = change_to_declaration_extension(options, moved, is_case_sensitive);
+        let virtual_file_name = &mapped.virtual_file_name;
+        // `getContentMappedFileModuleFormat`
+        if resolver.is_ecmascript_module(virtual_file_name)
+            == resolver.is_ecmascript_module(&declaration_path)
+        {
+            continue;
+        }
+        let mapper = &included.options.content_mappers[mapped.mapper];
+        let args: [&[u8]; 3] = [
+            &mapper.name,
+            known_extension(virtual_file_name),
+            get_base_file_name(&declaration_path),
+        ];
+        let problem = Problem::new(18125, &args, ConfigLocation::Nowhere);
+        errors.push((FileId(at as u32), problem));
+    }
+    errors
 }
 
 /// `GetSymbolNameForPrivateIdentifier`: `#x` is scoped to the class that declares it. From here on
@@ -7781,6 +7855,11 @@ impl<'s> Files<'s> {
         let (output_path_errors, common_source_directory) =
             output_path_errors(&included, &summaries, &mut include_errors);
         program_errors.extend(output_path_errors);
+        let module_format_errors = content_mapper_module_format_errors(
+            &included,
+            &resolver,
+            common_source_directory.as_deref(),
+        );
         let casing_errors =
             included.file_casing_errors(&respelled, &case_variants, compile.is_some());
         for (at, problem) in casing_errors {
@@ -7863,6 +7942,7 @@ impl<'s> Files<'s> {
             program_errors: session.keep(program_errors),
             content_mapper_errors: session.keep(closed_mapping),
             include_errors: session.keep(include_errors),
+            module_format_errors: session.keep(module_format_errors),
             package_jsons: map_in(arena),
             linked_directories: &[],
             redirect_targets,
@@ -9094,6 +9174,14 @@ impl<'s> Files<'s> {
         self.include_errors
             .iter()
             .filter(move |problem| problem.0 == file)
+    }
+
+    /// `getContentMapperModuleFormatDiagnostic`: the problem with the module format of the text that a content mapper
+    /// produced for `file`, if it has one. It's reported at the start of that text, with the file's syntax errors.
+    pub fn module_format_problem(&self, file: FileId) -> Option<&Problem> {
+        let errors = self.module_format_errors;
+        let at = errors.binary_search_by_key(&file, |it| it.0).ok()?;
+        Some(&errors[at].1)
     }
 
     /// The files with `GetIncludeProcessorDiagnostics`.

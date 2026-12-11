@@ -7176,6 +7176,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             || hir.has_parse_or_grammar_diagnostics()
             || hir.may_have_javascript_diagnostics()
             || hir.ran_out_of_stack
+            || program.files.module_format_problem(file).is_some()
     };
     let syntax_errors_of = |suspects: &[FileId]| {
         // A checker per file would cost more than checking the files.

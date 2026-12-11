@@ -7,6 +7,17 @@ description: Run a function on another core, with the same globals, modules and 
 
 `new Thread(fn)` calls `fn` on another core. Unlike a [`Worker`](/runtime/workers), a thread shares everything with the code that started it: the variables that `fn` closes over, `globalThis`, your imports and every object. Nothing is copied, and there is no global lock.
 
+<Warning>
+  **Threads share the module-level state of your dependencies.** Most packages assume that only one function runs at a
+  time. Called from several threads at once, they can throw, or return a wrong result with no error.
+
+- **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
+- **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
+
+Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. To run them in parallel, use [Workers](/runtime/workers): each has its own copy of every module.
+
+</Warning>
+
 ```ts app.ts icon="/icons/typescript.svg"
 const thread = new Thread((a, b) => a + b, 1, 2);
 

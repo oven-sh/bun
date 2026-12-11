@@ -3253,6 +3253,31 @@ describe("Bun.serve HTTP/3 stop()", () => {
   });
 });
 
+test.each([
+  [0, 0n],
+  [30, 30n],
+  [undefined, 10n],
+])("Bun.serve HTTP/3 idleTimeout: %p advertises an idle timeout of %p seconds", async (idleTimeout, expected) => {
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    http3: true,
+    http1: false,
+    idleTimeout,
+    fetch: () => new Response(),
+  });
+  const client = await connect(`127.0.0.1:${server.port}`, {
+    endpoint: new QuicEndpoint(),
+    servername: "localhost",
+    verifyPeer: "manual",
+  } as SessionOptions);
+  await client.opened;
+  const { maxIdleTimeout } = client.remoteTransportParams as { maxIdleTimeout: bigint };
+  await client.close();
+  expect(maxIdleTimeout).toBe(expected);
+});
+
 // Bun.serve pauses a request body nobody reads by holding the stream's
 // flow-control window (1 MiB). It keeps reading the stream, because data left in
 // lsquic uses up the connection's window (1.5 MiB) and is dropped with the
@@ -3390,6 +3415,19 @@ describe("Bun.serve HTTP/3 request that ends early", () => {
     client.destroy();
     await server.stop(true);
     expect(received).toBe(expected);
+  });
+
+  test("content-length 0 gives the handler a null body", async () => {
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      http1: false,
+      fetch: req => Response.json(req.body === null),
+    });
+    const response = await fetchH3(server.port!, "/", { method: "POST", headers: { "content-length": "0" }, body: "" });
+    expect(await response.json()).toBe(true);
   });
 
   test.each([

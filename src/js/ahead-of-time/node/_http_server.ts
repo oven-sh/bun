@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 cd6c8497d9da6c9d7141158bfe977f23a80e8591a03d08d00681427ca4a24c80.
+// Written against that file with the SHA-256 384127b5201d73ab742128d28ba13cca40fc8deb0ca172341f08521c60477c2d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -1460,6 +1460,7 @@ Server.prototype.listen = function (this: $Node.HttpServer) {
 
   return this;
 };
+if (USES_THREADS) require("internal/threads").guardListen(Server.prototype);
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2127-L2139. libuv reports EADDRINUSE later, from listen().
 // Returns whether it listens on a wildcard address.

@@ -365,6 +365,6 @@ mod tests {
             seen.insert(member);
         }
         assert_eq!(seen, ExplainSet::all());
-        assert_eq!(seen.bits(), 0b1111_1111);
+        assert_eq!(seen.bits(), 0b1_1111_1111);
     }
 }

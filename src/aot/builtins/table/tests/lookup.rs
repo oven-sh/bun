@@ -741,6 +741,7 @@ fn platforms() {
         BuiltinId::Condition,
         BuiltinId::ThreadLocal,
         BuiltinId::ConcurrentAccessError,
+        BuiltinId::PrivateGlobalsAsyncContextOfThisThread,
     ];
     for id in all_ids() {
         let mut holders = core::iter::successors(Some(id), |&it| entry(it).holder);

@@ -1721,7 +1721,9 @@ test.concurrent.each([[[]], [["--parallel=2"]]])("runtime flags apply to test fi
   expect(out).toContain("d: {}");
   expect(out).not.toContain("[Object ...]");
   const warnings = readFileSync(path.join(String(dir), "warnings.txt"), "utf8");
-  expect(warnings.match(/\b(?:loud|quiet)\b/g)).toEqual(["loud", "loud"]);
+  // Not how often: on Windows, one worker's line can overwrite the other's.
+  expect(warnings).toContain("loud");
+  expect(warnings).not.toContain("quiet");
   expect(exitCode).toBe(0);
 });
 

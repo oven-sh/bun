@@ -133,6 +133,43 @@ test.skipIf(!tsc || !hasRunner)("reports the same whichever files share a task",
   expect(exitCode).toBe(0);
 });
 
+// From 2,000 root files on, a file that nothing imports is parsed when it's checked, if its imports are in its first
+// half. So its symbols aren't known before. A type reference or an access to a private member still makes one used.
+test.concurrent.skipIf(!tsc)("matches tsc on any thread count for unused declarations in a large program", async () => {
+  const options = { ...JSON.parse(tsconfig).compilerOptions, noUnusedLocals: true, noUnusedParameters: true };
+  const files: Record<string, string> = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: options }),
+    "lib.ts": `export type Pair<A> = [A, A];\nexport class Base { private id = 1; get own() { return this.id; } }\n`,
+  };
+  for (let i = 0; i < 2000; i++) files[`empty${i}.d.ts`] = "";
+  for (let i = 0; i < 8; i++) {
+    // An export list at the end makes the load parse the whole file.
+    const exportedAtEnd = i % 2 ? `export { first${i} };\n` : "";
+    files[`unimported${i}.ts`] = `import { Base, type Pair } from "./lib";
+type Read${i} = Pair<number>;
+type Unread${i} = Read${i}[];
+interface Shape${i} { at: Read${i} }
+class Reader${i} extends Base implements Shape${i} {
+  at: Read${i} = [${i}, 0];
+  private read = 1;
+  private unread = 2;
+  private viaKey = 3;
+  sum(by: Read${i}, unread: number) { return this.read + this["viaKey"] + by[0]; }
+}
+function first${i}<T, Unread>({ at }: Shape${i}, other: T) { return [at[0], other] as const; }
+export const sum${i} = new Reader${i}().sum([1, 2], 3) + first${i}(new Reader${i}(), 4)[0];
+${exportedAtEnd}`;
+  }
+  using dir = tempDir("bun-check-differential", files);
+  const root = String(dir);
+  const [theirs, ...ours] = await Promise.all([
+    linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
+    ...[1, 2, 3, 8].map(threads => linesOf([bunExe(), "check", "--threads", String(threads)], root, root)),
+  ]);
+  for (const code of ["TS6133", "TS6196"]) expect(theirs.join("\n")).toContain(code);
+  for (const lines of ours) expect(lines).toEqual(theirs);
+});
+
 /**
  * Each group contains a cycle. The property `span` has no annotation. The call in its initializer needs `K`'s
  * constraint, which needs the members of `Tags`. One of them has a name of type `string`, so they get an index

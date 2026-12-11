@@ -125,14 +125,53 @@ impl Checker<'_, '_> {
         let Some(&part) = parts.iter().find(|part| part.file == file) else {
             return;
         };
-        if self.p.reference_kinds.flags(part) & kinds == kinds
+        if self.reference_kinds_of(part) & kinds == kinds
             || self.bound(file).is_resolved_on_demand(pos) && self.is_resolved_too_late(file, pos)
         {
             return;
         }
         if !is_inside_declaration_of(self.hir(file), self.bound(file), pos, part.id) {
-            self.p.reference_kinds.add(part, kinds);
+            self.add_reference_kinds(part, kinds);
         }
+    }
+
+    /// `symbolReferenceLinks.Get(symbol).referenceKinds`
+    fn reference_kinds_of(&self, symbol: Sym) -> u8 {
+        (self.p.reference_kinds.flags(symbol)).unwrap_or_else(|| {
+            let late = self.late_reference_kinds.borrow();
+            let kinds = late.get(&symbol.file);
+            kinds.and_then(|kinds| kinds.get(symbol.id.idx()).copied()).unwrap_or(0)
+        })
+    }
+
+    /// `symbolReferenceLinks.Get(symbol).referenceKinds |= kinds`
+    fn add_reference_kinds(&self, symbol: Sym, kinds: u8) {
+        if self.p.reference_kinds.add(symbol, kinds) {
+            return;
+        }
+        let symbols = self.bound(symbol.file).symbols.len();
+        let mut late = self.late_reference_kinds.borrow_mut();
+        let of_file = late.entry(symbol.file).or_default();
+        if of_file.len() < symbols {
+            of_file.resize(symbols, 0);
+        }
+        if let Some(of_symbol) = of_file.get_mut(symbol.id.idx()) {
+            *of_symbol |= kinds;
+        }
+    }
+
+    /// `reference_kinds_of` each symbol of `file`, in order.
+    fn reference_kinds_in(&self, file: FileId) -> Vec<u8> {
+        let mut kinds = self.p.reference_kinds.flags_in(file);
+        let symbols = self.bound(file).symbols.len();
+        if kinds.len() < symbols {
+            kinds.resize(symbols, 0);
+            let late = self.late_reference_kinds.borrow();
+            for (of_symbol, &late) in kinds.iter_mut().zip(late.get(&file).into_iter().flatten()) {
+                *of_symbol |= late;
+            }
+        }
+        kinds
     }
 
     /// `Bound::is_resolved_on_demand` for `pos` in `file`. Returns true if tsc resolves what's there after
@@ -200,7 +239,7 @@ impl Checker<'_, '_> {
             hir,
             bound,
             atoms: self.atoms(),
-            referenced: self.p.reference_kinds.flags_in(file),
+            referenced: self.reference_kinds_in(file),
             never_checked: self.never_checked.borrow().clone(),
             syntax_errors,
             locals,
@@ -854,7 +893,7 @@ impl Checker<'_, '_> {
             if !self.task.file.is_some_and(is_in_time) {
                 return false;
             }
-            if self.p.reference_kinds.flags(symbol) == 0 {
+            if self.reference_kinds_of(symbol) == 0 {
                 self.p.properties_referenced_before.lock().insert(symbol);
             }
         } else if (files.flags(symbol)).intersects(SymFlags::METHOD | SymFlags::ACCESSOR)
@@ -878,7 +917,7 @@ impl Checker<'_, '_> {
 
     /// `symbolReferenceLinks.Get(symbol).referenceKinds |= SymbolFlagsAll`
     pub(super) fn property_referenced(&self, symbol: Sym) {
-        (self.p.reference_kinds).add(symbol, reference_kinds(SymFlags::all()));
+        self.add_reference_kinds(symbol, reference_kinds(SymFlags::all()));
     }
 
     pub(super) fn reports_unused(&self) -> bool {
@@ -890,7 +929,7 @@ impl Checker<'_, '_> {
     pub(super) fn may_mark_property(&self, prop: &Prop) -> bool {
         self.reports_unused()
             && !matches!(prop.source, PropSource::Symbol(symbol)
-                if self.p.reference_kinds.flags(symbol) != 0)
+                if self.reference_kinds_of(symbol) != 0)
     }
 
     /// The class method or accessor that directly contains `e`: `FindAncestor(e, IsFunctionLikeDeclaration)`, if that's

@@ -9,7 +9,9 @@ use crate::common::ucurr_data::CURRENCY_LIST;
 use crate::common::udata::searches_files;
 use crate::common::uenum::{Item, StringEnumeration};
 use crate::common::uinvchar::invariant_prefix;
-use crate::common::uloc::{Subtag, ulocimp_get_keyword_value_to, ulocimp_get_name_to};
+use crate::common::uloc::{
+    Subtag, is_plain_locale_id, ulocimp_get_keyword_value_to, ulocimp_get_name_to,
+};
 use crate::common::unicode::ucurr::*;
 use crate::common::uresdata::DataString;
 use crate::common::uresimp::*;
@@ -82,8 +84,14 @@ fn name_in<'a>(
     locale: &[u8],
     style: UCurrNameStyle,
 ) -> Result<CurrencyName<'a>, UErrorCode> {
-    let (locale, key) = (normalized_name(locale)?, upper_key_of(currency));
-    let name = find_name(names, &locale, &key, style);
+    let normalized;
+    let locale = if is_plain_locale_id(locale) {
+        locale
+    } else {
+        normalized = normalized_name(locale)?;
+        &normalized
+    };
+    let name = find_name(names, locale, &upper_key_of(currency), style);
     Ok((name.ok().flatten()).map_or(CurrencyName::IsoCode(currency), CurrencyName::Name))
 }
 
@@ -106,6 +114,11 @@ fn find_name(
             Err(U_MISSING_RESOURCE_ERROR) => style = UCURR_SYMBOL_NAME,
             found => return found.map(Some),
         }
+    }
+    if let Some(names) = bundle.find_linked_name(names, None, key) {
+        let names = names?;
+        let name = (names.get_array()).map_or(Some(names), |names| names.get(to_index(style)));
+        return Ok(name.and_then(|name| name.get_data_string().ok()));
     }
     let names = (bundle.get_by_key(names)?).get_by_key_with_fallback(key)?;
     names.get_data_string_by_index(to_index(style))

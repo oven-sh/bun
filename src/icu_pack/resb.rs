@@ -46,6 +46,14 @@ impl<'a> Res<'a> {
         }
     }
 
+    pub(crate) fn has_alias(&self) -> bool {
+        match self {
+            Self::Array(items) => items.iter().any(Self::has_alias),
+            Self::Table(items) => items.iter().any(|it| it.1.has_alias()),
+            _ => matches!(self, Self::Alias(_)),
+        }
+    }
+
     pub(crate) fn for_each_key(&self, f: &mut impl FnMut(&'a str)) {
         match self {
             Self::Array(items) => items.iter().for_each(|item| item.for_each_key(f)),

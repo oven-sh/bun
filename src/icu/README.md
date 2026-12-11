@@ -61,10 +61,9 @@ and what has been expanded stays.
 | Other bundles                       | As in `.res` files, with shared keys and strings                  | No                      |
 | Normalization, emoji                | As in ICU4C                                                       | No                      |
 
-`is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes about 1 µs in both, and the
+`is_squeezed` in `src/icu_pack/schema.rs` chooses between the first two forms. A chunk takes up to 1 µs in both, and the
 second form is about three times as large. The first has small chunks because ICU4C pays for a whole list with the first
-name, so that a second name has no time to spare. It can still take up to 1 µs longer for a rare currency, and 2 µs in a
-regional locale with lists of its own, such as `zh_Hant_HK`. Most collators expand their indexes when they are opened.
+name, so that a second name has no time to spare. Most collators expand their indexes when they are opened.
 
 `--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files share an item only if they are
 removed together.

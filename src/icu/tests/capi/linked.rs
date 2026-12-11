@@ -21,6 +21,7 @@ declare! {
     ucal_open(*const u16, i32, *const c_char, i32, *mut Status) -> Handle;
     ucal_setMillis(Handle, f64, *mut Status);
     ucol_close(Handle);
+    ucol_getKeywordValuesForLocale(*const c_char, *const c_char, i8, *mut Status) -> Handle;
     ucol_open(*const c_char, *mut Status) -> Handle;
     ucol_setAttribute(Handle, i32, i32, *mut Status);
     ucol_strcoll(Handle, *const u16, i32, *const u16, i32) -> i32;
@@ -29,6 +30,7 @@ declare! {
     udat_close(Handle);
     udat_format(Handle, f64, *mut u16, i32, Handle, *mut Status) -> i32;
     udat_open(i32, i32, *const c_char, *const u16, i32, *const u16, i32, *mut Status) -> Handle;
+    uenum_close(Handle);
     uldn_close(Handle);
     uldn_localeDisplayName(Handle, *const c_char, *mut u16, i32, *mut Status) -> i32;
     uldn_openForContext(*const c_char, *const i32, i32, *mut Status) -> Handle;
@@ -192,7 +194,9 @@ fn the_first_name_of_an_open_list_allocates_only_its_chunk() {
         // SAFETY: as above.
         refuses(grants, 1, &utf16(name).1, &|| unsafe {
             let (currency, locale, mut length) = (currency.as_ptr(), c"sk".as_ptr(), 0);
-            call(|status| ucurr_getName(currency, locale, LONG_NAME, &mut 0, &mut length, status))?;
+            call(|status| {
+                ucurr_getName(currency, locale, LONG_NAME, &mut 0, &raw mut length, status)
+            })?;
             Ok(length)
         })
     };
@@ -203,6 +207,84 @@ fn the_first_name_of_an_open_list_allocates_only_its_chunk() {
         "PEN\0",
         "peruánsky sol"
     ));
+}
+
+fn bundle(locale: &CStr) -> Result<Open> {
+    // SAFETY: as above.
+    open(ures_close, |status| unsafe {
+        ures_open(null(), locale.as_ptr(), status)
+    })
+}
+
+fn address_of_a_string(locale: &CStr) -> Result<usize> {
+    let mut table = bundle(locale)?;
+    // SAFETY: as above.
+    unsafe {
+        for key in [c"listPattern", c"standard"] {
+            table = open(ures_close, |status| {
+                ures_getByKey(table.0, key.as_ptr(), null_mut(), status)
+            })?;
+        }
+        call(|status| ures_getStringByKey(table.0, c"2".as_ptr(), &mut 0, status).addr())
+    }
+}
+
+/// That takes a process, as all tests set the default locale.
+#[test]
+#[cfg(not(miri))]
+#[expect(clippy::disallowed_methods, clippy::disallowed_types)]
+fn searches_follow_the_default_locale() {
+    use std::{env, process};
+    const PASSED: i32 = 99;
+    if env::var_os("ALONE").is_none() {
+        let again = process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", "searches_follow_the_default_locale"])
+            .env("ALONE", "1")
+            .output()
+            .unwrap();
+        return assert_eq!(again.status.code(), Some(PASSED), "{again:?}");
+    }
+    let defaults = [c"de", c"fr"].map(|it| (it, address_of_a_string(it).unwrap()));
+    for locale in [c"zz", c"i-default_IT"] {
+        for (default, expected) in defaults {
+            // SAFETY: as above.
+            call(|status| unsafe { uloc_setDefault(default.as_ptr(), status) }).unwrap();
+            assert_eq!(address_of_a_string(locale), Ok(expected), "{locale:?}");
+        }
+    }
+    process::exit(PASSED);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "takes minutes to interpret")]
+fn searches_for_the_same_locale_are_told_apart() {
+    const SENTENCE: i32 = 3;
+    const LONG_NAME: i32 = 1;
+    set_up();
+    // SAFETY: as above.
+    unsafe {
+        // The first follows the table of parents, to root.
+        let (key, locale) = (c"collation".as_ptr(), c"az_Cyrl".as_ptr());
+        open(uenum_close, |status| {
+            ucol_getKeywordValuesForLocale(key, locale, 0, status)
+        })
+        .unwrap();
+        assert_eq!(order(c"az_Cyrl", &[("x", "i")]), Ok(vec![-1]));
+
+        // `brkitr` and `curr` share a slot.
+        let locale = c"el@ss=standard".as_ptr();
+        open(ubrk_close, |status| {
+            ubrk_open(SENTENCE, locale, null(), 0, status)
+        })
+        .unwrap();
+        let (currency, mut length) = (utf16("THB\0").0, 0);
+        call(|status| {
+            let (currency, locale) = (currency.as_ptr(), c"el".as_ptr());
+            ucurr_getName(currency, locale, LONG_NAME, &mut 0, &raw mut length, status)
+        })
+        .unwrap();
+        assert_eq!(length, utf16("Μπατ Ταϊλάνδης").1);
+    }
 }
 
 #[test]
@@ -216,13 +298,9 @@ fn missing_bundles_are_remembered_up_to_a_limit() {
     set_up();
     let allocates_more_than = |grants, locale: &str| {
         let locale = CString::new(locale).unwrap();
-        // SAFETY: as above.
-        refuses(grants, 1, &(), &|| unsafe {
-            open(ures_close, |status| {
-                ures_open(null(), locale.as_ptr(), status)
-            })
-            .map(drop)
-        })
+        // The last search of a thread is not repeated.
+        bundle(c"fr").unwrap();
+        refuses(grants, 1, &(), &|| bundle(&locale).map(drop))
     };
     allocates_more_than(usize::MAX, "de");
     let usual = (0..).find(|&it| !allocates_more_than(it, "de")).unwrap();
@@ -361,17 +439,9 @@ fn threads_that_read_the_same_data_first() {
 #[cfg_attr(miri, ignore = "takes minutes to interpret")]
 fn threads_that_open_all_bundles_share_them() {
     set_up();
-    // SAFETY: as above.
-    let address_of_a_string = |locale| unsafe {
-        let name = uloc_getAvailable(locale);
-        let mut table = open(ures_close, |status| ures_open(null(), name, status))?;
-        for key in [c"listPattern", c"standard"] {
-            table = open(ures_close, |status| {
-                ures_getByKey(table.0, key.as_ptr(), null_mut(), status)
-            })?;
-        }
-        call(|status| ures_getStringByKey(table.0, c"2".as_ptr(), &mut 0, status).addr())
-    };
+    // SAFETY: the index is below the number of names, which stay.
+    let address_in =
+        |locale| address_of_a_string(unsafe { CStr::from_ptr(uloc_getAvailable(locale)) });
     // SAFETY: it has no arguments.
     let count = unsafe { uloc_countAvailable() };
     let start = std::sync::Barrier::new(4);
@@ -381,7 +451,7 @@ fn threads_that_open_all_bundles_share_them() {
             scope.spawn(move || {
                 start.wait();
                 let locales = (first..count).chain(0..first);
-                let mut found = Vec::from_iter(locales.map(address_of_a_string));
+                let mut found = Vec::from_iter(locales.map(address_in));
                 found.rotate_right(first as usize);
                 found
             })

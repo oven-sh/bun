@@ -25,6 +25,7 @@ use crate::common::uresdata::*;
 use crate::common::uresimp::{U_ICUDATA_BRKITR, U_ICUDATA_COLL};
 use crate::common::utypes::*;
 use bun_core::strings;
+use std::cell::Cell;
 use std::ffi::{CStr, CString};
 use std::fmt::NumBuffer;
 use std::hash::{Hash, Hasher};
@@ -643,17 +644,54 @@ fn entry_open_direct(tree: Tree, name: &[u8]) -> Result<Entry, UErrorCode> {
     Ok(entry)
 }
 
+/// What a search has found without the default locale, which can change.
+#[derive(Clone, Copy)]
+struct Recent {
+    locale_id: ShortId,
+    open_type: UResOpenType,
+    found: (Entry, Opened),
+}
+
+type ShortId = Subtag<12>;
+
+thread_local! {
+    /// By the last letter of the tree.
+    static RECENT: [Cell<Option<Recent>>; 16] = const { [const { Cell::new(None) }; _] };
+}
+
 fn open_with_type(
     tree: Tree,
     locale_id: &[u8],
     open_type: UResOpenType,
     opened: &mut Opened,
 ) -> Result<UResourceBundle, UErrorCode> {
-    let mut base_name = SmallChars::new();
-    fail_on_oom(|| ulocimp_get_base_name_to(locale_id, &mut base_name))
-        .map_err(|_| U_ILLEGAL_ARGUMENT_ERROR)?;
+    let slot = usize::from(tree.and_then(<[u8]>::last).map_or(0, |last| last % 16));
+    let recent = RECENT.with(|recent| recent.get(slot)?.get()).filter(|it| {
+        *it.locale_id == *locale_id && it.open_type == open_type && it.found.0.tree == tree
+    });
     let entry;
-    (entry, *opened) = entry_open(tree, &base_name, open_type)?;
+    (entry, *opened) = match recent {
+        Some(recent) => oom_checked(recent.found)?,
+        None => {
+            let mut base_name = SmallChars::new();
+            fail_on_oom(|| ulocimp_get_base_name_to(locale_id, &mut base_name))
+                .map_err(|_| U_ILLEGAL_ARGUMENT_ERROR)?;
+            let found = oom_checked(entry_open(tree, &base_name, open_type)?)?;
+            // "i-default_IT" stands for the default locale.
+            if matches!(locale_id, [_, b'a'..=b'z', ..])
+                && locale_id.len() <= ShortId::CAPACITY
+                && found.1 != Opened::Default
+            {
+                let new = Recent {
+                    locale_id: ShortId::new(locale_id.iter().copied()),
+                    open_type,
+                    found,
+                };
+                RECENT.with(|recent| recent.get(slot).map(|it| it.set(Some(new))));
+            }
+            found
+        }
+    };
     Ok(UResourceBundle {
         has_fallback: !entry.data.no_fallback,
         ..UResourceBundle::root(entry, entry)
@@ -1418,6 +1456,26 @@ impl UResourceBundle {
                 path = create_path(self.path(), helper.path(), keys);
             }
         }
+    }
+
+    /// Follows neither paths nor aliases, from this root table of `curr`, `lang` or `region` up. Returns `None` if there are files.
+    #[inline(always)]
+    pub(crate) fn find_linked_name(
+        &self,
+        table: &[u8],
+        sub_table: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<Result<ResourceValue, UErrorCode>> {
+        let find = |entry: Entry| {
+            let mut table = entry.root_item(table)?;
+            if let Some(sub_table) = sub_table {
+                table = entry.data.table_item_by_key(table, sub_table)?;
+            }
+            let name = entry.data.table_item_by_key(table, key)?;
+            Some(self.resource.with(entry, name))
+        };
+        let mut chain = (!keeps_places()).then(|| self.resource.entry.chain())?;
+        Some(chain.find_map(find).ok_or(U_MISSING_RESOURCE_ERROR))
     }
 
     pub(crate) fn get_string_by_key_with_fallback(

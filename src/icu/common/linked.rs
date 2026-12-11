@@ -11,15 +11,18 @@ use crate::common::umutex::{Mutex, OnceBox, OnceUnits};
 use crate::common::uresdata::Form;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
 use crate::sys::package::{abort_for_removed_language, linked};
-use bun_core::{slice_as_bytes, slice_as_bytes_mut};
+use bun_core::{MutexGuard, slice_as_bytes, slice_as_bytes_mut};
 use bun_icu_format::bundles::Bundles;
 use bun_icu_format::locales::{FileKind, Files, Link};
 use bun_icu_format::model::Model;
-use bun_icu_format::package::{FILES, FIRST_TREE_COLUMN, Package, REMOVED, TOMBSTONED, TREES};
+use bun_icu_format::package::{
+    FILES, FIRST_SCHEMA, FIRST_TREE_COLUMN, MODEL_COLUMN, Package, REMOVED, TOMBSTONED, TREES,
+};
 use bun_icu_format::record::Record;
 use bun_icu_format::schema::{Host, MAX_PARTS, Schema, Target};
 use bun_icu_format::squeezed::{MAX_ITEMS, Squeezed};
 use bun_icu_format::text::item;
+use std::hint::black_box;
 
 fn exists(package: Package, item: usize) -> bool {
     match package.flags(item) {
@@ -86,8 +89,7 @@ fn expand(package: Package<'static>, item: usize) -> Result<&'static [u8], UErro
 /// Perf: the allocator has other pages for each size, and the first write to a page is slow.
 static SPARE: Mutex<&'static mut [u16]> = Mutex::new(&mut []);
 
-/// Returns zeros that are never freed.
-fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
+fn lock_spare(count: usize) -> Result<MutexGuard<'static, &'static mut [u16]>, UErrorCode> {
     /// Tests can refuse each allocation, and ASAN knows where it ends.
     const BLOCK: usize = if cfg!(debug_assertions) { 1 } else { 1 << 15 };
     check_oom()?;
@@ -95,7 +97,14 @@ fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
     if spare.len() < count {
         *spare = try_zeroed(count.max(BLOCK))?.leak();
     }
-    Ok(spare.split_off_mut(..count).unwrap_or_default())
+    Ok(spare)
+}
+
+/// Returns zeros that are never freed.
+fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
+    Ok(lock_spare(count)?
+        .split_off_mut(..count)
+        .unwrap_or_default())
 }
 
 /// Returns an item that `ICU_DATA` does not replace.
@@ -139,7 +148,7 @@ pub(crate) struct Text {
     model: OnceBox<Model<'static>>,
     unit: u16,
     tree: u8,
-    hosts: u8,
+    hosts: u16,
     pub(crate) link: Link,
     names_of_locales: U16s<'static>,
 }
@@ -172,19 +181,29 @@ impl Text {
             model: OnceBox::new(),
             unit: locale.unit as u16,
             tree: tree as u8,
-            hosts: schema.hosts() as u8,
+            hosts: schema.hosts() as u16,
             link: locale.link,
             names_of_locales: U16s::of(bundles.locales().words().as_bytes()),
         })?;
-        // Perf: ICU4C's package is slow to open such a bundle and quick to read from it, so this is the time for page faults.
+        // Perf: ICU4C's package is slow to open such a bundle and quick to read from it, so this is the time to wait for memory.
         if tree > 0 && record.chunks() > 4 {
-            (SPARE.lock().iter_mut().step_by(2048).take(3)).for_each(|unit| *unit = 0);
+            const PAGE: usize = 2048;
+            if !cfg!(debug_assertions)
+                && let Some(mut spare) = best_effort(|| lock_spare(PAGE))
+            {
+                (spare.iter_mut().step_by(PAGE).take(3)).for_each(|unit| *unit = 0);
+            }
             // Squeezed chunks come first. The image would leak if another thread is first to open the bundle.
             if let Some(last) = record.last()
                 && !schema.chunk(last).is_squeezed()
                 && let Some(model) = best_effort(|| text.model())
             {
                 text.decode(model, last, None);
+                let (package, cell) = (bundles.0, bundles.cell(locale, tree));
+                let model = package.cell(locale.unit, MODEL_COLUMN);
+                for item in [model, cell, FIRST_SCHEMA + tree] {
+                    black_box(package.item(item).iter().step_by(64).fold(0, |a, b| a ^ b));
+                }
             }
         }
         Ok(text)

@@ -22,7 +22,7 @@ pub fn record_in(cell: &[u8], index: usize) -> Option<usize> {
 pub struct Record<'a> {
     parts: [u64; MAX_PARTS / 64],
     /// For each number in `parts`, the rank of its first part. It wraps around below that of the first chunk.
-    ranks: [u8; MAX_PARTS / 64],
+    ranks: [u16; MAX_PARTS / 64],
     chunks: usize,
     lengths: &'a [u8],
     coded: &'a [u8],
@@ -50,19 +50,19 @@ impl<'a> Record<'a> {
                 part += count;
             }
         }
-        let (mut count, lengths) = (0u8, take_length(&mut bytes));
+        let (mut count, lengths) = (0u16, take_length(&mut bytes));
         let mut record = Self {
             parts,
             ranks: parts.map(|it| {
                 let before = count;
-                count = count.wrapping_add(it.count_ones() as u8);
+                count = count.wrapping_add(it.count_ones() as u16);
                 before
             }),
             chunks: 0,
             lengths: take_bytes(&mut bytes, lengths),
             coded: bytes,
         };
-        let hosts = record.rank(hosts) as u8;
+        let hosts = record.rank(hosts) as u16;
         record.ranks = record.ranks.map(|it| it.wrapping_sub(hosts));
         record.chunks = count.wrapping_sub(hosts).into();
         record
@@ -91,7 +91,7 @@ impl<'a> Record<'a> {
         (self
             .ranks
             .at(part / 64)
-            .wrapping_add(rest.count_ones() as u8))
+            .wrapping_add(rest.count_ones() as u16))
         .into()
     }
 

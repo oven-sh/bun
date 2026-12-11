@@ -7,7 +7,7 @@ use crate::words::Words;
 #[derive(Clone, Copy, Default)]
 pub struct Schema<'a>(Words<'a>);
 
-pub const MAX_PARTS: usize = 256;
+pub const MAX_PARTS: usize = 512;
 pub const ROOT: usize = 0;
 
 /// The numbers of children and seeds, the key and the target of each child, their places in the order of the keys, the seeds.

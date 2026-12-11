@@ -299,6 +299,9 @@ const LARGE_BUNDLES: usize = 125;
 /// decides for what few bundles have.
 fn chunk_characters(tree: &str, section: &str, is_squeezed: bool) -> [usize; 2] {
     match (tree, section) {
+        // `DisplayNames` does little else than look up a name.
+        ("curr" | "region", "names") | ("lang", "scripts") => [30, 120],
+        ("lang", "languages") => [50, 200],
         // A name takes about a microsecond, once. With smaller chunks it takes longer to read all names.
         ("zone", _) => [50, 250],
         _ if !is_squeezed => [100, 300],

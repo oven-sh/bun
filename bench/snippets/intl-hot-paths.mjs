@@ -12,6 +12,7 @@
 //                    the first build makes, and the others make as many unless that takes under half or over twice as long
 //   FIRST=<counts>   instead: the time of the first so many calls of the process, such as 1,10,100, in the time zone of
 //                    the machine. Each column gets RUNS processes for each of 16 or more states of Bun's heap
+//   APART=1          with FIRST: without the calls up to the count before, so that the first call hides no later one
 import { execFile } from "node:child_process";
 import { once as nextEvent } from "node:events";
 import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
@@ -584,6 +585,7 @@ for (const name of [
 }
 
 const firstCalls = process.env.FIRST?.split(",").map(Number);
+const apart = process.env.APART === "1";
 
 /** Returns nanoseconds. */
 function measure(setUp) {
@@ -593,13 +595,14 @@ function measure(setUp) {
   if (firstCalls) {
     let [last, slowest] = [started, 0];
     results = firstCalls.map(calls => {
+      const from = apart ? last : started;
       while (i < calls) {
         globalThis.sink = call(i);
         const time = now();
         if (i++ > 0) slowest = Math.max(slowest, time - last);
         last = time;
       }
-      return last - started;
+      return last - from;
     });
     results.push(slowest);
   } else {
@@ -702,7 +705,8 @@ async function compare() {
   const show = ns =>
     ns < 1e4 ? `${ns.toFixed(0)} ns` : ns < 1e7 ? `${(ns / 1e3).toFixed(1)} µs` : `${(ns / 1e6).toFixed(1)} ms`;
   const [[first], ...others] = columns;
-  const titles = firstCalls?.map(calls => `First ${calls}`) ?? ["One call"];
+  const titleOf = (calls, i) => (apart && i > 0 ? `Calls ${firstCalls[i - 1] + 1} to ${calls}` : `First ${calls}`);
+  const titles = firstCalls?.map(titleOf) ?? ["One call"];
   if (firstCalls?.at(-1) > 1) titles.push("Slowest after the first");
   for (const [i, title] of titles.entries()) {
     header([title, first, ...others.flatMap(([other]) => [other, `to ${first}`])]);

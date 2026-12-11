@@ -305,6 +305,7 @@ impl<'a> Text<'a> {
         push_length(&mut record, lengths.len());
         record.extend(lengths);
         record.extend(coded.concat());
+        assert!(record.len() <= u16::MAX.into(), "see Record::coded");
         record
     }
 

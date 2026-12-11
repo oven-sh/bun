@@ -42,6 +42,11 @@ fn main() -> std::io::Result<()> {
     let root_collation = pack_collations(items[ROOT_COLLATION], &mut bundles);
     currencies::add_symbols(&mut bundles);
     for bundle in &mut bundles {
+        let has_names = matches!(bundle.tree, "curr" | "lang" | "region");
+        assert!(
+            !has_names || !bundle.root.has_alias(),
+            "see find_linked_name"
+        );
         zones::pack(bundle.root.items_mut("Zones"));
         if let [_, Res::Ints(entries), .., Res::Binary(trie)] =
             &mut bundle.root.items_mut("likely")[..]

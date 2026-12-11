@@ -1078,6 +1078,9 @@ impl<const SSL: bool> NewServer<SSL> {
 
         let was_listening = listener.is_some();
         if let Some(listener) = listener {
+            if !abrupt {
+                listener.stop_taking_turns();
+            }
             if !SSL {
                 (self.vm()).remove_listening_socket_for_watch_mode(listener.fd());
             }

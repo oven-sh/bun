@@ -1,6 +1,6 @@
 // Finds copied code in `size` files: read and split into paragraphs > tokenize > MinHash > count, with bounded queues between.
 import { cores, lines, option, read, size, startClock, stopClock, sum } from "./lib/harness.mjs";
-import { startPool } from "./lib/pool.mjs";
+import { startPool } from "#pool";
 import { endOfWord, hashOf, mix } from "./lib/text.mjs";
 import { Channel, needThreads } from "./lib/threads.mjs";
 

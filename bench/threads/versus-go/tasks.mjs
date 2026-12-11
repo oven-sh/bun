@@ -1,6 +1,6 @@
 // A task for each of `size` identifiers, which finds a spelling suggestion. The number of candidates sets the grain.
 import { lines, option, size, startClock, stopClock } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { mix, suggest } from "./lib/text.mjs";
 import { threadPerCore, threadPerItem } from "./lib/threads.mjs";
 

@@ -2,7 +2,7 @@
 // it resolves every named import, and walks each declaration that is imported.
 import { dirname, join } from "node:path";
 import { elapsed, extra, lines, option, read, size, startClock, stopClock } from "./lib/harness.mjs";
-import { emit, sharedInts, startPool } from "./lib/pool.mjs";
+import { emit, sharedInts, startPool } from "#pool";
 import { endOfWord, hashOf, isWordPart, mix } from "./lib/text.mjs";
 import { threadPerCore, threadPerItem } from "./lib/threads.mjs";
 

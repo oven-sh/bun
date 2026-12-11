@@ -1,6 +1,6 @@
 // Recursive fork-join: a merge sort of `size` lines of source code that forks down to 4096 lines.
 import { cores, lines, read, size, startClock, stopClock } from "./lib/harness.mjs";
-import { sharedInts, startPool } from "./lib/pool.mjs";
+import { sharedInts, startPool } from "#pool";
 import { hashOf, mix } from "./lib/text.mjs";
 import { needThreads } from "./lib/threads.mjs";
 

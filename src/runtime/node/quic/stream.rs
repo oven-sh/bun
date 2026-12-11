@@ -155,8 +155,8 @@ pub(crate) struct QuicStream {
     headers_refused: Cell<bool>,
     /// RFC 9218 (urgency, incremental).
     priority: Cell<(u8, bool)>,
-    /// (nul-joined pairs, pair count, eos, frameless).
-    pending_headers: JsCell<Vec<(Vec<u8>, c_int, bool, bool)>>,
+    /// (nul-joined pairs or `None` if `header_block_bytes` refused them, pair count, eos, frameless).
+    pending_headers: JsCell<Vec<(Option<Vec<u8>>, c_int, bool, bool)>>,
     trailers_requested: Cell<bool>,
     blocked_reported: Cell<bool>,
     announce_suppressed: Cell<bool>,
@@ -329,7 +329,7 @@ impl QuicStream {
     fn put_header_block(
         &self,
         s: lsquic::Stream,
-        bytes: &[u8],
+        bytes: Option<&[u8]>,
         count: c_int,
         eos: bool,
         frameless: bool,
@@ -342,7 +342,7 @@ impl QuicStream {
         {
             return true;
         }
-        let accepted = s.send_headers(bytes, count, eos) == 0;
+        let accepted = bytes.is_some_and(|bytes| s.send_headers(bytes, count, eos) == 0);
         self.headers_refused.set(!accepted);
         if accepted {
             self.headers_sent.set(true);
@@ -364,7 +364,7 @@ impl QuicStream {
             }
             let (bytes, count, eos, _) = self.pending_headers.with_mut(|q| q.remove(0));
             self.wrote_to_lsquic.set(true);
-            if self.put_header_block(s, &bytes, count, eos, frameless) {
+            if self.put_header_block(s, bytes.as_deref(), count, eos, frameless) {
                 if eos {
                     self.with_state(|st| {
                         st.fin_sent = 1;
@@ -672,7 +672,7 @@ impl QuicStream {
     fn drain_outbound(&self) {
         let Some(s) = self.ls() else { return };
         if self.headers_refused.get() && self.outbound.get().has_output() {
-            // Neither a body nor a FIN can follow a header block that lsquic refused.
+            // Neither a body nor a FIN can follow a header block that was refused.
             self.fail_message(s);
             return;
         }
@@ -1168,14 +1168,10 @@ impl QuicStream {
         let kind = kind.to_js();
         let headers = headers.to_js();
         let flags = flags.to_js();
-        // `buildNgHeaderString` returns [nul-joined string, pair count]; the
-        // count is what keeps the latin1 encode below unspliceable.
+        // `buildNgHeaderString` returns [nul-joined string, pair count].
         let header_string = headers.get_index(global, 0)?;
         let header_count = headers.get_index(global, 1)?.coerce_to_i32(global)?;
-        // Latin-1 on the wire, as node does (`StringBytes::Write(.., LATIN1)`).
-        use crate::webcore::encoding::BunStringEncode as _;
-        let bytes = bun_core::String::from_js(header_string, global)?
-            .encode(crate::node::types::Encoding::Latin1);
+        let bytes = header_block_bytes(&bun_core::String::from_js(header_string, global)?);
         let kind = kind.coerce_to_i32(global)? as u32;
         let eos = kind == QUIC_STREAM_HEADERS_KIND_TRAILING
             || flags.coerce_to_i32(global)? & (QUIC_STREAM_HEADERS_FLAGS_TERMINAL as i32) != 0;
@@ -1201,7 +1197,7 @@ impl QuicStream {
             }
             return Ok(JSValue::js_boolean(true));
         };
-        if self.put_header_block(s, &bytes, header_count, eos, frameless) {
+        if self.put_header_block(s, bytes.as_deref(), header_count, eos, frameless) {
             self.wrote_to_lsquic.set(true);
             self.with_state(|s| s.has_outbound = 1);
             if eos {
@@ -1224,6 +1220,17 @@ impl QuicStream {
             Ok(JSValue::js_boolean(false))
         }
     }
+}
+
+/// The block as Latin-1, or `None` if a code unit above U+00FF would be written as the NUL that ends a value. Node sends that block: https://github.com/nodejs/node/blob/v26.3.0/src/node_http_common-inl.h#L42-L68
+fn header_block_bytes(joined: &bun_core::String) -> Option<Vec<u8>> {
+    use crate::webcore::encoding::BunStringEncode as _;
+    // A fold and not `any()`: with no early exit the loop is vectorized.
+    let writes_nul = |found: bool, unit: u16| found | (unit > 0xFF && unit & 0xFF == 0);
+    if joined.is_utf16() && joined.utf16().iter().copied().fold(false, writes_nul) {
+        return None;
+    }
+    Some(joined.encode(crate::node::types::Encoding::Latin1))
 }
 
 fn error_code_arg(value: JSValue) -> u64 {

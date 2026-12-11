@@ -4413,6 +4413,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         let preserves_comments = match kind {
             StmtKind::Class(_) => emitted.last_mut(),
+            // An import that's made from a `require` is a new node, which has no comments.
+            StmtKind::Var(_) => (emitted.last_mut()).filter(|it| it.kind == StatementKind::Other),
             _ => emitted.first_mut(),
         };
         if let Some(statement) = preserves_comments {

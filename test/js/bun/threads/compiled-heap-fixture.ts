@@ -216,11 +216,14 @@ class Link {
 // A cage of 64 MB holds about 530,000.
 const linksInMostOfCage = 320_000;
 
+// A chain's links lie together. A block with one live link is no room for another thread, and is 64 KB on Linux for ARM64.
+const chainOf = (i: number) => (i >> 8) % 1000;
+
 function fillAndLetGo(count: number) {
   // Many short chains, of which no register or frame holds more than a few.
   const chains = new Array<Link | null>(1000).fill(null);
   try {
-    for (let i = 0; i < count; i++) chains[i % 1000] = new Link(chains[i % 1000]);
+    for (let i = 0; i < count; i++) chains[chainOf(i)] = new Link(chains[chainOf(i)]);
     let found = 0;
     for (const chain of chains) {
       for (let link = chain; link; link = link.next) if (link.a + link.b + link.c === link.d + link.e + link.f) found++;
@@ -284,7 +287,7 @@ function startThreadsInFullCage() {
   const steps = new Steps();
   const body = () => steps.waitFor(1);
   try {
-    for (let i = 0; ; i++) chains[i % 1000] = new Link(chains[i % 1000]);
+    for (let i = 0; ; i++) chains[chainOf(i)] = new Link(chains[chainOf(i)]);
   } catch {}
   try {
     for (;;) new Thread(body);

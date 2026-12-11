@@ -556,7 +556,8 @@ const cases = {
     let closes = 0;
     handle.on("close", () => closes++);
     await race(id => Promise.all(Array.from({ length: 500 }, (_, i) => handle.write(String(id), i * 4 + id))));
-    assert.strictEqual(await handle.readFile("utf8"), Buffer.alloc(2000, "0123").toString());
+    // By its name: on Windows, concurrent writes at positions move the handle's own.
+    assert.strictEqual(require("node:fs").readFileSync("shared.txt", "utf8"), Buffer.alloc(2000, "0123").toString());
     await race(() => handle.close());
     assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
   },

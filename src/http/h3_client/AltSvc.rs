@@ -234,8 +234,12 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) -
 /// Forgets the alternative of an origin whose response advertises others (RFC 7838 §3.1).
 pub(crate) fn forget(origin_host: &[u8], origin_port: u16) {
     let mut buf = [0u8; 256 + 8];
-    if origin_host.len() <= 256 {
-        cache().remove(key(&mut buf, origin_host, origin_port));
+    if origin_host.len() > 256 {
+        return;
+    }
+    if let Some(rec) = cache().get_mut(key(&mut buf, origin_host, origin_port)) {
+        // The origin can advertise it again, which doesn't make it reachable.
+        rec.expires_at = rec.broken_until;
     }
 }
 

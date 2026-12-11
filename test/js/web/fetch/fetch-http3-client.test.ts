@@ -1033,8 +1033,9 @@ test("a redirect stops the download of its body", async () => {
         writer.writeSync("a body that doesn't end");
         // The 302 alone ends nothing: all of this has to be read or refused.
         const chunk = new Uint8Array(16 * 1024);
-        for (let i = 0; i < 512 && writer.desiredSize !== null; i++) {
-          if (!writer.writeSync(chunk)) await new Promise(resolve => setImmediate(resolve));
+        for (let left = 512; left > 0 && writer.desiredSize !== null;) {
+          if (writer.writeSync(chunk)) left--;
+          else await new Promise(resolve => setImmediate(resolve));
         }
         writer.endSync();
         stopped.resolve(-1n);

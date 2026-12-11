@@ -4423,12 +4423,12 @@ impl<'a> HTTPClient<'a> {
                         && !is_connect_reply
                         && h3_alt_svc_enabled()
                     {
-                        let recorded = h3::alt_svc::record(
+                        let is_h3 = h3::alt_svc::record(
                             self.url.hostname,
                             self.url.get_port_auto(),
                             header.value(),
                         );
-                        names_h3 = Some(recorded || names_h3 == Some(true));
+                        names_h3 = Some(is_h3 || names_h3 == Some(true));
                     }
                 }
                 _ => {}

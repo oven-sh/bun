@@ -306,7 +306,7 @@ pub(crate) mod js_fns {
                                 tag_name
                             )));
                         }
-                        sequence_ref.context(global_this, bun_test, group_index, entry_data.sequence_index);
+                        sequence_ref.context(global_this, bun_test, group_index, entry_data.sequence_index)?;
                         sequence_ref.defer(bun_test, when, callback, cfg.timeout);
                         return Ok(());
                     }
@@ -757,8 +757,10 @@ impl BunTest {
         if child.only.get() != Only::No {
             // note that we overwrite '.yes' with '.contains' to support only-inside-only
             for scope in self.scopes_from(child.parent) {
-                if scope.base.only.replace(Only::Contains) == Only::Contains {
-                    break; // already marked
+                match scope.base.only.replace(Only::Contains) {
+                    Only::Contains => break, // already marked
+                    Only::Yes => test_context::suite_mode_changed(scope),
+                    Only::No => {}
                 }
             }
         }
@@ -771,23 +773,23 @@ impl BunTest {
         }
     }
 
-    /// Adds a child to the active scope.
+    /// Adds a child to the active scope. Also returns that scope's collector, for `test_context::collect`.
     pub(crate) fn append_describe(
         &self,
         name_not_owned: Option<&[u8]>,
         base: BaseScopeCfg,
         inherited: ScopeFunctions::InheritedOptions,
-    ) -> ScopeId {
+    ) -> (ScopeId, Option<&Strong>) {
         let parent = self.active_scope();
         let id = ScopeId(NonZeroU32::MIN.saturating_add(self.scopes.len()));
         let child = DescribeScope::create(id, BaseScope::init(base, name_not_owned, Some(parent), false), inherited);
         self.propagate(&child.base);
         self.scopes.push(child);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::Describe(id)));
-        id
+        (id, parent.collector.get())
     }
 
-    /// Adds a test to the active scope.
+    /// Adds a test to the active scope. Also returns that scope's collector, for `test_context::collect`.
     pub(crate) fn append_test(
         &self,
         name_not_owned: Option<&[u8]>,
@@ -795,7 +797,7 @@ impl BunTest {
         cfg: ExecutionEntryCfg,
         parameter: Option<SharedContextParameter>,
         base: BaseScopeCfg,
-    ) {
+    ) -> (EntryId, Option<&Strong>) {
         let parent = self.active_scope();
         let entry =
             ExecutionEntry::create(name_not_owned, callback, cfg, parameter, Some(parent), base, AddedInPhase::Collection);
@@ -803,6 +805,7 @@ impl BunTest {
         self.propagate(&entry.base);
         let id = entry.push_to(&self.entries);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::TestCallback(id)));
+        (id, parent.collector.get())
     }
 
     /// Must be called before the order is generated, or `file_end` never runs.
@@ -1928,6 +1931,8 @@ pub(crate) struct DescribeScope {
     pub(crate) failed: Cell<bool>,
 
     pub(crate) task: OnceCell<Strong>,
+    /// What `TestRunner.getCurrentSuite()` returned for this scope. Every child registered after that joins its `tasks`.
+    pub(crate) collector: OnceCell<Strong>,
     pub(crate) inherited: ScopeFunctions::InheritedOptions,
 }
 
@@ -1942,6 +1947,7 @@ impl DescribeScope {
             async_context: StrongCell::default(),
             failed: Cell::new(false),
             task: OnceCell::new(),
+            collector: OnceCell::new(),
             inherited,
         }
     }
@@ -2044,6 +2050,8 @@ pub(crate) struct ExecutionEntry {
     pub(crate) repeat_count: u32,
     /// An entry with no callback until this Vitest `beforeAll` returns a function, or this `aroundAll` calls `runSuite()`.
     teardown: Option<EntryId>,
+    /// A test's `TestContext`, which caches its `task`. Released when the test completes, unless a collector lists the task.
+    pub(crate) context: StrongCell,
 }
 
 impl ExecutionEntry {
@@ -2076,6 +2084,7 @@ impl ExecutionEntry {
             retry_count: cfg.retry_count,
             repeat_count: cfg.repeat_count,
             teardown: None,
+            context: StrongCell::default(),
         }
     }
 

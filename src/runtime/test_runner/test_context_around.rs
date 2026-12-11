@@ -326,7 +326,7 @@ pub(crate) fn run(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSV
     let async_context = capture_async_context(global);
     match this.around {
         Around::Each => {
-            if let Some(context) = sequence.context.get() {
+            if let Some(context) = sequence.bound_context(buntest) {
                 let outer = test_context::js::async_context_get_cached(context).unwrap_or_default();
                 js::context_set_cached(this_value, global, context);
                 js::outer_async_context_set_cached(this_value, global, outer);

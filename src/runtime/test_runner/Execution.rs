@@ -38,7 +38,7 @@
 use core::cell::{Cell, OnceCell};
 
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong};
 // `bun_jsc::VirtualMachine` is the *module* re-export; the struct lives one level deeper.
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_core::scoped_log;
@@ -158,7 +158,8 @@ pub(crate) struct ExecutionSequence {
     /// Expectation set by expect.hasAssertions() or expect.assertions(n).
     pub(crate) expect_assertions: Cell<ExpectAssertions>,
     pub(crate) maybe_skip: Cell<bool>,
-    pub(crate) context: StrongCell,
+    /// Whether the test's `ExecutionEntry::context` is this sequence's: `context()` was called, and the test hasn't completed.
+    pub(crate) has_context: Cell<bool>,
     deferred: Cell<Vec<(Deferred, SequenceEntryId)>>,
     /// Matchers the active entry called that still wait on a promise. The entry can't end until they've run.
     pub(crate) pending_matchers: Cell<u32>,
@@ -193,7 +194,7 @@ impl ExecutionSequence {
             expect_call_count: Cell::new(0),
             expect_assertions: Cell::new(ExpectAssertions::NotSet),
             maybe_skip: Cell::new(false),
-            context: StrongCell::default(),
+            has_context: Cell::new(false),
             deferred: Cell::default(),
             pending_matchers: Cell::new(0),
             callback_done: Cell::new(false),
@@ -223,22 +224,42 @@ impl ExecutionSequence {
         self.test(buntest).map_or(ScopeMode::Normal, |entry| entry.base.mode)
     }
 
+    /// The context of the test, which is created if a collector didn't do that already. `None` without a test.
     pub(crate) fn context(
         &self,
         global: &JSGlobalObject,
         buntest: &BunTestPtr,
         group_index: usize,
         sequence_index: usize,
-    ) -> JSValue {
-        if let Some(context) = self.context.get() {
-            return context;
+    ) -> JsResult<Option<JSValue>> {
+        let Some(test) = self.test_entry else {
+            return Ok(None);
+        };
+        let context = TestContext::of_test(global, buntest, buntest.sequence_entry(test).entry);
+        if !self.has_context.replace(true) {
+            TestContext::bind(context, global, buntest, self, group_index, sequence_index)?;
         }
-        let context = TestContext::create(global, buntest, group_index, sequence_index);
-        self.context.set(Strong::create(context, global));
-        if let Some(fixtures) = self.test(buntest).and_then(|test| test.fixtures.as_ref()) {
-            test_context::js::fixtures_set_cached(context, global, fixtures.get());
+        Ok(Some(context))
+    }
+
+    /// The context of the test, once `context()` made it this sequence's.
+    pub(crate) fn bound_context(&self, buntest: &BunTest) -> Option<JSValue> {
+        if !self.has_context.get() {
+            return None;
         }
-        context
+        self.test(buntest)?.context.get()
+    }
+
+    /// Only a scope with a collector keeps the context, because the collector's `tasks` have its `task`.
+    fn release_context(&self, buntest: &BunTest) {
+        if !self.has_context.replace(false) {
+            return;
+        }
+        if let Some(test) = self.test(buntest)
+            && test.base.parent.is_none_or(|scope| buntest.scope(scope).collector.get().is_none())
+        {
+            test.context.clear();
+        }
     }
 
     fn has_vitest_entry(&self, buntest: &BunTest) -> bool {
@@ -675,7 +696,7 @@ impl Execution {
 
             // Only report the final result after all retries/repeats are done
             Execution::on_sequence_completed(buntest, sequence);
-            sequence.context.clear();
+            sequence.release_context(buntest);
 
             // No more retries or repeats; mark sequence as complete
             if group.remaining_incomplete_entries.get() == 0 {
@@ -846,7 +867,7 @@ impl Execution {
             expect_call_count,
             expect_assertions,
             maybe_skip,
-            context: _,
+            has_context: _,
             deferred: _,
             pending_matchers,
             callback_done,
@@ -884,7 +905,7 @@ impl Execution {
         };
 
         sequence.maybe_skip.set(true);
-        if sequence.result.get() == Result::Skip && sequence.context.is_some() {
+        if sequence.result.get() == Result::Skip && sequence.has_context.get() {
             // Vitest reports a test that called `skip()` as skipped, whatever it throws.
             return HandleUncaughtExceptionResult::HideError;
         }
@@ -923,7 +944,7 @@ impl Execution {
         let Some((sequence, _)) = buntest.execution.get_current_and_valid_execution_sequence(user_data) else {
             return Ok(());
         };
-        let Some(context) = sequence.context.get() else {
+        let Some(context) = sequence.bound_context(buntest) else {
             return Ok(());
         };
         if sequence.result.get() == Result::Skip {
@@ -1094,7 +1115,7 @@ fn step_sequence_one(
             }));
         };
         if sequence.evaluate_timeout(buntest, active_entry, now) {
-            if let Some(context) = sequence.context.get() {
+            if let Some(context) = sequence.bound_context(buntest) {
                 TestContext::abort_signal(context, global_this);
             }
             let entry_data = EntryData {
@@ -1151,13 +1172,13 @@ fn step_sequence_one(
         };
         group_log::log(format_args!("runSequence queued callback: {}", callback_data));
 
-        if sequence.test_entry.is_some()
-            && (next_item.calling.is_vitest()
-                || (Some(next_id) == sequence.first_entry && sequence.has_vitest_entry(buntest)))
+        let context = if next_item.calling.is_vitest()
+            || (Some(next_id) == sequence.first_entry && sequence.has_vitest_entry(buntest))
         {
-            sequence.context(global_this, buntest, group_index, sequence_index);
-        }
-        let context = sequence.context.get();
+            sequence.context(global_this, buntest, group_index, sequence_index)?
+        } else {
+            sequence.bound_context(buntest)
+        };
         if let Some(context) = context {
             TestContext::sync_result(context, global_this, buntest, sequence)?;
         }

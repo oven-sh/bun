@@ -478,7 +478,7 @@ WTF::String formatStackTrace(
         }
 
         if (Bun__pretendsToBeNode) [[unlikely]] {
-            if (functionName.isEmpty() && isCommonJSWrapper(frame))
+            if (functionName.isEmpty() && !JSC::Options::useReceiverInStackTrace() && isCommonJSWrapper(frame))
                 functionName = "Object.<anonymous>"_s;
             else if (sourceURLForFrame.isEmpty() && functionName == "processTicksAndRejections"_s) {
                 functionName = "process.processTicksAndRejections"_s;

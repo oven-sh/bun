@@ -90,7 +90,21 @@ impl All {
     }
 
     /// Convert an arbitrary JavaScript value to a number of milliseconds used to schedule a timer.
+    #[inline(always)]
     fn js_value_to_countdown(
+        &self,
+        global_this: &JSGlobalObject,
+        countdown: JSValue,
+        overflow_behavior: CountdownOverflowBehavior,
+        minimum_ms: u32,
+    ) -> JsResult<u32> {
+        if countdown.is_int32() && countdown.as_int32() >= 1 {
+            return Ok(countdown.as_int32() as u32);
+        }
+        self.coerce_to_countdown(global_this, countdown, overflow_behavior, minimum_ms)
+    }
+
+    fn coerce_to_countdown(
         &self,
         global_this: &JSGlobalObject,
         countdown: JSValue,

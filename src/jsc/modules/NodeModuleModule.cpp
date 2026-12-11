@@ -7,6 +7,7 @@
 #include "Path.h"
 #include "WebCoreJSBuiltins.h"
 
+#include <JavaScriptCore/EvalOrigin.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/JSString.h>
@@ -1243,6 +1244,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetSourceMapsSupport,
     }
 
     Bun__VM__setSourceMapsSupport(bunVM(globalObject), support);
+    JSC::forgetLastEvalOrigin(globalObject->vm());
     defaultGlobalObject(globalObject)->m_sourceMapsSupportObject.clear();
     return JSC::JSValue::encode(JSC::jsUndefined());
 }

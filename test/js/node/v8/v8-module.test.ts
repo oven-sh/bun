@@ -232,6 +232,56 @@ test("v8.promiseHooks sees the promises of code that was optimized before", asyn
   expect(promises.map(promise => seen.has(promise))).toEqual([true, true, true]);
 });
 
+test.each(["exact", "extra parameter", "bound", "two"])(
+  "v8.promiseHooks passes the same arguments to: %s",
+  async kind => {
+    const counts = new Set<string>();
+    const make = (name: string) => {
+      const note = (count: number) => void counts.add(`${name}:${count}`);
+      function exact(_promise: unknown) {
+        note(arguments.length);
+      }
+      function extra(_promise: unknown, _second: unknown, _third: unknown) {
+        note(arguments.length);
+      }
+      return (kind === "bound" ? exact.bind(null) : kind === "extra parameter" ? extra : exact) as () => void;
+    };
+    const register = () =>
+      promiseHooks.createHook({
+        init: make("init"),
+        before: make("before"),
+        after: make("after"),
+        settled: make("settled"),
+      });
+    const stops = kind === "two" ? [register(), register()] : [register()];
+    try {
+      for (let i = 0; i < 10; i++) await i;
+    } finally {
+      for (const stop of stops) stop();
+    }
+    expect([...counts].sort()).toEqual(["after:1", "before:1", "init:2", "settled:1"]);
+  },
+);
+
+test("two v8.promiseHooks get the parent, and one anonymous frame of the module is below them", () => {
+  const parent = Promise.resolve();
+  const parents: unknown[] = [];
+  const stacks: string[] = [];
+  const register = () =>
+    promiseHooks.createHook({
+      init: (_promise, it) => void parents.push(it),
+      settled: () => void stacks.push(new Error().stack!),
+    });
+  const stops = [register(), register()];
+  parent.then();
+  Promise.resolve();
+  for (const stop of stops) stop();
+
+  expect(parents.map(it => it === parent)).toEqual([true, true, false, false]);
+  const frames = stacks.map(stack => stack.match(/\S+(?= \(internal:promise_hooks:)/g));
+  expect(frames).toEqual([["<anonymous>"], ["<anonymous>"]]);
+});
+
 /** Prints the code of the error that ends the Worker, if any, and its exit code. */
 const runInWorker = (source: string, resourceLimits?: object) =>
   bunRun([

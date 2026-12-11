@@ -1912,3 +1912,24 @@ test.concurrent.each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
 });
+
+test("the origin of an eval follows Error.prepareStackTrace and the source map switch", () => {
+  const map = { version: 3, sources: ["orig.ts"], names: [], mappings: "AAyBA;AACA;AACA" };
+  using dir = tempDir("as-node-eval-origin", {
+    "gen.cjs": `let n = 0;
+function site() { return eval("new Error()" + " ".repeat(n++)); }
+const file = () => console.log(site().stack.match(/eval at site \\(.*?(\\w+\\.\\w+):\\d+/)[1]);
+file();
+Error.prepareStackTrace = (error, sites) => sites[0].getEvalOrigin();
+file();
+Error.prepareStackTrace = undefined;
+file();
+process.setSourceMapsEnabled(false);
+file();
+require("module").setSourceMapsSupport(true);
+file();
+//# sourceMappingURL=data:application/json;base64,${btoa(JSON.stringify(map))}`,
+  });
+  const { stdout } = fakeNodeRun(String(dir), ["--enable-source-maps", "gen.cjs"]);
+  expect(stdout.split(/\r?\n/)).toEqual(["orig.ts", "gen.cjs", "orig.ts", "gen.cjs", "orig.ts"]);
+});

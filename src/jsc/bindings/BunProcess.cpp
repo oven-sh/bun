@@ -6,6 +6,7 @@
 
 #include "BunPermission.h"
 #include "isBuiltinModule.h"
+#include <JavaScriptCore/EvalOrigin.h>
 #include <JavaScriptCore/JSWeakMap.h>
 #include "UtilInspect.h"
 #include "BunProcess.h"
@@ -6668,6 +6669,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_setSourceMapsEnabled, (JSC::JSGlobalObject * le
     // nodeModules and generatedCode follow enabled, as in process.setSourceMapsEnabled() of Node.js (lib/internal/bootstrap/node.js).
     bool enabled = arg0.asBoolean();
     Bun__VM__setSourceMapsSupport(globalObject->bunVM(), { enabled, enabled, enabled });
+    JSC::forgetLastEvalOrigin(globalObject->vm());
     globalObject->m_sourceMapsSupportObject.clear();
     return JSValue::encode(jsUndefined());
 }

@@ -247,7 +247,7 @@ function popAsyncContext(asyncId: number) {
   const offset = stackLength - 1;
   currentExecutionAsyncId = async_ids_stack[2 * offset];
   currentTriggerAsyncId = async_ids_stack[2 * offset + 1];
-  execution_async_resources.length = offset;
+  execution_async_resources[offset] = undefined;
   stackLength = offset;
   return offset > 0;
 }

@@ -24,8 +24,9 @@ use crate::script_execution_context::AbortFollowers;
 use crate::strong::StrongCell;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    BuiltinName, CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue,
-    JsCell, JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
+    BuiltinName, CommonAbortReason, DOMExceptionCode, ErrorCode, JSArray, JSGlobalObject, JSObject,
+    JSValue, JsCell, JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext,
+    WrapperGuard,
 };
 
 /// Native code can have one that has no JS object, not yet or no longer.
@@ -796,21 +797,31 @@ impl AbortSignalRef {
 
     pub(crate) fn any<'a>(cx: &mut JsScope<'a>, signals: JsLocal<'a>) -> Result<'a, Object<'a>> {
         let context = WeakDomContext::current(&cx.heap);
-        let signals = signals.downcast::<JSObject>();
-        let method = signals.map(|it| it.get(cx, BuiltinName::iterator));
-        let method = method.transpose()?.and_then(JsLocal::as_callable);
-        let (Some(signals), Some(method)) = (signals, method) else {
-            return Err(cx.heap.error_with_code(
-                ErrorCode::INVALID_ARG_TYPE,
-                format_args!("signals cannot be converted to sequence."),
-            ));
+        let array = signals.downcast::<JSArray>();
+        let iterator = if array.is_some_and(|it| it.is_iterated_unobservably()) {
+            None
+        } else {
+            let signals = signals.downcast::<JSObject>();
+            let method = signals.map(|it| it.get(cx, BuiltinName::iterator));
+            let method = method.transpose()?.and_then(JsLocal::as_callable);
+            let (Some(signals), Some(method)) = (signals, method) else {
+                return Err(cx.heap.error_with_code(
+                    ErrorCode::INVALID_ARG_TYPE,
+                    format_args!("signals cannot be converted to sequence."),
+                ));
+            };
+            Some((signals, method))
         };
         MarkedList::<Object<'a>>::scope(|sources| {
-            signals.try_for_each_with(cx, method, |cx, item| {
+            let add = |cx: &mut JsScope<'a>, item: JsLocal<'a>| {
                 let source = item.as_wrapper();
                 sources.push(source.ok_or_else(|| not_a_signal(cx, sources.len()))?);
                 JsResult::Ok(())
-            })?;
+            };
+            match iterator {
+                Some((signals, method)) => signals.try_for_each_with(cx, method, add)?,
+                None => signals.try_for_each(cx, add)?,
+            }
             let sources =
                 || (0..sources.len()).filter_map(|it| Some(sources.get(it)?.payload_guard()));
             let signal = AbortSignal::in_context(context);

@@ -476,9 +476,12 @@ NEVER_INLINE String sourceURLLikeNode(const StackFrame& frame, const String& url
     if (url.startsWith("internal:"_s))
         return makeString("node:internal/"_s, StringView(url).substring(9));
     auto* provider = frame.codeBlock() ? frame.codeBlock()->source().provider() : nullptr;
-    if (provider && provider->sourceType() == SourceProviderSourceType::Module && isAbsolutePath(url) && !isOfNodeVM(frame.codeBlock()))
-        return urlOfModuleLikeNode(URL::fileURLWithFileSystemPath(url).string());
-    return url;
+    if (!provider || provider->sourceType() != SourceProviderSourceType::Module || !isAbsolutePath(url) || isOfNodeVM(frame.codeBlock()))
+        return url;
+    // Of a path that needs no escapes, the origin of the module is the URL already.
+    const URL& origin = provider->sourceOrigin().url();
+    bool isOrigin = origin.protocolIsFile() && origin.string().length() == "file://"_s.length() + url.length() && origin.path() == url;
+    return urlOfModuleLikeNode(isOrigin ? origin.string() : URL::fileURLWithFileSystemPath(url).string());
 }
 
 // Only the errors of lib/internal/errors.js have their code in the stack. These come from src/node_errors.h.

@@ -302,11 +302,16 @@ impl TimeoutObject {
             let has_fired = self.get_destroyed();
             self.start(this, vm);
             if has_fired {
-                Self::map_callback(this, vm, js_timer::with_current_stores);
-                vm.emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, this);
+                Self::did_start_again(this, vm);
             }
         }
         this
+    }
+
+    #[inline(never)]
+    fn did_start_again(this: JSValue, vm: &VirtualMachine) {
+        Self::map_callback(this, vm, js_timer::with_current_stores);
+        vm.emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, this);
     }
 
     pub(crate) fn do_ref(&self, this_value: JsWrapper<'_, Self>) -> JSValue {

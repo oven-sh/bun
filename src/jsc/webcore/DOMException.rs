@@ -70,7 +70,9 @@ const DESCRIPTIONS: [(&str, &str, u8); DOMExceptionCode::NotAllowedError as usiz
 
 impl DOMException {
     fn named<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Self {
-        let has_name = |it: &&(&str, &str, u8)| name.eq_ascii(heap, it.0.as_bytes());
+        let length = name.resolved(heap).map_or(0, |it| it.length() as usize);
+        let has_name =
+            |it: &&(&str, &str, u8)| it.0.len() == length && name.eq_ascii(heap, it.0.as_bytes());
         Self {
             legacy_code: DESCRIPTIONS.iter().find(has_name).map_or(0, |it| it.2),
         }

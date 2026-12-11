@@ -73,7 +73,7 @@ pub(crate) fn active_resource_count(kind: u8) -> u32 {
     match kind {
         0 => FsCompletion::pending_callbacks(),
         1 => FsCompletion::pending_promises(),
-        2 => timers.timeout_ref_count.get().max(0) as u32,
+        2 => (timers.active_timer_count.get() - timers.native_ref_count.get()).max(0) as u32,
         _ => timers.immediate_ref_count.get().max(0) as u32,
     }
 }

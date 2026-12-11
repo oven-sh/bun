@@ -79,7 +79,12 @@ function fileOf(path: string) {
   const stats = statSync(path, { throwIfNoEntry: false });
   return stats ? `${stats.dev}:${stats.ino}:${stats.mtimeMs}` : path;
 }
-async function runOnceUnmeasured(cwd: string, cmd: string[], timeout: number, env: Record<string, string | undefined>) {
+export async function runOnceUnmeasured(
+  cwd: string,
+  cmd: string[],
+  timeout: number,
+  env: Record<string, string | undefined>,
+) {
   const file = fileOf(cmd[0]);
   if (filesThatHaveRun.has(file)) return;
   filesThatHaveRun.add(file);

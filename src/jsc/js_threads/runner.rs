@@ -518,11 +518,17 @@ unsafe extern "C" fn Bun__JSThreads__didRequestTermination(vm: *const VirtualMac
     unsafe { (*vm).handle_ref() }.request_termination();
 }
 
-pub fn release_pages_if_empty<T, const CAPACITY: usize>(pool: &HiveArrayFallback<T, CAPACITY>) {
+/// # Safety
+/// `pool` is all that its `Box` has.
+pub unsafe fn release_pages_if_empty<T, const CAPACITY: usize>(
+    pool: &HiveArrayFallback<T, CAPACITY>,
+) {
     if !pool.is_in_use() {
         let start = core::ptr::from_ref(pool).cast_mut().cast();
-        // SAFETY: an empty pool is uninitialized slots and bits that are zero, all in cells.
-        unsafe { Bun__JSThreads__releasePages(start, size_of_val(pool)) };
+        // SAFETY: fn contract. An empty pool is uninitialized slots and bits that are zero, all in cells.
+        unsafe {
+            Bun__JSThreads__releasePages(start, bun_alloc::default_alloc::usable_size(start))
+        };
     }
 }
 

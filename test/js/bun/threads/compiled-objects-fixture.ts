@@ -403,6 +403,49 @@ const cases = {
     throws("TypeError", () => Atomics.load(shared, "missing"));
   },
 
+  atomicsOnEachKindOfValue() {
+    const o = { integer: 2 ** 31 - 1, fraction: NaN, flag: false, text: "ab", link: null };
+    together(() => {
+      same(Atomics.add(o, "integer", 1), 2 ** 31 - 1);
+      same(Atomics.sub(o, "integer", 2), 2 ** 31);
+      same(Atomics.and(o, "integer", 7), 2 ** 31 - 2);
+      same(Atomics.xor(o, "integer", 3), 6);
+      same(Atomics.compareExchange(o, "integer", "5", 0), 5);
+      same(Atomics.compareExchange(o, "fraction", NaN, -0), NaN);
+      same(Atomics.compareExchange(o, "fraction", 0, Infinity), -0);
+      same(Atomics.sub(o, "fraction", Infinity), Infinity);
+      same(Atomics.exchange(o, "flag", true), false);
+      same(Atomics.compareExchange(o, "text", ["a", "b"].join(""), "c"), "ab");
+      same(Atomics.compareExchange(o, "link", undefined, 1), null);
+      same(Atomics.store(o, "link", o), o);
+      throws("TypeError", () => Atomics.add(o, "text", 1));
+    });
+    same(Object.values(o).join(), "5,NaN,true,c,[object Object]");
+  },
+
+  atomicsEndAtFreezeOrDelete() {
+    const addUntilRefused = o => {
+      try {
+        for (let i = 0; i < 20; i++) Atomics.add(o, "turns", 1);
+      } catch (error) {
+        same(error.name, "TypeError");
+      }
+    };
+    const seen = [];
+    lockstep(
+      () => ({ turns: 0 }),
+      addUntilRefused,
+      (o, i) => i % 50 || seen.push([o, Object.freeze(o).turns]),
+    );
+    for (const [o, turns] of seen) same(o.turns, turns);
+    const deleted = lockstep(
+      () => ({ turns: 0, stays: 1 }),
+      addUntilRefused,
+      o => delete o.turns,
+    );
+    for (const o of deleted) same(`${o.turns} ${Object.keys(o)}`, "undefined stays");
+  },
+
   atomicsKeepPlainStores() {
     const shared = { value: 0 };
     whileWriting(

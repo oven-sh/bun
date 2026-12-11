@@ -667,6 +667,7 @@ pub(super) fn output_location(
     target: &CompileTarget,
     outfile: &[u8],
     was_renamed_from_index: bool,
+    omits_runtime: bool,
 ) -> OutputLocation {
     let mut output_dir: &[u8] = b"";
     if !outfile.is_empty() {
@@ -694,7 +695,10 @@ pub(super) fn output_location(
     let mut outfile = compile_outfile(outfile);
 
     let mut outfile_owned: Vec<u8>;
-    if target.os == OperatingSystem::Windows && !strings::has_suffix_comptime(outfile, b".exe") {
+    if !omits_runtime
+        && target.os == OperatingSystem::Windows
+        && !strings::has_suffix_comptime(outfile, b".exe")
+    {
         outfile_owned = Vec::new();
         write!(&mut outfile_owned, "{}.exe", bstr::BStr::new(outfile)).expect("unreachable");
         outfile = &outfile_owned;

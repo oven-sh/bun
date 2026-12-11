@@ -812,6 +812,7 @@ _bun_compile_completion() {
         '--compile-inspector[Let a debugger attach to the executable]' \
         '--compile-in-place[Keep modules at their paths on disk. The executable only runs on the machine that built it]' \
         '--no-compile-function-source[Don'"'"'t embed function source code. fn.toString() returns \[native code\]]' \
+        '--no-compile-runtime[Write only the compiled program file without the Bun runtime]' \
         '--no-aot[Bundle the JavaScript into the executable instead of compiling it to machine code]' \
         '--trim[Remove the Bun and Node.js APIs your code never calls from the executable]' \
         '--trim-locales[Keep only these locales, such as en,de-AT. Implies --trim]:trim-locales' \
@@ -1148,6 +1149,7 @@ _bun() {
 
     # ---- Command:
     _arguments -s \
+        '--aot-program-file[Run a compiled program file built with --no-compile-runtime]:aot-program-file:_files' \
         '1: :->cmd' \
         '*: :->args' &&
         ret=0

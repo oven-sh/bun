@@ -286,6 +286,8 @@ const users = new Thread(() => {
 
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
+A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores.
+
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 
 ## Node.js APIs

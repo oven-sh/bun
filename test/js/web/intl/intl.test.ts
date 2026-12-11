@@ -84,13 +84,14 @@ describe("Intl.NumberFormat", () => {
 
 // The system's ICU is inexact here.
 describe.skipIf(!hasSnapshotICU)("Intl.NumberFormat roundingIncrement", () => {
-  const format = (value: unknown, roundingIncrement: number, digits = 0, roundingMode = "halfExpand") =>
+  const format = (value: unknown, roundingIncrement: number, digits = 0, roundingMode = "halfExpand", options = {}) =>
     new Intl.NumberFormat("en", {
       roundingIncrement,
       minimumFractionDigits: digits,
       maximumFractionDigits: digits,
       roundingMode,
       useGrouping: false,
+      ...options,
     } as Intl.NumberFormatOptions).format(value as any);
 
   test.each([
@@ -132,6 +133,37 @@ describe.skipIf(!hasSnapshotICU)("Intl.NumberFormat roundingIncrement", () => {
       String(base + positive),
       String(-base + negative),
     ]);
+  });
+
+  // The numbers of the cases that intl-golden/differences/rounding-increments.json has only a checksum for.
+  test.each([
+    ["1e308", 2, 0, {}, "1" + Buffer.alloc(308, "0").toString()],
+    ["0." + Buffer.alloc(500, "9").toString(), 2, 0, {}, "0"],
+    [-(2n ** 63n), 2, 0, {}, "-9223372036854775808"],
+    [7.599546083366827e24, 250, 3, {}, "7599546083366827000000000.000"],
+    [944e22, 250, 3, {}, "9440000000000000000000000.000"],
+    [1.7976931348623157e308, 250, 2, {}, "17976931348623157" + Buffer.alloc(292, "0").toString() + ".00"],
+    [-74429649079423182767155890432360382213n, 2, 2, {}, "-74429649079423182767155890432360382213.00"],
+    [-9706846018852835675511629895757717n, 25, 4, { notation: "compact" }, "-9706846018852835675511.6300T"],
+    [
+      7011888265502439241624787091490085748150n,
+      2500,
+      4,
+      { notation: "compact", style: "percent" },
+      "701188826550243924162478709149.0000T%",
+    ],
+    [
+      "-6924083303025578.775312902803603378405E+40",
+      250,
+      3,
+      { notation: "compact" },
+      "-69240833030255787753129028036033784050000000.000T",
+    ],
+    [-1071652639357210700702208711565079123126n, 50, 2, {}, "-1071652639357210700702208711565079123126.00"],
+    [-211184474544915950903782976679886346050n, 2500, 2, {}, "-211184474544915950903782976679886346050.00"],
+    [-272544255049573368088082424143804212n, 500, 4, {}, "-272544255049573368088082424143804212.0000"],
+  ])("%p to a multiple of %d, with %d digits and %j", (value, increment, digits, options, expected) => {
+    expect(format(value, increment, digits, undefined, options)).toBe(expected);
   });
 
   test("results of other lengths", () => {

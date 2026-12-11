@@ -2418,6 +2418,17 @@ impl VirtualMachine {
         if kind != Teardown::MainThreadExit {
             self.uws_loop().port().stop_exit_handlers();
         }
+        #[cfg(any(windows, target_os = "macos"))]
+        crate::js_threads::seats::visit_others_that_poll(&mut || {
+            #[cfg(windows)]
+            {
+                self.uws_loop().port().set_thread_exiting();
+                self.uws_loop().port().stop_exit_handlers();
+            }
+            if let Some(hooks) = hooks {
+                result = result.and((hooks.stop_dns_for_vm_teardown)());
+            }
+        });
         let _ = kind;
         if self.rare_data.get().is_some() {
             result = result.and(RareData::close_all_socket_groups(self));

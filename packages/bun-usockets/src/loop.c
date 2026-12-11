@@ -302,7 +302,8 @@ void us_internal_loop_data_free(struct us_loop_t *loop) {
 }
 
 __attribute__((always_inline)) void us_wakeup_loop(struct us_loop_t *loop) {
-    __atomic_fetch_add(&loop->pending_wakeups, 1, __ATOMIC_RELEASE);
+    /* Either this sees what us_loop_try_open has opened, or that sees the reason for the wakeup. */
+    __atomic_fetch_add(&loop->pending_wakeups, 1, __ATOMIC_ACQ_REL);
     us_internal_async_wakeup(loop->data.wakeup_async);
 }
 

@@ -1,5 +1,5 @@
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Reverse;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -19,6 +19,7 @@ use crate::request::Requests;
 use crate::slab::{Slab, Token};
 use crate::sys::{self, Packet, Timeout};
 use crate::timer::Timer;
+use crate::watcher::Watcher;
 
 /// Completion keys.
 pub(crate) mod key {
@@ -32,6 +33,7 @@ pub(crate) mod key {
     pub(crate) const FILE: usize = 7;
     /// A completed read whose callback is deferred.
     pub(crate) const DEFERRED_READ: usize = 8;
+    pub(crate) const END_OF_WATCH: usize = 9;
 }
 
 const BATCH_SIZE: usize = 128;
@@ -106,6 +108,7 @@ pub struct Port {
     exit_handlers: RefCell<Slab<Cell<Option<Weak<dyn ExitHandler>>>>>,
     is_shutdown: Cell<bool>,
     is_thread_exiting: Cell<bool>,
+    watcher: OnceCell<Arc<Watcher>>,
 }
 
 pub(crate) fn now_ns() -> u64 {
@@ -138,6 +141,7 @@ impl Port {
             exit_handlers: RefCell::new(Slab::new()),
             is_shutdown: Cell::new(false),
             is_thread_exiting: Cell::new(false),
+            watcher: OnceCell::new(),
         }))
     }
 
@@ -190,6 +194,19 @@ impl Port {
         self.requests.callback_count() + self.sockets.callback_count()
     }
 
+    /// The files, sockets and requests that refer to the port. Its loop does not count.
+    pub fn user_count(self: &Rc<Self>) -> usize {
+        Rc::strong_count(self) - 1
+    }
+
+    /// Whether an iteration can have more to do than to report a wakeup.
+    pub fn is_in_use(self: &Rc<Self>) -> bool {
+        self.user_count() > 0
+            || self.has_work()
+            || self.requests.has_detached()
+            || self.has_io_in_flight()
+    }
+
     pub(crate) fn is_shutdown(&self) -> bool {
         self.is_shutdown.get()
     }
@@ -219,6 +236,7 @@ impl Port {
         self.deferred_read_count
             .update(|count| count + usize::from(packet.key == key::DEFERRED_READ));
         queue.borrow_mut().push_back(packet);
+        self.notify_if_watched();
     }
 
     /// Orders `packet` after those that are already queued on the port.
@@ -240,6 +258,7 @@ impl Port {
     pub(crate) fn delay(&self, key: usize, token: Token, delay_ns: u64) {
         let entry = (now_ns() + delay_ns, key, token.to_raw());
         self.delayed.borrow_mut().push(Reverse(entry));
+        self.notify_if_watched();
     }
 
     fn defer_due_packets(&self) {
@@ -284,18 +303,49 @@ impl Port {
         self.undispatched_count()
     }
 
+    /// In place of a `wait` that would block. Calls `notify`, on any thread, when an iteration has something to do
+    /// other than what [`next_due_ns`](Port::next_due_ns) tells of. That iteration needs `stop_watching` first.
+    pub fn try_watch(&self, notify: impl FnOnce() + Send + 'static) -> bool {
+        if self.prepare() {
+            notify();
+            return true;
+        }
+        let watcher = self.watcher.get_or_init(Arc::default);
+        self.shared.is_parked.store(true, Ordering::SeqCst);
+        watcher.try_start(&self.shared, Box::new(notify))
+    }
+
+    pub fn stop_watching(&self) {
+        let Some(watcher) = self.watcher.get() else {
+            return;
+        };
+        self.shared.is_parked.store(false, Ordering::SeqCst);
+        if let Some(packet) = (watcher.stop(&self.shared)).and_then(|it| self.preprocess_packet(it))
+        {
+            self.defer(packet);
+        }
+    }
+
+    /// For a change that the kernel does not report. The other event loops of the thread can make one.
+    #[inline]
+    pub(crate) fn notify_if_watched(&self) {
+        if let Some(watcher) = self.watcher.get() {
+            watcher.notify();
+        }
+    }
+
+    pub fn next_due_ns(&self) -> Option<u64> {
+        let delayed = self.delayed.borrow();
+        delayed.peek().map(|&Reverse((due_ns, ..))| due_ns)
+    }
+
     fn park(&self, timeout_ns: Option<u64>, start_ns: Option<u64>) {
         let mut now = now_ns();
-        let next_due_ns = self
-            .delayed
-            .borrow()
-            .peek()
-            .map(|&Reverse((due_ns, ..))| due_ns);
         let deadline_ns = timeout_ns
             .map_or(u64::MAX, |timeout_ns| {
                 start_ns.unwrap_or(now).saturating_add(timeout_ns)
             })
-            .min(next_due_ns.unwrap_or(u64::MAX));
+            .min(self.next_due_ns().unwrap_or(u64::MAX));
         loop {
             let timeout = if deadline_ns == u64::MAX {
                 Timeout::Infinite
@@ -468,6 +518,7 @@ impl Port {
     pub fn shutdown(&self) {
         const TIMEOUT_NS: u64 = 10_000_000_000;
 
+        self.stop_watching();
         self.is_shutdown.set(true);
         self.sockets.deregister_all();
         self.requests.abandon_all();
@@ -485,7 +536,7 @@ impl Port {
         }
     }
 
-    /// Valid only during `shutdown`.
+    /// Counts only the requests that have been dropped, as all are during `shutdown`.
     fn has_io_in_flight(&self) -> bool {
         self.sockets.has_polls_in_flight() || self.has_abandoned_requests()
     }
@@ -551,6 +602,7 @@ impl LoopRef {
             self.port
                 .loop_ref_count
                 .update(|count| if value { count + 1 } else { count - 1 });
+            self.port.notify_if_watched();
         }
     }
 }

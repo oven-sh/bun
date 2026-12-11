@@ -15,6 +15,7 @@
 //! The resolver's and the module loader's reads are not here: resolutions are asked again and
 //! modules are hashed.
 
+use bun_sort::SharedSort as _;
 use std::io::Write as _;
 
 use bun_collections::StringHashMap;
@@ -589,12 +590,12 @@ pub fn observe(root: &Root, look: Look, path: &[u8], extra: &[u8]) -> Box<[u8]> 
             if let Err(err) = list(path, b"", look, content, &mut lines) {
                 return error(err);
             }
-            lines.sort();
+            lines.shared_sort();
             hex(&crate::test_input_recorder::source_hash(&lines.concat()))
         }
         Look::Glob => match glob(root, path, extra) {
             Some(mut matches) => {
-                matches.sort();
+                matches.shared_sort();
                 let mut joined = Vec::new();
                 for it in matches {
                     joined.extend_from_slice(&it);
@@ -621,7 +622,7 @@ fn stamp(root: &Root, look: Look, path: &[u8], extra: &[u8]) -> Box<[u8]> {
             if let Err(err) = list(path, b"", look, file_stamp, &mut lines) {
                 return Box::from(err.name());
             }
-            lines.sort();
+            lines.shared_sort();
             hex(&crate::test_input_recorder::source_hash(&lines.concat())).into_boxed_slice()
         }
         _ => observe(root, look, path, extra),

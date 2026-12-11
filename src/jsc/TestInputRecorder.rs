@@ -442,7 +442,14 @@ pub fn did_read_source(
     depends_on_more_than_source: bool,
 ) {
     if enabled() {
-        did_read_source_slow(vm, path, loader, contents, is_virtual, depends_on_more_than_source);
+        did_read_source_slow(
+            vm,
+            path,
+            loader,
+            contents,
+            is_virtual,
+            depends_on_more_than_source,
+        );
     }
 }
 
@@ -457,7 +464,15 @@ fn did_read_source_slow(
 ) {
     if let Some(token) = recording_token(vm) {
         let sha256 = source_hash(contents);
-        did_hash_source(vm, token, path, loader, sha256, is_virtual, depends_on_more_than_source);
+        did_hash_source(
+            vm,
+            token,
+            path,
+            loader,
+            sha256,
+            is_virtual,
+            depends_on_more_than_source,
+        );
     }
 }
 
@@ -498,7 +513,11 @@ pub fn did_hash_source(
         if depends_on_more_than_source {
             // The code holds what a macro returned or what an `import.meta.glob` matched, and the macro ran on its own
             // thread and VM: no record sees what either read.
-            state.file.as_mut().expect("checked above").mark(b"macro-or-glob");
+            state
+                .file
+                .as_mut()
+                .expect("checked above")
+                .mark(b"macro-or-glob");
         }
     } else if let Some(file) = state.file.as_mut() {
         file.late_from_earlier_files += 1;
@@ -1254,7 +1273,11 @@ pub fn check_again(vm: &VirtualMachine, asked: &Asked<'_>) -> Option<[u8; 32]> {
     match asked.kind {
         b"entry" | b"preload" => {
             // What asking again logs is not the run's: an empty log stands in until the answer is in.
-            let _log_scope = vm.transpiler.get().log().set_for_scope(bun_ast::Log::default());
+            let _log_scope = vm
+                .transpiler
+                .get()
+                .log()
+                .set_for_scope(bun_ast::Log::default());
             let found = if asked.kind == b"entry" {
                 let dot_slash = OnceCell::new();
                 match vm
@@ -1804,7 +1827,7 @@ impl TestInputRecorder {
         if let Err(err) = result {
             bun_core::Output::err(
                 err,
-                "failed to write the test input record <b>{}<r>",
+                bun_core::pretty_str!(stderr, "failed to write the test input record <b>{}<r>"),
                 (bstr::BStr::new(dest.as_bytes()),),
             );
         }

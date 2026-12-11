@@ -172,7 +172,9 @@ unsafe extern "C" fn Bun__Chrome__ensure(
 
 bun_spawn::link_impl_ProcessExit! {
     ChromeProcess for ChromeProcess => |this| {
-        on_process_exit(status, _rusage) => ChromeProcess::on_exit(this, &status),
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(WebView, {
+            ChromeProcess::on_exit(this, &status)
+        }),
     }
 }
 
@@ -961,7 +963,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// The file can be stale — Chrome crashed without cleaning up, or was
 /// restarted with a different browser-id. The subsequent WS connect
 /// fails with a close code; C++ falls back to spawn in that case
-/// (m_wasAutoDetected gate in wsOnClose). We don't pre-validate here
+/// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
 ///
 /// # Safety

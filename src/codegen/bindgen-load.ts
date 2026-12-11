@@ -9,6 +9,7 @@ import {
   ModuleDefinition,
   NamedType,
   NamespaceDefinition,
+  NativeClassDefinition,
   type Origin,
   pascalCase,
   snakeCase,
@@ -21,7 +22,7 @@ export async function loadSchemaFile(source: string): Promise<SchemaFile> {
   const file = source.slice(crate.length + 1);
   const stem = path.basename(file, ".bind.ts");
   const origin: Origin = { stem, namespace: pascalCase(stem), rustModule: snakeCase(stem), crate };
-  const result: SchemaFile = { origin, moduleDefinition: null, types: [], functions: [], namespaces: [] };
+  const result: SchemaFile = { origin, moduleDefinition: null, types: [], functions: [], namespaces: [], natives: [] };
   const exports: Record<string, unknown> = await import(pathToFileURL(file).href).catch(error => {
     throw new Error(`${file}: ${error.message}`, { cause: error });
   });
@@ -40,6 +41,10 @@ export async function loadSchemaFile(source: string): Promise<SchemaFile> {
         result.functions.push(fn);
       }
       result.namespaces.push(value);
+    } else if (value instanceof NativeClassDefinition) {
+      assert(/^[A-Z][A-Za-z0-9]*$/.test(name), `${stem}.bind.ts: type names are PascalCase: ${name}`);
+      value.name = name;
+      result.natives.push(value);
     } else if (value instanceof NamedType) {
       // Re-exporting an import is fine; the first file to export a type owns it, and still does when it is read again.
       if ((value.origin && value.origin.stem !== stem) || result.types.includes(value)) continue;

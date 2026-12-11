@@ -1,16 +1,22 @@
+use bun_sort::SortByNumber;
 use std::iter::successors;
 use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, Decl, PrivateNameId, ScopeId, ScopeKind, SymbolId};
-use bun_sema::hir::File;
+use bun_sema::bind::{
+    Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
+};
+use bun_sema::fold::{TreeNode, push_children};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
 use bun_sema::program::FileId;
+use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{FileLowering, LoweringOptions, SourceKind};
 use crate::ir::StringId;
 use crate::load::test_runner_names::written_name_of_local;
+use crate::modules::ImportBinding;
 
 #[derive(Default)]
 pub(super) struct ShownNames {
@@ -18,6 +24,7 @@ pub(super) struct ShownNames {
     scopes_around_evals: Vec<ScopeId>,
     short_binding_names: Vec<Option<StringId>>,
     short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
+    symbols_of_copied_factories: Option<FxHashMap<u32, SymbolId>>,
     pub(super) written_function_names: Vec<u8>,
     pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
 }
@@ -41,7 +48,7 @@ impl ShownNames {
         let mut scopes_around_evals: Vec<ScopeId> = evals
             .flat_map(|(_, eval)| successors(eval.scope.some(), parent_of))
             .collect();
-        scopes_around_evals.sort_unstable();
+        scopes_around_evals.sort_numbers();
         scopes_around_evals.dedup();
         ShownNames {
             shortens_bindings: true,
@@ -128,13 +135,25 @@ impl FileLowering<'_, '_, '_, '_> {
 
     pub(crate) fn short_binding_name(&mut self, binding: Binding) -> Option<StringId> {
         let symbol = self.find_shortened_symbol(binding)?;
+        Some(self.intern_short_name(symbol))
+    }
+
+    fn intern_short_name(&mut self, symbol: SymbolId) -> StringId {
         let number = symbol.idx() % FIRST_CHARACTERS.len();
         if let Some(name) = self.shown_names.short_binding_names[number] {
-            return Some(name);
+            return name;
         }
         let name = self.intern_bytes(&[FIRST_CHARACTERS[number]]);
         self.shown_names.short_binding_names[number] = Some(name);
-        Some(name)
+        name
+    }
+
+    /// The name of a variable of another file, for the error where nothing has set it yet.
+    pub(crate) fn intern_name_of_variable(&mut self, variable: Sym, written: Atom) -> StringId {
+        match self.shown_names.shortens_bindings {
+            true => self.intern_short_name(variable.id),
+            false => self.intern_atom(written),
+        }
     }
 
     pub(crate) fn append_short_binding_name(&self, binding: Binding, text: &mut Vec<u8>) -> bool {
@@ -143,6 +162,18 @@ impl FileLowering<'_, '_, '_, '_> {
             text.push(FIRST_CHARACTERS[symbol.idx() % FIRST_CHARACTERS.len()]);
         }
         symbol.is_some()
+    }
+
+    /// `names.f`, where `names` is the object of a module. It's a variable, and a bundle gives it a short name.
+    pub(crate) fn append_short_name_of_export(&self, access: ExprId, text: &mut Vec<u8>) -> bool {
+        let binding = self.inputs.modules.member_binding(self.file, access);
+        match binding {
+            Some(ImportBinding::Variable(variable)) if self.shown_names.shortens_bindings => {
+                text.push(FIRST_CHARACTERS[variable.id.idx() % FIRST_CHARACTERS.len()]);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn default_export_name(&mut self) -> Option<StringId> {
@@ -163,10 +194,105 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    /// `value` is a function or a class that reads the name that it is written with.
+    fn reads_own_name(&self, value: ExprId, own_name: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let class = match hir[value].kind {
+            ExprKind::Fn(function) => {
+                let flags = bound.function_flags(function);
+                return flags.contains(FunctionFlags::MENTIONS_OWN_NAME);
+            }
+            ExprKind::Class(class) => class,
+            _ => return false,
+        };
+        let mut pending = vec![TreeNode::Class(class)];
+        while let Some(node) = pending.pop() {
+            if let TreeNode::Expr(expression) = node
+                && matches!(hir[expression].kind, ExprKind::Ident(_))
+                && bound.binding(expression) == Binding::Symbol(own_name)
+            {
+                return true;
+            }
+            push_children(hir, node, &mut pending);
+        }
+        false
+    }
+
+    /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
+    /// AOT leaves out a name that nothing reads.
+    pub(in crate::lower) fn find_key_shown_as_name(
+        &self,
+        value: ExprId,
+        own_name: Binding,
+    ) -> Option<Atom> {
+        let options = &self.inputs.options;
+        let minifies_syntax =
+            options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
+        let shows_keys = minifies_syntax && !options.obfuscates;
+        if !shows_keys || self.shown_names.short_function_names.is_none() {
+            return None;
+        }
+        let own_name = self.find_shortened_symbol(own_name)?;
+        let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
+            return None;
+        };
+        let property = &self.hir[property];
+        let key = match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => key,
+            _ => return None,
+        };
+        (!self.reads_own_name(value, own_name)).then_some(key)
+    }
+
+    fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {
+        let hir = self.hir;
+        let mut declarations = self.bound.symbol(symbol).decls.iter();
+        declarations.find_map(|&it| match it {
+            Decl::Var(pat) | Decl::Param(pat) | Decl::Require(pat) => Some(hir[pat].pos),
+            Decl::Fn(function) => Some(hir[function].start),
+            Decl::Class(class) => Some(hir[class].start),
+            _ => None,
+        })
+    }
+
+    /// What is declared in a copy of a factory has the name that it has in the factory.
+    fn find_symbol_outside_copies(&mut self, symbol: SymbolId) -> SymbolId {
+        let hir = self.hir;
+        if hir.copied_factories.is_empty() {
+            return symbol;
+        }
+        let Some(position) = self.find_position_of_declaration(symbol) else {
+            return symbol;
+        };
+        let written = hir.written_position(position);
+        if written == position {
+            return symbol;
+        }
+        let mut written_symbols = self.shown_names.symbols_of_copied_factories.take();
+        let symbols = written_symbols.get_or_insert_with(|| {
+            let symbols = (0..self.bound.symbols.len() as u32).map(SymbolId);
+            let with_position = |it| Some((self.find_position_of_declaration(it)?, it));
+            symbols
+                .filter_map(with_position)
+                .filter(|&(position, _)| hir.is_in_factory_with_copies(position))
+                .collect()
+        });
+        let found = symbols.get(&written).copied().unwrap_or(symbol);
+        self.shown_names.symbols_of_copied_factories = written_symbols;
+        found
+    }
+
     pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {
         let names = self.shown_names.short_function_names.as_ref()?;
         let symbol = self.find_shortened_symbol(binding)?;
         if let Some(&name) = names.get(&symbol) {
+            return name;
+        }
+        let written_symbol = self.find_symbol_outside_copies(symbol);
+        if written_symbol != symbol {
+            let name = self.short_function_name(Binding::Symbol(written_symbol));
+            let names = self.shown_names.short_function_names.as_mut()?;
+            names.insert(symbol, name);
             return name;
         }
         let shows_names = !self.inputs.options.obfuscates;

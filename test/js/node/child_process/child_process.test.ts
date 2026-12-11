@@ -155,6 +155,14 @@ describe("ChildProcess.spawn()", () => {
   });
 });
 
+it("fork() takes the path of a module in a Buffer", async () => {
+  using dir = tempDir("fork-buffer", { "child.js": `process.send("from the child", () => process.disconnect());` });
+  const modulePath: any = Buffer.from(path.join(String(dir), "child.js"));
+  const child = fork(modulePath, [], { execPath: process.execPath, env: bunEnv });
+  const [[message], [code]] = await Promise.all([once(child, "message"), once(child, "exit")]);
+  expect({ message, code }).toEqual({ message: "from the child", code: 0 });
+});
+
 describe("fork() IPC", () => {
   it("routes a NODE_-prefixed cmd from parent to the child's internalMessage", async () => {
     const dir = tmpdirSync();

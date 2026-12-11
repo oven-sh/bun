@@ -20,6 +20,7 @@
 //! What Bun reads natively without the object (the proxies of `fetch`, the credentials of
 //! `Bun.s3`) is not seen here.
 
+use bun_sort::SharedSort as _;
 use core::cell::OnceCell;
 
 use bun_collections::StringHashMap;
@@ -100,7 +101,7 @@ impl Environment {
             })
             .filter(|(name, _)| !set_by_runner(name))
             .collect();
-        variables.sort();
+        variables.shared_sort();
         variables.dedup_by(|a, b| a.0 == b.0);
         Environment {
             variables,

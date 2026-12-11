@@ -1,4 +1,5 @@
 use bun_exe_format::builtins::Builtins;
+use bun_sort::{SharedSort, SortByNumber};
 use std::sync::OnceLock;
 
 const HEADER: &[u8] = b"bun-builtins-manifest\t6";
@@ -107,17 +108,17 @@ impl Manifest {
                 _ => return Err(error()),
             }
         }
-        manifest.builtin_functions.sort_unstable();
-        manifest.files_declaring_for_every_file.sort_unstable();
+        manifest.builtin_functions.shared_sort();
+        manifest.files_declaring_for_every_file.shared_sort();
         let files = manifest.function_files.iter().map(|file| &**file);
         let mut sorted_files: Vec<(&[u8], u32)> = files.zip(0..).collect();
-        sorted_files.sort_unstable();
+        sorted_files.shared_sort();
         for (id, file, line) in functions {
             let found = sorted_files.binary_search_by_key(&file, |entry| entry.0);
             let (_, file_index) = sorted_files[found.map_err(|_| ParseError { line })?];
             manifest.function_file_indexes.push((id, file_index));
         }
-        manifest.function_file_indexes.sort_unstable();
+        manifest.function_file_indexes.sort_numbers();
         Ok(manifest)
     }
 

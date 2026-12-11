@@ -2750,6 +2750,8 @@ const ANSWERS_OF_RESOLVERS_THAT_ARE_NOT_FOLLOWED: &[&str] = &[
     "export {}; await import(new URL(x, import.meta.url));",
     "export {}; await import(new URL('/a.js', import.meta.url));",
     "export {}; await import(new URL('./a.js?b', import.meta.url));",
+    "export {}; await import(new URL('./%5Ba%5D.js', import.meta.url));",
+    "export {}; await import(new URL('./a%2Fb.js', import.meta.url));",
     "export {}; await import(new URL('https://a/' + x, import.meta.url));",
     "export {}; await import(new URL('./a.js', import.meta.url).search);",
     "export {}; await import(import.meta.resolve('a') + x);",
@@ -3325,6 +3327,11 @@ const MODULE_RELATIVE_READS: &[(&str, &str, &[&str])] = &[
         "a.mjs",
         "import { readFileSync } from 'node:fs'; import { join } from 'node:path'; readFileSync(join(process.cwd(), 'a.txt'));",
         &[],
+    ),
+    (
+        "a.mjs",
+        "import { readFileSync } from 'node:fs'; readFileSync(new URL('./[a].txt', import.meta.url).pathname); readFileSync(new URL('./b c.txt', import.meta.url)); readFileSync(new URL('./d%20e.txt', import.meta.url)); readFileSync(new URL('./f g.txt', import.meta.url).pathname); readFileSync(new URL('./h%20i.txt', import.meta.url).pathname);",
+        &["./[a].txt", "./b c.txt", "./d e.txt"],
     ),
     (
         "a.mjs",
@@ -4331,6 +4338,36 @@ fn keeps_reads_that_stores_rule_out() {
 const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     (
         "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ?? path.join(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ? file : path.resolve(import.meta.dirname, 'b.mjs'));",
+        &["./a.mjs", "./b.mjs"],
+    ),
+    (
+        "a.cjs",
+        "const path = require('node:path'); let file; if (process.env.FILE) file = './a.json'; require(file || path.resolve(__dirname, 'b.json'));",
+        &["./a.json", "./b.json"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = process.env.FILE; const load = (file = path.join(import.meta.dirname, 'b.mjs')) => import(file); load(file);",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(path.join(file ?? import.meta.dirname, 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = path.join(import.meta.dirname, 'a.mjs'); await import(path.join(import.meta.dirname, file ?? 'b.mjs'));",
+        &["./b.mjs"],
+    ),
+    (
+        "a.mjs",
         "import path from 'node:path'; import.meta.require(path.join(process.argv[2] ?? import.meta.dirname, 'a.json'));",
         &["./a.json"],
     ),
@@ -4372,6 +4409,61 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     (
         "a.mjs",
         "import path from 'node:path'; import.meta.resolve(path.join(process.argv[2] ?? import.meta.dirname, 'a.json'));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "var path, root, json; function init() { path = require('path'); root = path.join(__dirname, '..'); json = require(path.join(root, 'a.json')); } init();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "var import_path, root, json; var init_a = __esm({ 'src/a.ts'() { import_path = __toESM(require('path')); root = import_path.default.join(__dirname, '..'); json = require(import_path.default.join(root, 'a.json')); } }); init_a();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "var import_path = __toESM(require('path')); var root = import_path.default.join(__dirname, '..'); var json = require(import_path.default.join(root, 'a.json'));",
+        &["./../a.json"],
+    ),
+    (
+        "a.js",
+        "exports.run = function (text) { return eval(text); }; var path, root, json; function init() { path = require('path'); root = path.join(__dirname, '..'); json = require(path.join(root, 'a.json')); } init();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "'use strict'; exports.run = text => eval(text); var import_path = __toESM(require('path')); var root = import_path.default.join(__dirname, '..'); var json = require(import_path.default.join(root, 'a.json'));",
+        &["./../a.json"],
+    ),
+    (
+        "a.js",
+        "exports.run = function (text) { return eval(text); }; const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); require(__dirname + '/b.json');",
+        &["./../a.json", "./b.json"],
+    ),
+    (
+        "a.cjs",
+        "exports.run = text => eval(text); const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); const folder = path.dirname(__filename); require(folder + '/b.json');",
+        &["./../a.json", "./b.json"],
+    ),
+    (
+        "a.js",
+        "exports.run = text => eval(text); const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); const folder = path.dirname(__filename); require(folder + '/b.json');",
+        &["./../a.json", "./b.json"],
+    ),
+    (
+        "a.cjs",
+        "let path, root; exports.init = () => { path = require('path'); root = __dirname; return require(root + '/a.json'); };",
+        &["./a.json"],
+    ),
+    (
+        "a.cjs",
+        "var path, root, json; function init(folder) { path = require('path'); root = path.join(__dirname, '..'); if (folder) root = folder; json = require(path.join(root, 'a.json')); } init();",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "var path, root; function init() { path = require('path'); path = other; root = __dirname; require(path.join(root, 'a.json')); } init();",
         &[],
     ),
 ];

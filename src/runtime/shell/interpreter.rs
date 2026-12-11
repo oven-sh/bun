@@ -627,7 +627,7 @@ impl Interpreter<'_> {
             drop(interp);
             bun_core::output::err(
                 name,
-                "Failed to run script <b>{}<r>",
+                bun_core::pretty_str!(stderr, "Failed to run script <b>{}<r>"),
                 (bstr::BStr::new(label),),
             );
             bun_core::Global::exit(1);
@@ -1384,7 +1384,7 @@ impl VarArgv {
                         self.vm_args_utf8.reserve(argv.len());
                         for arg in argv {
                             self.vm_args_utf8
-                                .push(crate::node::process::worker_option_string(*arg).into_utf8());
+                                .push(crate::node::process::worker_option_string(arg).into_utf8());
                         }
                     }
                     out.extend_from_slice(self.vm_args_utf8[int as usize].slice());

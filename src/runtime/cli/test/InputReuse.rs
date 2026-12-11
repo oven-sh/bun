@@ -18,6 +18,7 @@
 //! has up to a few, and the newest one whose inputs hold on the current tree decides.
 
 use bun_collections::HashMap;
+use bun_sort::SharedSort as _;
 use core::num::NonZeroU32;
 use std::io::Write as _;
 
@@ -363,7 +364,7 @@ fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) 
                 .then(|| (name.to_vec(), value.as_encoded_bytes().to_vec()))
         })
         .collect();
-    process.sort();
+    process.shared_sort();
     for (name, value) in process {
         let _ = writeln!(
             out,
@@ -377,7 +378,7 @@ fn write_environment(out: &mut Vec<u8>, ctx: &ContextData, vm: &VirtualMachine) 
             .map(|it| it.trim_ascii())
             .filter(|it| !it.is_empty())
             .collect();
-        names.sort();
+        names.shared_sort();
         names.dedup();
         for name in names {
             let _ = writeln!(out, "env.{}={}", bstr::BStr::new(name), value(name));

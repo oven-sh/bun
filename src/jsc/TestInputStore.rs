@@ -33,6 +33,7 @@
 
 use bun_collections::HashMap;
 use bun_paths::Path;
+use bun_sort::SharedSort as _;
 use bun_sys::{FileLockMode, O};
 
 /// 2: paths are relative to the record root (the repository) instead of the project directory.
@@ -759,7 +760,7 @@ impl Store {
             out.entry(self.string(state.file)).or_default().push(i);
         }
         for list in out.values_mut() {
-            list.sort_by_key(|&i| core::cmp::Reverse(self.states[i].time));
+            list.shared_sort_by_key(|&i| core::cmp::Reverse(self.states[i].time));
         }
         out
     }
@@ -785,7 +786,7 @@ impl Store {
             }
             kept.extend(seen);
         }
-        kept.sort_by_key(|it| (it.file, it.time));
+        kept.shared_sort_by_key(|it| (it.file, it.time));
         let mut string_map: Vec<u32> = vec![u32::MAX; self.strings.len()];
         let mut entry_map: Vec<u32> = vec![u32::MAX; self.entries.len()];
         let mut strings = Vec::new();
@@ -864,7 +865,7 @@ fn segment_paths(dir: &[u8]) -> Vec<Path> {
             out.push(Path::from_parts(&[&segments, name]));
         }
     }
-    out.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    out.shared_sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     out
 }
 

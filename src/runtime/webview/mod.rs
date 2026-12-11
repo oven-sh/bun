@@ -6,6 +6,7 @@
 
 #[path = "ChromeProcess.rs"]
 pub(crate) mod chrome_process;
+pub(crate) mod chrome_socket;
 #[path = "HostProcess.rs"]
 pub(crate) mod host_process;
 

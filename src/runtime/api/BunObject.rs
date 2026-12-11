@@ -450,31 +450,8 @@ pub(crate) fn inspect<'a>(
 
 // HOST_EXPORT(Bun__inspect_singleline, c)
 pub(crate) fn bun_inspect_singleline(global_this: &JSGlobalObject, value: JSValue) -> BunString {
-    let mut array: Vec<u8> = Vec::new();
-    if ConsoleObject::format2(
-        ConsoleObject::MessageLevel::Debug,
-        global_this,
-        core::slice::from_ref(&value),
-        &mut array,
-        ConsoleObject::FormatOptions {
-            enable_colors: false,
-            add_newline: false,
-            flush: false,
-            max_depth: u16::MAX,
-            quote_strings: true,
-            ordered_properties: false,
-            single_line: true,
-            ..Default::default()
-        },
-    )
-    .is_err()
-    {
-        return BunString::EMPTY;
-    }
-    if global_this.has_exception() {
-        return BunString::EMPTY;
-    }
-    BunString::clone_utf8(&array)
+    ConsoleObject::inspect_single_line(global_this, value)
+        .map_or(BunString::EMPTY, |text| BunString::clone_utf8(&text))
 }
 
 fn get_inspect(global_object: &JSGlobalObject, _: &JSObject) -> JSValue {
@@ -1058,14 +1035,6 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 }
                 match entry.tag {
                     t if t == AnyServerTag::HTTPServer as u8 => reload!(crate::api::HTTPServer),
-                    t if t == AnyServerTag::DebugHTTPServer as u8 => {
-                        reload!(crate::api::DebugHTTPServer)
-                    }
-                    t if t == AnyServerTag::DebugHTTPSServer as u8 => {
-                        return bun_removable_features::removable_body!(TlsSockets, Abort, {
-                            reload!(crate::api::DebugHTTPSServer)
-                        });
-                    }
                     t if t == AnyServerTag::HTTPSServer as u8 => {
                         return bun_removable_features::removable_body!(TlsSockets, Abort, {
                             reload!(crate::api::HTTPSServer)
@@ -1168,30 +1137,16 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         }};
     }
 
-    // Monomorphized over (development, tls), expanded here.
-    let tls = config.tls.is_on();
-    let development = config.is_development();
-    match (development, tls) {
-        (true, true) => bun_removable_features::removable_body!(TlsSockets, Abort, {
-            serve_with!(
-                crate::api::DebugHTTPSServer,
-                js_DebugHTTPSServer,
-                AnyServerTag::DebugHTTPSServer
-            )
-        }),
-        (true, false) => serve_with!(
-            crate::api::DebugHTTPServer,
-            js_DebugHTTPServer,
-            AnyServerTag::DebugHTTPServer
-        ),
-        (false, true) => bun_removable_features::removable_body!(TlsSockets, Abort, {
+    // Monomorphized over tls, expanded here.
+    match config.tls.is_on() {
+        true => bun_removable_features::removable_body!(TlsSockets, Abort, {
             serve_with!(
                 crate::api::HTTPSServer,
                 js_HTTPSServer,
                 AnyServerTag::HTTPSServer
             )
         }),
-        (false, false) => serve_with!(
+        false => serve_with!(
             crate::api::HTTPServer,
             js_HTTPServer,
             AnyServerTag::HTTPServer
@@ -1308,6 +1263,19 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
 }
 
 fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    if bun_removable_features::is_removed(bun_removable_features::Feature::S3Client) {
+        let constructor =
+            crate::generated_bindgen::s3_client::js_S3Client::get_constructor(global_this);
+        return Ok(crate::removed_feature::stand_in_for_removed_instance(
+            global_this,
+            constructor,
+        ));
+    }
+    create_s3_default_client(global_this)
+}
+
+#[inline(never)] // --trim cuts S3 at this call.
+fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `RareData::s3_default_client` body lives in
     // `bun_jsc::rare_data::_accessor_body` and names `bun_runtime::s3` types.
     // That can't compile in `bun_jsc`, so port the body here where the S3

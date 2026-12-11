@@ -300,6 +300,55 @@ const cases = {
   },
 
   // The lists are short enough for the stubs.
+  loopsOverTextAndList() {
+    function countPairs(counts, one, other) {
+      for (let i = 1; i <= one.length; i++) counts[one.charCodeAt(i - 1) & 1] += other.charCodeAt(i - 1) & 3;
+    }
+    const lists = Array.from({ length: THREADS }, () => [0, 0]);
+    const rounds = 300;
+    // Ropes, substrings and flat strings, which the first thread that comes resolves.
+    const text = (unit, i) => [() => unit.repeat(40) + unit.repeat(60), () => unit.repeat(200).slice(2, 202), () => unit.repeat(100)][i % 3]();
+    const texts = Array.from({ length: rounds }, (_, i) => [text("ab", i), text(i & 4 ? "ac" : "\u4e01c", i >> 1)]);
+    onEachThread(id => texts.forEach(([one, other]) => countPairs(lists[id], one, other)));
+    for (const counts of lists) check(counts.join() === `${rounds * 300},${rounds * 100}`, `counted ${counts}`);
+  },
+
+  sortWhileChanging() {
+    // In order already, so that copying is much of the work.
+    const fresh = () => Array.from({ length: 1000 }, (_, i) => i + 0.5);
+    const isSound = value => value === undefined || value === "7" || (value < 1000 && value - Math.floor(value) === 0.5);
+    const box = { list: fresh() };
+    const byDifference = () => box.list.sort((a, b) => a - b);
+    whileWriting(
+      () => {
+        let last = box.list;
+        for (let round = 0; round < 6000 * SCALE; round++) {
+          const next = fresh();
+          check(last.every(isSound), "sorted in place");
+          last = box.list;
+          box.list = next;
+          if (round % 8 === 0) last.length = 900;
+          // Its elements are boxed in place.
+          last[7] = "7";
+        }
+      },
+      byDifference,
+      byDifference,
+      () => box.list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      () => check(box.list.toSorted((a, b) => a - b).every(isSound), "a sorted copy"),
+    );
+    for (const [list, sorted] of [
+      [[3, 1, 2], "1,2,3"],
+      [[3.5, 1, -2.5], "-2.5,1,3.5"],
+      [[3, , 1, undefined, 2], "1,2,3,,"],
+      [[3, "2", 1], "1,2,3"],
+    ]) {
+      box.list = list;
+      together(() => box.list.sort((a, b) => a - b));
+      check(list.join() === sorted, `sorted to ${list}`);
+    }
+  },
+
   moveElements() {
     const count = 4_000 * SCALE;
     for (let round = 0; round < 10; round++) {

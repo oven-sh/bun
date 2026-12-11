@@ -38,6 +38,8 @@ describe.each([
     "methodsOfRestrictedReceivers",
     "setsFindSubstringsOfWideText",
     "lastIndexOfRegExpThatIsRestrictedLater",
+    "wordsOfViews",
+    "ownPropertyTestAsValue",
     "atomicsOnIntegers",
     "atomicsOnMoreFieldsThanAreRemembered",
     "atomicsSeeChangedObjects",
@@ -56,6 +58,7 @@ describe.each([
     "trapIsReplacedByOtherProperty",
     "keyOrdersAreAddedWhileRead",
     "substringsAreFoundWhileTableChanges",
+    "substringsOfBothWidthsAreFound",
     "weakTablesAreReadWhileRehashed",
     "loopGoesOnAfterStepsOfAnotherThread",
     "tablesChangeUnderSteps",
@@ -66,4 +69,11 @@ describe.each([
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
+
+  test("built-in methods are shadowed while they are called", async () => {
+    const fixture = join(import.meta.dir, "compiled-builtin-methods-fixture.js");
+    const outfile = join(String(dir), isWindows ? "methods.exe" : "methods");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
+    expect(await run(outfile)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  }, 120_000);
 });

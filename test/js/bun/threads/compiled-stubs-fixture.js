@@ -345,6 +345,34 @@ const cases = {
     same(thread.join(), "ConcurrentAccessError");
   },
 
+  wordsOfViews() {
+    const fixed = new ArrayBuffer(32);
+    const resizable = new ArrayBuffer(32, { maxByteLength: 64 });
+    const views = [new Uint8Array(fixed, 8, 5), new Uint16Array(fixed, 4, 3), new Uint8Array(resizable, 2)];
+    const readOften = expected =>
+      new Thread(() => {
+        const words = view => [view.byteLength, view.byteOffset, view[hidden("length")]];
+        for (let i = 0; i < 100; i++) same(views.map(view => words(hidden(view))).join(" "), expected);
+      }).join();
+    readOften("5,8,5 6,4,3 30,2,30");
+    fixed.transfer();
+    resizable.resize(40);
+    readOften("0,0,0 0,0,0 38,2,38");
+  },
+
+  ownPropertyTestAsValue() {
+    const has = hidden(Object.prototype.hasOwnProperty);
+    const symbol = Symbol();
+    const object = hidden({ own: 1, gone: 2, 3: 3, [symbol]: 4 });
+    const keys = ["own", "gone", "toString", "never", 3, 4, symbol, undefined];
+    const askOften = expected => {
+      for (let i = 0; i < 100; i++) same(keys.map(key => has.call(object, key)).join(), expected);
+    };
+    askOften("true,true,false,false,true,false,true,false");
+    new Thread(() => delete object.gone).join();
+    askOften("true,false,false,false,true,false,true,false");
+  },
+
   atomicsOnIntegers() {
     const start = 2 ** 31 - 30;
     const count = o => {
@@ -800,6 +828,27 @@ const cases = {
       Atomics.store(box, "isDone", 1);
     }
     writer.join();
+  },
+
+  substringsOfBothWidthsAreFound() {
+    const words = ["alpha", "beta", "gamma"];
+    for (const encoding of ["latin1", "utf16le"]) {
+      const keys = words.slice(0, 2).map(word => Buffer.from(word, encoding).toString(encoding));
+      const set = hidden(new Set(keys));
+      const map = hidden(new Map(keys.map((key, i) => [key, i])));
+      same(new Thread(() => set.size + map.size).join(), 4);
+      for (const last of ["last", "日本語"]) {
+        const text = hidden([...words, last]).join(" ");
+        for (let i = 0; i < 600; i++) {
+          const word = words[i % 3];
+          const start = text.indexOf(word);
+          const key = hidden(text.slice(start, start + word.length));
+          same(set.has(key), word !== "gamma");
+          same(map.has(key), word !== "gamma");
+          same(map.get(key), word !== "gamma" ? i % 3 : undefined);
+        }
+      }
+    }
   },
 
   weakTablesAreReadWhileRehashed() {

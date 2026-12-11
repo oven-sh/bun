@@ -2,7 +2,7 @@
 # Four public files in one program, each reached by written requests alone. Three of the roads hand out more than the flow follows, and each sends its own file out and no other:
 # m1: the namespace object is handed on . m2: a call of import answers with the namespace object . m3: the variable of an export may be replaced from outside. m4: a require is a value in the flow: it stays.
 # Since an import statement no longer sends its target out by itself, m1 and m2 hang on what the scan lists as handed out.
-# other.js may run first. Without it the imported names are taken before any code of the program runs, and are known wherever the file goes.
+# A realm may begin with other.js, so code of the program may run before the loader fills the variables of these imports.
 # LIBRARY: own
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: link variables modules mechanisms=all

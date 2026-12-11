@@ -1,6 +1,6 @@
 # import { join } from "node:path";  join("a");  require(join("b"));
 # The control of a-public-library-file-that-only-written-requests-name-stays-in-sight.ir: a name that is made at run time may be "node:path": whoever asks by it holds the same record.
-# other.js may run first. Without it the imported names are taken before any code of the program runs, and are known wherever the file goes.
+# A realm may begin with other.js, so code of the program may run before the loader fills the variables of these imports.
 # LIBRARY: own
 # OPTIONS: exclude=CodeOutsideImage
 # RUN: link fields variables functions modules mechanisms=all

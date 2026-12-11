@@ -2350,10 +2350,6 @@ impl<'s> File<'s> {
             ExprKind::Missing if is_in(|parent| matches!(parent, ExprKind::Array(_))) => {
                 Kind::OmittedExpression
             }
-            // `parseDecoratedExpression`: decorators before something that isn't a class.
-            ExprKind::Missing if self.text.get(self[e].pos as usize) == Some(&b'@') => {
-                Kind::MissingDeclaration
-            }
             ExprKind::Missing | ExprKind::Ident(_) => Kind::Identifier,
             // `typeof this.a` is an entity name.
             ExprKind::This if self.is_in_type_query(node) => Kind::Identifier,

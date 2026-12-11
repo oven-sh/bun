@@ -339,8 +339,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let saved = self.enter_context(0, ctx::DECORATOR);
         let mut start = self.pos();
         let mut expression = self.assignment_expression();
-        // The missing expression of `()` stays at the `)`.
-        if is_in_parentheses && self.recovers() && self.token() != T::CloseParen {
+        // The missing expression of `()` stays at the `)`, and the one behind the decorators of `(@dec, a)` stays too.
+        if is_in_parentheses
+            && self.recovers()
+            && self.token() != T::CloseParen
+            && self.pos() == start
+        {
             start = self.move_missing_operand_back(expression).unwrap_or(start);
         }
         while self.token() == T::Comma {
@@ -538,6 +542,20 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     allow_return_type,
                 );
             }
+            // What follows decorators without a class is an `Identifier` too: `@dec => a`.
+            if expression.idx() + 1 == self.f.exprs.len()
+                && let Some(at) = self.missing_behind_decorators(expression, start)
+            {
+                self.pop_expr();
+                let name = (at, at, at);
+                return self.simple_arrow_function(
+                    known::empty,
+                    name,
+                    false,
+                    start,
+                    allow_return_type,
+                );
+            }
             self.fail_unless_recovering();
             return expression;
         }
@@ -561,6 +579,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return self.finish_expr(kind, start);
         }
         expression
+    }
+
+    /// The position of `e`, which was just parsed from `start` on, if it's the missing identifier that
+    /// `parseDecoratedExpression` makes behind decorators that no class follows. Any other missing expression is at
+    /// `start`.
+    #[inline(never)]
+    fn missing_behind_decorators(&self, e: ExprId, start: u32) -> Option<u32> {
+        match self.f.exprs.get(e.idx()) {
+            Some(&Expr {
+                kind: ExprKind::Missing,
+                pos,
+                ..
+            }) if pos > start && !self.is_parenthesized(e) => Some(pos),
+            _ => None,
+        }
     }
 
     /// `assignment_expression_rest` at an assignment operator. Kept out of line because every expression goes through
@@ -745,6 +778,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// `left.Pos()` in `makeAsExpression` and `makeSatisfiesExpression`, at the keyword: the first token of the node.
+    /// It's `start`, where the binary expression starts, unless `left` is the missing identifier behind decorators
+    /// that no class follows. `@dec as A` starts at the `as`, and so does the `as B` that follows it.
+    #[inline(never)]
+    fn start_of_assertion(&self, left: ExprId, start: u32) -> u32 {
+        if self.missing_behind_decorators(left, start).is_some() {
+            return self.pos();
+        }
+        match self.f.exprs.get(left.idx()) {
+            Some(&Expr {
+                kind: ExprKind::As { .. } | ExprKind::Satisfies { .. } | ExprKind::AsConst(_),
+                pos,
+                ..
+            }) if !self.is_parenthesized(left) => pos,
+            _ => start,
+        }
+    }
+
     /// `parseBinaryExpressionRest`
     #[inline(always)]
     fn binary_expression_rest(&mut self, precedence: u8, left: ExprId, start: u32) -> ExprId {
@@ -811,6 +862,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     if self.newline_before() {
                         return left;
                     }
+                    let start = match self.recovers() {
+                        true => self.start_of_assertion(left, start),
+                        false => start,
+                    };
                     self.next();
                     let kind =
                         if token == T::As && self.token() == T::Const && self.is_at_bare_const() {

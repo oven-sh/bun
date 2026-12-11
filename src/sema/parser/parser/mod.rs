@@ -1407,6 +1407,26 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
     }
 
+    /// `discard_nodes` for syntax that TypeScript's tree doesn't have either: no file is loaded for a module specifier
+    /// in it, and the binder and the checker report nothing in it. The errors of another parser's dialect stay: that
+    /// parser reports them where it reads the text.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn discard_syntax(&mut self, since: &Checkpoint) {
+        self.discard_nodes(since);
+        let before = &since.file;
+        self.f
+            .specifier_uses
+            .truncate(before.specifier_uses as usize);
+        if self.options.dialect != Default::default() {
+            return;
+        }
+        let from = (before.diagnostics as usize).min(self.f.diagnostics.len());
+        let mut reported = self.f.diagnostics.split_off(from);
+        reported.retain(|it| !matches!(it.kind, DiagnosticKind::Grammar | DiagnosticKind::Checker));
+        self.f.diagnostics.append(&mut reported);
+    }
+
     /// `tryParse`: keeps what `parse` built if it returns `Some` and hit no syntax error. Otherwise rolls back.
     /// Kept out of line because the checkpoint is about 500 bytes, and a caller that recurses would hold one at every level.
     #[inline(never)]
@@ -1610,8 +1630,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     }
 
     /// Records the decorators among the modifiers from `base` on, then pops those modifiers. The decorators belong to a
-    /// `MissingDeclaration` or a `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`.
-    /// `end` is the start of whatever follows the decorators.
+    /// `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`. `end` is the start of
+    /// whatever follows the decorators.
     #[cold]
     #[inline(never)]
     #[track_caller]

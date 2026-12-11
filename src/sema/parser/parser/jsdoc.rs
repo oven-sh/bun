@@ -831,8 +831,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.last_nullable_type = outer.last_nullable_type;
         self.parameter_question_pos = outer.parameter_question_pos;
         self.has_top_level_await = outer.has_top_level_await;
-        // `/** @import inside (@media) */`: a decorator that no class follows becomes a statement in front of the one that is being parsed.
-        // A mistake in a comment of a JavaScript file stops nothing, so that statement would run.
+        // `/** @type {{ [function (@d this) {}]: 1 }} */`: the decorator of a `this` parameter becomes a statement in
+        // front of the one that is being parsed. A mistake in a comment of a JavaScript file stops nothing, so that
+        // statement would run.
         self.s.stray_decorators.truncate(outer.stray_decorators.0);
         self.f.stray_decorators.truncate(outer.stray_decorators.1);
         self.jsdoc.is_in_comment = false;

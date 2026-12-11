@@ -1926,7 +1926,8 @@ impl VirtualMachine {
     }
 
     pub fn hot_map(&self) -> Option<&crate::rare_data::HotMap> {
-        if self.hot_reload.get() != HotReload::Hot {
+        // A reload does not run a Thread again, so it would only find what other Threads of its VM own.
+        if self.hot_reload.get() != HotReload::Hot || self.is_js_thread() {
             return None;
         }
         Some(self.rare_data().hot_map())

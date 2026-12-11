@@ -706,9 +706,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let (ty, stored, may_be_nested) = match self.type_of_plain_literal(hir, kind) {
             Some(ty) => {
-                if super::dbg_flags() & 1024 != 0 {
-                    self.reset_instantiation_count();
-                }
+                // `checkExpressionEx`
+                self.reset_instantiation_count();
                 (ty, Some(Stored::new()), true)
             }
             None => {
@@ -4826,14 +4825,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_rechecking() {
             self.check_grammar_object_literal_expression(file, e, props, true);
         }
-        // `checkObjectLiteral` starts with `getApparentTypeOfContextualType`. Here the shape
-        // requests it when it's built, which is too late for the errors the assignment's target
-        // reports.
-        if self.pattern_implying_contextual_type(file, e) == Some(PatternKind::Assignment)
-            || super::dbg_flags() & 8192 != 0
-        {
-            self.apparent_type_of_contextual_type(file, e, ContextFlags::empty());
-        }
+        // `checkObjectLiteral` starts with `getApparentTypeOfContextualType`. The shape requests it when it's built,
+        // which is too late for the errors the assignment's target reports, and after the first member is checked:
+        // an instantiation limit that the contextual type of an argument reaches is reported at the literal, and the
+        // count starts over at the first member.
+        self.apparent_type_of_contextual_type(file, e, ContextFlags::empty());
         let reads = (self.taints, self.any_signature_reads);
         // "Spreads may cause an early bail; ensure computed names are always checked (this is cached)"
         for p in props.iter() {

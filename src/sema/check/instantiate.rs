@@ -802,7 +802,6 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_active = self.active_mappers.is_active(mapper);
         self.instantiation_count += 1;
-        self.dbg_inc("in_instantiation", ty, mapper);
         self.push_instantiation(ty);
         if !is_active {
             self.active_mappers.push(mapper);
@@ -846,9 +845,6 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.instantiation_count =
             (self.instantiation_count).saturating_add(calls + variadic + index_infos);
-        if super::dbg_flags() & 4 != 0 {
-            eprintln!("INC tuple_base +{}", calls + variadic + index_infos);
-        }
     }
 
     pub fn instantiate_all(&mut self, types: &[TypeId], mapper: MapperId) -> SmallVec<[TypeId; 8]> {
@@ -1238,7 +1234,6 @@ impl<'p, 's> Checker<'p, 's> {
             let seen = active.map(|at| &mut self.active_mappers.activations[at].params);
             if seen.is_none_or(|seen| seen.insert(ty)) {
                 self.instantiation_count += 1;
-                self.dbg_inc("param", ty, mapper);
             }
             return match class {
                 InstantiationClass::TypeParameter => self.types().map(mapper, ty).unwrap_or(ty),
@@ -1246,177 +1241,125 @@ impl<'p, 's> Checker<'p, 's> {
             };
         }
         let serial = active.map_or(0, |at| self.active_mappers.activations[at].serial);
-        let dbg_data = self.data(ty);
         if !HAS_MISSED_RECENT
             && self.index_infos_in_instantiation.is_empty()
             && let Some((known, tag)) = self.recent_instantiations.get_tagged(ty.0, mapper.0)
-            && (super::dbg_flags() & 1 == 0 || (serial != 0 && *tag == serial))
-            && ((serial != 0 && *tag == serial) || {
-                let f = super::dbg_flags();
-                let bypass = match dbg_data {
-                    TypeData::Keyof(_) => f & 16 != 0,
-                    TypeData::IndexedAccess { .. } => f & 32 != 0,
-                    TypeData::Cond { .. } | TypeData::Anon { .. } | TypeData::Fns { .. } | TypeData::Ref { .. } | TypeData::Tuple { .. } => f & 64 != 0,
-                    TypeData::Union(_) | TypeData::Intersection(_) => f & 128 != 0,
-                    _ => f & 256 != 0,
-                };
-                !bypass
-            })
         {
             if serial == 0 || *tag != serial {
                 *tag = serial;
                 self.instantiation_count += 1;
-                self.dbg_inc("recent", ty, mapper);
-                if super::dbg_flags() & 8 != 0 {
-                    self.replay_nested(ty, mapper, serial == 0);
-                }
+                self.count_repeated_instantiation(ty, mapper, serial == 0);
             }
             return TypeId(known);
         }
         self.instantiation_count += 1;
-        self.dbg_inc("cached", ty, mapper);
         self.instantiate_cached(ty, mapper, serial, IS_CACHED_BY_TSGO)
     }
 
-    /// PROTOTYPE: counts the nested `instantiateType` calls of `instantiateTypeWorker(ty, mapper)` when the type-level
-    /// caches are warm.
+    /// Counts the `instantiateType` calls that `instantiateTypeWorker(ty, mapper)` makes when tsgo has instantiated
+    /// `ty` with an equal mapper before. tsgo keeps a result per mapper only while the mapper is active, so the worker
+    /// runs again: it maps the type arguments of an object type or a conditional type and finds the instantiation by
+    /// its key, and it instantiates the members of a union or an intersection and the parts of `keyof T` and `T[K]`
+    /// again. The result is in a cache here, so only the count is left to do. `activates` means `mapper` isn't active,
+    /// so tsgo activates it for this call.
     #[inline(never)]
-    fn replay_nested(&mut self, ty: TypeId, mapper: MapperId, push: bool) {
-        if push {
+    fn count_repeated_instantiation(&mut self, ty: TypeId, mapper: MapperId, activates: bool) {
+        if activates {
             self.active_mappers.push(mapper);
         }
-        self.replay_children(ty, mapper);
-        if push {
+        self.count_instantiations_of_parts(ty, mapper);
+        if activates {
             self.active_mappers.pop();
         }
     }
 
-    fn replay_one(&mut self, ty: TypeId, mapper: MapperId) {
-        let class = self.types().instantiation_class(ty);
-        if class == InstantiationClass::Unchanged {
+    /// `count_repeated_instantiation` for one part of a type: what `instantiate(part, mapper)` adds to the count if
+    /// nothing has to be computed for it. `mapper` is active.
+    fn count_instantiation_of_part(&mut self, part: TypeId, mapper: MapperId) {
+        let class = self.types().instantiation_class(part);
+        if class == InstantiationClass::Unchanged || self.instantiation_count >= 5_000_000 {
             return;
         }
         let Some(active) = self.active_mappers.find(mapper) else {
             return;
         };
+        let activation = &mut self.active_mappers.activations[active];
         if class != InstantiationClass::Other {
-            if self.active_mappers.activations[active].params.insert(ty) {
+            if activation.params.insert(part) {
                 self.instantiation_count += 1;
-                self.dbg_inc("replay_param", ty, mapper);
             }
             return;
         }
-        let serial = self.active_mappers.activations[active].serial;
-        if let Some((_, tag)) = self.recent_instantiations.get_tagged(ty.0, mapper.0) {
+        // The cache of the active mapper has what was instantiated under this activation.
+        let serial = activation.serial;
+        if let Some((_, tag)) = self.recent_instantiations.get_tagged(part.0, mapper.0) {
             if *tag == serial {
                 return;
             }
             *tag = serial;
         }
         self.instantiation_count += 1;
-        self.dbg_inc("replay", ty, mapper);
-        self.replay_children(ty, mapper);
+        self.count_instantiations_of_parts(part, mapper);
     }
 
-    fn replay_children(&mut self, ty: TypeId, mapper: MapperId) {
-        let alias_args: &[TypeId] = match self.stored_alias(ty) {
-            Some((_, args)) => args,
-            None => &[],
-        };
+    /// The `instantiateType` calls of `instantiateTypeWorker(ty, mapper)` itself. `mapper` is active.
+    fn count_instantiations_of_parts(&mut self, ty: TypeId, mapper: MapperId) {
         match self.data(ty) {
+            // `mapTypeWithCompositeMapper`, `CompositeTypeMapper.Map`: what the type's own mapper maps to another type
+            // is instantiated, and a type parameter that it doesn't map is looked up.
             TypeData::Cond { mapper: own, .. }
             | TypeData::Anon { mapper: own, .. }
-            | TypeData::Fns { mapper: own, .. } => {
-                let pairs = self.types().mapping(*own);
-                for &(param, value) in pairs {
-                    if value != param && !self.is_distributed_pair((param, value)) {
-                        self.replay_one(value, mapper);
+            | TypeData::Fns { mapper: own, .. } => self.count_instantiations_of_mapping(*own, mapper),
+            TypeData::Ref { .. } | TypeData::Tuple { .. } => match self.types().deferred(ty) {
+                Some(deferred) => self.count_instantiations_of_mapping(deferred.mapper, mapper),
+                None => {
+                    for &argument in self.type_arguments(ty) {
+                        self.count_instantiation_of_part(argument, mapper);
                     }
                 }
-            }
-            TypeData::Union(_) | TypeData::Intersection(_) => {
+            },
+            TypeData::Union(members) | TypeData::Intersection(members) => {
                 let types: &[TypeId] = match (self.data(ty), self.origin(ty)) {
-                    (TypeData::Union(_), UnionOrigin::Intersection(origin)) => origin,
-                    (TypeData::Union(_), UnionOrigin::Union(origin)) => origin,
-                    (TypeData::Union(members), _) => members,
-                    (TypeData::Intersection(members), _) => members,
-                    _ => &[],
+                    (TypeData::Union(_), UnionOrigin::Intersection(origin))
+                    | (TypeData::Union(_), UnionOrigin::Union(origin)) => origin,
+                    _ => members,
                 };
-                for &t in types {
-                    self.replay_one(t, mapper);
+                for &member in types {
+                    self.count_instantiation_of_part(member, mapper);
                 }
             }
-            TypeData::Ref { .. } | TypeData::Tuple { .. } => {
-                if let Some(deferred) = self.types().deferred(ty) {
-                    let pairs = self.types().mapping(deferred.mapper);
-                    for &(param, value) in pairs {
-                        if value != param && !self.is_distributed_pair((param, value)) {
-                            self.replay_one(value, mapper);
-                        }
-                    }
-                } else {
-                    let args = self.type_arguments(ty);
-                    for &t in args {
-                        self.replay_one(t, mapper);
-                    }
-                }
+            &TypeData::IndexedAccess { obj, index, .. } => {
+                self.count_instantiation_of_part(obj, mapper);
+                self.count_instantiation_of_part(index, mapper);
             }
-            TypeData::IndexedAccess { obj, index, .. } => {
-                let (obj, index) = (*obj, *index);
-                self.replay_one(obj, mapper);
-                self.replay_one(index, mapper);
-            }
-            TypeData::Keyof(t) => {
-                let t = *t;
-                self.replay_one(t, mapper);
-            }
+            &TypeData::Keyof(target) => self.count_instantiation_of_part(target, mapper),
             &TypeData::Substitution { base, constraint } => {
-                self.replay_one(base, mapper);
-                self.replay_one(constraint, mapper);
+                self.count_instantiation_of_part(base, mapper);
+                self.count_instantiation_of_part(constraint, mapper);
             }
             TypeData::Template { types, .. } => {
-                for &t in types.iter() {
-                    self.replay_one(t, mapper);
+                for &part in types.iter() {
+                    self.count_instantiation_of_part(part, mapper);
                 }
             }
-            TypeData::StringMapping { ty, .. } => {
-                let t = *ty;
-                self.replay_one(t, mapper);
+            &TypeData::StringMapping { ty: target, .. } => {
+                self.count_instantiation_of_part(target, mapper)
             }
             _ => {}
         }
-        for &t in alias_args {
-            self.replay_one(t, mapper);
+        // `instantiateTypeAlias(t.alias, m)`
+        if let Some((_, type_arguments)) = self.stored_alias(ty) {
+            for &argument in type_arguments.iter() {
+                self.count_instantiation_of_part(argument, mapper);
+            }
         }
     }
 
-    #[inline(never)]
-    pub(super) fn dbg_inc(&self, site: &str, ty: TypeId, mapper: MapperId) {
-        if super::dbg_flags() & 4 == 0 {
-            return;
-        }
-        if super::dbg_flags() & 2048 != 0 && (self.instantiation_depth > 0 || site.starts_with("replay") || site == "param") {
-            return;
-        }
-        let pairs = self.types().mapping(mapper);
-        eprintln!(
-            "INC {site} n={} depth={} ty={:?} {:?} mapper={:?} {:?}",
-            self.instantiation_count, self.instantiation_depth, ty, self.data(ty), mapper, pairs
-        );
-        if super::dbg_flags() & 512 != 0 && matches!(self.data(ty), TypeData::Keyof(_)) && (site == "recent" || site == "cached") {
-            let bt = std::backtrace::Backtrace::force_capture().to_string();
-            let mut names: Vec<&str> = Vec::new();
-            for line in bt.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.split_once(": ").map(|x| x.1) {
-                    if rest.contains("bun_sema::check") && !rest.contains("dbg_inc") {
-                        let short = rest.rsplit("::").nth(0).unwrap_or(rest);
-                        let short2 = rest.rsplit("::").nth(1).unwrap_or(rest);
-                        names.push(if short.starts_with('h') && short.len() == 17 { short2 } else { short });
-                    }
-                }
+    fn count_instantiations_of_mapping(&mut self, own: MapperId, mapper: MapperId) {
+        for &(param, value) in self.types().mapping(own) {
+            if value != param && !self.is_distributed_pair((param, value)) {
+                self.count_instantiation_of_part(value, mapper);
             }
-            eprintln!("BT {}", names.join(" < "));
         }
     }
 
@@ -1433,7 +1376,6 @@ impl<'p, 's> Checker<'p, 's> {
             return self.instantiation_too_deep();
         }
         self.instantiation_count += 1;
-        self.dbg_inc("param_once", param, MapperId::IDENTITY);
         target.unwrap_or(param)
     }
 
@@ -1488,7 +1430,6 @@ impl<'p, 's> Checker<'p, 's> {
             });
         if !was_created {
             self.instantiation_count += 1;
-            self.dbg_inc("skip_fn", declared, mapper);
             self.instantiations_computed += 1;
         }
         true
@@ -1534,9 +1475,6 @@ impl<'p, 's> Checker<'p, 's> {
                 self.property_types_up_to_a_limit.insert(key, ty);
             }
         } else if self.instantiations_computed == computed {
-            if super::dbg_flags() & 4 != 0 && self.instantiation_count != count {
-                eprintln!("INC symbol_cached -{}", self.instantiation_count - count);
-            }
             self.instantiation_count = count;
         }
         ty
@@ -1684,13 +1622,10 @@ impl<'p, 's> Checker<'p, 's> {
             }
         } else if !skips_table {
             match self.p.instantiations.get_or_hash(&self.task, &(ty, mapper)) {
-                Ok(_) if super::dbg_flags() & 2 != 0 => {}
                 Ok(known) => {
                     self.recent_instantiations
                         .put_tagged(ty.0, mapper.0, known.0, serial);
-                    if super::dbg_flags() & 8 != 0 {
-                        self.replay_nested(ty, mapper, serial == 0);
-                    }
+                    self.count_repeated_instantiation(ty, mapper, serial == 0);
                     return known;
                 }
                 Err(spread) => absent = Some(spread),
@@ -1794,9 +1729,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let has_instantiations = self.instantiation_depth == 0
                     || matches!(self.data(ty), TypeData::Anon { .. } | TypeData::Cond { .. })
                     || self.types().deferred(ty).is_some();
-                let is_stored = has_instantiations
-                    && (self.instantiation_count < 5_000_000 || super::dbg_flags() & 4096 != 0)
-                    && !is_tainted;
+                let is_stored = has_instantiations && !is_tainted;
                 // Otherwise `cache[key] = result`, which `popActiveMapper` clears. When two instantiations
                 // with the same key nest, the outer one assigns last.
                 if hit_the_limit
@@ -2589,7 +2522,6 @@ impl<'p, 's> Checker<'p, 's> {
                     let seen = active.map(|at| &mut self.active_mappers.activations[at].params);
                     if seen.is_none_or(|seen| seen.insert(value)) {
                         self.instantiation_count += 1;
-                        self.dbg_inc("compose", value, second);
                     }
                     new = types.map(second, value).unwrap_or(value);
                     if new != value && self.is_this_of_thisless_interface(value) {

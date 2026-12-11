@@ -94,6 +94,17 @@ describe.concurrent("nothing else is shared", () => {
       });
       control.stop = true; // shared
       console.log(thread.join() % 2 === 0);`,
+    "an element of a view that a loop waits for": `
+      const flags = new Int32Array(2);
+      const thread = new Thread(() => {
+        Atomics.store(flags, 0, 1); // either
+        let turns = 0;
+        while (!flags[1]) turns++; // either
+        return turns;
+      });
+      while (!Atomics.load(flags, 0)); // either
+      flags[1] = 1; // either
+      console.log(thread.join() >= 0);`,
     "one variable of a scope": `
       function run() {
         let done = false;
@@ -317,6 +328,27 @@ describe.concurrent("nothing else is shared", () => {
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name])).toEqual({ missed: [], needless: [], untracked: [], run: passed });
   });
+});
+
+test.concurrent("a result that gets to untracked code is not shared while its thread fills it", async () => {
+  const program = `
+    import path from "node:path";
+    function count(name) {
+      const counts = new Map(), early = [], inner = [];
+      const outer = { inner };
+      for (const part of path.normalize(name).split("/")) // either
+        counts.set(part, [counts.size]);
+      path.format({ early, outer }); // either
+      early.push(1); // shared
+      inner.push(1); // shared
+      return { counts, early, outer };
+    }
+    const threads = path.normalize("a/b c").split(" ").map(name => new Thread(count, name)); // either
+    const { counts } = new Thread(count, "d").join(); // either
+    path.format(counts); // either
+    counts.clear(); // shared
+    console.log(threads[0].join().counts.size === 2); // shared`;
+  expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: passed });
 });
 
 describe.concurrent("it is found to be shared", () => {
@@ -554,6 +586,16 @@ describe.concurrent("it is found to be shared", () => {
         return list.length;
       }
       console.log(run() === 2);`,
+    "the value of a ThreadLocal that a listener hands on": `
+      import { EventEmitter } from "node:events";
+      const emitter = new EventEmitter();
+      const local = new ThreadLocal();
+      emitter.on("event", () => void emitter.emit("other", local.value));
+      console.log(new Thread(() => {
+        const list = (local.value = []);
+        emitter.emit("event");
+        return list.push(1); // shared
+      }).join() === 1);`,
     "a result that two threads get": `
       const maker = new Thread(() => []);
       const other = new Thread(() =>

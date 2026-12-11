@@ -224,6 +224,128 @@ test.concurrent.each([
   120_000,
 );
 
+test.concurrent(
+  "proof checks read an object that is returned field by field",
+  async () => {
+    const program = `
+      class Row {
+        constructor(size) { this.size = size; this.data = new Float64Array(size); }
+      }
+      function make(size) {
+        const row = new Row(size);
+        for (let i = 0; i < size; i++) row.data[i] = i;
+        return row;
+      }
+      function run() {
+        let sum = 0;
+        for (let size = 1; size < 100; size++) sum += make(size).data[size - 1] + make(size + 1).size;
+        return sum;
+      }
+      const kept = [new Row(1)];
+      kept[0].data = new Float64Array(2);
+      console.log(new Thread(run).join(), kept[0].data.length);
+    `;
+    using dir = tempDir("threads-returned-fields", { "main.js": program });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const flags = ["--aot-testing=ShareEverything", "--aot-harden=proof-checks", "--explain=statistics"];
+    const build = await run(bunExe(), "compile", ...flags, join(String(dir), "main.js"), "--outfile", executable);
+    expect(build.stdout + build.stderr).toMatch(/\bScalarizedCalls\W+[1-9]/);
+    expect(build.exitCode).toBe(0);
+    expect(await run(executable)).toEqual({ stdout: "9900 2\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+// A thread takes the slow paths only at first, so each round has a class and threads of its own.
+describe.concurrent("a prototype changes while new threads make objects", () => {
+  async function expectNoneWrong(isRight: string, round: string) {
+    const result = await compileAndRun(`${onFourThreads}
+      const key = String(process.argv[9] ?? "age"), tail = key.slice(1), own = key !== "age";
+      let wrong = 0;
+      function race(make, change, delay) {
+        const state = { ready: 0, turns: 0 };
+        make([]);
+        const made = onFourThreads(id => {
+          const made = [];
+          Atomics.add(state, "ready", 1);
+          while (Atomics.load(state, "ready") < 4);
+          for (let i = 0; i < delay * id * 4; i++) Atomics.add(state, "turns", 1);
+          if (id) make(made);
+          else change();
+          return made;
+        }).flat();
+        const afterwards = made.length;
+        new Thread(make, made).join();
+        for (let i = 0; i < made.length; i += 2) {
+          const age = made[i], object = made[i + 1];
+          if (!(${isRight}) || (i >= afterwards && age !== "new")) wrong++;
+        }
+      }
+      ${Array.from({ length: 100 }, (_, i) => round.replaceAll("#", String(i))).join("\n")}
+      console.log(wrong);
+    `);
+    expect(result).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  }
+
+  test("an object has the prototype whose methods it runs", async () => {
+    await expectNoneWrong(
+      `Object.getPrototypeOf(object).age() === age`,
+      `function F#() { this.value = 1; }
+      F#.prototype.age = function () { return "old"; };
+      race(
+        made => { for (let i = 0; i < 9; i++) { const object = new F#(); made.push(object.age(), object); } },
+        () => { F#.prototype = { age() { return "new"; } }; },
+        #,
+      );`,
+    );
+  }, 120_000);
+
+  test.each([
+    ["by name", "object.age", ""],
+    ["by key", "object[key]", ""],
+    ["by a joined key", `object["a" + tail]`, ""],
+    ["past an empty slot", "object.age", `constructor(own) { super(); if (own) this.age = () => "own"; }`],
+  ])(
+    "a method that is read %s becomes an accessor",
+    async (_, read, members) => {
+      await expectNoneWrong(
+        `age === "old" || age === "new"`,
+        `class A# { value = 1; age() { return "new"; } }
+        class B# extends A# { age() { return "old"; } }
+        class C# extends B# { ${members} }
+        race(
+          made => { for (let i = 0; i < 9; i++) { const object = new C#(own); made.push(${read}(...[i]), object); } },
+          () => { Object.defineProperty(B#.prototype, "age", { get: () => A#.prototype.age }); },
+          #,
+        );`,
+      );
+    },
+    120_000,
+  );
+});
+
+test.concurrent(
+  "a function gets its prototype after an heir has made an object",
+  async () => {
+    const result = await compileAndRun(`
+      const heirs = [], bases = [];
+      function Heir(y) { this.y = y; }
+      heirs.push(new Heir(1));
+      (function () {
+        function Base(x) { this.x = x; }
+        Base.prototype = { k: 7 };
+        Object.setPrototypeOf(Heir.prototype, Base.prototype);
+        let sum = 0;
+        for (let i = 0; i < 100; i++) { const object = new Base(i); bases.push(object); sum += object.k; }
+        console.log(sum, heirs[0].y, bases[1].k);
+      })();
+      new Thread(() => 1).join();
+    `);
+    expect(result).toEqual({ stdout: "700 1 7\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 // Link assumes that these operations do not race, and runs again if the sharing analysis says that they can.
 describe.concurrent("what Link assumes of races", () => {
   async function build(text: string, ...flags: string[]) {

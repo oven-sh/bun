@@ -695,6 +695,8 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_timing.bind.ts:loopCounters": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_timing.bind.ts:loopTimes": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
+  "native:Bindgen:DOMURL.bind.ts:previewURLSearchParamsIterator": ofOneModule("internal/util/inspect"),
+  "native:Bindgen:FetchHeaders.bind.ts:previewHeaders": ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:getDuplicateErrorFrameRanges": ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:parseEnv": ofOneModule("node:util"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionPreviewEntries": ofOneModule("internal/util/inspect"),

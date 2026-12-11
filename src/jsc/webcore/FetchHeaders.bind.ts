@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 
 export default b.module({ rustPath: "crate::webcore::fetch_headers" });
 
@@ -159,7 +160,12 @@ export const HeadersIterator = b.class({
   proto: { next: { returns: b.object, passThis: true, ...heap } },
 });
 
-export const previewHeaders = b.fn({ args: { value: b.any }, returns: b.any, ...heap });
+export const previewHeaders = b.fn({
+  args: { value: b.any },
+  returns: b.any.returning(table.plainData.fresh.spec, "undefined"),
+  uses: { value: table.inspected },
+  ...heap,
+});
 
 export const lowercaseHeaderNameSIMD = b.fn({
   args: { name: b.string.loose.wtf },

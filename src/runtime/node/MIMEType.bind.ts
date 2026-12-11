@@ -37,6 +37,7 @@ export const MIMEType = b.class({
   ...shape,
   construct: { args: { input: b.any, parsed: b.any }, length: 1, passStructure: true, fresh: true, ...js },
   internalFields: { params: b.instance(() => MIMEParams) },
+  staticAfterPrototype: true,
   static: { parse: { args: { input: name }, returns: b.self.nullable, enumerable: false, ...heap } },
   proto: {
     type: part,

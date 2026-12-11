@@ -1,11 +1,12 @@
 //! Node's `internalBinding('quic').Session` analog (node/src/quic/session.{h,cc}).
 
 use core::cell::Cell;
-use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::ffi::{c_int, c_uint, c_void};
 use core::ptr::null_mut;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use bun_core::ffi::FfiSlice;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
@@ -204,9 +205,8 @@ pub(super) struct HskSnapshot {
 }
 
 pub(super) struct DeferredAbort {
-    /// The raw lsquic stream — alive until the conn dies (entries are
-    /// cleared first) and only ever passed back to lsquic.
-    ls: *mut lsquic::lsquic_stream,
+    /// Live by the contract of `defer_stream_abort`.
+    ls: *const lsquic::Stream,
     reset: Option<u64>,
     stop: Option<u64>,
     marker: u64,
@@ -301,9 +301,9 @@ pub(crate) struct QuicSession {
     /// MUST stay the first field — the C shim's thunks recover the vtable via
     /// `*(us_nq_vtable**)conn_ctx`.
     vtable: *const lsquic::NqVtable,
-    pub(super) conn: Cell<Option<lsquic::Conn>>,
+    pub(super) conn: lsquic::HandleCell<lsquic::Conn>,
     /// A server session's handshake conn, until lsquic promotes or destroys it.
-    mini_conn: Cell<Option<lsquic::MiniConn>>,
+    pub(super) mini_conn: lsquic::HandleCell<lsquic::MiniConn>,
     /// The owning endpoint (raw pointer; the JS-side Strong keeps it alive).
     endpoint: Cell<*mut QuicEndpoint>,
     endpoint_js: JsCell<Option<Strong>>,
@@ -365,8 +365,8 @@ impl QuicSession {
     ) -> Self {
         Self {
             vtable,
-            conn: Cell::new(None),
-            mini_conn: Cell::new(None),
+            conn: lsquic::HandleCell::empty(),
+            mini_conn: lsquic::HandleCell::empty(),
             endpoint: Cell::new(null_mut()),
             endpoint_js: JsCell::new(None),
             engine,
@@ -481,13 +481,6 @@ impl QuicSession {
         Ok((this, handle))
     }
 
-    /// `conn` is the mini conn whose ctx this session becomes.
-    pub(super) fn bind_mini_conn(&self, conn: lsquic::MiniConn) {
-        debug_assert!(self.conn.get().is_none() && self.mini_conn.get().is_none());
-        self.mini_conn.set(Some(conn));
-        self.cache_sockaddrs(conn.sockaddrs());
-    }
-
     /// Node announces a session at its first Initial, after a Retry validated the address. Bun sends no Retry.
     pub(super) fn on_client_hello(&self) {
         if self.announced.replace(true) {
@@ -521,10 +514,9 @@ impl QuicSession {
     }
 
     /// lsquic promoted the mini conn to `conn` and moved the ctx to it.
-    pub(super) fn bind_conn(&self, conn: lsquic::Conn) {
-        debug_assert!(self.conn.get().is_none() && self.mini_conn.get().is_some());
-        self.mini_conn.set(None);
-        self.conn.set(Some(conn));
+    pub(super) fn on_promoted(&self, conn: &lsquic::Conn) {
+        debug_assert!(self.mini_conn.get().is_some());
+        self.mini_conn.clear();
         self.cache_sockaddrs(conn.sockaddrs());
         if self.close_when_bound.get() {
             // Carry the user's {type, code, reason} through rather than
@@ -611,7 +603,7 @@ impl QuicSession {
         self.events.with_mut(|e| e.push(event));
     }
     /// Called from the lsquic callback that completes the handshake, while `conn` is still alive.
-    pub(super) fn note_handshake_ok(&self, conn: lsquic::Conn) {
+    pub(super) fn note_handshake_ok(&self, conn: &lsquic::Conn) {
         self.capture_hsk_snapshot(conn);
         self.push_event(SessionEvent::HandshakeDone { ok: true });
     }
@@ -633,20 +625,21 @@ impl QuicSession {
         self.write_marker
             .set(self.write_marker.get().wrapping_add(1));
     }
-    pub(super) fn defer_stream_abort(
+    /// SAFETY: lsquic does not free `ls` before `flush_deferred_aborts` runs, unless the conn closes or is detached.
+    pub(super) unsafe fn defer_stream_abort(
         &self,
-        ls: lsquic::Stream,
+        ls: &lsquic::Stream,
         reset: Option<u64>,
         stop: Option<u64>,
     ) {
         let marker = self.write_marker.get();
         self.deferred_aborts.with_mut(|v| {
-            if let Some(e) = v.iter_mut().find(|e| e.ls == ls.raw()) {
+            if let Some(e) = v.iter_mut().find(|e| core::ptr::eq(e.ls, ls)) {
                 e.reset = e.reset.or(reset);
                 e.stop = e.stop.or(stop);
             } else {
                 v.push(DeferredAbort {
-                    ls: ls.raw(),
+                    ls,
                     reset,
                     stop,
                     marker,
@@ -654,8 +647,9 @@ impl QuicSession {
             }
         });
     }
-    pub(super) fn has_deferred_abort(&self, ls: *mut lsquic::lsquic_stream) -> bool {
-        self.deferred_aborts.get().iter().any(|e| e.ls == ls)
+    pub(super) fn has_deferred_abort(&self, ls: &lsquic::Stream) -> bool {
+        let entries = self.deferred_aborts.get();
+        entries.iter().any(|e| core::ptr::eq(e.ls, ls))
     }
     pub(super) fn flush_deferred_aborts(&self) {
         if self.deferred_aborts.get().is_empty() {
@@ -667,9 +661,8 @@ impl QuicSession {
         }
         let marker = self.write_marker.get();
         for e in entries {
-            // SAFETY: entries are cleared before the conn (and thus its
-            // streams) is freed, so `ls` is a live lsquic stream.
-            let s = unsafe { lsquic::Stream::from_ref(&*e.ls) };
+            // SAFETY: the contract of `defer_stream_abort`.
+            let s = unsafe { &*e.ls };
             if e.marker != marker {
                 // Node parity — the queued frames are dropped.
                 s.shutdown_internal();
@@ -705,14 +698,13 @@ impl QuicSession {
         &self,
         global: &JSGlobalObject,
         session_handle: JSValue,
-        raw: Option<lsquic::Stream>,
-    ) -> JsResult<(super::stream::Key, &super::stream::QuicStream, JSValue)> {
+    ) -> JsResult<(&super::stream::QuicStream, JSValue)> {
         let key = super::stream::Key(self.next_stream_key.replace(self.next_stream_key.get() + 1));
         let (qs, handle) =
-            super::stream::QuicStream::create(global, self.vtable, self, key, session_handle, raw)?;
+            super::stream::QuicStream::create(global, self.vtable, self, key, session_handle)?;
         self.streams
             .with_mut(|v| v.push((key, core::ptr::from_ref(qs).cast_mut())));
-        Ok((key, qs, handle))
+        Ok((qs, handle))
     }
     pub(super) fn remove_stream(&self, key: super::stream::Key) {
         self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
@@ -738,34 +730,32 @@ impl QuicSession {
         self.add_stat(idx, 1);
     }
 
-    pub(super) fn on_remote_stream(&self, raw: lsquic::Stream) -> *mut super::stream::QuicStream {
-        let global_ptr = self.global.get();
-        if global_ptr.is_null() {
-            return null_mut();
-        }
+    pub(super) fn create_remote_stream(&self) -> Option<&super::stream::QuicStream> {
         // SAFETY: sessions only exist on the JS thread of this realm.
-        let global = unsafe { &*global_ptr };
-        match self.create_stream(global, self.handle(), Some(raw)) {
-            Ok((key, qs, _handle)) => {
-                qs.mark_wrote_to_lsquic();
-                self.bump_stream_stat(raw.id(), false);
-                self.push_event(SessionEvent::StreamReady {
-                    stream: key,
-                    remote: true,
-                });
-                if let Some(code) = qs.pre_reset_code() {
-                    self.push_event(SessionEvent::StreamReset { stream: key, code });
-                }
-                if let Some(code) = qs.peer_stop_sending_code() {
-                    // A STOP_SENDING can open the stream. lsquic's on_reset ran before on_new_stream then, with no ctx.
-                    self.push_event(SessionEvent::StreamStopSending { stream: key, code });
-                }
-                core::ptr::from_ref(qs).cast_mut()
-            }
+        let global = unsafe { self.global.get().as_ref() }?;
+        match self.create_stream(global, self.handle()) {
+            Ok((qs, _)) => Some(qs),
             Err(e) => {
                 crate::dispatch::fold(Err(e));
-                null_mut()
+                None
             }
+        }
+    }
+
+    pub(super) fn on_remote_stream(&self, qs: &super::stream::QuicStream, id: u64) {
+        let key = qs.key;
+        qs.mark_wrote_to_lsquic();
+        self.bump_stream_stat(id, false);
+        self.push_event(SessionEvent::StreamReady {
+            stream: key,
+            remote: true,
+        });
+        if let Some(code) = qs.pre_reset_code() {
+            self.push_event(SessionEvent::StreamReset { stream: key, code });
+        }
+        if let Some(code) = qs.peer_stop_sending_code() {
+            // A STOP_SENDING can open the stream. lsquic's on_reset ran before on_new_stream then, with no ctx.
+            self.push_event(SessionEvent::StreamStopSending { stream: key, code });
         }
     }
 
@@ -1472,14 +1462,12 @@ impl QuicSession {
                 .is_some_and(|s| s.validation.is_some())
     }
 
-    fn capture_hsk_snapshot(&self, conn: lsquic::Conn) {
-        let sni = conn.sni().map(|s| s.to_bytes().to_vec());
+    fn capture_hsk_snapshot(&self, conn: &lsquic::Conn) {
+        let sni = conn.sni();
         let cipher = conn.cipher().map(|s| s.to_bytes().to_vec());
-        // SAFETY: only lsquic drives or frees the `SSL`, and it is not called while `ssl` is in use.
-        let mut ssl = unsafe { conn.ssl().cast::<bun_boringssl_sys::SSL>().as_mut() };
-        let alpn = ssl.as_deref_mut().and_then(tls::negotiated_alpn);
-        let local_cert_der = ssl.as_deref_mut().and_then(tls::local_certificate_der);
-        let ssl = ssl.as_deref();
+        let ssl = conn.ssl();
+        let alpn = ssl.and_then(tls::negotiated_alpn);
+        let local_cert_der = ssl.and_then(tls::local_certificate_der);
         let validation = ssl.and_then(tls::validation_error);
         let peer_cert_der = ssl.and_then(tls::peer_certificate_der);
         let ephemeral = ssl.and_then(tls::ephemeral_key_info);
@@ -1601,16 +1589,9 @@ impl QuicSession {
         }
         self.pending_local_bidi.with_mut(VecDeque::clear);
         self.pending_local_uni.with_mut(VecDeque::clear);
-        if let Some(conn) = self.conn.take() {
-            // SAFETY: `conn` is live until lsquic frees it inside
-            // `on_conn_closed`; clearing the ctx breaks the back-pointer so
-            // late callbacks no-op.
-            unsafe { lsquic::lsquic_conn_set_ctx(conn.raw(), null_mut()) };
-        }
+        self.conn.detach();
         // Without a ctx, the handshake logs no keys and `on_new_conn` drops the promoted conn.
-        if let Some(mini) = self.mini_conn.take() {
-            mini.clear_ctx();
-        }
+        self.mini_conn.detach();
         self.events.with_mut(Vec::clear);
         let ep = self.endpoint.replace(null_mut());
         if !ep.is_null() {
@@ -1684,7 +1665,7 @@ impl QuicSession {
     pub(super) fn flush_pending_graceful(&self) -> bool {
         // A session without a conn stashes its close here too, and `apply_close`
         // silently no-ops without a conn — draining it here would consume the
-        // close that `bind_conn` is waiting to apply.
+        // close that `on_promoted` is waiting to apply.
         if self.conn.get().is_none() {
             return false;
         }
@@ -1832,7 +1813,8 @@ impl QuicSession {
         let direction = direction.to_js();
         let body = body.to_js();
         let unidirectional = direction.is_number() && direction.as_number() == 1.0;
-        let (key, qs, handle) = self.create_stream(global, this_value.to_js(), None)?;
+        let (qs, handle) = self.create_stream(global, this_value.to_js())?;
+        let key = qs.key;
         if unidirectional {
             self.pending_local_uni.with_mut(|q| q.push_back(key));
         } else {
@@ -1953,8 +1935,7 @@ impl QuicSession {
     }
     pub(crate) fn get_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
-        let ssl = unsafe { self.conn_ssl().as_mut() };
+        let ssl = self.conn().and_then(lsquic::Conn::ssl);
         if let Some(der) = ssl.and_then(tls::local_certificate_der) {
             return ArrayBuffer::create_buffer(global, der.as_slice());
         }
@@ -1970,8 +1951,7 @@ impl QuicSession {
     }
     pub(crate) fn get_peer_certificate(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
-        let ssl = unsafe { self.conn_ssl().as_ref() };
+        let ssl = self.conn().and_then(lsquic::Conn::ssl);
         if let Some(der) = ssl.and_then(tls::peer_certificate_der) {
             return ArrayBuffer::create_buffer(global, &der);
         }
@@ -1987,8 +1967,7 @@ impl QuicSession {
     }
     pub(crate) fn get_ephemeral_key(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
-        // SAFETY: only lsquic frees the `SSL`, and the one call that uses `ssl` does not call lsquic.
-        let ssl = unsafe { self.conn_ssl().as_ref() };
+        let ssl = self.conn().and_then(lsquic::Conn::ssl);
         let Some((kind, name, bits)) = ssl
             .and_then(tls::ephemeral_key_info)
             .or_else(|| self.hsk_snapshot.get().as_ref().and_then(|s| s.ephemeral))
@@ -2011,15 +1990,9 @@ impl QuicSession {
         obj.put(global, b"size", JSValue::js_number(f64::from(bits)));
         Ok(obj)
     }
-    /// The lsquic conn while it is attached. Set between binding
-    /// (create/connect) and `on_conn_closed` clearing it, so it is live for
-    /// the duration of any JS-thread call that observes `Some`.
-    pub(super) fn conn(&self) -> Option<lsquic::Conn> {
-        // SAFETY: see doc comment.
+    /// The result must not be used after a call that drives the engine.
+    pub(super) fn conn(&self) -> Option<&lsquic::Conn> {
         self.conn.get()
-    }
-    fn conn_ssl(&self) -> *mut bun_boringssl_sys::SSL {
-        self.conn().map_or(null_mut(), |conn| conn.ssl().cast())
     }
     pub(crate) fn application_options(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global = cx.global();
@@ -2144,56 +2117,21 @@ impl QuicSession {
     /// SAFETY: as `on_conn_closed`.
     pub(super) unsafe extern "C" fn on_closed_detached(&self) {
         // `endpoint` and `streams` may be freed, so only touch `conn`.
-        self.conn.set(None);
+        self.conn.clear();
     }
 
     /// Replaces `on_mini_conn_failed` after `QuicEndpoint::detach_for_finalize`.
     /// SAFETY: as `on_mini_conn_failed`.
     pub(super) unsafe extern "C" fn on_mini_conn_failed_detached(&self, _code: u64) {
-        self.mini_conn.set(None);
+        self.mini_conn.clear();
     }
 }
 
 impl Drop for QuicSession {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.get() {
-            // SAFETY: `on_conn_closed` and `teardown` clear `conn`, so one that is set is live.
-            unsafe { lsquic::lsquic_conn_set_ctx(conn.raw(), null_mut()) };
-        }
-        if let Some(mini) = self.mini_conn.get() {
-            mini.clear_ctx();
-        }
+        self.conn.detach();
+        self.mini_conn.detach();
     }
-}
-
-/// SAFETY: `c` is a mini conn. lsquic makes the result its ctx, and promotes `c` or calls `on_mini_conn_failed` before it frees it.
-pub(super) unsafe extern "C" fn on_new_mini_conn(
-    endpoint: Option<&QuicEndpoint>,
-    c: &lsquic::lsquic_conn,
-) -> *mut QuicSession {
-    let Some(endpoint) = endpoint else {
-        return null_mut();
-    };
-    // SAFETY: the copy a session keeps is cleared before lsquic frees the conn
-    // (`bind_conn`, `on_mini_conn_failed`, `on_mini_conn_failed_detached`, `teardown`).
-    endpoint.on_new_mini_conn(unsafe { lsquic::MiniConn::from_ref(c) })
-}
-
-/// SAFETY: `c` is a full conn. lsquic makes the result its ctx, and calls `on_conn_closed` before it frees `c`.
-pub(super) unsafe extern "C" fn on_new_conn(
-    endpoint: Option<&QuicEndpoint>,
-    c: &lsquic::lsquic_conn,
-) -> *mut QuicSession {
-    let Some(endpoint) = endpoint else {
-        return null_mut();
-    };
-    // SAFETY: `c` is the full conn lsquic just created. The copy a session keeps is cleared
-    // before lsquic frees the conn (`on_conn_closed`, `on_closed_detached`, `teardown`).
-    let conn = unsafe { lsquic::Conn::from_ref(c) };
-    let ctx = lsquic::lsquic_conn_get_ctx(c).cast::<QuicSession>();
-    // SAFETY: the ctx of a conn is null or its session.
-    endpoint.on_new_conn(conn, unsafe { ctx.as_ref() });
-    ctx
 }
 
 impl QuicSession {
@@ -2204,7 +2142,7 @@ impl QuicSession {
         /// Set if the peer sent CONNECTION_CLOSE. The low bits are its code (connection-close-pns.patch).
         const PEER_CLOSE_BIT: u64 = 1 << 63;
         debug_assert!(self.mini_conn.get().is_some());
-        self.mini_conn.set(None);
+        self.mini_conn.clear();
         if !self.announced.get() {
             self.discard();
             return;
@@ -2300,51 +2238,32 @@ impl QuicSession {
         }
         self.push_event(SessionEvent::Closed);
         // The lsquic_conn is freed immediately after this callback returns.
-        self.conn.set(None);
+        self.conn.clear();
     }
 
-    /// SAFETY: `reason` is null or points to `reason_len` bytes.
-    pub(super) unsafe extern "C" fn on_conncloseframe(
+    pub(super) extern "C" fn on_conncloseframe(
         &self,
         app_error: c_int,
         code: u64,
-        reason: *const c_char,
-        reason_len: c_int,
+        reason: FfiSlice<'_>,
     ) {
-        let reason = if reason.is_null() || reason_len <= 0 {
-            Vec::new()
-        } else {
-            // SAFETY: lsquic guarantees `reason[..reason_len]` is valid for this
-            // callback.
-            unsafe {
-                core::slice::from_raw_parts(reason.cast::<u8>(), reason_len as usize).to_vec()
-            }
-        };
         self.push_event(SessionEvent::PeerClose {
             app_error: app_error == 1,
             code,
-            reason,
+            reason: reason.as_slice().to_vec(),
         });
     }
 
-    /// SAFETY: `t` is null or points to `n` bytes.
-    pub(super) unsafe extern "C" fn on_new_token(&self, t: *const u8, n: usize) {
-        if t.is_null() || n == 0 {
-            return;
+    pub(super) extern "C" fn on_new_token(&self, token: FfiSlice<'_>) {
+        if !token.as_slice().is_empty() {
+            self.push_event(SessionEvent::NewToken(token.as_slice().to_vec()));
         }
-        // SAFETY: lsquic guarantees `t[..n]` is valid for this callback.
-        let token = unsafe { core::slice::from_raw_parts(t, n).to_vec() };
-        self.push_event(SessionEvent::NewToken(token));
     }
 
-    /// SAFETY: `b` is null or points to `n` bytes.
-    pub(super) unsafe extern "C" fn on_sess_resume(&self, b: *const u8, n: usize) {
-        if b.is_null() || n == 0 {
-            return;
+    pub(super) extern "C" fn on_sess_resume(&self, blob: FfiSlice<'_>) {
+        if !blob.as_slice().is_empty() {
+            self.push_event(SessionEvent::SessionResume(blob.as_slice().to_vec()));
         }
-        // SAFETY: lsquic guarantees `b[..n]` is valid for this callback.
-        let blob = unsafe { core::slice::from_raw_parts(b, n).to_vec() };
-        self.push_event(SessionEvent::SessionResume(blob));
     }
 
     /// SAFETY: `buf` is null or has room for `sz` bytes.
@@ -2432,16 +2351,12 @@ impl QuicSession {
         self.schedule_process();
     }
 
-    /// SAFETY: `chunk` is null or points to `len` bytes.
-    pub(super) unsafe extern "C" fn on_origin(&self, chunk: *const u8, len: usize, fin: c_int) {
-        if !chunk.is_null() && len > 0 {
-            // SAFETY: `chunk[..len]` is live for the duration of this callback.
-            let bytes = unsafe { core::slice::from_raw_parts(chunk, len) };
-            self.origin_buf.with_mut(|b| {
-                let room = MAX_ORIGIN_BYTES.saturating_sub(b.len());
-                b.extend_from_slice(&bytes[..bytes.len().min(room)]);
-            });
-        }
+    pub(super) extern "C" fn on_origin(&self, chunk: FfiSlice<'_>, fin: c_int) {
+        let bytes = chunk.as_slice();
+        self.origin_buf.with_mut(|b| {
+            let room = MAX_ORIGIN_BYTES.saturating_sub(b.len());
+            b.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        });
         if fin != 0 {
             let payload = self.origin_buf.with_mut(core::mem::take);
             self.push_event(SessionEvent::Origin(payload));
@@ -2467,14 +2382,8 @@ impl QuicSession {
         });
     }
 
-    /// SAFETY: `buf` is null or points to `sz` bytes.
-    pub(super) unsafe extern "C" fn on_datagram(&self, buf: *const c_void, sz: usize) {
-        if buf.is_null() {
-            return;
-        }
-        // SAFETY: `buf[..sz]` is valid for this callback (lsquic owns the
-        // packet buffer).
-        let payload = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), sz).to_vec() };
+    pub(super) extern "C" fn on_datagram(&self, payload: FfiSlice<'_>) {
+        let payload = payload.as_slice().to_vec();
         let early = self.conn().is_some_and(|c| c.datagram_early());
         self.push_event(SessionEvent::Datagram { payload, early });
     }

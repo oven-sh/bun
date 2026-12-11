@@ -473,7 +473,7 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
             .load(Ordering::Relaxed)
             .cast_unsigned() as usize
         + seats::count_news()
-        + usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get())
+        + seats::count_idle_polls()
         + usize::from(event_loop.deferred_tasks.may_have_unrun_tasks())
         + vm.active_tasks.get();
     let owners = usize::from(!vm.child_workers.get().is_empty()) + vm.graph_contexts.get().len();

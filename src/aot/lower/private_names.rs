@@ -97,23 +97,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         call::emit_call(self, method, Some(access.collection), &arguments);
     }
 
-    pub(in crate::lower) fn create_tickets_of_private_states(&mut self) {
-        for state in find_states(self.file).map_or(&[][..], FilePrivateStates::all) {
-            if !self.file.may_threads_race_to_create(state.creation) {
-                continue;
-            }
-            let done = self.create_block();
-            let of_earlier_run =
-                self.get_private_state_slot(state.symbol, PrivateStatePart::Ticket);
-            self.continue_if_type(of_earlier_run, TypeTable::UNDEFINED, done);
-            let yes = self.builder.boolean(true);
-            let ticket = self.builder.new_array(TypeTable::ANYTHING, &[], &[yes]);
-            self.set_private_state_slot(state.symbol, PrivateStatePart::Ticket, ticket);
-            self.jump(done);
-            self.continue_in(done);
-        }
-    }
-
     pub(in crate::lower) fn record_state_creation(
         &mut self,
         creation: ExprId,
@@ -138,16 +121,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let part = PrivateStatePart::Collection;
         let recorded = self.get_private_state_slot(created.symbol, part);
         self.continue_if_type(recorded, TypeTable::UNDEFINED, done);
-        if self.file.may_threads_race_to_create(created.creation) {
-            let ticket = self.get_private_state_slot(created.symbol, PrivateStatePart::Ticket);
-            let ticket = self.continue_if_type(ticket, TypeTable::ARRAY, done);
-            let pop = self.emit_builtin_itself(BuiltinId::ArrayPrototypePop);
-            let is_first = call::emit_call(self, pop, Some(ticket), &[]);
-            self.go_on_if(is_first, true, done);
-        }
         let token = self.builder.new_class_token(state.layout);
-        self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
-        self.set_private_state_slot(created.symbol, part, collection);
+        if self.file.inputs.options.uses_threads {
+            // The token is asked for only with this collection in hand, which no other thread has yet.
+            self.set_private_state_slot(created.symbol, part, collection);
+            let kept = self.get_private_state_slot(created.symbol, part);
+            let is_first = self.builder.strict_eq(kept, collection);
+            self.emit_guard(is_first, done);
+            self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
+        } else {
+            self.set_private_state_slot(created.symbol, PrivateStatePart::Token, token);
+            self.set_private_state_slot(created.symbol, part, collection);
+        }
         self.jump(done);
         self.continue_in(done);
     }
@@ -286,12 +271,6 @@ fn find_states<'a>(file: &FileLowering<'a, '_, '_, '_>) -> Option<&'a FilePrivat
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn may_threads_race_to_create(&self, creation: ExprId) -> bool {
-        self.inputs.options.uses_threads
-            && (self.bound.statement_of_expr(creation))
-                .is_none_or(|it| !self.is_evaluated_once(self.bound.scope_of_stmt(it)))
-    }
-
     fn resolve_state(&mut self, state: SymbolId) -> Option<StateField> {
         let found = find_states(self)?.state(state)?;
         let layout = match found.owner {

@@ -1987,6 +1987,11 @@
     "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts",
     "aot/sorts-that-a-timeout-ends.test.ts",
     "aot/a-program-has-threads-if-it-uses-them.test.ts",
-    "aot/what-threads-share.test.ts"
+    "aot/what-threads-share.test.ts",
+    "aot/what-threads-share-beside-the-library.test.ts",
+    "aot/what-threads-share-through-host-objects.test.ts",
+    "aot/what-threads-share-through-modules.test.ts",
+    "aot/what-threads-share-through-prototypes.test.ts",
+    "aot/what-threads-share-through-the-language.test.ts"
   ]
 }

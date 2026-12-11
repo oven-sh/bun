@@ -16,6 +16,26 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/what-threads-share-beside-the-library.test.ts": {
+    "default": 24000,
+    "asan": 96000
+  },
+  "aot/what-threads-share-through-host-objects.test.ts": {
+    "default": 35000,
+    "asan": 140000
+  },
+  "aot/what-threads-share-through-modules.test.ts": {
+    "default": 26000,
+    "asan": 104000
+  },
+  "aot/what-threads-share-through-prototypes.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
+  "aot/what-threads-share-through-the-language.test.ts": {
+    "default": 37000,
+    "asan": 148000
+  },
   "aot/sharing-check.test.ts": {
     "default": 3000,
     "asan": 12000
@@ -25,8 +45,8 @@
     "asan": 36000
   },
   "aot/what-threads-share.test.ts": {
-    "default": 12000,
-    "asan": 48000
+    "default": 34000,
+    "asan": 136000
   },
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,

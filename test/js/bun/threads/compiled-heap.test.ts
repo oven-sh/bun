@@ -39,10 +39,49 @@ describe.concurrent("a recursion that neither loops nor allocates", () => {
 });
 
 describe.concurrent.each(["useGC", "collectContinuously", "verifyGC"])("with %s", option => {
-  const names = ["young cells in old ones", "cells of other threads in frames", "trees that are passed around"];
+  const names = [
+    "young cells in old ones",
+    "cells of other threads in frames",
+    "trees that are passed around",
+    "cells that change owners",
+    "values in a large WeakMap",
+    "cells behind cached properties",
+  ];
   test.each(names)("%s stay alive", async name => {
     expect(await run([executable, name], { ["BUN_JSC_" + option]: "1" })).toEqual(printing(0, 0, 0, 0));
   });
+  test.each(names)("%s stay alive when they are marked in batches", async name => {
+    const env = { ["BUN_JSC_" + option]: "1", BUN_JSC_minBytesToMarkInBatches: "0" };
+    expect(await run([executable, name], env)).toEqual(printing(0, 0, 0, 0));
+  });
+});
+
+test.concurrent.each([
+  [false, {}],
+  [true, { BUN_JSC_minBytesToMarkInBatches: "0" }],
+  [true, { BUN_JSC_minBytesToMarkInBatches: "0", BUN_JSC_numberOfGCMarkers: "1" }],
+])("a small heap is marked in batches: %p with %j", async (inBatches, env) => {
+  const { stdout, stderr, exitCode } = await run([executable, "cells that change owners"], {
+    ...env,
+    BUN_JSC_logGC: "1",
+  });
+  expect({ stdout, inBatches: stderr.includes("in batches"), exitCode }).toEqual({
+    stdout: "[0,0,0,0]",
+    inBatches,
+    exitCode: 0,
+  });
+});
+
+test.concurrent.each([
+  [10, ""],
+  [4, "--smol"],
+])("each of four threads adds at most %d MB to eden %s", async (megabytes, BUN_OPTIONS) => {
+  const { stdout, stderr, exitCode } = await run([executable, "garbage"], { BUN_JSC_logGC: "1", BUN_OPTIONS });
+  expect(stdout).toBe("[0,0,0,0]");
+  const edens = Array.from(stderr.matchAll(/ca=(\d+)/g), match => Number(match[1]) / 1024).sort((a, b) => a - b);
+  // A collection can start an eighth late, and later than that if a thread has no core.
+  expect(edens[edens.length >> 1]).toBeLessThan(4 * megabytes * 1.25);
+  expect(exitCode).toBe(0);
 });
 
 describe.concurrent("out of memory", () => {

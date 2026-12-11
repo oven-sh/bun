@@ -3249,10 +3249,10 @@ impl<'p, 's> Checker<'p, 's> {
         compare: &mut dyn FnMut(&mut Self, TypeId, TypeId) -> bool,
     ) -> MapperId {
         if !self.has_type_variables(ty) {
-            return self.mapper_of_context_not_mentioned_in(ty);
+            return self.mapper_of_context_not_mentioned_in(ty, false);
         }
         let mut pairs = Vec::new();
-        let mentioned = self.params_mentioned_in(ty, &n.params);
+        let (mentioned, has_signatures) = self.params_looked_up_in(ty, &n.params);
         for i in 0..n.params.len() {
             if mentioned[i] {
                 let inferred = self.get_inferred_type_comparing(n, i, false, compare);
@@ -3260,17 +3260,18 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if pairs.is_empty() {
-            return self.mapper_of_context_not_mentioned_in(ty);
+            return self.mapper_of_context_not_mentioned_in(ty, has_signatures);
         }
         self.types().mapper(pairs)
     }
 
     /// Returns an inference context's mapper for a `ty` that mentions none of its type parameters.
-    /// It isn't nil, so `instantiateType` replaces what has `ObjectFlags::HAS_OTHER_INSTANTIATION`.
+    /// It isn't nil, so `instantiateType` replaces what has `ObjectFlags::HAS_OTHER_INSTANTIATION`,
+    /// and a single signature type, which is never its own instantiation: `has_signatures`.
     /// Only type parameters are looked up in a mapper, so the pair maps nothing.
-    fn mapper_of_context_not_mentioned_in(&self, ty: TypeId) -> MapperId {
+    fn mapper_of_context_not_mentioned_in(&self, ty: TypeId, has_signatures: bool) -> MapperId {
         let flags = self.types().object_flags(ty);
-        if flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION) {
+        if has_signatures || flags.contains(ObjectFlags::HAS_OTHER_INSTANTIATION) {
             self.types().mapper_of(&[(TypeId::NEVER, TypeId::UNKNOWN)])
         } else {
             MapperId::IDENTITY
@@ -3280,9 +3281,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `context.mapper`, for what `ty` mentions (`InferenceTypeMapper.Map`).
     pub(super) fn fixing_mapper(&mut self, n: &mut Inference, ty: TypeId) -> MapperId {
         if !self.may_mention_type_parameter(ty) {
-            return self.mapper_of_context_not_mentioned_in(ty);
+            return self.mapper_of_context_not_mentioned_in(ty, false);
         }
-        let mentioned = self.params_mentioned_in(ty, &n.params);
+        let (mentioned, has_signatures) = self.params_looked_up_in(ty, &n.params);
         let mut pairs = Vec::new();
         for i in 0..n.params.len() {
             if !mentioned[i] {
@@ -3296,7 +3297,7 @@ impl<'p, 's> Checker<'p, 's> {
             pairs.push((n.params[i], self.get_inferred_type(n, i, true)));
         }
         if pairs.is_empty() {
-            return self.mapper_of_context_not_mentioned_in(ty);
+            return self.mapper_of_context_not_mentioned_in(ty, has_signatures);
         }
         self.types().mapper(pairs)
     }
@@ -3338,9 +3339,13 @@ impl<'p, 's> Checker<'p, 's> {
         self.mapper_from(&n.params, &types)
     }
 
-    /// True if `param` occurs in `ty`, as far as can be told without resolving members.
+    /// True if an instantiation that maps `param` changes `ty`: `param` occurs in it, or a single
+    /// signature type, which is never its own instantiation.
     pub fn mentions(&self, ty: TypeId, param: TypeId) -> bool {
-        self.any_type_in(ty, false, |t| t == param)
+        self.any_type_in(ty, Reach::Signatures, |t| {
+            t == param
+                || matches!(self.data(t), TypeData::Synth(shape) if shape.single_signature_arguments().is_some())
+        })
     }
 
     /// `couldContainTypeVariables`. True wherever `has_type_variables`, which is exact, is true,
@@ -3465,31 +3470,50 @@ impl<'p, 's> Checker<'p, 's> {
             .intersects(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_REVERSE_MAPPED)
     }
 
-    /// `mentions` for each of `params`, in a single traversal of `ty`.
-    pub(super) fn params_mentioned_in(&self, ty: TypeId, params: &[TypeId]) -> SmallVec<[bool; 4]> {
+    /// True for each of `params` that a mapper is asked for when it instantiates `ty`. A mapper of
+    /// an inference context fixes what it maps, so a parameter that it isn't asked for must not
+    /// count.
+    pub(super) fn params_mentioned_in(
+        &mut self,
+        ty: TypeId,
+        params: &[TypeId],
+    ) -> SmallVec<[bool; 4]> {
+        self.params_looked_up_in(ty, params).0
+    }
+
+    /// `params_mentioned_in`, and whether `ty` has a type with signatures. The traversal stops at
+    /// one, and `type_parameters_looked_up_in` traverses those once per type.
+    fn params_looked_up_in(
+        &mut self,
+        ty: TypeId,
+        params: &[TypeId],
+    ) -> (SmallVec<[bool; 4]>, bool) {
         let mut mentioned: SmallVec<[bool; 4]> = smallvec![false; params.len()];
-        let may_be_any = self.any_type_in(ty, false, |t| {
+        let has_signatures = self.any_type_in(ty, Reach::Members, |t| {
             if let Some(i) = params.iter().position(|&p| p == t) {
                 mentioned[i] = true;
             }
             false
         });
-        if may_be_any {
-            mentioned.fill(true);
+        if has_signatures {
+            let found = self.type_parameters_looked_up_in(ty);
+            for (mentioned, param) in mentioned.iter_mut().zip(params) {
+                *mentioned = found.contains(param);
+            }
         }
-        mentioned
+        (mentioned, has_signatures)
     }
 
     /// True if `found` returns true for `ty` or one of its constituents, as far as can be
     /// determined without resolving members. Also true where that can't be determined. A type
     /// refers only to types created before it, and each is visited once, however deeply nested.
-    /// With `all`, signatures are traversed too, so the result is always exact. An alias's type
-    /// arguments aren't traversed: `getObjectTypeInstantiation` leaves a type unchanged if it
-    /// mentions none of its outer type parameters, whatever it's an alias of.
+    /// Past `Reach::Members`, signatures are traversed too, so the result is always exact. The type
+    /// arguments of an object type's alias aren't traversed: `getObjectTypeInstantiation` leaves a
+    /// type unchanged if it mentions none of its outer type parameters, whatever it's an alias of.
     pub(super) fn any_type_in(
         &self,
         ty: TypeId,
-        all: bool,
+        reach: Reach,
         mut found: impl FnMut(TypeId) -> bool,
     ) -> bool {
         let mut left: SmallVec<[TypeId; 16]> = smallvec![ty];
@@ -3509,7 +3533,7 @@ impl<'p, 's> Checker<'p, 's> {
             } else if !seen_later.insert(ty) {
                 continue;
             }
-            if self.list_parts(ty, all, &mut left, &mut signatures) {
+            if self.list_parts(ty, reach, &mut left, &mut signatures) {
                 return true;
             }
         }
@@ -3521,7 +3545,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn list_parts(
         &self,
         ty: TypeId,
-        all: bool,
+        reach: Reach,
         left: &mut SmallVec<[TypeId; 16]>,
         signatures: &mut SmallVec<[SigId; 4]>,
     ) -> bool {
@@ -3529,6 +3553,11 @@ impl<'p, 's> Checker<'p, 's> {
         match self.data(ty) {
             TypeData::Union(types) | TypeData::Intersection(types) => {
                 left.extend_from_slice(types);
+                if reach == Reach::Lookups
+                    && let Some((_, type_arguments)) = self.stored_alias(ty)
+                {
+                    left.extend_from_slice(type_arguments);
+                }
             }
             TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args {
                 TypeArguments::Given(actual) => left.extend_from_slice(actual),
@@ -3539,10 +3568,13 @@ impl<'p, 's> Checker<'p, 's> {
             | TypeData::Fns { mapper, .. }
             | TypeData::Cond { mapper, .. } => left.extend(values(*mapper)),
             TypeData::Synth(shape) => {
-                if all {
+                if reach != Reach::Members {
                     signatures.extend(shape.call().iter().chain(shape.construct()).copied());
                 } else if !shape.call().is_empty() || !shape.construct().is_empty() {
                     return true;
+                }
+                if reach == Reach::Lookups {
+                    left.extend(shape.single_signature_arguments());
                 }
                 for p in &shape.props {
                     match p.source {
@@ -3577,6 +3609,7 @@ impl<'p, 's> Checker<'p, 's> {
                     left.extend(values(*mapper));
                 }
                 SigData::Synth(SynthSig {
+                    type_params,
                     params,
                     ret,
                     this,
@@ -3584,6 +3617,13 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 }) => {
                     left.extend(params.iter().map(|p| p.ty).chain([*ret]).chain(*this));
+                    if reach == Reach::Lookups {
+                        for &own in type_params.iter() {
+                            if let TypeData::TypeParam(_, _, outer) = *self.data(own) {
+                                left.extend(values(outer));
+                            }
+                        }
+                    }
                     signatures.extend_from_slice(of);
                 }
                 SigData::WithReturn { sig, ret } => {
@@ -3594,6 +3634,20 @@ impl<'p, 's> Checker<'p, 's> {
         }
         false
     }
+}
+
+/// How far `any_type_in` goes into a type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reach {
+    /// Not into signatures. A type that has one ends the traversal.
+    Members,
+    /// Into signatures too.
+    Signatures,
+    /// Also to what `instantiate` asks a mapper for that the type need not mention: the type
+    /// arguments of the alias of a union or an intersection (`instantiateTypeAlias`), the outer
+    /// type arguments of a single signature type (`getObjectTypeInstantiation`), and the outer
+    /// mapper of a cloned type parameter of a signature (`instantiate_sig`).
+    Lookups,
 }
 
 /// The arguments of `applyToReturnTypes`'s callback.

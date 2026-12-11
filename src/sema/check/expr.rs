@@ -5120,12 +5120,23 @@ impl<'p, 's> Checker<'p, 's> {
         param: &SigParam,
         read: &mut SmallVec<[TypeId; 8]>,
     ) {
-        read.push(param.ty);
-        if let Some((file, declaration)) = param.declaration
-            && let Some(own) = self.mapper_combined_by_instantiate_symbol(sig, param.ty)
-        {
-            let declared = self.type_of_param(file, declaration);
-            self.read_type_arguments_for(declared, own, read);
+        let Some((file, declaration)) = param.declaration else {
+            read.push(param.ty);
+            return;
+        };
+        let of_declaration = matches!(self.types().sig(sig), SigData::Decl { .. });
+        match self.mapper_combined_by_instantiate_symbol(sig, param.ty) {
+            Some(own) => {
+                read.push(param.ty);
+                let declared = self.type_of_param(file, declaration);
+                self.read_type_arguments_for(declared, own, read);
+            }
+            // The declared signature has no mapper in tsgo. Here it has one of identity pairs, and
+            // with it a single signature type in `param.ty` is its first instantiation.
+            None if of_declaration && self.could_contain_type_variables(param.ty) => {
+                read.push(self.type_of_param(file, declaration));
+            }
+            None => read.push(param.ty),
         }
     }
 
@@ -5161,7 +5172,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Adds to `read` what `own` maps each type parameter in `declared` to.
     fn read_type_arguments_for(
-        &self,
+        &mut self,
         declared: TypeId,
         own: MapperId,
         read: &mut SmallVec<[TypeId; 8]>,

@@ -368,8 +368,7 @@ const cases = {
     Atomics.store(state, "shouldServe", 1);
     isListening();
     try {
-      // With lending, the kernel's thread does not tell the carrier.
-      if (!process.env.BUN_JSC_useJSThreadLending) assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      assert.strictEqual(placeOfEnded, state.placeOfBlocked);
       assert.strictEqual(await (await fetch(state.url)).text(), "up");
       assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
     } finally {
@@ -610,6 +609,32 @@ const cases = {
     const bound = () => run.bind(null, ...Array.from({ length: 40 }, (_, i) => ({ i })));
     const threads = [new Thread(bound()), new Thread(bound()), ...many(2, () => new Lock().hold(bound()))];
     assert.deepStrictEqual(joinAll(threads), [780, 780, 780, 780]);
+  },
+
+  "a Thread spins until the one that it has woken has run"() {
+    const state = { asked: 0, answered: 0 };
+    const asker = new Thread(() => {
+      for (let round = 1; round <= 2; round++) {
+        // Until the sleeper has tidied up, for which it is woken anyway.
+        for (const end = Date.now() + 200; Date.now() < end; );
+        Atomics.store(state, "asked", round);
+        Atomics.notify(state, "asked");
+        while (Atomics.load(state, "answered") < round);
+      }
+    });
+    for (let round = 0; round < 2; Atomics.store(state, "answered", ++round)) Atomics.wait(state, "asked", round);
+    asker.join();
+  },
+
+  "native threads keep their affinity"() {
+    const affinityOf = task => fs.readFileSync(`/proc/self/task/${task}/status`, "utf8").match(/Cpus_allowed:.*/)[0];
+    const spin = () => {
+      for (const end = performance.now() + 0.02; performance.now() < end; );
+    };
+    for (let round = 0; round < 300; round++) joinAll(many(32, spin));
+    const meet = barrier(8);
+    const seen = joinAll(many(8, () => (meet(), affinityOf(kernelThread()))));
+    assert.deepStrictEqual(seen, new Array(8).fill(affinityOf(process.pid)));
   },
 
   "each stack ends in a guard"() {

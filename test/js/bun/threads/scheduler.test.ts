@@ -77,6 +77,14 @@ function testCases(command: () => string[], takesAnyOption = true) {
     "%s",
     passesWith(oneCarrier),
   );
+  test.concurrent.each(["a Thread spins until the one that it has woken has run"])(
+    "one core: %s",
+    passesWith({ WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadTimeSlice: "1000000000" }),
+  );
+  test.concurrent.skipIf(process.platform !== "linux").each(["native threads keep their affinity"])(
+    "%s",
+    passesWith(eightCarriers),
+  );
   // Each Thread takes three, so they run out at each step in turn.
   test.concurrent.skipIf(isWindows).each([128, 129, 130])(
     "Threads listen until none of %d descriptors is left",
@@ -96,7 +104,6 @@ function testCases(command: () => string[], takesAnyOption = true) {
     // With this time slice no Thread is overdue, which would add the third carrier too early.
     const twoCarriers = { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadTimeSlice: "1000000" };
     test.concurrent.each(names)("%s", passesWith(twoCarriers));
-    test.concurrent.if(takesAnyOption).each(names)("lending: %s", passesWith({ ...twoCarriers, ...lending }));
   });
 
   describe.if(takesAnyOption)("injected failures", () => {

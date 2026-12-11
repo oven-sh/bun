@@ -4511,6 +4511,8 @@ export {};
 (13,7): error TS2322: Type 'A | B' is not assignable to type 'never'.
   Type 'A' is not assignable to type 'never'.
 (15,7): error TS2322: Type '"z"' is not assignable to type 'never'.
+(18,7): error TS2322: Type 'A | B' is not assignable to type 'never'.
+  Type 'A' is not assignable to type 'never'.
 (19,7): error TS2322: Type '"z" | A | B' is not assignable to type 'never'.
   Type '"z"' is not assignable to type 'never'.
 (20,7): error TS2322: Type 'A | B' is not assignable to type 'never'.

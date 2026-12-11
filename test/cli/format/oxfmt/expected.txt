@@ -191,11 +191,13 @@ FAIL oxfmt ts/quote-props/enums.ts { printWidth: 80, quoteProps: "consistent", s
 FAIL oxfmt ts/quote-props/enums.ts { printWidth: 100, quoteProps: "consistent", singleQuote: true }
 FAIL prettier yaml/yaml/block-scalar-trailing-spaces.yaml { printWidth: 80 }
 FAIL prettier yaml/yaml/block-scalar-trailing-spaces.yaml { printWidth: 100 }
+FAIL prettier yaml/yaml/prose-wrap/more-indented.yaml { printWidth: 80, proseWrap: "always" }
+FAIL prettier yaml/yaml/prose-wrap/more-indented.yaml { printWidth: 100, proseWrap: "always" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80 }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100 }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "always" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "always" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 80, proseWrap: "never" }
 FAIL prettier yaml/yaml/prose-wrap/trailing-spaces.yaml { printWidth: 100, proseWrap: "never" }
-as Prettier prints them: 1526/1570
+as Prettier prints them: 1524/1570
 as oxfmt prints them, in its flavor: 1343/1498

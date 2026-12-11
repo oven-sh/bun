@@ -54,6 +54,11 @@ fn is_inline_node(node: Option<&Node<'_>>) -> bool {
     })
 }
 
+fn starts_with_document_marker(text: &[u8]) -> bool {
+    matches!(text, [b'-', b'-', b'-', rest @ ..] | [b'.', b'.', b'.', rest @ ..]
+        if rest.first().is_none_or(u8::is_ascii_whitespace))
+}
+
 fn has_comments(node: &Node<'_>) -> bool {
     !node.leading_comments.is_empty()
         || !node.middle_comments.is_empty()
@@ -523,8 +528,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         && it.tag.is_none()
                         && it.anchor.is_none()
                         && it.leading_comments.is_empty()
-                        && matches!(self.source(it), [b'-', b'-', b'-', rest @ ..] | [b'.', b'.', b'.', rest @ ..]
-                            if rest.first().is_none_or(u8::is_ascii_whitespace))
+                        && starts_with_document_marker(self.source(it))
                 });
                 // `shouldPrintDocumentHeadEndMarker`
                 if node.directives_end_marker
@@ -562,29 +566,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.print_comments(node.end_comments);
             }
             Kind::DocumentBody => {
-                // At the start of a line, `---` and `...` would end the document. Prettier doesn't indent the lines.
-                let has_marker = self.first_child(node).is_some_and(|it| {
-                    let is_marker = |word: &[u8]| matches!(word, b"---" | b"...");
-                    let is_space = |byte: &u8| byte.is_ascii_whitespace();
-                    let is_at_start = it.leading_comments.is_empty();
-                    let mut lines =
-                        strings::split(self.source(it), b"\n").skip(usize::from(is_at_start));
-                    matches!(it.kind, Kind::Plain | Kind::QuoteDouble | Kind::QuoteSingle)
-                        && match self.prose_wrap {
-                            ProseWrap::Always => self.source(it).split(is_space).any(is_marker),
-                            _ => lines.any(|line| {
-                                let line = line.trim_ascii_start();
-                                is_marker(line.split(is_space).next().unwrap_or_default())
-                            }),
-                        }
-                });
-                if has_marker {
-                    self.start_align(2);
-                }
                 self.print_children(node, is_last_descendant);
-                if has_marker {
-                    self.out.end_indent();
-                }
                 if let (Some(last_child), Some(first_comment)) =
                     (node.children.last(), node.end_comments.first())
                 {
@@ -784,22 +766,56 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
 
     /// `printFlowScalarContent`
     fn print_flow_scalar_content(&mut self, node: &Node<'a>, content: &[u8]) {
+        if node.kind == Kind::Plain
+            && !(node.leading_comments.is_empty() && node.middle_comments.is_empty())
+            && (self.parent(node)).is_some_and(|parent| parent.kind == Kind::DocumentBody)
+            && starts_with_document_marker(content)
+        {
+            self.out.token("  ");
+        }
         // Fast path: most scalars are a single line that's printed unchanged.
         if self.prose_wrap == ProseWrap::Preserve
             && node.position.start.line == node.position.end.line
         {
             return Words::line(content).write_fill(self.out);
         }
-        for (index, words) in self
-            .flow_scalar_line_contents(node.kind, content)
-            .iter()
-            .enumerate()
-        {
+        let has_marker = self.has_marker_at_start_of_line(node, content);
+        if has_marker {
+            self.start_align(2);
+        }
+        let lines = self.flow_scalar_line_contents(node.kind, content);
+        for (index, words) in lines.iter().enumerate() {
             if index > 0 {
                 self.out.hard_line();
             }
             words.write_fill(self.out);
         }
+        if has_marker {
+            self.out.end_indent();
+        }
+    }
+
+    /// At the start of a line, `---` and `...` would end the document. Prettier doesn't indent the lines of a scalar that
+    /// isn't in a mapping or sequence.
+    fn has_marker_at_start_of_line(&self, node: &Node<'a>, content: &[u8]) -> bool {
+        if (self.parent(node)).is_none_or(|parent| parent.kind != Kind::DocumentBody) {
+            return false;
+        }
+        let mut is_after_empty_line = false;
+        strings::split(content, b"\n")
+            .enumerate()
+            .any(|(index, line)| {
+                let line = strings::trim_js_whitespace(line);
+                let was_after_empty_line =
+                    std::mem::replace(&mut is_after_empty_line, line.is_empty());
+                match self.prose_wrap {
+                    ProseWrap::Preserve => index > 0 && starts_with_document_marker(line),
+                    ProseWrap::Never => was_after_empty_line && starts_with_document_marker(line),
+                    ProseWrap::Always => {
+                        strings::split(line, b" ").any(starts_with_document_marker)
+                    }
+                }
+            })
     }
 
     /// `getFlowScalarLineContents`
@@ -883,7 +899,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         } else {
             let mut lines: Vec<Vec<&'a [u8]>> = Vec::new();
             for (index, line) in raw_lines.iter().enumerate() {
-                let words = match text::starts_with_white_space(line) {
+                let is_more_indented = match self.is_oxfmt {
+                    true => text::starts_with_white_space(line),
+                    false => matches!(line.first(), Some(b' ' | b'\t')),
+                };
+                let words = match is_more_indented {
                     // A more-indented line isn't folded, so a line break in it would be part of the value. Prettier
                     // wraps it.
                     true => vec![*line],

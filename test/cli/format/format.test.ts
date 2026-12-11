@@ -2611,7 +2611,8 @@ describe.concurrent("bun fmt", () => {
       [":\n-   a\n", ":\n  - a\n", ": - a\n"],
       // `---` and `...` at the start of a line end the document.
       ["  a\n  --- b\n", "a\n  --- b\n", "a\n--- b\n"],
-      ["# a\n  --- b\n", "# a\n  --- b\n", "# a\n--- b\n"],
+      ["# a\n# b\n  --- c\n", "# a\n# b\n  --- c\n", "# a\n# b\n--- c\n"],
+      ["!!str # a\n  --- b\n", "!!str # a\n  --- b\n", "!!str # a\n--- b\n"],
       ['  "a\n  ... b"\n', '"a\n  ... b"\n', '"a\n... b"\n'],
     ])("%j", async (before, after, byPrettier) => {
       expect(after).not.toBe(byPrettier);
@@ -2636,8 +2637,9 @@ describe.concurrent("bun fmt", () => {
     );
 
     test("a comment between an empty key and its value stays", async () => {
-      const result = await format({ "a.yaml": "?\n  # k\n:\n  a: b\n" }, [], { reads: ["a.yaml"] });
-      expect(result.files).toEqual({ "a.yaml": "?\n  # k\n: a: b\n" });
+      const files = { "a.yaml": "?\n  # k\n:\n  a: b\n", "b.yaml": "?\n# k\n:\n  a: b\n" };
+      const result = await format(files, [], { reads: ["a.yaml", "b.yaml"] });
+      expect(result.files).toEqual({ "a.yaml": "?\n  # k\n: a: b\n", "b.yaml": "?\n# k\n: a: b\n" });
       expect(result.exitCode).toBe(0);
     });
 

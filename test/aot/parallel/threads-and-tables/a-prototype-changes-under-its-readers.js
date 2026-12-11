@@ -20,7 +20,13 @@ class Statics {
 class Heir extends Statics {}
 
 const holders = [Declared.prototype, Assigned.prototype, literal, extended, dictionary, Statics, globalThis];
-const receivers = [new Declared(), new Assigned(), ...[literal, extended, dictionary].map(p => Object.create(p)), Heir, globalThis];
+const receivers = [
+  new Declared(),
+  new Assigned(),
+  ...[literal, extended, dictionary].map(p => Object.create(p)),
+  Heir,
+  globalThis,
+];
 const control = { stop: false, readers: 0 };
 
 function check(found) {
@@ -54,6 +60,11 @@ for (let round = 0; round < 8; round++) {
     holder["in its place" + round] = "wrong";
     holder.member = () => 1;
   }
+}
+for (let round = 0; round < 40; round++) {
+  Object.defineProperty(extended, "member", { get: () => () => 1 });
+  Object.defineProperty(extended, "member", { value: () => 1 });
+  for (let i = 0; i < 20000 && !control.stop; i++);
 }
 control.stop = true;
 console.log(threads.map(thread => thread.join()).join());

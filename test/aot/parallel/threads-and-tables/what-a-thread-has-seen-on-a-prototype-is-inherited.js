@@ -14,7 +14,8 @@ function agrees(prototype, object, key, way, signal) {
     pause.reverse();
   }
   const isThere = prototype.member !== undefined;
-  const isInherited = way === 0 ? object.member !== undefined : way === 1 ? object[key] !== undefined : "member" in object;
+  const isInherited =
+    way === 0 ? object.member !== undefined : way === 1 ? object[key] !== undefined : "member" in object;
   return isInherited || !isThere;
 }
 

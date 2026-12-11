@@ -6,7 +6,15 @@ const hostFunctions = [Math, Number, Reflect, Date.prototype, DataView.prototype
     .filter(value => typeof value === "function" && value !== Math.random && value !== Date),
 );
 const one = () => 1;
-const getters = [() => () => one, index => () => (index < 0 ? null : one), () => (held => () => held)(() => 1)];
+const getters = [
+  () => () => one,
+  index => () => (index < 0 ? null : one),
+  () =>
+    (
+      held => () =>
+        held
+    )(() => 1),
+];
 const makeClass = () =>
   class extends Map {
     #first = 1;

@@ -499,8 +499,47 @@ describe.concurrent("it is found to be shared", () => {
     }).join();
     console.log(list.length === 1);`;
 
+  const refreshedAfterJoin = (runner: string, timer: string) => `
+    (${runner})(() => {
+      const result = new Thread(() => {
+        const log = [];
+        const timer = setTimeout(() =>
+          log.push(1)); // shared
+        return { log, timer: ${timer} };
+      }).join();
+      result.timer.refresh();
+      result.log.push(0); // shared
+    });
+    console.log(true);`;
   const programs: Record<string, Program> = {
     "through untracked code": through(untracked),
+    "a function that the timer of a thread is given later": `
+      import { EventEmitter } from "node:events";
+      const emitter = new EventEmitter();
+      const log = [];
+      const box = { timer: null };
+      emitter.on("timer", timer => timer._onTimeout = () =>
+        log.push(1)); // shared
+      const thread = new Thread(() => {
+        box.timer = setTimeout(() => {});
+        while (box.timer) Bun.sleepSync(1);
+      });
+      while (!box.timer) Bun.sleepSync(1);
+      emitter.emit("timer", box.timer);
+      log.push(0); // shared
+      box.timer = null;
+      thread.join();
+      console.log(log.length === 2);`,
+    "the timer of a thread that has been joined": refreshedAfterJoin("run => run()", "timer"),
+    "the timer of a thread that another has joined": refreshedAfterJoin("run => new Thread(run).join()", "timer"),
+    "a timer that a joined thread has left in a function": refreshedAfterJoin(
+      "run => run()",
+      "{ refresh: () => timer.refresh() }",
+    ),
+    "a timer that a joined thread has left in the library": refreshedAfterJoin(
+      "run => run()",
+      `new CustomEvent("", { detail: timer }).detail`,
+    ),
     "a listener that a thread calls": `
       import { EventEmitter } from "node:events";
       const emitter = new EventEmitter();

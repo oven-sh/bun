@@ -952,12 +952,14 @@ it.skipIf(!isWindows)("a file change after a handled Ctrl+C restarts the program
 
 describe.concurrent("the watch mode of Node.js runs the file in a child process", () => {
   // Like a link named node, this asks for it. `bun --watch` alone does not.
-  const nodeWatchEnv = { ...bunEnv, NODE_OPTIONS: "--watch" };
-  function watch(dir: string, args: string[], env: Record<string, string | undefined> = {}) {
+  const nodeWatch = `--config-file=${join(import.meta.dir, "node-watch-config.json")}`;
+  const watch = (dir: string, args: string[], env?: Record<string, string | undefined>) =>
+    start(dir, [nodeWatch, ...args], env);
+  function start(dir: string, args: string[], env: Record<string, string | undefined> = {}) {
     const proc = spawn({
       cmd: [bunExe(), ...args],
       cwd: dir,
-      env: { ...nodeWatchEnv, ...env },
+      env: { ...bunEnv, ...env },
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",
@@ -973,7 +975,6 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     };
   }
   const waiting = "Waiting for file changes before restarting...\n";
-  const unasked = { NODE_OPTIONS: undefined };
 
   it.skipIf(isWindows)("restarts for a file that changes before the watcher has heard of it", async () => {
     using dir = tempDir("watch-early-change", {
@@ -1018,7 +1019,7 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
       "c.json": JSON.stringify({ nodeOptions: { title: "from-file" }, watch: { watch: true } }),
       "main.js": `console.log(process.title, process.execArgv.join());`,
     });
-    await using bun = watch(String(dir), ["--watch", "--config-file=c.json", "main.js"], unasked);
+    await using bun = start(String(dir), ["--watch", "--config-file=c.json", "main.js"]);
     await bun.waitFor(waiting);
     expect(bun.output()).toStartWith("from-file --title=from-file\n");
   });
@@ -1093,7 +1094,9 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     [["--watch", "run", "dev"]],
   ])("bun %j restarts for what it imports, requires and transpiles", async args => {
     using dir = tempDir("watch-kinds", {
-      "package.json": JSON.stringify({ scripts: { dev: `${JSON.stringify(bunExe())} --watch main.tsx` } }),
+      "package.json": JSON.stringify({
+        scripts: { dev: `${JSON.stringify(bunExe())} ${JSON.stringify(nodeWatch)} --watch main.tsx` },
+      }),
       "tsconfig.json": JSON.stringify({
         compilerOptions: { jsx: "react", jsxFactory: "h", paths: { "@/*": ["./lib/*"] } },
       }),
@@ -1192,19 +1195,23 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     expect(bun.output()).toStartWith(`["--no-deprecation",false]\nCompleted`);
   });
 
-  it.each([[["--watch", "-e", `require("./main.test.js")`]], [["--watch", "test"]], [["--watch-path=.", "test"]]])(
-    "the children of bun %j end with process.execArgv in NODE_OPTIONS",
-    async args => {
-      using dir = tempDir("watch-exec-argv", {
-        "leaf.js": "",
-        "main.test.js": `
+  it.each([
+    [["--watch", "main.test.js"]],
+    [["--watch", "-e", `require("./main.test.js")`]],
+    [["--watch", "test"]],
+    [["--watch-path=.", "test"]],
+  ])("bun %j has the flag in process.execArgv, and its children end with that in NODE_OPTIONS", async args => {
+    using dir = tempDir("watch-exec-argv", {
+      "leaf.js": "",
+      "main.test.js": `
           const env = { ...process.env, NODE_OPTIONS: process.execArgv.map(it => JSON.stringify(it)).join(" ") };
-          console.log("status", require("child_process").spawnSync(process.execPath, ["leaf.js"], { env }).status);`,
-      });
-      await using bun = watch(String(dir), args, unasked);
-      await bun.waitFor("status 0\n");
-    },
-  );
+          const { status } = require("child_process").spawnSync(process.execPath, ["leaf.js"], { env });
+          console.log("flag", process.execArgv[0], "status", status);`,
+    });
+    await using bun = start(String(dir), args);
+    await bun.waitFor("status 0\n");
+    expect(bun.output()).toContain(`flag ${args[0]} status 0\n`);
+  });
 
   it("watches what workers load, and keeps it from the messages of workers and forks", async () => {
     using dir = tempDir("watch-workers", {
@@ -1301,9 +1308,9 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     const ready = Promise.withResolvers<void>();
     let output = "";
     await using proc = spawn({
-      cmd: [bunExe(), "--watch", "main.js"],
+      cmd: [bunExe(), nodeWatch, "main.js"],
       cwd: String(dir),
-      env: nodeWatchEnv,
+      env: bunEnv,
       terminal: { data: (_, chunk) => void ((output += Buffer.from(chunk)).includes("ready") && ready.resolve()) },
     });
     await Promise.race([ready.promise, proc.exited]);
@@ -1336,9 +1343,9 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
       `,
     });
     await using proc = spawn({
-      cmd: [bunExe(), "--watch", "main.js"],
+      cmd: [bunExe(), nodeWatch, "main.js"],
       cwd: String(dir),
-      env: nodeWatchEnv,
+      env: bunEnv,
       terminal: { data() {} },
     });
     const exited = await proc.exited;
@@ -1363,17 +1370,27 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
     expect(bun.output()).toStartWith("in sub\nCompleted");
   });
 
-  it.each(["--watch", "--watch --no-deprecation", "--watch-path=."])("NODE_OPTIONS=%j watches", async options => {
+  it.each(["--watch", "--watch-path=."])("bun ignores NODE_OPTIONS=%j of an env file", async options => {
     using dir = tempDir("watch-node-options", {
-      "main.js": `console.log("ran");`,
-      "options.env": `NODE_OPTIONS="${options}"`,
+      "main.js": `console.log(process.title);`,
+      "options.env": `NODE_OPTIONS="${options} --title=kept"`,
     });
-    await using fromVariable = watch(String(dir), ["main.js"], { NODE_OPTIONS: options });
-    await using fromFile = watch(String(dir), ["--env-file=options.env", "main.js"], unasked);
-    for (const bun of [fromVariable, fromFile]) {
-      await bun.waitFor(waiting);
-      expect(bun.output()).toStartWith("ran\nCompleted");
-    }
+    await using bun = start(String(dir), ["--env-file=options.env", "main.js"], { NODE_OPTIONS: undefined });
+    await bun.waitFor("kept\n");
+    expect(await bun.proc.exited).toBe(0);
+  });
+
+  it("reports a --watch-path without a value in NODE_OPTIONS", async () => {
+    using dir = tempDir("watch-path-no-value", { "main.js": "" });
+    await using proc = spawn({
+      cmd: [bunExe(), "main.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_OPTIONS: "--watch-path --no-deprecation" },
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("--watch-path requires an argument");
+    expect(exitCode).toBe(9);
   });
 
   it.skipIf(isWindows)("hands the descriptors it was started with to the program", async () => {
@@ -1384,9 +1401,9 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
       "five": "55555",
     });
     await using proc = spawn({
-      cmd: ["sh", "-c", `exec "$0" --watch main.js 3<three 5<five`, bunExe()],
+      cmd: ["sh", "-c", `exec "$0" "$1" main.js 3<three 5<five`, bunExe(), nodeWatch],
       cwd: String(dir),
-      env: nodeWatchEnv,
+      env: bunEnv,
       stdio: ["ignore", "pipe", "inherit"],
     });
     try {
@@ -1405,7 +1422,7 @@ describe.concurrent("the watch mode of Node.js runs the file in a child process"
       "main.js": `console.log("read", require("fs").readFileSync("data/a.txt", "utf8"));`,
       "data/a.txt": "1",
     });
-    await using bun = watch(String(dir), ["run", "--watch-path=data", "main.js"], unasked);
+    await using bun = start(String(dir), ["run", "--watch-path=data", "main.js"]);
     await bun.waitFor("read 1\n");
     await bun.write("data/a.txt", "2");
     await bun.waitFor("read 2\n");

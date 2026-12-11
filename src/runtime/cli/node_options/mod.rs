@@ -871,14 +871,21 @@ fn load_preset(variable: Option<&[u8]>) -> &'static [&'static [u8]] {
     }
     let config = config_file::load(&exec_argv);
 
-    let mut text = config.node_options;
+    let split = |text: &[u8]| {
+        split_environment_variable(text).unwrap_or_else(|error| exit_with_error(error.as_bytes()))
+    };
+    let mut words = split(&config.node_options);
     let of_environment = variable.map(<[u8]>::to_vec);
-    if let Some(more) = of_environment.or_else(|| node_options_of_env_files(&exec_argv)) {
-        text.push(b' ');
-        text.extend_from_slice(&more);
+    if let Some(text) = of_environment.or_else(|| node_options_of_env_files(&exec_argv)) {
+        let more = split(&text);
+        let mut more: Vec<&[u8]> = more.iter().map(Vec::as_slice).collect();
+        // Next.js puts the `process.execArgv` of `bun --watch` here, for children that have to end.
+        // A `--watch-path` without a value stays to be reported: `without` would drop the flag after it.
+        if runs_among_processes_of_bun() && parse(&more, Source::Environment).error.is_none() {
+            more = super::watch_mode::without(&more, &["--watch"], &["--watch-path"]);
+        }
+        words.extend(more.into_iter().map(<[u8]>::to_vec));
     }
-    let words =
-        split_environment_variable(&text).unwrap_or_else(|error| exit_with_error(error.as_bytes()));
 
     let mut preset = Vec::new();
     for (words, source) in [
@@ -1110,7 +1117,7 @@ pub(crate) fn only_node_asks_to_watch() -> bool {
     })
 }
 
-/// A process that starts itself again knows no `--watch-path`, and would hand `NODE_OPTIONS=--watch` to its children.
+/// A process that starts itself again knows no `--watch-path`, and would hand a config file that asks to watch to its children.
 #[cold]
 pub(crate) fn needs_watch_mode_of_node() -> bool {
     removable_body!(NodeOptions, ReturnDefault, {

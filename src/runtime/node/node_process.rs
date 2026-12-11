@@ -381,12 +381,7 @@ mod _impl {
         // we re-parse the process argv to extract execArgv, since this is a very uncommon operation
         // it isn't worth doing this as a part of the CLI
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
-        let mut words = crate::cli::node_options::exec_argv_words(&argv);
-        if !crate::cli::node_options::is_node() {
-            // A program that Node watches doesn't see them either, and hands this list to its children.
-            words = crate::cli::watch_mode::without(&words, &["--watch"], &["--watch-path"]);
-        }
-        let args: Vec<BunString> = words
+        let args: Vec<BunString> = crate::cli::node_options::exec_argv_words(&argv)
             .into_iter()
             .map(|arg| {
                 if arg.starts_with(b"--aot-graph-fd=") {

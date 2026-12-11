@@ -3882,6 +3882,24 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return Ternary::of(is_related);
         }
+        // The texts alone decide it. Such a comparison isn't stored, and `r.relation_count` doesn't count it.
+        if let TypeData::Template { texts, .. } = original_td
+            && relation != Relation::Identity
+            && self.is_definitely_not_related_to_template_literal(original_sd, texts, relation)
+        {
+            if REPORT {
+                let (source, _) = self.normalized_as(original_source, original_sd, false);
+                self.report_error_results(
+                    r,
+                    original_source,
+                    original_target,
+                    source,
+                    original_target,
+                    head,
+                );
+            }
+            return Ternary::FALSE;
+        }
         // The recursion stops here.
         if REPORT && self.is_stack_low() {
             self.report_error_results(
@@ -9727,6 +9745,65 @@ impl<'p, 's> Checker<'p, 's> {
         );
         let (start, end) = (ss.len().min(ts.len()), se.len().min(te.len()));
         ss[..start] != ts[..start] || se[se.len() - end..] != te[te.len() - end..]
+    }
+
+    /// `isDefinitelyNotRelatedToTemplateLiteral`: the texts of the source with the data `sd` can't fit `target`, the
+    /// texts of a template literal type. True only if `is_type_matched_by_template_literal_type` finds no match and no
+    /// other rule of the relation relates the two.
+    fn is_definitely_not_related_to_template_literal(
+        &self,
+        sd: &TypeData,
+        target: &[Atom],
+        relation: Relation,
+    ) -> bool {
+        let atoms = &self.atoms();
+        let last = target.len() - 1;
+        let target_ends = || (atoms.bytes(target[0]), atoms.bytes(target[last]));
+        match sd {
+            // `TypeFlagsStringLiteral`, which a string enum member has too.
+            TypeData::StringLit { value, .. }
+            | TypeData::EnumLit {
+                value: EnumValue::String(value),
+                ..
+            } => {
+                let (value, (target_start, target_end)) = (atoms.bytes(*value), target_ends());
+                if value.len() < target_start.len() + target_end.len()
+                    || !value.starts_with(target_start)
+                    || !value.ends_with(target_end)
+                {
+                    return true;
+                }
+                // Each middle text of the target that isn't empty occurs in the rest of the source, in order.
+                let mut middle = &value[target_start.len()..value.len() - target_end.len()];
+                for &delimiter in &target[1..last] {
+                    let delimiter = atoms.bytes(delimiter);
+                    if !delimiter.is_empty() {
+                        let Some(at) = bun_core::strings::index_of(middle, delimiter) else {
+                            return true;
+                        };
+                        middle = &middle[at + delimiter.len()..];
+                    }
+                }
+                false
+            }
+            TypeData::Template { texts, types } => {
+                if relation == Relation::Comparable {
+                    return self.templates_definitely_unrelated(texts, target);
+                }
+                let (source_start, source_end) =
+                    (atoms.bytes(texts[0]), atoms.bytes(texts[texts.len() - 1]));
+                let (target_start, target_end) = target_ends();
+                if source_start.starts_with(target_start) && source_end.ends_with(target_end) {
+                    return false;
+                }
+                // A placeholder that is a type variable or another instantiable type can be related by another rule.
+                types.iter().all(|&t| {
+                    let flags = self.flags(t);
+                    flags & tf::PRIMITIVE != 0 && flags & tf::INSTANTIABLE == 0
+                })
+            }
+            _ => false,
+        }
     }
 
     /// `isTypeMatchedByTemplateLiteralType`. `compare` is `compareTypes`, reduced to "isn't `TernaryFalse`".

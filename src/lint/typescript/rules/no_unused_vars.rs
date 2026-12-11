@@ -8,7 +8,7 @@ use bun_lint::utils::oxlint::AmbientAncestors;
 use bun_lint::utils::ts_scope::{
     SymbolSet, UsedMarks, Variable, VariableAnalysis, collect_unused_variables, collect_variables,
     has_rest_sibling, is_defined_in_array_pattern, is_referenced_in_array_pattern,
-    is_type_only_reference, is_used_global_variable,
+    is_type_only_reference, is_used_global_variable, reference_contains_type_query,
 };
 use bun_lint::utils::ts_utils::is_definition_file;
 use bun_lint_eslint::rules::no_unused_vars::{
@@ -1553,12 +1553,17 @@ impl NoUnusedVars {
             {
                 message_text("assigned a value but never used", &hint_for_vars())
             }
-            Some(Declaration::Var(_)) if is_only_used_as_type => [
-                pronoun.as_bytes(),
-                b" is declared but only used as a type.",
-                hint_for_vars().as_bytes(),
-            ]
-            .concat(),
+            // oxlint's `has_reference_used_as_type_query`: a type reference such as `make<A>()` doesn't count.
+            Some(Declaration::Var(_))
+                if variable.references().any(reference_contains_type_query) =>
+            {
+                [
+                    pronoun.as_bytes(),
+                    b" is declared but only used as a type.",
+                    hint_for_vars().as_bytes(),
+                ]
+                .concat()
+            }
             Some(Declaration::Var(_) | Declaration::TypeParam(_)) => {
                 message_text("declared but never used", &hint_for_vars())
             }

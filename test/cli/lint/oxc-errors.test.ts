@@ -5970,6 +5970,75 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
       ["jsx tsx", "<\\u0061-b />;", []],
     ],
   ],
+  [
+    "no-unused-vars says a variable is only used as a type when it is used in `typeof`",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<A>();\ntype A = { a: 1 };",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. Unused type aliases should start with a '_'. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<A>();\ninterface A { a: 1 }",
+        [
+          "eslint(no-unused-vars) | Interface 'A' is declared but never used. Unused interfaces should start with a '_'. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nlet A = make<A>();\ntype A = { a: 1 };",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. Unused type aliases should start with a '_'. | Consider removing this declaration. | 35+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<typeof A>();",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. Unused variables should start with a '_'. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<A & typeof A>();\ntype A = { a: 1 };",
+        [
+          "eslint(no-unused-vars) | Type alias is declared but only used as a type. Unused type aliases should start with a '_'. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "const a: typeof a = 1;",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. Unused variables should start with a '_'. | Consider removing this declaration. | 6+1 'a' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(a: typeof a) {}",
+        [
+          "eslint(no-unused-vars) | Parameter 'a' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'a' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(a: unknown): a is string { return true; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'a' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'a' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "let a: typeof a = 1;\na = 2;",
+        [
+          "eslint(no-unused-vars) | Variable 'a' is assigned a value but never used. Unused variables should start with a '_'. | Did you mean to use this variable? | 4+1 'a' is declared here | 21+1 it was last assigned here",
+        ],
+      ],
+    ],
+  ],
 ];
 
 describe.concurrent("bun lint with .oxlintrc.json", () => {

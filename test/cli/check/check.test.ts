@@ -20084,6 +20084,288 @@ export function f<${each(i => `X${i} extends "a" | "b"`)}>() {
       },
     );
 
+    // The inner call has a contextual type, so what it infers for `Entity` from that type is a union (TypeScript 7.1.1-rc).
+    // Instantiating the contextual type of the inner object literal with that union takes more than 5,000,000
+    // instantiations: TS2589 at the literal, once. The types are those of mikro-orm's `em.create`. A debug build takes
+    // too long for so many instantiations.
+    test.skipIf(isDebug || isASAN)(
+      "reports TS2589 once, at an object literal whose contextual type takes too many instantiations",
+      async () => {
+        using dir = project({
+          "a.ts": `declare class EntitySchema<Entity = any, Base = never> {
+  private e: Entity;
+  private b: Base;
+}
+declare class Raw {
+  private readonly __alias?: string;
+}
+declare class ScalarReference<Value> {
+  private value?: Value;
+  unwrap(): Value;
+}
+declare class Reference<T extends object> {
+  private entity: T;
+  unwrap(): T;
+}
+type InternalKeys =
+  | 'EntityRepositoryType'
+  | 'PrimaryKeyProp'
+  | 'OptionalProps'
+  | 'EagerProps'
+  | 'HiddenProps'
+  | 'IndexHints'
+  | '__selectedType'
+  | '__loadedType';
+export type CleanKeys<T, K extends keyof T, B extends boolean = false> = T[K] & {} extends Function
+  ? never
+  : K extends symbol | InternalKeys
+    ? never
+    : B extends true
+      ? T[K] & {} extends Scalar
+        ? never
+        : K
+      : K;
+export type IsUnknown<T> = T extends unknown ? (unknown extends T ? true : never) : never;
+export type IsAny<T> = 0 extends 1 & T ? true : false;
+type CollectionShape<T = any> = { [k: number]: T; readonly [CollectionBrand]: true };
+type ReferenceShape<T = any> = { unwrap(): T };
+type IsUnion<T, U = T> = T extends any ? ([U] extends [T] ? false : true) : false;
+declare const EntityRepositoryType: unique symbol;
+declare const PrimaryKeyProp: unique symbol;
+declare const CollectionBrand: unique symbol;
+declare const OptionalProps: unique symbol;
+declare const EagerProps: unique symbol;
+declare const HiddenProps: unique symbol;
+export type EntityName<T = any> = EntityClass<T> | EntityCtor<T> | EntitySchema<T, any>;
+declare const IndexHints: unique symbol;
+export type Opt<T = unknown> = T & Opt.Brand;
+export declare namespace Opt {
+  const __optional: unique symbol;
+  export interface Brand {
+    [__optional]?: 1;
+  }
+}
+export type RequiredNullable<T = never> = (T & RequiredNullable.Brand) | null;
+export declare namespace RequiredNullable {
+  const __requiredNullable: unique symbol;
+  export interface Brand {
+    [__requiredNullable]?: 1;
+  }
+}
+declare const __selectedType: unique symbol;
+declare const __loadedType: unique symbol;
+export type UnwrapPrimary<T> = T extends Scalar ? T : T extends ReferenceShape<infer U> ? Primary<U> : Primary<T>;
+type PrimaryPropToType<T, Keys extends (keyof T)[]> = {
+  [Index in keyof Keys]: UnwrapPrimary<T[Keys[Index]]>;
+};
+type ReadonlyPrimary<T> = T extends any[] ? Readonly<T> : T;
+export type Primary<T> =
+  IsAny<T> extends true
+    ? any
+    : T extends { [PrimaryKeyProp]?: infer PK }
+      ? PK extends undefined
+        ? Omit<T, typeof PrimaryKeyProp>
+        : PK extends keyof T
+          ? ReadonlyPrimary<UnwrapPrimary<T[PK]>>
+          : PK extends (keyof T)[]
+            ? ReadonlyPrimary<PrimaryPropToType<T, PK>>
+            : PK
+      : T extends { _id?: infer PK }
+        ? ReadonlyPrimary<PK> | string
+        : T extends { id?: infer PK }
+          ? ReadonlyPrimary<PK>
+          : T extends { uuid?: infer PK }
+            ? ReadonlyPrimary<PK>
+            : T;
+export type PrimaryProperty<T> = T extends { [PrimaryKeyProp]?: infer PK }
+  ? PK extends keyof T
+    ? PK
+    : PK extends any[]
+      ? PK[number]
+      : never
+  : T extends { _id?: any }
+    ? T extends { id?: any }
+      ? 'id' | '_id'
+      : '_id'
+    : T extends { id?: any }
+      ? 'id'
+      : T extends { uuid?: any }
+        ? 'uuid'
+        : never;
+export type Scalar =
+  | boolean
+  | number
+  | string
+  | bigint
+  | symbol
+  | Date
+  | RegExp
+  | Uint8Array
+  | { toHexString(): string };
+export type EntityClass<T = any> = Function & { prototype: T };
+type PolymorphicPrimaryInner<T> = T extends object
+  ? Primary<T> extends readonly [infer First, infer Second, ...infer Rest]
+    ? readonly [string, First, Second, ...Rest] | [string, First, Second, ...Rest]
+    : readonly [string, Primary<T>] | [string, Primary<T>]
+  : never;
+export type PolymorphicPrimary<T> = true extends IsUnion<T> ? PolymorphicPrimaryInner<T> : never;
+export type EntityDataPropValue<T> = T | Primary<T> | PolymorphicPrimary<T>;
+type ExpandRequiredEntityProp<T, I, C extends boolean> =
+  T extends Record<string, any> ? ExpandRequiredEntityPropObject<T, I, C> | EntityDataPropValue<ExpandProperty<T>> : T;
+type ExpandRequiredEntityPropObject<T, I = never, C extends boolean = false> = {
+  [K in keyof T as RequiredKeys<T, K, I>]:
+    | RequiredEntityDataProp<ExpandProperty<T[K]>, T, C>
+    | EntityDataPropValue<ExpandProperty<T[K]>>;
+} & {
+  [K in keyof T as OptionalKeys<T, K, I>]?:
+    | RequiredEntityDataProp<ExpandProperty<T[K]>, T, C>
+    | EntityDataPropValue<ExpandProperty<T[K]>>
+    | null
+    | undefined;
+};
+type NonArrayObject = object & { [Symbol.iterator]?: never };
+export type RequiredEntityDataProp<T, O, C extends boolean> = T extends Date
+  ? string | Date
+  : Exclude<T, null> extends RequiredNullable.Brand
+    ? T | null
+    : T extends Scalar
+      ? T
+      : T extends ScalarReference<infer U>
+        ? RequiredEntityDataProp<U, O, C>
+        : T extends { __runtime?: infer Runtime; __raw?: infer Raw }
+          ? C extends true
+            ? Raw
+            : Runtime
+          : T extends LazyRef.Brand<infer U>
+            ? RequiredEntityDataNested<U, O, C>
+            : T extends ReferenceShape<infer U>
+              ? RequiredEntityDataNested<U, O, C>
+              : T extends CollectionShape<infer U>
+                ? U | U[] | RequiredEntityDataNested<U & object, O, C> | RequiredEntityDataNested<U & object, O, C>[]
+                : T extends readonly (infer U)[]
+                  ? [U] extends [NonArrayObject]
+                    ? U | U[] | RequiredEntityDataNested<U, O, C> | RequiredEntityDataNested<U, O, C>[]
+                    : U[] | RequiredEntityDataNested<U, O, C>[]
+                  : RequiredEntityDataNested<T, O, C>;
+export type RequiredEntityDataNested<T, O, C extends boolean> = T extends any[]
+  ? Readonly<T>
+  : RequiredEntityData<T, O> | ExpandRequiredEntityProp<T, O, C>;
+type ExplicitlyOptionalProps<T> =
+  | (T extends { [OptionalProps]?: infer K } ? K : never)
+  | ({ [K in keyof T]: T[K] extends Opt ? K : never }[keyof T] & {});
+type NullableKeys<T, V = null> = { [K in keyof T]: unknown extends T[K] ? never : V extends T[K] ? K : never }[keyof T];
+type RequiredNullableKeys<T> = {
+  [K in keyof T]: Exclude<T[K], null> extends RequiredNullable.Brand ? K : never;
+}[keyof T];
+type ProbablyOptionalProps<T> =
+  | PrimaryProperty<T>
+  | ExplicitlyOptionalProps<T>
+  | Exclude<NonNullable<NullableKeys<T, null | undefined>>, RequiredNullableKeys<T>>;
+type RestoreOptUnknown<T> = [Exclude<T, null | undefined>] extends [Opt.Brand]
+  ? [Opt.Brand] extends [Exclude<T, null | undefined>]
+    ? unknown
+    : T
+  : T;
+type IsOptional<T, K extends keyof T, I> = T[K] extends CollectionShape
+  ? true
+  : ExtractType<T[K]> extends I
+    ? true
+    : K extends ProbablyOptionalProps<T>
+      ? true
+      : false;
+type RequiredKeys<T, K extends keyof T, I> = IsOptional<T, K, I> extends false ? CleanKeys<T, K> : never;
+type OptionalKeys<T, K extends keyof T, I> = IsOptional<T, K, I> extends false ? never : CleanKeys<T, K>;
+export type RequiredEntityData<T, I = never, C extends boolean = false> = {
+  [K in keyof T as RequiredKeys<T, K, I>]:
+    | RestoreOptUnknown<T[K]>
+    | RequiredEntityDataProp<T[K], T, C>
+    | Primary<T[K]>
+    | PolymorphicPrimary<T[K]>
+    | Raw;
+} & {
+  [K in keyof T as OptionalKeys<T, K, I>]?:
+    | RestoreOptUnknown<T[K]>
+    | RequiredEntityDataProp<T[K], T, C>
+    | Primary<T[K]>
+    | PolymorphicPrimary<T[K]>
+    | Raw
+    | null;
+};
+export type LazyRef<T extends object> =
+  IsAny<T> extends true ? LazyRef.Brand<T> : { [K in PrimaryProperty<T> & keyof T]: T[K] } & LazyRef.Brand<T>;
+export declare namespace LazyRef {
+  const __lazyRef: unique symbol;
+  export interface Brand<T> {
+    [__lazyRef]?: (arg: T) => T;
+  }
+}
+type NotLazyRef<U, Fallback> = IsAny<U> extends true ? U : Fallback;
+export type EntityRef<T extends object> =
+  true extends IsUnknown<PrimaryProperty<T>>
+    ? Reference<T>
+    : IsAny<T> extends true
+      ? Reference<T>
+      : { [K in PrimaryProperty<T> & keyof T]: T[K] } & Reference<T>;
+export type Ref<T> = T extends any
+  ? IsAny<T> extends true
+    ? Reference<T & object>
+    : T extends Scalar
+      ? ScalarReference<T>
+      : EntityRef<T & object>
+  : never;
+export type EntityCtor<T = any> = abstract new (...args: any[]) => T;
+type ExtractType<T> =
+  T extends CollectionShape<infer U>
+    ? U
+    : T extends ReferenceShape<infer U>
+      ? U
+      : T extends Ref<infer U>
+        ? U
+        : T extends readonly (infer U)[]
+          ? U
+          : T;
+export type ExpandProperty<T> = ExpandPropertyOf<T, T>;
+type ExpandPropertyOf<T, R> =
+  T extends LazyRef.Brand<infer U>
+    ? unknown extends U
+      ? NotLazyRef<U, NonNullable<R>>
+      : NonNullable<U>
+    : T extends ReferenceShape<infer U>
+      ? NonNullable<U>
+      : T extends CollectionShape<infer U>
+        ? NonNullable<U>
+        : T extends (infer U)[]
+          ? NonNullable<U>
+          : NonNullable<T>;
+export type IsSubset<T, U> = keyof U extends keyof T
+  ? {}
+  : string extends keyof U
+    ? {}
+    : { [K in keyof U as K extends keyof T ? never : CleanKeys<U, K>]: never };
+interface Article { id: number; slug: string; title: string; [PrimaryKeyProp]?: 'id' }
+interface Video { id: number; slug: string; url: string; [PrimaryKeyProp]?: 'id' }
+interface Bookmark { id: number; bookmarkable: Article | Video; [PrimaryKeyProp]?: 'id' }
+declare const Video: EntityName<Video>;
+declare const Bookmark: EntityName<Bookmark>;
+declare function create<
+    Entity extends object,
+    Convert extends boolean = false,
+    Data extends RequiredEntityData<Entity, never, Convert> = RequiredEntityData<Entity, never, Convert>,
+  >(
+    entityName: EntityName<Entity>,
+    data: Data & IsSubset<RequiredEntityData<Entity, never, Convert>, Data>,
+  ): Entity;
+create(Bookmark, { bookmarkable: create(Video, { slug: 's1', url: 'v1' }) });
+`,
+        });
+        const { stdout, exitCode } = await check(dir);
+        expect(stdout).toBe(
+          "a.ts(264,48): error TS2589: Type instantiation is excessively deep and possibly infinite.",
+        );
+        expect(exitCode).toBe(1);
+      },
+    );
+
     test("computes keyof of a mapped type with an `as` clause again after the intersection it reads is reduced", async () => {
       const filler = [0, 1, 2].map(
         i => `type F${i}<T> = T extends any ? { v${i}: T } : never;\ndeclare let f${i}: F${i}<N>;\n`,

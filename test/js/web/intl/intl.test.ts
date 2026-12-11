@@ -126,6 +126,25 @@ describe.skipIf(!hasSnapshotICU)("Intl.DateTimeFormat in other calendars", () =>
     expect(partsOf(format, Temporal.PlainDate.from("1500-01-01"))).toMatchObject({ month: "1", day: "1" });
   });
 
+  // intl-golden/differences/calendars.json has only a checksum for many.
+  test.each([
+    ["buddhist", (year: number) => year + 543],
+    ["japanese", (year: number) => (year < 1 ? 1 - year : year)],
+    ["roc", (year: number) => 1912 - year],
+  ] as const)("%s from the first year to 1582", (calendar, yearOf) => {
+    const format = new Intl.DateTimeFormat("en", { ...numeric, calendar });
+    const last = Temporal.PlainDate.from("1582-12-31");
+    const wrong: unknown[] = [];
+    for (let date = Temporal.PlainDate.from("-271821-04-21"); Temporal.PlainDate.compare(date, last) < 0;) {
+      const { month, day, year } = partsOf(format, date);
+      const expected = `${yearOf(date.year)}-${date.month}-${date.day}`;
+      if (`${year}-${month}-${day}` !== expected) wrong.push([date.toString(), `${year}-${month}-${day}`, expected]);
+      // Each year near the end, and every 1,000th before.
+      date = date.add({ days: date.year < -1000 ? 365_243 : 367 });
+    }
+    expect(wrong).toEqual([]);
+  });
+
   test("a range before 1582", () => {
     const format = new Intl.DateTimeFormat("en", { ...numeric, calendar: "buddhist" });
     expect(format.formatRange(Date.UTC(1500, 0, 1), Date.UTC(1500, 0, 5))).toBe("1/1/2043 – 1/5/2043 BE");
@@ -134,7 +153,9 @@ describe.skipIf(!hasSnapshotICU)("Intl.DateTimeFormat in other calendars", () =>
   describe.each(["chinese", "dangi"])("%s", calendar => {
     const format = new Intl.DateTimeFormat("en", { ...numeric, calendar });
 
-    test.each([-271000, -100000, 2023, 100000, 275000])("the days of the year %d", year => {
+    // Those that intl-golden/differences/calendars.json has only a checksum for are among these.
+    const years = [-271000, -251541, -198342, -179057, -100000, -1199];
+    test.each([...years, 2023, 100000, 116839, 133854, 197886, 211117, 275000])("the days of the year %d", year => {
       let date = Temporal.PlainDate.from({ year, month: 1, day: 1 });
       const read = () => {
         const { month, day, relatedYear } = partsOf(format, date);

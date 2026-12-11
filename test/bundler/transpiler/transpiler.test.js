@@ -107,6 +107,19 @@ describe("Bun.Transpiler", () => {
     }).toThrow("Unexpected hi");
   });
 
+  it("reads a macro option that is a string as JSON.parse does", () => {
+    expect(() => new Bun.Transpiler({ macro: `{"react-relay": {"graphql": "bun-macro-relay"}}` })).not.toThrow();
+    const refused = {
+      [`{'react-relay': {'graphql': 'bun-macro-relay'}}`]: "JSON strings must use double quotes",
+      [`{"react-relay": {"graphql": "\\x41"}}`]: "Syntax Error",
+      [`{"react-relay": {"graphql": "bun-macro-relay"}} x`]: "Unexpected x",
+      [`\ufeff{"react-relay": {"graphql": "bun-macro-relay"}}`]: "Unexpected \ufeff",
+    };
+    for (const [macro, message] of Object.entries(refused)) {
+      expect(() => new Bun.Transpiler({ macro })).toThrow(message);
+    }
+  });
+
   it("normalizes \\r\\n", () => {
     ts.expectPrinted_("console.log(`\r\n\r\n\r\n`)", "console.log(`\n\n\n`);\n");
   });

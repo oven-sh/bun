@@ -996,7 +996,14 @@ impl<'a> Transpiler<'a> {
 
         let source: &'p bun_ast::Source<'p> = arena.alloc('brk: {
             if let Some(virtual_source) = this_parse.virtual_source {
-                break 'brk virtual_source.clone_in(arena);
+                let mut source = virtual_source.clone_in(arena);
+                // Text that is parsed as a json module loses one leading byte order mark here, as a file does where it is read. The run time asks for the file only and gets the text as it is.
+                if let (false, options::Loader::Json, std::borrow::Cow::Borrowed(text)) =
+                    (RETURN_FILE_ONLY, loader, &source.contents)
+                {
+                    source.contents = std::borrow::Cow::Borrowed(strings::without_utf8_bom(text));
+                }
+                break 'brk source;
             }
 
             if let Some(client_entry_point) = client_entry_point_ {
@@ -1423,7 +1430,7 @@ fn parse_data_loader<'a>(
             }
         }
         options::Loader::Json => {
-            match bun_parsers::json::parse_json_into_arena(source, log, arena) {
+            match bun_parsers::json::parse_json_text_into_arena(source, log, arena) {
                 Ok(e) => e,
                 Err(_) => return None,
             }
@@ -2302,10 +2309,19 @@ impl<'a> Transpiler<'a> {
         let file_path_text: &'static [u8] = crate::linker::dupe(file_path_ref.text);
         let file_path_ext: &'static [u8] = crate::linker::dupe(file_path_ref.name().ext);
 
-        // Step 1. Parse & scan
-        let loader = self.options.loader(file_path_ext);
-
         let mut file_path = Fs::Path::init(file_path_text);
+
+        // Step 1. Parse & scan
+        let loader = match self.options.loader(file_path_ext) {
+            // package.json, tsconfig.*.json and jsconfig.*.json are JSONC, as in a bundle and at run time.
+            options::Loader::Json => {
+                use Fs::PathResolverExt as _;
+                file_path
+                    .loader(&self.options.loaders)
+                    .unwrap_or(options::Loader::Json)
+            }
+            loader => loader,
+        };
 
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let rel = bun_paths::Path::relative(top_level_dir, file_path_text);

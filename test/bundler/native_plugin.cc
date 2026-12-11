@@ -181,6 +181,29 @@ plugin_impl_baz(const OnBeforeParseArguments *args,
   plugin_impl_with_needle(args, result, "baz");
 }
 
+// Hands the text of the file back behind a UTF-8 byte order mark, as a plugin
+// does that reads the file itself.
+extern "C" BUN_PLUGIN_EXPORT void
+plugin_impl_byte_order_mark(const OnBeforeParseArguments *args,
+                            OnBeforeParseResult *result) {
+  if (result->fetchSourceCode(args, result) != 0) {
+    exit(1);
+  }
+  size_t len = result->source_len + 3;
+  char *new_source = (char *)malloc(len);
+  if (new_source == nullptr) {
+    exit(1);
+  }
+  memcpy(new_source, "\xEF\xBB\xBF", 3);
+  memcpy(new_source + 3, result->source_ptr, result->source_len);
+  result->source_ptr = (uint8_t *)new_source;
+  result->source_len = len;
+  result->plugin_source_code_context =
+      compilation_ctx_new(new_source, len, nullptr);
+  result->free_plugin_source_code_context =
+      (void (*)(void *))compilation_ctx_free;
+}
+
 extern "C" void finalizer(napi_env env, void *data, void *hint) {
   External *external = (External *)data;
   if (external != nullptr) {

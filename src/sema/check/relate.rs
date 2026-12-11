@@ -3984,7 +3984,11 @@ impl<'p, 's> Checker<'p, 's> {
         let (sd, td) = (self.data(source), self.data(target));
         // `ObjectFlagsJSLiteral` on the target itself: without noImplicitAny a JS literal accepts any property.
         if self.has_js_literal_flag(target) {
-            return false;
+            // The file that the source is written in is the one that reads the target.
+            let written_in = self.symbol_declaration_of_object_type(source);
+            if !written_in.is_some_and(|it| self.reports_implicit_any(it.0)) {
+                return false;
+            }
         }
         // A target that accepts anything accepts any object literal, but not any JSX attribute.
         let is_jsx =

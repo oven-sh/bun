@@ -63,17 +63,10 @@ impl<'s> Checker<'_, 's> {
     }
 
     pub(in crate::check) fn no_unchecked_indexed_access_at(&self, node: AccessNode) -> bool {
-        let file = match node {
-            AccessNode::IndexedAccessType(file, _)
-            | AccessNode::ElementAccess(file, _)
-            | AccessNode::PropertyName(file, _)
-            | AccessNode::BindingName(file, _)
-            | AccessNode::Name((file, _, _)) => file,
-            AccessNode::None | AccessNode::Other => {
-                return self.files.options.no_unchecked_indexed_access;
-            }
-        };
-        self.module_options(file).no_unchecked_indexed_access
+        match node.file() {
+            Some(file) => self.module_options(file).no_unchecked_indexed_access,
+            None => self.files.options.no_unchecked_indexed_access,
+        }
     }
 
     pub(in crate::check) fn property_type_in(
@@ -155,6 +148,21 @@ impl<'s> Checker<'_, 's> {
 
     pub(in crate::check) fn reports_implicit_any(&self, file: FileId) -> bool {
         self.module_options(file).no_implicit_any && !self.is_inferred_file(file)
+    }
+
+    /// True if an untyped file assigns `ty` to `module.exports` and stores `name` beside it: `module.exports.b = b`.
+    pub(in crate::check) fn is_stored_beside_module_exports(
+        &mut self,
+        ty: TypeId,
+        name: Atom,
+    ) -> bool {
+        let declared =
+            (self.parts(ty).iter()).find_map(|&part| self.symbol_declaration_of_object_type(part));
+        let Some((file, ..)) = declared else {
+            return false;
+        };
+        let assigned = (self.files()).module_exports_with_name_beside(file, name);
+        assigned.is_some_and(|assigned| self.type_of_symbol(assigned) == ty)
     }
 
     pub(in crate::check) fn follows_variables_that_start_empty(&self, file: FileId) -> bool {

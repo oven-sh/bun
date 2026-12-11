@@ -2,6 +2,7 @@
 // build, nor of the module "bun" where Bun's types aren't installed, so a wrong use of one is the build's alone to report.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "node:path";
 import { test } from "./supported";
 
 const source = `export function ok(): number {
@@ -97,6 +98,15 @@ const programs: Record<string, { files: Record<string, string>; errors: string[]
     },
     errors: [],
   },
+  // The literal is of a JavaScript file, which nobody checks. The file that reads it is the program's own TypeScript.
+  "a name that an object literal of the program's JavaScript does not have": {
+    files: {
+      "settings.cjs": `module.exports = { port: 1 };\n`,
+      "main.ts": `import settings from "./settings.cjs";\nconsole.log(settings.port, settings.absent);\n`,
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...JSON.parse(strict).compilerOptions, allowJs: true } }),
+    },
+    errors: ["main.ts(2,37): TS2339"],
+  },
   "an int32 without Bun's types": {
     files: {
       "main.ts": `import type { int32 } from "bun";\nclass Cursor {\n  column: int32 = "zero";\n}\nconsole.log(new Cursor().column);\n`,
@@ -154,3 +164,60 @@ for (const [what, { files, errors }] of Object.entries(programs)) {
     });
   });
 }
+
+// The other ways to build a program ask the same check.
+test.concurrent("such a name stops Bun.build() and bun run --aot", async () => {
+  const { files } = programs["a name that an object literal of the program's JavaScript does not have"];
+  const build = `const result = await Bun.build({ entrypoints: ["./main.ts"], compile: { aot: true, outfile: "./out/app" }, throw: false });
+console.log(result.success, result.logs.map(log => /TS\\d+/.exec(String(log.message))?.[0]).join(), await Bun.file("./out/app").exists());
+`;
+  const [built, ran] = await Promise.all([
+    run({ ...files, "build.mjs": build }, "build.mjs"),
+    run(files, "run", "--aot", "./main.ts"),
+  ]);
+  expect(built).toEqual({ said: "false TS2339 false\n", exitCode: 0 });
+  expect(ran.said).toContain("error: TS2339: Property 'absent' does not exist on type '{ port: number; }'.");
+  expect(ran.exitCode).toBe(1);
+});
+
+// `bun test --aot` prints a type error as a warning and runs the tests. A name that the file stores beside its
+// module.exports is there when the program runs, and what a JavaScript file reads is not checked. tsc gives each literal of
+// a union the names of the others, so a name of the other literal is no mistake where one literal is left.
+test.concurrent("bun test --aot warns of such a name where TypeScript uses it", async () => {
+  const tsconfig = JSON.stringify({
+    compilerOptions: {
+      strict: true,
+      target: "ESNext",
+      module: "Preserve",
+      noEmit: true,
+      allowJs: true,
+      typeRoots: [join(import.meta.dir, "..", "..", "packages")],
+      types: ["bun-types", "bun-types/test-globals"],
+    },
+  });
+  const { said, exitCode } = await run(
+    {
+      "tsconfig.json": tsconfig,
+      "settings.cjs": `module.exports = { port: 1 };\nmodule.exports.ports = [1];\n`,
+      "reader.js": `import settings from "./settings.cjs";\nexport const absent = settings.absent;\n`,
+      "choices.js": `export const choice = Date.now() > 0 ? { low: 1 } : { high: 2 };\n`,
+      "a-reads.test.ts": `import settings from "./settings.cjs";
+import { absent } from "./reader.js";
+import { choice } from "./choices.js";
+test("reads the literal", () => {
+  expect([settings.port, settings.ports.length, absent]).toEqual([1, 1, undefined]);
+  expect(settings.absent).toBeUndefined();
+  expect("low" in choice ? choice.high : choice.low).toBeUndefined();
+});
+`,
+    },
+    "test",
+    "--aot",
+  );
+  const reported = [...said.matchAll(/^(warn|error): (TS\d+): .*\n +at .*[\\/]([^\\/\n]+)$/gm)];
+  expect(reported.map(([, kind, code, place]) => `${kind} ${place} ${code}`)).toEqual([
+    "warn a-reads.test.ts:6:19 TS2339",
+  ]);
+  expect(said).toContain("(pass) reads the literal");
+  expect(exitCode).toBe(0);
+});

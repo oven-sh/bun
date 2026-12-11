@@ -13,6 +13,7 @@ description: Run a function on another core, with the same globals, modules and 
 
 - **React** keeps the current component and context values in module-level state. When threads render at the same time, hooks throw, and one render gets the context values of another. In a server, that shows one user's data to another.
 - **Zod** reuses one module-level object while it creates schemas and errors, so a failed validation can throw a `TypeError`.
+- **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. To run them in parallel, use [Workers](/runtime/workers): each has its own copy of every module.
 
@@ -38,7 +39,11 @@ An executable has threads only if code that's compiled into it uses `Thread`, `L
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype.
 
-The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`. Timers, `fetch` and most `node:` modules share nothing by themselves, unless the program may patch them. The compiler doesn't track values through `globalThis`, `eval`, `node:vm` and some Bun APIs. Once a thread uses one of those, everything that any thread passes to a built-in module counts as shared.
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
+
+The compiler doesn't track values through `node:` modules, `setTimeout()`, `setInterval()`, `fetch()`, `globalThis`, `eval` and some Bun APIs. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
+
+In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
 
 For types, add this line to one file of your project:
 
@@ -159,6 +164,24 @@ function skipSpaces(text: string, position: number) {
 That lasts until the thread synchronizes: it awaits, returns to the event loop, starts or joins a thread, or uses a `Lock`, a `Condition` or `Atomics`. Then it sees the last value that any thread stored. Use one of those to pass a position between threads.
 
 A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
+
+### Operations that pause every thread
+
+A few operations pause all other threads while they run. That's harmless now and then, but doing one for every object or request can make many threads slower than one. Set `BUN_JSC_logGC=1` to print a `one stopped the others` line for each pause.
+
+- Transferring or resizing an `ArrayBuffer`
+- `RegExp.prototype.compile()`
+- Taking a heap snapshot
+
+In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
+
+- `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor
+- Storing a value that doesn't match a field's TypeScript type, other than `undefined` or `null`. That includes a fraction in a `number` field that's otherwise used as an integer.
+- `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
+- Replacing a function that a TypeScript `namespace` exports
+- Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
+- Changing the prototype of an array or of another prototype
+- `Thread.restrict()`
 
 ## Keep something to one thread
 

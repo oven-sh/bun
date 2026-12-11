@@ -2,6 +2,7 @@
 //
 //   <bun with assertions> test/aot/check-sharing-of-built-ins.ts --table <aot_builtin_table.json> [--only <regex of paths>] [--jobs 4]
 //
+// The rows of node: modules, timers and fetch count on a thread only with --tell-library-apart.
 // Each built-in gets programs of its own, because one call that the analysis gives up on would hide the others. They are compiled
 // with --aot-testing=CheckSharingAtRunTime. Built-ins are called with arbitrary operands, so only harmless ones are listed here.
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -11,7 +12,12 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 const { values: options } = parseArgs({
-  options: { table: { type: "string" }, only: { type: "string", default: "" }, jobs: { type: "string", default: "4" } },
+  options: {
+    table: { type: "string" },
+    only: { type: "string", default: "" },
+    jobs: { type: "string", default: "4" },
+    "tell-library-apart": { type: "boolean" },
+  },
 });
 const table = await Bun.file(options.table!).json();
 const folder = mkdtempSync(join(tmpdir(), "sharing-of-built-ins-"));
@@ -269,7 +275,6 @@ const besideTimer = (head: string, onMain: string, body: string) => `${head} con
   await Promise.race([Bun.sleep(3000), new Thread(async () => {
     ${body}
     await new Promise(done => setTimeout(done, 1));
-    seen.length;
   }).asyncJoin().catch(() => {})]);
   seen.push(1); process.exit(0);`;
 const modules = [...builtinModules, "sqlite", "test"].map(name => name.replace(/^(node:)?/, "node:"));
@@ -327,6 +332,7 @@ await Promise.all(
         "compile",
         "main.mjs",
         "--aot-testing=CheckSharingAtRunTime",
+        ...(options["tell-library-apart"] ? ["--aot-testing=TellLibraryApart"] : []),
         "--explain=sharing",
         "--aot-threads=1",
         "--outfile=main.exe",

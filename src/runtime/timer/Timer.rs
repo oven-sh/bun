@@ -103,7 +103,10 @@ impl All {
         // in that range.
         // We don't deal with nesting levels directly
         // but we do set the minimum timeout to be 1ms for repeating timers
-        let countdown_double = countdown.to_number(global_this)?;
+        let countdown_double = match countdown.get_number() {
+            Some(number) => number,
+            None => countdown.to_number(global_this)?,
+        };
         let countdown_int: u32 = match overflow_behavior {
             CountdownOverflowBehavior::Clamp => {
                 // Saturating cast to [0, i32::MAX]: Rust `as` saturates
@@ -198,6 +201,7 @@ impl All {
         ))
     }
 
+    #[inline(always)]
     pub(crate) fn set_timeout(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,
@@ -233,6 +237,7 @@ impl All {
         Ok(timeout.to_js())
     }
 
+    #[inline(always)]
     pub(crate) fn set_interval(
         cx: &bun_jsc::JsThread<'_>,
         callback: JSValue,

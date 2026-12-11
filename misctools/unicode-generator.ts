@@ -89,50 +89,6 @@ class Generator<Elem> {
 
     return { stage1, stage2, stage3 };
   }
-
-  // Generates Zig code for the lookup tables
-  static writeZig<Elem>(tableName: string, tables: Tables<Elem>, elemToString: (elem: Elem) => string): string {
-    let output = `/// Auto-generated. Do not edit.\n`;
-    output += `fn ${tableName}(comptime Elem: type) type {\n`;
-    output += "    return struct {\n";
-
-    // Stage 1
-    output += `pub const stage1: [${tables.stage1.length}]u16 = .{`;
-    output += tables.stage1.join(",");
-    output += "};\n\n";
-
-    // Stage 2
-    output += `pub const stage2: [${tables.stage2.length}]u8 = .{`;
-    output += tables.stage2.join(",");
-    output += "};\n\n";
-
-    // Stage 3
-    output += `pub const stage3: [${tables.stage3.length}]Elem = .{`;
-    output += tables.stage3.map(elemToString).join(",");
-    output += "};\n";
-
-    output += "    };\n}\n";
-    return output;
-  }
-}
-
-// Example usage:
-async function example() {
-  // Example context that maps codepoints to their category
-  const ctx: Context<string> = {
-    get: async (cp: number) => {
-      // This would normally look up the actual Unicode category
-      return "Lu";
-    },
-    eql: (a: string, b: string) => a === b,
-  };
-
-  const generator = new Generator(ctx);
-  const tables = await generator.generate();
-
-  // Generate Zig code
-  const zigCode = Generator.writeZig(tables, (elem: string) => `"${elem}"`);
-  console.log(zigCode);
 }
 
 export { Generator, type Context, type Tables };

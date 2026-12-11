@@ -1658,7 +1658,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.maybe_comma_spread_error(e_.comma_after_spread);
         }
 
-        let mut has_spread = false;
         let mut has_proto = false;
         for property in e_.properties.slice_mut() {
             if property.kind != G::PropertyKind::Spread {
@@ -1691,8 +1690,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     has_proto = true;
                 }
-            } else {
-                has_spread = true;
             }
 
             // Extract the initializer for expressions like "({ a: b = c } = d)"
@@ -1785,7 +1782,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
         }
-        let _ = has_spread;
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
     fn e_import(p: &mut Self, e: &mut Expr) {

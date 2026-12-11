@@ -946,6 +946,9 @@ pub struct Files<'s> {
     pub components: Components<'s>,
     /// `CommonSourceDirectory` without its trailing `/`, if an output path depends on it.
     pub common_source_directory: Option<&'s [u8]>,
+    /// `hasEmitBlockingDiagnostics`: the outputs that nothing is written to, because one is an input file or the output
+    /// of two input files. Each is what `to_path` makes of its name. Sorted.
+    emit_blocked: &'s [Vec<u8>],
     /// Indexes into `ambient_patterns`, bucketed by the last byte of the text after the `*`. Bucket 256 is for patterns
     /// that end with the `*`. A specifier ending in byte `b` can only match patterns in buckets `b` and 256. Empty
     /// until all patterns are known.
@@ -6055,11 +6058,13 @@ pub fn own_emit_output_file_path(
 /// one that isn't under `rootDir`, 5009 and 5011 for the common source directory, and
 /// `verifyEmitFilePath`, which is 5055 for an output file that's an input file and 5056 for one
 /// that two input files are emitted to. Errors reported at a position in a file go to
-/// `include_errors`. Also returns `CommonSourceDirectory`, if anything depends on it.
+/// `include_errors`, and the outputs that `blockEmittingOfFile` blocks to `emit_blocked`. Also returns
+/// `CommonSourceDirectory`, if anything depends on it.
 fn output_path_errors(
     included: &Included,
     summaries: &[ModuleSummary],
     include_errors: &mut Vec<(FileId, u32, u32, Problem)>,
+    emit_blocked: &mut Vec<Vec<u8>>,
 ) -> (Vec<Problem>, Option<Vec<u8>>) {
     let &Included {
         host,
@@ -6190,6 +6195,7 @@ fn output_path_errors(
     }
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut verify = |output: Vec<u8>| {
+        let key = to_path(&output, is_case_sensitive).into_owned();
         if by_path.contains(&output) {
             let problem = Problem::new(5055, &[&displayed_path(&output)], ConfigLocation::Nowhere);
             errors.push(if options.has_config_file {
@@ -6197,13 +6203,17 @@ fn output_path_errors(
             } else {
                 problem.with(1, 5068, &[])
             });
+            emit_blocked.push(key.clone());
         }
-        if !seen.insert(to_path(&output, is_case_sensitive).into_owned()) {
+        if seen.contains(&key) {
             errors.push(Problem::new(
                 5056,
                 &[&displayed_path(&output)],
                 ConfigLocation::Nowhere,
             ));
+            emit_blocked.push(key);
+        } else {
+            seen.insert(key);
         }
     };
     let external_output = |module: &Module| {
@@ -7933,8 +7943,15 @@ impl<'s> Files<'s> {
             .map(|explanation| explanation.1)
             .chain(program_errors)
             .collect();
-        let (output_path_errors, common_source_directory) =
-            output_path_errors(&included, &summaries, &mut include_errors);
+        let mut emit_blocked = Vec::new();
+        let (output_path_errors, common_source_directory) = output_path_errors(
+            &included,
+            &summaries,
+            &mut include_errors,
+            &mut emit_blocked,
+        );
+        emit_blocked.shared_sort();
+        emit_blocked.dedup();
         program_errors.extend(output_path_errors);
         let module_format_errors = content_mapper_module_format_errors(
             &included,
@@ -7978,6 +7995,7 @@ impl<'s> Files<'s> {
             unknown_symbol: no_symbol,
             common_source_directory: common_source_directory
                 .map(|it| &*arena.alloc_slice_copy(&it)),
+            emit_blocked: session.keep(emit_blocked),
             is_case_sensitive: host.is_case_sensitive(),
             prototype_symbol: no_symbol,
             ambient_modules: map_in(arena),
@@ -10574,6 +10592,29 @@ impl<'s> Files<'s> {
             true => self.atoms.bytes(module.project_reference_source),
             false => module.file_name(),
         }
+    }
+
+    /// `GetOutputPathsFor(file).JsFilePath()`: `None` if no JavaScript is emitted for `file`. A content mapper's own
+    /// tool writes it for a mapped file, and a JSON file isn't written over itself.
+    pub fn js_file_path(&self, file: FileId) -> Option<Vec<u8>> {
+        let module = self.module(file);
+        if self.options.emit_declaration_only || module.content_mapped.is_some() {
+            return None;
+        }
+        let path = module.file_name();
+        let (common, is_case_sensitive) = (self.common_source_directory, self.is_case_sensitive);
+        let output = own_emit_output_file_path(self.options, path, common, is_case_sensitive);
+        let is_emitted_to_same_location =
+            module.facts.kind == FileKind::Json && is_same_path(&output, path, is_case_sensitive);
+        (!is_emitted_to_same_location).then_some(output)
+    }
+
+    /// `IsEmitBlocked`
+    pub fn is_emit_blocked(&self, output: &[u8]) -> bool {
+        let key = to_path(output, self.is_case_sensitive);
+        (self.emit_blocked)
+            .binary_search_by(|it| it[..].cmp(&key[..]))
+            .is_ok()
     }
 
     /// `GetOutputPathsFor(file).DeclarationFilePath()`

@@ -524,8 +524,7 @@ impl Checker<'_, '_> {
                 if !self.files().is_earlier_output(file) {
                     // `emitJSFile` comes before `emitDeclarationFile`, also for a file that isn't checked.
                     if self.emits_first() {
-                        self.mark_linked_references(file);
-                        self.inline_const_enums(file);
+                        self.run_script_transformers(file);
                         self.reported.clear();
                     }
                     declaration = self.get_declaration_diagnostics(file);
@@ -550,8 +549,7 @@ impl Checker<'_, '_> {
         self.save_deferred_diagnostics = true;
         let logged = self.task.diagnostics.len();
         if self.emits_first() {
-            self.mark_linked_references(file);
-            self.inline_const_enums(file);
+            self.run_script_transformers(file);
         }
         self.check_required_global_types(Some(file));
         self.check_source_file(file);

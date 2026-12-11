@@ -167,7 +167,7 @@ enum Child {
     OutputEnded(sys::Result<Vec<u8>>),
 }
 
-/// The calls in flight. They run one after another: two at once would each install a crontab without the other's entry. Not dropped with the runtime state: their polls are slots of `RareData`, which is freed first.
+/// The calls in flight, in the order they were made. Not dropped with the runtime state: their polls are slots of `RareData`, which is freed first.
 #[derive(Default)]
 pub(crate) struct OsJobs(ManuallyDrop<JsCell<Vec<RefPtr<OsJob>>>>);
 
@@ -229,7 +229,7 @@ impl OsJob {
         let promise = job.promise.get().value();
         let has_turn = (runtime_state().cron_os_jobs.0).with_mut(|jobs| {
             jobs.push(job.clone());
-            jobs.len() == 1
+            jobs.len() == 1 || !backend::EDITS_ONE_TABLE
         });
         if has_turn {
             job.run_first();
@@ -377,7 +377,9 @@ impl OsJob {
                 promise.reject_with_async_stack(&global, Ok(error))
             }
         });
-        if let Some(next) = (runtime_state().cron_os_jobs.0.get().first()).cloned() {
+        if backend::EDITS_ONE_TABLE
+            && let Some(next) = (runtime_state().cron_os_jobs.0.get().first()).cloned()
+        {
             next.run_first();
         }
     }
@@ -433,6 +435,9 @@ fn write_temp_file(
 mod backend {
     use super::*;
     use bun_cron::crontab;
+
+    /// Two calls at once would each install the table without the other's change.
+    pub(super) const EDITS_ONE_TABLE: bool = true;
 
     pub(super) enum Step {
         /// `crontab -l`, to install what it prints with `entry` in place of the entry of `title`.
@@ -500,6 +505,8 @@ mod backend {
     use super::*;
     use bun_core::env_var::HOME;
     use bun_sys::FdDirExt as _;
+
+    pub(super) const EDITS_ONE_TABLE: bool = false;
 
     pub(super) enum Step {
         /// `launchctl bootout` of what the title named before, to load the new plist.
@@ -583,6 +590,8 @@ mod backend {
 #[cfg(windows)]
 mod backend {
     use super::*;
+
+    pub(super) const EDITS_ONE_TABLE: bool = false;
 
     pub(super) enum Step {
         /// `schtasks /create`

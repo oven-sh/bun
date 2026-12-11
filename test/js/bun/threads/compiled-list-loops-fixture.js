@@ -1,0 +1,385 @@
+// Loops and methods over lists that threads share, in the forms that compiled code has for them.
+// Arguments: the cases. "answers" prints what it computes, and each other case prints its name if it has passed.
+const word = new Int32Array(new SharedArrayBuffer(1024));
+const anything = JSON.parse("{}");
+
+// The compiler knows nothing of what comes out, and takes what goes in to be shared.
+function opaque(value) {
+  const box = JSON.parse("{}");
+  box[process.argv.length] = anything.last = value;
+  return box[process.argv.length];
+}
+function same(actual, expected) {
+  if (!Object.is(actual, expected)) throw new Error(`expected ${String(expected)}, got ${String(actual)}`);
+}
+// A copy has the tag of the thread that makes it, and no room to spare.
+function integers(length, first = 0, step = 0) {
+  return JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => first + i * step))).slice();
+}
+function doubles(length, first = 0, step = 0) {
+  const list = integers(length, first, step);
+  list[0] = 0.5;
+  list[0] = first;
+  return list.slice();
+}
+function holderOf(data) {
+  const holder = JSON.parse('{"data":null}');
+  holder.data = data;
+  return holder;
+}
+
+// In each round one thread makes something and uses it until the main thread has disturbed it once.
+function race({ make, use, disturb, check }, milliseconds = 400) {
+  const box = { made: null };
+  word.fill(0);
+  const user = new Thread(() => {
+    try {
+      for (let round = 1, end = performance.now() + milliseconds; round < 4 || performance.now() < end; round++) {
+        const made = (box.made = make(round));
+        Atomics.store(word, 0, round);
+        let uses = 0;
+        do use(made, uses++);
+        while (Atomics.load(word, 32) !== round && !Atomics.load(word, 64));
+        check?.(made, uses);
+      }
+    } finally {
+      Atomics.store(word, 64, 1);
+    }
+  });
+  try {
+    for (let round = 1; !Atomics.load(word, 64);) {
+      if (Atomics.load(word, 0) !== round) continue;
+      for (let i = (round * 37) % 500; i > 0; i--) Atomics.load(word, 96);
+      disturb(box.made, round);
+      Atomics.store(word, 32, round++);
+    }
+  } finally {
+    Atomics.store(word, 64, 1);
+    user.join();
+  }
+}
+// Leaves the elements that it finds as they are.
+function reshape(list, round) {
+  const length = list.length;
+  if (round % 3) list.push(round % 3 === 1 ? 0.5 : "text");
+  if (round % 2) list.length = length * 2 + 8;
+  list.length = length;
+}
+
+const identity = opaque(value => value);
+const loops = {
+  storeEach(list, value) {
+    for (let i = 0; i < 6; i++) list[i] = identity(value);
+  },
+  storeIntegers(list, value) {
+    for (let i = -1; i < 9; i += 2) list[i] = identity(value) | 0;
+  },
+  storeFarAway(list, value) {
+    for (let i = -2; i < 3; i++) list[(i >>> 0) + (i & 1) * 2 ** 32] = identity(value);
+    return Object.keys(list).map(key => key + ":" + list[key]);
+  },
+  pushEach(list, value) {
+    if (Array.isArray(list)) for (let i = 0; i < 6; i++) list.push(i & 1 ? identity(value) : i);
+  },
+  readEach(list) {
+    const found = [];
+    if (Array.isArray(list)) for (let i = 0; i < list.length; i++) found.push(identity(list[i]));
+    for (const element of list) found.push(identity(element));
+    for (const key of opaque([-1, 0, 1, 2, 3, 999])) found.push(list[key]);
+    return found;
+  },
+  readWhileChanging(list, value) {
+    const found = [];
+    for (const element of list) {
+      if (found.push(element) === 1) list[2] = value;
+      else list.shift();
+    }
+    return found;
+  },
+  callBack(list, value) {
+    if (!Array.isArray(list)) return;
+    return [
+      list.findIndex((element, i) => i > 0 && element === undefined),
+      list.some(element => element === undefined),
+      list.filter(element => element !== value),
+      list.map(() => value),
+      list.map(identity),
+      list.reduce((count, _) => count + 1, 0),
+    ];
+  },
+  unshiftOne: (list, value) => list.unshift(value),
+  unshiftSeveral: (list, value) => list.unshift(value, 1) + list.unshift(1, 2, 3, value),
+  sortAsTexts: list => list.sort(),
+  sortAsNumbers: list => Array.isArray(list) && [...list].every(Number.isFinite) && list.sort((a, b) => b - a),
+};
+
+function addDigits(from, to, count) {
+  for (let i = 0; i < count; i++) to.data[i] = (from.data[i] + to.data[i]) & 0xfffffff;
+}
+function waitForDigit(table, holder) {
+  let sum = 0;
+  for (let i = 0; sum < 1; i = (i + 1) & 7) sum = table.data[i] * holder.data[i];
+}
+function multiplyInto(result, left, right) {
+  for (let i = 0; i < left.length; i++) {
+    for (let j = 0; j < right.length; j++) {
+      const product = left[i] * right[j] + result[i + j];
+      const carry = Math.floor(product / 1e7);
+      result[i + j] = product - carry * 1e7;
+      result[i + j + 1] += carry;
+    }
+  }
+}
+function scaleInto(result, factors, i) {
+  for (let k = 0; k < result.length; k++) result[k] = result[k] + factors[i] * 2;
+}
+function waitForFactor(result, factors, i) {
+  for (let k = 0; k < 2 ** 40; k++) if ((result[k & 7] = factors[i] * 0.5) > 0) break;
+}
+function countPairs(list, count) {
+  for (let i = 0; i < count; i += 2) {
+    list[i] = list[i] * 1 + 0.5;
+    list[i + 1] += 0.5;
+  }
+}
+function countAt(list, count, distance) {
+  for (let i = 0; i < count; i++) {
+    list[i] = list[i] * 1 + 0.5;
+    list[i + distance] += 0.5;
+  }
+}
+const overSeveralLists = {
+  addDigits: (a, b) => addDigits(holderOf(a), holderOf(b), 4),
+  multiplyInto: (a, b) => multiplyInto(a, b.slice(0, 2), b.slice(0, 2)),
+  scaleInto: (a, b) => scaleInto(a, b, 1),
+  countPairs: a => countPairs(a, 4),
+  countAt: (a, b) => countAt(a, 3, b.length & 1),
+};
+
+const shifted = list => (list.shift(), list);
+const withHole = list => (delete list[1], list);
+const lists = {
+  empty: () => [],
+  holes: () => new Array(4),
+  literal: () => [3, 1, 2, 5],
+  integers: () => integers(5, 9, -2),
+  doubles: () => doubles(5, 1.5, 1),
+  whole: () => doubles(4, 9999999, -1),
+  zeros: () => [0, -0, 1.5, 0].slice(),
+  texts: () => ["d", "b", "α", "a"],
+  ropes: () => ["d", "b", "c", "a"].map(text => text.repeat(40) + identity(text)),
+  values: () => [1, undefined, "a", undefined].slice(),
+  integersWithHole: () => withHole(integers(4, 1, 1)),
+  doublesWithHole: () => withHole(doubles(4, 1.5, 1)),
+  shifted: () => shifted(integers(200, 1, 1)),
+  shiftedWithHole: () => withHole(shifted(integers(200, 1, 1))),
+  inheriting: () => Object.setPrototypeOf(withHole(integers(4, 1, 1)), [7, 8]),
+  frozen: () => Object.freeze(integers(4, 1, 1)),
+  frozenTexts: () => Object.freeze(["b", "a"]),
+  withGetter: () => Object.defineProperty(integers(4, 1, 1), 2, { get: () => 6, set() {} }),
+};
+function show(value) {
+  if (!Array.isArray(value)) return Object.is(value, -0) ? "-0" : String(value).slice(0, 20);
+  const parts = [];
+  for (let i = 0; i < Math.min(value.length, 20); i++) parts.push(Object.hasOwn(value, i) ? show(value[i]) : "hole");
+  return `${value.length}[${parts}]`;
+}
+function answer(loop, a, b) {
+  try {
+    return show([loop(opaque(a), opaque(b)), a, b]);
+  } catch (error) {
+    return show([error.name, a, b]);
+  }
+}
+
+const cases = {
+  answers() {
+    for (const [kind, make] of Object.entries(lists)) {
+      for (const [name, loop] of Object.entries(loops)) {
+        for (const value of [4, -0, 2.5, NaN, "text", undefined, true])
+          console.log(name, kind, answer(loop, make(), value));
+        console.log(name, kind, new Thread(answer, loop, make(), 4).join());
+      }
+      for (const [name, loop] of Object.entries(overSeveralLists)) {
+        for (const makeOther of Object.values(lists)) console.log(name, kind, answer(loop, make(), makeOther()));
+        const list = make();
+        console.log(name, kind, answer(loop, list, list));
+      }
+    }
+  },
+  storesToDoublesAreKept() {
+    race({
+      make: () => doubles(48),
+      use(list, uses) {
+        for (let i = 0; i < 48; i++) {
+          same(list[i], uses);
+          list[i] = identity(uses + 1);
+        }
+      },
+      disturb: reshape,
+    });
+  },
+  pushesAreKept() {
+    const pushInLine = list => {
+      if (Array.isArray(list)) for (let i = 0; i < 16; i++) list.push(identity(1));
+    };
+    const pushByStub = list => {
+      for (let i = 0; i < 16; i++) identity(Array.prototype.push).call(list, 1);
+    };
+    for (const push of [pushInLine, pushByStub]) {
+      race({
+        make: round => (round & 1 ? doubles : integers)(1, 1),
+        use: push,
+        disturb(list) {
+          for (let i = 0; i < 16; i++) push(list);
+        },
+        check: (list, uses) => same(list.length, 1 + (uses + 16) * 16),
+      });
+    }
+  },
+  readBehindLengthFindsOnlyElements() {
+    race({
+      make: () => integers(200, 7),
+      use(list) {
+        for (const element of list)
+          if (element !== 7 && element !== 0.5 && element !== "text") same(identity(element), undefined);
+      },
+      disturb(list, round) {
+        if (round % 4 === 1) for (let i = 0; i < 150; i++) list.shift();
+        else if (round % 4 === 2) list.length = 3;
+        reshape(list, round);
+      },
+    });
+  },
+  // An insertion leaves holes while it has the lock, and a shift moves the lengths to where an element was.
+  readOfOwnerFindsOnlyElements() {
+    const read = opaque((list, key) => list[key]);
+    race({
+      make: round => (round & 1 ? shifted(integers(200, 7)) : integers(100, 7)),
+      use(list) {
+        for (let i = 0; i < 64; i++) same(read(list, i & 1), 7);
+      },
+      disturb(list) {
+        for (let i = 0; i < 40; i++) {
+          list.shift();
+          list.unshift(7, 7);
+          list.shift();
+        }
+      },
+    });
+  },
+  callbacksGetOnlyElements() {
+    race({
+      make: () => integers(100, 7),
+      use(list) {
+        if (!Array.isArray(list)) return;
+        const isElement = element => element === 7 || element === 0.5 || element === "text" || element === undefined;
+        for (const element of list.filter(element => element !== 0.5)) same(isElement(element), true);
+        for (const element of list.map(element => [element])) same(isElement(element?.[0]), true);
+        same(
+          list.findIndex(element => typeof element === "object"),
+          -1,
+        );
+      },
+      disturb(list, round) {
+        if (round & 4) list.length = round % 7;
+        for (let i = 0; i < 300; i++) list.push(7);
+        reshape(list, round);
+      },
+    });
+  },
+  loopOverPropertiesLosesNoStore() {
+    for (const length of [40, 10_000]) {
+      const zeros = integers(length);
+      const ones = holderOf(integers(length, 1));
+      race({
+        make: () => holderOf(zeros.slice()),
+        use: to => addDigits(ones, to, length),
+        disturb: (to, round) => reshape(to.data, round),
+        check: (to, uses) => to.data.forEach(digit => same(digit, uses)),
+      });
+    }
+  },
+  loopSeesOtherProperty() {
+    const table = holderOf(integers(64, 1));
+    race({
+      make: () => holderOf(integers(64)),
+      use: holder => waitForDigit(table, holder),
+      disturb(holder, round) {
+        const data = integers(64, 1);
+        if (round & 1) holder.data = data;
+        else Object.defineProperty(holder, "data", { get: () => data });
+      },
+    });
+  },
+  loopSeesOtherFactor() {
+    race({
+      make: () => doubles(64),
+      use: factors => waitForFactor(doubles(8), factors, 3),
+      disturb: factors => (factors[3] = 1),
+    });
+  },
+  // The hole sends a turn to the generic copy, behind its first store.
+  storeIsNeverTakenBack() {
+    race({
+      make: () => doubles(2),
+      use(list) {
+        list.length = 1;
+        list.length = 2;
+        countPairs(list, 2);
+      },
+      disturb(list) {
+        for (let i = 0, last = 0; i < 2000; i++) {
+          const seen = identity(list)[0];
+          if (seen < last) same(seen, last);
+          last = seen;
+        }
+      },
+      check: (list, uses) => same(list[0], uses / 2),
+    });
+  },
+  sortOfTextsLosesNoElement() {
+    race({
+      make: () => integers(12, 10, 1).map(String),
+      use: list => list.reverse().sort(),
+      disturb(list) {
+        for (let i = 1; i <= 4; i++) list.unshift(String(-i));
+      },
+      check: list => same(new Set(list).size, 16),
+    });
+  },
+  // It is not atomic, and writes a sorted copy back.
+  sortOfNumbersStoresOnlyElements() {
+    race({
+      make: round => (round & 1 ? doubles : integers)(300, 400, -1),
+      use: list => Array.isArray(list) && list.sort((a, b) => a - b),
+      disturb(list, round) {
+        if (round & 4) list.length = round % 7;
+        reshape(list, round);
+      },
+      check: list =>
+        list.forEach(x => same(x === 0.5 || x === "text" || x === undefined || (x > 100 && x <= 400), true)),
+    });
+  },
+  unshiftsLoseNoElement() {
+    const unshiftAndPop = list => {
+      list.unshift(1.5);
+      list.unshift(1.5, 1.5);
+      for (let i = 0; i < 3; i++) same(list.pop(), 1.5);
+    };
+    race({
+      make: round => doubles(round & 1 ? 4 : 200, 1.5),
+      use: unshiftAndPop,
+      disturb(list) {
+        for (let i = 0; i < 100; i++) unshiftAndPop(list);
+      },
+      check: list => same(list.length % 196, 4),
+    });
+  },
+};
+
+for (const name of process.argv.slice(2)) {
+  cases[name]();
+  console.log(name);
+}
+export {};

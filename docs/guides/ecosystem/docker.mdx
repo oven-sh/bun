@@ -146,4 +146,137 @@ CONTAINER ID        IMAGE               COMMAND                  CREATED        
 
 ---
 
+## Deploy one workspace from a monorepo
+
+In a [workspace](/pm/workspaces) monorepo, the image for one service needs the service, the workspace packages it depends on, and their production dependencies. Bun can install all of them into the service's own folder. You then copy that one folder into the image.
+
+The example monorepo has two services, `api` and `worker`. Both depend on the workspace package `@acme/database`.
+
+```txt
+.
+├── package.json
+├── bun.lock
+├── apps
+│   ├── api
+│   └── worker
+└── packages
+    └── database
+```
+
+List the service under [`selfContained`](/pm/workspaces#self-contained-workspaces) in the root `package.json`. The hoisted linker then puts every package that `api` needs in `apps/api/node_modules`. The setting has no effect on an install with the isolated linker, and `bun.lock` doesn't record it.
+
+```json package.json icon="file-json"
+{
+  "name": "monorepo",
+  "private": true,
+  "workspaces": {
+    "packages": ["apps/*", "packages/*"],
+    "selfContained": ["apps/api"]
+  }
+}
+```
+
+Export the service in one stage, then copy the result into the final image.
+
+```docker Dockerfile icon="docker"
+FROM oven/bun:1 AS base
+
+# install the production dependencies of `api`, then copy `api` out of the monorepo
+FROM base AS export
+RUN apt-get update && apt-get install -y --no-install-recommends rsync
+WORKDIR /repo
+COPY . .
+RUN bun install --frozen-lockfile --production --filter api --linker hoisted
+RUN rsync -a --copy-unsafe-links apps/api/ /out/
+
+# the final image has the exported folder and nothing else from the monorepo
+FROM base AS release
+WORKDIR /usr/src/app
+COPY --from=export /out .
+
+# run the app
+USER bun
+EXPOSE 3000/tcp
+ENTRYPOINT [ "bun", "run", "index.ts" ]
+```
+
+What the two commands do:
+
+- `bun install --production --filter api` installs the `dependencies` of `api` and of the workspace packages that `api` depends on. It leaves out `devDependencies` and the packages that only `worker` uses.
+- `--linker hoisted` makes `api` self-contained. The flag applies to this install only, so the repository can keep the isolated linker for development.
+- `--frozen-lockfile` installs the versions in `bun.lock` and leaves the file as it is.
+- After the install, `apps/api/node_modules/@acme/database` is a symlink to `packages/database`. `rsync --copy-unsafe-links` replaces each symlink that leaves `apps/api` with a copy of its target. The symlinks in `node_modules/.bin` stay symlinks.
+
+`/out` now has `api`, the registry packages, and a copy of `packages/database` in `node_modules/@acme/database`. The copy includes the files that a package reads at run time, such as SQL migrations.
+
+Start the export stage from a tree that has no `node_modules` folders. In `.dockerignore`, the pattern `node_modules` matches only the folder at the root, so add `**/node_modules` for the workspaces.
+
+### Build before the export
+
+If the build step of the service needs `devDependencies`, install everything and build. Then remove what production doesn't need with [`bun prune`](/pm/cli/prune). These lines replace the `bun install` and `rsync` lines of the export stage:
+
+```docker Dockerfile icon="docker"
+RUN bun install --frozen-lockfile --linker hoisted
+RUN bun run --filter api build
+RUN bun prune --production --filter 'api...'
+RUN rsync -a --copy-unsafe-links apps/api/ /out/
+```
+
+The [`api...` pattern](/pm/filter) selects `api` and the workspace packages it depends on. A workspace package can have a `node_modules` folder of its own, and `rsync` copies that folder with the package. With `--filter api`, Bun leaves the `devDependencies` in that folder and they reach the image.
+
+### Export outside Docker
+
+The export stage runs on the platform of the final image, so Bun installs the prebuilt binaries for that platform. The same two commands also work on a build machine, in a copy of the repository that has no `node_modules` folders. Pass [`--os`, `--cpu` and `--libc`](/pm/cli/install#platform-specific-dependencies) when the image runs on another platform. For an x64 Alpine image:
+
+```bash terminal icon="terminal"
+bun install --frozen-lockfile --production --filter api --linker hoisted --os linux --cpu x64 --libc musl
+rsync -a --copy-unsafe-links apps/api/ ../out/
+```
+
+The flags select which prebuilt packages Bun installs. The lifecycle scripts of [`trustedDependencies`](/pm/lifecycle) still run on the build machine, and what they compile is for that machine.
+
+### Keep the monorepo layout
+
+If the image can keep the folder structure of the repository, you need no `selfContained` setting and no `rsync`. Copy the service and the workspace packages it depends on, then install in that tree.
+
+```docker Dockerfile icon="docker"
+FROM oven/bun:1 AS base
+WORKDIR /repo
+
+FROM base AS install
+COPY package.json bun.lock ./
+COPY apps/api apps/api
+COPY packages/database packages/database
+RUN bun install --frozen-lockfile --production
+
+FROM base AS release
+COPY --from=install /repo .
+
+# run the app
+USER bun
+WORKDIR /repo/apps/api
+EXPOSE 3000/tcp
+ENTRYPOINT [ "bun", "run", "index.ts" ]
+```
+
+`bun install --frozen-lockfile` [skips a workspace](/pm/cli/install#production-mode) that `bun.lock` lists and the tree doesn't have, here `worker`. `turbo prune api --docker` produces such a tree, so that you don't list the workspace packages by hand.
+
+### Ship one executable
+
+A service that needs no `node_modules` folder at run time can ship as one file. [`bun build --compile`](/compiler/executables) bundles the service, the workspace packages and the registry packages into an executable, and [`--asset`](/compiler/executables#embed-directories) embeds files for the code to read at run time.
+
+### Copies that produce a broken image
+
+Each of these gives an image that fails at run time or is larger than it needs to be:
+
+| Command                                                              | Result                                                                                                                                                            |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cp -r apps/api /out`                                                | The `@acme/database` symlink points outside `/out`. The service fails with `Cannot find module '@acme/database'`.                                                 |
+| `cp -rL apps/api /out` after a full install                          | `/out` has the `devDependencies` of `api`. With the isolated linker, a copied package can't find its own dependencies.                                            |
+| `cp -rL apps/api /out` in place of `rsync` in the export stage       | The entries of `node_modules/.bin` become copies that can't find their package. `cp` stops with an error when `api` and a workspace package depend on each other. |
+| The export stage without `--linker hoisted`                          | With the isolated linker, the dependencies of `@acme/database` are symlinks into the root `node_modules/.bun`. In `/out` they point at nothing.                   |
+| `bun prune --production --filter 'api...'` in your working directory | Bun removes the `devDependencies` of `api` and `@acme/database` from the checkout you develop in. Run `bun prune` in a build stage or in a copy.                  |
+
+---
+
 See the [Docker documentation](https://docs.docker.com/) for more advanced usage.

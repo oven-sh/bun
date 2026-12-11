@@ -146,12 +146,14 @@ for (const serialization of ["advanced", "json"] as const) {
   },
   {
     remove: "s3",
+    // The executable that keeps the features and the one without them run in one folder at the same time, so each
+    // writes a file of its own.
     text: `console.log(typeof Bun.s3, Bun.s3 instanceof Bun.S3Client, Bun.inspect({ a: new Blob(["a"]) }).includes("Blob"));
 for (const use of [() => Bun.s3.file("a"), () => new Bun.S3Client(), () => Bun.file("s3://a/b")]) {
   try { console.log(typeof use()); } catch (error) { (${told})(error); }
 }
-await Bun.write("written.txt", new Response(new Blob(["written"]).stream()));
-console.log(await new Response(Bun.file("written.txt")).text());`,
+await Bun.write("written-" + process.pid + ".txt", new Response(new Blob(["written"]).stream()));
+console.log(await new Response(Bun.file("written-" + process.pid + ".txt")).text());`,
     whole: "object true true\n" + "object\n".repeat(3) + "written\n",
     cut: "object true true\n" + "ERR_FEATURE_REMOVED true\n".repeat(3) + "written\n",
   },

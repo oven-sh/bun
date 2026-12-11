@@ -42,6 +42,8 @@ use std::sync::atomic::Ordering::Relaxed;
 mod commonjs;
 mod publish;
 
+use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
+
 pub use publish::{DeclaredImport, ExportKind, NamedGlobal};
 
 /// `endOfChain` of `getSymbolChain`
@@ -4742,6 +4744,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         let mut declarations: Vec<Element> = Vec::new();
         let mut extra_imports: Vec<Statement> = Vec::new();
+        // The imports of the declarations that are also declared as variables. They follow the other imports.
+        let mut partial_imports: Vec<Statement> = Vec::new();
         let scope = match bound.parent_of_stmt(s) {
             Parent::File => ScopeId(0),
             Parent::Module(m) => bound.module_scope[m.idx()],
@@ -4750,7 +4754,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let is_commonjs = bound.commonjs_indicator.is_some();
         for d in decls.iter() {
             let pat = hir[d].pat;
-            if self.c.should_strip_internal(self.file(), hir[d].loc.pos) {
+            // `visitDeclarationSubtree`
+            if self.c.should_strip_internal(self.file(), hir[d].loc.pos)
+                || !self.is_binding_name_visible(pat)
+            {
                 continue;
             }
             // `IsVariableDeclarationInitializedToRequire`
@@ -4758,12 +4765,23 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 && hir.is_js
                 && hir[d].init.is_some()
                 && crate::bind::required_specifier(hir, hir[d].init).is_some();
+            let mut declared_bindings: Option<Vec<PatId>> = None;
             if is_require {
-                extra_imports.extend(self.transform_cjs_require_variable_declaration(d));
-                continue;
-            }
-            if !self.is_binding_name_visible(pat) {
-                continue;
+                let import = self.transform_cjs_require_variable_declaration(d);
+                match hir[pat].kind {
+                    // A binding with a dynamic property name can't be a named import. Its declaration imports the
+                    // bindings that can be, and declares the others with their types.
+                    PatKind::Object(props) if !can_transform_cjs_require_to_import(hir, d) => {
+                        partial_imports.extend(import);
+                        let declared =
+                            (props.iter()).filter(|&p| !is_cjs_require_importable_binding(hir, p));
+                        declared_bindings = Some(declared.map(|p| hir[p].value).collect());
+                    }
+                    _ => {
+                        extra_imports.extend(import);
+                        continue;
+                    }
+                }
             }
             let saved = (
                 self.enclosing,
@@ -4778,7 +4796,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if !self.suppresses_new_contexts {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(hir.node(d));
             }
-            if has_any_binding_initializers(hir, pat) {
+            if let Some(elements) = declared_bindings {
+                let names = self.recreate_binding_elements(elements, true);
+                declarations.extend(names.into_iter().map(|text| Element { range: None, text }));
+            } else if has_any_binding_initializers(hir, pat) {
                 let names = self.recreate_binding_pattern(pat, true);
                 declarations.extend(names.into_iter().map(|text| Element { range: None, text }));
             } else {
@@ -4799,6 +4820,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 self.suppresses_new_contexts,
             ) = saved;
         }
+        extra_imports.append(&mut partial_imports);
         if declarations.is_empty() {
             return (!extra_imports.is_empty()).then_some(extra_imports);
         }
@@ -4835,6 +4857,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             PatKind::Array(elems) => elems.iter().map(|e| hir[e].pat).collect(),
             _ => return Vec::new(),
         };
+        self.recreate_binding_elements(elements, only_visible)
+    }
+
+    /// `recreateBindingElements` for the elements whose names are `elements`.
+    fn recreate_binding_elements(
+        &mut self,
+        elements: Vec<PatId>,
+        only_visible: bool,
+    ) -> Vec<Vec<u8>> {
+        let hir = self.c.hir(self.file());
         let mut names = Vec::with_capacity(elements.len());
         for element in elements {
             if only_visible && !self.is_binding_name_visible(element) {

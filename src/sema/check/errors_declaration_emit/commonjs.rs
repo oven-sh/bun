@@ -334,8 +334,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         // `rewriteModuleSpecifier`
         self.result_has_external_module_indicator = true;
         let specifier = self.c.get_text_of_node(self.file(), hir.node(argument));
-        let options = &self.c.files().options;
-        let rewritten = options.rewritten_module_specifier(self.name(module_name));
+        let files = self.c.files();
+        let importing_file = files.module(self.file()).file_name();
+        let rewritten = (files.options)
+            .rewritten_module_specifier(Some(importing_file), self.name(module_name));
         let rewritten = rewritten.map(|it| {
             let quote = specifier.first().copied().filter(|&it| it == b'\'');
             super::super::print::quoted(&it, quote.unwrap_or(b'"'), false)

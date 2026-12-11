@@ -3432,7 +3432,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let specifier_use = uses.find(|it| it.spec == spec && (from..to).contains(&it.pos));
         let text = &hir.text[..];
         let options = &self.c.files().options;
-        if let Some(rewritten) = options.rewritten_module_specifier(self.name(spec)) {
+        let importing_file = self.c.files().module(self.file()).file_name();
+        if let Some(rewritten) =
+            options.rewritten_module_specifier(Some(importing_file), self.name(spec))
+        {
             let quote = specifier_use.and_then(|it| text.get(it.pos as usize));
             let quote = quote.copied().filter(|&it| it == b'\'').unwrap_or(b'"');
             return super::print::quoted(&rewritten, quote, false);
@@ -6182,22 +6185,6 @@ fn package_name_from_types_package_name(name: &[u8]) -> Vec<u8> {
     }
 }
 
-/// `GetDeclarationEmitExtensionForPath`
-fn get_declaration_emit_extension_for_path(path: &[u8]) -> Vec<u8> {
-    match known_extension(path) {
-        b".mjs" | b".mts" | b".d.mts" => b".d.mts".to_vec(),
-        b".cjs" | b".cts" | b".d.cts" => b".d.cts".to_vec(),
-        b".ts" | b".d.ts" | b".tsx" | b".js" | b".jsx" => b".d.ts".to_vec(),
-        _ => {
-            let base = get_base_file_name(path);
-            match strings::last_index_of_char(base, b'.') {
-                Some(at) => [&b".d"[..], &base[at..], b".ts"].concat(),
-                None => b".d.ts".to_vec(),
-            }
-        }
-    }
-}
-
 /// `ChangeFullExtension`
 fn change_full_extension(path: &[u8], extension: &[u8]) -> Vec<u8> {
     match get_declaration_file_extension(path) {
@@ -6744,8 +6731,12 @@ impl<'p, 's> Checker<'p, 's> {
                 declaration_dir => declaration_dir,
             };
             let moved = self.get_output_path_without_changing_extension(path, directory);
-            target.declaration_file =
-                change_extension(&moved, &get_declaration_emit_extension_for_path(path));
+            target.declaration_file = crate::program::change_to_declaration_extension_for_source(
+                options,
+                &moved,
+                path,
+                files.is_case_sensitive,
+            );
         }
         target
     }

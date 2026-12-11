@@ -42,7 +42,7 @@ use crate::check::aot::{BuiltinTypeSymbols, COMPILER_DECLARATIONS_PATH};
 use crate::check::errors::{SuggestionLookup, is_close};
 use crate::check::spans::{Spans, skip_trivia, skip_trivia_back};
 use crate::components::Components;
-use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, Mapper, SpanMap};
+use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, SpanMap};
 use crate::hir::{self, *};
 use crate::json::Json;
 use crate::resolve::{
@@ -50,11 +50,11 @@ use crate::resolve::{
     ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers, ResolvedModule, Resolver,
     ScriptKind, ScriptTarget, Tracer, ancestors, contains_path, displayed_path,
     file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
-    get_lib_file_name, get_relative_path_from_directory, has_trailing_directory_separator,
-    has_ts_implementation_extension, inside, is_javascript, is_javascript_file,
-    is_refused_network_path, is_relative, is_same_path, join, known_extension, parent_directory,
-    path_is_relative, remove_file_extension, run_with_current_helpers, supported_extensions,
-    to_file_name_lower_case, to_path, to_path_in, typescript_path,
+    get_declaration_emit_extension_for_path, get_lib_file_name, get_relative_path_from_directory,
+    has_trailing_directory_separator, has_ts_implementation_extension, inside, is_javascript,
+    is_javascript_file, is_refused_network_path, is_relative, is_same_path, join, known_extension,
+    parent_directory, path_is_relative, remove_file_extension, run_with_current_helpers,
+    supported_extensions, to_file_name_lower_case, to_path, to_path_in, typescript_path,
 };
 use crate::session::{
     Arena, ArenaBox, ArenaHashMap, ArenaHashSet, ArenaVec, Session, map_in, set_in, transfer_arena,
@@ -477,7 +477,8 @@ struct MappedSource {
 /// The content mappers of a program that's being loaded.
 struct Mapping<'a> {
     project: content_mapper::Project<'a>,
-    mappers: &'a [Mapper],
+    /// `Options::content_mapper_file_matcher`
+    files: &'a content_mapper::FileMatcher,
     /// By file name.
     sources: Guarded<FxHashMap<Vec<u8>, MappedSource>>,
 }
@@ -496,7 +497,7 @@ impl<'a> Mapping<'a> {
                 config_file_name,
                 compiler_options,
             ),
-            mappers,
+            files: &options.content_mapper_file_matcher,
             sources: Guarded::new(FxHashMap::default()),
         })
     }
@@ -507,10 +508,10 @@ impl<'a> Mapping<'a> {
         if self.sources.lock().contains_key(path) {
             return true;
         }
-        if !content_mapper::is_mapped(self.mappers, path) {
+        let Some(mapper) = self.files.mapper_for_file_name(path) else {
             return false;
-        }
-        let source = self.transform(host, path, host.read_source(path));
+        };
+        let source = self.transform(host, mapper, path, host.read_source(path));
         self.sources.lock().insert(path.to_vec(), source);
         true
     }
@@ -521,16 +522,15 @@ impl<'a> Mapping<'a> {
             .then(|| self.sources.lock().remove(path))?
     }
 
-    /// `parseContentMappedFile`. Also stores the supplemental files in `sources`.
+    /// `parseContentMappedFile` for the file at `path`, which the mapper at the index `mapper` reads. Also stores the
+    /// supplemental files in `sources`.
     fn transform(
         &self,
         host: &dyn Host,
+        mapper: usize,
         path: &[u8],
         original_text: Cow<'static, [u8]>,
     ) -> MappedSource {
-        let is_case_sensitive = host.is_case_sensitive();
-        let mapper = content_mapper::mapper_for_file_name(self.mappers, path, is_case_sensitive);
-        let mapper = mapper.unwrap_or_default();
         let file_exists = |name: &[u8]| host.is_file(name);
         let outcome = (self.project).transform(mapper, path, &original_text, &file_exists);
         let transformed = match outcome {
@@ -1500,8 +1500,9 @@ struct Loaded<'s, 'r> {
     /// `SupplementalSourceFiles`: the files that a content mapper produced along with this one.
     supplemental: Vec<&'r [u8]>,
     /// The `/// <reference lib>` to a library that's replaced by a file with an extension that the program doesn't
-    /// support: its span, the file, and the error of `parseTask.load`. The file isn't read.
-    unsupported_libs: Vec<(u32, u32, &'r [u8], u32)>,
+    /// support, and the `/// <reference path>` to a file that no content mapper reads: its span, the file, and the
+    /// error of `parseTask.load`. The file isn't read.
+    unread_references: Vec<(u32, u32, &'r [u8], u32)>,
     /// `typeResolutionsTrace`
     type_resolutions_trace: Vec<DiagAndArgs>,
     /// `resolutionsTrace`
@@ -2075,7 +2076,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                         }
                         break;
                     }
-                    match content_mapper::is_mapped(&options.content_mappers, file.path) {
+                    match options.is_content_mapped(file.path) {
                         true => mapped = Some(file),
                         false => some.push(file),
                     }
@@ -2089,8 +2090,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                         let may_become_code = file.package.is_some()
                             && !crate::resolve::is_declaration_file_name(file.path);
                         // The mappers start with the load that follows the walk.
-                        let is_mapped =
-                            content_mapper::is_mapped(&options.content_mappers, file.path);
+                        let is_mapped = options.is_content_mapped(file.path);
                         let stamp = match may_become_code || is_mapped || is_code_file(file.path) {
                             true => None,
                             false => host.file_stamp(file.path),
@@ -2289,7 +2289,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                     let shared_as = package_id.filter(|_| {
                         shares_parses
                             && (build.is_none() || crate::resolve::is_declaration_file_name(path))
-                            && !content_mapper::is_mapped(&options.content_mappers, path)
+                            && !options.is_content_mapped(path)
                     });
                     let number = state.read_next(path, is_lib, shared_as);
                     numbers.push(number);
@@ -4388,10 +4388,22 @@ fn lib_tasks(
     })
 }
 
-/// `unsupported_extension_error` for `path`, a result of `lib_path`.
+/// `load_error` for `path`, a result of `lib_path`.
 fn unsupported_extension_of_lib(host: &dyn Host, options: &Options, path: &[u8]) -> Option<u32> {
     if !options.lib_replacement {
         return None;
+    }
+    load_error(host, options, path)
+}
+
+/// The first tests of `parseTask.load`: the error code for a file that a task doesn't read. A file with a content
+/// mapper's extension needs a mapper that reads it, and any other needs an extension that the program supports.
+fn load_error(host: &dyn Host, options: &Options, path: &[u8]) -> Option<u32> {
+    if !has_extension(path) {
+        return None;
+    }
+    if options.content_mapper_file_matcher.is_unclaimed(path) {
+        return Some(18140);
     }
     unsupported_extension_error(options, path, host.is_case_sensitive())
         .filter(|_| host.script_kind(path).is_none())
@@ -4410,9 +4422,9 @@ fn has_extension(path: &[u8]) -> bool {
     false
 }
 
-/// The first test of `getSourceFileFromReference` and of `parseTask.load`: the error code for a file name whose
-/// extension isn't supported (`isSupportedExtension` of `GetCanonicalFileName`). JavaScript needs `allowJs`, JSON needs
-/// `resolveJsonModule`. `None` for a name without an extension.
+/// The first test of `getSourceFileFromReference`, which `parseTask.load` repeats: the error code for a file name
+/// whose extension isn't supported (`isSupportedExtension` of `GetCanonicalFileName`). JavaScript needs `allowJs`, JSON
+/// needs `resolveJsonModule`. `None` for a name without an extension.
 fn unsupported_extension_error(
     options: &Options,
     path: &[u8],
@@ -4436,7 +4448,7 @@ fn unsupported_extension_error_of_canonical_name(
     let is_supported = has_ts_implementation_extension(canonical_file_name)
         || options.allow_js && is_javascript(canonical_file_name)
         || options.resolve_json_module && canonical_file_name.ends_with(b".json")
-        || content_mapper::is_mapped(&options.content_mappers, canonical_file_name);
+        || content_mapper::has_extension_of(&options.content_mappers, canonical_file_name);
     if is_supported {
         return None;
     }
@@ -4449,7 +4461,7 @@ fn unsupported_extension_error_of_canonical_name(
 /// The full diagnostic for the error `code` that `referenced_file` returns for the file at `path`.
 fn reference_problem(options: &Options, code: u32, path: &[u8]) -> Problem {
     let file_name = displayed_path(path);
-    if matches!(code, 6504 | 6053 | 5116) {
+    if matches!(code, 6504 | 6053 | 5116 | 18140) {
         return Problem::new(code, &[&file_name], ConfigLocation::Nowhere);
     }
     let mut extensions = supported_extensions(options).concat();
@@ -4965,6 +4977,8 @@ fn root_file_name(host: &dyn Host, options: &Options, root: &[u8]) -> Result<Opt
     let found = source_file_from_reference(host, options, root)?;
     Ok(match options.parse_file_redirect(&found) {
         Some(output) => host.is_file(output).then(|| output.to_vec()),
+        // `parseTask.load`: the task finds that no content mapper reads the file.
+        None if options.content_mapper_file_matcher.is_unclaimed(&found) => return Err(18140),
         None => Some(found),
     })
 }
@@ -5892,56 +5906,84 @@ pub fn declaration_emit_output_file_path(
         declaration_dir => declaration_dir,
     };
     let moved = source_file_path_in_new_dir(dir, path, common, is_case_sensitive);
-    change_to_declaration_extension(options, moved, is_case_sensitive)
+    change_to_declaration_extension_for_source(options, &moved, path, is_case_sensitive)
 }
 
 /// `ChangeToDeclarationExtension`
 pub fn change_to_declaration_extension(
     options: &Options,
-    mut moved: Vec<u8>,
+    path: Vec<u8>,
     is_case_sensitive: bool,
 ) -> Vec<u8> {
-    let rewrites = &options.content_mapper_extension_rewrites;
-    match content_mapper::rewrite_extension(&moved, rewrites, is_case_sensitive) {
-        // `x.html` has the declaration file `x.d.html.ts`.
-        Some(rewritten) if ScriptKind::from_file_name(&rewritten).is_none() => {
-            let dot = strings::last_index_of_char(&rewritten, b'.');
-            let (stem, extension) = rewritten.split_at(dot.unwrap_or(rewritten.len()));
-            return [stem, b".d", extension, b".ts"].concat();
-        }
-        Some(rewritten) => moved = rewritten,
-        None => {
-            let extensions = content_mapper::extensions_of(&options.content_mappers);
-            let extensions = extensions.filter(|it| moved.ends_with(it));
-            if let Some(extension) = extensions.max_by_key(|it| it.len()) {
-                let stem = &moved[..moved.len() - extension.len()];
-                return [stem, b".d", extension, b".ts"].concat();
-            }
-        }
-    }
-    let is_one_of = |extensions: [&[u8]; 2]| file_extension_is_one_of(&moved, &extensions);
-    // `GetDeclarationEmitExtensionForPath`
-    let extension: &[u8] = if is_one_of([b".mjs", b".mts"]) {
-        b".d.mts"
-    } else if is_one_of([b".cjs", b".cts"]) {
-        b".d.cts"
-    } else {
-        b".d.ts"
-    };
-    [remove_file_extension(&moved), extension].concat()
+    change_to_declaration_extension_for_source(options, &path, &path, is_case_sensitive)
 }
 
-/// `GetExternalOutputFileName`: returns the file that whatever builds the original file at `path` writes, if a content
-/// mapper says what extension that file has.
+/// `changeToDeclarationExtensionForSource`: returns the name of the declaration file that goes with `path`, which is
+/// where the file at `source` is emitted. If a content mapper reads `source`, the name follows from the extension that
+/// the mapper registers, and not from a longer one of a mapper that doesn't read the file.
+pub fn change_to_declaration_extension_for_source(
+    options: &Options,
+    path: &[u8],
+    source: &[u8],
+    is_case_sensitive: bool,
+) -> Vec<u8> {
+    let extension = (options.content_mapper_file_matcher).extension_for_file_name(source);
+    if extension.is_empty() {
+        return change_to_plain_declaration_extension(path);
+    }
+    match rewrite_content_mapper_extension(options, path, extension, is_case_sensitive) {
+        Some(rewritten) => change_to_plain_declaration_extension(&rewritten),
+        // `x.html` has the declaration file `x.d.html.ts`.
+        None => {
+            let stem = &path[..path.len().saturating_sub(extension.len())];
+            [stem, b".d", extension, b".ts"].concat()
+        }
+    }
+}
+
+/// `rewriteContentMapperExtension`: returns `path` with `extension`, which a content mapper reads it with, replaced by
+/// the extension of the file it's built into. `None` if that's the same.
+fn rewrite_content_mapper_extension(
+    options: &Options,
+    path: &[u8],
+    extension: &[u8],
+    is_case_sensitive: bool,
+) -> Option<Vec<u8>> {
+    let rewrites = content_mapper::filter_extension_rewrites(
+        &options.content_mapper_extension_rewrites,
+        extension,
+        is_case_sensitive,
+    );
+    content_mapper::rewrite_extension(path, rewrites, is_case_sensitive)
+}
+
+/// `changeToDeclarationExtension`
+fn change_to_plain_declaration_extension(path: &[u8]) -> Vec<u8> {
+    let mut stem = remove_file_extension(path);
+    if stem.len() == path.len() {
+        // `AnyExtension`: from the last `.` of the base name on.
+        let base = get_base_file_name(path);
+        if let Some(dot) = strings::last_index_of_char(base, b'.') {
+            stem = &path[..path.len() - (base.len() - dot)];
+        }
+    }
+    [stem, &get_declaration_emit_extension_for_path(path)[..]].concat()
+}
+
+/// `GetExternalOutputFileName`: returns the file that whatever builds the original file at `path` writes, if the content
+/// mapper that reads `path` says what extension that file has.
 fn external_output_file_name(
     options: &Options,
     path: &[u8],
     common: Option<&[u8]>,
     is_case_sensitive: bool,
 ) -> Option<Vec<u8>> {
+    let extension = (options.content_mapper_file_matcher).extension_for_file_name(path);
+    if extension.is_empty() {
+        return None;
+    }
     let moved = source_file_path_in_new_dir(&options.out_dir, path, common, is_case_sensitive);
-    let rewrites = &options.content_mapper_extension_rewrites;
-    content_mapper::rewrite_extension(&moved, rewrites, is_case_sensitive)
+    rewrite_content_mapper_extension(options, &moved, extension, is_case_sensitive)
 }
 
 /// `GetOutputExtension`
@@ -6001,8 +6043,9 @@ fn output_path_errors(
     // `getContentMapperModuleFormatDiagnostic` asks for the declaration file of a mapped file, whether one is emitted
     // or not.
     let has_module_format_check = !options.declaration_dir.is_empty()
-        && (modules.iter())
-            .any(|module| module.redirect_for_resolution.is_none() && has_module_format_check(module));
+        && (modules.iter()).any(|module| {
+            module.redirect_for_resolution.is_none() && has_module_format_check(module)
+        });
     let depends_on_common_directory = !options.out_dir.is_empty()
         || !options.root_dir.is_empty()
         || options.specifies_source_or_map_root
@@ -6197,7 +6240,10 @@ fn content_mapper_module_format_errors(
     let is_case_sensitive = included.host.is_case_sensitive();
     let mut errors = Vec::new();
     for (at, module) in included.modules.iter().enumerate() {
-        let Some(mapped) = module.content_mapped.filter(|_| has_module_format_check(module)) else {
+        let Some(mapped) = module
+            .content_mapped
+            .filter(|_| has_module_format_check(module))
+        else {
             continue;
         };
         // A file of a referenced project is emitted by that project.
@@ -6224,7 +6270,8 @@ fn content_mapper_module_format_errors(
             }
             _ => path.to_vec(),
         };
-        let declaration_path = change_to_declaration_extension(options, moved, is_case_sensitive);
+        let declaration_path =
+            change_to_declaration_extension_for_source(options, &moved, path, is_case_sensitive);
         let virtual_file_name = &mapped.virtual_file_name;
         // `getContentMappedFileModuleFormat`
         if resolver.is_ecmascript_module(virtual_file_name)
@@ -7006,7 +7053,7 @@ impl<'s> Files<'s> {
                                 package: all_found.package_of_task(file, package_id),
                             });
                         }
-                        for &(start, end, path, code) in &loaded.unsupported_libs {
+                        for &(start, end, path, code) in &loaded.unread_references {
                             // Only one task loads the file, so report this once, however many files
                             // refer to it.
                             let file_name = displayed_path(path);
@@ -8961,8 +9008,7 @@ impl<'s> Files<'s> {
                 unbuilt_imports.push((spec, mode, atoms.intern(output), source));
             }
             let unsupported_extension = if should_add_file && redirect.is_none() {
-                unsupported_extension_error(program_options, found, host.is_case_sensitive())
-                    .filter(|_| host.script_kind(found).is_none())
+                load_error(host, program_options, found)
             } else {
                 None
             };
@@ -8998,7 +9044,7 @@ impl<'s> Files<'s> {
         }
         // They are processed by kind: paths, then types, then libraries.
         let (mut references, mut types, mut libs) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut missing_references, mut unsupported_libs) = (Vec::new(), Vec::new());
+        let (mut missing_references, mut unread_references) = (Vec::new(), Vec::new());
         for &(kind, value, pos, mode) in hir.references.iter().filter(|_| !answers_from_code) {
             // `noResolve`: only library references are still processed.
             if program_options.no_resolve
@@ -9016,6 +9062,13 @@ impl<'s> Files<'s> {
                                 references.push((resolver.keep(output), false, false, None));
                             }
                             Some(_) => {}
+                            // `parseTask.load`: the task finds that no content mapper reads the file.
+                            None if (program_options.content_mapper_file_matcher)
+                                .is_unclaimed(&found) =>
+                            {
+                                let end = pos + value.len() as u32;
+                                unread_references.push((pos, end, resolver.keep(&found), 18140));
+                            }
                             None => references.push((resolver.keep(&found), false, false, None)),
                         },
                         Err(code) => missing_references.push((pos, code)),
@@ -9032,7 +9085,7 @@ impl<'s> Files<'s> {
                             match unsupported_extension_of_lib(host, program_options, found) {
                                 Some(code) => {
                                     let end = pos + value.len() as u32;
-                                    unsupported_libs.push((pos, end, found, code));
+                                    unread_references.push((pos, end, found, code));
                                 }
                                 None => libs.push((found, true, false, None)),
                             }
@@ -9148,7 +9201,7 @@ impl<'s> Files<'s> {
             references,
             reference_numbers: Vec::new(),
             supplemental: Vec::new(),
-            unsupported_libs,
+            unread_references,
             type_resolutions_trace,
             resolutions_trace,
         }

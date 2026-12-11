@@ -102,6 +102,7 @@ extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
 extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
 extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
+extern "C" void Bun__JSThreads__swapStateOfThread();
 extern "C" void uws_for_each_unused_buffer(void (*)(void* start, size_t length));
 extern "C" void* Bun__getVM();
 void willCreateVM();
@@ -180,6 +181,9 @@ class ThreadHost final : public ThreadScheduler::Client {
         if (!vm.groupMember()->thread)
             uws_for_each_unused_buffer(Bun__JSThreads__releasePages);
     }
+
+    void willActAsCollector() final { Bun__JSThreads__swapStateOfThread(); }
+    void didActAsCollector() final { Bun__JSThreads__swapStateOfThread(); }
 
     // `bun test --isolate` gives the root a new one for each file.
     static void takeGlobalObjectOfRoot(VM& vm)

@@ -1,4 +1,4 @@
-// Object.assign(), whose fast ways give up halfway or store in an order of their own.
+// Object.assign() and spread, whose fast ways give up halfway or store in an order of their own.
 // Prints the name of the case if it has passed. Argument: the case.
 const hidden = value => new WeakRef([value]).deref()[process.argv.length ? 0 : "x"];
 

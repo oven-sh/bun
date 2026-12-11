@@ -106,8 +106,15 @@ impl Folder<'_, '_> {
             return Folded::UNKNOWN;
         }
         let effects_of_index = index.map_or(Effects::None, |index| self.folded(index).effects);
+        let evaluates_index = match effects_of_index {
+            Effects::None | Effects::LeftOutByBunRun => false,
+            Effects::LeftOutUnderMinifySyntax => !self.minifies_syntax(),
+            Effects::Unknown | Effects::TypeTest | Effects::DeadZoneCheck | Effects::MemberRead => {
+                true
+            }
+        };
         // A read out of the literal would be folded without the index.
-        if is_literal && self.has_unknown_effects(Folded::new(folded.value, effects_of_index)) {
+        if is_literal && evaluates_index {
             return Folded::UNKNOWN;
         }
         self.written_in_place.insert(access, written);

@@ -1341,7 +1341,7 @@ const dir = String(
           state.close = () => server.stop(true);
         },
         netServer(state) {
-          const server = net.createServer(socket => { socket.on("error", () => {}); socket.write(state.tag); });
+          const server = net.createServer(socket => { socket.on("error", () => {}).resume(); socket.write(state.tag); });
           return new Promise(resolve => server.listen(0, "127.0.0.1", () => {
             state.port = server.address().port;
             state.close = () => server.close();
@@ -2020,6 +2020,8 @@ async function greets(port: number, tag: string): Promise<boolean> {
       hostname: "127.0.0.1",
       port,
       socket: {
+        // An HTTP server has TCP_DEFER_ACCEPT: Linux tells a client that has sent nothing neither hello nor goodbye.
+        open: socket => void socket.write("?\r\n\r\n"),
         data(socket, data) {
           resolve(data.toString() === tag);
           socket.end();

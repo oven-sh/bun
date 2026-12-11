@@ -433,16 +433,55 @@ it("sort() orders by code units, whatever the length and the width of the names"
   expect([...params.keys()]).toEqual(names.toSorted());
 });
 
-it("a name only matches the same code units", () => {
+type Pairs = [string, string][];
+
+describe.each([
+  ["URLSearchParams", (pairs: Pairs) => new URLSearchParams(pairs)],
+  ["FormData", (pairs: Pairs) => pairs.reduce((form, pair) => (form.append(...pair), form), new FormData())],
+  ["CookieMap", (pairs: Pairs) => new Bun.CookieMap(pairs)],
+])("%s", (_, create: (pairs: Pairs) => any) => {
   const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
-  for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 200]) {
-    const name = letters(length);
-    for (const params of [new URLSearchParams([[name, ""]]), new URLSearchParams([[wide(name), ""]])]) {
-      expect([params.has(name), params.has(wide(name))]).toEqual([true, true]);
-      const others = Array.from({ length }, (_, at) => name.slice(0, at) + "b" + name.slice(at + 1));
-      expect(others.filter(other => params.has(other) || params.has(wide(other)))).toEqual([]);
+
+  it("only matches a name with the same code units", () => {
+    for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 200]) {
+      const name = letters(length);
+      for (const list of [create([[name, ""]]), create([[wide(name), ""]])]) {
+        expect([list.has(letters(length)), list.has(wide(name))]).toEqual([true, true]);
+        // One byte of each is that of "a".
+        for (const unit of ["b", "\u0161", "\u6100"]) {
+          const others = Array.from({ length }, (_, at) => name.slice(0, at) + unit + name.slice(at + 1));
+          expect(others.filter(other => list.has(other) || list.has(wide(other)))).toEqual([]);
+        }
+      }
     }
-  }
+  });
+
+  it("returns what it holds, whatever the length and the width", () => {
+    const texts = ["", "a", "\xff", "\u0100", "\u3042", "ab", "\u3042\u3044", letters(300)];
+    const pairs: Pairs = texts.flatMap(text => [
+      [text, text],
+      [text + "=", wide(text)],
+    ]);
+    pairs.push([wide("b"), wide("c")]);
+    const list = create(pairs);
+    const each: Pairs = [];
+    list.forEach((value: string, name: string) => each.push([name, value]));
+    expect({
+      get: pairs.map(([name]) => [list.get(name), list.get(name)]),
+      entries: [...list],
+      keys: [...list.keys()],
+      values: [...list.values()],
+      each,
+      json: list.toJSON(),
+    }).toEqual({
+      get: pairs.map(([, value]) => [value, value]),
+      entries: pairs,
+      keys: pairs.map(([name]) => name),
+      values: pairs.map(([, value]) => value),
+      each: pairs,
+      json: Object.fromEntries(pairs),
+    });
+  });
 });
 
 describe.each([

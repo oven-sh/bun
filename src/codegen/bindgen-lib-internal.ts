@@ -2703,7 +2703,7 @@ export class DictionaryType extends NamedType {
   /** Index in `Tables::memberNames` of the first name read, and of the first name written. Set by the generator. */
   firstMemberNameIndex = -1;
   firstReturnedMemberNameIndex = -1;
-  /** Among the dictionaries that are returned. */
+  /** Among the dictionaries that are returned and have a prototype. */
   returnedIndex = -1;
   /** An element of an array: everywhere else it is converted in place. */
   convertedByValue = false;

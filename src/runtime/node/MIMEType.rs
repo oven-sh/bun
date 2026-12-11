@@ -394,7 +394,7 @@ pub(crate) struct MIMEType {
     subtype: Part,
 }
 
-/// Empty while it is read.
+/// Empty during [`read_part`].
 type Part = Cell<Option<WTFString>>;
 
 #[inline]
@@ -402,8 +402,9 @@ fn read_part<R>(part: &Part, f: impl FnOnce(&WTFString) -> R) -> R {
     part.read(|it| f(it.as_ref().expect("no script runs meanwhile")))
 }
 
-fn get_part<'a>(part: &Part, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-    Ok(read_part(part, |it| heap.prepare_string(it)).finish(heap))
+#[inline]
+fn get_part<'a>(part: &Part, heap: &JsHeap<'a>) -> Text<'a> {
+    (heap.create_string_of(part)).expect("no script runs meanwhile")
 }
 
 fn set_part<'a>(part: &Part, heap: &JsHeap<'a>, name: &str, value: Text<'a>) -> Result<'a, ()> {
@@ -453,7 +454,7 @@ impl MIMEType {
     }
 
     pub(crate) fn get_type<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        get_part(&self.type_, heap)
+        Ok(get_part(&self.type_, heap))
     }
 
     pub(crate) fn set_type<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> Result<'a, ()> {
@@ -461,7 +462,7 @@ impl MIMEType {
     }
 
     pub(crate) fn get_subtype<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        get_part(&self.subtype, heap)
+        Ok(get_part(&self.subtype, heap))
     }
 
     pub(crate) fn set_subtype<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> Result<'a, ()> {

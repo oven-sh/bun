@@ -468,6 +468,16 @@ test("MIMEParams takes what script has put in the map behind its iterators", () 
   expect(String(type)).toBe('a/b;x=y;number=2;wide="\u20ac\u010d\u010a";1="a\\"b"');
 });
 
+test("MIMEType returns a type and a subtype of any length", () => {
+  const mime = new MIMEType("a/b");
+  for (const length of [1, 2, 300]) {
+    mime.type = Buffer.alloc(length, "c").toString();
+    mime.subtype = Buffer.alloc(length, "D").toString();
+    const expected = [Buffer.alloc(length, "c").toString(), Buffer.alloc(length, "d").toString()];
+    expect([mime.type, mime.subtype, mime.type, mime.subtype]).toEqual([...expected, ...expected]);
+  }
+});
+
 test("MIMEType releases its type and subtype strings when garbage-collected", async () => {
   // 128 KiB type + 128 KiB subtype, so each instance owns 256 KiB of lowercased copies.
   // The count stays low because a debug ASAN build validates these at ~45 ns per byte.

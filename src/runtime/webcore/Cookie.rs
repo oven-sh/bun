@@ -149,29 +149,35 @@ fn get_string_option<'a>(
     value.map(|it| StringType::Usv.convert(cx, it)).transpose()
 }
 
+#[inline]
 fn convert_expires<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Option<i64>> {
-    if value.is_undefined_or_null() {
-        return Ok(None);
+    let time = match value.to_js().get_number() {
+        Some(seconds) if seconds.is_finite() => seconds * 1000.0,
+        Some(_) => f64::NAN,
+        None if value.is_undefined_or_null() => return Ok(None),
+        None => value.to_js().get_unix_timestamp(),
+    };
+    if time.is_nan() {
+        return parse_expires(cx, value).map(Some);
     }
+    Ok(Some(time as i64))
+}
+
+/// It is no valid number or `Date`.
+#[inline(never)]
+fn parse_expires<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, i64> {
     if value.to_js().is_date() {
-        let time = value.to_js().get_unix_timestamp();
-        if time.is_nan() {
-            let message = format_args!("expires must be a valid Date (or Number)");
-            return Err(cx.heap.range_error(message));
-        }
-        return Ok(Some(time as i64));
+        let message = format_args!("expires must be a valid Date (or Number)");
+        return Err(cx.heap.range_error(message));
     }
-    if let Some(seconds) = value.to_js().get_number() {
-        if !seconds.is_finite() {
-            let message = format_args!("expires must be a valid Number (or Date)");
-            return Err(cx.heap.range_error(message));
-        }
-        return Ok(Some((seconds * 1000.0) as i64));
+    if value.to_js().is_number() {
+        let message = format_args!("expires must be a valid Number (or Date)");
+        return Err(cx.heap.range_error(message));
     }
     if let Some(text) = value.as_string() {
         let time = parse_date(text.view(&cx.heap)?.to_encoded_slice());
         let message = format_args!("Invalid cookie expiration date");
-        return time.map(Some).ok_or_else(|| cx.heap.type_error(message));
+        return time.ok_or_else(|| cx.heap.type_error(message));
     }
     let received = JSGlobalObject::inspect_for_error_message(cx.global(), value.to_js())?;
     let before =
@@ -251,7 +257,7 @@ type Create<'c> = &'c mut dyn FnMut(
     &dyn Fn(BorrowedCursor<'_, u8>),
 ) -> core::result::Result<(), AllocError>;
 
-/// To release a string can run the finalizer of an addon, so none is while a cell is read, which leaves it empty.
+/// To release a string can run the finalizer of an addon, so none is during `read()`, which leaves a cell empty.
 #[derive(CellRefCounted)]
 pub(super) struct CookieData {
     ref_count: Cell<u32>,
@@ -562,12 +568,12 @@ impl Cookie {
     }
 
     pub(crate) fn get_name<'a>(&self, heap: &JsHeap<'a>) -> Text<'a> {
-        heap.prepare_string(&self.data.name).finish(heap)
+        heap.create_string_with_cache(&self.data.name)
     }
 
     pub(crate) fn get_value<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let value = self.data.with_value(|it| heap.prepare_string(it));
-        Ok(value.finish(heap))
+        let value = heap.create_string_with_cache_of(&self.data.value);
+        Ok(value.expect("no script runs meanwhile"))
     }
 
     pub(crate) fn set_value<'a>(&self, heap: &JsHeap<'a>, value: Text<'a>) -> JsResult<()> {
@@ -576,8 +582,8 @@ impl Cookie {
     }
 
     pub(crate) fn get_domain<'a>(&self, heap: &JsHeap<'a>) -> JsResult<JsLocal<'a>> {
-        let domain = (self.data.domain).read(|it| it.as_ref().map(|it| heap.prepare_string(it)));
-        Ok(domain.map_or(JsLocal::NULL, |it| it.finish(heap).as_value()))
+        let domain = heap.create_string_with_cache_of(&self.data.domain);
+        Ok(domain.map_or(JsLocal::NULL, JsLocal::as_value))
     }
 
     pub(crate) fn set_domain<'a>(
@@ -592,8 +598,8 @@ impl Cookie {
     }
 
     pub(crate) fn get_path<'a>(&self, heap: &JsHeap<'a>) -> JsResult<Text<'a>> {
-        let path = (self.data.path).read(|it| it.as_ref().map(|it| heap.prepare_string(it)));
-        Ok(path.map_or_else(|| heap.create_latin1_string(b"/"), |it| it.finish(heap)))
+        let path = heap.create_string_with_cache_of(&self.data.path);
+        Ok(path.unwrap_or_else(|| heap.create_latin1_string(b"/")))
     }
 
     pub(crate) fn set_path<'a>(&self, heap: &JsHeap<'a>, path: Text<'a>) -> Result<'a, ()> {
@@ -702,13 +708,15 @@ impl Cookie {
     }
 
     pub(crate) fn to_json<'a>(&self, heap: &JsHeap<'a>) -> JsResult<CookieJSON<'a>> {
-        let domain = self.data.domain.read(Option::clone);
+        let value = heap.create_string_of(&self.data.value);
+        let domain = heap.create_string_of(&self.data.domain);
+        let path = heap.create_string_of(&self.data.path);
         let flags = self.data.flags.get();
         Ok(CookieJSON {
-            name: self.get_name(heap),
-            value: self.get_value(heap)?,
-            domain: (domain.filter(|it| it.length() > 0)).map(|it| heap.adopt_string(it)),
-            path: self.get_path(heap)?,
+            name: heap.prepare_string(&self.data.name).finish(heap),
+            value: value.expect("no script runs meanwhile"),
+            domain: domain.filter(|it| !it.is_empty()),
+            path: path.unwrap_or_else(|| heap.create_latin1_string(b"/")),
             expires: flags.expires().map(|it| it as f64),
             max_age: flags.max_age(),
             secure: flags.secure,

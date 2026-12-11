@@ -198,7 +198,7 @@ export function analyze(files: readonly SchemaFile[]): Tables {
           tables.memberNames.push(...type.names);
         }
         if (type.returned) {
-          type.returnedIndex = tables.returnedDictionaries.push(type) - 1;
+          if (!type.nullPrototype) type.returnedIndex = tables.returnedDictionaries.push(type) - 1;
           type.firstReturnedMemberNameIndex = tables.memberNames.length;
           tables.memberNames.push(...type.members.map(member => member.name));
           const scope = type.origin!;

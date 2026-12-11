@@ -103,13 +103,17 @@ fn parse_against(
 ) -> JsResult<Parsed> {
     let last = &VirtualMachine::get().rare_data().last_base_url.0;
     if let Some((text, parsed)) = &*last.borrow()
-        && (core::ptr::eq(&raw const **text, base) || text.eq_code_units(base.to_encoded_slice()))
+        && text.eq_code_units(base)
     {
         return Ok(Parsed::from_wtf(input, Some(parsed)));
     }
-    let Some(parsed) = parse_alone(base) else {
+    let parsed = Parsed::from_wtf(base, None);
+    if !parsed.is_valid() {
+        return Ok(parsed);
+    }
+    if !is_acceptable(&parsed, base) {
         return Ok(Parsed::from_wtf(&WTFString::empty(), None));
-    };
+    }
     let result = Parsed::from_wtf(input, Some(&parsed));
     heap.release(last.replace(Some((base.into(), parsed))))?;
     Ok(result)
@@ -453,8 +457,7 @@ impl DOMURL {
         payload.catch_up(other, heap)?;
         self.catch_up(this, heap)?;
         let (ours, theirs) = (self.url.borrow(), payload.url.borrow());
-        let (ours, theirs) = (ours.string(), theirs.string());
-        let is_same = core::ptr::eq(ours, theirs) || ours.eq_code_units(theirs.to_encoded_slice());
+        let is_same = ours.string().eq_code_units(theirs.string());
         Ok(JsLocal::boolean(is_same))
     }
 

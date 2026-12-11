@@ -5,7 +5,7 @@ use core::cell::{Cell, Ref, RefCell, RefMut};
 
 use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
-use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _};
+use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_jsc::bindgen::{
     IntoError as _, JsHeap, JsLocal, JsNewTarget, JsPayload as _, JsScope, JsWrapper, Result,
 };
@@ -31,22 +31,18 @@ struct Cookies {
     modified: BabyVec<CookieRef>,
 }
 
-fn is_named(candidate: &WTFString, name: EncodedSlice<'_>) -> bool {
-    candidate.eq_code_units(name)
-}
-
 impl Cookies {
-    fn find<R>(&self, name: EncodedSlice<'_>, f: impl FnOnce(&WTFString) -> R) -> Option<R> {
-        match self.modified.iter().find(|it| is_named(&it.name, name)) {
+    fn find<R>(&self, name: &WTFStringImplStruct, f: impl FnOnce(&WTFString) -> R) -> Option<R> {
+        match self.modified.iter().find(|it| it.name.eq_code_units(name)) {
             Some(cookie) => cookie.with_value(|it| (it.length() > 0).then(|| f(it))),
-            None => (self.original.iter().find(|it| is_named(&it.0, name))).map(|it| f(&it.1)),
+            None => (self.original.iter().find(|it| it.0.eq_code_units(name))).map(|it| f(&it.1)),
         }
     }
 
-    fn remove(&mut self, name: EncodedSlice<'_>) -> (Removed<Pair>, Removed<CookieRef>) {
+    fn remove(&mut self, name: &WTFStringImplStruct) -> (Removed<Pair>, Removed<CookieRef>) {
         (
-            webidl::remove_all(&mut self.original, 0, |it| is_named(&it.0, name)),
-            webidl::remove_all(&mut self.modified, 0, |it| is_named(&it.name, name)),
+            webidl::remove_all(&mut self.original, 0, |it| it.0.eq_code_units(name)),
+            webidl::remove_all(&mut self.modified, 0, |it| it.name.eq_code_units(name)),
         )
     }
 
@@ -206,10 +202,11 @@ impl CookieMap {
         heap: &JsHeap<'a>,
         index: &Cell<usize>,
     ) -> Option<[JsLocal<'a>; 2]> {
-        let prepare =
-            |name: &_, value: &_| [name, value].map(|it: &WTFString| heap.prepare_string(it));
-        let next = self.cookies.borrow().next(index, prepare);
-        next.map(|it| it.map(|it| it.finish(heap).as_value()))
+        let prepare = |it: &WTFString| heap.prepare_string_with_cache(it);
+        let next =
+            (self.cookies.borrow()).next(index, |name, value| (prepare(name), prepare(value)));
+        let (name, value) = next?;
+        Some([name.finish(heap).as_value(), value.finish(heap).as_value()])
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -247,8 +244,7 @@ impl CookieMap {
         let Some(name) = name.map(|it| it.resolve(heap)).transpose()? else {
             return Ok(None);
         };
-        let value =
-            (self.cookies.borrow()).find(name.to_encoded_slice(), |it| heap.prepare_string(it));
+        let value = (self.cookies.borrow()).find(&name, |it| heap.prepare_string(it));
         Ok(value.map(|it| it.finish(heap)))
     }
 
@@ -256,7 +252,7 @@ impl CookieMap {
         let Some(name) = name.map(|it| it.resolve(heap)).transpose()? else {
             return Ok(false);
         };
-        Ok((self.cookies.borrow().find(name.to_encoded_slice(), |_| ())).is_some())
+        Ok((self.cookies.borrow().find(&name, |_| ())).is_some())
     }
 
     pub(crate) fn to_set_cookie_headers<'a>(
@@ -291,7 +287,7 @@ impl CookieMap {
             CookieData::with_options(cx, (name, value), options)?
         };
         let mut cookies = self.cookies.borrow_mut();
-        let removed = cookies.remove(cookie.name.to_encoded_slice());
+        let removed = cookies.remove(&cookie.name);
         cookies.push_modified(cookie);
         drop(cookies);
         Ok(cx.heap.release(removed)?)
@@ -322,7 +318,7 @@ impl CookieMap {
             return Err(cx.heap.type_error(format_args!("Cookie name is required")));
         }
         let name = StringType::Usv.convert(cx, name)?;
-        let removed = self.cookies.borrow_mut().remove(name.to_encoded_slice());
+        let removed = self.cookies.borrow_mut().remove(&name);
         let cookie = CookieData::deletion(name, scope);
         let result = cookie.map(|it| self.cookies.borrow_mut().push_modified(it));
         cx.heap.release(removed)?;
@@ -416,7 +412,7 @@ impl CookieMapIterator {
         let map = target.payload_guard();
         let one = |part: for<'p> fn(&'p WTFString, &'p WTFString) -> &'p WTFString| {
             let string = (map.cookies.borrow()).next(&self.index, |name, value| {
-                heap.prepare_string(part(name, value))
+                heap.prepare_string_with_cache(part(name, value))
             });
             string.map(|it| it.finish(heap).as_value())
         };

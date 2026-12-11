@@ -1022,8 +1022,12 @@ impl Headers {
                 Some(HTTPHeaderName::SetCookie) => {
                     list.joined_cookies()?.map(PreparedString::ToCreate)
                 }
-                Some(name) => list.known(name).map(|it| heap.prepare_string(it)),
-                None => list.other(name).map(|it| heap.prepare_string(it)),
+                Some(name) => list
+                    .known(name)
+                    .map(|it| heap.prepare_string_with_cache(it)),
+                None => list
+                    .other(name)
+                    .map(|it| heap.prepare_string_with_cache(it)),
             }
         };
         if value.is_none() && known.is_none() && !is_token(name) {
@@ -1103,7 +1107,7 @@ impl Headers {
         let mut cursor = Cursor::default();
         webidl::for_each(cx, this.as_value(), callback, this_arg, |heap| {
             let next = (cursor.next(&self.list, &self.list.list.borrow()))
-                .map(|(name, value)| (name.to_owned(), heap.prepare_string(value)));
+                .map(|(name, value)| (name.to_owned(), heap.prepare_string_with_cache(value)));
             Ok(next.map(|(name, value)| [name.into_js(heap), value.finish(heap).as_value()]))
         })
     }
@@ -1143,9 +1147,7 @@ impl Headers {
             return false;
         };
         let (ours, theirs) = (self.list.list.borrow(), other.list.list.borrow());
-        let is_same = |a: &WTFString, b: Option<&WTFString>| {
-            b.is_some_and(|b| a.eq_code_units(b.to_encoded_slice()))
-        };
+        let is_same = |a: &WTFString, b: Option<&WTFString>| b.is_some_and(|b| a.eq_code_units(b));
         ours.len() == theirs.len()
             && ours.cookies.len() == theirs.cookies.len()
             && (ours.known.iter()).all(|(name, value)| is_same(value, theirs.known(*name)))
@@ -1184,7 +1186,8 @@ impl HeadersIterator {
         let mut cursor = self.cursor.borrow_mut();
         let next = (cursor.next(headers, &headers.list.borrow())).map(|(name, value)| {
             let name = (self.kind != IterationKind::Values).then(|| name.to_owned());
-            let value = (self.kind != IterationKind::Keys).then(|| heap.prepare_string(value));
+            let value =
+                (self.kind != IterationKind::Keys).then(|| heap.prepare_string_with_cache(value));
             (name, value)
         });
         drop(cursor);

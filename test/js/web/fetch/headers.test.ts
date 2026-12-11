@@ -1484,18 +1484,18 @@ describe("names", () => {
   const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
 
   test("differ in any character, but for the case of a letter", () => {
-    for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33]) {
+    for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 18, 33]) {
       const headers = new Headers();
-      // These are 0x20 apart, as the two cases of a letter are.
+      // The first two are 0x20 apart, as the two cases of a letter are.
       for (let at = 0; at < length; at++)
-        for (const character of ["^", "~"])
+        for (const character of ["^", "~", "b"])
           headers.append(
             Buffer.alloc(length, "a")
               .fill(character, at, at + 1)
               .toString(),
             "",
           );
-      expect([...headers].length).toBe(2 * length);
+      expect([...headers].length).toBe(3 * length);
       for (const [name] of headers)
         expect([headers.has(name.toUpperCase()), headers.has(wide(name.toUpperCase()))]).toEqual([true, true]);
     }

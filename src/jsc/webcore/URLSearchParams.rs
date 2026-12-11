@@ -6,7 +6,7 @@ use bun_alloc::{AllocError, BabyVec};
 use bun_collections::HashMap;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::CodeUnits;
-use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
+use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_url::form_urlencoded;
 
 use super::inspect;
@@ -33,7 +33,8 @@ fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocE
     Ok(pairs)
 }
 
-fn matches(pair: &Pair, name: EncodedSlice<'_>, value: Option<EncodedSlice<'_>>) -> bool {
+#[inline]
+fn matches(pair: &Pair, name: &WTFStringImplStruct, value: Option<&WTFStringImplStruct>) -> bool {
     pair.0.eq_code_units(name) && value.is_none_or(|value| pair.1.eq_code_units(value))
 }
 
@@ -43,13 +44,12 @@ fn match_in_few_steps(ours: &[Pair], theirs: &[Pair]) -> Option<bool> {
     let is_matched = &mut is_matched[..];
     let (mut start, mut steps) = (0, 32 * 32 / 2 + 2 * theirs.len());
     for (name, value) in ours {
-        let name = name.to_encoded_slice();
         let mut rest = theirs[start..].iter().zip(&is_matched[start..]);
         let Some(index) = rest.position(|(it, is_matched)| !is_matched && matches(it, name, None))
         else {
             return Some(false);
         };
-        if !value.eq_code_units(theirs[start + index].1.to_encoded_slice()) {
+        if !value.eq_code_units(&theirs[start + index].1) {
             return Some(false);
         }
         is_matched[start + index] = true;
@@ -191,8 +191,9 @@ impl URLSearchParams {
     }
 
     fn name_and_value_at<'a>(&self, heap: &JsHeap<'a>, index: usize) -> Option<[JsLocal<'a>; 2]> {
-        let (name, value) = self.pair_at(index, Pair::clone)?;
-        Some([name, value].map(|it| heap.adopt_string(it).as_value()))
+        let prepare = |it: &Pair| (heap.prepare_string(&it.0), heap.prepare_string(&it.1));
+        let (name, value) = self.pair_at(index, prepare)?;
+        Some([name.finish(heap).as_value(), value.finish(heap).as_value()])
     }
 
     pub(crate) fn constructor<'a>(
@@ -236,9 +237,7 @@ impl URLSearchParams {
     ) -> JsResult<()> {
         let name = name.resolve(heap)?;
         let value = value.map(|it| it.resolve(heap)).transpose()?;
-        let name = name.to_encoded_slice();
-        let value = value.as_ref().map(|it| it.to_encoded_slice());
-        let is_removed = |pair: &Pair| matches(pair, name, value);
+        let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
         let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
         self.has_changed.set(true);
         heap.release(removed)
@@ -251,8 +250,8 @@ impl URLSearchParams {
     ) -> JsResult<Option<JsLocal<'a, JSString>>> {
         let name = name.resolve(heap)?;
         let value = (self.pairs.borrow().iter())
-            .find(|pair| matches(pair, name.to_encoded_slice(), None))
-            .map(|pair| heap.prepare_string(&pair.1));
+            .find(|pair| matches(pair, &name, None))
+            .map(|pair| heap.prepare_string_with_cache(&pair.1));
         Ok(value.map(|it| it.finish(heap)))
     }
 
@@ -266,7 +265,7 @@ impl URLSearchParams {
         let mut values = SmallVec::<[_; 8]>::new();
         values.extend(
             (self.pairs.borrow().iter())
-                .filter(|pair| matches(pair, name.to_encoded_slice(), None))
+                .filter(|pair| matches(pair, &name, None))
                 .map(|pair| pair.1.clone()),
         );
         (this.realm(heap)).create_array(values.drain(..), |heap, it| {
@@ -282,9 +281,7 @@ impl URLSearchParams {
     ) -> JsResult<bool> {
         let name = name.resolve(heap)?;
         let value = value.map(|it| it.resolve(heap)).transpose()?;
-        let name = name.to_encoded_slice();
-        let value = value.as_ref().map(|it| it.to_encoded_slice());
-        Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, name, value)))
+        Ok((self.pairs.borrow().iter()).any(|pair| matches(pair, &name, value.as_deref())))
     }
 
     pub(crate) fn set(
@@ -293,7 +290,7 @@ impl URLSearchParams {
         name: WTFString,
         mut value: WTFString,
     ) -> JsResult<()> {
-        let is_named = |pair: &Pair| matches(pair, name.to_encoded_slice(), None);
+        let is_named = |pair: &Pair| matches(pair, &name, None);
         let mut pairs = self.pairs.borrow_mut();
         let Some(first) = pairs.iter().position(is_named) else {
             drop(pairs);
@@ -372,9 +369,7 @@ impl URLSearchParams {
         if ours.len() != theirs.len() {
             return false;
         }
-        let is_same = |a: &Pair, (name, value): &Pair| {
-            matches(a, name.to_encoded_slice(), Some(value.to_encoded_slice()))
-        };
+        let is_same = |a: &Pair, (name, value): &Pair| matches(a, name, Some(value));
         let in_step = (ours.iter().zip(theirs.iter())).take_while(|(a, b)| is_same(a, b));
         let in_step = in_step.count();
         let (ours, theirs) = (&ours[in_step..], &theirs[in_step..]);
@@ -512,7 +507,7 @@ impl URLSearchParamsIterator {
         let (params, index) = (target.payload_guard(), self.index.get());
         self.index.set(index + 1);
         let one = |part: fn(&Pair) -> &WTFString| {
-            let string = params.pair_at(index, |pair| heap.prepare_string(part(pair)));
+            let string = params.pair_at(index, |pair| heap.prepare_string_with_cache(part(pair)));
             string.map(|it| it.finish(heap).as_value())
         };
         let value = match self.kind {

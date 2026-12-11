@@ -5,7 +5,7 @@ use core::cell::{Cell, Ref, RefCell};
 
 use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
-use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
+use bun_core::{String, WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakObject};
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
@@ -109,7 +109,7 @@ impl Value {
 
     fn prepare<'a>(&self, heap: &JsHeap<'a>) -> PreparedValue<'a> {
         match self {
-            Self::String(string) => PreparedValue::String(heap.prepare_string(string)),
+            Self::String(string) => PreparedValue::String(heap.prepare_string_with_cache(string)),
             Self::File(file) => PreparedValue::File(RefPtr::clone(file)),
         }
     }
@@ -125,10 +125,6 @@ impl<'a> PreparedValue<'a> {
 }
 
 pub(crate) type Entry = (WTFString, Value);
-
-fn is_named(entry: &Entry, name: EncodedSlice<'_>) -> bool {
-    entry.0.eq_code_units(name)
-}
 
 /// To release a string can run the finalizer of an addon, so none is while `entries` is borrowed.
 #[derive(Default)]
@@ -152,7 +148,7 @@ impl DOMFormData {
     }
 
     fn name_and_value_at<'a>(&self, heap: &JsHeap<'a>, index: usize) -> Option<[JsLocal<'a>; 2]> {
-        let prepare = |it: &Entry| (heap.prepare_string(&it.0), it.1.prepare(heap));
+        let prepare = |it: &Entry| (heap.prepare_string_with_cache(&it.0), it.1.prepare(heap));
         let (name, value) = self.entry_at(index, prepare)?;
         Some([name.finish(heap).as_value(), value.finish(heap)])
     }
@@ -195,13 +191,13 @@ impl DOMFormData {
     ) -> Result<'a, ()> {
         let value = Value::convert(cx, value, filename)?;
         let mut entries = self.entries.borrow_mut();
-        let first = (entries.iter()).position(|it| is_named(it, name.to_encoded_slice()));
+        let first = (entries.iter()).position(|it| it.0.eq_code_units(&name));
         let Some(first) = first else {
             drop(entries);
             return Ok(self.push((name, value))?);
         };
         let old = core::mem::replace(&mut entries[first], (name, value));
-        let is_removed = |it: &Entry| is_named(it, old.0.to_encoded_slice());
+        let is_removed = |it: &Entry| it.0.eq_code_units(&old.0);
         let removed = webidl::remove_all(&mut entries, first + 1, is_removed);
         drop(entries);
         Ok(cx.heap.release((old, removed))?)
@@ -209,7 +205,7 @@ impl DOMFormData {
 
     pub(crate) fn delete<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> JsResult<()> {
         let name = name.resolve(heap)?;
-        let is_removed = |it: &Entry| is_named(it, name.to_encoded_slice());
+        let is_removed = |it: &Entry| it.0.eq_code_units(&name);
         let removed = webidl::remove_all(&mut self.entries.borrow_mut(), 0, is_removed);
         heap.release(removed)
     }
@@ -218,7 +214,7 @@ impl DOMFormData {
         let value = {
             let name = name.resolve(heap)?;
             (self.entries.borrow().iter())
-                .find(|it| is_named(it, name.to_encoded_slice()))
+                .find(|it| it.0.eq_code_units(&name))
                 .map(|it| it.1.prepare(heap))
         };
         Ok(value.map_or(JsLocal::NULL, |it| it.finish(heap)))
@@ -232,7 +228,7 @@ impl DOMFormData {
         let (name, mut values) = (name.resolve(heap)?, SmallVec::<[_; 8]>::new());
         values.extend(
             (self.entries.borrow().iter())
-                .filter(|it| is_named(it, name.to_encoded_slice()))
+                .filter(|it| it.0.eq_code_units(&name))
                 .map(|it| it.1.clone()),
         );
         heap.create_array(values.drain(..), |heap, it| Ok(it.into_js(heap)))
@@ -240,7 +236,7 @@ impl DOMFormData {
 
     pub(crate) fn has<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> JsResult<bool> {
         let name = name.resolve(heap)?;
-        Ok((self.entries.borrow().iter()).any(|it| is_named(it, name.to_encoded_slice())))
+        Ok((self.entries.borrow().iter()).any(|it| it.0.eq_code_units(&name)))
     }
 
     pub(crate) fn entries<'a>(
@@ -320,8 +316,9 @@ impl FormDataIterator {
         let (form, index) = (target.payload_guard(), self.index.get());
         self.index.set(index + 1);
         let value = match self.kind {
-            IterationKind::Keys => (form.entry_at(index, |it| heap.prepare_string(&it.0)))
-                .map(|it| it.finish(heap).as_value()),
+            IterationKind::Keys => (form
+                .entry_at(index, |it| heap.prepare_string_with_cache(&it.0)))
+            .map(|it| it.finish(heap).as_value()),
             IterationKind::Values => {
                 (form.entry_at(index, |it| it.1.prepare(heap))).map(|it| it.finish(heap))
             }

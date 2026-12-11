@@ -139,27 +139,30 @@ extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, Str
     return JSValue::encode(jsString(globalObject->vm(), String(adoptRef(*string))));
 }
 
-// This and the next are the halves of jsStringWithCache().
-extern "C" EncodedJSValue JSC__JSString__existingFor(JSGlobalObject* globalObject, StringImpl& string)
+// It refs `string` before it allocates.
+extern "C" EncodedJSValue JSC__JSString__createSharing(JSGlobalObject* globalObject, StringImpl& string)
 {
-    VM& vm = globalObject->vm();
-    if (string.length() > 1) [[likely]] {
-        auto* last = vm.lastCachedString.get();
-        return last && last->getValueImpl() == &string ? JSValue::encode(last) : EncodedJSValue {};
-    }
-    if (string.isEmpty())
-        return JSValue::encode(jsEmptyString(vm));
-    return string[0] <= maxSingleCharacterString ? JSValue::encode(vm.smallStrings.singleCharacterString(string[0])) : EncodedJSValue {};
+    size_t cost = string.cost();
+    JSString* result = jsOwnedStringKeepingImpl(globalObject->vm(), string);
+    globalObject->vm().heap.reportExtraMemoryAllocated(result, cost);
+    return JSValue::encode(result);
 }
 
-extern "C" NEVER_INLINE EncodedJSValue JSC__JSString__adoptAndRemember(JSGlobalObject* globalObject, StringImpl* string)
+extern "C" JSString* JSC__JSString__createFromCodeUnit(JSGlobalObject* globalObject, char16_t unit)
 {
-    VM& vm = globalObject->vm();
-    if (string->length() < 2) [[unlikely]]
-        return JSC__JSString__adopt(globalObject, string);
-    JSString* result = jsNontrivialString(vm, String(adoptRef(*string)));
-    vm.lastCachedString.setWithoutWriteBarrier(result);
-    return JSValue::encode(result);
+    return jsSingleCharacterString(globalObject->vm(), unit);
+}
+
+// This and the next are the cache of jsStringWithCache().
+extern "C" EncodedJSValue JSC__JSString__cachedFor(JSGlobalObject* globalObject, StringImpl& string)
+{
+    auto* last = globalObject->vm().lastCachedString.get();
+    return last && last->getValueImpl() == &string ? JSValue::encode(last) : EncodedJSValue {};
+}
+
+extern "C" void JSC__JSString__cache(JSGlobalObject* globalObject, EncodedJSValue string)
+{
+    globalObject->vm().lastCachedString.setWithoutWriteBarrier(asString(JSValue::decode(string)));
 }
 
 // Another holder has been charged for it, but now this heap keeps it alive, too.

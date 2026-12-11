@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 
@@ -376,14 +377,19 @@ unsafe extern "C" {
     ) -> JsLocal<'a, JSString>;
     safe fn JSC__JSString__adopt<'a>(heap: &JsHeap<'a>, string: WTFString)
     -> JsLocal<'a, JSString>;
-    safe fn JSC__JSString__existingFor<'a>(
+    safe fn JSC__JSString__createSharing<'a>(
+        heap: &JsHeap<'a>,
+        string: &WTFStringImplStruct,
+    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__createFromCodeUnit<'a>(
+        heap: &JsHeap<'a>,
+        unit: u16,
+    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__cachedFor<'a>(
         heap: &JsHeap<'a>,
         string: &WTFStringImplStruct,
     ) -> Maybe<'a, JSString>;
-    safe fn JSC__JSString__adoptAndRemember<'a>(
-        heap: &JsHeap<'a>,
-        string: WTFString,
-    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__cache<'a>(heap: &JsHeap<'a>, string: JsLocal<'a, JSString>);
     safe fn JSC__JSString__concat<'a>(
         heap: &JsHeap<'a>,
         first: JsLocal<'a, JSString>,
@@ -587,13 +593,75 @@ impl<'a> JsHeap<'a> {
     /// It allocates nothing, so `string` can be in a cell that is borrowed.
     #[inline]
     pub fn prepare_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
-        match JSC__JSString__existingFor(self, string).get() {
-            Some(existing) => PreparedString::Exists(existing),
-            None => {
-                core::hint::cold_path();
-                PreparedString::ToCreate(string.into())
-            }
+        if string.length() > 1 {
+            return PreparedString::ToCreate(string.into());
         }
+        self.prepare_short_string(string)
+    }
+
+    /// As `JSC::jsStringWithCache`: the last JS string that it made is used again for the same string.
+    #[inline]
+    pub fn prepare_string_with_cache(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
+        if string.length() > 1 {
+            let cached = JSC__JSString__cachedFor(self, string).get();
+            return cached.map_or_else(
+                || PreparedString::ToCache(string.into()),
+                PreparedString::Exists,
+            );
+        }
+        self.prepare_short_string(string)
+    }
+
+    #[inline]
+    fn prepare_short_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
+        match string.length() {
+            0 => PreparedString::Exists(self.empty_string()),
+            _ if string.is_8bit() => {
+                PreparedString::Exists(self.create_latin1_string(&string.latin1_slice()[..1]))
+            }
+            _ => PreparedString::CodeUnit(string.utf16_slice()[0]),
+        }
+    }
+
+    /// As [`prepare_string_with_cache`](Self::prepare_string_with_cache), in one step.
+    #[inline]
+    pub fn create_string_with_cache(&self, string: &WTFStringImplStruct) -> JsLocal<'a, JSString> {
+        if string.length() > 1 {
+            let cached = JSC__JSString__cachedFor(self, string).get();
+            return cached.unwrap_or_else(|| {
+                let created = JSC__JSString__createSharing(self, string);
+                JSC__JSString__cache(self, created);
+                created
+            });
+        }
+        self.prepare_short_string(string).finish(self)
+    }
+
+    /// `cell` can be used while this allocates.
+    #[inline]
+    pub fn create_string_of(&self, cell: &StringCell) -> Option<JsLocal<'a, JSString>> {
+        self.create_string_of_with(cell, |it| JSC__JSString__createSharing(self, it))
+    }
+
+    #[inline]
+    pub fn create_string_with_cache_of(&self, cell: &StringCell) -> Option<JsLocal<'a, JSString>> {
+        self.create_string_of_with(cell, |it| self.create_string_with_cache(it))
+    }
+
+    /// `create` gets a string of two units or more, and refs it before it allocates.
+    #[inline]
+    fn create_string_of_with(
+        &self,
+        cell: &StringCell,
+        create: impl FnOnce(&WTFStringImplStruct) -> JsLocal<'a, JSString>,
+    ) -> Option<JsLocal<'a, JSString>> {
+        // SAFETY: a `Cell` lends no reference that this could alias. It keeps the string alive until something
+        // allocates, and by then `string` is either not used any more or has another ref.
+        let string = unsafe { &*cell.as_ptr() }.as_deref()?;
+        if string.length() > 1 {
+            return Some(create(string));
+        }
+        Some(self.prepare_short_string(string).finish(self))
     }
 
     /// As [`prepare_string`](Self::prepare_string), for a copy of Latin-1 or UTF-16.
@@ -613,10 +681,14 @@ impl<'a> JsHeap<'a> {
     }
 }
 
-/// `JSC::jsStringWithCache` in two steps: the last JS string that it made is used again for the same string.
+type StringCell = Cell<Option<WTFString>>;
+
+/// All that it takes to make a JS string.
 pub enum PreparedString<'a> {
     Exists(JsLocal<'a, JSString>),
+    CodeUnit(u16),
     ToCreate(WTFString),
+    ToCache(WTFString),
 }
 
 impl<'a> PreparedString<'a> {
@@ -624,7 +696,13 @@ impl<'a> PreparedString<'a> {
     pub fn finish(self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {
         match self {
             Self::Exists(existing) => existing,
-            Self::ToCreate(string) => JSC__JSString__adoptAndRemember(heap, string),
+            Self::CodeUnit(unit) => JSC__JSString__createFromCodeUnit(heap, unit),
+            Self::ToCreate(string) => heap.adopt_string(string),
+            Self::ToCache(string) => {
+                let string = heap.adopt_string(string);
+                JSC__JSString__cache(heap, string);
+                string
+            }
         }
     }
 }

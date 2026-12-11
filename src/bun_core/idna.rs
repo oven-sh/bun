@@ -165,7 +165,9 @@ fn check_label<T: PathByte + Into<u32>>(label: &[T]) -> Verdict {
         }
         depends_on_context |= matches!(c, '\u{200c}' | '\u{200d}')
             || (!c.is_ascii() && strings::is_right_to_left_or_arabic_number(c.into()));
-        utf16.append_slice_assume_capacity(c.encode_utf16(&mut [0; 2]));
+        for &mut unit in c.encode_utf16(&mut [0; 2]) {
+            utf16.append_assume_capacity(unit);
+        }
     }
     match is_mapped_for_idna(utf16.as_slice()) {
         None => Verdict::Unknown,

@@ -56,7 +56,7 @@ fn latin1_has_ascii_uppercase(units: &[u8]) -> bool {
 
 /// They have the same length.
 #[inline]
-pub(super) fn latin1_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     #[inline]
     fn ends_eq<const N: usize>(a: &[u8], b: &[u8]) -> Option<bool> {
         let is_first_same = a.first_chunk::<N>()? == b.first_chunk()?;
@@ -67,26 +67,44 @@ pub(super) fn latin1_eq(a: &[u8], b: &[u8]) -> bool {
         return (ends_eq::<4>(a, b).or_else(|| ends_eq::<2>(a, b)))
             .unwrap_or_else(|| a.first() == b.first());
     }
-    if a.len() > 32 {
-        return core::ptr::eq(a, b) || a == b;
-    }
     ends_eq::<16>(a, b).or_else(|| ends_eq::<8>(a, b)) == Some(true)
+        && (a.len() <= 32 || core::ptr::eq(a, b) || a == b)
+}
+
+/// The bits in which any of the first and the last eight bytes differ, at the place they have in a byte.
+#[inline]
+fn difference_of_ends(a: &[u8], b: &[u8]) -> u64 {
+    #[inline]
+    fn of<const N: usize>(a: &[u8], b: &[u8], word: impl Fn([u8; N]) -> u64) -> Option<u64> {
+        let first = word(*a.first_chunk()?) ^ word(*b.first_chunk()?);
+        Some(first | (word(*a.last_chunk()?) ^ word(*b.last_chunk()?)))
+    }
+    (of(a, b, u64::from_ne_bytes))
+        .or_else(|| of(a, b, |it| u32::from_ne_bytes(it).into()))
+        .or_else(|| of(a, b, |it| u16::from_ne_bytes(it).into()))
+        .or_else(|| of(a, b, |[it]| it.into()))
+        .unwrap_or(0)
 }
 
 /// They have the same length.
 #[inline]
-fn latin1_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn latin1_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    #[inline(never)]
+    fn compare(a: &[u8], b: &[u8]) -> bool {
+        let is_same = |(a, b): (&[u8; 8], &[u8; 8])| {
+            difference_ignoring_case(u64::from_ne_bytes(*a), u64::from_ne_bytes(*b)) == 0
+        };
+        if let Some(last) = a.last_chunk().zip(b.last_chunk()) {
+            return is_same(last) && (a.as_chunks().0.iter().zip(b.as_chunks().0)).all(is_same);
+        }
+        match ends(a).zip(ends(b)) {
+            Some((a, b)) => difference_ignoring_case(a, b) == 0,
+            None => a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b)),
+        }
+    }
     let b = &b[..a.len()];
-    let is_same = |(a, b): (&[u8; 8], &[u8; 8])| {
-        difference_ignoring_case(u64::from_ne_bytes(*a), u64::from_ne_bytes(*b)) == 0
-    };
-    if let Some(last) = a.last_chunk().zip(b.last_chunk()) {
-        return is_same(last) && (a.as_chunks().0.iter().zip(b.as_chunks().0)).all(is_same);
-    }
-    match ends(a).zip(ends(b)) {
-        Some((a, b)) => difference_ignoring_case(a, b) == 0,
-        None => a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b)),
-    }
+    let difference = difference_of_ends(a, b);
+    difference & !(EACH * 0x20) == 0 && ((difference == 0 && a.len() <= 16) || compare(a, b))
 }
 
 /// As `a.cmp(b)`, without a call.
@@ -429,7 +447,7 @@ impl<'a> EncodedSlice<'a> {
     #[inline]
     fn eq_of_same_length(self, other: EncodedSlice<'_>) -> bool {
         if !self.is_16bit() && !other.is_16bit() {
-            return latin1_eq(self.slice(), other.slice());
+            return bytes_eq(self.slice(), other.slice());
         }
         self.wide_eq_code_units(other)
     }

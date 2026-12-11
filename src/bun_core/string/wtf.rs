@@ -2,7 +2,8 @@ use core::mem::MaybeUninit;
 
 use bun_alloc::AllocError;
 
-use crate::string::{EncodedSlice, String, Utf8Bytes};
+use crate::slice_as_bytes;
+use crate::string::{EncodedSlice, String, Utf8Bytes, code_units};
 use crate::strings::{self, CodeUnits};
 use crate::vec::{BorrowedBuf, BorrowedCursor};
 
@@ -293,7 +294,7 @@ pub trait WTFStringImplExt {
     fn to_encoded_slice(&self) -> EncodedSlice<'_>;
     fn to_utf8(&self) -> Utf8Bytes<'_>;
     fn to_owned_slice_z(&self) -> crate::ZBox;
-    fn eq_code_units(&self, other: EncodedSlice<'_>) -> bool;
+    fn eq_code_units(&self, other: &WTFStringImplStruct) -> bool;
     fn eq_ignore_ascii_case(&self, other: EncodedSlice<'_>) -> bool;
     fn can_use_as_utf8(&self) -> bool;
     fn utf8_byte_length(&self) -> usize;
@@ -309,25 +310,48 @@ impl WTFStringImplExt for WTFStringImplStruct {
     }
 
     #[inline]
-    fn eq_code_units(&self, other: EncodedSlice<'_>) -> bool {
+    fn eq_code_units(&self, other: &WTFStringImplStruct) -> bool {
         #[inline(never)]
-        fn compare(this: &WTFStringImplStruct, other: EncodedSlice<'_>) -> bool {
-            if this.is_8bit() && !other.is_16bit() {
-                let (ours, theirs) = (this.latin1_slice(), other.slice());
-                return ours.len() == theirs.len() && super::code_units::latin1_eq(ours, theirs);
+        fn compare(a: &WTFStringImplStruct, b: &WTFStringImplStruct) -> bool {
+            let (is_a_8bit, is_b_8bit) = (a.is_8bit(), b.is_8bit());
+            if is_a_8bit & is_b_8bit {
+                let (a, b) = (a.latin1_slice(), b.latin1_slice());
+                return a.len() == b.len() && code_units::bytes_eq(a, b);
             }
-            this.to_encoded_slice().eq_code_units(other)
+            core::hint::cold_path();
+            if is_a_8bit == is_b_8bit {
+                let [a, b] = [a, b].map(|it| slice_as_bytes(it.utf16_slice()));
+                return a.len() == b.len() && code_units::bytes_eq(a, b);
+            }
+            let (narrow, wide) = if is_a_8bit { (a, b) } else { (b, a) };
+            let (narrow, wide) = (narrow.latin1_slice(), wide.utf16_slice());
+            narrow.first().map(|&it| u16::from(it)).as_ref() == wide.first()
+                && EncodedSlice::latin1(narrow).eq_code_units(EncodedSlice::utf16(wide))
         }
-        self.length() as usize == other.len && compare(self, other)
+        self.length() == other.length() && (core::ptr::eq(self, other) || compare(self, other))
     }
 
     #[inline]
     fn eq_ignore_ascii_case(&self, other: EncodedSlice<'_>) -> bool {
         #[inline(never)]
-        fn compare(this: &WTFStringImplStruct, other: EncodedSlice<'_>) -> bool {
+        fn compare_latin1(this: &WTFStringImplStruct, other: &[u8]) -> bool {
+            if this.is_8bit() {
+                let this = this.latin1_slice();
+                return core::ptr::eq(this, other)
+                    || (this.len() == other.len()
+                        && code_units::latin1_eq_ignore_ascii_case(this, other));
+            }
+            compare_wide(this, EncodedSlice::latin1(other))
+        }
+        #[inline(never)]
+        fn compare_wide(this: &WTFStringImplStruct, other: EncodedSlice<'_>) -> bool {
             this.to_encoded_slice().eq_ignore_ascii_case(other)
         }
-        self.length() as usize == other.len && compare(self, other)
+        self.length() as usize == other.len
+            && match other.code_units() {
+                CodeUnits::U8(other) => compare_latin1(self, other),
+                CodeUnits::U16(_) => compare_wide(self, other),
+            }
     }
 
     #[inline]

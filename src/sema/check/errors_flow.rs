@@ -269,24 +269,54 @@ impl Checker<'_, '_> {
     /// `checkSignatureDeclaration`, `checkGeneratorInstantiationAssignabilityToReturnType`: the generator type built
     /// from the iteration types of a generator function's return type annotation must be assignable to that annotation.
     pub(super) fn check_generator_return_annotation(&mut self, file: FileId, func: FnId) {
-        let hir = self.hir(file);
-        let f = &hir[func];
-        let has_body = has_body(f);
-        if !f.flags.contains(Flags::GENERATOR) || f.ret.is_none() || !has_body {
+        let Some((generator, declared)) = self.generator_comparison(file, func) else {
             return;
+        };
+        self.note_generator_compared(file, func, generator, declared);
+        let hir = self.hir(file);
+        let ret = hir[func].ret;
+        let start = start_of_type(hir, ret);
+        let error_node = (file, start, self.end_of_type_node_from(file, ret, start));
+        self.check_type_assignable_to(generator, declared, Some(error_node), None);
+    }
+
+    /// The two types that `check_generator_return_annotation` compares for `func`: the generator type, and the type of
+    /// the return type annotation. `None` if it compares nothing.
+    pub(super) fn generator_comparison(
+        &mut self,
+        file: FileId,
+        func: FnId,
+    ) -> Option<(TypeId, TypeId)> {
+        let f = &self.hir(file)[func];
+        if !f.flags.contains(Flags::GENERATOR) || f.ret.is_none() || !has_body(f) {
+            return None;
         }
         let declared = self.type_from_node(file, f.ret);
         // A `void` annotation gets 2505 instead.
         if declared == TypeId::VOID {
-            return;
+            return None;
         }
         let is_async = f.flags.contains(Flags::ASYNC);
-        let start = start_of_type(hir, f.ret);
-        let error_node = (file, start, self.end_of_type_node_from(file, f.ret, start));
-        self.check_generator_instantiation_assignability_to_return_type(
-            declared,
-            is_async,
-            Some(error_node),
-        );
+        let generator = self.generator_instantiation_of_return_type(declared, is_async);
+        Some((generator, declared))
+    }
+
+    /// True if the check of an earlier file has asked for `t`, as far as that's known: `callee` is a generator declared
+    /// in such a file, and `is_asked_by_check_of_generator`. That was the first request for `t` unless one of those
+    /// checks inferred the type arguments of a call of `callee` before it got to the declaration.
+    pub(super) fn is_asked_by_earlier_check_of_generator(
+        &mut self,
+        t: TypeId,
+        callee: SigId,
+    ) -> bool {
+        let (Some((file, func, MapperId::IDENTITY)), Some(visited)) =
+            (self.sig_decl(callee), self.task.file)
+        else {
+            return false;
+        };
+        let files = self.files();
+        files.rank_of_file(file) < files.rank_of_file(visited)
+            && self.reports_semantic_errors(file)
+            && self.is_asked_by_check_of_generator(t, file, func)
     }
 }

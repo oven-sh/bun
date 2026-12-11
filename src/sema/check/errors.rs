@@ -409,6 +409,7 @@ impl Checker<'_, '_> {
         self.references_of_declared_aliases.clear();
         self.member_types_asked.clear();
         self.iterations_asked.clear();
+        self.generators_compared.clear();
         self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file

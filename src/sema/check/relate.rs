@@ -109,6 +109,9 @@ pub(super) const COMPLEXITY_OVERFLOW: u8 = 32;
 /// count toward it.
 const ENTRIES_SHARED_RIGHT_AWAY: i32 = 1024;
 
+/// How many pairs of types `Checker::follow_comparison` enters for one comparison.
+const MOST_COMPARISONS_FOLLOWED: usize = 64;
+
 // VarianceFlags
 pub(super) const INVARIANT: u8 = 0;
 pub(super) const COVARIANT: u8 = 1;
@@ -5637,7 +5640,7 @@ impl<'p, 's> Checker<'p, 's> {
         stacks: [&[(TypeId, u32)]; 2],
         is_source: bool,
         max_depth: usize,
-        by_request: bool,
+        by_request: Option<SigId>,
     ) -> bool {
         stacks[usize::from(!is_source)].len() >= max_depth
             && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth, by_request)
@@ -5677,7 +5680,7 @@ impl<'p, 's> Checker<'p, 's> {
         is_source: bool,
         known: &[OnStack],
         max_depth: usize,
-        by_request: bool,
+        by_request: Option<SigId>,
     ) -> bool {
         let stack = stacks[usize::from(!is_source)];
         if stack.len() < max_depth {
@@ -5724,14 +5727,14 @@ impl<'p, 's> Checker<'p, 's> {
     /// that kind which isn't built from it. The walk made it after `last`: `Exclude<A, 3>` for the constraint of
     /// `Exclude<Exclude<A, 2>, 3>`, or `then` of `Promise<string>` below `then` of `Promise<Promise<string>>`.
     ///
-    /// `by_request`: the stacks are those of the inference of a call's type arguments, where `is_asked_no_earlier`
-    /// orders the instantiations of a function type.
+    /// `by_request`: the stacks are those of the inference of the type arguments of a call of this signature, where
+    /// `is_asked_no_earlier` orders the instantiations of a function type.
     fn is_at_least_as_new(
         &mut self,
         t: TypeId,
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
-        by_request: bool,
+        by_request: Option<SigId>,
     ) -> bool {
         let pushed = |t: TypeId| {
             let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
@@ -5740,7 +5743,9 @@ impl<'p, 's> Checker<'p, 's> {
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
             return t == last;
         }
-        if by_request && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks) {
+        if let Some(callee) = by_request
+            && let Some(is_no_earlier) = self.is_asked_no_earlier(t, last, stacks, callee)
+        {
             return is_no_earlier;
         }
         match self.types().nesting_order(t, last) {
@@ -5773,29 +5778,178 @@ impl<'p, 's> Checker<'p, 's> {
     /// Notes that the check of the visited file asks for `t`, if `t` is an instantiation of a function type, as the type
     /// of a method of `Array<string>` is. tsgo creates such a type at the first request (`getTypeOfInstantiatedSymbol`),
     /// so its id says when that was. Only the requests that every check of the file makes are noted: those of the
-    /// inference of a call's type arguments, of `a.b` and `a[b]`, and of an iteration (`note_iteration_asked`). A
-    /// comparison may find its result in the store of another task and ask for nothing.
+    /// inference of a call's type arguments, of `a.b` and `a[b]`, of an iteration (`note_iteration_asked`), and of the
+    /// comparison of a generator's type with its return type annotation (`note_generator_compared`). Any other comparison
+    /// may find its result in the store of another task and ask for nothing.
     #[inline]
     pub(super) fn note_member_type_asked(&mut self, t: TypeId) {
         if let TypeData::Fns { mapper, .. } = self.data(t)
             && *mapper != MapperId::IDENTITY
         {
-            let asked_before = self.member_types_asked.len() + self.iterations_asked.len();
-            (self.member_types_asked.entry(t)).or_insert(asked_before as u32);
+            let asked_before = self.requests_noted();
+            (self.member_types_asked.entry(t)).or_insert(asked_before);
+        }
+    }
+
+    /// The number of requests that the visit has noted so far.
+    #[inline]
+    pub(super) fn requests_noted(&self) -> u32 {
+        let noted = self.member_types_asked.len() + self.iterations_asked.len();
+        (noted + self.generators_compared.len()) as u32
+    }
+
+    /// Notes that the check of the visited file compares `generator`, the type of the generator `func`, with `annotation`,
+    /// the type of its return type annotation (`check_generator_return_annotation`). That asks for the types of the
+    /// annotation's methods, unless `isRelatedTo` finds its result. It stores two references with their type parameters
+    /// by position, so every `function*<T>(): Iterable<T>` finds the result of the first one. So this also tells every
+    /// task where in the program `func` is, under each key that `follow_comparison` gets to.
+    pub(super) fn note_generator_compared(
+        &mut self,
+        file: FileId,
+        func: FnId,
+        generator: TypeId,
+        annotation: TypeId,
+    ) {
+        let place = (self.files().rank_of_file(file), self.hir(file)[func].start);
+        let by = (file, func, Some(place));
+        self.follow_comparison(generator, annotation, by, &mut Vec::new(), &mut Vec::new());
+        if !(self.generators_compared.iter()).any(|noted| (noted.0, noted.1) == (file, func)) {
+            let asked_before = self.requests_noted();
+            self.generators_compared.push((file, func, asked_before));
+        }
+    }
+
+    /// True if `check_generator_return_annotation` of the generator `func` asked for `t`.
+    pub(super) fn is_asked_by_check_of_generator(
+        &mut self,
+        t: TypeId,
+        file: FileId,
+        func: FnId,
+    ) -> bool {
+        let Some((generator, annotation)) = self.generator_comparison(file, func) else {
+            return false;
+        };
+        // Which generators the earlier files have is only known once their checks are done.
+        self.task.discard_unless_first(|| false);
+        let mut asked = Vec::new();
+        let by = (file, func, None);
+        self.follow_comparison(generator, annotation, by, &mut Vec::new(), &mut asked);
+        asked.contains(&t)
+    }
+
+    /// Adds to `asked` the types of properties that `isRelatedTo(source, target)` asks for in the check of the generator
+    /// `by`, which comes with its place in the program where `note_generator_compared` registers it.
+    ///
+    /// Between two object types `structuredTypeRelatedTo` asks, for each property of the target that the source has as
+    /// another symbol, for the type of the target's and then of the source's (`isPropertySymbolTypeRelated`), and
+    /// compares those two types and what their only signatures return. It compares two references only if no generator
+    /// before `by` compares two under the same key (`Program::generators_compared`), and two instantiations of one
+    /// declaration by their type arguments.
+    ///
+    /// This takes every member of a union, which is right for an optional method, and goes on where the comparison
+    /// fails. It leaves out parameters, generic signatures, arrays and tuples, a key that only this task has, and
+    /// whatever is beyond `MOST_COMPARISONS_FOLLOWED` pairs of types.
+    fn follow_comparison(
+        &mut self,
+        source: TypeId,
+        target: TypeId,
+        by: (FileId, FnId, Option<(u32, u32)>),
+        compared: &mut Vec<(TypeId, TypeId)>,
+        asked: &mut Vec<TypeId>,
+    ) {
+        if source == target
+            || compared.len() == MOST_COMPARISONS_FOLLOWED
+            || compared.contains(&(source, target))
+        {
+            return;
+        }
+        compared.push((source, target));
+        if self.is_union(source) || self.is_union(target) {
+            for &source in self.parts(source) {
+                for &target in self.parts(target) {
+                    self.follow_comparison(source, target, by, compared, asked);
+                }
+            }
+            return;
+        }
+        if !self.is_object_type(source)
+            || !self.is_object_type(target)
+            || self.is_array_or_tuple(source)
+            || self.is_array_or_tuple(target)
+        {
+            return;
+        }
+        if let TypeData::Ref { target: of, .. } = self.data(source)
+            && let TypeData::Ref { target: other, .. } = self.data(target)
+        {
+            if of == other {
+                let (sources, targets) = (self.type_arguments(source), self.type_arguments(target));
+                for (&source, &target) in sources.iter().zip(targets) {
+                    self.follow_comparison(source, target, by, compared, asked);
+                }
+                return;
+            }
+            let (key, _) =
+                self.relation_key(source, target, Relation::Assignable, STATE_NONE, false);
+            if key.0.is_local() || key.1.is_local() {
+                return;
+            }
+            let (file, func, place) = by;
+            let mut generators = self.p.generators_compared.lock();
+            if let Some(place) = place {
+                let first = generators.entry(key).or_insert((place, file, func));
+                if place < first.0 {
+                    *first = (place, file, func);
+                }
+            }
+            if !matches!(generators.get(&key), Some(first) if (first.1, first.2) == (file, func)) {
+                return;
+            }
+        }
+        let (Some(sm), Some(tm)) = (self.members(source), self.members(target)) else {
+            return;
+        };
+        for tp in &tm.shape().props {
+            let Some((sp, source_mapper)) = self.get_property_of_type(source, tp.name) else {
+                continue;
+            };
+            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+                continue;
+            }
+            let expected = self.type_of_prop_as_read(tp, tm.mapper);
+            asked.extend_from_slice(self.parts(expected));
+            if self.is_any(expected) || expected == TypeId::UNKNOWN {
+                continue;
+            }
+            let actual = self.type_of_prop_as_read(sp, source_mapper);
+            asked.extend_from_slice(self.parts(actual));
+            self.follow_comparison(actual, expected, by, compared, asked);
+        }
+        if let (&[of_source], &[of_target]) = (sm.call_signatures(), tm.call_signatures())
+            && self.sig_type_params(of_source).is_empty()
+            && self.sig_type_params(of_target).is_empty()
+        {
+            let expected = self.sig_return(of_target);
+            if expected != TypeId::VOID && !self.is_any(expected) {
+                let actual = self.sig_return(of_source);
+                self.follow_comparison(actual, expected, by, compared, asked);
+            }
         }
     }
 
     /// True if `t.id >= last.id` in tsgo, for two types that `note_member_type_asked` has noted: the visit asked for
     /// `last` first. `None` for any other type. A lower one of them isn't older: nothing asks for the type of a method of
-    /// `string[]` before something reads it, whatever has asked for the same method of `string[][]`.
+    /// `string[]` before something reads it, whatever has asked for the same method of `string[][]`. `callee`: see
+    /// `is_at_least_as_new`.
     fn is_asked_no_earlier(
         &mut self,
         t: TypeId,
         last: TypeId,
         stacks: [&[(TypeId, u32)]; 2],
+        callee: SigId,
     ) -> Option<bool> {
-        let of_t = self.first_request_for(t, stacks)?;
-        let of_last = self.first_request_for(last, stacks)?;
+        let of_t = self.first_request_for(t, stacks, callee)?;
+        let of_last = self.first_request_for(last, stacks, callee)?;
         // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.
         if !std::mem::replace(&mut self.has_ordered_member_types, true)
             && let Some(file) = self.task.file
@@ -5805,12 +5959,28 @@ impl<'p, 's> Checker<'p, 's> {
         Some(of_t >= of_last)
     }
 
-    /// The number of the visit's first request for `t`, if `note_member_type_asked` has noted one: that one, or the
-    /// iteration of a type below `t` on its stack that asked for it before (`is_asked_by_iteration`).
-    fn first_request_for(&mut self, t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> Option<u32> {
+    /// When `t` was first asked for, if `note_member_type_asked` has noted a request: 0 if the check of an earlier file
+    /// asked for it (`is_asked_by_earlier_check_of_generator`), or else one more than the number of the visit's first
+    /// request. That's the one noted, or before it the check of a generator (`is_asked_by_check_of_generator`) or the
+    /// iteration of a type below `t` on its stack (`is_asked_by_iteration`).
+    fn first_request_for(
+        &mut self,
+        t: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+        callee: SigId,
+    ) -> Option<u32> {
         let mut first = *self.member_types_asked.get(&t)?;
+        if self.is_asked_by_earlier_check_of_generator(t, callee) {
+            return Some(0);
+        }
+        for at in 0..self.generators_compared.len() {
+            let (file, func, asked) = self.generators_compared[at];
+            if asked < first && self.is_asked_by_check_of_generator(t, file, func) {
+                first = asked;
+            }
+        }
         if self.iterations_asked.is_empty() {
-            return Some(first);
+            return Some(first + 1);
         }
         for stack in stacks {
             let Some(at) = stack.iter().position(|it| it.0 == t) else {
@@ -5825,7 +5995,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        Some(first)
+        Some(first + 1)
     }
 
     /// True if a type argument of `last` is on a stack between `last` and `t`, and it's a function type or a type literal
@@ -5969,7 +6139,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         if cached_value == NOT_PLAIN {
-            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth, false);
+            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth, None);
         }
         let identity = self.current_recursion_identity(t, cached_value);
         let bit = identity_bit(identity);
@@ -5987,7 +6157,7 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.current_recursion_identity(on_stack, cached_value) == identity
             };
             if matches {
-                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks, false)) {
+                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, stacks, None)) {
                     count += 1;
                     if count >= max_depth {
                         return true;
@@ -6853,7 +7023,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             TypeData::Cond { file, node, .. } => {
                 let stacks: [&[_]; 2] = [&r.source_stack, &r.target_stack];
-                if self.is_deeply_nested_type(target, stacks, false, 10, false) {
+                if self.is_deeply_nested_type(target, stacks, false, 10, None) {
                     return Ternary::MAYBE;
                 }
                 // Only without `infer`, when the result doesn't depend on distribution, and when

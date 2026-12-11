@@ -144,11 +144,7 @@ headObserver.observe(document.head, {
 });
 document.querySelectorAll<HTMLLinkElement>("head>link[rel=stylesheet]").forEach(maybeAddCssLink);
 
-/** The stylesheets of this page in order, as of the last update that changed them. */
-let routeCss: string[] = [];
-
 export function editCssArray(array: string[]) {
-  routeCss = array;
   const removedCssKeys = new Set(cssStore.keys());
   for (const css of array) {
     if (IS_BUN_DEVELOPMENT) validateCssId(css);
@@ -175,22 +171,21 @@ export function editCssArray(array: string[]) {
 
 /** Loads the stylesheets which are new on this page, but which the server already had bundled for another page. */
 export function loadMissingCss() {
-  let next: HTMLLinkElement | null = null;
-  for (const id of routeCss.toReversed()) {
-    const css = cssStore.get(id);
-    if (!css) continue;
+  for (const [id, css] of cssStore) {
     if (css.active && !css.sheet && !css.link?.isConnected) {
-      const link = (css.link = document.createElement("link"));
-      link.rel = "stylesheet";
-      link.href = `/_bun/asset/${id}.css`;
-      // An update can come before the response.
-      link.onload = () => {
-        if (link.sheet && (css.sheet || !css.active)) link.sheet.disabled = true;
-      };
-      document.head.insertBefore(link, next);
+      // The next update tries again.
+      loadCss(id, css).catch(() => {});
     }
-    if (css.link?.parentNode === document.head) next = css.link;
   }
+}
+
+async function loadCss(id: string, css: CSS) {
+  const response = await fetch(`/_bun/asset/${id}.css`);
+  // It may have failed to build.
+  if (!response.ok) return;
+  const content = await response.text();
+  // An update can come before the response.
+  if (!css.sheet) editCssContent(id, content);
 }
 
 export function editCssContent(id: string, newContent: string) {

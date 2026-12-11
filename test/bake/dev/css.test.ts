@@ -835,10 +835,10 @@ devTest("importing a css file that another page already uses", {
     await a.style("body").notFound();
 
     await dev.write("a.ts", `import "./shared.css"; import.meta.hot.accept();`);
-    // The page loads the file in a <link>.
+    // The page fetches the file.
     await a.js`
       const deadline = Date.now() + 10_000;
-      while (![...document.styleSheets].some(sheet => sheet.cssRules.length > 0) && Date.now() < deadline) {
+      while (![...document.adoptedStyleSheets].some(sheet => sheet.cssRules.length > 0) && Date.now() < deadline) {
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     `;

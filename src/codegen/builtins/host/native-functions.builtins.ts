@@ -383,6 +383,7 @@ export default b.declarations(
     args: { object: b.any, callback: b.any },
     returns: b.undefined,
     capability: "heap",
+    throws: true,
     uses: {
       object: b.inspected,
       callback: [

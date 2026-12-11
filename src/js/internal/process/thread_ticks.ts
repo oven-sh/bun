@@ -27,6 +27,7 @@ function processTicksAndRejections(): void {
 }
 
 function runInitHooks(shown: QueuedTick["shown"]): void {
+  ("has no frames");
   const asyncId = asyncHooksTick.newAsyncId();
   // In one step, since another thread may disable a hook.
   const hooks = asyncHooksTick.tickInitHooks.slice();

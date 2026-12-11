@@ -980,7 +980,7 @@ impl EventLoop {
 
     /// Cancel (never run) every queued ImmediateObject; each cancel drops the
     /// immediate's keep-alive on this loop, so the loop must still exist.
-    fn release_pending_immediates(&self) {
+    pub(crate) fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
         for task in self.immediate_tasks.take() {
             __bun_cancel_pending_immediate(task);

@@ -1,9 +1,12 @@
 import assert from "node:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Database } from "bun:sqlite";
+import { once } from "node:events";
 import fs from "node:fs";
+import http2 from "node:http2";
 import net from "node:net";
 import os from "node:os";
+import { Duplex } from "node:stream";
 import vm from "node:vm";
 import zlib from "node:zlib";
 
@@ -112,6 +115,19 @@ const sourcesOfEvents = {
 };
 
 const kernelThread = () => Number(fs.readlinkSync("/proc/thread-self").split("/").pop());
+
+// Returns a function that throws unless it is called on this carrier.
+function expectThisCarrier() {
+  if (isLinux) {
+    const expected = kernelThread();
+    return () => assert.strictEqual(kernelThread(), expected);
+  }
+  // This goes by the native thread, and no other carrier has run for as long.
+  const cpuTime = ({ user, system } = process.threadCpuUsage()) => user + system;
+  const microseconds = 200_000;
+  while (cpuTime() < microseconds);
+  return () => assert.ok(cpuTime() >= microseconds, "on another carrier");
+}
 
 // Says whether the main thread's VM has ended up on another kernel thread.
 function tryToMoveMainThread() {
@@ -330,6 +346,19 @@ const cases = {
     await together(run, run, run, run);
   },
 
+  "a Thread collects the WebSocket server of another"() {
+    joinAll(
+      many(6, async () => {
+        using lasting = Bun.serve({ port: 0, fetch() {} });
+        for (let i = 0; i < 4; i++) {
+          await Bun.serve({ port: 0, fetch() {}, websocket: { message() {} } }).stop(true);
+          await Bun.sleep(1);
+          Bun.gc(true);
+        }
+      }),
+    );
+  },
+
   async "a request handler waits for the socket of another Thread"() {
     await together(async () => {
       using server = Bun.serve({
@@ -342,9 +371,9 @@ const cases = {
 
   async "a Thread starts when a server has one carrier and a blocked Thread the other"() {
     const [isBlocked, isListening] = [barrier(2), barrier(2)];
-    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, placeOfBlocked: 0, url: "" };
+    const state = { isSpinning: 0, shouldServe: 0, isOver: 0, expectCarrierOfBlocked: null, url: "" };
     const blocked = new Thread(() => {
-      state.placeOfBlocked = kernelThread();
+      state.expectCarrierOfBlocked = expectThisCarrier();
       isBlocked();
       Atomics.wait(state, "isOver", 0);
     });
@@ -364,11 +393,11 @@ const cases = {
       await server.stop(true);
     });
     Atomics.wait(state, "isSpinning", 0);
-    const placeOfEnded = await new Thread(kernelThread).asyncJoin();
+    const misplaced = await new Thread(() => state.expectCarrierOfBlocked()).asyncJoin().catch(error => error);
     Atomics.store(state, "shouldServe", 1);
     isListening();
     try {
-      assert.strictEqual(placeOfEnded, state.placeOfBlocked);
+      assert.ifError(misplaced);
       assert.strictEqual(await (await fetch(state.url)).text(), "up");
       assert.strictEqual(await new Thread(() => "started").asyncJoin(), "started");
     } finally {
@@ -376,6 +405,32 @@ const cases = {
       Atomics.notify(state, "isOver");
       await Promise.all(joinAll([blocked, listener]));
     }
+  },
+
+  async "a Thread does not write the HTTP/2 frames of another"() {
+    const meet = barrier(2);
+    const threads = many(2, async () => {
+      const writers = new Set();
+      const endTo = other =>
+        new Duplex({
+          read() {},
+          write(chunk, encoding, done) {
+            writers.add(Thread.current);
+            setImmediate(() => (other().push(chunk), done()));
+          },
+        });
+      const [near, far] = [endTo(() => far), endTo(() => near)];
+      const server = http2.createServer().on("stream", stream => (stream.respond(), meet(), stream.end()));
+      server.emit("connection", far);
+      const client = http2.connect("http://localhost", { createConnection: () => near });
+      await once(client, "connect");
+      const request = client.request().resume();
+      await once(request, "close");
+      client.destroy();
+      far.destroy();
+      return [...writers].map(writer => writer.id);
+    });
+    for (const thread of threads) assert.deepStrictEqual(await thread.asyncJoin(), [thread.id]);
   },
 
   async "many Threads with timers"() {
@@ -387,6 +442,17 @@ const cases = {
   },
 
   "readFileSync() waits for another Thread": () => withPipe(path => fs.readFileSync(path, "utf8")),
+  "process.exit() while each Thread has a subprocess with a timeout"() {
+    const meet = barrier(4);
+    many(3, () => {
+      Bun.spawn([process.env.BUN_UNDER_TEST, "-e", "await Bun.stdin.text()"], { timeout: 60_000, stdin: "pipe" });
+      meet();
+    });
+    meet();
+    console.log("ok");
+    process.exit();
+  },
+
   "spawnSync() waits for another Thread": () => withPipe(path => Bun.spawnSync(cat(path)).stdout.toString()),
 
   async "WebAssembly spins until another Thread has run"() {
@@ -411,6 +477,20 @@ const cases = {
     tryToMoveMainThread();
     new Thread(() => process.setgid(process.getgid())).join();
     assert.ok(!tryToMoveMainThread());
+  },
+
+  "process.exit() while each Thread has something open"() {
+    const meet = barrier(5);
+    many(4, async () => {
+      const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+      await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+      setInterval(() => {}, 1000);
+      new WebSocket(`ws://127.0.0.1:${port}`);
+      meet();
+    });
+    meet();
+    console.log("ok");
+    process.exit();
   },
 
   "process.threadCpuUsage() counts what the main thread has used"() {
@@ -438,6 +518,20 @@ const cases = {
       Atomics.add(state, "timeouts", 1);
     };
     await together(spin, ...["for (;;);", "Atomics.wait(state, 'never', 0)", "new Thread(spin).join()"].map(timesOut));
+  },
+
+  async "a listener uses the WebAssembly memory of its Thread, which has ended"() {
+    const controller = new AbortController();
+    const { promise, resolve } = Promise.withResolvers();
+    const memory = new Thread(() => {
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      controller.signal.addEventListener("abort", () => resolve(Promise.try(() => memory.grow(1))));
+      return memory;
+    }).join();
+    assert.throws(() => new Thread(() => memory.grow(1)).join(), ConcurrentAccessError);
+    using keepsAlive = setInterval(() => {}, 1000);
+    controller.abort();
+    assert.strictEqual(await promise, 1);
   },
 
   async "each Thread hears of an abort and of its own garbage"() {
@@ -616,7 +710,7 @@ const cases = {
     const asker = new Thread(() => {
       for (let round = 1; round <= 2; round++) {
         // Until the sleeper has tidied up, for which it is woken anyway.
-        for (const end = Date.now() + 200; Date.now() < end; );
+        for (const end = Date.now() + 200; Date.now() < end;);
         Atomics.store(state, "asked", round);
         Atomics.notify(state, "asked");
         while (Atomics.load(state, "answered") < round);
@@ -629,7 +723,7 @@ const cases = {
   "native threads keep their affinity"() {
     const affinityOf = task => fs.readFileSync(`/proc/self/task/${task}/status`, "utf8").match(/Cpus_allowed:.*/)[0];
     const spin = () => {
-      for (const end = performance.now() + 0.02; performance.now() < end; );
+      for (const end = performance.now() + 0.02; performance.now() < end;);
     };
     for (let round = 0; round < 300; round++) joinAll(many(32, spin));
     const meet = barrier(8);

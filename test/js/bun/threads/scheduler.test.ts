@@ -32,7 +32,9 @@ const cases = [
   "a Thread ends without the others, and closes only its own",
   "a Thread clears the timer of another",
   "timers keep their order while other Threads clear and collect them",
+  "a Thread collects the WebSocket server of another",
   "a request handler waits for the socket of another Thread",
+  "a Thread does not write the HTTP/2 frames of another",
   "many Threads with timers",
   "readFileSync() waits for another Thread",
   "spawnSync() waits for another Thread",
@@ -41,6 +43,7 @@ const cases = [
   "process.threadCpuUsage() counts what the main thread has used",
   "os.setPriority() changes that of the main thread",
   "the timeout of node:vm ends only its own Thread's script",
+  "a listener uses the WebAssembly memory of its Thread, which has ended",
   "each Thread hears of an abort and of its own garbage",
   "a wait below native code for a Thread of the same stack",
   "waits below native code for Threads whose frames have been copied",
@@ -64,6 +67,10 @@ function testCases(command: () => string[], takesAnyOption = true) {
     "each Thread ends its own holds",
     "a bound function with many arguments blocks",
   ])("frames are copied at every switch: %s", passesWith({ ...oneCarrier, BUN_JSC_jsThreadStacksPerCarrier: "1" }));
+  test.concurrent.each([
+    "process.exit() while each Thread has something open",
+    "process.exit() while each Thread has a subprocess with a timeout",
+  ])("the VM is destroyed: %s", passesWith({ ...oneCarrier, BUN_DESTRUCT_VM_ON_EXIT: "1" }));
   // This is about RLIMIT_DATA of Linux. The same cases run on every system under "injected failures".
   test.concurrent.skipIf(isASAN || !isLinux).each([
     ["a getter takes a Lock", 8_000_000],
@@ -133,6 +140,11 @@ function testCases(command: () => string[], takesAnyOption = true) {
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
+
+test.concurrent("a stray QUIC packet does not make a Thread handle the events of another", async () => {
+  const cmd = [bunExe(), "--no-warnings", "--useJSThreads", join(import.meta.dir, "scheduler-quic-fixture.js")];
+  expect(await run(cmd, oneCarrier)).toEqual({ stdout: "closed while blocked: false\n", stderr: "", exitCode: 0 });
+});
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;

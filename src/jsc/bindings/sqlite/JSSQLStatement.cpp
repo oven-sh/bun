@@ -119,6 +119,18 @@ using Bun::SqlitePtr;
 // Those of a shared cache, for one. Another Thread of this VM would wait for it without parking.
 static thread_local unsigned numberOfHeldSqliteMutexes;
 
+static bool tryLetOtherThreadsOfVMRun(Seconds);
+
+[[maybe_unused]] static void willOpenSharedCache()
+{
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    if (auto* state = vm ? Bun::threadState(*vm) : nullptr) {
+        state->mayHaveSharedCacheOfSQLite = true;
+        // For those that have been preempted in a transaction.
+        tryLetOtherThreadsOfVMRun(0_s);
+    }
+}
+
 static void countHeldSqliteMutexes()
 {
 #if !LAZY_LOAD_SQLITE
@@ -133,6 +145,9 @@ static void countHeldSqliteMutexes()
         .xMutexInit = plain.xMutexInit,
         .xMutexEnd = plain.xMutexEnd,
         .xMutexAlloc = [](int type) {
+            // SQLite has no other use for this one.
+            if (type == SQLITE_MUTEX_STATIC_OPEN)
+                willOpenSharedCache();
             auto bits = std::bit_cast<uintptr_t>(plain.xMutexAlloc(type));
             return std::bit_cast<sqlite3_mutex*>(bits | (bits && type == SQLITE_MUTEX_RECURSIVE)); },
         .xMutexFree = [](sqlite3_mutex* mutex) { plain.xMutexFree(unmarked(mutex)); },
@@ -171,11 +186,12 @@ static bool tryLetOtherThreadsOfVMRun(Seconds duration)
 int Bun::pollDuringSqliteQuery(void*)
 {
     static thread_local MonotonicTime endOfTimeSlice;
-    if (MonotonicTime::now() >= endOfTimeSlice && tryLetOtherThreadsOfVMRun(0_s))
+    JSC::VM* vm = JSC::VMGroup::currentVM();
+    auto* state = vm ? Bun::threadState(*vm) : nullptr;
+    if (state && !state->mayHaveSharedCacheOfSQLite && MonotonicTime::now() >= endOfTimeSlice && tryLetOtherThreadsOfVMRun(0_s))
         endOfTimeSlice = MonotonicTime::now() + Seconds::fromMicroseconds(JSC::Options::jsThreadTimeSlice());
     JSC::BlockingScope blocking;
-    JSC::VM* vm = JSC::VMGroup::currentVM();
-    return vm && vm->isThreadVM() && vm->entryScope && vm->groupMember()->isTerminated.load();
+    return state && vm->entryScope && vm->groupMember()->isTerminated.load();
 }
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
@@ -316,6 +332,12 @@ Ref<VersionSqlite3> VersionSqlite3::create(JSC::JSGlobalObject* globalObject, Sq
     if (Bun::isSpawnedThread(vm)) [[unlikely]] {
         Bun__JSThreads__willUseEventLoop();
         record->mayOrphanStatements = true;
+        Bun::threadState(vm)->mayHaveSharedCacheOfSQLite |= LAZY_LOAD_SQLITE;
+        Bun::threadState(vm)->isInTransactionOfBunSQLite = [](JSC::VM& vm) {
+            return WebCore::clientData(vm)->sqliteDatabases().containsIf([](auto* record) {
+                return record->seat == Bun__JSThreads__currentSeat() && record->db && !sqlite3_get_autocommit(record->db.get());
+            });
+        };
     }
     return record;
 }

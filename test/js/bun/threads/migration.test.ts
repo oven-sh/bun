@@ -24,6 +24,7 @@ const cases = [
   "Threads join their siblings",
   "a Thread starts its event loop after a wait",
   "a Thread can go on using what belongs to a VM",
+  "a Thread moves with objects that any thread can use",
   "Threads are terminated while they move",
 ];
 

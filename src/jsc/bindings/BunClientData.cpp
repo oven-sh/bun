@@ -221,8 +221,12 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
     }
 
     clientSlot = makeUnique<JSC::GCClient::IsoSubspace>(*space).release();
-    if (vm.isThreadVM())
-        clientSlot->stampCells(init.ownerTakesTasks ? Bun::Bindgen::becomeOwnerThatTakesTasks : Bun::Bindgen::becomeOwner);
+    if (vm.isThreadVM()) {
+        if (init.owner == SubspaceForInit::Owner::MayMove)
+            clientSlot->stampCells(Bun::Bindgen::becomeOwnerThatMayMove);
+        else
+            clientSlot->stampCells(init.owner == SubspaceForInit::Owner::TakesTasks ? Bun::Bindgen::becomeOwnerThatTakesTasks : Bun::Bindgen::becomeOwner);
+    }
     return clientSlot;
 }
 

@@ -55,9 +55,11 @@ struct InboxState {
     polled_loop: Option<&'static ThreadLoop>,
 }
 
-// SAFETY: the mailbox and the loop are only woken, which any thread may do. The mailbox is taken out
-// under the lock before its Thread ends. The loop is freed after the VM has closed, which waits for
-// the `Ticket` or the `VmHandle` access that another thread needs to get here.
+// SAFETY: another thread only wakes the mailbox or the loop, and holds the lock meanwhile.
+// - It gets here through `Shared::deliver_to`, `add_keep_alive_of` or `Owner::post`, with a `Ticket` or an `Access` of
+//   this VM. `close_and_wait` waits for those and admits no more, and only then are the loops and the inbox freed.
+// - The mailbox ends earlier, with its Thread. A Thread that has put it here cannot end but through
+//   `run_until_thread_ends`, which takes it out under the lock.
 unsafe impl Send for InboxState {}
 
 impl Inbox {
@@ -326,18 +328,30 @@ pub(super) fn create(vm: &VirtualMachine) {
 pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
     vm.owners.close(vm);
     let seats = seats();
+    debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
     // For `visit_others_that_poll`.
     #[cfg(windows)]
     for poller in seats.pollers_for_heirs.take().values().flatten() {
         poller.loop_.port().stop_watching();
         seats.create_seat().poller.set(Some(poller));
     }
-    let (last, first) = (seats.current.get(), seats.all.borrow()[0]);
-    if !ptr::eq(last, first) {
-        seats.switch_to(vm, first);
-        Bun__JSThreads__switchContext(vm.jsc_vm(), last.id.index(), first.id.index());
+    let enter = |seat: &'static Seat| {
+        let last = seats.current.get();
+        if !ptr::eq(last, seat) {
+            seats.switch_to(vm, seat);
+            Bun__JSThreads__switchContext(vm.jsc_vm(), last.id.index(), seat.id.index());
+        }
+        close(vm, last);
+    };
+    let all = seats.all.borrow().clone();
+    // The Threads that `process.exit()` has ended have left everything open.
+    if !vm.script_allowed() {
+        for &seat in &all[1..] {
+            enter(seat);
+            vm.close_what_js_thread_left_open();
+        }
     }
-    close(vm, last);
+    enter(all[0]);
 }
 
 /// With that of the current seat, while there still is a `VirtualMachine`.
@@ -450,7 +464,8 @@ pub fn owner() -> u64 {
 
 /// False if something has come, unless that is to be ignored.
 pub(super) fn try_release(despite_news: bool) -> bool {
-    (VirtualMachine::get().owners).remove_if(owner(), || try_release_inbox(despite_news))
+    let inbox = &seats().current.get().inbox;
+    (VirtualMachine::get().owners).remove_if(owner(), inbox, || try_release_inbox(despite_news))
 }
 
 fn try_release_inbox(despite_news: bool) -> bool {

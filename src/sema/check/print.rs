@@ -2256,12 +2256,14 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
     }
 
-    /// `DeclarationNameToString`. The source text is used only for what `node.Text()` lacks, the
-    /// escapes of an identifier. A name isn't always at `start` (the name of an `@overload` is at
-    /// the tag), and a missing name still has a token at that position.
+    /// `DeclarationNameToString`. The source text is used only for what `node.Text()` lacks: the
+    /// escapes of an identifier, and what a `JsxNamespacedName` has besides its two names. A name
+    /// isn't always at `start` (the name of an `@overload` is at the tag), and a missing name still
+    /// has a token at that position.
     fn declaration_name_to_string(&self, file: FileId, name: hir::Node) -> Vec<u8> {
         match self.c.get_text_of_node(file, name) {
             raw_text if bun_core::strings::contains_char(raw_text, b'\\') => raw_text.to_vec(),
+            raw_text if self.c.hir(file).kind(name) == Kind::JsxNamespacedName => raw_text.to_vec(),
             _ => self.property_key_text(file, name),
         }
     }

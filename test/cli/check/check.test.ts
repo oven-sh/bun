@@ -21482,6 +21482,75 @@ export const keyword = 1;
       expect(exitCode).toBe(1);
     });
 
+    // `tryParseTypeExpression`: `{@link A}` isn't a type. The expected output is tsc's.
+    test("an inline link after `@returns`, `@throws`, `@param` or `@typedef` starts the tag's comment", async () => {
+      using dir = project({
+        "a.ts": `import { A, B, C, D, E, F, G, H, I } from "./c";
+/** @returns {@link A} */
+export function afterReturns() {}
+/** @throws {@linkcode B} if it fails */
+export function afterThrows() {}
+/** @param {@linkplain C} value */
+export function afterParam(value: number) {
+  return value;
+}
+/** @typedef {@link D} T */
+export const afterTypedef = 1;
+/**
+ * @callback Call
+ * @returns {@link E}
+ */
+export const inCallback = 1;
+/** @returns { @link F} */
+export function afterSpace() {}
+/**
+ * @typedef U
+ * @type {@link G}
+ */
+export const afterType = 1;
+/** @this {@link H} */
+export function afterThis() {}
+/** @template {@link I} V */
+export function afterTemplate() {}
+`,
+        "b.js": `/** @returns {@link Foo} */
+export function afterReturns() {}
+/** @type {string} */
+export const nothing = afterReturns();
+/** @param {@link Foo} value */
+export function afterParam(value) {
+  return value;
+}
+/** @typedef {@link Foo} T */
+/** @type {@link Foo} */
+export const afterType = 1;
+`,
+        "c.ts": `export class A {}
+export class B {}
+export class C {}
+export class D {}
+export class E {}
+export class F {}
+export class G {}
+export class H {}
+export class I {}
+`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--allowJs", "--checkJs", "--noUnusedLocals"]);
+      expect(stdout.split("\n")).toEqual([
+        `a.ts(1,22): error TS6133: 'E' is declared but its value is never read.`,
+        `a.ts(1,25): error TS6133: 'F' is declared but its value is never read.`,
+        `a.ts(1,28): error TS6133: 'G' is declared but its value is never read.`,
+        `a.ts(1,31): error TS6133: 'H' is declared but its value is never read.`,
+        `a.ts(1,34): error TS6133: 'I' is declared but its value is never read.`,
+        `b.js(4,14): error TS2322: Type 'void' is not assignable to type 'string'.`,
+        `b.js(6,28): error TS7006: Parameter 'value' implicitly has an 'any' type.`,
+        `b.js(9,14): error TS1003: Identifier expected.`,
+        `b.js(10,12): error TS1110: Type expected.`,
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
     // `createUnionOrIntersectionProperty` never creates a method. The expected output is tsc's.
     test("a method that several members of an intersection declare is a property in a spread or a rest", async () => {
       using dir = project({

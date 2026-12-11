@@ -209,7 +209,7 @@ describe.concurrent("nothing else is shared", () => {
       const lists = Array.from({ length: 2 }, (_, i) => new Array(2).fill(i));
       log.push(new Thread(() => lists[1][1]).join());
       try {
-        new Function("f", "new Thr".concat("ead(f).join()"))(() => log.push("started"));
+        new Function("f", "new T(f).join()".replace(/T/, "$&hread"))(() => log.push("started"));
       } catch (error) {
         log.push(error.name);
       }
@@ -333,12 +333,12 @@ describe.concurrent("it is found to be shared", () => {
     ({ __proto__: { x }, m() { return super.x; } }).m()
     ({ __proto__: { set y(v) { this.x = v; } }, m() { super.y = x; return this.x; } }).m()
     (key => ({ [key]: x })[key])(Symbol())
-    ({ __proto__: null, x })[{ toString: () => "x" }]
+    ({ x })[{ toString: () => "x" }]
     ({ undefined: x })[[][0]]
     ({ "-1.5": x })[-1.5]
     [x]["0"]
     (o => { for (const key in o) return o[key]; })(Object.create({ x }))
-    (key => (o => (o[key] = { x }, o.x))({}))("__pro".concat("to__"))
+    (key => (o => (o[key] = { x }, o.x))({}))("__PROTO__".toLowerCase())
     new (class { #x = x; get #y() { return this.#x; } #m() { return this.#y; } m() { return this.#m(); } })().m()
     (class extends (class { static x = x; }) { static m() { return super.x; } }).m()
     new (class extends (class { m() { return x; } }) { m() { return super.m(); } })().m()
@@ -442,7 +442,7 @@ describe.concurrent("it is found to be shared", () => {
       console.log(log.length === 1); // shared`,
     "a method that untracked code adds to a built-in": `
       const log = [];
-      new CustomEvent("", { detail: [] }).detail.__proto__["no".concat("te")] = () =>
+      new CustomEvent("", { detail: [] }).detail.__proto__["NOTE".toLowerCase()] = () =>
         log.push(1); // shared
       new Thread(() => [].note()).join();
       console.log(log.length === 1); // shared`,
@@ -455,7 +455,7 @@ describe.concurrent("it is found to be shared", () => {
     "a thread that is started under a computed name": `
       const log = [];
       new Lock();
-      new globalThis["Thr".concat("ead")](() =>
+      new globalThis["T".replace(/T/, "$&hread")](() =>
         log.push(1) // shared
       ).join();
       console.log(log.length === 1); // shared`,
@@ -470,7 +470,7 @@ describe.concurrent("it is found to be shared", () => {
       const work = list =>
         list.push(1); // shared
       new Thread(work, []).join();
-      new Function("f", "list", "new Thr".concat("ead(f, list).join()"))(work, log);
+      new Function("f", "list", "new T(f, list).join()".replace(/T/, "$&hread"))(work, log);
       console.log(log.length === 1); // shared`,
     "a method that a thread gives to its own regular expression": `
       const log = [];

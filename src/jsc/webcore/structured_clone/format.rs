@@ -473,6 +473,7 @@ impl Writer {
 
     /// A hint at what is to come.
     #[inline]
+    #[cfg_attr(mordant, allow(error_collapsed_to_bool))] // The write that needs the room asks again.
     pub(super) fn expect(&mut self, additional: usize) {
         if additional > Self::ROOM_STEP {
             self.try_allocate(additional);

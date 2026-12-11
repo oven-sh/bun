@@ -1096,18 +1096,31 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// True if `m` is a `module "m" { }` or a `global { }` that is a statement of a script. The
+    /// body of a label or of an `if` isn't a statement of the file, though it has the file's scope.
+    fn is_ambient_module_of_script(&self, m: ModuleId) -> bool {
+        let name = self.f[m].name;
+        !matches!(name, ModuleName::Ident(_))
+            && !self.f.is_module_for(name)
+            && matches!(self.b.parent_of_stmt(self.f[m].stmt), Parent::File)
+    }
+
     /// `collectModuleReferences`: records the module specifier of an import or export statement if
-    /// it gets resolved. That's the case at the top level of the file and inside an ambient module
-    /// declared by a script. Module augmentations and namespaces aren't visited.
-    fn statement_specifier(&mut self, spec: Atom) {
-        let scope = self.declaration_scope();
-        if matches!(self.b.scopes[scope.idx()].kind, ScopeKind::File) {
-            self.specifier(spec);
-        } else if spec.is_some()
-            && let Some(m) = self.enclosing_ambient_module(scope)
-            && (self.f[m].flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration)
-        {
-            self.b.ambient_specifiers.push(spec);
+    /// it gets resolved. That's the case for a statement of the file itself and for a statement of
+    /// an ambient module that a script declares. `parent` is the parent of the statement. The body
+    /// of another statement, module augmentations and namespaces aren't visited.
+    fn statement_specifier(&mut self, spec: Atom, parent: Parent) {
+        match parent {
+            Parent::File => self.specifier(spec),
+            Parent::Module(m)
+                if spec.is_some()
+                    && self.is_ambient_module_of_script(m)
+                    && (self.f[m].flags.contains(Flags::AMBIENT)
+                        || self.f.kind == FileKind::Declaration) =>
+            {
+                self.b.ambient_specifiers.push(spec);
+            }
+            _ => {}
         }
     }
 
@@ -2713,7 +2726,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             StmtKind::Module(m) => {
                 let outside = self.returns.len();
-                self.module(m);
+                self.module(m, parent);
                 // `forEachReturnStatement` doesn't visit a namespace.
                 self.returns.truncate(outside);
             }
@@ -2874,7 +2887,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.import_scope[import.idx()] = self.scope;
                 // `resolveImportsAndModuleAugmentations` skips the specifier of a source phase import.
                 if i.phase != ImportPhase::Source {
-                    self.statement_specifier(i.spec);
+                    self.statement_specifier(i.spec, parent);
                 } else if i.default.is_some() {
                     let flags = SymFlags::FUNCTION_SCOPED_VARIABLE | SymFlags::TRANSIENT;
                     let target = self.new_symbol(flags, i.default);
@@ -2896,7 +2909,7 @@ impl<'f, 's> Binder<'f, 's> {
             StmtKind::ImportEquals(import) => {
                 let i = &self.f[import];
                 if let ImportEqualsTarget::Require(spec) = i.target {
-                    self.statement_specifier(spec);
+                    self.statement_specifier(spec, parent);
                 }
                 // `checkExternalImportOrExportDeclaration` reports it (1141) and doesn't check it.
                 if i.expression.is_some() {
@@ -2911,7 +2924,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             StmtKind::ExportNamed(export) => {
                 let e = &self.f[export];
-                self.statement_specifier(e.spec);
+                self.statement_specifier(e.spec, parent);
                 self.b.export_scope[export.idx()] = self.scope;
                 for spec in e.items.iter() {
                     self.declare_symbol_and_add_to_symbol_table(
@@ -2923,7 +2936,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // `bindExportDeclaration`
             StmtKind::ExportStar { spec, alias, .. } => {
-                self.statement_specifier(spec);
+                self.statement_specifier(spec, parent);
                 let (decl, flags) = (
                     Decl::ExportStarAs(id),
                     SymFlags::ALIAS | SymFlags::EXPORT_ONLY,
@@ -2968,14 +2981,11 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.expr_scope.insert(e, self.scope);
             }
             StmtKind::ExportAsNamespace(name) => {
-                // `bindNamespaceExportDeclaration`: only at the top level of a declaration file
-                // that is a module.
+                // `bindNamespaceExportDeclaration`: only a statement of a declaration file that is
+                // a module.
                 if self.f.kind == FileKind::Declaration
                     && self.f.has_module_syntax
-                    && matches!(
-                        self.b.scopes[self.declaration_scope().idx()].kind,
-                        ScopeKind::File
-                    )
+                    && matches!(parent, Parent::File)
                 {
                     let flags = SymFlags::ALIAS | SymFlags::EXPORT_ONLY;
                     let symbol = self.bind_anonymous_declaration(Decl::UmdGlobal(id), flags, name);
@@ -3253,19 +3263,17 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn module(&mut self, m: ModuleId) {
+    fn module(&mut self, m: ModuleId, parent: Parent) {
         let decl = &self.f[m];
         let ambient = decl.flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration;
         let state = self.module_instance_state(m);
         self.b.module_instance_state[m.idx()] = state;
         let instantiated = state != ModuleInstanceState::NonInstantiated;
-        let scope = self.declaration_scope();
-        let is_at_top = matches!(self.b.scopes[scope.idx()].kind, ScopeKind::File);
         // `IsModuleAugmentationExternal`: it augments a module that is declared elsewhere.
-        let is_augmentation = if is_at_top {
-            self.f.is_module_for(decl.name)
-        } else {
-            self.enclosing_ambient_module(scope).is_some()
+        let is_augmentation = match parent {
+            Parent::File => self.f.is_module_for(decl.name),
+            Parent::Module(enclosing) => self.is_ambient_module_of_script(enclosing),
+            _ => false,
         };
         // `bindModuleDeclaration`: a module that is declared here is a value regardless of its
         // contents.
@@ -3295,9 +3303,9 @@ impl<'f, 's> Binder<'f, 's> {
                 if is_in_file || self.enclosing_ambient_module(container).is_some() =>
             {
                 // `collectModuleReferences`: a module augmentation must resolve its module, like an
-                // import. At the top level of a script it declares the module itself.
-                if !is_at_top {
-                    self.statement_specifier(name);
+                // import. A statement of a script declares the module itself.
+                if !matches!(parent, Parent::File) {
+                    self.statement_specifier(name, parent);
                 } else if self.f.is_module_for(decl.name) && ambient && name.is_some() {
                     self.b.module_augmentations.push(name);
                 }

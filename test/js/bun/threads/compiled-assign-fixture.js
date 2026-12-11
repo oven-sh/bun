@@ -1,0 +1,62 @@
+// Object.assign() and spread, whose fast ways give up halfway or store in an order of their own.
+// Prints the name of the case if it has passed. Argument: the case.
+const hidden = value => new WeakRef([value]).deref()[process.argv.length ? 0 : "x"];
+
+function race(...steps) {
+  const box = { isDone: false };
+  const repeat = step => {
+    try {
+      for (let i = 0, end = performance.now() + 700; !box.isDone && (i & 63 || performance.now() < end); i++) step(i);
+    } finally {
+      box.isDone = true;
+    }
+  };
+  for (const thread of steps.map(step => new Thread(repeat, step))) thread.join();
+}
+
+// No fast way takes a string for a source.
+function copyBeforeString(assign) {
+  const source = { kept: 1, one: 1 };
+  const text = hidden("t");
+  race(
+    () => {
+      delete source.one;
+      source.other = 1;
+      delete source.other;
+      source.one = 1;
+    },
+    () => {
+      const copy = assign(source, text);
+      if (("one" in copy && "other" in copy) || copy.kept !== 1 || copy[0] !== "t")
+        throw new Error(JSON.stringify(copy));
+    },
+  );
+}
+
+class Empty {}
+class Instance {
+  field = 1;
+}
+
+const cases = {
+  sourceIsAssignedOnceToDictionary() {
+    copyBeforeString((source, text) => {
+      let copy;
+      for (let i = 0; i < text.length; i++) copy = Object.assign(Object.create(null), source, text);
+      return copy;
+    });
+  },
+  sourceIsAssignedOnceToInstance() {
+    copyBeforeString((source, text) => {
+      let copy;
+      for (let i = 0; i < text.length; i++) copy = Object.assign(new Instance(), source, text);
+      return copy;
+    });
+  },
+  sourceIsAssignedOnceToUnusedObject() {
+    copyBeforeString((source, text) => hidden(Object.assign(new Empty(), source, text)));
+  },
+};
+
+cases[process.argv[2]]();
+console.log(process.argv[2]);

@@ -331,3 +331,40 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "the first read of an exported function does not undo another thread's assignment",
+  async () => {
+    const names = Array.from({ length: 400 }, (_, i) => `f${i}`);
+    using own = tempDir("threads-compiled-function-variables", {
+      "lib.mjs": `
+        ${names.map(name => `export function ${name}() {}`).join("\n")}
+        export function assign(i) {
+          switch (i) { ${names.map((name, i) => `case ${i}: ${name} = 1; break;`).join("\n")} }
+        }`,
+      "main.mjs": `
+        import * as lib from "./lib.mjs";
+        const names = Array.from({ length: ${names.length} }, (_, i) => "f" + i);
+        const turn = new Int32Array(1);
+        function meet(i) {
+          Atomics.add(turn, 0, 1);
+          while (Atomics.load(turn, 0) < 2 * i + 2);
+        }
+        const reader = new Thread(() => names.map((name, i) => (meet(i), lib[name])));
+        for (let i = 0; i < names.length; i++) {
+          meet(i);
+          // A little later each time, at two rates: the read takes much longer with assertions.
+          for (let k = 0; k < i * (i % 2 ? 4 : 32); k++) Atomics.load(turn, 0);
+          lib.assign(i);
+        }
+        reader.join();
+        console.log(names.filter(name => lib[name] !== 1).length);`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), "--outfile", outfile)).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run(outfile)).toEqual({ stdout: "0", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

@@ -2060,7 +2060,8 @@ impl<'s> Checker<'_, 's> {
             else {
                 continue;
             };
-            let signature = *compared.get_or_insert_with(|| self.signature_without_inference(file, call));
+            let signature =
+                *compared.get_or_insert_with(|| self.signature_without_inference(file, call));
             let is_compared_by_signatures = signature.is_none_or(|signature| {
                 let parameters = self.sig_params(signature);
                 let parameter = self.param_type_at(&parameters, index);

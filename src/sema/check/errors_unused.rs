@@ -117,7 +117,9 @@ impl Checker<'_, '_> {
         (self.p.reference_kinds.flags(symbol)).unwrap_or_else(|| {
             let late = self.late_reference_kinds.borrow();
             let kinds = late.get(&symbol.file);
-            kinds.and_then(|kinds| kinds.get(symbol.id.idx()).copied()).unwrap_or(0)
+            kinds
+                .and_then(|kinds| kinds.get(symbol.id.idx()).copied())
+                .unwrap_or(0)
         })
     }
 

@@ -2931,7 +2931,9 @@ impl<'p, 's> Checker<'p, 's> {
     fn compare_targets_of_type_mappers(&self, x: MapperId, y: MapperId) -> std::cmp::Ordering {
         let targets = |mapper: MapperId| -> Vec<TypeId> {
             let pairs = self.mapping_in_declaration_order(mapper);
-            let type_arguments = pairs.iter().filter(|pair| !self.is_distributed_pair(**pair));
+            let type_arguments = pairs
+                .iter()
+                .filter(|pair| !self.is_distributed_pair(**pair));
             type_arguments.map(|pair| pair.1).collect()
         };
         self.compare_type_lists(&targets(x), &targets(y))

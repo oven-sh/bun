@@ -3847,11 +3847,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut keys = Vec::with_capacity(props.len());
         for prop in props.iter() {
             let (is_undeclared, declaration_position) = self.order_of_property(prop);
-            keys.push((
-                is_undeclared,
-                declaration_position,
-                atoms.bytes(prop.name),
-            ));
+            keys.push((is_undeclared, declaration_position, atoms.bytes(prop.name)));
         }
         props.shrink_to_fit();
         if keys.is_sorted() {

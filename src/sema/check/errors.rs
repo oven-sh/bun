@@ -143,10 +143,7 @@ impl Program<'_> {
     }
 
     /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
-    pub(super) fn note_clones_created(
-        &self,
-        clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>,
-    ) {
+    pub(super) fn note_clones_created(&self, clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>) {
         if clones.is_empty() {
             return;
         }

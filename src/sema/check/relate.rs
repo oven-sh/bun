@@ -2671,7 +2671,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `prependTypeMapping` returns a mapper even where `t` has none and the constraint is the type parameter: see
         // `identity_instantiation_mapper`.
         let conditional = self.hir(file).node(node);
-        let with_constraint = self.identity_instantiation_mapper(file, conditional, with_constraint);
+        let with_constraint =
+            self.identity_instantiation_mapper(file, conditional, with_constraint);
         let instantiated = self.conditional_type_uncached(file, node, with_constraint, true, None);
         (!instantiated.is_never()).then_some(instantiated)
     }

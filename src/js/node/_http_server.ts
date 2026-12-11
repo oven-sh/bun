@@ -906,8 +906,11 @@ Server.prototype.listen = function () {
     }
 
     const otherTLS = options.tls;
-    // A listener made from it takes no PSK.
-    if ($isObject(otherTLS) && !tls?.[kPsk]) {
+    if ($isObject(otherTLS)) {
+      // A listener made from it takes no PSK.
+      if (tls?.[kPsk]) {
+        throw $ERR_INCOMPATIBLE_OPTION_PAIR('Option "tls" cannot be used in combination with option "pskCallback"');
+      }
       tls = normalizeServerTls({ __proto__: null, ...otherTLS, secureContext: undefined, [kPsk]: undefined });
     }
 

@@ -2320,17 +2320,19 @@ describe.concurrent("pskCallback", () => {
     expect(calls).toBe(0);
   });
 
-  const refused = "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE";
-  test.each<[string, https.ServerOptions, https.ServerOptions, string]>([
-    ["a certificate", {}, { ...validCert, ciphers: "ALL", pskCallback: () => keys.bob }, refused],
-    ["the options of the server", validCert, { ...validCert, ...suites, pskCallback: () => keys.bob }, refused],
-    ["requestCert", { ...validCert, ciphers: "ALL" }, { ...validCert, requestCert: true }, "nobody"],
-  ])("a server that has a callback ignores listen({ tls }) with %s", async (_, options, tls, keyless) => {
-    using served = await serve(options, { tls });
-    expect([
-      await served.get({ ...clientDefaults, pskCallback: as("alice"), agent: false }),
-      await served.get({ ca: validCert.cert, agent: false }),
-    ]).toEqual(["alice", keyless]);
+  test.each<[string, https.ServerOptions]>([
+    ["no certificate", suites],
+    ["a certificate", validCert],
+  ])("listen({ tls }) throws on a server that has a callback and %s", async (_, options) => {
+    await using server = https.createServer({ ...options, pskCallback: () => keys.alice });
+    expect(() => server.listen({ port: 0, tls: { ...validCert, requestCert: true } } as object)).toThrow(
+      expect.objectContaining({
+        code: "ERR_INCOMPATIBLE_OPTION_PAIR",
+        message: 'Option "tls" cannot be used in combination with option "pskCallback"',
+      }),
+    );
+    expect(server.listening).toBe(false);
+    await once(server.listen(0, "127.0.0.1"), "listening");
   });
 
   describe.concurrent("https.Agent", () => {

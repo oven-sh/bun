@@ -828,9 +828,12 @@ impl<'p, 's> Checker<'p, 's> {
             | TypeNodeKind::Unique(_)
             | TypeNodeKind::Predicate { .. }
             | TypeNodeKind::Keyword(Keyword::Undefined) => true,
-            TypeNodeKind::Union(types) | TypeNodeKind::Intersection(types) => hir
+            TypeNodeKind::Union(types) => hir
                 .ids(types)
                 .any(|t| Self::iso_type_node_could_be_undefined(hir, t)),
+            TypeNodeKind::Intersection(types) => hir
+                .ids(types)
+                .all(|t| Self::iso_type_node_could_be_undefined(hir, t)),
             _ => false,
         }
     }

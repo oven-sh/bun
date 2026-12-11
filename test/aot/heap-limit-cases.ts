@@ -2403,7 +2403,10 @@ console.log("caught", caught, made > 0);
       ["slice() of a view", "new Uint8Array(100)", "source.slice(0)"],
       [
         "structuredClone() with a transfer list",
-        "new ArrayBuffer(100)",
+        // With --hardened-malloc=on, the serializer may find no room for its own buffer later, which is a TypeError.
+        hasHardenedMalloc
+          ? "((it: ArrayBuffer) => structuredClone(it, { transfer: [it] }))(new ArrayBuffer(100))"
+          : "new ArrayBuffer(100)",
         "(source = given.clone(source, { transfer: [source] }))",
       ],
       ["a construction", "new ArrayBuffer(100)", "new given.Maker(100)"],

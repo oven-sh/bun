@@ -431,15 +431,14 @@ impl Writer {
         }
         let needed = length + additional;
         if self.bytes.len() < needed.min(Self::ROOM_STEP) && self.outgrown.is_empty() {
-            let is_first = needed <= Self::FIRST_ROOM;
-            (self.bytes).resize(
-                if is_first {
-                    Self::FIRST_ROOM
-                } else {
-                    Self::ROOM_STEP
-                },
-                0,
-            );
+            let room = match needed <= Self::FIRST_ROOM {
+                true => Self::FIRST_ROOM,
+                false => Self::ROOM_STEP,
+            };
+            if self.bytes.try_reserve(room - self.bytes.len()).is_err() {
+                return false;
+            }
+            self.bytes.resize(room, 0);
         }
         let capacity = self.bytes.capacity();
         if needed <= capacity {

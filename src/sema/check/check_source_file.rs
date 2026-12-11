@@ -1727,6 +1727,9 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkClassDeclaration`
             StmtKind::Class(class) => {
+                if !self.container_allows_block_scoped_variable(file, s) {
+                    self.early_grammar_error_on_node(file, s, 1156, &[Arg::Text("class")]);
+                }
                 self.check_class_like_declaration(file, class);
                 self.check_members(file, hir[class].members);
                 self.check_constructor_declared_properties(file, class);

@@ -279,19 +279,20 @@ impl Checker<'_, '_> {
         if !is_loop_or_with_body && !is_if_branch && !(is_strict_text && is_labeled) {
             return;
         }
-        let (keyword, is_error) = match declaration {
+        let (keyword, is_error, (start, end)) = match declaration {
             BodyDeclaration::Function(f) => (
                 "function",
                 is_loop_or_with_body
                     || is_labeled
                     || is_strict_text
                     || hir[f].flags.intersects(Flags::ASYNC | Flags::GENERATOR),
+                (hir[s].start, hir[s].loc.end),
             ),
-            BodyDeclaration::Class => ("class", true),
+            // The range of `checkClassDeclaration`, which reports the same in the walk of the file.
+            BodyDeclaration::Class => ("class", true, self.error_range_of_stmt(file, s)),
         };
         if is_error {
-            let at = (file, hir[s].start, hir[s].loc.end);
-            self.early_error_at(at, 1156, &[Arg::Text(keyword)]);
+            self.early_error_at((file, start, end), 1156, &[Arg::Text(keyword)]);
         }
     }
 

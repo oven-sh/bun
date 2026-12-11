@@ -5993,7 +5993,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSpreadType`: `{ ...left, ...right }`
     pub fn spread(&mut self, left: TypeId, right: TypeId) -> TypeId {
-        self.get_spread_type(left, right, false, &mut 0, None)
+        self.spread_in_round(left, right, 0)
+    }
+
+    /// `spread` for a check of JSX attributes. For `round`, see `get_spread_type`.
+    pub(super) fn spread_in_round(&mut self, left: TypeId, right: TypeId, round: u8) -> TypeId {
+        self.get_spread_type(left, right, false, &mut 0, None, round)
     }
 
     /// `getSpreadSymbol(prop, readonly)` for `prop`, a property of a type whose members have the
@@ -6084,7 +6089,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getSpreadType`. `readonly` is set in a const context. For `rank`, see `Shape::spread_rank`. `symbol` is given in
-    /// the last call for an object literal. See `with_symbol_of_literal`.
+    /// the last call for an object literal. See `with_symbol_of_literal`. `round` is `Shape::check_round` for the type
+    /// it creates: `round_of_check()` for an object literal or JSX attributes, and 0 for a type that tsgo creates once.
     pub(super) fn get_spread_type(
         &mut self,
         left: TypeId,
@@ -6092,6 +6098,7 @@ impl<'p, 's> Checker<'p, 's> {
         readonly: bool,
         rank: &mut u32,
         symbol: Option<SymbolOfSpread>,
+        round: u8,
     ) -> TypeId {
         if self.is_any(left) || self.is_any(right) {
             return if left == TypeId::UNRESOLVED || right == TypeId::UNRESOLVED {
@@ -6118,7 +6125,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.members_in_map_type_order(left, &mut members);
             let spread: Vec<TypeId> = members
                 .into_iter()
-                .map(|p| self.get_spread_type(p, right, readonly, rank, symbol))
+                .map(|p| self.get_spread_type(p, right, readonly, rank, symbol, round))
                 .collect();
             return self.union(&spread);
         }
@@ -6131,7 +6138,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.members_in_map_type_order(right, &mut members);
             let spread: Vec<TypeId> = members
                 .into_iter()
-                .map(|p| self.get_spread_type(left, p, readonly, rank, symbol))
+                .map(|p| self.get_spread_type(left, p, readonly, rank, symbol, round))
                 .collect();
             return self.union(&spread);
         }
@@ -6155,7 +6162,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.is_non_generic_object_type(right)
             {
                 let mut parts = others.to_vec();
-                parts.push(self.get_spread_type(last, right, readonly, rank, symbol));
+                parts.push(self.get_spread_type(last, right, readonly, rank, symbol, round));
                 return self.intersection(&parts);
             }
             return self.intersection(&[left, right]);
@@ -6174,7 +6181,6 @@ impl<'p, 's> Checker<'p, 's> {
                 ty
             })
         };
-        let round = self.round_of_check();
         let copies_right_alone = left == TypeId::EMPTY_OBJECT
             && *rank == 0
             && round == 0

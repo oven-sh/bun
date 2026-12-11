@@ -6807,8 +6807,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `Shape::check_round` for a type that `checkObjectLiteral`, `getSpreadType` or
-    /// `createJsxAttributesTypeFromAttributesProperty` creates now. A cached result is that of a check without an
-    /// inference context.
+    /// `createJsxAttributesTypeFromAttributesProperty` creates now. It is 0 for a result that is cached, and in a
+    /// check that starts with `set_rechecked_aside` and no inference context.
     #[inline]
     fn round_of_check(&self) -> u8 {
         if self.is_rechecking() {

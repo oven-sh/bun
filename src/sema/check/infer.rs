@@ -2668,6 +2668,11 @@ impl<'p, 's> Checker<'p, 's> {
             self.reverse_mapped_inferences_from.pop();
             Some(widened)
         } else {
+            // The workers that are running go on with `unknown`. What was resolved on the way here stays resolved, so
+            // the next inference from the same source isn't cut short.
+            if let Some(&height) = self.reverse_mapped_inferences_from.first() {
+                self.close_cycle_above(height);
+            }
             None
         };
         self.reverse_mapped_source_stack.pop();

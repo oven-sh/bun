@@ -128,22 +128,33 @@ pub(super) struct CallState<'a> {
     pub(super) candidate_for_type_argument_error: Option<SigId>,
 }
 
+/// Which of the `chooseOverload` calls of one `resolveCall`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum OverloadRun {
+    /// The subtype pass, or the assignable pass of a call with one candidate.
+    First,
+    /// The assignable pass, after a subtype pass that chose nothing.
+    AfterSubtypePass,
+    /// `addImplementationSuccessElaboration`, for the implementation of the overloads.
+    Implementation,
+}
+
 /// `Inference::round` for `inferSignatureInstantiationForOverloadFailure`.
 const ROUND_OF_OVERLOAD_FAILURE: u8 = u8::MAX;
 
 /// `Inference::round` for a call of `inferTypeArguments` in `chooseOverload`. In one `resolveCall`, no two calls that
-/// infer for the same type parameters have the same one. `earlier_candidates` counts the candidates before this one
-/// that have its type parameters, which are the other construct signatures of a class. `resolveCall` runs a second
-/// pass if the first one chose nothing, and either pass infers a second time, without
-/// `CheckModeSkipContextSensitive`, for a candidate that is applicable with it.
-fn round_of_inference(
-    earlier_candidates: usize,
-    is_second_pass: bool,
-    is_second_in_pass: bool,
-) -> u8 {
-    let round =
-        earlier_candidates * 4 + usize::from(is_second_pass) * 2 + usize::from(is_second_in_pass);
-    round.min(usize::from(ROUND_OF_OVERLOAD_FAILURE) - 1) as u8
+/// infer for the same type parameters have the same one, and a later call has a higher one.
+///
+/// `earlier_candidates` counts the candidates before this one, in this run, that have its type parameters. Those are
+/// the other construct signatures of a class. From the 64th on they share a round. A run infers a second time, without
+/// `CheckModeSkipContextSensitive`, for each candidate that is applicable with it.
+fn round_of_inference(run: OverloadRun, earlier_candidates: usize, is_second_in_run: bool) -> u8 {
+    let base = match run {
+        OverloadRun::First => 0,
+        OverloadRun::Implementation => return 126 | u8::from(is_second_in_run),
+        OverloadRun::AfterSubtypePass => 128,
+    };
+    base | (earlier_candidates.min(62) as u8) << 1 | u8::from(is_second_in_run)
 }
 
 /// The checker state that `push_inference_context` replaces and `pop_inference_context` restores.
@@ -1907,11 +1918,13 @@ impl<'p, 's> Checker<'p, 's> {
             s.arg_check_mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
         }
         let mut result = None;
+        let mut run = OverloadRun::First;
         if s.candidates.len() > 1 {
-            result = self.choose_overload(&mut s, Relation::Subtype);
+            result = self.choose_overload(&mut s, Relation::Subtype, run);
+            run = OverloadRun::AfterSubtypePass;
         }
         if result.is_none() {
-            result = self.choose_overload(&mut s, Relation::Assignable);
+            result = self.choose_overload(&mut s, Relation::Assignable, run);
         }
         let is_chosen = result.is_some();
         let sig = match result {
@@ -2017,7 +2030,12 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `chooseOverload`
-    fn choose_overload(&mut self, s: &mut CallState<'_>, relation: Relation) -> Option<SigId> {
+    fn choose_overload(
+        &mut self,
+        s: &mut CallState<'_>,
+        relation: Relation,
+        run: OverloadRun,
+    ) -> Option<SigId> {
         s.candidates_for_argument_error.clear();
         s.candidate_for_argument_arity_error = None;
         s.candidate_for_type_argument_error = None;
@@ -2034,9 +2052,6 @@ impl<'p, 's> Checker<'p, 's> {
             }
             return Some(candidate);
         }
-        // `resolveCall` runs the subtype pass only for several candidates. What that pass inferred for, this one
-        // infers for again: the two skip the same candidates.
-        let is_second_pass = relation == Relation::Assignable && s.candidates.len() > 1;
         // The first type parameter of each candidate that something was inferred for.
         let mut inferred_for: SmallVec<[TypeId; 8]> = SmallVec::new();
         for index in 0..s.candidates.len() {
@@ -2071,7 +2086,7 @@ impl<'p, 's> Checker<'p, 's> {
                         .filter(|&&param| param == type_params[0]);
                     earlier_candidates = earlier.count();
                     inferred_for.push(type_params[0]);
-                    context.round = round_of_inference(earlier_candidates, is_second_pass, false);
+                    context.round = round_of_inference(run, earlier_candidates, false);
                     let check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                     let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
                     if context.skipped_generic_function {
@@ -2100,7 +2115,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !s.arg_check_mode.is_empty() {
                 s.arg_check_mode = CheckMode::empty();
                 if let Some(context) = &mut inference_context {
-                    context.round = round_of_inference(earlier_candidates, is_second_pass, true);
+                    context.round = round_of_inference(run, earlier_candidates, true);
                     let mapper =
                         self.infer_type_arguments(s, candidate, CheckMode::empty(), context);
                     check_candidate = self.signature_instantiation(
@@ -2574,8 +2589,12 @@ impl<'p, 's> Checker<'p, 's> {
             candidates_for_argument_error: s.candidates_for_argument_error.clone(),
             ..*s
         };
-        self.choose_overload(&mut local_state, Relation::Assignable)
-            .map(|_| candidate)
+        self.choose_overload(
+            &mut local_state,
+            Relation::Assignable,
+            OverloadRun::Implementation,
+        )
+        .map(|_| candidate)
     }
 
     /// `getEffectiveCallArguments`

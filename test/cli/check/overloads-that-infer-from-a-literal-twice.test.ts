@@ -51,6 +51,11 @@ const cases: Record<string, [text: string, errors: string[]]> = {
     `${overloads}\ndeclare const e: { z: { q: number; r: () => number } };\ndeclare const e0: {};\nconst r = f({ ...e, x: { ...e0, q: 1, r: () => 1 } });`,
     [],
   ],
+  // A generic operand isn't spread. The members beside it are a type of their own.
+  "generic-spread.ts": [
+    `${overloads}\nfunction g<T extends {}, U extends {}>(t: T, u: U) {\n  f({ ...t, x: { ...u, q: 1, r: () => 1 } });\n}`,
+    [],
+  ],
   // The type that the call returns is the one of the second pass.
   "after-the-call.ts": [
     `type M<S> = ${M};\ndeclare function f(x: string): void;\ndeclare function f<S>(o: M<S>): M<S>;\nconst r = f({ x: { q: 1, r: () => 1 } });\nconst s: string = r.x.r();`,
@@ -68,10 +73,29 @@ const cases: Record<string, [text: string, errors: string[]]> = {
       "(4,7): error TS2322: Type 'void' is not assignable to type '{ a: 1; }'.",
     ],
   ],
+  // The callback is checked with the context of the second inference, and the call in it once for all.
+  "callback-in-the-literal.ts": [
+    `type M<S> = { [K in keyof S]: { q: S[K]; r: () => S[K] extends number ? never : number } };\ndeclare function id<T>(t: T): T;\ndeclare function f(x: string): void;\ndeclare function f<S>(o: { z: (a: number) => number; m: M<S> }): S;\nconst r = f({ z: a => id(a), m: { x: { q: 1, r: () => 1 } } });\nconst t: { a: 1 } = r;`,
+    [
+      "(5,55): error TS2769: No overload matches this call.",
+      "(6,7): error TS2322: Type 'void' is not assignable to type '{ a: 1; }'.",
+    ],
+  ],
   // The construct signatures of a class have the same type parameters, and each one infers from a new type.
   "constructors.ts": [
     `type M<S> = ${M};\ndeclare class C<S> {\n  constructor(x: string);\n  constructor(o: M<S>);\n  constructor(o: M<S>, extra?: number);\n  constructor(o: unknown, extra?: string);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
     ["(10,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
+  ],
+  "constructors-beyond-sixty-three.ts": [
+    `type M<S> = ${M};\ndeclare class C<S> {\n${Array.from({ length: 64 }, (_, i) => `  constructor(x: string, e?: "k${i}");`).join("\n")}\n  constructor(o: M<S>);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
+    ["(71,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
+  ],
+  // A union has the type of the earlier inference first: the second one of the subtype pass, then the assignable pass.
+  "constructors-in-a-union.ts": [
+    `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { k: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\nconst r = new C({ w: { k: [[1], [2]] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,
+    [
+      "(9,7): error TS2322: Type '{ k: number[][]; } | { k: [number[], number[]]; }' is not assignable to type 'number'.",
+    ],
   ],
   // Nothing is checked twice here, and tsc reports this one.
   "without-a-mapped-type.ts": [
@@ -81,6 +105,19 @@ const cases: Record<string, [text: string, errors: string[]]> = {
   "attributes.tsx": [
     `declare namespace JSX { interface Element {} interface IntrinsicElements {} }\ndeclare function G(p: { s: string }): JSX.Element;\ndeclare function G<S>(p: ${M}): JSX.Element;\ndeclare const e0: {};\nconst c = <G x={{ ...e0, q: 1, r: () => 1 }} />;`,
     [],
+  ],
+  "generic-attributes.tsx": [
+    `declare namespace JSX { interface Element {} interface IntrinsicElements {} }\ndeclare function G(p: { s: string }): JSX.Element;\ndeclare function G<S>(p: ${M}): JSX.Element;\nfunction g<T extends {}, U extends {}>(t: T, u: U) {\n  return <G {...t} x={{ ...u, q: 1, r: () => 1 }} />;\n}`,
+    [],
+  ],
+  // Another file asks for the result of the call, on another thread.
+  "exported.ts": [
+    `export type M<S> = ${M};\nexport declare function f(x: string): void;\nexport declare function f<S>(o: M<S>): M<S>;\nexport const r = f({ x: { q: 1, r: () => 1 }, y: { q: 2, r: () => 1 } });`,
+    [],
+  ],
+  "imported.ts": [
+    `import { r } from "./exported";\nconst s: string = r.x.r();`,
+    ["(2,7): error TS2322: Type 'number' is not assignable to type 'string'."],
   ],
 };
 
@@ -103,4 +140,60 @@ test.concurrent.each([1, 2, 8])("an argument is a new type in every inference, w
     (found[name] ??= []).push(`(${Number(line) - 1}${rest}`);
   }
   expect(found).toEqual(Object.fromEntries(Object.entries(cases).map(([name, [, errors]]) => [name, errors])));
+});
+
+// `getTypeWithSyntheticDefaultImportType` caches the type it makes for a module, so every inference gets the same one.
+test("the type of import() is one type in every inference", async () => {
+  using dir = tempDir("check-overloads-import-twice", {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { strict: true, noEmit: true, module: "commonjs", esModuleInterop: true, target: "es2020" },
+      files: ["main.ts"],
+    }),
+    "cjs.d.ts": `declare const x: { a: number };\nexport = x;\n`,
+    "main.ts": `
+declare function f<T>(a: Promise<T>, b: string): T;
+declare function f<T>(a: Promise<T>, b: number): T;
+declare function f2<T>(a: T, b: string): T;
+declare function f2<T>(a: T, b: number): T;
+declare function g<A, B>(a: A, b: B): A | B;
+declare const anyv: any;
+type Equals<X, Y> = (<G>() => G extends X ? 1 : 2) extends (<G>() => G extends Y ? 1 : 2) ? true : false;
+async function main() {
+  const x0 = await import("./cjs");
+  const x1 = f(import("./cjs"), anyv);
+  const u = g(x0, x1);
+  const same: Equals<typeof u, typeof x0> = true;
+  const x2 = f2(await import("./cjs"), anyv);
+  const u2 = g(x0, x2);
+  const same2: Equals<typeof u2, typeof x0> = true;
+}
+`,
+  });
+  const { stdout, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  expect(stdout.split("\n").filter(line => line.includes("error TS"))).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
+// `addImplementationSuccessElaboration` infers for the implementation, which has the type parameters of the class.
+test("the implementation of the overloads infers from a type of its own", async () => {
+  using dir = tempDir("check-overloads-implementation", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ["esnext"], types: [] } }),
+    "a.ts": `export {};
+type M<S> = ${M};
+class C<S> {
+  constructor(o: M<S>, extra: string)
+  constructor(o: M<S>, extra: string, more: number)
+  constructor(o: M<S>, extra?: any, more?: any) {}
+  s!: S
+}
+declare const D: { new (x: string, extra: string): void } & typeof C;
+new D({ x: { q: 1, r: () => 1 } }, 5)
+`,
+  });
+  const { stdout } = await run([bunExe(), "check", "--pretty", "--all"], String(dir), { ...bunEnv, NO_COLOR: "1" });
+  expect(stdout).toContain("Argument of type 'number' is not assignable to parameter of type 'string'.");
+  expect(stdout).toContain("note: The call would have succeeded against this implementation");
 });

@@ -637,8 +637,7 @@ impl<'p, 's> Checker<'p, 's> {
             if pending.props.is_empty() {
                 return;
             }
-            // Next to a spread, `get_spread_type` gives the result its round.
-            pending.check_round = if has_spread { 0 } else { round };
+            pending.check_round = round;
             let segment = c.synth(std::mem::replace(
                 pending,
                 Shape {
@@ -647,7 +646,7 @@ impl<'p, 's> Checker<'p, 's> {
                 },
             ));
             *spread = Some(if has_spread {
-                c.spread((*spread).unwrap_or(empty), segment)
+                c.spread_in_round((*spread).unwrap_or(empty), segment, round)
             } else {
                 segment
             });
@@ -665,7 +664,7 @@ impl<'p, 's> Checker<'p, 's> {
                     continue;
                 }
                 if self.is_valid_spread_type(ty) {
-                    spread = Some(self.spread(spread.unwrap_or(empty), ty));
+                    spread = Some(self.spread_in_round(spread.unwrap_or(empty), ty, round));
                     // `checkSpreadPropOverrides`. `getPropertiesOfType` creates a union's
                     // properties, which resolves each member's type for them.
                     if self.p.files.options.strict_null_checks {

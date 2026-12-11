@@ -3205,8 +3205,8 @@ impl<'p, 's> Checker<'p, 's> {
                     })
             }
         };
-        // The `checkObjectLiteral` calls for one literal, in the order they return. The inferences for one signature
-        // run in the order of `Shape::check_round`.
+        // The `checkObjectLiteral` calls for one literal, in the order they return. The inferences of one
+        // `resolveCall` for the same type parameters run in the order of `Shape::check_round`.
         let check_of_literal = |t: TypeId| match *self.data(t) {
             TypeData::Anon {
                 origin:

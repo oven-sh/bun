@@ -149,6 +149,20 @@ describe.concurrent("nothing else is shared", () => {
       emitter.emit("result", [0]);
       emitter.emit("result", thread.join());
       console.log(log[1].i === 9);`,
+    "a class whose instances the main thread hands to the library": `
+      import { EventEmitter } from "node:events";
+      class Counter {
+        counts = {};
+        add(word) { this.last = word; this.counts[word.length] = 1; }
+        *[Symbol.iterator]() { yield (strings => strings[0])\`a\`; }
+      }
+      process.on("uncaughtException", () => {});
+      new EventEmitter().on("event", counter => counter.add("a")).emit("event", new Counter());
+      console.log(new Thread(() => {
+        const counter = new Counter();
+        for (const word of counter) counter.add.call(counter, word);
+        return counter.last;
+      }).join() === "a");`,
     "tables of other modules": {
       "table.mjs": `
         export const squares = [];
@@ -450,6 +464,17 @@ describe.concurrent("it is found to be shared", () => {
     expect(await analyze(through(tracked))).toMatchObject({ missed: [], untracked: [], run: passed });
   });
 
+  // The same value, as untracked code hands it back.
+  const unknown = (value: string) => `new CustomEvent("", { detail: ${value} }).detail`;
+  const hidden = (hide: string, find: string) => `
+    const list = [];
+    ${hide};
+    new Thread(() => {
+      const found = ${find};
+      found.push(1); // shared
+    }).join();
+    console.log(list.length === 1);`;
+
   const programs: Record<string, Program> = {
     "through untracked code": through(untracked),
     "a listener that a thread calls": `
@@ -652,6 +677,133 @@ describe.concurrent("it is found to be shared", () => {
         };`,
       "main.mjs": `import { run } from "./sloppy.cjs"; console.log(run() === 2);`,
     },
+    "a reaction of untracked code to a promise that a thread settles": `
+      const log = [];
+      const { promise, resolve } = Promise.withResolvers();
+      ${unknown("promise")}.then(() =>
+        log.push(1)); // shared
+      new Thread(() => resolve()).join();
+      console.log(log.length === 1);`,
+    "an object that a thread makes a prototype": `
+      const map = new Map();
+      const thread = new Thread(() => Object.create(map));
+      map.added = 1; // shared
+      console.log(thread.join().added === 1);`,
+    "a write behind an await, while an outer call of the same function starts a thread": `
+      const list = [];
+      async function run(depth) {
+        await null;
+        list.push(depth); // shared
+        if (depth) run(depth - 1);
+        new Thread(() => list.length);
+      }
+      run(1);
+      console.log(true);`,
+    "a step of an async generator before the first thread": `
+      const { promise, resolve } = Promise.withResolvers();
+      async function* later() { yield await promise; }
+      const generator = later();
+      const first = generator.next(); // shared
+      new Thread(() => resolve(true)).join();
+      console.log((await first).value);`,
+    "what a thread throws while it has jobs left": `
+      process.on("uncaughtException", list => list.push(1));
+      new Thread(() => {
+        const list = [];
+        setImmediate(() =>
+          list.push(2)); // shared
+        throw list;
+      });
+      console.log(true);`,
+    "a listener for a promise of a thread that the main thread rejects": `
+      const log = [], box = { reject: null, isRejected: false };
+      process.on("unhandledRejection", () =>
+        log.push(1)); // shared
+      const thread = new Thread(() => {
+        box.reject = Promise.withResolvers().reject;
+        while (!box.isRejected);
+      });
+      while (!box.reject);
+      box.reject();
+      box.isRejected = true;
+      thread.join();
+      console.log(true);`,
+    "what a listener finds on a rejected promise": `
+      const list = [];
+      process.on("unhandledRejection", (reason, promise) => console.log(promise.mine.push(1) === 1));
+      Promise.reject().mine = list;
+      new Thread(() =>
+        list.length); // shared`,
+    "a hook for stack traces that a list of names sets off": `
+      const log = [];
+      Error.prepareStackTrace = () =>
+        log.push(1); // shared
+      new Thread(() => void Object.getOwnPropertyNames(new Error())).join();
+      console.log(log.length === 1);`,
+    "the toJSON method of BigInts": `
+      const log = [];
+      BigInt.prototype.toJSON = () =>
+        log.push(1); // shared
+      new Thread(() => JSON.stringify([1n])).join();
+      console.log(log.length === 1);`,
+    "a method that is added to errors of the host": `
+      const log = [];
+      DOMException.prototype.note = () =>
+        log.push(1); // shared
+      new Thread(() => { try { atob("*"); } catch (error) { error.note(); } }).join();
+      console.log(log.length === 1);`,
+    "a built-in that is redefined for the library": `
+      const log = [];
+      Object.defineProperty(JSON, "stringify", { value: () => log.push(1) });
+      new Thread(() => require("node:util").format("%j", 1)).join();
+      const count = log.length; // shared
+      console.log(count === 1);`,
+    "what a built-in hands on from a method": `
+      const list = [];
+      new Thread(() =>
+        list.length); // shared
+      console.log(Date.prototype.toJSON.call({ toISOString: () => list }).push(1) === 1);`,
+    "a name beside a field that is added again": `
+      const record = { a: 1, b: 2 };
+      delete record.a;
+      const thread = new Thread(() =>
+        record.b); // shared
+      record.a = 1;
+      console.log(thread.join() === 2);`,
+    "a delete from the prototype of an untracked object": `
+      const defaults = { a: 1 };
+      const heir = ${unknown("Object.create(defaults)")};
+      new Thread(() =>
+        defaults.a); // shared
+      console.log(delete Object.getPrototypeOf(heir).a);`,
+    "what the library adds to the prototype of an untracked object": `
+      import { EventEmitter } from "node:events";
+      const base = {}, log = [];
+      EventEmitter.prototype.on.call(Object.getPrototypeOf(${unknown("Object.create(base)")}), "event", () =>
+        log.push(1)); // shared
+      new Thread(() => base._events.event()).join();
+      console.log(log.length === 1);`,
+    "a property of a method of an untracked object": hidden(
+      `class A { m() {} } ${unknown("new A()")}.m.list = list`,
+      `new A().m.list`,
+    ),
+    "a property of a built-in method of an untracked object": hidden(`${unknown("[]")}.at.list = list`, `[].at.list`),
+    "a property of a class of the host": hidden(`${unknown("URL")}.list = list`, `URL.list`),
+    "a prototype that a generator function gets under a computed name": hidden(
+      `function* g() {} g["PROTOTYPE".toLowerCase()] = { list }`,
+      `g().list`,
+    ),
+    "a private field of a template object": hidden(
+      `class Stamp extends (class { constructor(o) { return o; } }) { #list = list; static of = o => o.#list; }
+      const strings = () => (strings => strings)\`\`;
+      new Stamp(strings())`,
+      `Stamp.of(strings())`,
+    ),
+    "a key out of a String object": hidden(`const o = { x: list }`, `o[new String("x")[0]]`),
+    "a key out of the descriptors of a function": hidden(
+      `const o = { f: list }, f = () => {}`,
+      `o[Object.getOwnPropertyDescriptors(f).name.value]`,
+    ),
   };
   test.each(Object.keys(programs))("%s", async name => {
     expect(await analyze(programs[name])).toMatchObject({ missed: [], run: passed });

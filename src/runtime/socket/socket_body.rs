@@ -3847,6 +3847,40 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
     }
 }
 
+/// `{ address, family, port }` of a socket of `node:net` as Node.js prints it, for a link-local address. `undefined` when there is none to read.
+pub(crate) fn get_sock_name(cx: &mut JsScope<'_>, socket: SocketHandle<'_>) -> JsResult<JSValue> {
+    node_name(cx, socket, sys::net::getsockname)
+}
+
+/// The same of its peer.
+pub(crate) fn get_peer_name(cx: &mut JsScope<'_>, socket: SocketHandle<'_>) -> JsResult<JSValue> {
+    node_name(cx, socket, sys::net::getpeername)
+}
+
+fn node_name(
+    cx: &mut JsScope<'_>,
+    socket: SocketHandle<'_>,
+    read: fn(sys::Fd) -> sys::Maybe<sys::net::Address>,
+) -> JsResult<JSValue> {
+    let fd = match socket {
+        SocketHandle::Tcp(this) => socket_descriptor(this.socket.get()),
+        SocketHandle::Tls(this) => socket_descriptor(this.socket.get()),
+        SocketHandle::Ignored(_) => None,
+    };
+    match fd.and_then(|fd| read(fd).ok()?.to_socket_addr()) {
+        Some(address) => crate::socket::SocketAddress::node_dto(cx.global(), address, fd),
+        None => Ok(JSValue::UNDEFINED),
+    }
+}
+
+/// `None` for a transport: the getters of `Bun.connect` print no address for one.
+fn socket_descriptor<const SSL: bool>(socket: uws::NewSocketHandler<'_, SSL>) -> Option<sys::Fd> {
+    if socket.is_transport() {
+        return None;
+    }
+    socket.fd().unwrap_valid()
+}
+
 pub(crate) fn create_socket_pair(cx: &mut JsScope<'_>) -> JsResult<[c_int; 2]> {
     jsc::mark_binding!();
     let global = cx.global();

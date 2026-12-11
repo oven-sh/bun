@@ -1185,7 +1185,8 @@ declare namespace $Node {
     ref(): void;
     unref(): void;
     reload(options: { socket: object }): void;
-    getsockname(out: SocketName): undefined;
+    /** `zone`: the address has the zone of a link-local address, as Node.js prints it. */
+    getsockname(out: SocketName, zone?: boolean): undefined;
     /** `node:net` stores it on the handle, where `node:cluster` and tests wrap it. */
     onconnection?: (err: number, clientHandle: SocketHandle<Socket>) => void;
   }

@@ -69,7 +69,7 @@ fn errno_sys(rc: c_int, tag: bun_sys::Tag) -> Option<bun_sys::Error> {
 }
 
 use bun_core::ip_address;
-use bun_sys::net::Address;
+use bun_sys::net::{Address, ZonedIpText};
 
 extern "C" fn on_close(socket: &uws::udp::WithUser<UDPSocket>) {
     let this = socket.user();
@@ -136,22 +136,6 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
     }
 }
 
-/// `address%scope`. The scope is the interface's name where the platform has one for the index.
-fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
-    #[cfg(not(windows))]
-    {
-        let mut buffer = [0u8; libc::IF_NAMESIZE];
-        if let Some(name) = bun_sys::net::if_indextoname(scope_id, &mut buffer) {
-            return BunString::create_format(format_args!(
-                "{}%{}",
-                bstr::BStr::new(address),
-                bstr::BStr::new(name)
-            ));
-        }
-    }
-    BunString::create_format(format_args!("{}%{}", bstr::BStr::new(address), scope_id))
-}
-
 fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_>) {
     let udp_socket = socket.user();
     let _context = udp_socket.enter_owners_context();
@@ -193,7 +177,11 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
         let slice = packet.payload();
 
         let hostname_string = match scope_id {
-            Some(id) => scoped_address(&ip, id),
+            Some(id) => BunString::clone_utf8(&ZonedIpText::with_scope_id(
+                peer.ip(),
+                id,
+                udp_socket.native_fd(),
+            )),
             None => BunString::clone_latin1(&ip),
         };
 
@@ -1543,6 +1531,28 @@ pub(crate) fn disconnect<'a>(heap: &JsHeap<'a>, this: &UDPSocket) -> bindgen::Re
     Ok(())
 }
 
+/// `{ address, family, port }` of the socket as Node.js prints it, for a link-local address. `undefined` when there is none to read.
+pub(crate) fn get_sock_name(cx: &mut JsScope<'_>, this: &UDPSocket) -> JsResult<JSValue> {
+    node_name(cx, this, bun_sys::net::getsockname)
+}
+
+/// The same of its peer.
+pub(crate) fn get_peer_name(cx: &mut JsScope<'_>, this: &UDPSocket) -> JsResult<JSValue> {
+    node_name(cx, this, bun_sys::net::getpeername)
+}
+
+fn node_name(
+    cx: &mut JsScope<'_>,
+    this: &UDPSocket,
+    read: fn(bun_sys::Fd) -> bun_sys::Result<Address>,
+) -> JsResult<JSValue> {
+    let fd = this.native_fd();
+    match fd.and_then(|fd| read(fd).ok()?.to_socket_addr()) {
+        Some(address) => SocketAddress::node_dto(cx.global(), address, fd),
+        None => Ok(JSValue::UNDEFINED),
+    }
+}
+
 /// The resulting SO_RCVBUF/SO_SNDBUF value. `size == 0`
 /// reads the current value, non-zero sets it. Backs node:dgram's
 /// get/setRecvBufferSize and get/setSendBufferSize.
@@ -1850,6 +1860,11 @@ pub(crate) fn dgram_get_sock_name_fd<'a>(
         let addr = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd)).map_err(|err| {
             bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
         })?;
+        let zoned = addr.to_socket_addr();
+        if let Some(zoned) = zoned.filter(|addr| bun_sys::net::zone_scope_id(*addr).is_some()) {
+            let socket = Some(bun_sys::Fd::from_native(fd));
+            return Ok(SocketAddress::node_dto(cx.global(), zoned, socket)?);
+        }
         let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
             (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
         } else if let Some(addr6) = addr.as_in6() {

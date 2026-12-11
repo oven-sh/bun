@@ -1,7 +1,7 @@
 // Hardcoded module "node:_http_server"
 const EventEmitter: typeof import("node:events").EventEmitter = require("node:events");
 const { Stream, Duplex } = require("node:stream");
-const { isIP } = require("internal/net/isIP");
+const { isIP, lacksZone } = require("internal/net/isIP");
 const {
   _checkInvalidHeaderChar: checkInvalidHeaderChar,
   chunkExpression,
@@ -146,6 +146,7 @@ const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const setServerAppFlags = $bindgen("node_http_binding.bind.ts", "setServerAppFlags");
 const setServerCustomOptions = $bindgen("node_http_binding.bind.ts", "setServerCustomOptions");
 const setServerMaxHeadersCount = $bindgen("node_http_binding.bind.ts", "setServerMaxHeadersCount");
+const getServerAddress = $bindgen("node_http_binding.bind.ts", "getServerAddress");
 const setBunServerSocketHandlers = $bindgen("node_http_binding.bind.ts", "setBunServerSocketHandlers");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 
@@ -831,7 +832,9 @@ Server.prototype[Symbol.asyncDispose] = function () {
 
 Server.prototype.address = function () {
   if (!this[serverSymbol]) return null;
-  return this[serverSymbol].address;
+  const address = this[serverSymbol].address;
+  // Node.js prints a link-local address with its zone, which the object of Bun.serve does not have.
+  return lacksZone(address?.address) ? (getServerAddress(this[serverSymbol]) ?? address) : address;
 };
 
 Server.prototype.listen = function () {

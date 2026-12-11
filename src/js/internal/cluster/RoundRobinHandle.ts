@@ -2,6 +2,7 @@ import type { ClusterWorker, SendReply } from "internal/cluster/Worker";
 
 const { append, init, isEmpty, peek, remove } = require("internal/linkedlist");
 const { kHandle } = require("internal/shared");
+const { lacksZone } = require("internal/net/isIP");
 
 let net: $BunModules["node:net"] | undefined;
 
@@ -96,8 +97,10 @@ export default class RoundRobinHandle {
 
     const done = () => {
       if (this.handle!.getsockname && typeof this.server!.address() === "object") {
-        const out = {};
+        const out: $Node.SocketName = {};
         this.handle!.getsockname!(out);
+        // The worker prints this address as its own: Node.js prints a link-local one with its zone.
+        if (lacksZone(out.address)) this.handle!.getsockname!(out, true);
         // TODO(bnoordhuis) Check err.
         send(null, { sockname: out }, null);
       } else {

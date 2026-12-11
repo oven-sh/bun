@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/isIP.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 afd9632f8708493915bcf780cc21b12f01fab4b2bb80ce479a58d16786fef788.
+// Written against that file with the SHA-256 a41102eeaaadb07fb7364e97849268b6d479f8d083dc50ba46ffd494f5be892e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Both patterns are written out. An ahead-of-time build compiles a pattern that is written, and works out no text for the library.
 // They are node's (lib/internal/net.js), put together of
@@ -28,8 +28,34 @@ function isIP(s: string | null | undefined): 0 | 4 | 6 {
   return 0;
 }
 
+const StringPrototypeCharCodeAt = String.prototype.charCodeAt;
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
+
+/** `address` without the `%zone` that a socket prints after a link-local address. What is no text stays as it is. */
+function withoutZone<T>(address: T): T {
+  if (typeof address !== "string") return address;
+  const zone = StringPrototypeIndexOf.$call(address, "%");
+  return zone === -1 ? address : (StringPrototypeSlice.$call(address, 0, zone) as T);
+}
+
+/** Whether `address` is the text of a link-local address (fe80::/10) with no `%zone`. Node.js prints such an address of a socket with its zone. */
+function lacksZone(address: unknown): address is string {
+  if (typeof address !== "string" || StringPrototypeCharCodeAt.$call(address, 0) !== 102) return false;
+  // "fe8", "fe9", "fea" or "feb", then one more digit and ":".
+  const third = StringPrototypeCharCodeAt.$call(address, 2);
+  return (
+    StringPrototypeCharCodeAt.$call(address, 1) === 101 &&
+    (third === 56 || third === 57 || third === 97 || third === 98) &&
+    StringPrototypeCharCodeAt.$call(address, 4) === 58 &&
+    StringPrototypeIndexOf.$call(address, "%") === -1
+  );
+}
+
 export default {
   isIPv4,
   isIPv6,
   isIP,
+  withoutZone,
+  lacksZone,
 };

@@ -30,6 +30,9 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            test/_util
+            test/aot/harness
+            test/cli/watch
             test/js/bun
             test/harness.ts
 
@@ -68,3 +71,5 @@ jobs:
             $BUN -e 'require("fs").writeFileSync("/tmp/x","ok"); console.log(require("fs").readFileSync("/tmp/x","utf8"))'
             echo "=== http ==="
             $BUN -e 'const s=Bun.serve({port:0,fetch:()=>new Response("ok")}); fetch("http://localhost:"+s.port).then(r=>r.text()).then(t=>{console.log("got:",t);s.stop();process.exit(t==="ok"?0:1)})'
+            echo "=== Ctrl+C in Node's watch mode ==="
+            $BUN test --timeout 60000 ./test/cli/watch/watch.test.ts -t 'reaches the program'

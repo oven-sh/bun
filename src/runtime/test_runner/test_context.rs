@@ -14,8 +14,8 @@ use bun_resolver::fs::FileSystem;
 
 use super::bun_test::js_fns::Signature;
 use super::bun_test::{
-    BaseScope, BunTest, BunTestPtr, BunTestPtrWeak, DescribeScope, EntryData, EntryId, Only, Phase, RefDataValue, ScopeId,
-    ScopeMode, TestScheduleEntry,
+    BaseScope, BunTest, BunTestPtr, BunTestPtrWeak, DescribeScope, EntryData, EntryId, ExecutionEntry, Only, Phase,
+    RefDataValue, ScopeId, ScopeMode, TestScheduleEntry,
 };
 use super::execution::{ExecutionSequence, Result as ExecutionResult};
 use super::expect::Expect;
@@ -80,14 +80,17 @@ impl TestContext {
         Err(cx.global().throw(format_args!("done() callback is deprecated, use promise instead")))
     }
 
-    /// The context that `ExecutionEntry::context` keeps for `test`.
-    pub(crate) fn of_test(global: &JSGlobalObject, buntest: &BunTestPtr, test: EntryId) -> JSValue {
-        let entry = buntest.entry(test);
-        if let Some(context) = entry.context.get() {
-            return context;
-        }
+    /// Creates the context that `entry`, which is `test`, keeps. Only the test's sequence knows the `place`.
+    pub(crate) fn create(
+        global: &JSGlobalObject,
+        buntest: &BunTestPtr,
+        test: EntryId,
+        entry: &ExecutionEntry,
+        place: Option<(usize, usize)>,
+    ) -> JSValue {
+        let place = place.map(|(group_index, sequence_index)| (group_index as u32, sequence_index as u32));
         let context =
-            TestContext { buntest: Rc::downgrade(buntest), test, place: Cell::new(None), fixtures: Cell::default() }
+            TestContext { buntest: Rc::downgrade(buntest), test, place: Cell::new(place), fixtures: Cell::default() }
                 .to_js(global);
         entry.context.set(Strong::create(context, global));
         if let Some(fixtures) = &entry.fixtures {
@@ -96,7 +99,8 @@ impl TestContext {
         context
     }
 
-    /// Makes `context` the one of the running `sequence`. A `task` that a collector created before gets what only a run has.
+    /// Gives a `context` that a collector created to the `sequence` that now runs its test, with what only a run has.
+    #[cold]
     #[optimize(size)]
     pub(crate) fn bind(
         context: JSValue,
@@ -615,7 +619,9 @@ fn create_collector(global: &JSGlobalObject, buntest: &BunTest, scope: ScopeId) 
 }
 
 fn task_of_test(global: &JSGlobalObject, buntest: &BunTestPtr, test: EntryId) -> JsResult<JSValue> {
-    Ok(TestContext::of_test(global, buntest, test).get(global, "task")?.unwrap_or(JSValue::UNDEFINED))
+    let entry = buntest.entry(test);
+    let context = entry.context.get().unwrap_or_else(|| TestContext::create(global, buntest, test, entry, None));
+    Ok(context.get(global, "task")?.unwrap_or(JSValue::UNDEFINED))
 }
 
 /// Adds a new `child` of a scope to the `tasks` of the scope's `collector`.

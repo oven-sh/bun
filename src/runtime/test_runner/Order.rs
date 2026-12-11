@@ -219,7 +219,7 @@ impl<'a> Order<'a> {
         let sequences_start = self.sequences.len();
         self.sequences.push(ExecutionSequence::init(
             list.first,
-            Some(current),
+            Some((current, test)),
             entry.retry_count,
             entry.repeat_count,
         )); // add sequence to concurrentgroup

@@ -1,6 +1,6 @@
 // Maps and Sets that threads contend for. Prints the name of each case that has passed. Arguments: [case] [scale].
 // All but the first are for BUN_JSC_contendedWritesToStripeMap=1 and BUN_JSC_pauseFactorAfterSettlingMap=0.
-import { edenGC, heapStats } from "bun:jsc";
+import { edenGC, heapStats, releaseWeakRefs } from "bun:jsc";
 
 const scale = Number(process.argv[3] ?? 1);
 
@@ -34,6 +34,13 @@ function striped(table) {
   table instanceof Map ? table.set(-1n, 0) : table.add(-1n);
   table.delete(-1n);
   return table;
+}
+
+// A table that has a string at that moment keeps the characters of short keys beside them.
+function stripedWithTexts() {
+  const map = striped(new Map([["first", 0]]));
+  map.delete("first");
+  return map;
 }
 
 const objects = Array.from({ length: 8192 }, (_, id) => (id & 8 ? { id } : Symbol(id)));
@@ -130,6 +137,27 @@ const cases = {
 
   keysOfEveryKind() {
     followModels(striped(new Map()), () => {});
+    followModels(stripedWithTexts(), () => {});
+  },
+
+  // Every length at every place in a page, in both widths. Many differ only in a last character that is zero.
+  shortStrings() {
+    const random = randomFrom(1);
+    const narrow = String.fromCharCode(...Array.from({ length: 4200 }, () => [0, 0, 0xac, 97][random() >> 22]));
+    const texts = [narrow, narrow + "\u20ac", narrow.replaceAll("\xac", "\u20ac")];
+    const map = stripedWithTexts();
+    const model = Object.create(null);
+    const forEachKey = visit => {
+      for (const text of texts) {
+        for (let start = 0; start < 4150; start++) {
+          for (let length = 0; length < 18; length++) visit(() => text.slice(start, start + length), start);
+        }
+      }
+    };
+    onThreads(1, () => forEachKey((key, start) => same(map.getOrInsert(key(), start), (model[key()] ??= start))));
+    forEachKey(key => same(map.get(key()), model[key()]));
+    same([...map.keys()].join(), Object.keys(model).join());
+    forEachKey(key => same(map.get(key()), model[key()]));
   },
 
   settledAgainAndAgain() {
@@ -161,14 +189,16 @@ const cases = {
   },
 
   slotsAreReused() {
-    const map = striped(new Map());
+    const map = stripedWithTexts();
+    const keys = Array.from({ length: 64 }, (_, id) => (id & 1 ? id : "k" + id));
     onThreads(4, index => {
       const random = randomFrom(index + 1);
       for (let i = 0; i < 400000 * scale; i++) {
-        const key = random() >> 18;
-        if (index < 2) map.set(key, key + 64 * (i & 255)).delete(key);
-        else if (index === 2 && map.has(key)) map.set(key, key);
-        else same((map.get(key) ?? key) & 63, key);
+        const id = random() >> 18;
+        const key = keys[id];
+        if (index < 2) map.set(key, id + 64 * (i & 255)).delete(key);
+        else if (index === 2 && map.has(key)) map.set(key, id);
+        else same((map.get(key) ?? id) & 63, id);
       }
     });
   },
@@ -285,6 +315,51 @@ const cases = {
     );
     same(JSON.stringify(Object.fromEntries(map)), '{"a":1,"b":2,"c":3}');
     same([...new Map(striped(map))].join(), "a,1,b,2,c,3");
+  },
+
+  stripedInsideOfCallback() {
+    const map = new Map([[1, 1]]);
+    const set = new Set([1, 2, 3]);
+    onThreads(1, () => {
+      same(
+        map.getOrInsertComputed(2, () => striped(map).set(3, 3).size),
+        2,
+      );
+      same([...map].join(" "), "1,1 3,3 2,2");
+      for (const size of [1, 9]) {
+        const other = {
+          get size() {
+            return (striped(set), size);
+          },
+          has: key => (striped(set), key === 2 || key === 4),
+          *keys() {
+            for (const key of [2, 4]) yield (striped(set), key);
+          },
+        };
+        const results = [
+          set.union(other),
+          set.intersection(other),
+          set.difference(other),
+          set.symmetricDifference(other),
+        ];
+        same(results.map(result => [...result]).join(" "), "1,2,3,4 2 1,3 1,3,4");
+        same([set.isSubsetOf(other), set.isSupersetOf(other), set.isDisjointFrom(other)].join(), "false,false,false");
+      }
+    });
+  },
+
+  oldSegmentsKeepNewKeys() {
+    const set = striped(new Set());
+    onThreads(1, () => set.size);
+    Bun.gc(true);
+    const references = Array.from({ length: 30 }, () => {
+      const key = {};
+      set.add(key);
+      return new WeakRef(key);
+    });
+    releaseWeakRefs();
+    edenGC();
+    for (const reference of references) same(set.has(reference.deref()), true);
   },
 
   oldSegmentsKeepNewEntries() {

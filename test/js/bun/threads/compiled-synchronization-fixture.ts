@@ -178,10 +178,10 @@ const cases: Record<string, () => unknown> = {
 
   // It would not be if this program extended Lock or stored to a property of that name.
   holdIsCompiled() {
-    same(
-      new Lock().hold(() => new Error().stack!.split("\n")[2].includes("hold (native")),
-      true,
-    );
+    const isCompiled = () => new Error().stack!.split("\n")[2].includes("hold (native");
+    same(new Lock().hold(isCompiled), true);
+    same(hidden(new Lock()).hold(isCompiled), true);
+    same(hidden((lock: Lock) => lock.hold(isCompiled))(new Lock()), true);
   },
 
   async holdsOfCoroutines() {
@@ -217,6 +217,7 @@ const cases: Record<string, () => unknown> = {
       });
     });
     const woken = lock.hold(() => {
+      same(new Error().stack!.includes("hold (native"), true);
       const promise = condition.asyncWait(lock);
       Atomics.store(stage, 0, 1);
       waitFor(stage, 0, 2);

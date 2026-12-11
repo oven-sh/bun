@@ -70,6 +70,7 @@ describe.each([
     test.each([
       "codeForOneThreadSeesTheEntries",
       "keysOfEveryKind",
+      "shortStrings",
       "settledAgainAndAgain",
       "overwritesSurviveSplitsAndSettling",
       "slotsAreReused",
@@ -79,6 +80,8 @@ describe.each([
       "sizeIsOfOneMoment",
       "iterationsGoOn",
       "everyOtherUseSeesTheEntries",
+      "stripedInsideOfCallback",
+      "oldSegmentsKeepNewKeys",
       "oldSegmentsKeepNewEntries",
       "deletedEntriesAreCollected",
       "keysThatDoNotSpread",

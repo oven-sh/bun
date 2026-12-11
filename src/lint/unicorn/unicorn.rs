@@ -735,3 +735,8 @@ pub(crate) fn static_string_value(expression: Expr) -> Option<Vec<u8>> {
     }
     Some(value)
 }
+
+/// `"b"` in `<a b="b" />`
+pub(crate) fn is_jsx_attribute_string(e: Expr) -> bool {
+    e.jsx_container_span().is_none() && matches!(e.parent(), Node::Prop(it) if it.is_jsx_attribute())
+}

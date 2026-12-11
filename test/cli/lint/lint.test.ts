@@ -7767,7 +7767,7 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         const rules = { [`unicorn/${rule}`]: "error" };
         const oxlintrc = JSON.stringify({ plugins: ["unicorn"], categories: { correctness: "off" }, rules });
         const all = { ".oxlintrc.json": oxlintrc, [name]: text };
-        const result = await lint(all, ["--fix", "-f", "unix", name], { reads: [name] });
+        const result = await lint(all, ["--fix-dangerously", "-f", "unix", name], { reads: [name] });
         expect(result.files).toEqual({ [name]: text });
         expect(result.stderr).toContain(warning(`unicorn/${rule}`, name));
         expect(result.stdout).toContain(`unicorn(${rule})`);

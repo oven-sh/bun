@@ -342,7 +342,13 @@ fn split_declarations<'a>(
 fn report_combine<'a>(cx: &Cx<'a, OneVar>, statement: Stmt<'a>, kind: VarKind, message: &'static Message) {
     let previous = OnceCell::new();
     let previous = || *previous.get_or_init(|| joined_with(statement, kind));
-    cx.report(statement.span_without_export(), message)
+    let report = cx.report(statement.span_without_export(), message);
+    let report = match previous_statement(statement) {
+        // `no-var` can change it to another kind of declaration.
+        Some(previous) => report.fix_depends_on(Span::new(previous.span().start, previous.span().start + 3)),
+        None => report,
+    };
+    report
         .data("type", kind_text(kind))
         // oxlint's `help` is the name of its fix.
         .labels_with(|details| details.help = if previous().is_some() { "Combine variable declarations" } else { "" }.into())

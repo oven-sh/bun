@@ -1,5 +1,5 @@
 use bun_lint_oxlint::ast_util::{
-    get_inner_expression, get_member_expr, is_computed, is_method_call, iter_outer_expressions, static_property_info,
+    PRECEDENCE_PREFIX, get_inner_expression, get_member_expr, get_precedence, is_computed, is_method_call, iter_outer_expressions, static_property_info,
 };
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -47,7 +47,14 @@ impl Rule for NoSinglePromiseInPromiseMethods {
         if matches!(first.tag(), ExprTag::Spread | ExprTag::Missing) {
             return;
         }
-        cx.report(span, NO_SINGLE_PROMISE).data("method_name", method_name).fix(|fixer| {
+        // `Promise.any` rejects with an `AggregateError`. In `await Promise.all([a ? b : c])`, `await` would only apply to
+        // `a`.
+        let is_safe = || {
+            let is_awaited = matches!(iter_outer_expressions(e).next(), Some(Node::Expr(it)) if it.tag() == ExprTag::Await);
+            let is_operand = || get_precedence(first).is_none_or(|it| it >= PRECEDENCE_PREFIX);
+            !method_name.is("any") && (!is_awaited || is_operand())
+        };
+        cx.report(span, NO_SINGLE_PROMISE).data("method_name", method_name).fix_where_safe(is_safe, |fixer| {
             let is_all = method_name.is("all");
             let awaited = iter_outer_expressions(e).next().and_then(Node::as_expr);
             let awaited = awaited.filter(|it| it.tag() == ExprTag::Await);

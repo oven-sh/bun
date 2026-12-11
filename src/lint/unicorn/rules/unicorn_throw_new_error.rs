@@ -34,9 +34,22 @@ impl Rule for ThrowNewError {
         let report = cx.report(e, THROW_NEW_ERROR);
         // `class A extends B.CError() {}`
         if e.is_parenthesized() || !matches!(e.parent(), Node::Class(_)) {
-            report.fix(|fixer| fixer.insert_before(e, "new "));
+            report.fix(|fixer| match contains_call(callee) && !callee.is_parenthesized() {
+                // `require("a").AError()` -> `new (require("a").AError)()`
+                true => vec![fixer.insert_before(e, "new ("), fixer.insert_after(callee, ")")],
+                false => vec![fixer.insert_before(e, "new ")],
+            });
         }
     }
+}
+
+/// True if the `(` after `new callee` would be taken for the arguments of the `new`.
+fn contains_call(callee: Expr) -> bool {
+    let mut at = callee;
+    while let Some(object) = at.object().filter(|it| !it.is_parenthesized()) {
+        at = get_inner_expression(object);
+    }
+    matches!(at.tag(), ExprTag::Call | ExprTag::ImportCall)
 }
 
 /// `Data.TaggedError`

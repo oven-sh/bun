@@ -83,14 +83,55 @@ fn has_name(static_member: Expr, name: &str) -> bool {
     matches!(static_member.kind(), ExprKind::Dot { name: property, .. } if property.name().is(name))
 }
 
-/// Suggests replacing `full_span` with `object.at(argument)`, unless `object` is `arguments`.
-fn report<'a>(at: Expr<'a>, method: &'a [u8], object: Expr<'a>, full_span: Span, argument: &[u8], cx: &Context<'a>) {
+/// Suggests replacing `full_span` with `object.at(argument)`, unless `object` is `arguments`. `is_same` is false if
+/// that can have another value.
+fn report<'a>(
+    at: Expr<'a>,
+    method: &'a [u8],
+    object: Expr<'a>,
+    full_span: Span,
+    argument: &[u8],
+    is_same: bool,
+    cx: &Context<'a>,
+) {
     let report = cx.report(at, PREFER_AT).data("method", method);
     if !get_inner_expression(object).is_ident("arguments") {
-        report.fix(|fixer| {
+        // The fix drops a `?.`, and `new a.at(-1)()` calls `new a.at(-1)`.
+        let is_safe = || is_same && !uses_optional_chain(at, object) && !is_in_callee_of_new(at);
+        report.fix_where_safe(is_safe, |fixer| {
             fixer.replace(full_span, [fixer.file().slice(object.outer_span()), b".at(", argument, b")"].concat())
         });
     }
+}
+
+/// True if there's a `?.` in `at` after `object`.
+fn uses_optional_chain<'a>(at: Expr<'a>, object: Expr<'a>) -> bool {
+    let mut current = at;
+    loop {
+        if current.is_optional() || current.as_call().is_some_and(Call::is_optional) {
+            return true;
+        }
+        let next = current.as_call().map(Call::callee).or_else(|| current.object()).map(get_inner_expression);
+        match next {
+            Some(next) if next != get_inner_expression(object) => current = next,
+            _ => return false,
+        }
+    }
+}
+
+/// `new e()`, `new e.b()`
+fn is_in_callee_of_new(e: Expr) -> bool {
+    let mut current = e;
+    while !current.is_parenthesized()
+        && let Node::Expr(parent) = current.parent()
+    {
+        match parent.kind() {
+            ExprKind::New(new) => return new.callee() == current,
+            ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if obj == current => current = parent,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn number(index: i64) -> Vec<u8> {
@@ -112,7 +153,7 @@ impl PreferAt {
         }
         if let Some((object, negative_value)) = extract_length_minus_pattern(index) {
             if !object.is_parenthesized() && is_same_expression(get_inner_expression(obj), object) {
-                report(e, b"[index]", obj, e.span(), &number(negative_value), cx);
+                report(e, b"[index]", obj, e.span(), &number(negative_value), true, cx);
             }
             return;
         }
@@ -122,7 +163,7 @@ impl PreferAt {
         if let Some(index) = get_positive_index(index)
             && !is_obviously_non_array_receiver(obj)
         {
-            report(e, b"[index]", obj, e.span(), &number(index), cx);
+            report(e, b"[index]", obj, e.span(), &number(index), true, cx);
             return;
         }
         // `a[b + 1]`
@@ -131,7 +172,7 @@ impl PreferAt {
             && !is_obviously_non_array_receiver(obj)
         {
             match count {
-                2 => report(e, b"[index]", obj, e.span(), cx.slice(index.outer_span()), cx),
+                2 => report(e, b"[index]", obj, e.span(), cx.slice(index.outer_span()), true, cx),
                 _ => drop(cx.report(e, PREFER_AT).data("method", "[index]")),
             }
         }
@@ -175,7 +216,8 @@ impl PreferAt {
             _ => return,
         };
         match index {
-            Some(index) => report(e, b"charAt()", object_of_method, e.span(), &number(index), cx),
+            // `charAt` returns an empty string for an index out of bounds.
+            Some(index) => report(e, b"charAt()", object_of_method, e.span(), &number(index), false, cx),
             None => drop(cx.report(e, PREFER_AT).data("method", "charAt()")),
         }
     }
@@ -197,7 +239,8 @@ impl PreferAt {
         }
         let report = cx.report(e, PREFER_AT).data("method", [name.bytes(), b".last()"].concat());
         if !get_inner_expression(arg).is_ident("arguments") {
-            report.fix(|fixer| {
+            // `_.last(undefined)` is `undefined`.
+            report.fix_dangerously(|fixer| {
                 let arg_text = fixer.file().slice(arg.outer_span());
                 let (open, close): (&[u8], &[u8]) = match get_precedence(arg).is_some_and(|it| it < PRECEDENCE_MEMBER) {
                     true => (b"(", b").at(-1)"),
@@ -296,7 +339,7 @@ fn check_slice_pop_shift<'a>(e: Expr<'a>, call_expr: Call<'a>, static_member: Ex
     };
     if let Some(index) = index {
         let full_span = Span::new(object.outer_span().start, e.span().end);
-        report(e, b"slice().pop/shift", object, full_span, &number(index), cx);
+        report(e, b"slice().pop/shift", object, full_span, &number(index), slices_one_element(arguments), cx);
     }
 }
 
@@ -347,9 +390,21 @@ fn check_slice_index_access<'a>(call_expr: Call<'a>, computed: Expr<'a>, cx: &Co
         object,
         Span::new(object.outer_span().start, computed.span().end),
         &number(value),
+        slices_one_element(arguments),
         cx,
     );
     true
+}
+
+/// True for `-1` and `-3, -2`. If the array is too short, `slice(-3)` starts at its first element, but `at(-3)` is
+/// `undefined`.
+fn slices_one_element<'a>(arguments: List<'a, Expr<'a>>) -> bool {
+    let end = match arguments.get(1) {
+        Some(end) => get_negative_integer(end, None),
+        None => Some(0),
+    };
+    let start = arguments.first().and_then(|it| get_negative_integer(it, None));
+    start.zip(end).is_some_and(|(start, end)| start + 1 == end)
 }
 
 /// Only looks at the parent.

@@ -258,6 +258,19 @@ fn is_next_line_directive(comment: &Token) -> bool {
     DIRECTIVES.iter().any(is_at_start) && !FILE_IGNORE_DIRECTIVES.iter().any(is_at_start)
 }
 
+/// True if `comment` has a fixed spelling because a tool reads it: a directive, or a bundler's `webpackChunkName: "a"`.
+pub fn is_tool_comment(comment: &Token) -> bool {
+    const OTHER_DIRECTIVES: [&[u8]; 4] = [b"deno-coverage-ignore", b"language=", b"noinspection", b"stylelint-"];
+    let value = strings::trim_js_whitespace(comment.value());
+    let word_len = value.iter().take_while(|it| it.is_ascii_alphanumeric()).count();
+    let (word, rest) = value.split_at_checked(word_len).unwrap_or_default();
+    let is_bundler = [&b"webpack"[..], b"turbopack", b"rspack"].iter().any(|it| word.starts_with(it));
+    is_next_line_directive(comment)
+        || (FILE_IGNORE_DIRECTIVES.iter().chain(&OTHER_DIRECTIVES)).any(|it| value.starts_with(it))
+        || rest.starts_with(b":") && (is_bundler || [&b"tslint"[..], b"cspell", b"node"].contains(&word))
+        || rest.starts_with(b" ignore ") && [&b"c8"[..], b"v8"].contains(&word)
+}
+
 /// True if tools attach `comment` to the code after it. It's either a next-line directive or a doc comment like
 /// `/** @type {A} */`.
 fn is_attached_to_next_code(comment: &Token) -> bool {

@@ -2402,6 +2402,246 @@ describe.concurrent("--fix preserves behavior and comments", () => {
         'const a = require("a-package")\n;\nconst b = require("./b");\n[a, b].forEach(console.log)\n',
       ],
     },
+    {
+      rule: "unicorn/prefer-at",
+      // `?.` can produce `undefined`, `charAt` returns `""`, and `new` would apply to `a.at`.
+      kept: "export const f = (a, s) => [a?.[a.length - 1], a?.slice(-1)[0], s.charAt(s.length - 1), new a[a.length - 1]()];\n",
+      dangerous: "export const f = (a, s) => [a.at(-1), a.at(-1), s.at(-1), new a.at(-1)()];\n",
+      fixed: [
+        "export const f = a => [a[a.length - 1], a.slice(-1)[0]];\n",
+        "export const f = a => [a.at(-1), a.at(-1)];\n",
+      ],
+    },
+    {
+      rule: "unicorn/prefer-negative-index",
+      kept: "export const f = (a, b) => a[0].slice(b[0].length - 1);\n",
+      dangerous: "export const f = (a, b) => a[0].slice(- 1);\n",
+      fixed: ["export const f = a => a[0].slice(a[0].length - 1);\n", "export const f = a => a[0].slice(- 1);\n"],
+    },
+    {
+      rule: "unicorn/no-useless-spread",
+      // `slice` and `concat` can be a string's, a getter or hole would remain, and `Object.create` sets the prototype.
+      kept: 'export const f = s => [...s.slice(1)];\nexport const g = s => [...s.concat("x")];\nexport const a = { ...{ get x() { return 1; } } };\nexport const b = p => ({ ...Object.create(p) });\nexport const c = [...[1, , 2]];\n',
+      dangerous:
+        'export const f = s => s.slice(1);\nexport const g = s => s.concat("x");\nexport const a = ({ get x() { return 1; } });\nexport const b = p => (Object.create(p));\nexport const c = [1, , 2];\n',
+      fixed: [
+        "export const f = s => [...Object.keys(s)];\nexport const a = { ...{ x: 1 } };\n",
+        "export const f = s => Object.keys(s);\nexport const a = ({ x: 1 });\n",
+      ],
+    },
+    {
+      rule: "unicorn/prefer-class-fields",
+      // A setter would no longer be called, and a parameter property is assigned after the fields.
+      kept: "export class A {\n  constructor() {\n    this.x = 0;\n  }\n  set x(value) {\n    console.log(value);\n  }\n}\n",
+      dangerous:
+        "export class A {\n  x = 0;\nconstructor() {\n    \n  }\n  set x(value) {\n    console.log(value);\n  }\n}\n",
+      fixed: [
+        "export class A {\n  x;\n  constructor() {\n    this.x = 0;\n  }\n}\n",
+        "export class A {\n  x = 0;\n  constructor() {\n    \n  }\n}\n",
+      ],
+    },
+    {
+      rule: "unicorn/prefer-class-fields",
+      kept: "export class A {\n  constructor(public x: number) {\n    this.x = 0;\n  }\n}\n",
+      dangerous: "export class A {\n  x = 0;\nconstructor(public x: number) {\n    \n  }\n}\n",
+      extension: "ts",
+    },
+    {
+      rule: "unicorn/prefer-classlist-toggle",
+      // `toggle("a", undefined)` toggles.
+      kept: 'export const f = (e, isOn) => {\n  if (isOn) e.classList.add("a");\n  else e.classList.remove("a");\n};\n',
+      dangerous: 'export const f = (e, isOn) => {\n  e.classList.toggle("a", isOn);\n};\n',
+      fixed: [
+        'export const f = (e, isOn) => {\n  if (!isOn) e.classList.add("a");\n  else e.classList.remove("a");\n};\n',
+        'export const f = (e, isOn) => {\n  e.classList.toggle("a", !isOn);\n};\n',
+      ],
+    },
+    {
+      rule: "unicorn/prefer-set-has",
+      // `slice` can return a string, and the type annotation would be wrong.
+      kept: 'export function f(s: string[], x: string) {\n  const a: string[] = ["a", x];\n  const isIn = (it: string) => a.includes(it);\n  return isIn;\n}\n',
+      dangerous:
+        'export function f(s: string[], x: string) {\n  const a: string[] = new Set(["a", x]);\n  const isIn = (it: string) => a.has(it);\n  return isIn;\n}\n',
+      fixed: [
+        'export function f(x: string) {\n  const a = ["a", x];\n  const isIn = (it: string) => a.includes(it);\n  return isIn;\n}\n',
+        'export function f(x: string) {\n  const a = new Set(["a", x]);\n  const isIn = (it: string) => a.has(it);\n  return isIn;\n}\n',
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "unicorn/prefer-set-has",
+      kept: "export function f(s) {\n  const a = s.slice(1);\n  return x => a.includes(x);\n}\n",
+      dangerous: "export function f(s) {\n  const a = new Set(s.slice(1));\n  return x => a.has(x);\n}\n",
+    },
+    {
+      rule: "unicorn/prefer-bigint-literals",
+      // The number literal is already rounded.
+      kept: "export const a = BigInt(99999999999999999999);\n",
+      dangerous: "export const a = 99999999999999999999n;\n",
+      fixed: ["export const a = BigInt(1);\n", "export const a = 1n;\n"],
+    },
+    {
+      rule: "unicorn/consistent-assert",
+      // `run` isn't an assertion.
+      kept: 'import assert from "node:assert";\nconst run = f => f(1);\nrun(assert);\n',
+      dangerous: 'import assert from "node:assert";\nconst run = f => f(1);\nrun.ok(assert);\n',
+      fixed: ['import assert from "node:assert";\nassert(1);\n', 'import assert from "node:assert";\nassert.ok(1);\n'],
+    },
+    {
+      rule: "unicorn/no-single-promise-in-promise-methods",
+      // `Promise.any` rejects with an `AggregateError`, and `await` would only apply to `c`.
+      kept: "export const f = async a => await Promise.any([a()]);\nexport const g = async (a, c) => await Promise.all([c ? a() : 1]);\n",
+      dangerous: "export const f = async a => await a();\nexport const g = async (a, c) => [await c ? a() : 1];\n",
+      fixed: [
+        "export const f = async a => {\n  await Promise.race([a()]);\n};\n",
+        "export const f = async a => {\n  await a();\n};\n",
+      ],
+    },
+    {
+      rule: "unicorn/no-useless-promise-resolve-reject",
+      // The function doesn't return the promise.
+      kept: 'export const f = async () => {\n  Promise.reject(new Error("x"));\n};\n',
+      dangerous: 'export const f = async () => {\n  throw new Error("x");\n};\n',
+      fixed: [
+        "export const f = async () => {\n  return Promise.resolve(1);\n};\n",
+        "export const f = async () => {\n  return 1;\n};\n",
+      ],
+    },
+    {
+      rule: "unicorn/no-typeof-undefined",
+      // `DEV === undefined` can throw a ReferenceError.
+      kept: 'declare const DEV: boolean | undefined;\nexport const isDev = typeof DEV !== "undefined";\n',
+      dangerous: "declare const DEV: boolean | undefined;\nexport const isDev = DEV !== undefined;\n",
+      fixed: [
+        'export const f = (a?: number) => typeof a === "undefined";\n',
+        "export const f = (a?: number) => a === undefined;\n",
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "unicorn/no-useless-iterator-to-array",
+      // The copy makes it safe to change the map.
+      kept: "export function f(m) {\n  for (const k of m.keys().toArray()) m.delete(k);\n}\n",
+      dangerous: "export function f(m) {\n  for (const k of m.keys()) m.delete(k);\n}\n",
+      fixed: ["export const f = m => new Set(m.keys().toArray());\n", "export const f = m => new Set(m.keys());\n"],
+    },
+    {
+      rule: "unicorn/escape-case",
+      // The tag can read the raw text.
+      kept: "export const f = css => css`\\u00ab`;\n",
+      dangerous: "export const f = css => css`\\u00AB`;\n",
+      fixed: ['export const a = "\\u00ab";\n', 'export const a = "\\u00AB";\n'],
+    },
+    {
+      rule: "unicorn/no-hex-escape",
+      // The tag can read the raw text.
+      kept: "export const f = css => css`\\x41`;\n",
+      dangerous: "export const f = css => css`\\u0041`;\n",
+      fixed: ['export const a = "\\x41";\n', 'export const a = "\\u0041";\n'],
+    },
+    {
+      rule: "unicorn/escape-case",
+      // A string in JSX has no escapes.
+      kept: 'export const a = <a title="\\xab" />;\n',
+      dangerous: 'export const a = <a title="\\xAB" />;\n',
+      extension: "jsx",
+    },
+    {
+      rule: "unicorn/switch-case-braces",
+      // `y` would be out of scope in the second case.
+      kept: "export function f(x) {\n  switch (x) {\n    case 0:\n      let y = 1;\n      return y;\n    default: {\n      y = 2;\n      return y;\n    }\n  }\n}\n",
+      dangerous:
+        "export function f(x) {\n  switch (x) {\n    case 0: {\n      let y = 1;\n      return y;\n    }\n    default: {\n      y = 2;\n      return y;\n    }\n  }\n}\n",
+      fixed: [
+        "export function f(x) {\n  switch (x) {\n    case 0:\n      return 1;\n    default:\n      return 2;\n  }\n}\n",
+        "export function f(x) {\n  switch (x) {\n    case 0: {\n      return 1;\n    }\n    default: {\n      return 2;\n    }\n  }\n}\n",
+      ],
+    },
+    {
+      rule: "oxc/no-const-enum",
+      // The values of a declared `const enum` are inlined, so `A` might not exist at run time.
+      kept: "export declare const enum A {\n  B,\n}\n",
+      dangerous: "export enum A {\n  B,\n}\n",
+      fixed: ["export const enum A {\n  B,\n}\n", "export enum A {\n  B,\n}\n"],
+      extension: "ts",
+    },
+    {
+      rule: "import/no-duplicates",
+      // `b` would be part of the `import type`.
+      kept: 'import type { A } from "./a";\nimport { b, type B } from "./a";\nexport const c: A | B = b;\n',
+      dangerous: 'import type { A , b, type B } from "./a";\nexport const c: A | B = b;\n',
+      fixed: [
+        'import { a } from "./a";\nimport { b } from "./a";\nexport const c = a + b;\n',
+        'import { a , b } from "./a";\nexport const c = a + b;\n',
+      ],
+      extension: "ts",
+    },
+    {
+      rule: "capitalized-comments",
+      // Other tools read these comments.
+      kept: '// biome-ignore lint: a\nexport const a = import(/* webpackChunkName: "a" */ "./a");\n/* v8 ignore next */\nexport const b = 1;\n',
+      dangerous:
+        '// Biome-ignore lint: a\nexport const a = import(/* WebpackChunkName: "a" */ "./a");\n/* V8 ignore next */\nexport const b = 1;\n',
+      fixed: ["// about a\nexport const a = 1;\n", "// About a\nexport const a = 1;\n"],
+    },
+    {
+      rule: "unicorn/prefer-optional-catch-binding",
+      // The pattern binds `x`.
+      kept: "try {\n  console.log(1);\n} catch ([, ...x]) {\n  console.log(x);\n}\n",
+      dangerous: "try {\n  console.log(1);\n} catch {\n  console.log(x);\n}\n",
+      fixed: [
+        "try {\n  console.log(1);\n} catch (error) {\n  console.log(2);\n}\n",
+        "try {\n  console.log(1);\n} catch {\n  console.log(2);\n}\n",
+      ],
+    },
+    {
+      rule: "unicorn/no-useless-spread",
+      // The spread turns an iterator or a typed array into an array, and copies one of the lists.
+      kept: "export const f = m => [...m.values().filter(Boolean)];\nexport const g = a => [...a.reduce((b, c) => c, [])];\n",
+
+      dangerous:
+        "export const f = m => m.values().filter(Boolean);\nexport const g = a => a.reduce((b, c) => c, []);\n",
+      fixed: [
+        "export const f = a => [...Object.keys(a).map(String).slice(1)];\n",
+        "export const f = a => Object.keys(a).map(String).slice(1);\n",
+      ],
+    },
+    {
+      rule: "unicorn/prefer-negative-index",
+      kept: "export const f = a => a.slice(a.length - 5);\n",
+
+      dangerous: "export const f = a => a.slice(- 5);\n",
+    },
+    {
+      rule: "unicorn/explicit-length-check",
+      // The rule counts anything in `Boolean()` as a condition.
+      kept: "export const f = a => Boolean(a.length > 5);\n",
+
+      dangerous: "export const f = a => Boolean((a.length > 0) > 5);\n",
+      fixed: [
+        "export const f = a => [+Boolean(a.length), Boolean(a.length).toString()];\n",
+        "export const f = a => [+(a.length > 0), (a.length > 0).toString()];\n",
+      ],
+    },
+    {
+      rule: "unicorn/no-typeof-undefined",
+      kept: 'declare namespace Deno {\n  const version: string;\n}\nexport const isDeno = typeof Deno !== "undefined";\n',
+
+      dangerous: "declare namespace Deno {\n  const version: string;\n}\nexport const isDeno = Deno !== undefined;\n",
+      extension: "ts",
+    },
+    {
+      rule: "unicorn/prefer-classlist-toggle",
+      // The fix would drop the comment.
+      kept: 'export const f = (e, a) => {\n  if (a === 1) e.classList.add("a"); // one\n  else e.classList.remove("a");\n};\n',
+    },
+    {
+      rule: "unicorn/prefer-set-has",
+      // `sort` returns the array itself, which changes.
+      kept: "export function f(a) {\n  const b = a.sort();\n  a.push(1);\n  return x => b.includes(x);\n}\n",
+
+      dangerous: "export function f(a) {\n  const b = new Set(a.sort());\n  a.push(1);\n  return x => b.has(x);\n}\n",
+    },
   ];
 
   test.each(cases)("$rule", async ({ rule, kept, dangerous = kept, fixed, extension = "js" }) => {
@@ -2419,6 +2659,40 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     expect(filesWithReports(safe)).toEqual([keptName]);
     expect(all.texts).toEqual({ [keptName]: dangerous, ...after });
     expect(filesWithReports(all)).toEqual(dangerous === kept ? [keptName] : []);
+  });
+
+  test.each([
+    {
+      rule: "unicorn/throw-new-error",
+      before: "throw require('./e').MyError('x');\n",
+      after: "throw new (require('./e').MyError)('x');\n",
+    },
+    {
+      rule: "unicorn/explicit-length-check",
+      before: "export const f = (a, b) => b === !a.length;\n",
+      after: "export const f = (a, b) => b === (a.length === 0);\n",
+    },
+    {
+      rule: "unicorn/prefer-date-now",
+      before: "export const a = -new Date();\n",
+      after: "export const a = -Date.now();\n",
+    },
+    {
+      rule: "unicorn/prefer-string-replace-all",
+      before: 'export const f = s => s.replace(/\\ud83d/g, "b");\n',
+      after: 'export const f = s => s.replaceAll(/\\ud83d/g, "b");\n',
+    },
+  ])("$rule: $before", async ({ rule, before, after }) => {
+    const { texts } = await lint({ "a.js": before }, ["--fix", "--rule", `${rule}: warn`]);
+    expect(texts).toEqual({ "a.js": after });
+  });
+
+  // no-var's fix for `x` makes it a `let`, which one-var's fix would add `y` to.
+  test("one-var doesn't move a variable into a declaration that no-var changes", async () => {
+    const before =
+      "export function f(g) {\n  try {\n    var x = g();\n    var y = g(x);\n  } catch {\n    return y;\n  }\n  return y;\n}\n";
+    const { texts } = await lint({ "a.js": before }, ["--fix", "--rule", "one-var: warn", "--rule", "no-var: warn"]);
+    expect(texts).toEqual({ "a.js": before.replace("var x", "let x") });
   });
 
   describe("@typescript-eslint/prefer-function-type", () => {

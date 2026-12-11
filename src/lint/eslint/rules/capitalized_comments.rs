@@ -1,4 +1,5 @@
 use bun_core::strings;
+use bun_lint::fix::is_tool_comment;
 use bun_lint::prelude::*;
 use bun_lint::utils::string_utils::is_letter;
 use bun_lint::utils::{ast_utils, text};
@@ -190,8 +191,12 @@ impl CapitalizedComments {
             true => comment.comment_value_span().start + at as u32,
             false => comment.start() + 2 + at as u32,
         };
-        cx.report(comment, message)
-            .fix(|fixer| fixer.replace(Span::new(start, start + letter.len() as u32), expected()));
+        // `/* glsl */` before a template tells an editor which language that's in.
+        let is_before_template = || cx.file().tokens_after(comment).next().is_some_and(|it| it.text().starts_with(b"`"));
+        cx.report(comment, message).fix_where_safe(
+            || !is_tool_comment(&comment) && !is_before_template(),
+            |fixer| fixer.replace(Span::new(start, start + letter.len() as u32), expected()),
+        );
     }
 }
 

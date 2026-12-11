@@ -1,3 +1,4 @@
+use crate::unicorn::is_number_value;
 use bun_lint_oxlint::ast_util::{as_member_expression, get_inner_expression, static_property_name};
 use bun_lint_oxlint::same_expression::is_same_expression;
 use bun_lint::prelude::*;
@@ -94,7 +95,17 @@ fn check<'a>(_: &PreferNegativeIndex, e: Expr<'a>, cx: &mut Cx<'a, PreferNegativ
     if member_exprs.is_empty() {
         return;
     }
-    cx.report(e, PREFER_NEGATIVE_INDEX).fix(|fixer| {
+    // `is_same_node` also matches `a[0]` with `b[0]`.
+    let is_same_object = |length: &Expr<'a>| {
+        length.object().is_some_and(|it| is_same_expression(get_inner_expression(identifier_expr), get_inner_expression(it)))
+    };
+    // For an array that's shorter than `n`, `a.length - n` is another index than `-n`, unless `n` is 1.
+    let is_minus_one = |length: &Expr<'a>| {
+        matches!(length.parent(), Node::Expr(it) if it.parent().as_expr().is_none_or(|it| it.tag() != ExprTag::Binary)
+            && matches!(it.kind(), ExprKind::Binary { right, .. } if is_number_value(right, 1.0)))
+    };
+    let is_safe = || member_exprs.iter().all(|it| is_same_object(it) && is_minus_one(it));
+    cx.report(e, PREFER_NEGATIVE_INDEX).fix_where_safe(is_safe, |fixer| {
         // Including the space after it.
         let with_trailing_space = |span: Span| match fixer.file().text().get(span.end as usize) {
             Some(b' ') => Span::new(span.start, span.end + 1),

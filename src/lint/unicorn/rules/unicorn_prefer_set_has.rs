@@ -2,6 +2,7 @@ use bun_lint_oxlint::ast_util::{get_inner_expression, get_member_expr, static_pr
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
+use bun_lint::utils::visible::is_visibly_array;
 use rustc_hash::FxHashSet;
 
 /// Prefer `Set#has()` over `Array#includes()` when checking for existence or non-existence.
@@ -73,6 +74,22 @@ fn is_kind_of_array_expr(e: Expr) -> bool {
             }
         },
         _ => false,
+    }
+}
+
+/// False if it can be a string, isn't new, or has another length than the arguments: `a.slice(1)`, `a.sort()`,
+/// `new Array(5)`.
+fn is_new_array(init: Expr) -> bool {
+    let Some(call) = init.as_new().or_else(|| init.as_call()) else {
+        return true;
+    };
+    match get_member_expr(call.callee()).and_then(|it| Some((it.object()?, static_property_name(it)?))) {
+        Some((object, name)) => match name.bytes() {
+            b"concat" | b"slice" => is_visibly_array(object),
+            b"copyWithin" | b"fill" | b"reverse" | b"sort" => false,
+            _ => true,
+        },
+        None => call.args().len() != 1,
     }
 }
 
@@ -151,7 +168,7 @@ fn check<'a>(_: &PreferSetHas, declarator: VarDecl<'a>, cx: &mut Cx<'a, PreferSe
     if cx.state.exported_bindings.get_or_insert_with(|| exported_bindings(file)).contains(&name) {
         return;
     }
-    cx.report(declarator, PREFER_SET_HAS).fix(|fixer| {
+    cx.report(declarator, PREFER_SET_HAS).fix_where_safe(|| declarator.ty().is_none() && is_new_array(init), |fixer| {
         let span = init.span();
         let last = Span::new(span.end.saturating_sub(1), span.end);
         let mut fixes = match init.kind() {

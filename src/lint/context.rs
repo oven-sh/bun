@@ -56,6 +56,8 @@ pub struct Details {
     pub(crate) claim: Option<Claim>,
     /// [`Report::listened_on`]
     pub listened_on: Option<Span>,
+    /// [`Report::fix_depends_on`]
+    pub fix_depends_on: Option<Span>,
     /// The label at the reported position.
     pub first_label: Cow<'static, str>,
     /// The other labeled spans, each with its text.
@@ -679,6 +681,14 @@ impl<'a> Report<'a> {
             let fix = fix(Fixer::new(self.file));
             let fix = self.merged(fix);
             self.set_fix(fix);
+        }
+        self
+    }
+
+    /// The fix is only correct if no other rule's fix changes the code at `at` in the same pass.
+    pub fn fix_depends_on(mut self, at: impl Spanned) -> Self {
+        if let Some(details) = self.details() {
+            details.fix_depends_on = Some(at.span());
         }
         self
     }

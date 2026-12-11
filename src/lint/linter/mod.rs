@@ -1263,6 +1263,7 @@ fn to_message(
                 help: it.help,
                 note: it.note,
                 typescript_code: 0,
+                fix_depends_on: it.fix_depends_on,
             })
         }),
         constant_help: diagnostic.constant_help,

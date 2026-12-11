@@ -135,8 +135,9 @@ impl Rule for NoUselessIteratorToArray {
                 let report = cx.report(property, ITERABLE_ACCEPTING).data("description", description);
                 if is_safe { report.fix(fix) } else { report.suggest(REMOVE_TO_ARRAY, fix) }
             }
-            Problem::ForOf => cx.report(property, FOR_OF).fix(fix),
-            Problem::YieldStar => cx.report(property, YIELD_STAR).fix(fix),
+            // The loop's body, or the generator's caller, can change what it iterates over.
+            Problem::ForOf => cx.report(property, FOR_OF).fix_dangerously(fix),
+            Problem::YieldStar => cx.report(property, YIELD_STAR).fix_dangerously(fix),
             Problem::Spread => cx.report(property, SPREAD).fix(fix),
             Problem::IteratorMethod(method) => {
                 cx.report(property, ITERATOR_METHOD).data("method", method).suggest(REMOVE_TO_ARRAY, fix)

@@ -7,6 +7,7 @@ use crate::unicorn::TYPED_ARRAYS;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::visible::is_visibly_array;
 use bun_lint::types::IdSet;
 use smallvec::{SmallVec, smallvec};
 
@@ -127,8 +128,9 @@ fn check_useless_spread_in_list<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUseles
         _ => "Pass arguments directly instead of spreading an array.",
     };
     let report = cx.report(spread.dots(), USELESS_SPREAD).data("noun", noun).help(help);
+    let is_mixed = cx.state.contains(list);
     match (argument.kind(), list.kind()) {
-        (ExprKind::Object(inner), ExprKind::Object(outer)) => report.fix(|fixer| {
+        (ExprKind::Object(inner), ExprKind::Object(outer)) => report.fix_where_safe(|| has_only_values(inner), |fixer| {
             let mut properties: SmallVec<[Prop; 8]> = SmallVec::new();
             for property in outer {
                 match property.value() == Some(argument) {
@@ -143,10 +145,10 @@ fn check_useless_spread_in_list<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUseles
             keeping_comments(fixer, fixer.replace(list, codegen.code))
         }),
         (ExprKind::Array(_), ExprKind::Array(outer)) if outer.len() == 1 => {
-            report.fix(|fixer| keeping_comments(fixer, fixer.replace(list, argument.text())))
+            report.fix_where_safe(|| !has_holes(argument), |fixer| keeping_comments(fixer, fixer.replace(list, argument.text())))
         }
-        (ExprKind::Array(_), ExprKind::Array(outer)) => report.fix(|fixer| {
-            if cx.state.contains(list) {
+        (ExprKind::Array(_), ExprKind::Array(outer)) => report.fix_where_safe(|| is_mixed || !outer.iter().filter_map(Expr::operand).any(has_holes), |fixer| {
+            if is_mixed {
                 return None;
             }
             let Some(elements) = elements_of_spread_arrays(outer) else {
@@ -169,7 +171,7 @@ fn check_useless_spread_in_list<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUseles
             codegen.code.push(b']');
             keeping_comments(fixer, fixer.replace(list, codegen.code))
         }),
-        (ExprKind::Array(elements), _) => report.fix(|fixer| {
+        (ExprKind::Array(elements), _) => report.fix_where_safe(|| !has_holes(argument) && !leaves_lone_comma(spread), |fixer| {
             let (file, brackets) = (fixer.file(), argument.span());
             // A hole's position is its comma.
             let elements = elements.first().zip(elements.last()).map(|(first, last)| {
@@ -187,6 +189,28 @@ fn check_useless_spread_in_list<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUseles
         }),
         _ => report,
     };
+}
+
+/// `...` copies a getter's value, and doesn't copy what `__proto__: a` sets.
+fn has_only_values<'a>(properties: List<'a, Prop<'a>>) -> bool {
+    !properties.iter().any(|it| {
+        matches!(it.kind(), PropKind::Getter | PropKind::Setter)
+            || it.kind() == PropKind::Init && it.key().is_some_and(|key| !key.is_computed() && key.is("__proto__"))
+    })
+}
+
+/// `[a, , b]`. `...` turns each hole into `undefined`.
+fn has_holes(array: Expr) -> bool {
+    array.as_array().is_some_and(|it| it.iter().any(Expr::is_missing))
+}
+
+/// True if `spread` is `...[]` with a comma next to it.
+fn leaves_lone_comma(spread: Spread) -> bool {
+    let arguments = spread.list.as_call().or_else(|| spread.list.as_new()).map_or(0, |it| it.args().len());
+    let text = spread.list.file().text();
+    let next = skip_trivia(text, spread.span().end);
+    spread.argument.as_array().is_some_and(|it| it.is_empty())
+        && (arguments > 1 || text.get(next as usize) != Some(&b')'))
 }
 
 /// The arrays' elements, if every element of `list` is `...[..]`.
@@ -299,13 +323,62 @@ fn check_useless_clone<'a>(spread: Spread<'a>, is_array: bool, cx: &Cx<'a, NoUse
             "{name} returns a new {noun}. Spreading it into an {noun} expression to create a new {noun} is redundant."
         )
     };
-    cx.report(spread.dots(), USELESS_SPREAD).data("noun", noun).help_with(help).fix(|fixer| {
+    cx.report(spread.dots(), USELESS_SPREAD).data("noun", noun).help_with(help).fix_where_safe(|| is_certainly_new(target), |fixer| {
         // `[...new Array(1)]` has no holes.
         let has_holes = matches!(target.kind(), ExprKind::New(new)
             if new.args().len() == 1 && get_inner_expression(new.callee()).is_ident("Array"));
         let suffix: &[u8] = if has_holes { b".fill()" } else { b"" };
         keeping_comments(fixer, fixer.replace(spread.list, [spread.argument_text(), suffix].concat()))
     });
+}
+
+/// False if `target`'s value might not be a new plain array or object.
+fn is_certainly_new(target: Expr) -> bool {
+    let mut pending: SmallVec<[Expr; 4]> = smallvec![target];
+    while let Some(e) = pending.pop() {
+        let is_new = match get_inner_expression(e).kind() {
+            ExprKind::Await(value) | ExprKind::Binary { op: BinOp::Comma, right: value, .. } => {
+                pending.push(value);
+                true
+            }
+            ExprKind::Cond { yes, no, .. } => {
+                pending.extend([yes, no]);
+                true
+            }
+            ExprKind::New(new) => new.args().is_empty() || !get_inner_expression(new.callee()).is_ident("Object"),
+            ExprKind::Call(call) => {
+                let object = get_member_expr(call.callee()).and_then(Expr::object).map(get_inner_expression);
+                let is_promise = object.is_some_and(|it| it.is_ident("Promise"));
+                let is_from_entries = || is_method_call(call, Some(&["Object"]), Some(&["fromEntries"]), None, None);
+                is_promise || is_from_entries() || is_array(get_inner_expression(e))
+            }
+            _ => true,
+        };
+        if !is_new {
+            return false;
+        }
+    }
+    true
+}
+
+/// True if `e` is certainly an array. A string also has `concat` and `slice`, and an iterator and a typed array have `map`.
+fn is_array(e: Expr) -> bool {
+    let mut at = e;
+    loop {
+        let Some(call) = get_inner_expression(at).as_call() else {
+            return is_visibly_array(at);
+        };
+        let member = get_member_expr(call.callee());
+        let Some((object, name)) = member.and_then(|it| it.object().zip(static_property_name(it))) else {
+            return is_visibly_array(at);
+        };
+        match name.bytes() {
+            b"flat" | b"splice" | b"split" | b"toSpliced" => return true,
+            b"keys" | b"values" | b"entries" => return get_inner_expression(object).is_ident("Object"),
+            b"concat" | b"filter" | b"flatMap" | b"map" | b"slice" | b"toReversed" | b"toSorted" | b"with" => at = object,
+            _ => return is_visibly_array(at),
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

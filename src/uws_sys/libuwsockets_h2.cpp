@@ -45,13 +45,6 @@ void uws_h2_app_on_schedule_drain(uws_h2_app_t* app, void (*cb)(void*, void*)) {
 bool uws_h2_app_drain(uws_h2_app_t* app) { return ((H2App*)app)->drain(); }
 void uws_h2_app_clear_routes(uws_h2_app_t* app) { ((H2App*)app)->clearRoutes(); }
 
-void uws_h2_req_for_each_header(uws_h3_req_t* req, void (*handler)(const char*, size_t, const char*, size_t, void*), void* user_data)
-{
-    ((Http2Request*)req)->forEachHeader([&](std::string_view name, std::string_view value) {
-        handler(name.data(), name.size(), value.data(), value.size(), user_data);
-    });
-}
-
 /* ───── response ───── */
 
 int uws_h2_res_state(uws_h2_res_t* res) { return ((Http2Response*)res)->getHttpResponseData()->state; }

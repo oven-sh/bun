@@ -4,8 +4,6 @@
 use core::sync::atomic::Ordering;
 
 use bun_http::Headers;
-use bun_http::headers::{EntryList, api};
-use bun_http_types::ETag::HeaderEntryColumns as _;
 use bun_jsc::{FetchHeaders, HTTPHeaderName, JSGlobalObject, JsError, JsResult};
 
 use crate::generated_bindgen::headers_jsc::{H2LiveCounts, H3LiveCounts};
@@ -38,58 +36,24 @@ pub fn try_from_fetch_headers(
     fetch_headers: Option<&FetchHeaders>,
     body_content_type: Option<&[u8]>,
 ) -> Option<Headers> {
-    let (fetch_header_count, buf_len_before_content_type) =
-        fetch_headers.map_or(Some((0, 0)), FetchHeaders::count)?;
-    let (mut header_count, mut buf_len) = (fetch_header_count, buf_len_before_content_type);
-    let mut headers = Headers {
-        entries: EntryList::default(),
-        buf: Vec::new(),
-    };
-    let needs_content_type = 'brk: {
-        if let Some(body_ct) = body_content_type {
-            let has_ct_header =
-                fetch_headers.is_some_and(|h| h.fast_has_(HTTPHeaderName::ContentType as u8));
-            if !has_ct_header {
-                let ct_len = u32::try_from(b"Content-Type".len() + body_ct.len()).ok()?;
-                header_count = header_count.checked_add(1)?;
-                buf_len = buf_len.checked_add(ct_len)?;
-                break 'brk true;
-            }
-        }
-        false
-    };
-    headers.buf.reserve_exact(buf_len as usize);
-    // SAFETY: capacity reserved above; bytes are fully initialized by copyTo / the copy below.
-    unsafe { headers.buf.set_len(buf_len as usize) };
-    // Zeroed, so that a slot which `copy_to` does not write is an empty slice.
-    bun_core::handle_oom(headers.entries.reset_to_zeroed(header_count as usize));
-    let entries = headers.entries.split_mut();
-    if let Some(h) = fetch_headers {
-        h.copy_to(
-            &mut entries.name[..fetch_header_count as usize],
-            &mut entries.value[..fetch_header_count as usize],
-            &mut headers.buf[..buf_len_before_content_type as usize],
-        );
+    let content_type = body_content_type
+        .filter(|_| !fetch_headers.is_some_and(|it| it.fast_has(HTTPHeaderName::ContentType)));
+    let (mut count, mut length) = fetch_headers.map_or((0, 0), FetchHeaders::count);
+    if let Some(content_type) = content_type {
+        count += 1;
+        length += b"Content-Type".len() + content_type.len();
     }
-
+    u32::try_from(length).ok()?;
+    let mut headers = Headers::default();
+    headers.buf.reserve_exact(length);
+    bun_core::handle_oom(headers.entries.ensure_total_capacity(count));
+    if let Some(fetch_headers) = fetch_headers {
+        fetch_headers.append_to(&mut headers);
+    }
     // TODO: maybe we should send Content-Type header first instead of last?
-    if needs_content_type {
-        let body_ct = body_content_type.unwrap();
-        let ct = b"Content-Type";
-        headers.buf[buf_len_before_content_type as usize..][..ct.len()].copy_from_slice(ct);
-        entries.name[fetch_header_count as usize] = api::StringPointer {
-            offset: buf_len_before_content_type,
-            length: u32::try_from(ct.len()).unwrap(),
-        };
-
-        headers.buf[buf_len_before_content_type as usize + ct.len()..][..body_ct.len()]
-            .copy_from_slice(body_ct);
-        entries.value[fetch_header_count as usize] = api::StringPointer {
-            offset: buf_len_before_content_type + u32::try_from(ct.len()).unwrap(),
-            length: u32::try_from(body_ct.len()).unwrap(),
-        };
+    if let Some(content_type) = content_type {
+        headers.append(b"Content-Type", content_type);
     }
-
     Some(headers)
 }
 

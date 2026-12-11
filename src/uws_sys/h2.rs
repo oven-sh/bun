@@ -17,26 +17,6 @@ use bun_http_types::Method::Method;
 
 pub use crate::h3::Request;
 
-/// Names are in lower case, and `:authority` comes as `host`.
-pub fn for_each_header<F: FnMut(&[u8], &[u8])>(request: &Request, mut handler: F) {
-    extern "C" fn cb<F: FnMut(&[u8], &[u8])>(
-        name: *const u8,
-        name_len: usize,
-        value: *const u8,
-        value_len: usize,
-        handler: *mut c_void,
-    ) {
-        // SAFETY: `handler` is the `F` below, and both slices last as long as the request.
-        unsafe {
-            (*handler.cast::<F>())(
-                thunk::c_slice(name, name_len),
-                thunk::c_slice(value, value_len),
-            );
-        }
-    }
-    c::uws_h2_req_for_each_header(request, cb::<F>, (&raw mut handler).cast());
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // Response
 // ──────────────────────────────────────────────────────────────────────────
@@ -288,11 +268,6 @@ mod c {
             pattern: &UsIoVec<'_>,
             handler: extern "C" fn(&Response, &Request, *mut c_void),
             user_data: *mut c_void,
-        );
-        pub(super) safe fn uws_h2_req_for_each_header(
-            req: &Request,
-            cb: unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut c_void),
-            ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_state(res: &Response) -> State;
         pub(super) safe fn uws_h2_res_end(res: &Response, data: &UsIoVec, close: bool);

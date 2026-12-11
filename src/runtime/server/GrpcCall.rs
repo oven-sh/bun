@@ -12,7 +12,7 @@ use bun_http_jsc::headers_jsc::try_from_fetch_headers;
 use bun_http_types::ETag::Header;
 use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::{
-    ArrayBuffer, ContextId, FetchHeaders, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef, JsResult,
+    ArrayBuffer, ContextId, GlobalRef, JSUint8Array, JSValue, JsCell, JsRef, JsResult, webcore,
 };
 use bun_ptr::RefPtr;
 use bun_removable_features::removable_definition;
@@ -176,16 +176,18 @@ impl GrpcCall {
         );
         append(request.header(b"host").unwrap_or_default());
         let (mut encoding, mut timeout) = (Encoding::Identity, Ok(None));
-        h2::for_each_header(request, |name, value| match name {
-            b"host" => {}
-            b"grpc-encoding" => encoding = Encoding::from(value),
-            b"grpc-timeout" => timeout = parse_timeout(value).map(Some),
-            _ if is_field_of_one_message(name) => {}
-            _ => {
-                append(name);
-                append(value);
+        for (name, value) in request.fields() {
+            match name {
+                b"host" => {}
+                b"grpc-encoding" => encoding = Encoding::from(value),
+                b"grpc-timeout" => timeout = parse_timeout(value).map(Some),
+                _ if is_field_of_one_message(name) => {}
+                _ => {
+                    append(name);
+                    append(value);
+                }
             }
-        });
+        }
         let timeout = match timeout {
             Ok(timeout) => timeout,
             Err(Failure { code, message }) => {
@@ -763,10 +765,11 @@ fn write_status(response: &h2::Response, write: WriteField, code: u8, message: &
 
 /// False if there was nothing to write.
 fn write_metadata(metadata: Option<JSValue>, response: &h2::Response, write: WriteField) -> bool {
-    let Some(metadata) = metadata.as_ref().and_then(FetchHeaders::cast) else {
+    let metadata = metadata.as_ref();
+    let Some(metadata) = metadata.and_then(JSValue::as_class_ref::<webcore::Headers>) else {
         return false;
     };
-    let Some(fields) = try_from_fetch_headers(Some(&metadata), None) else {
+    let Some(fields) = try_from_fetch_headers(Some(metadata.list()), None) else {
         AnyResponse::H2(response).force_close();
         return false;
     };

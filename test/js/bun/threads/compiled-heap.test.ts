@@ -57,6 +57,10 @@ describe.concurrent("out of memory", () => {
     expect(await inSmallCage("all fill the cage")).toEqual(printing(...Array(4).fill("RangeError"), links));
   });
 
+  test("a loop that cannot collect where it allocates gets the room back after an error", async () => {
+    expect(await inSmallCage("fills in a row")).toEqual(printing(...Array(4).fill("RangeError")));
+  });
+
   test("the garbage of a blocked thread is room for the others", async () => {
     expect(await inSmallCage("garbage of a blocked thread")).toEqual(printing(links, links, links));
   });

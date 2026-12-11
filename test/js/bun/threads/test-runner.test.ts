@@ -50,6 +50,33 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect(distinct(() => { try { require("./throws.cjs"); } catch (error) { return error; } })).toBe(4);
       });`,
   },
+  "a file that a test has rewritten loads modules that are not compiled": {
+    "name.txt": "rewritten.cjs",
+    "rewritten.cjs": `exports.types = "first";`,
+    "one.test.js": `
+      import { expect, test } from "bun:test";
+      import fs from "node:fs";
+      const text = "exports.types = [typeof process.stdout.cork, typeof require('net').Server].join();";
+      test("rewritten", async () => {
+        const path = require.resolve("./rewritten.cjs");
+        expect(require("./rewritten.cjs").types).toBe(new Thread(() => "first").join());
+        await fs.promises.writeFile(fs.readFileSync("name.txt", "utf8"), text);
+        delete require.cache[path];
+        expect(require("./rewritten.cjs").types).toBe("function,function");
+      });`,
+  },
+  "the form in which a mocked module imports a data file is not the one that import() gets": {
+    "data.txt": "the text",
+    "mocked.mjs": `import path from "./data.txt" with { type: "file" }; export let value = path.length;`,
+    "root.mjs": `import { value } from "./mocked.mjs"; export const seen = value;`,
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      test("form", async () => {
+        mock.module("./mocked.mjs", () => ({ value: 0 }));
+        expect((await import("./root.mjs")).seen).toBe(new Thread(() => 0).join());
+        expect((await import("./data.txt", { with: { type: "text" } })).default).toBe("the text");
+      });`,
+  },
   "a function that was assigned to Date.now makes way for the fake clock": {
     "one.test.js": `
       import { expect, jest, test } from "bun:test";

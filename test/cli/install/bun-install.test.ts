@@ -8168,19 +8168,37 @@ describe.concurrent("bun-install", () => {
           },
         }),
       );
+      const refs = "https://bitbucket.org/kaizenmedia/private-install-test.git/info/refs?service=git-upload-pack";
+      const overHttps: string[] = [];
+      await using proxy = await urlTarballProxy(ctx, overHttps, {
+        [refs]: new Response(null, { status: 401, headers: { "www-authenticate": 'Basic realm="bitbucket.org"' } }),
+      });
+      const overSsh = join(ctx.package_dir, "ssh.log");
       const { stdout, stderr, exited } = spawn({
         cmd: [bunExe(), "install"],
         cwd: ctx.package_dir,
         stdout: "pipe",
         stdin: "ignore",
         stderr: "pipe",
-        env: { ...env, "GIT_ASKPASS": "echo", "GIT_CONFIG_NOSYSTEM": "1" },
+        env: {
+          ...proxy.env,
+          GIT_ASKPASS: "echo",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_SSL_NO_VERIFY: "1",
+          GIT_SSH_VARIANT: "ssh",
+          GIT_SSH_COMMAND: `refuse() { echo "$@" >> '${overSsh}'; return 255; }; refuse`,
+        },
       });
       const err = await stderr.text();
       expect(err.split(/\r?\n/)).toContain('error: "git clone" for "private-install" failed');
       const out = await stdout.text();
       expect(out).toEqual(expect.stringContaining("bun install v1."));
       expect(await exited).toBe(1);
+      // Without credentials, then with those of GIT_ASKPASS.
+      expect(overHttps).toEqual([refs, refs]);
+      expect(await file(overSsh).text()).toEndWith(
+        " git@bitbucket.org git-upload-pack '/kaizenmedia/private-install-test.git'\n",
+      );
       expect(urls.sort()).toBeEmpty();
       expect(ctx.requested).toBe(0);
       try {

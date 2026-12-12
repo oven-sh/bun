@@ -1712,7 +1712,7 @@ enum Query {
     /// `TypeSystemPropertyNameResolvedTypeArguments`
     TypeArguments(TypeId),
     /// `TypeSystemPropertyNameAliasTarget`, around the types that `getTargetOfAliasDeclaration` requests.
-    /// The link step finds a cycle that consists only of aliases (`AliasSymbolLinks::is_circular`).
+    /// The link step finds a cycle that consists only of aliases (`AliasSymbolLinks::circularity`).
     AliasTarget(Sym),
     /// `TypeSystemPropertyNameWriteType` of the accessors whose setter has the annotation at the
     /// node.

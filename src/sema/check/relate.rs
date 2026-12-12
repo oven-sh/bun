@@ -2268,7 +2268,7 @@ impl<'p, 's> Checker<'p, 's> {
         let template = self.instantiate(template, with_key);
         // Unless it declares `?` itself, the optionality comes from its modifiers type, with or
         // without `-?`.
-        let optional = mapped.optional == MappedModifier::Add || {
+        let optional = mapped.optional() == MappedModifier::Add || {
             let modifiers = self.mapped_modifiers_type(object);
             modifiers.is_some_and(|m| self.combined_mapped_optionality(m) > 0)
         };
@@ -2737,7 +2737,7 @@ impl<'p, 's> Checker<'p, 's> {
             return TypeId::ERROR;
         }
         let declared = self.type_from_node(file, mapped.ty);
-        let declared = if mapped.optional == MappedModifier::Add {
+        let declared = if mapped.optional() == MappedModifier::Add {
             self.optional_property(declared)
         } else {
             declared
@@ -2822,7 +2822,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     pub(super) fn mapped_optional_modifier(&self, t: TypeId) -> MappedModifier {
         match self.mapped_origin(t) {
-            Some((file, node, _)) => self.mapped_decl(file, node).optional,
+            Some((file, node, _)) => self.mapped_decl(file, node).optional(),
             None => MappedModifier::None,
         }
     }
@@ -2947,7 +2947,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         let mapped = self.mapped_decl(file, node);
-        mapped.optional != MappedModifier::Remove
+        mapped.optional() != MappedModifier::Remove
             && mapped.name_ty.is_none()
             && !self.is_generic_mapped_type(obj)
             && self.is_generic_index_type(index)
@@ -7874,7 +7874,10 @@ impl<'p, 's> Checker<'p, 's> {
             Relation::Identity => {
                 let modifiers = |c: &Self, t: TypeId| {
                     c.mapped_origin(t).map(|(f, n, _)| {
-                        (c.mapped_decl(f, n).optional, c.mapped_decl(f, n).readonly)
+                        (
+                            c.mapped_decl(f, n).optional(),
+                            c.mapped_decl(f, n).readonly(),
+                        )
                     })
                 };
                 modifiers(self, source) == modifiers(self, target)

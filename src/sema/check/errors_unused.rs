@@ -1939,7 +1939,7 @@ impl Checker<'_, '_> {
             let checks_locals = match scope.kind {
                 // `checkSourceFile`: `IsExternalOrCommonJSModule`
                 ScopeKind::File => {
-                    hir.has_module_syntax && !hir.is_script_for_project
+                    hir.has_module_syntax && hir.script_for_project.is_none()
                         || bound.commonjs_indicator.is_some()
                 }
                 // `checkModuleDeclaration`: `!IsGlobalScopeAugmentation(node)`

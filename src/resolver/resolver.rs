@@ -2263,11 +2263,7 @@ impl<'a> Resolver<'a> {
                             .is_success()
                         {
                             let mut flags = ResultFlags::default();
-                            flags.set_external_kind(if match_result.is_external {
-                                ExternalKind::ExternalRewritePath
-                            } else {
-                                ExternalKind::NotExternal
-                            });
+                            flags.set_external_kind(match_result.external_kind);
                             return ResultUnion::Success(Result {
                                 path_pair: match_result.path_pair,
                                 dirname_fd: match_result.dirname_fd,
@@ -2454,11 +2450,7 @@ impl<'a> Resolver<'a> {
                 result.module_type = res.module_type;
                 // Potentially rewrite the import path if it's external that
                 // was remapped to a different path
-                result.flags.set_external_kind(if res.is_external {
-                    ExternalKind::ExternalRewritePath
-                } else {
-                    ExternalKind::NotExternal
-                });
+                result.flags.set_external_kind(res.external_kind);
 
                 if result.path_pair.primary.is_disabled && result.path_pair.secondary.is_none() {
                     return ResultUnion::Success(result);
@@ -2504,11 +2496,7 @@ impl<'a> Resolver<'a> {
 
                                     // Potentially rewrite the import path if it's external that
                                     // was remapped to a different path
-                                    result.flags.set_external_kind(if remapped.is_external {
-                                        ExternalKind::ExternalRewritePath
-                                    } else {
-                                        ExternalKind::NotExternal
-                                    });
+                                    result.flags.set_external_kind(remapped.external_kind);
 
                                     result.flags.set_is_from_node_modules(
                                         result.flags.is_from_node_modules()
@@ -4841,7 +4829,7 @@ impl<'a> Resolver<'a> {
                             primary: Fs::Path::init(alias.path.as_bytes()),
                             secondary: None,
                         },
-                        is_external: true,
+                        external_kind: ExternalKind::ExternalRewritePath,
                         ..Default::default()
                     };
                     return MatchStatus::Success;

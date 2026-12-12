@@ -491,7 +491,7 @@ fn imported_require_is_found_by_its_names() {
         specifier: Atom(specifier),
         export: Atom(export),
         path: Atom(path),
-        is_made: true,
+        origin: RequireOrigin::Made,
         other_values: OtherValues::None,
     };
     let mut imported: Vec<ImportedRequire> =

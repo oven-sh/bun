@@ -1,7 +1,6 @@
 use core::ffi::c_ulong;
 
 use crate::Error;
-use crate::test_runner::bun_test::Flavor;
 use bun_collections::{StringArrayHashMap, StringHashMap};
 use bun_core::output as bun_output;
 use bun_core::printer as js_printer;
@@ -11,7 +10,7 @@ use bun_lint::utils::text::natural_compare;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys::{self};
 
-use super::bun_test::{BunTest, EntryId, ScopeId, TestScheduleEntry};
+use super::bun_test::{BunTest, EntryId, Flavor, ScopeId, TestScheduleEntry};
 use super::diff_format::DiffFormatter;
 use super::execution::Result as TestResult;
 use super::expect::Expect;

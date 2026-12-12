@@ -355,7 +355,11 @@ fn only_inferred_file_answers_types_from_code() {
     let host = host_of(&[("/p/a.js", "import \"./b.js\""), ("/p/b.js", "")]);
     with_context(&host, |context| {
         let mut code = load(context, "/p/a.js").code;
-        let names = [(context.atoms.intern(b"./b.js"), ResolutionMode::None, true)];
+        let names = [(
+            context.atoms.intern(b"./b.js"),
+            ResolutionMode::None,
+            NameUse::Import,
+        )];
         for role in [FileRole::Checked, FileRole::TypesOnly] {
             assert!(!code.answer_types_from_code(role, &names), "{role:?}");
             assert!(code.types_answers.is_empty(), "{role:?}");
@@ -379,10 +383,10 @@ fn inferred_file_answers_each_name_and_mode_once() {
             context.atoms.intern(b"./missing"),
         );
         let names = [
-            (x, ResolutionMode::Import, true),
-            (missing, ResolutionMode::Import, true),
-            (x, ResolutionMode::Require, true),
-            (x, ResolutionMode::Import, false),
+            (x, ResolutionMode::Import, NameUse::Import),
+            (missing, ResolutionMode::Import, NameUse::Import),
+            (x, ResolutionMode::Require, NameUse::Import),
+            (x, ResolutionMode::Import, NameUse::Augmentation),
         ];
         assert!(code.answer_types_from_code(FileRole::Inferred, &names));
         let expected = [

@@ -2362,7 +2362,7 @@ impl<'p, 's> Checker<'p, 's> {
             None => {
                 if e.is_some_and(|e| self.is_assignment_target(access_node.0, e))
                     && let Some((mapped_file, node, _)) = self.mapped_origin(obj)
-                    && self.mapped_decl(mapped_file, node).readonly == MappedModifier::Add
+                    && self.mapped_decl(mapped_file, node).readonly() == MappedModifier::Add
                 {
                     self.error_at(access_node, 2542, &[Arg::Type(obj)]);
                 }

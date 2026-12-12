@@ -56,8 +56,12 @@ struct OutdatedPackage {
     latest_is_newer: bool,
     /// Both the default scope and the scope of `name` are the npm registry, so the name links to npmjs.org.
     uses_default_registry: bool,
-    is_catalog: bool,
-    catalog_name: Option<Box<[u8]>>,
+    catalog: Option<Catalog>,
+}
+
+enum Catalog {
+    Default,
+    Named(Box<[u8]>),
 }
 
 impl OutdatedPackage {
@@ -103,10 +107,17 @@ impl OutdatedPackage {
         }
     }
 
+    fn catalog_name(&self) -> Option<&[u8]> {
+        match &self.catalog {
+            Some(Catalog::Named(name)) => Some(name),
+            Some(Catalog::Default) | None => None,
+        }
+    }
+
     /// `name` or `name:catalog`.
     fn catalog_key(&self) -> Vec<u8> {
-        match &self.catalog_name {
-            Some(catalog_name) => [&self.name[..], b":", &catalog_name[..]].concat(),
+        match self.catalog_name() {
+            Some(catalog_name) => [&self.name[..], b":", catalog_name].concat(),
             None => self.name.to_vec(),
         }
     }
@@ -487,7 +498,7 @@ impl UpdateInteractiveCommand {
                 ));
             }
 
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_updates.put_assume_capacity(
                     &pkg.catalog_key(),
                     (Box::from(target_version), pkg.target_in_range()),
@@ -554,7 +565,7 @@ impl UpdateInteractiveCommand {
         let mut result: Vec<OutdatedPackage> = Vec::new();
 
         for pkg in packages {
-            if pkg.is_catalog {
+            if pkg.catalog.is_some() {
                 catalog_map
                     .get_or_put(&pkg.catalog_key())?
                     .value_ptr
@@ -571,7 +582,7 @@ impl UpdateInteractiveCommand {
             };
 
             let mut workspace_names: Vec<u8> = b"catalog".to_vec();
-            if let Some(catalog_name) = &first.catalog_name {
+            if let Some(catalog_name) = first.catalog_name() {
                 workspace_names.push(b':');
                 workspace_names.extend_from_slice(catalog_name);
             }
@@ -681,8 +692,10 @@ impl UpdateInteractiveCommand {
                 workspace_name: Box::from(workspace_name),
                 behavior: dep.behavior,
                 uses_default_registry,
-                is_catalog: catalog.is_some(),
-                catalog_name: catalog.filter(|name| !name.is_empty()).map(Box::from),
+                catalog: catalog.map(|name| match name {
+                    [] => Catalog::Default,
+                    name => Catalog::Named(Box::from(name)),
+                }),
                 use_latest: update_to_latest, // default to --latest flag value
                 latest_is_newer: latest.is_newer_than(manifest, current_ver, string_buf),
             });
@@ -696,8 +709,8 @@ impl UpdateInteractiveCommand {
                 .then_with(|| strings::order(&a.name, &b.name))
                 .then_with(|| {
                     strings::order(
-                        a.catalog_name.as_deref().unwrap_or(b""),
-                        b.catalog_name.as_deref().unwrap_or(b""),
+                        a.catalog_name().unwrap_or(b""),
+                        b.catalog_name().unwrap_or(b""),
                     )
                 })
         });

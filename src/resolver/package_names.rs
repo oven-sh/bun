@@ -9,8 +9,8 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, compare_source_paths,
-    public_path_from_root,
+    AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
+    compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -479,7 +479,7 @@ impl Resolver<'_> {
             .map(|it| &it.source_path[..without_extension(it.source_path)])
             .collect();
         stems_of_entry_points.shared_sort_by(|a, b| compare_source_paths(a, b));
-        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, bool)> = Vec::new();
+        let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, PathKind)> = Vec::new();
         for file in files {
             let (Some(source_path), Some(public_path)) =
                 (parent(file.source_path), parent(file.public_path))
@@ -498,9 +498,10 @@ impl Resolver<'_> {
                     source_path,
                     public_path,
                 };
-                asked.push((above, last_component(folder.source_path).to_vec(), true));
+                let name = last_component(folder.source_path).to_vec();
+                asked.push((above, name, PathKind::Folder));
             }
-            asked.extend(names.into_iter().map(|name| (folder, name, false)));
+            asked.extend(names.into_iter().map(|name| (folder, name, PathKind::File)));
         }
         asked.shared_sort();
         asked.dedup();
@@ -516,11 +517,11 @@ impl Resolver<'_> {
                 .is_ok()
         };
         let mut listed: (&[u8], Vec<Vec<u8>>) = (b"", Vec::new());
-        for (folder, name, is_folder) in &asked {
+        for (folder, name, kind) in &asked {
             if listed.0 != folder.source_path {
                 listed = (folder.source_path, this.list_names_in(folder.source_path));
             }
-            let names_main_file = *is_folder
+            let names_main_file = *kind == PathKind::Folder
                 && this
                     .read_dir_info_ignore_error(&Path::from_parts(&[folder.source_path, name]))
                     .is_some_and(|it| it.get_entry(generation, b"package.json").is_some());
@@ -531,7 +532,7 @@ impl Resolver<'_> {
                 .take_while(|entry| entry.starts_with(&lower))
                 .map(|entry| &entry[lower.len()..]);
             let outside = spellings.filter(|spelling| {
-                SPELLINGS[usize::from(*is_folder)..].contains(spelling)
+                SPELLINGS[usize::from(*kind == PathKind::Folder)..].contains(spelling)
                     && !is_compiled(&[folder.source_path, separator, &name[..], spelling].concat())
             });
             let mark = |written: &[&[u8]], for_require: bool, for_import: bool| PackageName {
@@ -548,7 +549,7 @@ impl Resolver<'_> {
                 is_hidden_from_import: for_import,
             };
             // An entry point is embedded under a `.js` name, and the executable finds it under every extension of a source.
-            let is_stem_of_entry_point = !*is_folder
+            let is_stem_of_entry_point = *kind == PathKind::File
                 && stems_of_entry_points
                     .binary_search_by(|stem| {
                         let asked = [folder.source_path, separator, &name[..]].concat();
@@ -564,7 +565,7 @@ impl Resolver<'_> {
             }
             // `./lib.js` is lib.ts where no file is called lib.js, also where a folder is, and so is `./lib.js/`.
             let extension = bun_paths::extension(name);
-            let is_written_for_typescript_file = *is_folder
+            let is_written_for_typescript_file = *kind == PathKind::Folder
                 && rewritten_file_extensions(extension, || false)
                     .iter()
                     .any(|rewritten| {

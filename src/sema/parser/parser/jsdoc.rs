@@ -21,7 +21,6 @@ use bun_sema::check::jsdoc::syntax::{
     self, JsDoc, Syntax, TagKind, TypeArguments, TypeExpr, TypeShape,
 };
 use bun_sema::check::jsdoc::{JSDocScannerState, JSDocToken};
-use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;

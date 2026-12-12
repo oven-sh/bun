@@ -11,7 +11,7 @@ enum RootFiles {
 impl ConfigError {
     pub(super) fn unreadable(code: u32, args: &[&[u8]]) -> ConfigError {
         ConfigError {
-            is_unreadable: true,
+            kind: ConfigErrorKind::Unreadable,
             ..ConfigError::new(code, args)
         }
     }
@@ -181,14 +181,12 @@ fn find_outputs_of_referenced_projects(
 
 fn skip_root_files(raw: &mut Raw) {
     raw.files = List {
-        is_specified: true,
-        is_array: true,
+        written: Written::Array,
         items: None,
         verbatim: None,
     };
     raw.include = List {
-        is_specified: true,
-        is_array: true,
+        written: Written::Array,
         items: Some(Vec::new()),
         verbatim: None,
     };
@@ -315,7 +313,7 @@ pub fn load_for_aot_package(host: &dyn Host, session: &Session, manifest_path: &
 }
 
 fn exclude_output_directories(raw: &mut Raw, base: &[u8]) {
-    if raw.exclude.is_array {
+    if raw.exclude.written == Written::Array {
         return;
     }
     let directories: Vec<Json> = (raw.compiler.iter())
@@ -454,7 +452,9 @@ mod tests {
 
     #[test]
     fn unreadable_error_is_marked() {
-        assert!(ConfigError::unreadable(5083, &[b"/a/tsconfig.json"]).is_unreadable);
-        assert!(!ConfigError::new(5083, &[b"/a/tsconfig.json"]).is_unreadable);
+        let unreadable = ConfigError::unreadable(5083, &[b"/a/tsconfig.json"]);
+        assert_eq!(unreadable.kind, ConfigErrorKind::Unreadable);
+        let other = ConfigError::new(5083, &[b"/a/tsconfig.json"]);
+        assert_ne!(other.kind, ConfigErrorKind::Unreadable);
     }
 }

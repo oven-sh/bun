@@ -144,10 +144,8 @@ fn segments_match_sequentially() {
     for case_sensitivity in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
         let pattern = GlobPattern {
             components: Vec::new(),
-            is_exclude: true,
+            usage: Usage::Exclude,
             case_sensitivity,
-            exclude_min_js: false,
-            match_all_names: false,
         };
         for spec in &specs {
             let segments = parse_segments(spec.as_bytes());

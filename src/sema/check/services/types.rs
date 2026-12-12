@@ -273,8 +273,8 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                     constraint: self.c.mapped_keys(ty),
                     name_type: self.c.mapped_name_type(ty),
                     template: self.c.mapped_template(ty),
-                    readonly: mapped.readonly,
-                    optional: mapped.optional,
+                    readonly: mapped.readonly(),
+                    optional: mapped.optional(),
                 }
             }
             TypeData::Template {

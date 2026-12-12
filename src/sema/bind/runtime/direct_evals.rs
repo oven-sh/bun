@@ -97,7 +97,7 @@ impl DynamicScopes {
             return false;
         };
         let mut known = hir.known_evaluations_of(call).iter();
-        known.any(|it| !it.is_in_global_scope && (it.start..it.end).contains(&pos))
+        known.any(|it| !it.is_in_global_scope() && (it.start..it.end).contains(&pos))
     }
 
     /// `scope` has sloppy direct evals.

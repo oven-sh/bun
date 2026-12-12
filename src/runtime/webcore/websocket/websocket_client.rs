@@ -7,7 +7,6 @@
 //!
 //! This is only used **after** the websocket handshaking step is completed.
 
-use crate::webcore::websocket::diagnostics::Direction;
 use core::cell::{Cell, RefCell};
 use core::mem::size_of;
 use core::net::SocketAddr;
@@ -28,6 +27,7 @@ use bun_websocket::frame::{
 };
 
 use super::deflate::{self as websocket_deflate, WebSocketDeflate};
+use super::diagnostics::Direction;
 use super::proxy_tunnel::WebSocketProxyTunnel;
 use super::tls::TlsHandshake;
 use super::{Owner, WebSocket, events};
@@ -380,11 +380,9 @@ impl<const SSL: bool> Client<SSL> {
 
     /// `socket` closes with `code`. In tunnel mode it is the upgrade client's.
     pub(crate) fn report_close_error<const TLS: bool>(&self, socket: Socket<TLS>, code: i32) {
-        let send_error = socket.rejected_send_error();
-        let direction = if send_error != 0 {
-            Direction::Write
-        } else {
-            Direction::Read
+        let (direction, error) = match socket.rejected_send_error() {
+            0 => (Direction::Read, code),
+            send_error => (Direction::Write, send_error),
         };
         // A peer that has sent its Close frame does not have to wait for our close_notify.
         let is_over = self.sent_fin.get() && self.close_received.borrow().is_some();
@@ -393,13 +391,7 @@ impl<const SSL: bool> Client<SSL> {
             && !(direction == Direction::Write && is_over)
             && let Some(ws) = self.owner.get()
         {
-            ws.did_close_with_error(
-                match direction {
-                    Direction::Write => send_error,
-                    Direction::Read => code,
-                },
-                direction,
-            );
+            ws.did_close_with_error(error, direction);
         }
     }
 
@@ -772,7 +764,7 @@ impl<const SSL: bool> Client<SSL> {
                 cursor.last_data_type = header.opcode;
             }
             // Control frames must not be fragmented.
-            op if op.is_control() && header.is_fragmented => {
+            op if op.is_control() && !header.is_final => {
                 return self.recv_failed(ErrorCode::ControlFrameIsFragmented);
             }
             _ => {}
@@ -1850,7 +1842,6 @@ enum Step {
 struct ParsedHeader {
     opcode: Opcode,
     payload_len: usize,
-    is_fragmented: bool,
     is_final: bool,
     /// The RSV1 bit (RFC 7692 per-message deflate). Validated by the caller:
     /// only the first frame of a data message may set it.
@@ -1908,7 +1899,6 @@ fn parse_websocket_header(bytes: [u8; 2], role: Role) -> Result<ParsedHeader, Er
     Ok(ParsedHeader {
         opcode,
         payload_len,
-        is_fragmented: opcode == Opcode::Continue || !header.final_(),
         is_final: header.final_(),
         compressed: header.compressed(),
         next,

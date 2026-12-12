@@ -15,7 +15,6 @@ use super::sink::MAX_SERIALIZATION_LEVEL;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
 use crate::check::errors_signatures::TypeParameterOwner;
-use crate::hir::Fixity;
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 

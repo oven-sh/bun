@@ -1324,14 +1324,14 @@ impl<'p, 's> Checker<'p, 's> {
         // The aliases from `alias` to `at`. `resolveIndirectionAlias`: each is being resolved while
         // the next one is. They're only entered where a type is requested.
         let mut resolving: SmallVec<[Sym; 4]> = SmallVec::new();
-        // Every alias in a cycle `is_circular`, so the walk ends.
+        // Every alias in a cycle has a `circularity`, so the walk ends.
         loop {
             if !files.flags(at).contains(SymFlags::ALIAS) {
                 return AliasTarget::Symbol(at);
             }
             let links = files.alias_links(at);
             if !dont_resolve_alias {
-                if links.is_circular {
+                if links.circularity.is_some() {
                     return AliasTarget::Unknown;
                 }
                 resolving.push(at);

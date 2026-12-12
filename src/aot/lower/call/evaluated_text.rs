@@ -3,8 +3,7 @@ use bun_sema::bind::{Binding, BindingKind, Decl, ScopeId, ScopeKind};
 use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    CallId, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation,
-    Strictness,
+    CallId, EvaluatingKind, ExprId, ExprKind, FnKind, GlobalCode, KnownEvaluation, NodeData, ReplacedEvaluation, Strictness,
 };
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
@@ -70,7 +69,7 @@ impl FileLowering<'_, '_, '_, '_> {
         expressions.all(|e| match hir[e].kind {
             ExprKind::Ident(_) => {
                 let lookup = bound.dynamic_lookup_scope(NodeData::Expr(e));
-                (evaluation.is_script || lookup.is_none())
+                (evaluation.kind == EvaluatingKind::IndirectEval || lookup.is_none())
                     && match bound.binding(e) {
                         Binding::Free | Binding::Arguments(_) => true,
                         Binding::CommonJs(_) => false,
@@ -85,7 +84,7 @@ impl FileLowering<'_, '_, '_, '_> {
 impl FileLowering<'_, '_, '_, '_> {
     /// The built-ins are not declared anew.
     fn declares_builtin(&self, evaluation: &KnownEvaluation, scope: ScopeId) -> bool {
-        evaluation.is_script
+        evaluation.kind == EvaluatingKind::IndirectEval
             && self.list_globals_of_script(scope).iter().any(|&(name, _)| {
                 let name = table::find_name(self.queries.atom_bytes(name));
                 name.and_then(table::global).is_some()
@@ -254,7 +253,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             _ => return self.emit_ordinary(call, invocation, callee, arguments, tail),
         };
         // An eval takes its first argument, and `Function` the body behind the parameters.
-        let is_script = known[0].is_script;
+        let is_script = known[0].kind == EvaluatingKind::IndirectEval;
         let split = match is_script {
             true => values.first().map(|text| (text, &[][..])),
             false => values.split_last(),

@@ -951,7 +951,7 @@ fn spawn_maybe_sync(
         }
         Flavor::Async => None,
     };
-    // For is_sync, use the isolated loop's `event_loop` (created by
+    // For `Flavor::Sync`, use the isolated loop's `event_loop` (created by
     // `SpawnSyncEventLoop::init`) so stdio readers/writers register on it
     // instead of the main loop.
     let event_loop = match &sync_loop {

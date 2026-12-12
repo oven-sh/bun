@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `mixed`, `empty`, `*` | `Ref` with that name |
 //! | `boolean`, `bool` | `Ref` with the name `boolean`, because Prettier prints `bool` as `boolean` |
-//! | `?T` | `JSDoc { Nullable, is_postfix: false }` |
+//! | `?T` | `JSDoc { Nullable, Prefix }` |
 //! | `T?.[K]` | `IndexedAccess`. The token after `T` is the `?.` |
 //! | `renders T`, `renders? T`, `renders* T` | `Unique(T)`, which starts with the operator |
 //! | `A => B`, `(A, b: B, ...C) => D` | `Fn`. A parameter without a name has no `pat` |
@@ -50,7 +50,6 @@ use super::stmt::Start;
 use super::{Parser, PartOf, ctx, take_span};
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
-use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 
 /// The kind of an object type's body, which determines the members it can have.
@@ -1156,20 +1155,20 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let constraint = self.flow_type();
         let param_end = self.prev_end();
         self.expect(T::CloseBracket);
-        let (mut optional, mut is_optional_with_plus) = (MappedModifier::None, false);
+        let mut question_token = MappedToken::None;
         match self.token() {
-            T::Question => optional = MappedModifier::Add,
+            T::Question => question_token = MappedToken::Bare,
             T::Plus => {
                 self.next();
-                (optional, is_optional_with_plus) = (MappedModifier::Add, true);
+                question_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
-                optional = MappedModifier::Remove;
+                question_token = MappedToken::Minus;
             }
             _ => {}
         }
-        if optional != MappedModifier::None {
+        if question_token != MappedToken::None {
             self.expect(T::Question);
         }
         self.expect(T::Colon);
@@ -1188,10 +1187,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             param,
             name_ty: TypeNodeId::NONE,
             ty,
-            readonly: MappedModifier::None,
-            optional,
-            is_readonly_with_plus: false,
-            is_optional_with_plus,
+            readonly_token: MappedToken::None,
+            question_token,
             members: Span::EMPTY,
         });
         self.finish_type(TypeNodeKind::Mapped(mapped), start)

@@ -2,7 +2,7 @@ use super::computed::{is_inside, split_after_last_slash};
 use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::atom::{Atom, Interner};
-use crate::hir::JsxPragmas;
+use crate::hir::{JsxPragmas, JsxRuntimePragma};
 use crate::resolve::{MemoKind, basename, parent_directory};
 use bun_core::identifier::is_identifier;
 use bun_paths::portable::from_portable_specifier;
@@ -52,13 +52,16 @@ impl JsxSettings {
             return None;
         }
         let text = |atom: Atom| atom.is_some().then(|| atoms.bytes(atom));
-        let runtime = pragmas.classic.map(|is_classic| match is_classic {
-            true => JsxRuntime::Classic,
-            false => JsxRuntime::Automatic,
-        });
+        let (runtime, is_development) = match pragmas.runtime {
+            None => (None, None),
+            Some(JsxRuntimePragma::Classic) => (Some(JsxRuntime::Classic), None),
+            Some(JsxRuntimePragma::Automatic { is_development }) => {
+                (Some(JsxRuntime::Automatic), is_development)
+            }
+        };
         let fields = JsxFields {
             runtime,
-            is_development: pragmas.is_development,
+            is_development,
             factory: text(pragmas.factory).and_then(split_members),
             fragment: text(pragmas.fragment_factory).and_then(split_members),
             import_source: text(pragmas.import_source).map(<[u8]>::to_vec),

@@ -2879,7 +2879,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !c.p.files.options.strict_null_checks {
                 return ty;
             }
-            match mapped.optional {
+            match mapped.optional() {
                 // `getTemplateTypeFromMappedType` adds the optionality to the declared template type.
                 MappedModifier::Add => c.optional_property(ty),
                 MappedModifier::Remove if is_optional => c.remove_missing_or_undefined_type(ty),
@@ -2917,7 +2917,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.is_error_type(element) {
                 return TypeId::ERROR;
             }
-            let readonly = match mapped.readonly {
+            let readonly = match mapped.readonly() {
                 MappedModifier::Add => true,
                 MappedModifier::Remove => false,
                 MappedModifier::None => self.is_reference_to_global(t, known::ReadonlyArray, 1),
@@ -2967,7 +2967,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if elem == TypeId::ERROR {
                     return TypeId::ERROR;
                 }
-                let flag = match mapped.optional {
+                let flag = match mapped.optional() {
                     MappedModifier::Add if f.contains(ElemFlags::REQUIRED) => {
                         ElemFlags::OPTIONAL.with_label(f.labeled_declaration())
                     }
@@ -2984,7 +2984,7 @@ impl<'p, 's> Checker<'p, 's> {
                 });
                 new_flags.push(flag);
             }
-            let readonly = match mapped.readonly {
+            let readonly = match mapped.readonly() {
                 MappedModifier::Add => true,
                 MappedModifier::Remove => false,
                 MappedModifier::None => *readonly,
@@ -3112,7 +3112,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let mapped = self.mapped_decl(file, node);
-        if mapped.optional == MappedModifier::Remove
+        if mapped.optional() == MappedModifier::Remove
             || mapped.name_ty.is_some()
             || mapped.ty.is_none()
         {
@@ -3126,7 +3126,7 @@ impl<'p, 's> Checker<'p, 's> {
         let template = self.type_from_node(file, mapped.ty);
         let template = self.instantiate(template, with_key);
         // `couldAccessOptionalProperty`: the access may hit one of the optional properties.
-        let mut optional = mapped.optional == MappedModifier::Add;
+        let mut optional = mapped.optional() == MappedModifier::Add;
         if !optional && let Some(keys) = self.base_constraint_of(index) {
             let members = self.members(obj)?;
             for prop in &members.shape().props {
@@ -3498,7 +3498,7 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.instantiate(template, with_key);
         let ty = self.mapped_property_type(
             ty,
-            mapped.optional,
+            mapped.optional(),
             prop.flags.contains(PropFlags::OPTIONAL),
             strips,
         );
@@ -3647,12 +3647,12 @@ impl<'p, 's> Checker<'p, 's> {
                         None => {
                             let was_optional =
                                 source_prop.is_some_and(|p| p.flags.contains(PropFlags::OPTIONAL));
-                            let optional = match mapped.optional {
+                            let optional = match mapped.optional() {
                                 MappedModifier::Add => true,
                                 MappedModifier::Remove => false,
                                 MappedModifier::None => was_optional,
                             };
-                            let readonly = match mapped.readonly {
+                            let readonly = match mapped.readonly() {
                                 MappedModifier::Add => true,
                                 MappedModifier::Remove => false,
                                 MappedModifier::None => source_prop
@@ -3731,7 +3731,7 @@ impl<'p, 's> Checker<'p, 's> {
                         };
                         let with_key = with_key(self);
                         let ty = self.instantiate(template_declared, with_key);
-                        let ty = if mapped.optional == MappedModifier::Add {
+                        let ty = if mapped.optional() == MappedModifier::Add {
                             self.optional_property(ty)
                         } else {
                             ty
@@ -3751,7 +3751,7 @@ impl<'p, 's> Checker<'p, 's> {
                                         .is_some_and(|info| info.readonly)
                                 })
                             });
-                        let readonly = match mapped.readonly {
+                        let readonly = match mapped.readonly() {
                             MappedModifier::Add => true,
                             MappedModifier::None => is_source_index_readonly,
                             MappedModifier::Remove => false,

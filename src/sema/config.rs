@@ -30,6 +30,17 @@ pub use self::build_options::{
     load_options_for_build, load_referenced_projects_for_build,
 };
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ConfigErrorKind {
+    /// `GetConfigFileParsingDiagnostics`
+    Parsing,
+    /// `Parsing`, and the file, or one it extends, is missing, is not JSON, or extends itself: what was read is not what
+    /// was written.
+    Unreadable,
+    /// `GetProgramDiagnostics`: the file could be read, but its options are inconsistent.
+    Options,
+}
+
 /// A configuration file error: TypeScript's message code and the message arguments.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConfigError {
@@ -39,14 +50,10 @@ pub struct ConfigError {
     pub at: Option<(Vec<u8>, u32, u32)>,
     /// The message chain below it: indentation level, code, message arguments.
     pub chain: Vec<(u32, u32, Vec<Vec<u8>>)>,
-    /// `GetProgramDiagnostics`, not `GetConfigFileParsingDiagnostics`: the file could be read, but its options are
-    /// inconsistent.
-    pub is_about_options: bool,
+    pub kind: ConfigErrorKind,
     /// `RelatedInformation`: span, code and message arguments. It's in the same file as `at`, or in the project's
     /// configuration file if `at` is `None`.
     pub related: Vec<(u32, u32, u32, Vec<Vec<u8>>)>,
-    /// The file, or one it extends, is missing, is not JSON, or extends itself: what was read is not what was written.
-    pub is_unreadable: bool,
 }
 
 impl ConfigError {
@@ -56,9 +63,8 @@ impl ConfigError {
             args: args.iter().map(|&a| a.to_vec()).collect(),
             at: None,
             chain: Vec::new(),
-            is_about_options: false,
+            kind: ConfigErrorKind::Parsing,
             related: Vec::new(),
-            is_unreadable: false,
         }
     }
 
@@ -96,14 +102,13 @@ impl ConfigError {
             args: problem.args.clone(),
             at,
             chain: problem.chain.clone(),
-            is_about_options: true,
+            kind: ConfigErrorKind::Options,
             // Only a problem that's itself reported in a program file (`Files::include_problems_in`) has related
             // information in one, and those don't come through here.
             related: (problem.related.iter())
                 .filter(|it| it.0 == crate::program::IN_CONFIGURATION)
                 .map(|&(_, from, to, code)| (from, to, code, Vec::new()))
                 .collect(),
-            is_unreadable: false,
         }
     }
 }
@@ -439,13 +444,20 @@ struct Raw {
     leaves_root_files_unlisted: bool,
 }
 
+/// `rawConfig.Has` is true unless it's `Absent`.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Written {
+    #[default]
+    Absent,
+    NotArray,
+    /// `propOfRaw.wrongValue` isn't `"no-prop"`.
+    Array,
+}
+
 /// `files`, `include`, `exclude` or `references`.
 #[derive(Default, Clone)]
 struct List {
-    /// `rawConfig.Has`: the property exists, whatever its value.
-    is_specified: bool,
-    /// `propOfRaw.wrongValue` isn't `"no-prop"`: the value is an array.
-    is_array: bool,
+    written: Written,
     /// `propOfRaw.sliceValue`. `convertArrayLiteralElementsToJson` drops `null` elements, and a list of only `null`s is
     /// nil. Elements of the wrong type stay in it.
     items: Option<Vec<Json>>,
@@ -464,8 +476,11 @@ impl List {
             (items.is_empty() || !non_null.is_empty()).then_some(non_null)
         });
         List {
-            is_specified: value.is_some(),
-            is_array: array.is_some(),
+            written: match (value, array) {
+                (_, Some(_)) => Written::Array,
+                (Some(_), None) => Written::NotArray,
+                (None, None) => Written::Absent,
+            },
             verbatim: items.clone(),
             items,
         }
@@ -927,12 +942,11 @@ impl PendingConfig {
         };
         // `setPropertyValue`
         let inherit = |own: &List, inherited: &mut List, extended: List| {
-            if !own.is_specified
+            if own.written == Written::Absent
                 && let Some(items) = extended.items
             {
                 *inherited = List {
-                    is_specified: true,
-                    is_array: true,
+                    written: Written::Array,
                     items: Some(rebase(items)),
                     verbatim: extended.verbatim,
                 };
@@ -942,7 +956,7 @@ impl PendingConfig {
         inherit(&own.exclude, &mut inherited.exclude, extended.exclude);
         inherit(&own.files, &mut inherited.files, extended.files);
         // The last extended file that has the property wins, even if its value isn't a list.
-        if extended.content_mappers.is_specified {
+        if extended.content_mappers.written != Written::Absent {
             inherited.content_mappers = extended.content_mappers;
             inherited.content_mappers_config_file = extended.content_mappers_config_file;
             // The specs of a mapper's `include` are relative to the file that writes them, like those of `include`.
@@ -962,16 +976,18 @@ impl PendingConfig {
     /// Returns the file merged with everything it has inherited.
     fn merged(self) -> Raw {
         let (mut own, mut inherited) = (self.own, self.inherited);
-        if inherited.include.is_specified {
+        if inherited.include.written != Written::Absent {
             own.include = inherited.include;
         }
-        if inherited.exclude.is_specified {
+        if inherited.exclude.written != Written::Absent {
             own.exclude = inherited.exclude;
         }
-        if inherited.files.is_specified {
+        if inherited.files.written != Written::Absent {
             own.files = inherited.files;
         }
-        if inherited.content_mappers.items.is_some() && !own.content_mappers.is_specified {
+        if inherited.content_mappers.items.is_some()
+            && own.content_mappers.written == Written::Absent
+        {
             own.content_mappers = inherited.content_mappers;
             own.content_mappers_config_file = inherited.content_mappers_config_file;
         }
@@ -1112,8 +1128,10 @@ pub fn without_config(host: &dyn Host, dir: &[u8], compiler: Json, files: Vec<Ve
     let raw = Raw {
         compiler: compiler.into_object().unwrap_or_default(),
         files: List {
-            is_specified: !files.is_empty(),
-            is_array: !files.is_empty(),
+            written: match files.is_empty() {
+                true => Written::Absent,
+                false => Written::Array,
+            },
             items: (!files.is_empty()).then(|| files.into_iter().map(Json::String).collect()),
             verbatim: None,
         },
@@ -1232,7 +1250,7 @@ fn project_from_raw(
         ));
     }
     // Emitted files aren't read back in as input.
-    if !raw.exclude.is_array {
+    if raw.exclude.written != Written::Array {
         let output_dirs: Vec<Json> = [b"outDir".as_slice(), b"declarationDir"]
             .iter()
             .filter_map(|key| compiler.get(key).and_then(Json::as_str))
@@ -1244,7 +1262,8 @@ fn project_from_raw(
         }
     }
     // `canJsonReportNoInputFiles`
-    let can_report_no_inputs = !raw.files.is_specified && !raw.references.is_specified;
+    let can_report_no_inputs =
+        raw.files.written == Written::Absent && raw.references.written == Written::Absent;
     options.is_default_include_spec = raw.files.items.is_none() && raw.include.items.is_none();
     if options.is_default_include_spec {
         raw.include.items = Some(vec![Json::String(b"**/*".to_vec())]);
@@ -1279,7 +1298,7 @@ fn project_from_raw(
     let references = get_project_references(&raw.references, base, &mut problems);
     let outside_options = ConfigError::from_problems(host, session, config_path, &problems);
     errors.extend(outside_options.into_iter().map(|error| ConfigError {
-        is_about_options: false,
+        kind: ConfigErrorKind::Parsing,
         ..error
     }));
     let mut problems = Vec::new();
@@ -1304,7 +1323,7 @@ fn project_from_raw(
     };
     let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
     errors.extend(about_mappers.into_iter().map(|error| ConfigError {
-        is_about_options: false,
+        kind: ConfigErrorKind::Parsing,
         ..error
     }));
     if !options.content_mappers.is_empty() {
@@ -2010,7 +2029,7 @@ fn file_names_from_specs_noting(
 
 // ───────────────────────────── vfsmatch ─────────────────────────────
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Usage {
     Files,
     Directories,
@@ -2041,11 +2060,8 @@ enum Component {
 #[derive(Clone, Debug)]
 struct GlobPattern {
     components: Vec<Component>,
-    is_exclude: bool,
+    usage: Usage,
     case_sensitivity: CaseSensitivity,
-    exclude_min_js: bool,
-    /// `matchAllNames`: see `Usage::ContentMapperInclude`.
-    match_all_names: bool,
 }
 
 /// `vfsmatch.SpecMatcher` for the `include` of a content mapper.
@@ -2156,10 +2172,8 @@ impl GlobPattern {
                     }
                 })
                 .collect(),
-            is_exclude: usage == Usage::Exclude,
+            usage,
             case_sensitivity,
-            exclude_min_js: usage == Usage::Files,
-            match_all_names: usage == Usage::ContentMapperInclude,
         })
     }
 
@@ -2167,7 +2181,7 @@ impl GlobPattern {
     /// `node_modules` or the like.
     #[inline]
     fn skips_special_names(&self) -> bool {
-        !self.is_exclude && !self.match_all_names
+        matches!(self.usage, Usage::Files | Usage::Directories)
     }
 
     fn matches_path(&self, path: &[u8]) -> bool {
@@ -2242,7 +2256,7 @@ impl GlobPattern {
             next.clear();
         }
         let is_whole = |&from: &usize| path.get(from).is_none();
-        reached.iter().any(is_whole) || self.is_exclude && !prefix_only
+        reached.iter().any(is_whole) || self.usage == Usage::Exclude && !prefix_only
     }
 
     /// How many parts of `directory` the literal components at the start match, one each: `match_parts` can start behind them, for every name in the directory.
@@ -2324,7 +2338,7 @@ impl GlobPattern {
             std::mem::swap(&mut reached, &mut next);
             next.clear();
         }
-        entered.matches_everything = self.is_exclude;
+        entered.matches_everything = self.usage == Usage::Exclude;
         entered
     }
 
@@ -2403,7 +2417,7 @@ impl GlobPattern {
 
     /// `shouldIncludeMinJs`: `*` doesn't match `.min.js` files unless the pattern mentions `.min.`.
     fn should_include_min_js(&self, name: &[u8], segments: &[Segment]) -> bool {
-        if !self.exclude_min_js {
+        if self.usage != Usage::Files {
             return true;
         }
         let is_min_js = match self.case_sensitivity {

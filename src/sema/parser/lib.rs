@@ -20,7 +20,7 @@ mod summarize;
 mod token;
 
 pub use names::FileAtoms;
-pub use parser::{AppendedExpression, AppendedExpressionFilter, keyword_suggestion};
+pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
 
 use bun_sema::atom::Intern;
 use bun_sema::hir::FileBuilder;

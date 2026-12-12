@@ -1,5 +1,5 @@
 use super::*;
-use crate::config;
+use crate::config::{self, ConfigErrorKind};
 use crate::resolve::{CaseSensitivity, node_module_path_parts, parent_directory};
 use std::sync::OnceLock;
 
@@ -215,7 +215,11 @@ impl<'s> Projects<'s> {
         else {
             return ConfigAnswer::Unreadable;
         };
-        if project.errors.iter().any(|error| error.is_unreadable) {
+        if project
+            .errors
+            .iter()
+            .any(|error| error.kind == ConfigErrorKind::Unreadable)
+        {
             return ConfigAnswer::Unreadable;
         }
         if !project.references.is_empty()

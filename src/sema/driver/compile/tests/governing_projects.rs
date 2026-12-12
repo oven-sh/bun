@@ -4,7 +4,7 @@ use crate::{Diagnostic, host};
 use bstr::ByteSlice;
 use bun_core::strings;
 use bun_sema::atom::Interner;
-use bun_sema::config::{self, ConfigError, Project};
+use bun_sema::config::{self, ConfigError, ConfigErrorKind, Project};
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
@@ -616,7 +616,12 @@ fn load_options_fails_on_unreadable_files() {
             Ok(project) => project.errors,
             Err(errors) => errors,
         };
-        assert!(errors.iter().any(|error| error.is_unreadable), "{files:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.kind == ConfigErrorKind::Unreadable),
+            "{files:?}"
+        );
     }
     assert!(load_options(&disk_of(&[]), CONFIG).is_err());
 
@@ -643,10 +648,13 @@ fn load_options_accepts_option_errors() {
     assert_eq!(project.options.errors, [5053]);
     assert_eq!(project.options.paths.len(), 1);
     assert_eq!(
-        error_codes(&project, |error| error.is_about_options),
+        error_codes(&project, |error| error.kind == ConfigErrorKind::Options),
         [5053]
     );
-    assert_eq!(error_codes(&project, |error| error.is_unreadable), [0; 0]);
+    assert_eq!(
+        error_codes(&project, |error| error.kind == ConfigErrorKind::Unreadable),
+        [0; 0]
+    );
 }
 
 #[test]
@@ -756,8 +764,11 @@ fn load_options_accepts_invalid_values() {
             project.options.strict_null_checks,
             defaults.strict_null_checks
         );
-        let invalid_values = error_codes(&project, |error| !error.is_about_options);
+        let invalid_values = error_codes(&project, |error| error.kind != ConfigErrorKind::Options);
         assert_eq!(invalid_values, [6046, 5023, 5024]);
-        assert_eq!(error_codes(&project, |error| error.is_unreadable), [0; 0]);
+        assert_eq!(
+            error_codes(&project, |error| error.kind == ConfigErrorKind::Unreadable),
+            [0; 0]
+        );
     }
 }

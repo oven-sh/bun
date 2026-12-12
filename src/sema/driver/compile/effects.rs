@@ -315,7 +315,7 @@ impl ProgramOrigins<'_, '_> {
             return false;
         };
         let hir = files.hir(file);
-        if !hir.is_script_for_project || diagnostic.has_undefined_range {
+        if hir.script_for_project.is_none() || diagnostic.has_undefined_range {
             return false;
         }
         let name = || files.atoms.lookup(diagnostic.args.first()?);

@@ -3,7 +3,6 @@ use crate::check::errors_declaration_emit::is_reserved_word;
 use crate::check::errors_type_nodes::has_parse_diagnostics;
 use crate::check::spans::{line_end, skip_trivia};
 use crate::check::*;
-use crate::hir::Fixity;
 use smallvec::SmallVec;
 
 /// What a signature without a body is written in.

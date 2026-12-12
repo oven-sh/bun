@@ -14,7 +14,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_core::strings;
 use bun_ptr::RefPtr;
 
-use super::bun_test::{self};
+use super::bun_test::{self, Flavor};
 use super::diff_format::DiffFormatter;
 use super::execution::ExpectAssertions;
 use super::jest::Jest;
@@ -29,7 +29,6 @@ use crate::generated_bindgen::expect::{
     js_ExpectMatcherUtils, js_ExpectObjectContaining, js_ExpectStringContaining,
     js_ExpectStringMatching,
 };
-use crate::test_runner::bun_test::Flavor;
 
 #[path = "expect/addEqualityTesters.rs"]
 mod add_equality_testers;

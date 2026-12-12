@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::api::h2::connection::Role;
+use super::connection::Role;
 use bun_collections::HashMap;
 use bun_http_types::h2::flow_control::{RecvWindow, SendWindow};
 use bun_http_types::h2::frame::ErrorCode;
@@ -74,13 +74,13 @@ impl PendingFrame {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenedBy {
     Peer,
+    /// A client's request or a server's push.
     Us,
 }
 
 /// Both halves of a stream. Fields are cells, because JS run by a callback or a write can reach the same stream again.
 pub(crate) struct Stream {
     pub id: u32,
-    /// We opened it: a client's request or a server's push.
     pub opened_by: OpenedBy,
     /// Only the table changes it, because it counts the open streams.
     state: Cell<State>,

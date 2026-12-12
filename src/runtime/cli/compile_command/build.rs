@@ -1135,7 +1135,7 @@ fn add_assets_under_root(
             if is_file_given && is_explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
-            push_asset_paths(&file.dest_path, &path_on_disk, is_explicit, &mut paths);
+            push_asset_paths(&file.dest_path, &path_on_disk, origin, &mut paths);
             let Some(earlier) = taken.insert(file.dest_path.clone(), None) else {
                 add_asset(file, &mut modules_without_text, output_files);
                 continue;
@@ -1160,7 +1160,7 @@ fn add_assets_under_root(
 fn push_asset_paths(
     path_below_root: &[u8],
     path_on_disk: &[u8],
-    is_explicit: bool,
+    origin: AssetOrigin,
     paths: &mut Vec<PathForFileSystemAlone>,
 ) {
     let path_below_root = bun_paths::without_leading_dot_slash(path_below_root);
@@ -1173,7 +1173,7 @@ fn push_asset_paths(
             .unwrap_or(0),
         kind: PathKind::File,
         // `Bun.embeddedFiles` lists only explicit assets.
-        is_asset: is_explicit,
+        is_asset: origin == AssetOrigin::Explicit,
     });
     if is_above_root {
         return;

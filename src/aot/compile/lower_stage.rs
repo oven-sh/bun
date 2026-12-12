@@ -727,7 +727,7 @@ impl Build<'_> {
         let is_own_module = |file: FileId| {
             program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
-                && !files.hir(file).is_script_for_project
+                && files.hir(file).script_for_project.is_none()
                 && !left_out_bodies.contains_file(file)
                 && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
         };
@@ -752,7 +752,7 @@ impl Build<'_> {
             brings_declarations
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
-                || file.is_some_and(|file| files.hir(file).is_script_for_project)
+                || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
         });
         self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);

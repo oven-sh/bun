@@ -9,8 +9,8 @@ use crate::bind::{
     BindExtent, Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
 };
 use crate::hir::{
-    self, ExprId, ExprKind, FileKind, Flags, FnBody, FnId, FnKind, MemberKind, ModuleName, StmtId,
-    StmtKind,
+    self, ExprId, ExprKind, FileKind, Flags, FnBody, FnId, FnKind, JsxRuntimePragma, MemberKind,
+    ModuleName, StmtId, StmtKind,
 };
 use crate::resolve::{Host, Options};
 use crate::session::Session;
@@ -167,8 +167,13 @@ impl Surface {
         let is_json = hir.kind == FileKind::Json;
         let is_module = hir.has_module_syntax || bound.commonjs_indicator.is_some() || is_json;
         let jsx = &hir.jsx_pragmas;
+        let (is_classic, is_development) = match jsx.runtime {
+            None => (None, None),
+            Some(JsxRuntimePragma::Classic) => (Some(true), None),
+            Some(JsxRuntimePragma::Automatic { is_development }) => (Some(false), is_development),
+        };
         let frame = hash_of(&(
-            (is_module, jsx.classic, jsx.is_development),
+            (is_module, is_classic, is_development),
             [jsx.factory, jsx.fragment_factory, jsx.import_source].map(text_of),
         ));
         let imported = hir.specifier_uses.iter();

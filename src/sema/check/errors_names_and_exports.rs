@@ -107,7 +107,9 @@ impl Checker<'_, '_> {
                 }
                 // The target of a circular alias is `unknownSymbol`, which has no exports.
                 let links = files.alias_links(resolved);
-                let target = links.immediate_target.filter(|_| !links.is_circular)?;
+                let target = links
+                    .immediate_target
+                    .filter(|_| links.circularity.is_none())?;
                 let target = files.resolve_alias_as(
                     files.canonical(target),
                     SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE,

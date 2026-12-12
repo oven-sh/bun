@@ -103,7 +103,6 @@ enum Job {
         specifier: Box<[u8]>,
         /// See [`LOADS`]
         kind: u8,
-        is_guess: bool,
     },
     /// Many plugins list the directory with their rules and require each file.
     LoadAllIn(Arc<[u8]>),
@@ -263,7 +262,6 @@ pub(crate) fn expect<'p>(paths: impl DoubleEndedIterator<Item = &'p [u8]>) {
         directory: b"/"[..].into(),
         specifier: path.into(),
         kind: b'i',
-        is_guess: false,
     }));
     if let Some(this) = READ_AHEAD.get() {
         let mut state = this.state.lock();
@@ -431,7 +429,6 @@ impl ReadAhead {
                     directory: Arc::clone(&directory),
                     specifier: specifier.into(),
                     kind,
-                    is_guess,
                 };
                 match is_guess {
                     true => state.guesses.push_back(job),
@@ -469,7 +466,9 @@ impl ReadAhead {
         bun_ast::initialize_store();
         let mut state = self.state.lock();
         loop {
-            let Some(job) = state.jobs.pop().or_else(|| state.guesses.pop_front()) else {
+            let next = (state.jobs.pop().map(|job| (job, By::Foresight)))
+                .or_else(|| state.guesses.pop_front().map(|job| (job, By::Guess)));
+            let Some((job, by)) = next else {
                 state.idle += 1;
                 let has_waited = self.has_jobs.timed_wait_guarded(&mut state, 3_000_000);
                 if has_waited.is_err() {
@@ -499,9 +498,7 @@ impl ReadAhead {
                     directory,
                     specifier,
                     kind,
-                    is_guess,
                 } => {
-                    let by = if is_guess { By::Guess } else { By::Foresight };
                     self.with_tools(|it| self.load_ahead(it, &directory, &specifier, kind, by));
                 }
             }

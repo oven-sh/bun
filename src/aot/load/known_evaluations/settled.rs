@@ -331,7 +331,7 @@ impl Settler<'_, '_> {
             let text = atoms.intern(text);
             let is_function = |root: ExprId| matches!(hir[root].kind, ExprKind::Fn(_));
             known.any(|it| {
-                !it.is_in_global_scope
+                !it.is_in_global_scope()
                     && !it.is_called()
                     && is_function(hir.skip_type_assertions(it.function))
                     && hir.ids(it.arguments).next() == Some(text)

@@ -10,7 +10,6 @@ use crate::lexer::Mark;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::check::services::SignatureKind;
-use bun_sema::hir::Fixity;
 use bun_sema::hir::*;
 
 /// The flags a type member gets from its name. `name_token`: the name's first token.
@@ -1999,21 +1998,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn mapped_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
-        let (mut readonly, mut is_readonly_with_plus) = (MappedModifier::None, false);
+        let mut readonly_token = MappedToken::None;
         match self.token() {
             T::Readonly => {
                 self.next();
-                readonly = MappedModifier::Add;
+                readonly_token = MappedToken::Bare;
             }
             T::Plus => {
                 self.next();
                 self.expect(T::Readonly);
-                (readonly, is_readonly_with_plus) = (MappedModifier::Add, true);
+                readonly_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
                 self.expect(T::Readonly);
-                readonly = MappedModifier::Remove;
+                readonly_token = MappedToken::Minus;
             }
             _ => {}
         }
@@ -2029,21 +2028,21 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             false => TypeNodeId::NONE,
         };
         self.expect(T::CloseBracket);
-        let (mut optional, mut is_optional_with_plus) = (MappedModifier::None, false);
+        let mut question_token = MappedToken::None;
         match self.token() {
             T::Question => {
                 self.next();
-                optional = MappedModifier::Add;
+                question_token = MappedToken::Bare;
             }
             T::Plus => {
                 self.next();
                 self.expect(T::Question);
-                (optional, is_optional_with_plus) = (MappedModifier::Add, true);
+                question_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
                 self.expect(T::Question);
-                optional = MappedModifier::Remove;
+                question_token = MappedToken::Minus;
             }
             _ => {}
         }
@@ -2072,10 +2071,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             param,
             name_ty,
             ty,
-            readonly,
-            optional,
-            is_readonly_with_plus,
-            is_optional_with_plus,
+            readonly_token,
+            question_token,
             members,
         });
         self.finish_type(TypeNodeKind::Mapped(mapped), start)

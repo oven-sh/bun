@@ -30,6 +30,7 @@
 use super::errors_aliases::AliasDeclarations;
 use super::*;
 use crate::bind::{Decl, Parent, ScopeId, ScopeKind, SymbolId};
+use crate::program::Circularity;
 use crate::resolve::{ModuleKind, is_relative};
 use crate::util::SharedSort;
 use bun_collections::ArrayHashMap;
@@ -183,14 +184,14 @@ impl Checker<'_, '_> {
             }
             // `resolveAlias`: at `getDeclarationOfAliasSymbol`. Where `checkGrammarModuleElementContext` stops the
             // check of the declaration, something else has to resolve the alias.
-            if self.files().alias_links(sym).is_circular
+            if self.files().alias_links(sym).circularity.is_some()
                 && self.files().declaration_of_alias_symbol(sym) == Some((file, decl))
                 && (statement_of_alias_declaration(hir, decl)
                     .is_none_or(|s| is_in_appropriate_context(self.bound(file), s))
                     || self.modules_alias_is_used(&cx, sym))
                 && let Some(at) = self.span_of_alias_declaration(Sym { file, ..sym }, decl)
             {
-                if self.files().alias_links(sym).ran_out_of_stack {
+                if self.files().alias_links(sym).circularity == Some(Circularity::OutOfStack) {
                     self.ran_out_of_stack.set(true);
                 } else {
                     self.error_at(at, 2303, &[Arg::Sym(sym)]);

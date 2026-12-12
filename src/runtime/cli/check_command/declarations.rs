@@ -192,12 +192,12 @@ fn emit_declarations(
         return false;
     }
     let is_only = paths.len() == 1;
-    let mut entry_points: Vec<EntryPoint> = (paths.into_iter().map(|it| (it, false)))
-        .chain(values.iter().map(|it| (it.0.to_vec(), true)))
-        .map(|(as_written, is_value)| EntryPoint {
+    let mut entry_points: Vec<EntryPoint> = (paths.into_iter().map(|it| (it, EntryKind::Source)))
+        .chain(values.iter().map(|it| (it.0.to_vec(), EntryKind::Value)))
+        .map(|(as_written, kind)| EntryPoint {
             source: Path::resolve(&[cwd, &as_written]).to_vec(),
             as_written,
-            is_value,
+            kind,
             hand_written: None,
             specifiers: Vec::new(),
         })
@@ -326,7 +326,8 @@ fn emit_declarations(
     };
 
     let hand_written = entry_points.iter().filter_map(|it| it.hand_written.clone());
-    let roots: Vec<Vec<u8>> = (entry_points.iter().filter(|it| !it.is_value))
+    let roots: Vec<Vec<u8>> = (entry_points.iter())
+        .filter(|it| it.kind == EntryKind::Source)
         .map(|it| it.as_written.clone())
         .chain(hand_written)
         .collect();
@@ -409,11 +410,17 @@ fn emit_declarations(
     true
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EntryKind {
+    Source,
+    /// One of `TypeChecked::values`.
+    Value,
+}
+
 struct EntryPoint {
     as_written: Vec<u8>,
     source: Vec<u8>,
-    /// One of `TypeChecked::values`.
-    is_value: bool,
+    kind: EntryKind,
     /// The declaration file that has its types.
     hand_written: Option<Vec<u8>>,
     /// What can import it from its package. Empty unless it's JavaScript that is bundled.
@@ -422,7 +429,7 @@ struct EntryPoint {
 
 impl EntryPoint {
     fn declaration_files_beside(&self) -> Vec<Vec<u8>> {
-        if !self.is_value {
+        if self.kind == EntryKind::Source {
             return Vec::from_iter(declaration_file_beside(&self.source));
         }
         let extension = bun_paths::extension(&self.source);
@@ -437,10 +444,11 @@ impl EntryPoint {
         // `index.d.ts` can be where the project has its globals.
         let hand_written = (self.hand_written.as_ref()).filter(|it| {
             checker.is_module_at(&from_native(it))
-                || !self.is_value && !checker.has_exports_at(&from_native(&self.source))
+                || self.kind == EntryKind::Source
+                    && !checker.has_exports_at(&from_native(&self.source))
         });
         // A content mapper can make a source of data.
-        let source = (!self.is_value).then_some(&self.source);
+        let source = (self.kind == EntryKind::Source).then_some(&self.source);
         hand_written.or(source).is_some_and(|it| it == path)
     }
 }

@@ -2542,39 +2542,66 @@ pub enum MappedModifier {
     Remove,
 }
 
+/// How `readonly` or `?` is written in a mapped type.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum MappedToken {
+    None,
+    Bare,
+    /// `+readonly` or `+?`. It means the same as `Bare`.
+    Plus,
+    Minus,
+}
+
+impl MappedToken {
+    #[inline]
+    fn modifier(self) -> MappedModifier {
+        match self {
+            MappedToken::None => MappedModifier::None,
+            MappedToken::Bare | MappedToken::Plus => MappedModifier::Add,
+            MappedToken::Minus => MappedModifier::Remove,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct Mapped {
     pub param: TypeParamId,
     pub name_ty: TypeNodeId,
     pub ty: TypeNodeId,
-    pub readonly: MappedModifier,
-    pub optional: MappedModifier,
-    /// `ReadonlyToken` is `+`: `+readonly`. It means the same as `readonly`.
-    pub is_readonly_with_plus: bool,
-    /// `QuestionToken` is `+`: `+?`
-    pub is_optional_with_plus: bool,
+    pub readonly_token: MappedToken,
+    pub question_token: MappedToken,
     /// The members after `[K in T]: X`, which are an error and which the checker never visits.
     pub members: Span<MemberId>,
 }
 
 impl Mapped {
+    #[inline]
+    pub fn readonly(&self) -> MappedModifier {
+        self.readonly_token.modifier()
+    }
+
+    #[inline]
+    pub fn optional(&self) -> MappedModifier {
+        self.question_token.modifier()
+    }
+
     /// `ReadonlyToken` as the node builder prints it. It copies the declaration's token.
     pub fn readonly_text(&self) -> &'static [u8] {
-        match self.readonly {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_readonly_with_plus => b"+readonly ",
-            MappedModifier::Add => b"readonly ",
-            MappedModifier::Remove => b"-readonly ",
+        match self.readonly_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"readonly ",
+            MappedToken::Plus => b"+readonly ",
+            MappedToken::Minus => b"-readonly ",
         }
     }
 
     /// `QuestionToken`, likewise.
     pub fn question_text(&self) -> &'static [u8] {
-        match self.optional {
-            MappedModifier::None => b"",
-            MappedModifier::Add if self.is_optional_with_plus => b"+?",
-            MappedModifier::Add => b"?",
-            MappedModifier::Remove => b"-?",
+        match self.question_token {
+            MappedToken::None => b"",
+            MappedToken::Bare => b"?",
+            MappedToken::Plus => b"+?",
+            MappedToken::Minus => b"-?",
         }
     }
 }
@@ -2779,13 +2806,19 @@ pub enum FileKind {
     Json,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JsxRuntimePragma {
+    Classic,
+    Automatic {
+        /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
+        is_development: Option<bool>,
+    },
+}
+
 /// `/* @jsxRuntime classic */`, `/* @jsx h */`, `/* @jsxImportSource preact */`
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JsxPragmas {
-    /// `Some(true)`: classic. `Some(false)`: automatic.
-    pub classic: Option<bool>,
-    /// `@jsxRuntime react-jsxdev`: `Some(true)`. `@jsxRuntime react-jsx`: `Some(false)`. Only `bun run` reads the two.
-    pub is_development: Option<bool>,
+    pub runtime: Option<JsxRuntimePragma>,
     pub factory: Atom,
     /// `@jsxFrag`
     pub fragment_factory: Atom,
@@ -2795,13 +2828,21 @@ pub struct JsxPragmas {
 impl Default for JsxPragmas {
     fn default() -> Self {
         JsxPragmas {
-            classic: None,
-            is_development: None,
+            runtime: None,
             factory: Atom::NONE,
             fragment_factory: Atom::NONE,
             import_source: Atom::NONE,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CommentForm {
+    /// `// comment`, `<!-- comment` or `--> comment`
+    Line,
+    /// `/* comment */` on one line
+    Block,
+    MultilineBlock,
 }
 
 /// A `//` or `/* */` comment. Its index in [`File::comments`] is its id.
@@ -2813,10 +2854,7 @@ pub struct Comment {
     pub prev_token_end: u32,
     /// Start of the next token, or the length of the text if the comment comes after the last token.
     pub next_token_start: u32,
-    /// `/* */` instead of `//`.
-    pub is_block: bool,
-    /// A block comment that spans more than one line.
-    pub is_multiline: bool,
+    pub form: CommentForm,
     /// There's a line break between the comment and the token or comment before it, or nothing but whitespace before it
     /// in the file.
     pub has_newline_before: bool,
@@ -2882,14 +2920,22 @@ pub enum OtherValues {
     /// `given || require`
     Any,
 }
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RequireOrigin {
+    /// It is the file's own.
+    OfFile,
+    /// `createRequire` made it for the file.
+    Made,
+}
+
 /// `import { export } from "specifier"` binds the `require` of the file at `path`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImportedRequire {
     pub specifier: Atom,
     pub export: Atom,
     pub path: Atom,
-    /// `createRequire` made it for that file. Otherwise it is the file's own.
-    pub is_made: bool,
+    pub origin: RequireOrigin,
     /// Of what the export holds.
     pub other_values: OtherValues,
 }
@@ -3006,6 +3052,14 @@ pub struct ReplacedEvaluation {
     pub arguments: IdList<Atom>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum EvaluatingKind {
+    DirectEval,
+    Function,
+    /// The text is the body of the function, and what the function returns is what the eval returns.
+    IndirectEval,
+}
+
 /// `call` evaluates `arguments`, as far as the build can tell, which gives `function`. The functions of a call follow its
 /// written arguments. Their texts follow the written text of the file. Set by the loader.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -3021,16 +3075,18 @@ pub struct KnownEvaluation {
     pub end: u32,
     /// Where the evaluated text begins. The loader writes an arrow function around a direct eval's call.
     pub text_start: u32,
-    /// `Function` and an indirect eval see the global scope alone.
-    pub is_in_global_scope: bool,
-    /// An indirect eval. The text is the body of the function, and what the function returns is what the eval returns.
-    pub is_script: bool,
+    pub kind: EvaluatingKind,
 }
 
 impl KnownEvaluation {
     /// The evaluation gives what the function returns.
     pub fn is_called(&self) -> bool {
         self.text_start != self.start
+    }
+
+    /// `Function` and an indirect eval see the global scope alone.
+    pub fn is_in_global_scope(&self) -> bool {
+        self.kind != EvaluatingKind::DirectEval
     }
 }
 
@@ -3067,6 +3123,13 @@ pub struct CopiedFactory {
     pub written_start: u32,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ScriptContent {
+    Code,
+    /// What `bun run` drops of it stays global.
+    CodeAndDeclarations,
+}
+
 /// The parser's output for one source file.
 #[derive(Default)]
 pub struct FileIn<S: Storage> {
@@ -3088,9 +3151,7 @@ pub struct FileIn<S: Storage> {
     /// file to be a module. Such a file can still be a CommonJS module.
     pub is_forced_module: bool,
     /// A script for its project that a build runs as a module. Set by the loader.
-    pub is_script_for_project: bool,
-    /// `is_script_for_project`, and what `bun run` drops of it stays global. Set by the loader.
-    pub is_script_with_code: bool,
+    pub script_for_project: Option<ScriptContent>,
     pub runs_beside_loader: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
@@ -3672,16 +3733,18 @@ impl<S: Storage> FileIn<S> {
     pub fn global_code(&self) -> Vec<(FnId, GlobalCode)> {
         let evaluations = self.known_evaluations.iter();
         let mut found: Vec<(FnId, GlobalCode)> = evaluations
-            .filter(|it| it.is_in_global_scope)
+            .filter(|it| it.is_in_global_scope())
             .filter_map(|it| {
                 let root = self.skip_type_assertions(it.function);
                 let ExprKind::Fn(function) = self[root].kind else {
                     return None;
                 };
-                let code = match (it.is_script, self[function].is_strict()) {
-                    (false, _) => GlobalCode::Function,
-                    (true, false) => GlobalCode::Script,
-                    (true, true) => GlobalCode::StrictScript,
+                let code = match (it.kind, self[function].is_strict()) {
+                    (EvaluatingKind::DirectEval | EvaluatingKind::Function, _) => {
+                        GlobalCode::Function
+                    }
+                    (EvaluatingKind::IndirectEval, false) => GlobalCode::Script,
+                    (EvaluatingKind::IndirectEval, true) => GlobalCode::StrictScript,
                 };
                 Some((function, code))
             })
@@ -4016,8 +4079,7 @@ macro_rules! file_in_storage {
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
-            is_script_for_project: $this.is_script_for_project,
-            is_script_with_code: $this.is_script_with_code,
+            script_for_project: $this.script_for_project,
             runs_beside_loader: $this.runs_beside_loader,
             unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
             imported_requires: $few!($this.imported_requires),
@@ -4174,8 +4236,7 @@ impl FileBuilder {
             is_flow,
             check_directive,
             is_forced_module,
-            is_script_for_project,
-            is_script_with_code,
+            script_for_project,
             runs_beside_loader,
             unknown_imports_of_texts,
             imported_requires,
@@ -4287,8 +4348,7 @@ impl FileBuilder {
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
-        *is_script_for_project = Default::default();
-        *is_script_with_code = Default::default();
+        *script_for_project = Default::default();
         *runs_beside_loader = Default::default();
         unknown_imports_of_texts.clear();
         imported_requires.clear();

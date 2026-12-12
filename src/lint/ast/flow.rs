@@ -11,7 +11,6 @@ use super::{
 use crate::span::Span;
 use crate::tokens::{next_token, token_len};
 use bun_sema::hir;
-use bun_sema::hir::Fixity;
 
 impl File<'_> {
     /// True if the file is parsed as Flow.
@@ -57,7 +56,7 @@ impl<'a> TypeNode<'a> {
             hir::TypeNodeKind::JSDoc {
                 ty,
                 kind: hir::JSDocTypeKind::Nullable,
-                fixity: Fixity::Prefix,
+                fixity: hir::Fixity::Prefix,
             } => TypeNode::some(self.file, ty),
             _ => None,
         }

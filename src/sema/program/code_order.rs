@@ -44,8 +44,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             if entry.is_types_root() {
                 let task = SubTask {
                     file,
-                    increases_depth: false,
-                    is_elided_on_depth: false,
+                    step: DepthStep::Level,
                     package: None,
                 };
                 tables.queued.push((task, entry.package_depth));
@@ -67,10 +66,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
                     .push((resolution.spec, resolution.mode, target));
                 let task = SubTask {
                     file: target,
-                    increases_depth: resolution.increases_depth,
-                    is_elided_on_depth: resolution.increases_depth
-                        && is_javascript_file(tables.host, path)
-                        && strings::contains(path, b"/node_modules/"),
+                    step: DepthStep::of_import(tables.host, path, resolution.increases_depth),
                     package: tables.found.package_of_task(target, resolution.package_id),
                 };
                 tables.queued.push((task, entry.package_depth));

@@ -1932,8 +1932,13 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.pause_on_connect_once();
         }
 
+        enum Handler {
+            Handshake,
+            Open,
+            Error,
+        }
         let mut callback = handlers.on_handshake();
-        let mut is_open = false;
+        let mut handler = Handler::Handshake;
 
         if handlers.vm.script_execution_status() != jsc::ScriptExecutionStatus::Running {
             // `on_close` is single-JS-entry, so the native close it routes
@@ -1945,9 +1950,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         // A TLS error on the established session. With no `error` handler it stays silent: the peer chose it.
-        let is_error = !first_report && success == 0;
-        if is_error {
+        if !first_report && success == 0 {
             callback = handlers.on_error();
+            handler = Handler::Error;
         }
 
         // Use open callback when handshake is not provided
@@ -1961,7 +1966,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 }
                 return Ok(());
             }
-            is_open = true;
+            handler = Handler::Open;
         }
 
         // the handlers must be kept alive for the duration of the function call
@@ -1974,47 +1979,50 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = handlers.global_object;
         let this_value = self.get_this_value(&global);
 
-        let result: JSValue;
-        // open callback only have 1 parameters and its the socket
-        // you should use getAuthorizationError and authorized getter to get those values in this case
-        if is_error {
+        let result: JSValue = match handler {
             // `call_error_handler` below takes it.
-            result = super::uws_jsc::verify_error_to_js(&ssl_error, &global);
-        } else if is_open {
-            result = match callback.call(&global, this_value, &[this_value]) {
-                Ok(v) => v,
-                Err(err) => global.take_exception(err),
-            };
+            Handler::Error => super::uws_jsc::verify_error_to_js(&ssl_error, &global),
+            // open callback only have 1 parameters and its the socket
+            // you should use getAuthorizationError and authorized getter to get those values in this case
+            Handler::Open => {
+                let result = match callback.call(&global, this_value, &[this_value]) {
+                    Ok(v) => v,
+                    Err(err) => global.take_exception(err),
+                };
 
-            // only call onOpen once for clients
-            if handlers.mode != super::SocketMode::Server {
-                // clean onOpen callback so only called in the first handshake and not in every renegotiation
-                // on servers this would require a different approach but it's not needed because our servers will not call handshake multiple times
-                // servers don't support renegotiation
-                handlers.clear_on_open();
-            }
-        } else {
-            // call handhsake callback with authorized and authorization error if has one
-            let authorization_error: JSValue = if ssl_error.error_no == 0 || rejected_in_handshake {
-                if hostname_mismatch {
-                    self.stored_verify_error_to_js(&global)
-                        .unwrap_or(JSValue::NULL)
-                } else {
-                    JSValue::NULL
+                // only call onOpen once for clients
+                if handlers.mode != super::SocketMode::Server {
+                    // clean onOpen callback so only called in the first handshake and not in every renegotiation
+                    // on servers this would require a different approach but it's not needed because our servers will not call handshake multiple times
+                    // servers don't support renegotiation
+                    handlers.clear_on_open();
                 }
-            } else {
-                super::uws_jsc::verify_error_to_js(&ssl_error, &global)
-            };
+                result
+            }
+            Handler::Handshake => {
+                // call handhsake callback with authorized and authorization error if has one
+                let authorization_error: JSValue =
+                    if ssl_error.error_no == 0 || rejected_in_handshake {
+                        if hostname_mismatch {
+                            self.stored_verify_error_to_js(&global)
+                                .unwrap_or(JSValue::NULL)
+                        } else {
+                            JSValue::NULL
+                        }
+                    } else {
+                        super::uws_jsc::verify_error_to_js(&ssl_error, &global)
+                    };
 
-            result = match callback.call(
-                &global,
-                this_value,
-                &[this_value, JSValue::from(authorized), authorization_error],
-            ) {
-                Ok(v) => v,
-                Err(err) => global.take_exception(err),
-            };
-        }
+                match callback.call(
+                    &global,
+                    this_value,
+                    &[this_value, JSValue::from(authorized), authorization_error],
+                ) {
+                    Ok(v) => v,
+                    Err(err) => global.take_exception(err),
+                }
+            }
+        };
 
         let handled = match result.to_error() {
             Some(err_value) => handlers.call_error_handler(this_value, &[this_value, err_value]),

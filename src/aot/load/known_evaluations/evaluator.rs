@@ -5,9 +5,9 @@ use std::rc::Rc;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Call, CallId, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind,
-    IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind, StmtId,
-    StmtKind, UnOp, VarKind,
+    BinOp, Call, CallId, Chain, ClassId, EvaluatingKind, ExprId, ExprKind, File, Flags, FnBody,
+    FnId, FnKind, IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind,
+    StmtId, StmtKind, UnOp, VarKind,
 };
 use bun_sema::resolve::parent_directory;
 use bun_sema_driver::host::from_argument;
@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
-use super::{CodeBeside, EvaluatingCall, EvaluatingKind};
+use super::{CodeBeside, EvaluatingCall};
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;

@@ -16,7 +16,7 @@ use bun_core::strings::{
 use bun_highway::ScannerStops;
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::{
-    Comment, CommentDirective, CommentDirectiveKind, Diagnostic, DiagnosticKind,
+    Comment, CommentDirective, CommentDirectiveKind, CommentForm, Diagnostic, DiagnosticKind,
     IGNORE_COMMENT_MARKER, NodeOrName,
 };
 use bun_sema::resolve::ParserFamily;
@@ -130,15 +130,6 @@ pub(crate) struct Mark {
     full_start: u32,
     atom: Atom,
     number: f64,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum CommentForm {
-    /// `// comment`, `<!-- comment` or `--> comment`
-    Line,
-    /// `/* comment */` on one line
-    Block,
-    MultilineBlock,
 }
 
 /// The class of a token's first byte, or of a byte between tokens.
@@ -802,7 +793,7 @@ impl<'a> Lexer<'a> {
             comment.next_token_start = next_token_start;
         }
         if let Some(last) = comments.last_mut() {
-            last.has_newline_after = self.newline_since_comment || !last.is_block;
+            last.has_newline_after = self.newline_since_comment || last.form == CommentForm::Line;
         }
     }
 
@@ -1295,8 +1286,7 @@ impl<'a> Lexer<'a> {
             end: end as u32,
             prev_token_end: self.full_start,
             next_token_start: end as u32,
-            is_block: form != CommentForm::Line,
-            is_multiline: form == CommentForm::MultilineBlock,
+            form,
             has_newline_before,
             has_newline_after: false,
             enclosing_node: NodeOrName::None,

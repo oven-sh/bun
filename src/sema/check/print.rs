@@ -6243,7 +6243,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         };
         let template = self
             .c
-            .remove_missing_type(template, mapped.optional == MappedModifier::Add);
+            .remove_missing_type(template, mapped.optional() == MappedModifier::Add);
         let template = self.type_to_node(template);
         self.leave_scope(&outer_scope);
         self.approximate_length += 10;

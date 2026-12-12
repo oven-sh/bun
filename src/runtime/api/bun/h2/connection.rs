@@ -1,8 +1,9 @@
 //! The protocol state of one `node:http2` session. Methods take `&self`, because JS run by a callback or a write can call back in.
 
-use super::field_checks::{BlockKind, FieldChecks};
-use super::stream::{PaddingStrategy, RequestMethod, ResetBy, Stream, StreamTable, update};
-use crate::api::h2::stream::OpenedBy;
+use super::field_checks::{BlockKind, FieldChecks, Section};
+use super::stream::{
+    OpenedBy, PaddingStrategy, RequestMethod, ResetBy, Stream, StreamTable, update,
+};
 use bun_hpack::{Decoder, Encoder};
 use bun_http_types::h2::flow_control::{DEFAULT_WINDOW_SIZE, RecvWindow, SendWindow};
 use bun_http_types::h2::frame::{
@@ -15,7 +16,6 @@ use bun_http_types::h2::stream::{self, State};
 use bun_ptr::JsCell;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
 use std::rc::Rc;
 
 /// nghttp2's negative library error codes. JS builds node's `NghttpError` from them.
@@ -67,17 +67,23 @@ struct DataInFlight {
 struct HeaderBlockMeta {
     /// The stream id the block belongs to (the promised id for a PUSH_PROMISE).
     target: u32,
-    /// The parent stream id when the block arrived in a PUSH_PROMISE; `None` for a HEADERS block.
-    push_parent: Option<NonZeroU32>,
+    origin: BlockOrigin,
     /// The original HEADERS frame flags (passed to on_headers_complete; 0 for PUSH_PROMISE).
     flags: u8,
     end_stream: bool,
-    /// The block opens a new inbound stream (a request block on the server, a PUSH_PROMISE request
-    /// block on the client). False for a later HEADERS on the same stream (a trailer section),
-    /// which RFC 9113 §8.1 forbids from carrying pseudo-headers and which must not be held to the
-    /// request pseudo-header requirements of §8.3.1.
-    is_request: bool,
     disposition: BlockDisposition,
+}
+
+/// The frame that opened a header block.
+#[derive(Clone, Copy)]
+enum BlockOrigin {
+    PushPromise {
+        parent: u32,
+    },
+    /// HEADERS that open an inbound stream on the server.
+    NewStream,
+    /// Any other HEADERS, which must not be held to the request pseudo-header requirements of §8.3.1.
+    KnownStream,
 }
 
 /// What becomes of a header block once it is complete. Every variant still decodes the whole
@@ -1074,10 +1080,13 @@ impl Connection {
 
         let meta = HeaderBlockMeta {
             target: hdr.stream_id,
-            push_parent: None,
+            origin: if opens_stream {
+                BlockOrigin::NewStream
+            } else {
+                BlockOrigin::KnownStream
+            },
             flags: hdr.flags,
             end_stream,
-            is_request: opens_stream,
             disposition,
         };
         self.begin_header_block(sink, hdr.stream_id, fragment, end_headers, meta)
@@ -1140,38 +1149,42 @@ impl Connection {
     fn finish_header_block(&self, sink: &impl Sink, meta: &HeaderBlockMeta) -> bool {
         let HeaderBlockMeta {
             target,
-            push_parent,
+            origin,
             flags,
             end_stream,
-            is_request,
             disposition,
         } = *meta;
         let deliver = disposition == BlockDisposition::Deliver;
         // The embedder creates the pushed stream before it gets the promised request's fields.
-        if let Some(parent) = push_parent
+        if let BlockOrigin::PushPromise { parent } = origin
             && deliver
         {
-            sink.on_push_promise(parent.get(), target);
+            sink.on_push_promise(parent, target);
         }
         let role = self.role.get();
         let stream = self.streams.inbound(target);
-        // §8.1: a trailer section ends the stream and has no pseudo-header fields.
-        let is_trailer = push_parent.is_none()
-            && deliver
-            && stream.as_ref().is_some_and(|s| s.recv_final_headers.get());
+        let section = match origin {
+            BlockOrigin::PushPromise { .. } => Section::PromisedRequest,
+            BlockOrigin::NewStream => Section::Request,
+            BlockOrigin::KnownStream
+                if deliver && stream.as_ref().is_some_and(|s| s.recv_final_headers.get()) =>
+            {
+                Section::Trailers
+            }
+            BlockOrigin::KnownStream => Section::Response,
+        };
         let mut checks = FieldChecks::new(
             BlockKind {
                 role,
-                is_push: push_parent.is_some(),
-                is_request,
-                is_trailer,
+                section,
                 connect_protocol_enabled: self.local_settings.get().enable_connect_protocol,
                 strict_whitespace: self.strict_field_whitespace.get(),
                 max_list_size: self.enforced_max_header_list_size.get() as usize,
                 max_fields: self.max_header_list_pairs.get() as usize,
             },
             stream.as_ref().is_some_and(|s| s.recv_host.get()),
-            is_trailer && !end_stream,
+            // §8.1: a trailer section ends the stream and has no pseudo-header fields.
+            section == Section::Trailers && !end_stream,
         );
         let block = self.header_block.with_mut(HeaderBlockAssembler::take);
         let decoded = self.decoder.with_mut(|decoder| {
@@ -1204,7 +1217,7 @@ impl Connection {
             BlockDisposition::StreamClosed => return self.note_glitch(sink),
             BlockDisposition::Deliver => {}
         }
-        if is_request && target > self.goaway_last_id.get() {
+        if section.opens_stream() && target > self.goaway_last_id.get() {
             sink.on_headers_refused();
             if self.note_glitch(sink) {
                 return true;
@@ -1213,7 +1226,7 @@ impl Connection {
             return false;
         }
         checks.finish();
-        if push_parent.is_none()
+        if section != Section::PromisedRequest
             && !checks.malformed
             && !checks.rejected
             && let Some(s) = stream.as_ref()
@@ -1252,22 +1265,22 @@ impl Connection {
                 ErrorCode::PROTOCOL_ERROR
             };
             self.reset_stream(sink, target, code);
-            if is_request {
+            if section.opens_stream() {
                 sink.on_stream_rejected();
             }
             return false;
         }
         if let Some(s) = stream.as_ref() {
-            if is_request {
+            if section.opens_stream() {
                 self.streams.note_request(s, checks.list_size);
             }
-            if push_parent.is_some() {
+            if section == Section::PromisedRequest {
                 s.request_method.set(Some(checks.method));
             } else if !checks.informational {
                 s.recv_final_headers.set(true);
             }
         }
-        sink.on_headers_complete(target, flags, is_request);
+        sink.on_headers_complete(target, flags, section.opens_stream());
         if end_stream && let Some(s) = stream.as_ref() {
             sink.on_stream_end(s);
         }
@@ -1507,11 +1520,11 @@ impl Connection {
 
         let meta = HeaderBlockMeta {
             target: promised,
-            // Always Some: Frame::parse refuses PUSH_PROMISE on stream 0.
-            push_parent: NonZeroU32::new(hdr.stream_id),
+            origin: BlockOrigin::PushPromise {
+                parent: hdr.stream_id,
+            },
             flags: 0,
             end_stream: false, // PUSH_PROMISE carries a request; it never ends the stream
-            is_request: true,
             disposition: if discard {
                 BlockDisposition::StreamClosed
             } else {

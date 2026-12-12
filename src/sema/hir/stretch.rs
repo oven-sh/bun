@@ -398,7 +398,7 @@ fields! {
     Export { items, stmt, attributes; spec, has_module_specifier, type_only, mode }
     Mapped {
         param, name_ty, ty, members;
-        readonly, optional, is_readonly_with_plus, is_optional_with_plus
+        readonly_token, question_token
     }
     PatProp { key, value, default; name_kind, is_rest, pos, key_pos, end }
     PatElem { pat, default; is_rest, start, end }
@@ -765,8 +765,7 @@ impl Stretch {
             is_flow: _,
             check_directive: _,
             is_forced_module: _,
-            is_script_for_project: _,
-            is_script_with_code: _,
+            script_for_project: _,
             runs_beside_loader: _,
             legacy_decorators: _,
             source_len: _,

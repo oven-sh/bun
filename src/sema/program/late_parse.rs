@@ -2,9 +2,7 @@
 //! checks the file parses, binds and links all of it, so its trees exist for no longer than that task.
 
 use super::{
-    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Sym, TransientKind,
-    WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested,
-    keep_list, rename_private_names, slice_in,
+    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Phase, Sym, TransientKind, WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested, keep_list, rename_private_names, slice_in,
 };
 use crate::bind::{BindExtent, Decl, SymFlags, SymbolId};
 use crate::hir::ArenaFew;
@@ -66,7 +64,7 @@ impl<'s> Files<'s> {
     /// No reference into the `ModuleTrees` of `file` may be alive on any thread.
     #[inline(never)]
     pub unsafe fn parse_leaf(&self, host: &dyn Host, file: FileId) {
-        debug_assert!(self.awaits_parse(file) && self.is_linked);
+        debug_assert!(self.awaits_parse(file) && self.phase == Phase::Linked);
         let (cell, arena) = (&self.modules[file.idx()], self.thread_arena());
         let (path, options) = (cell.file_name(), self.options.for_parsing());
         working_on(Step::Load, path, || {

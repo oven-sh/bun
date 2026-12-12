@@ -273,8 +273,7 @@ bun_spawn::link_impl_ProcessExit! {
     }
 }
 
-use bun_core::output::Destination;
-use bun_core::output::ansi;
+use bun_core::output::{Destination, ansi};
 const COLORS: [&[u8]; 6] = [
     ansi::CYAN.as_bytes(),
     ansi::YELLOW.as_bytes(),

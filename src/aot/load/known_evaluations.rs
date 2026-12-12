@@ -13,12 +13,12 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    ArenaFew, BinOp, CallId, Chain, ExprId, ExprKind, File, FileBuilder, FnBody, FnId, FnKind,
-    Keyword, KnownEvaluation, PatKind, StmtKind, TypeNodeKind, UnOp,
+    ArenaFew, BinOp, CallId, Chain, EvaluatingKind, ExprId, ExprKind, File, FileBuilder, FnBody,
+    FnId, FnKind, Keyword, KnownEvaluation, PatKind, StmtKind, TypeNodeKind, UnOp,
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
-use bun_sema_parser::{AppendedExpression, parse_appended_expressions};
+use bun_sema_parser::{AppendedExpression, AppendedKind, parse_appended_expressions};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::evaluator::{Evaluator, TEXT_PER_SOURCE};
@@ -37,13 +37,6 @@ pub(crate) fn may_need_scope_around(code: &[u8]) -> bool {
 pub(crate) struct CodeBeside<'a> {
     pub path: &'a [u8],
     pub read_file: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum EvaluatingKind {
-    DirectEval,
-    Function,
-    IndirectEval,
 }
 
 struct EvaluatingCall {
@@ -274,12 +267,29 @@ fn text_of_function(arguments: &[Rc<[u8]>]) -> Option<Vec<u8>> {
     )
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TextForm {
+    Function,
+    Expression,
+    Call,
+    Script,
+}
+
+impl TextForm {
+    fn kind(self) -> EvaluatingKind {
+        match self {
+            TextForm::Function => EvaluatingKind::Function,
+            TextForm::Expression | TextForm::Call => EvaluatingKind::DirectEval,
+            TextForm::Script => EvaluatingKind::IndirectEval,
+        }
+    }
+}
+
 struct EvaluatedText {
     call: CallId,
-    kind: EvaluatingKind,
+    form: TextForm,
     arguments: Vec<Rc<[u8]>>,
     text: Vec<u8>,
-    is_call: bool,
 }
 
 const FUNCTION_OF_SCRIPT: (&[u8], &[u8]) = (b"function () {", b"\n}");
@@ -303,15 +313,15 @@ fn is_function_to_compile(
     atoms: &Interner<'_>,
     expressions_before: usize,
     root: ExprId,
-    is_call: bool,
+    form: TextForm,
     other_names: [Atom; 2],
 ) -> bool {
     let function = match file[root].kind {
-        ExprKind::Fn(function) if is_call => match file[function].body {
+        ExprKind::Fn(function) if form == TextForm::Call => match file[function].body {
             FnBody::Expr(body) if matches!(file[body].kind, ExprKind::Call(_)) => function,
             _ => return false,
         },
-        _ if is_call => return false,
+        _ if form == TextForm::Call => return false,
         ExprKind::Fn(function) => function,
         ExprKind::Assign {
             op: None,
@@ -479,9 +489,16 @@ fn append_texts<'s>(
         let Some(text) = text else {
             continue;
         };
-        let is_call = kind == EvaluatingKind::DirectEval
-            && !begins_with_parenthesis(&text)
-            && text.ends_with(b")");
+        let form = match kind {
+            EvaluatingKind::Function => TextForm::Function,
+            EvaluatingKind::DirectEval
+                if !begins_with_parenthesis(&text) && text.ends_with(b")") =>
+            {
+                TextForm::Call
+            }
+            EvaluatingKind::DirectEval => TextForm::Expression,
+            EvaluatingKind::IndirectEval => TextForm::Script,
+        };
         let is_break = |byte: &&u8| matches!(byte, b'\n' | b'\r' | 0xE2);
         let line_breaks = text.iter().filter(is_break).count();
         let number = hir.known_evaluations.len() + texts.len();
@@ -490,10 +507,9 @@ fn append_texts<'s>(
         if has_numbers && is_plain && std::str::from_utf8(&text).is_ok() {
             texts.push(EvaluatedText {
                 call,
-                kind,
+                form,
                 arguments,
                 text,
-                is_call,
             });
         }
     }
@@ -508,10 +524,10 @@ fn append_texts<'s>(
     let expressions: Vec<AppendedExpression> = texts
         .iter()
         .map(|it| {
-            let (before, after) = match it.kind {
-                EvaluatingKind::IndirectEval => FUNCTION_OF_SCRIPT,
-                EvaluatingKind::DirectEval if it.is_call => (FUNCTION_OF_CALL, &[][..]),
-                EvaluatingKind::DirectEval | EvaluatingKind::Function => (&[][..], &[][..]),
+            let (before, after) = match it.form {
+                TextForm::Script => FUNCTION_OF_SCRIPT,
+                TextForm::Call => (FUNCTION_OF_CALL, &[][..]),
+                TextForm::Expression | TextForm::Function => (&[][..], &[][..]),
             };
             source.push(b'\n');
             let start = source.len() as u32;
@@ -523,8 +539,15 @@ fn append_texts<'s>(
             AppendedExpression {
                 start,
                 end: source.len() as u32,
-                is_strict: strict_evals.contains(&it.call),
-                is_in_global_scope: it.kind == EvaluatingKind::IndirectEval,
+                kind: match it.form {
+                    TextForm::Script => AppendedKind::Script,
+                    TextForm::Expression | TextForm::Call if strict_evals.contains(&it.call) => {
+                        AppendedKind::Strict
+                    }
+                    TextForm::Expression | TextForm::Call | TextForm::Function => {
+                        AppendedKind::Sloppy
+                    }
+                },
             }
         })
         .collect();
@@ -536,17 +559,16 @@ fn append_texts<'s>(
         let Some(index) = index.checked_sub(1) else {
             return false;
         };
-        match texts[index].kind {
-            EvaluatingKind::IndirectEval => {
+        match texts[index].form {
+            TextForm::Script => {
                 let is_result_used = used.contains(&texts[index].call);
                 Script::find(file, expressions_before, root).is_some_and(|script| {
                     expressions[index].end == file[root].end
                         && script.is_to_compile(file, atoms, is_result_used)
                 })
             }
-            EvaluatingKind::DirectEval | EvaluatingKind::Function => {
-                let is_call = texts[index].is_call;
-                is_function_to_compile(file, atoms, expressions_before, root, is_call, other_names)
+            form @ (TextForm::Function | TextForm::Expression | TextForm::Call) => {
+                is_function_to_compile(file, atoms, expressions_before, root, form, other_names)
             }
         }
     };
@@ -557,12 +579,11 @@ fn append_texts<'s>(
         let Some((first_expression, mut function)) = found else {
             continue;
         };
-        let is_in_global_scope = evaluated.kind != EvaluatingKind::DirectEval;
-        if is_in_global_scope && file[function].end != place.end {
+        let kind = evaluated.form.kind();
+        if kind != EvaluatingKind::DirectEval && file[function].end != place.end {
             continue;
         }
-        let is_script = evaluated.kind == EvaluatingKind::IndirectEval;
-        if is_script {
+        if kind == EvaluatingKind::IndirectEval {
             rename_commonjs_names(&mut file, atoms, first_expression, function);
             if used.contains(&evaluated.call) {
                 return_last_value(&mut file, function);
@@ -581,14 +602,13 @@ fn append_texts<'s>(
             function,
             first_expression,
             arguments: file.list(&arguments),
-            start: match evaluated.is_call {
-                true => place.start,
-                false => text_start,
+            start: match evaluated.form {
+                TextForm::Call => place.start,
+                TextForm::Function | TextForm::Expression | TextForm::Script => text_start,
             },
             end,
             text_start,
-            is_in_global_scope,
-            is_script,
+            kind,
         });
     }
     if known.is_empty() {

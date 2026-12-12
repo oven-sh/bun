@@ -34,7 +34,7 @@ use bun_sema::check::commit::RefusedInstantiations;
 use bun_sema::check::errors::Checked;
 use bun_sema::check::explain::Explained;
 use bun_sema::check::{Checker, Precedence, Program, Requested, compute_ecma_line_starts};
-use bun_sema::config::{self, ConfigError};
+use bun_sema::config::{self, ConfigError, ConfigErrorKind};
 use bun_sema::content_mapper::{Fidelity, OptionDiagnostic, Processes};
 use bun_sema::hir::{self, FileKind};
 use bun_sema::json::{Json, TsConfigSourceFile};
@@ -4504,7 +4504,10 @@ fn check_with_references(
         if project.files.is_empty() && project.has_references {
             // `upToDateStatusTypeSolution`: there's no program. `buildProject` reports each of
             // `GetConfigFileParsingDiagnostics` as it comes.
-            let errors = project.errors.iter().filter(|e| !e.is_about_options);
+            let errors = project
+                .errors
+                .iter()
+                .filter(|e| e.kind != ConfigErrorKind::Options);
             let mut last = None;
             let diagnostics: Vec<Diagnostic> = errors
                 .map(|error| {
@@ -5421,7 +5424,7 @@ fn check_named_files(
         project
             .errors
             .iter()
-            .filter(|error| !error.is_about_options)
+            .filter(|error| error.kind != ConfigErrorKind::Options)
             .map(config_diagnostic),
     );
     let mut always_reported = report.diagnostics.len();
@@ -5444,7 +5447,7 @@ fn check_named_files(
     let mut about_options: Vec<Diagnostic> = project
         .errors
         .iter()
-        .filter(|error| error.is_about_options)
+        .filter(|error| error.kind == ConfigErrorKind::Options)
         .map(config_diagnostic)
         .collect();
     project.options.lib_dir = match request.libs {

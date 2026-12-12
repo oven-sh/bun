@@ -1,6 +1,8 @@
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 use bun_sys::{self as sys, Fd};
 
+use crate::node::types::Flavor;
+
 // `bun.jsc.WebCore` lives in this crate (not `bun_jsc`); alias so the body can
 // say `webcore::ReadableStream` / `webcore::body::Value`.
 use crate::webcore;
@@ -10,7 +12,6 @@ use crate::webcore::node_types::{PathLike, PathOrFileDescriptor};
 // `bun.jsc.Subprocess.StdioKind` is owned by `process.rs` (defined there to
 // keep `process` leaf; `subprocess` re-exports it).
 use crate::api::bun_process::{Dup2 as ProcessDup2, Stdio as SpawnOptionsStdio, StdioKind};
-use crate::node::types::Flavor;
 
 // `bun.FD.Stdio` (the StdIn/StdOut/StdErr tag enum) is `bun_core::Stdio`,
 // re-exported through `bun_sys`.

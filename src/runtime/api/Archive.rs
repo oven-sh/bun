@@ -2164,11 +2164,17 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
 
 /// One pattern of the `glob` option.
 pub(crate) struct GlobPattern {
-    /// It started with `!`, which isn't part of `glob`.
-    is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
-    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
-    folded: Option<glob::Prepared<Box<[u8]>>>,
+    effect: Effect,
+}
+
+enum Effect {
+    Includes,
+    /// It started with `!`, which isn't part of `glob`.
+    Excludes {
+        /// For what is [`extract::folded`]. Only where file systems usually ignore case.
+        folded: Option<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -2176,29 +2182,38 @@ const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
-        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        let mut pattern = positive.unwrap_or(pattern);
         while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
             pattern = rest;
         }
         GlobPattern {
-            is_negative,
             glob: glob::Prepared::new(pattern.into()),
-            // `[A-Z]` is there to tell case apart.
-            folded: Some(pattern)
-                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
-                .filter(|it| !strings::contains_char(it, b'['))
-                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+            effect: match positive {
+                None => Effect::Includes,
+                Some(_) => Effect::Excludes {
+                    // `[A-Z]` is there to tell case apart.
+                    folded: Some(pattern)
+                        .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
+                        .filter(|it| !strings::contains_char(it, b'['))
+                        .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+                },
+            },
         }
     }
 
     fn excludes(&self, pathname: &[u8]) -> bool {
-        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+        matches!(self.effect, Effect::Excludes { .. })
+            && !self.glob.pattern().is_empty()
+            && self.glob.r#match(pathname).matches()
     }
 }
 
 fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
     let mut folded = None;
-    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    let mut folded_patterns = patterns.iter().filter_map(|it| match &it.effect {
+        Effect::Includes => None,
+        Effect::Excludes { folded } => folded.as_ref(),
+    });
     if USUALLY_IGNORES_CASE
         && folded_patterns.any(|pattern| {
             let folded = folded.get_or_insert_with(|| extract::folded(pathname));
@@ -2224,7 +2239,7 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     let mut matches_positive = false;
 
     for pattern in patterns {
-        if pattern.is_negative {
+        if let Effect::Excludes { .. } = pattern.effect {
             // Negative pattern - if it matches, exclude the file
             if pattern.excludes(pathname) {
                 return false;

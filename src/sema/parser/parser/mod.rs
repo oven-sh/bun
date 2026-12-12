@@ -563,14 +563,20 @@ fn set_language(lx: &mut Lexer<'_>, options: &Options) {
     lx.decodes_ill_formed_text = options.compiles || options.reads_as_bun_run;
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AppendedKind {
+    Sloppy,
+    Strict,
+    /// `require` is a name of the global scope.
+    Script,
+}
+
 /// An expression of a script, at the end of the text of a file that is parsed already.
 #[derive(Copy, Clone)]
 pub struct AppendedExpression {
     pub start: u32,
     pub end: u32,
-    pub is_strict: bool,
-    /// `require` is a name of the global scope.
-    pub is_in_global_scope: bool,
+    pub kind: AppendedKind,
 }
 
 /// `AppendedExpressionFilter(file, expressions_before, expression)`
@@ -624,22 +630,22 @@ pub(crate) fn run_appended(
         let (has_interner, reads_typescript) = (true, false);
         let jsdoc = jsdoc::State::new(&options, has_interner, reads_typescript);
         let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
-        if expression.is_strict {
+        if expression.kind == AppendedKind::Strict {
             parser.context |= ctx::STRICT;
         }
         let parsed = parser.appended_expression();
         (scratch.stacks, scratch.declared) = (parser.s, parser.declared);
         file = parser.f;
-        if expression.is_in_global_scope {
+        if expression.kind == AppendedKind::Script {
             let mut index = 0;
             file.specifier_uses.retain(|it| {
                 index += 1;
                 index <= before.specifier_uses || it.kind != SpecifierKind::RequireCall
             });
         }
-        let allowed_syntax = match expression.is_in_global_scope {
-            true => RARE_SYNTAX_IN_APPENDED_TEXT | rare::DECLARATION_AS_BODY,
-            false => RARE_SYNTAX_IN_APPENDED_TEXT,
+        let allowed_syntax = match expression.kind {
+            AppendedKind::Script => RARE_SYNTAX_IN_APPENDED_TEXT | rare::DECLARATION_AS_BODY,
+            AppendedKind::Sloppy | AppendedKind::Strict => RARE_SYNTAX_IN_APPENDED_TEXT,
         };
         let accepted = parsed.filter(|&expression| {
             file.rare_syntax & !flags.0 & !allowed_syntax == 0

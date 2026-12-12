@@ -621,12 +621,8 @@ impl DevServer {
         } else {
             f.kind = new_kind;
             match server_graph {
-                ServerGraph::Ssr => {
-                    f.is_ssr = true;
-                }
-                ServerGraph::Rsc => {
-                    f.is_rsc = true;
-                }
+                ServerGraph::Ssr => f.is_ssr = true,
+                ServerGraph::Rsc => f.is_rsc = true,
             }
 
             if core::mem::take(&mut f.failed) {

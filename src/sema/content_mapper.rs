@@ -706,6 +706,13 @@ pub trait Transport: Send + Sync {
     fn close(&self);
 }
 
+#[derive(Default, PartialEq)]
+enum FramePart {
+    #[default]
+    Header,
+    Message,
+}
+
 /// `jsonrpc.Reader`: splits what a process writes into messages. Each message follows a header that ends with an empty
 /// line and has a `Content-Length`.
 #[derive(Default)]
@@ -717,8 +724,7 @@ struct FrameDecoder {
     searched: usize,
     /// The `Content-Length` of the header that's being read.
     content_length: u64,
-    /// The header is complete, and its message isn't.
-    is_in_message: bool,
+    reading: FramePart,
 }
 
 impl FrameDecoder {
@@ -734,7 +740,7 @@ impl FrameDecoder {
     /// Returns the next complete message, or `None` if more bytes are needed. The buffer only grows by the bytes that
     /// arrive, whatever length a header announces. An error is the text of the original's error.
     fn next(&mut self) -> Result<Option<&[u8]>, Vec<u8>> {
-        while !self.is_in_message {
+        while self.reading == FramePart::Header {
             let from = self.searched.max(self.consumed);
             let Some(found) = strings::index_of_char_usize(&self.buffer[from..], b'\n') else {
                 self.searched = self.buffer.len();
@@ -746,7 +752,7 @@ impl FrameDecoder {
                 if self.content_length == 0 {
                     return Err(b"jsonrpc: no content length".to_vec());
                 }
-                self.is_in_message = true;
+                self.reading = FramePart::Message;
                 break;
             }
             let Some(colon) = strings::index_of_char_usize(line, b':') else {
@@ -761,7 +767,7 @@ impl FrameDecoder {
         }
         let from = self.consumed;
         self.consumed += self.content_length as usize;
-        (self.content_length, self.is_in_message) = (0, false);
+        (self.content_length, self.reading) = (0, FramePart::Header);
         Ok(Some(&self.buffer[from..self.consumed]))
     }
 }
@@ -1379,8 +1385,16 @@ impl Processes {
 struct ProjectEntry {
     /// `projectHandle`. Empty until the first `openProject`.
     handle: Vec<u8>,
-    is_open: bool,
-    option_diagnostics: Vec<OptionDiagnostic>,
+    state: ProjectState,
+}
+
+#[derive(Default)]
+enum ProjectState {
+    #[default]
+    Closed,
+    Open {
+        option_diagnostics: Vec<OptionDiagnostic>,
+    },
 }
 
 /// The bookkeeping of `fileLoader` about one mapper.
@@ -1540,7 +1554,7 @@ impl<'a> Project<'a> {
         let mut entry = self.entries[mapper_index].lock();
         let initialized = self.processes.connection_for(mapper);
         let initialized = initialized.map_err(TransformError::Initialize)?;
-        if entry.is_open {
+        if let ProjectState::Open { .. } = entry.state {
             return Ok(OpenProject {
                 handle: entry.handle.clone(),
                 initialized,
@@ -1571,10 +1585,10 @@ impl<'a> Project<'a> {
         let response = response.map_err(|_| TransformError::Project(ProjectError::Failed))?;
         let response = response.ok_or(TransformError::Project(ProjectError::MalformedResponse))?;
         let source = &initialized.diagnostic_source;
-        entry.option_diagnostics =
+        let option_diagnostics =
             decode_open_project_result(&response, mapper, mapper_index, source)
                 .map_err(TransformError::Project)?;
-        entry.is_open = true;
+        entry.state = ProjectState::Open { option_diagnostics };
         Ok(OpenProject {
             handle: entry.handle.clone(),
             initialized,
@@ -1586,10 +1600,12 @@ impl<'a> Project<'a> {
         let mut option_diagnostics = Vec::new();
         for (mapper, entry) in self.mappers.iter().zip(&self.entries) {
             let mut entry = entry.lock();
-            if !entry.is_open {
-                continue;
+            match &mut entry.state {
+                ProjectState::Closed => continue,
+                ProjectState::Open {
+                    option_diagnostics: of_project,
+                } => option_diagnostics.append(of_project),
             }
-            option_diagnostics.append(&mut entry.option_diagnostics);
             let handle = Json::String(std::mem::take(&mut entry.handle));
             // Nothing depends on the answer, so this doesn't wait for it. The original does, after it has printed
             // the errors, and never exits if the mapper doesn't answer.

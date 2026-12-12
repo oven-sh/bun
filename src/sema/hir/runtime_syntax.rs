@@ -1,8 +1,7 @@
 use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
     Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
-    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, Span, Stmt, StmtId, StmtKind, Storage,
-    Strictness, VarDeclId, has_body, is_nested_namespace,
+    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId, StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;
@@ -189,11 +188,14 @@ impl<S: Storage> FileIn<S> {
             && statements.all(|statement| self.is_erased_statement(statement))
     }
 
-    pub fn declares_beside_code(&self) -> bool {
-        self.has_typescript_semantics()
-            && self
-                .ids(self.body)
-                .any(|statement| self.is_erased_statement(statement))
+    pub fn script_content(&self) -> ScriptContent {
+        if self.has_typescript_semantics()
+            && (self.ids(self.body)).any(|statement| self.is_erased_statement(statement))
+        {
+            ScriptContent::CodeAndDeclarations
+        } else {
+            ScriptContent::Code
+        }
     }
 
     /// `IsExternalModule`, asked for a `declare module "m"` or a `declare global` at the top of the file. A script for its
@@ -203,7 +205,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn declares_as_script(&self, name: ModuleName) -> bool {
-        self.is_script_for_project && matches!(name, ModuleName::String(_))
+        self.script_for_project.is_some() && matches!(name, ModuleName::String(_))
     }
 
     #[inline]
@@ -240,7 +242,7 @@ impl File<'_> {
     pub fn makes_sloppy_functions(&self) -> bool {
         self.known_evaluations
             .iter()
-            .any(|it| it.is_in_global_scope)
+            .any(|it| it.is_in_global_scope())
     }
 
     pub fn set_strict(&mut self) {
@@ -249,7 +251,7 @@ impl File<'_> {
         let is_made_by_function = |start: u32| {
             let count = evaluations.partition_point(|it| it.start <= start);
             let evaluation = evaluations[..count].last();
-            evaluation.is_some_and(|it| it.is_in_global_scope && start < it.end)
+            evaluation.is_some_and(|it| it.is_in_global_scope() && start < it.end)
         };
         for function in self.fns.iter_mut() {
             if !is_made_by_function(function.start) {

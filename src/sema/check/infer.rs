@@ -112,6 +112,8 @@ pub(super) struct Inference {
     visited: SmallVec<[(InferenceKey, i32); 4]>,
     /// The index of each key in `visited`, once there are `VISITED_INDEX_FROM` of them.
     visited_index: FxHashMap<InferenceKey, u32>,
+    /// The keys that are in `visited` only if an inference goes on that `Checker::finds_nothing_more` has tried.
+    doubtful: Vec<InferenceKey>,
     /// Each type with its push number. See `is_at_least_as_new`.
     source_stack: SmallVec<[(TypeId, u32); 8]>,
     target_stack: SmallVec<[(TypeId, u32); 8]>,
@@ -170,6 +172,7 @@ impl Inference {
             inference_priority: PRIORITY_MAX,
             visited: SmallVec::new(),
             visited_index: FxHashMap::default(),
+            doubtful: Vec::new(),
             source_stack: SmallVec::new(),
             target_stack: SmallVec::new(),
             expanding: 0,
@@ -214,6 +217,7 @@ impl Inference {
             inference_priority,
             visited,
             visited_index,
+            doubtful,
             source_stack,
             target_stack,
             expanding,
@@ -240,6 +244,7 @@ impl Inference {
         candidates.clear();
         visited.clear();
         visited_index.clear();
+        doubtful.clear();
         source_stack.clear();
         target_stack.clear();
         inferred_type_params.clear();
@@ -345,6 +350,7 @@ impl<'p, 's> Checker<'p, 's> {
         n.contra = contra;
         n.bivariant = false;
         n.visited.clear();
+        n.doubtful.clear();
         if !n.visited_index.is_empty() {
             n.visited_index.clear();
         }
@@ -836,6 +842,13 @@ impl<'p, 's> Checker<'p, 's> {
             n.inference_priority = n.inference_priority.min(visited[seen].1);
             return;
         }
+        if !n.doubtful.is_empty() && n.doubtful.contains(&key) {
+            cold_path();
+            match n.trial {
+                Trial::None => self.task.discard_until_recheck(),
+                Trial::Left(_) | Trial::Failed => n.trial = Trial::Failed,
+            }
+        }
         let slot = n.visited.len();
         n.visited.push((key, PRIORITY_CIRCULARITY));
         if n.visited.len() == VISITED_INDEX_FROM {
@@ -883,9 +896,11 @@ impl<'p, 's> Checker<'p, 's> {
                 cold_path();
                 stops_here = match n.trial {
                     Trial::None => {
-                        let knows_order = self.has_ordered_member_types || !self.task.commits();
+                        let is_kept = self.has_ordered_member_types
+                            || !self.task.shares_what_it_stores()
+                            || (self.task.file).is_none_or(|file| self.sees_earlier_visits(file));
                         let makes_no_difference =
-                            !knows_order && self.finds_nothing_more(n, source, target, action);
+                            !is_kept && self.finds_nothing_more(n, source, target, action);
                         if !makes_no_difference {
                             self.decide_expanding(n, callee);
                         }
@@ -921,7 +936,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if the inference between `source` and `target`, which `invoke_once` has pushed, leaves `n` as it would be without
     /// it: whatever it finds has been found further out on the stacks. That's so for `map: Map<K, V>` in the type of
     /// `forEach`, in the inference from a type that extends `Map<string, number>` to `ReadonlyMap<K, V>`.
-    /// Otherwise it changes nothing.
+    ///
+    /// Only for a visit that `ByRequest::Exactly` discards. Nobody knows then whether TypeScript goes on here. If what
+    /// comes later in the visit depends on that, it's discarded there (`Inference::doubtful`, `may_lack_requests`).
     fn finds_nothing_more(
         &mut self,
         n: &mut Inference,
@@ -930,20 +947,22 @@ impl<'p, 's> Checker<'p, 's> {
         action: fn(&mut Self, &mut Inference, TypeId, TypeId),
     ) -> bool {
         const MOST_UNDECIDED: u32 = 64;
+        self.may_lack_requests = true;
         let before = self.with_candidates(n, |_, n| n.candidates.clone());
-        let (visited, requests) = (n.visited.len(), self.requests_noted());
+        let (visited, cycles) = (n.visited.len(), (self.cycles, self.taints));
         n.trial = Trial::Left(MOST_UNDECIDED);
         action(self, n, source, target);
         let has_failed = std::mem::replace(&mut n.trial, Trial::None) == Trial::Failed;
         let finds_nothing = !has_failed
+            && cycles == (self.cycles, self.taints)
             && n.inference_priority == PRIORITY_CIRCULARITY
             && self.with_candidates(n, |_, n| {
                 (n.candidates.iter().zip(&before)).all(|(now, before)| now.infers_like(before))
             });
         for (key, _) in n.visited.drain(visited..) {
             n.visited_index.remove(&key);
+            n.doubtful.push(key);
         }
-        self.forget_requests_since(requests);
         if !finds_nothing {
             self.with_candidates(n, |_, n| n.candidates = before);
             n.inference_priority = PRIORITY_MAX;

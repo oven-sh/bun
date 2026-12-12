@@ -5852,13 +5852,6 @@ impl<'p, 's> Checker<'p, 's> {
         (noted + self.generators_compared.len()) as u32
     }
 
-    /// Makes `requests_noted` return `noted` again.
-    pub(super) fn forget_requests_since(&mut self, noted: u32) {
-        self.member_types_asked.retain(|_, asked| *asked < noted);
-        self.iterations_asked.retain(|_, asked| *asked < noted);
-        self.generators_compared.retain(|it| it.2 < noted);
-    }
-
     /// Notes that the check of the visited file compares `generator`, the type of the generator `func`, with `annotation`,
     /// the type of its return type annotation (`check_generator_return_annotation`). That asks for the types of the
     /// annotation's methods, unless `isRelatedTo` finds its result. It stores two references with their type parameters
@@ -6018,6 +6011,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let of_t = self.first_request_for(t, stacks, callee)?;
         let of_last = self.first_request_for(last, stacks, callee)?;
+        if self.may_lack_requests {
+            cold_path();
+            self.task.discard_until_recheck();
+        }
         // What the visit has asked for depends on which nodes of the file the checks of other files have evaluated.
         if !std::mem::replace(&mut self.has_ordered_member_types, true)
             && let Some(file) = self.task.file

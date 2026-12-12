@@ -49,3 +49,27 @@ export const withoutAccess: null = unwrap(unread);
     let errors = errors.map(str::to_owned).to_vec();
     assert_eq!(checked, [(0, errors.clone()), (1, errors)]);
 }
+
+// `take` makes the inference again that comes after `forEach` of `Table<string, number>` in the inference from `table`,
+// unless that one has gone on.
+#[test]
+fn a_file_is_checked_again_where_an_inference_comes_to_the_same_types_another_way() {
+    let checked = check_in_both_orders(
+        "interface ReadonlyTable<K, V> { forEach(callback: (value: V, key: K, table: ReadonlyTable<K, V>) => void): void }
+interface Table<K, V> { forEach(callback: (value: V, key: K, table: Table<K, V>) => void): void }
+interface Table<K, V> { own?: number }
+interface Symbols extends Table<string, number> {}
+type Callback<F> = F extends (callback: infer C) => void ? C : never;
+interface Source { table: Symbols; take(callback: Callback<Table<string, number>[\"forEach\"]>): void }
+interface Target<K, V> {
+  table: ReadonlyTable<K, V>;
+  take(callback: Callback<ReadonlyTable<K, V>[\"forEach\"]>): void;
+}
+declare const source: Source;
+declare function entry<K, V>(target: Target<K, V>): [K, V];
+export const found: null = entry(source);
+",
+    );
+    let error = "Type '[string, number]' is not assignable to type 'null'.".to_owned();
+    assert_eq!(checked, [(0, vec![error.clone()]), (1, vec![error])]);
+}

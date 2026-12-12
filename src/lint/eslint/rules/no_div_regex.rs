@@ -38,7 +38,7 @@ impl Rule for NoDivRegex {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if e.text().get(1) != Some(&b'=') || cx.language().is_oxlint && oxlint_has_quantifier_at(e.text(), 2) {
+        if e.text().get(1) != Some(&b'=') || cx.language().is_oxlint() && oxlint_has_quantifier_at(e.text(), 2) {
             return;
         }
         let start = e.span().start;

@@ -33,7 +33,8 @@ use super::ast::Numbered;
 use super::wire::{self, push_list};
 use crate::ast::{File, Node};
 use crate::estree::{Dialect, Field, NodeType, VNode, Value};
-use crate::language::{Global, SourceType};
+use crate::language::{Global, SourceType, Tool};
+use crate::linter::globals::LibDefinition;
 use crate::semantic::{Declaration, DeclarationKind, Reference, ReferenceFlags, Scope, ScopeKind};
 use crate::span::Span;
 use crate::utils::estree_compat::normalize;
@@ -449,7 +450,7 @@ impl<'t, 'a> Tree<'t, 'a> {
     }
 
     /// Fills in `node`, `parent`, `index` and the flags of a definition from its kind and its name.
-    fn complete(&self, definition: &mut DefinitionRecord, is_espree: bool) {
+    fn complete(&self, definition: &mut DefinitionRecord, dialect: Dialect) {
         let name = definition.name;
         let name_parent = self.parent(name);
         let is = |kind: DeclarationKind| definition.kind == kind as u32;
@@ -474,7 +475,7 @@ impl<'t, 'a> Tree<'t, 'a> {
             (name_parent, NONE)
         };
         let is_parameter = is(DeclarationKind::Parameter);
-        if is_espree && is(DeclarationKind::Variable) {
+        if dialect == Dialect::Espree && is(DeclarationKind::Variable) {
             definition.index = self.index_in(parent, Field::Declarations, node);
             definition.declaration_kind = match self.field(parent, Field::Kind) {
                 Value::Str(b"var") => 1,
@@ -486,7 +487,7 @@ impl<'t, 'a> Tree<'t, 'a> {
             };
         }
         if is_parameter {
-            if is_espree {
+            if dialect == Dialect::Espree {
                 let mut parameter = name;
                 while parameter != NONE && self.parent(parameter) != node {
                     parameter = self.parent(parameter);
@@ -851,9 +852,9 @@ fn group(keys: &[u32], values: &[u32], count: usize, lists: &mut Vec<u32>) -> Ve
 /// A file's scope data while it's being built.
 struct Builder<'t, 'a> {
     tree: Tree<'t, 'a>,
-    /// The scopes follow `eslint-scope`. Otherwise they follow typescript-eslint.
-    is_espree: bool,
-    is_oxlint: bool,
+    /// With espree the scopes follow `eslint-scope`. Otherwise they follow typescript-eslint.
+    dialect: Dialect,
+    tool: Tool,
     scopes: Vec<ScopeRecord>,
     /// How many of `variables` the file declares.
     declared: u32,
@@ -908,7 +909,7 @@ fn is_strict_for_oxlint(scope: Scope, known: &mut Vec<Option<bool>>) -> bool {
 /// `arguments` variable. A `var arguments` is that same variable.
 fn has_file_level_arguments<'a>(file: &'a File<'a>, scope: Scope<'a>) -> bool {
     scope.kind() == ScopeKind::Module
-        && file.language().is_oxlint
+        && file.language().is_oxlint()
         && crate::utils::oxlint::source_type(file) == SourceType::CommonJs
         && !scope.symbols().any(|it| it.name().bytes() == b"arguments")
 }
@@ -926,7 +927,7 @@ impl<'t, 'a> Builder<'t, 'a> {
         // treats the file as a module. A plugin has to see what oxlint shows it: a script's top level is in the global
         // scope, and a CommonJS file's top level is in a function scope, which has `arguments`.
         let oxlint_source_type =
-            (file.language().is_oxlint).then(|| crate::utils::oxlint::source_type(file));
+            (file.language().is_oxlint()).then(|| crate::utils::oxlint::source_type(file));
         let is_not_module = oxlint_source_type.is_some_and(|it| it != SourceType::Module);
         let (is_script, is_commonjs) = (
             oxlint_source_type == Some(SourceType::Script),
@@ -1042,9 +1043,9 @@ impl<'t, 'a> Builder<'t, 'a> {
                 self.add_late(it, &mut is_first_to_const);
             }
             // oxlint matches globals by name. See `add_oxlint_globals`.
-            let global = match self.is_oxlint {
-                true => None,
-                false => reference.global(),
+            let global = match self.tool {
+                Tool::Oxlint => None,
+                Tool::Eslint => reference.global(),
             };
             if let Some(global) = global
                 && seen.insert(reference.name().atom())
@@ -1053,13 +1054,13 @@ impl<'t, 'a> Builder<'t, 'a> {
                     | (u32::from(global.is_value) * IS_VALUE)
                     | (u32::from(global.is_exported) * (IS_USED | IS_EXPORTED))
                     | (u32::from(global.is_writable) * IS_WRITABLE)
-                    | (u32::from(global.is_in_lib) * IS_IN_LIB)
-                    | (u32::from(!global.is_only_in_lib) * IS_CONFIGURED);
+                    | (u32::from(global.lib != LibDefinition::Absent) * IS_IN_LIB)
+                    | (u32::from(global.lib != LibDefinition::Sole) * IS_CONFIGURED);
                 self.referenced_globals
                     .push((self.references.len() as u32, flags));
             }
             let unwrap_jsdoc_casts = id(reference.write_expr().and_then(expression));
-            let is_partial = self.is_espree
+            let is_partial = self.dialect == Dialect::Espree
                 && reference.flags().contains(ReferenceFlags::WRITE)
                 && self.tree.is_partial_write(identifier, unwrap_jsdoc_casts);
             let from = scope_index(reference.scope());
@@ -1110,7 +1111,7 @@ impl<'t, 'a> Builder<'t, 'a> {
         flags: ReferenceFlags,
         from: u32,
     ) -> (u32, u32) {
-        if self.is_espree {
+        if self.dialect == Dialect::Espree {
             return (NONE, 0);
         }
         if flags.contains(ReferenceFlags::TYPE) {
@@ -1129,7 +1130,7 @@ impl<'t, 'a> Builder<'t, 'a> {
     /// with the libraries.
     fn references_to_const(&self) -> Vec<ReferenceRecord<'t>> {
         let mut found = Vec::new();
-        if self.is_espree {
+        if self.dialect == Dialect::Espree {
             return found;
         }
         // Keyed by block: the innermost scope.
@@ -1178,7 +1179,7 @@ impl<'t, 'a> Builder<'t, 'a> {
     /// Puts the references in the order the scope manager creates them. Returns `scopeManager.scopes` in its order.
     fn order_as_visited(&mut self) -> Vec<u32> {
         let members = self.tree.computed_members_in_patterns();
-        if self.is_espree && members.is_empty() {
+        if self.dialect == Dialect::Espree && members.is_empty() {
             return (0..self.scopes.len() as u32).collect();
         }
         let node_count = self.tree.nodes.len();
@@ -1192,7 +1193,7 @@ impl<'t, 'a> Builder<'t, 'a> {
         for id in members {
             order.swap(id + 1, self.tree.last(id + 1), self.tree.last(id));
         }
-        if !self.is_espree {
+        if self.dialect == Dialect::TypeScript {
             order.run();
         }
         if references.has_moved {
@@ -1287,14 +1288,14 @@ impl<'t, 'a> Builder<'t, 'a> {
 
     fn complete_definitions(&mut self) {
         for variable in &self.variables {
-            let lacks_parent =
-                self.is_espree && self.scopes[variable.scope as usize].is(ScopeKind::Class);
+            let lacks_parent = self.dialect == Dialect::Espree
+                && self.scopes[variable.scope as usize].is(ScopeKind::Class);
             for at in variable.first_definition..variable.end_definition {
                 let definition = &mut self.definitions[at as usize];
                 if definition.name == NONE {
                     continue;
                 }
-                self.tree.complete(definition, self.is_espree);
+                self.tree.complete(definition, self.dialect);
                 if lacks_parent && definition.kind == DeclarationKind::ClassName as u32 {
                     definition.flags |= LACKS_PARENT;
                 }
@@ -1319,14 +1320,14 @@ impl<'t, 'a> Builder<'t, 'a> {
         // A function has its `arguments` before anything is declared in it, and oxlint treats a CommonJS file as a
         // function.
         let is_arguments = |it: &u32| self.variables[*it as usize].text == b"arguments";
-        if self.is_oxlint
+        if self.tool == Tool::Oxlint
             && record.block == 0
             && let Some(at) = variables.iter().position(is_arguments)
         {
             variables[..=at].rotate_right(1);
         }
         // typescript-eslint visits a function's type parameters after its parameters.
-        let has_type_parameters = !self.is_espree
+        let has_type_parameters = self.dialect == Dialect::TypeScript
             && record.is(ScopeKind::Function)
             && self.tree.has_node(record.block, Field::TypeParameters);
         if !has_type_parameters {
@@ -1456,7 +1457,7 @@ impl<'t, 'a> Builder<'t, 'a> {
         configured: &'t ConfiguredGlobals,
         variables: &mut Vec<u32>,
     ) {
-        if self.is_oxlint {
+        if self.tool == Tool::Oxlint {
             return self.add_oxlint_globals(configured, variables);
         }
         // Each name's variable so far. Configured names are found by index, so a file only hashes the names that it
@@ -1671,9 +1672,9 @@ impl<'t, 'a> Builder<'t, 'a> {
     fn references_by_variable(&mut self) -> Vec<u32> {
         // A reference that only resolves to a declared variable by name isn't in that variable's references. With
         // oxlint it is.
-        let declared_end = match self.is_oxlint {
-            true => 0,
-            false => self.declared_end(),
+        let declared_end = match self.tool {
+            Tool::Oxlint => 0,
+            Tool::Eslint => self.declared_end(),
         };
         let keys: Vec<u32> = (self.references.iter())
             .map(
@@ -1725,7 +1726,7 @@ impl<'t, 'a> Builder<'t, 'a> {
             };
             sort::sort_indices(&mut values, &mut |a, b| time_of(a).cmp(&time_of(b)));
         }
-        if !self.is_espree {
+        if self.dialect == Dialect::TypeScript {
             // typescript-eslint resolves a reference if the libraries allow that use of the name. `Promise` is only a
             // type in the first library that has it. ESLint resolves the rest afterwards. oxlint has no libraries.
             let (first, rest): (Vec<u32>, Vec<u32>) = values.iter().partition(|&&it| {
@@ -1736,7 +1737,8 @@ impl<'t, 'a> Builder<'t, 'a> {
                         || is(ReferenceFlags::TYPE) && self.accepts(reference.variable, IS_TYPE)
                         || is(ReferenceFlags::VALUE) && self.accepts(reference.variable, IS_VALUE)
                 };
-                reference.flags & TO_GLOBAL == 0 || !self.is_oxlint && is_known_to_libraries()
+                reference.flags & TO_GLOBAL == 0
+                    || self.tool == Tool::Eslint && is_known_to_libraries()
             });
             values = [first, rest].concat();
         }
@@ -1802,9 +1804,9 @@ impl<'t, 'a> Builder<'t, 'a> {
         // `eslint-scope` also creates one for a global from the config. ESLint removes it from `globalScope.implicit`
         // again, but `getDeclaredVariables()` still finds it.
         // typescript-eslint doesn't create one for a name that the file declares in the global scope.
-        let declared_end = match self.is_oxlint {
-            true => self.declared_end(),
-            false => 0,
+        let declared_end = match self.tool {
+            Tool::Oxlint => self.declared_end(),
+            Tool::Eslint => 0,
         };
         let to_globals = (0..self.references.len() as u32)
             .filter(|&it| {
@@ -1900,10 +1902,10 @@ impl Builder<'_, '_> {
 
     fn shape_of(&self, variable: &VariableRecord) -> u32 {
         let has = |flag: u32| variable.flags & flag != 0;
-        let is_lib = !self.is_espree && has(IS_IN_LIB);
+        let is_lib = self.dialect == Dialect::TypeScript && has(IS_IN_LIB);
         (u32::from(variable.settings & HAS_SETTING != 0 && !is_lib) * SHAPE_GLOBAL)
             | (u32::from(is_lib) * SHAPE_LIB)
-            | (u32::from(self.is_espree && has(IS_USED)) * SHAPE_USED)
+            | (u32::from(self.dialect == Dialect::Espree && has(IS_USED)) * SHAPE_USED)
             | (u32::from(has(IS_EXPORTED)) * SHAPE_EXPORTED)
     }
 
@@ -1993,8 +1995,8 @@ pub(super) fn write<'t, 'a>(
     let _scopes = file.with_eslint_scopes();
     let mut builder = Builder {
         tree: Tree::new(numbered),
-        is_espree: Dialect::of(file) == Dialect::Espree,
-        is_oxlint: file.language().is_oxlint,
+        dialect: Dialect::of(file),
+        tool: file.language().tool(),
         scopes: Vec::new(),
         declared: 0,
         variables: Vec::new(),
@@ -2017,7 +2019,7 @@ pub(super) fn write<'t, 'a>(
     let mut global_variables: Vec<u32> = (0..end_of_global).collect();
     builder.add_globals(file, offsets, configured, &mut global_variables);
     builder.set_stack();
-    if builder.is_espree {
+    if builder.dialect == Dialect::Espree {
         builder.find_this_and_arguments();
     }
 

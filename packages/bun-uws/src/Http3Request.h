@@ -5,6 +5,7 @@
 #include "Utilities.h"
 
 
+#include <span>
 #include <string_view>
 #include <utility>
 
@@ -123,16 +124,7 @@ struct Http3Request {
         return {};
     }
 
-    /* :authority, or the Host field that stands in for it, comes last as "host". */
-    template <typename Fn> void forEachHeader(Fn &&fn) {
-        for (unsigned int i = 0; i < headerCount; i++) {
-            const us_quic_header_t *h = &headers[i];
-            std::string_view name{h->name, h->name_len};
-            if (name[0] == ':' || name == "host") continue;
-            fn(name, std::string_view{h->value, h->value_len});
-        }
-        fn(std::string_view{"host"}, authority);
-    }
+    std::span<const us_quic_header_t> getHeaders() { return {headers, headerCount}; }
 
     void setParameters(std::pair<int, std::string_view *> p) { params = p; }
     std::string_view getParameter(unsigned short index) {

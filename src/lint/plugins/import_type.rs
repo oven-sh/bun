@@ -4,6 +4,7 @@ use crate::import_package_path::file_package_path;
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::Settings;
 use bun_core::strings;
+use bun_lint::modules::ModuleSystem;
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::utils::node::is_builtin_module;
@@ -214,10 +215,10 @@ impl<'a> ImportTypes<'a> {
     }
 
     /// `importType(name, context)`
-    pub(crate) fn of_name(&self, name: &[u8], is_require: bool) -> ImportType {
+    pub(crate) fn of_name(&self, name: &[u8], module_system: ModuleSystem) -> ImportType {
         let path = OnceCell::new();
         self.type_test(name, &|| {
-            path.get_or_init(|| self.resolvers.resolve(self.file, name, is_require))
+            path.get_or_init(|| self.resolvers.resolve(self.file, name, module_system))
         })
     }
 }

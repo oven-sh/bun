@@ -9,7 +9,7 @@ use crate::builtins::id::BuiltinId;
 use crate::builtins::{Intrinsic, Resolved};
 use crate::ir::{TypeId, TypeTable};
 use crate::lower::expression::{find_constant, is_decided};
-use crate::lower::operator::{OperatorClass, classify_operator};
+use crate::lower::operator::{EqualityKind, OperatorClass, classify_operator};
 use crate::lower::{FileLowering, FunctionLowering, scope};
 
 #[derive(Copy, Clone, Debug)]
@@ -68,10 +68,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             {
                 LeafTest::Truthiness
             }
-            OperatorClass::Equality {
-                is_loose,
-                is_negated,
-            } => self.classify_equality(op, is_loose, is_negated, left, right),
+            OperatorClass::Equality { kind, is_negated } => {
+                self.classify_equality(op, kind, is_negated, left, right)
+            }
             OperatorClass::Ordering => self
                 .classify_typeof_order(op, left, right)
                 .unwrap_or(LeafTest::Comparison { op, left, right }),
@@ -138,7 +137,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn classify_equality(
         &self,
         op: BinOp,
-        is_loose: bool,
+        kind: EqualityKind,
         is_negated: bool,
         left: ExprId,
         right: ExprId,
@@ -159,7 +158,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             });
         }
         for (side, other) in sides {
-            let Some(tested) = file.find_nullish_type(side, is_loose) else {
+            let Some(tested) = file.find_nullish_type(side, kind) else {
                 continue;
             };
             if find_constant(file, other).is_none() {
@@ -246,9 +245,11 @@ fn typeof_test(operand: ExprId, name: Atom, is_negated: bool) -> Option<LeafTest
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn find_nullish_type(&self, side: ExprId, is_loose: bool) -> Option<TypeId> {
+    fn find_nullish_type(&self, side: ExprId, kind: EqualityKind) -> Option<TypeId> {
         match find_constant(self, side)? {
-            Constant::Null | Constant::Undefined if is_loose => Some(TypeTable::NULLISH),
+            Constant::Null | Constant::Undefined if kind == EqualityKind::Loose => {
+                Some(TypeTable::NULLISH)
+            }
             Constant::Null => Some(TypeTable::NULL),
             Constant::Undefined => Some(TypeTable::UNDEFINED),
             Constant::Boolean(_)

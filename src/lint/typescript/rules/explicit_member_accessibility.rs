@@ -46,7 +46,7 @@ fn report_missing<'a>(
     name: Cow<'a, [u8]>,
     cx: &Cx<'a, ExplicitMemberAccessibility>,
 ) {
-    let report_span = if cx.language().is_oxlint { key() } else { None }.unwrap_or_else(&head);
+    let report_span = if cx.language().is_oxlint() { key() } else { None }.unwrap_or_else(&head);
     let report = cx
         .report(report_span, MISSING_ACCESSIBILITY)
         .called_with(node);
@@ -100,9 +100,9 @@ impl ExplicitMemberAccessibility {
             return;
         }
         // oxlint prints a string key without quotes, and prints no name for a computed key.
-        let name = match cx.language().is_oxlint {
-            true => Cow::Borrowed(utils::oxlint::member_key_name(member).unwrap_or_default()),
-            false => get_name_from_member(member).name,
+        let name = match cx.language().tool() {
+            Tool::Oxlint => Cow::Borrowed(utils::oxlint::member_key_name(member).unwrap_or_default()),
+            Tool::Eslint => get_name_from_member(member).name,
         };
         if member.kind() != MemberKind::Property
             && self.ignored_method_names.iter().any(|it| **it == *name)

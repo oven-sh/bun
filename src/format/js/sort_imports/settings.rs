@@ -245,16 +245,10 @@ impl Settings {
                         ianvs::BUILTIN_MODULES => Matcher::Builtin,
                         ianvs::TYPES => Matcher::Types,
                         text => match strings::index_of(text, ianvs::TYPES) {
-                            Some(at) => Matcher::Regex {
-                                regex: Box::new(regex(
-                                    &[&text[..at], &text[at + ianvs::TYPES.len()..]].concat(),
-                                )?),
-                                is_for_types: true,
-                            },
-                            None => Matcher::Regex {
-                                regex: Box::new(regex(text)?),
-                                is_for_types: false,
-                            },
+                            Some(at) => Matcher::TypesRegex(Box::new(regex(
+                                &[&text[..at], &text[at + ianvs::TYPES.len()..]].concat(),
+                            )?)),
+                            None => Matcher::Regex(Box::new(regex(text)?)),
                         },
                     },
                     same_as: order

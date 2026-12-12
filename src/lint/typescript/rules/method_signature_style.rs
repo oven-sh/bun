@@ -2,9 +2,15 @@ use bun_lint::prelude::*;
 use bun_lint::utils::ts_utils::for_each_child_estree;
 use bun_lint::utils::visible::is_only_declaration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Property,
+    Method,
+}
+
 /// Enforce using a particular method signature syntax.
 pub struct MethodSignatureStyle {
-    is_method: bool,
+    style: Style,
 }
 
 const CONVERT_TO_METHOD_SIGNATURE: &Message = &Message::new(
@@ -208,12 +214,12 @@ impl Rule for MethodSignatureStyle {
 
     fn new(options: &Options) -> Self {
         MethodSignatureStyle {
-            is_method: options.str(0) == Some("method"),
+            style: if options.str(0) == Some("method") { Style::Method } else { Style::Property },
         }
     }
 
     fn member<'a>(&self, member: Member<'a>, cx: &mut Cx<'a, Self>) {
-        if self.is_method {
+        if self.style == Style::Method {
             self.check_property(member, cx);
         } else {
             self.check_method(member, cx);

@@ -195,7 +195,7 @@ impl<'a> Rules<'_, 'a, '_> {
             })
             .unwrap_or_else(|| Attachment::trailing(Owner::Node(pattern)));
         Some(Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..attachment
         })
     }
@@ -234,7 +234,10 @@ impl<'a> Rules<'_, 'a, '_> {
         };
         // A `prettier-ignore` comment there ignores only the body of a function.
         (is_body && self.is_directly_before(body)).then(|| Attachment {
-            is_unignored: !matches!(body, Owner::Node(N::FunctionBody(_))),
+            ignore: match body {
+                Owner::Node(N::FunctionBody(_)) => IgnoreEffect::None,
+                _ => IgnoreEffect::Unignored,
+            },
             ..Attachment::leading(body)
         })
     }
@@ -278,7 +281,7 @@ impl<'a> Rules<'_, 'a, '_> {
             && (is_after_class_keyword
                 || (self.context.text_position == OwnLine && class.extends().is_some()));
         is_before_implements.then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::dangling_with_marker(Owner::Node(node), Marker::Implements)
         })
     }
@@ -436,7 +439,7 @@ impl<'a> Rules<'_, 'a, '_> {
         specifier: N<'a>,
     ) -> Option<Attachment<'a>> {
         (self.context.text_position != Remaining).then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::leading(Owner::Node(specifier))
         })
     }
@@ -533,7 +536,7 @@ impl<'a> Rules<'_, 'a, '_> {
             && !self.prev_token_ends_with(b')')
         {
             return Some(Attachment {
-                is_unignored: true,
+                ignore: IgnoreEffect::Unignored,
                 ..Attachment::leading(self.cx.owner_of_stmt(body))
             });
         }
@@ -603,7 +606,7 @@ impl<'a> Rules<'_, 'a, '_> {
     fn handle_labeled_statement_comments_for_oxfmt(&self) -> Option<Attachment<'a>> {
         match self.following_node {
             Some(body) if self.is_directly_before(body) => Some(Attachment {
-                is_unignored: true,
+                ignore: IgnoreEffect::Unignored,
                 ..Attachment::leading(body)
             }),
             _ => self.preceding_node.map(Attachment::trailing),
@@ -633,7 +636,7 @@ impl<'a> Rules<'_, 'a, '_> {
         match self.preceding_node {
             Some(test) => Some(Attachment::trailing(test)),
             None => Some(Attachment {
-                is_unignored: true,
+                ignore: IgnoreEffect::Unignored,
                 ..Attachment::leading(block)
             }),
         }
@@ -1385,7 +1388,7 @@ impl<'a> Rules<'_, 'a, '_> {
                 N::ReturnStatement(_) | N::ThrowStatement(_)
             ))
         .then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::leading(Owner::Node(sequence))
         })
     }
@@ -1794,7 +1797,7 @@ impl<'a> Rules<'_, 'a, '_> {
     pub(super) fn handle_ignore_comment_in_jsx_spread_for_oxfmt(&self) -> Option<Attachment<'a>> {
         let argument = self.following_node?;
         self.context.is_ignore_comment.then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::leading(argument)
         })
     }
@@ -1817,7 +1820,7 @@ impl<'a> Rules<'_, 'a, '_> {
             Some(Owner::Node(N::JSXAttribute(_) | N::JSXSpreadAttribute(_)))
         );
         (is_after_attribute && self.prev_token_ends_with(b'/')).then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::dangling(Owner::Node(opening_element))
         })
     }
@@ -1829,7 +1832,7 @@ impl<'a> Rules<'_, 'a, '_> {
     ) -> Option<Attachment<'a>> {
         let preceding_node = self.preceding_node?;
         (self.context.is_ignore_comment && self.next_token_starts_with(b'|')).then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::trailing(preceding_node)
         })
     }

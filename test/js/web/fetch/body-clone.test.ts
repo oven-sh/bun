@@ -876,7 +876,7 @@ describe("clone() throws when the body is disturbed or locked", () => {
   });
 
   // `routes:` handlers receive a BunRequest subclass whose own `clone` is a
-  // separate native entry point (JSBunRequest::clone -> Request__clone) from
+  // separate native entry point (BunRequest::clone) from
   // Request.prototype.clone; it must run the same usability check.
   test("Bun.serve routes: clone() of an already-read BunRequest throws", async () => {
     const results: string[] = [];
@@ -1082,7 +1082,7 @@ describe.concurrent("clone() after `.body` was observed returns a fresh tee bran
   }
 
   // `routes:` handlers receive a BunRequest subclass whose own `clone` is a
-  // separate native entry point (JSBunRequest::clone -> Request__clone); it
+  // separate native entry point (BunRequest::clone); it
   // must repoint the source's cached `.body` the same way.
   test("Bun.serve routes: BunRequest observe+clone yields a fresh tee branch carrying the full payload", async () => {
     const { promise, resolve, reject } = Promise.withResolvers<void>();

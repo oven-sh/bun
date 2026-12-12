@@ -1160,7 +1160,7 @@ impl<'a> PackageInstaller<'a> {
             && !may_fold(alias)
             // Another install is running in this project. Two installs that both link in batches
             // would keep replacing each other's packages.
-            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy)
+            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy())
             // Placing a trusted package and listing its scripts is one step, because a failed
             // install removes the listed packages.
             && !(self.trusted_dependencies_from_update_requests).contains(&package_id)
@@ -1241,7 +1241,7 @@ impl<'a> PackageInstaller<'a> {
             .staging_lock
             .as_ref()
             .expect("taken for the first job")
-            .mode;
+            .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
             staging,
@@ -2046,7 +2046,7 @@ impl<'a> PackageInstaller<'a> {
                     let staging = self
                         .staging_lock
                         .get_or_insert_with(package_install::StagingLock::acquire)
-                        .mode;
+                        .mode();
 
                     if resolution.tag == resolution::Tag::Root
                         || (resolution.tag == resolution::Tag::Folder

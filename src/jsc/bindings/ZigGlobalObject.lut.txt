@@ -57,8 +57,8 @@
   ErrorEvent                      Bun::Bindgen::Generated::Event::getErrorEventConstructor PropertyCallback
   Event                           Bun::Bindgen::Generated::Event::getEventConstructor PropertyCallback
   EventTarget                     Bun::Bindgen::Generated::EventTarget::getEventTargetConstructor PropertyCallback
-  FormData                        DOMFormDataConstructorCallback                       PropertyCallback
-  Headers                         FetchHeadersConstructorCallback                      PropertyCallback
+  FormData                        Bun::Bindgen::Generated::FormData::getFormDataConstructor PropertyCallback
+  Headers                         Bun::Bindgen::Generated::FetchHeaders::getHeadersConstructor PropertyCallback
   MessageChannel                  Bun::Bindgen::Generated::MessagePort::getMessageChannelConstructor PropertyCallback
   MessageEvent                    Bun::Bindgen::Generated::MessagePort::getMessageEventConstructor PropertyCallback
   MessagePort                     Bun::Bindgen::Generated::MessagePort::getMessagePortConstructor PropertyCallback
@@ -79,13 +79,13 @@
   ReadableStreamDefaultReader     ReadableStreamDefaultReaderConstructorCallback       DontEnum|PropertyCallback
   SubtleCrypto                    SubtleCryptoConstructorCallback                      PropertyCallback
   TextDecoderStream               TextDecoderStreamConstructorCallback                 PropertyCallback
-  TextEncoder                     TextEncoderConstructorCallback                       PropertyCallback
+  TextEncoder                     Bun::Bindgen::Generated::TextEncoder::getTextEncoderConstructor PropertyCallback
   TextEncoderStream               TextEncoderStreamConstructorCallback                 PropertyCallback
   TransformStream                 TransformStreamConstructorCallback                   DontEnum|PropertyCallback
   TransformStreamDefaultController TransformStreamDefaultControllerConstructorCallback DontEnum|PropertyCallback
-  URL                             DOMURLConstructorCallback                            DontEnum|PropertyCallback
+  URL                             Bun::Bindgen::Generated::DOMURL::getURLConstructor   DontEnum|PropertyCallback
   URLPattern                      Bun::Bindgen::Generated::URLPattern::getURLPatternConstructor PropertyCallback
-  URLSearchParams                 URLSearchParamsConstructorCallback                   DontEnum|PropertyCallback
+  URLSearchParams                 Bun::Bindgen::Generated::DOMURL::getURLSearchParamsConstructor DontEnum|PropertyCallback
   WebSocket                       Bun::Bindgen::Generated::WebSocket::getWebSocketConstructor PropertyCallback
   Worker                          Bun::Bindgen::Generated::Worker::getWorkerConstructor PropertyCallback
   WritableStream                  WritableStreamConstructorCallback                    DontEnum|PropertyCallback

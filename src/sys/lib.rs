@@ -281,6 +281,29 @@ pub mod dir_iterator {
         }
     }
 
+    /// The kernel writes the names of the entries here, which input can choose. With domains they have a block of their own: an iterator in
+    /// a `Vec` or a `Box` would have them among Rust's objects.
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    type EntriesBuf = bun_alloc::ApartBox<AlignedBuf>;
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        EntriesBuf::new(AlignedBuf::uninit())
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    type EntriesBuf = AlignedBuf;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        AlignedBuf::uninit()
+    }
+
     /// Parses the record at `index`. The last refill wrote `end_index` bytes. Returns `None` if the
     /// record is malformed.
     #[cfg(unix)]
@@ -299,7 +322,7 @@ pub mod dir_iterator {
     // `linux_syscall::getdents64` is a raw syscall (no libc wrapper involved).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     struct State {
-        buf: AlignedBuf,
+        buf: EntriesBuf,
         index: usize,
         end_index: usize,
     }
@@ -308,7 +331,7 @@ pub mod dir_iterator {
         #[inline]
         fn new() -> State {
             State {
-                buf: AlignedBuf::uninit(),
+                buf: new_entries_buf(),
                 index: 0,
                 end_index: 0,
             }
@@ -529,7 +552,7 @@ pub mod dir_iterator {
                     use crate::windows::sync_io::{Context, complete};
                     let handle = dir.native();
                     // Only watchers open a directory for overlapped I/O.
-                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
+                    let (rc, filled) = complete(handle, Context::Synchronous, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
@@ -5876,11 +5899,11 @@ pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> 
 /// `WindowsFileAttributes` — view over the `DWORD` returned
 /// by `GetFileAttributesW`. Only the two bits the resolver inspects are
 /// surfaced as fields so callers
-/// can write `attrs.is_directory` / `attrs.is_reparse_point`.
+/// can write `attrs.kind` / `attrs.is_reparse_point`.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub struct WindowsFileAttributes {
-    pub is_directory: bool,
+    pub kind: ExistsAtType,
     pub is_reparse_point: bool,
 }
 
@@ -5892,7 +5915,11 @@ pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
     let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
     Some(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }
@@ -5989,7 +6016,11 @@ pub fn get_file_attributes_at(dir: Fd, sub: &ZStr) -> Maybe<WindowsFileAttribute
     use bun_windows_sys::externs as w;
     let dword = nt_query_attributes_at(dir, &nt_path(sub, Tag::access)?)?;
     Ok(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }

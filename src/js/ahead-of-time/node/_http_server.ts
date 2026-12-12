@@ -5017,13 +5017,7 @@ function handleToWriteTo(res: $Node.ServerResponse) {
   const handle = res[kHandle];
   if (!handle || res._header) return handle;
   const socket = res[kSocket] as $Node.HttpServerSocket | null;
-  if (
-    socket == null ||
-    (IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(socket, "write")) ||
-    socket.write === NetSocket?.prototype.write
-  ) {
-    return handle;
-  }
+  if (socket == null || socket.write === NetSocket?.prototype.write) return handle;
   if (socket[kHandle]?.response !== handle) return handle;
   res[kHandle] = undefined;
   res[kCorked] = socket.writableCorked;

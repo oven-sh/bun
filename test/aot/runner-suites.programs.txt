@@ -396,6 +396,11 @@ test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCode
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsQuotedBunOptionsCannotLower
 # --aot refuses --permission.
 test/bundler/compile-argv.test.ts: bundler > compile/EnvironmentDoesNotWidenPermission
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleInAuditMode
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleInAuditModeOfTheEnvironment
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithGrants
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithGrantsOfTheEnvironment
+test/bundler/compile-argv.test.ts: bundler > compile/PermissionCannotRestrictAForkedModuleWithInheritedNodeOptions
 test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunBeforeQuoted
 test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunPlain
 test/bundler/compile-argv.test.ts: bundler > compile/PermissionRefusesBunBeBunQuoted

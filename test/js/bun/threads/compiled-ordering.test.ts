@@ -53,6 +53,7 @@ test.each([
   "poppedElementStaysGone",
   "refillAfterPop",
   "refillAfterStoreOfLength",
+  "refillByStoreAtLength",
   "refillIsReadInLoop",
   "refillIsReadByInterpreter",
   "refillIsReadByStub",

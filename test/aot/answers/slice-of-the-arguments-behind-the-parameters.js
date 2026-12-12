@@ -1,8 +1,9 @@
 // answers: without-library
 // # `slice` is called on an arguments object, from the first argument behind the parameters, from a later one and from one of the parameters; with fewer arguments than parameters; where the arguments object is named twice, stored into and handed on
 // # At the end the shell runs the same text itself: every answer is the same.
+// # LIBRARY: own
 // # RUN: run-in-shell $SHELL
-// # CHECK: 25 of 25 of 25
+// # CHECK: 26 of 26 of 26
 // # CHECK-NEXT: exited with 0
 "use strict";
 const slice = Array.prototype.slice;
@@ -23,3 +24,4 @@ for (const called of functions) {
         report(called.name + ":" + JSON.stringify(called(...list)));
 }
 report(inLoop(1, 2, 3) + inArrow(1, 2, 3).join() + none.call(null, ...slice.call([1, , 3])).length);
+report("end");

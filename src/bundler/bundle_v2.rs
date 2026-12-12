@@ -2264,6 +2264,7 @@ pub mod bv2_impl {
         /// `BundleOptions::type_check`. Every file is parsed, so the pool is idle and the text of
         /// each file is in the graph.
         fn type_check(&mut self) -> Result<(), Error> {
+            use crate::aot::data_values::write_json_with_type_of;
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
@@ -2306,6 +2307,28 @@ pub mod bv2_impl {
                     loaders[index].is_javascript_like_or_json() && sources[index].path.is_file()
                 })
                 .map(|index| sources[index].path.text);
+            let values: Vec<_> = (self.graph.entry_points.iter())
+                .map(|it| it.get() as usize)
+                .filter(|&index| {
+                    self.transpiler.options.is_library
+                        && loaders[index].is_javascript_like_or_json()
+                        && !loaders[index].is_javascript_like()
+                        && sources[index].path.is_file()
+                })
+                .filter_map(|index| {
+                    let part = self.graph.ast.items_parts()[index].as_slice().get(1)?;
+                    let bun_ast::StmtData::SLazyExport(value) = part.stmts.first()?.data else {
+                        return None;
+                    };
+                    // An empty file can be `undefined`.
+                    if let bun_ast::ExprData::EUndefined(_) = *value {
+                        return None;
+                    }
+                    let mut json = Vec::new();
+                    write_json_with_type_of(&value, 0, self.graph.heap, &mut json);
+                    Some((sources[index].path.text, json))
+                })
+                .collect();
             // The types are those of what is written, as in `bun check`, not of what a plugin makes
             // of it. What only a plugin provides is written nowhere else.
             let mut sources = (sources.iter().zip(loaders).zip(flags))
@@ -2337,6 +2360,7 @@ pub mod bv2_impl {
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
                 sources: &mut sources,
+                values: &values,
                 completion: self.completion,
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),

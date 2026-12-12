@@ -158,6 +158,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return;
             }
         }
+        p.note_import_meta(expr.loc);
     }
 
     fn e_identifier(p: &mut Self, e: &mut Expr, used_as: UsedAs) {

@@ -4,7 +4,7 @@
 #if ENABLE(AOT)
 
 #include "GeneratedTextDecoder.h"
-#include "JSTextEncoder.h"
+#include "GeneratedTextEncoder.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <array>
@@ -17,13 +17,10 @@
 // Compiled code calls these instead of TextEncoder.prototype.encode and TextDecoder.prototype.decode.
 
 JSC_DECLARE_HOST_FUNCTION(jsTextDecoderPrototypeFunction_decode);
+JSC_DECLARE_HOST_FUNCTION(jsTextEncoderPrototypeFunction_encode);
 JSC_DECLARE_HOST_FUNCTION(AOT__TextDecoder__decode);
 JSC_DECLARE_HOST_FUNCTION(AOT__TextEncoder__encode);
 extern "C" bool TextDecoder__startsUTF8(const void* decoder, bool* removesByteOrderMark, bool* replacesInvalidBytes);
-
-namespace WebCore {
-JSC_DECLARE_HOST_FUNCTION(jsTextEncoderPrototypeFunction_encode);
-}
 
 namespace Bun {
 
@@ -278,8 +275,8 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
 JSC_DEFINE_HOST_FUNCTION(AOT__TextEncoder__encode, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSC::JSValue input = callFrame->argument(0);
-    if (!input.isString() || !dynamicDowncast<WebCore::JSTextEncoder>(callFrame->thisValue())) [[unlikely]]
-        return WebCore::jsTextEncoderPrototypeFunction_encode(globalObject, callFrame);
+    if (!input.isString() || !dynamicDowncast<Bun::Bindgen::Generated::JSTextEncoder>(callFrame->thisValue())) [[unlikely]]
+        return jsTextEncoderPrototypeFunction_encode(globalObject, callFrame);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto view = JSC::asString(input)->view(globalObject);

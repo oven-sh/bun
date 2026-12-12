@@ -175,7 +175,6 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
             JSC::SetRootMarkReasonScope rootScope(visitor, JSC::RootMarkReason::StrongHandles);
             clientData->commonStrings.visit(visitor);
             clientData->schemaStrings.visit(visitor);
-            clientData->httpHeaderIdentifiers().visit(visitor);
         })),
         JSC::ConstraintVolatility::GreyedByExecution));
 

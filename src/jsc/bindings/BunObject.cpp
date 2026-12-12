@@ -6,10 +6,9 @@
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include "ZigGlobalObject.h"
 #include "JavaScriptCore/ArgList.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "helpers.h"
 #include "IDLTypes.h"
-#include "DOMURL.h"
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSBase.h>
 #include <JavaScriptCore/BuiltinNames.h>
@@ -35,7 +34,6 @@
 #include "Exception.h"
 #include "JSDOMConvert.h"
 #include "wtf/Compiler.h"
-#include "PathInlines.h"
 #include "wtf/text/ASCIILiteral.h"
 #include "BunObject+exports.h"
 #include "ErrorCode.h"
@@ -80,8 +78,7 @@
 #include "JavaScriptCore/BunV8HeapSnapshotBuilder.h"
 #include "BunObjectModule.h"
 #include "_NativeModule.h"
-#include "JSCookie.h"
-#include "JSCookieMap.h"
+#include "GeneratedCookie.h"
 #include "Secrets.h"
 
 #ifdef WIN32
@@ -108,8 +105,6 @@ namespace Bun {
 
 extern "C" bool has_bun_garbage_collector_flag_enabled;
 
-static JSValue constructCookieObject(VM& vm, JSObject* bunObject);
-static JSValue constructCookieMapObject(VM& vm, JSObject* bunObject);
 static JSValue constructModuleGraphObject(VM& vm, JSObject* bunObject);
 static JSValue constructSecretsObject(VM& vm, JSObject* bunObject);
 static JSValue constructWebViewObject(VM& vm, JSObject* bunObject);
@@ -846,31 +841,6 @@ extern "C" SYSV_ABI double AOT__nanoseconds(JSC::JSGlobalObject* globalObject)
     return static_cast<double>(Bun__readOriginTimer(bunVM(globalObject)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionPathToFileURL, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
-{
-    auto& globalObject = *defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = globalObject.vm();
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    auto pathValue = callFrame->argument(0);
-
-    JSValue jsValue;
-
-    {
-        WTF::String pathString = pathValue.toWTFString(lexicalGlobalObject);
-        RETURN_IF_EXCEPTION(throwScope, {});
-        pathString = pathResolveWTFString(lexicalGlobalObject, pathString);
-
-        auto fileURL = WTF::URL::fileURLWithFileSystemPath(pathString);
-        auto object = WebCore::DOMURL::create(fileURL.string(), String());
-        jsValue = WebCore::toJSNewlyCreated<IDLInterface<DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
-    }
-
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto* jsDOMURL = uncheckedDowncast<JSDOMURL>(jsValue.asCell());
-    vm.heap.reportExtraMemoryAllocated(jsDOMURL, jsDOMURL->wrapped().memoryCostForGC());
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsValue));
-}
-
 JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -950,87 +920,13 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(jsonValue));
 }
 
-JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
-{
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue arg0 = callFrame->argument(0);
-    WTF::URL url;
-
-    auto path = JSC::JSValue::encode(arg0);
-    auto* domURL = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(path);
-    if (!domURL) {
-        if (arg0.isString()) {
-            url = WTF::URL(arg0.toWTFString(globalObject));
-            RETURN_IF_EXCEPTION(scope, {});
-        } else {
-            Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "url"_s, "string"_s, arg0);
-            return {};
-        }
-    } else {
-        Bun::NativeLocker locker { *domURL };
-        url = domURL->href();
-    }
-
-    /// cannot turn non-`file://` URLs into file paths
-    if (!url.protocolIsFile()) [[unlikely]] {
-        Bun::ERR::INVALID_URL_SCHEME(scope, globalObject, "file"_s);
-        return {};
-    }
-
-// NOTE: On Windows, WTF::URL::fileSystemPath will handle UNC paths
-// (`file:\\server\share\etc` -> `\\server\share\etc`), so hostname check only
-// needs to happen on posix systems
-#if !OS(WINDOWS)
-    // file://host/path is illegal if `host` is not `localhost`.
-    // Should be `file:///` instead
-    if (url.host().length() > 0 && url.host() != "localhost"_s) [[unlikely]] {
-
-#if OS(DARWIN)
-        Bun::ERR::INVALID_FILE_URL_HOST(scope, globalObject, "darwin"_s);
-        return {};
-#else
-        Bun::ERR::INVALID_FILE_URL_HOST(scope, globalObject, "linux"_s);
-        return {};
-#endif
-    }
-#endif
-
-    // ban url-encoded slashes. '/' on posix, '/' and '\' on windows.
-    const StringView p = url.path();
-    if (p.contains('%')) {
-#if OS(WINDOWS)
-        if (p.contains("%2f"_s) || p.contains("%5c"_s) || p.contains("%2F"_s) || p.contains("%5C"_s)) {
-            Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must not include encoded \\ or / characters"_s);
-            return {};
-        }
-#else
-        if (p.contains("%2f"_s) || p.contains("%2F"_s)) {
-            Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must not include encoded / characters"_s);
-            return {};
-        }
-#endif
-    }
-
-    auto fileSystemPath = url.fileSystemPath();
-
-#if OS(WINDOWS)
-    if (!isAbsolutePath(fileSystemPath)) {
-        Bun::ERR::INVALID_FILE_URL_PATH(scope, globalObject, "must be an absolute path"_s);
-        return {};
-    }
-#endif
-
-    return JSC::JSValue::encode(JSC::jsString(vm, fileSystemPath));
-}
-
 /* Source for BunObject.lut.h
 @begin bunObjectTable
     $                                              constructBunShell                                                   DontDelete|PropertyCallback
     Archive                                        Bun::Bindgen::Generated::Archive::getArchiveConstructor             DontDelete|PropertyCallback
     ArrayBufferSink                                Bun::Bindgen::Generated::Sink::getArrayBufferSinkConstructor        DontDelete|PropertyCallback
-    Cookie                                         constructCookieObject                                               DontDelete|ReadOnly|PropertyCallback
-    CookieMap                                      constructCookieMapObject                                            DontDelete|ReadOnly|PropertyCallback
+    Cookie                                         Bun::Bindgen::Generated::Cookie::getCookieConstructor               DontDelete|ReadOnly|PropertyCallback
+    CookieMap                                      Bun::Bindgen::Generated::Cookie::getCookieMapConstructor            DontDelete|ReadOnly|PropertyCallback
     CryptoHasher                                   Bun::Bindgen::Generated::CryptoHasher::getCryptoHasherConstructor   DontDelete|PropertyCallback
     FFI                                            BunObject_lazyPropCb_wrap_FFI                                       DontDelete|PropertyCallback
     FetchSession                                   Bun::Bindgen::Generated::FetchSession::getFetchSessionConstructor   DontDelete|PropertyCallback
@@ -1076,7 +972,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     escapeHTML                                     jsFunctionBunEscapeHTML                                             DontDelete|Function 2
     fetch                                          constructBunFetchObject                                             ReadOnly|DontDelete|PropertyCallback
     file                                           Bun::Bindgen::Generated::Blob::jsFile                               DontDelete|Function 1
-    fileURLToPath                                  functionFileURLToPath                                               DontDelete|Function 1
+    fileURLToPath                                  Bun::Bindgen::Generated::DOMURL::jsFileURLToPath                    DontDelete|Function 1
     gc                                             Bun::Bindgen::Generated::BunObject::jsGc                            DontDelete|Function 1
     generateHeapSnapshot                           functionGenerateHeapSnapshot                                        DontDelete|Function 2
     gunzipSync                                     Bun::Bindgen::Generated::BunObject::jsGunzipSync                    DontDelete|Function 1
@@ -1097,7 +993,7 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
     origin                                         BunObject_lazyPropCb_wrap_origin                                    DontEnum|ReadOnly|DontDelete|PropertyCallback
     version_with_sha                               constructBunVersionWithSha                                          DontEnum|ReadOnly|DontDelete|PropertyCallback
     password                                       Bun::Bindgen::Generated::PasswordObject::createPassword             DontDelete|PropertyCallback
-    pathToFileURL                                  functionPathToFileURL                                               DontDelete|Function 1
+    pathToFileURL                                  Bun::Bindgen::Generated::DOMURL::jsPathToFileURL                    DontDelete|Function 1
     peek                                           constructBunPeekObject                                              DontDelete|PropertyCallback
     plugin                                         constructPluginObject                                               ReadOnly|DontDelete|PropertyCallback
     randomUUIDv7                                   Bun::Bindgen::Generated::Crypto::jsRandomUUIDv7                     DontDelete|Function 2
@@ -1231,18 +1127,6 @@ static JSValue BunObject_lazyPropCb_wrap_stdout(VM& vm, JSObject* bunObject)
 #include "BunObject.lut.h"
 
 const JSC::ClassInfo JSBunObject::s_info = { "Bun"_s, &Base::s_info, &bunObjectTable, nullptr, CREATE_METHOD_TABLE(JSBunObject) };
-
-static JSValue constructCookieObject(VM& vm, JSObject* bunObject)
-{
-    auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(bunObject->globalObject());
-    return WebCore::JSCookie::getConstructor(vm, zigGlobalObject);
-}
-
-static JSValue constructCookieMapObject(VM& vm, JSObject* bunObject)
-{
-    auto* zigGlobalObject = uncheckedDowncast<Zig::GlobalObject>(bunObject->globalObject());
-    return WebCore::JSCookieMap::getConstructor(vm, zigGlobalObject);
-}
 
 static JSValue constructModuleGraphObject(VM& vm, JSObject* bunObject)
 {

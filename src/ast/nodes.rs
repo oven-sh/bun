@@ -1072,6 +1072,8 @@ pub type PartSymbolPropertyUseMap = ArrayHashMap<
 pub struct SymbolCallUse {
     pub ref_: Ref,
     pub is_single_non_spread_arg: bool,
+    /// The React Compiler can move the callee out of the call.
+    pub callee_may_move: bool,
 }
 
 /// The reads of one `X.name` in `Part::import_symbol_property_uses`.

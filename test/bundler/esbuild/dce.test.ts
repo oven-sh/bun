@@ -389,6 +389,16 @@ describe("bundler", () => {
       stdout: "hello\nunused import",
     },
   });
+  itBundled("dce/PackageJsonSideEffectsArrayKeepUnnormalizedPath", {
+    files: {
+      "/entry.js": `import "{{root}}/src/./lib/a"; import "{{root}}/src//lib/b"; import "{{root}}/src/lib/../lib/c";`,
+      "/src/lib/a.js": `console.log("a")`,
+      "/src/lib/b.js": `console.log("b")`,
+      "/src/lib/c.js": `console.log("c")`,
+      "/package.json": `{ "name": "app", "sideEffects": ["./src/lib/a.js", "./src/lib/b.js", "./src/lib/c.js"] }`,
+    },
+    run: { stdout: "a\nb\nc" },
+  });
   itBundled("dce/PackageJsonSideEffectsArrayKeepMainUseModule", {
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
@@ -2864,6 +2874,37 @@ describe("bundler", () => {
     dceKeepMarkerCount: {
       "/out/identity-first.js": 4,
     },
+  });
+  for (const [name, declaration, reactCompiler] of [
+    ["Require", `const { devLog } = require("./log.js");`, false],
+    ["DynamicImport", `const { devLog } = await import("./log.js");`, false],
+    ["ReactCompilerImport", `import { devLog } from "./log.js";`, true],
+    ["ReactCompilerLocal", `function devLog() {}`, true],
+  ] as const) {
+    itBundled(`dce/InlineEmptyFunctionCallOf${name}`, {
+      files: {
+        "/entry.jsx": `${declaration} devLog("REMOVE"); console.log("done");`,
+        "/log.js": `export function devLog() {}`,
+      },
+      reactCompiler,
+      minifySyntax: true,
+      dce: true,
+      run: { stdout: "done" },
+    });
+  }
+  itBundled("dce/InlineEmptyFunctionCallWithDeepArgument", {
+    files: {
+      "/entry.js": /* js */ `
+        function REMOVE() {}
+        let n = 0;
+        const deep = REMOVE(n++, ${Array(150).fill("n++").join(" + ")}, n *= 2);
+        const spread = REMOVE(${Array(150).fill("n++").join(" + ")}, ...(function* () { n *= 2 })());
+        console.log(deep, spread, n);
+      `,
+    },
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "undefined undefined 904" },
   });
   itBundled("dce/InlineEmptyFunctionCalls", {
     files: {

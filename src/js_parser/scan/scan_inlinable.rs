@@ -137,11 +137,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 symbol::Kind::HoistedFunction | symbol::Kind::Import
             )
         });
-        // The React Compiler can move the callee out of the call.
-        if may_be_inlined && !self.is_control_flow_dead && self.react_compiler.is_none() {
+        if may_be_inlined && !self.is_control_flow_dead {
             self.symbol_call_uses.push(bun_ast::SymbolCallUse {
                 ref_,
                 is_single_non_spread_arg: call.single_non_spread_arg().is_some(),
+                callee_may_move: self.react_compiler.is_some(),
             });
         }
     }

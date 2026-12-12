@@ -209,8 +209,15 @@ impl LinkerContext<'_, '_> {
         };
         let imports_constants = !c.graph.const_values.is_empty()
             && imported().any(|it| c.graph.const_values.contains(it));
-        meta_flags.needs_late_fold = imports_constants
-            || (c.options.minify_syntax && imported().any(|it| c.graph.ts_enums.contains(it)));
+        let is_inlined = |&ref_: &Ref| {
+            c.graph.symbols.get_const(ref_).is_some_and(|it| {
+                it.kind == bun_ast::symbol::Kind::TsEnum
+                    || it.is_empty_function()
+                    || it.is_identity_function()
+            })
+        };
+        meta_flags.needs_late_fold =
+            imports_constants || (c.options.minify_syntax && imported().any(is_inlined));
 
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
@@ -289,7 +296,7 @@ impl LinkerContext<'_, '_> {
                     && let Some(use_) = symbol_uses.get_ptr_mut(&call.ref_)
                 {
                     meta_flags.needs_late_fold = true;
-                    use_.subtract(1);
+                    use_.subtract(u32::from(!call.callee_may_move));
                     if use_.count_estimate() == 0 {
                         let _ = symbol_uses.swap_remove(&call.ref_);
                         inlined_imports.extend((callee_ref != call.ref_).then_some(call.ref_));

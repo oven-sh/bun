@@ -389,20 +389,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn lower_call_operands(&mut self, call: ExprId, site: Call) -> LoweredCall {
+        let mut lowered = self.lower_called_function(call, site);
+        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
+            unreachable!("a call with a spread argument is not a known call");
+        };
+        lowered.arguments = arguments;
+        self.set_position(self.file.hir[call].pos);
+        lowered
+    }
+
+    /// The caller fills in the arguments.
+    pub(super) fn lower_called_function(&mut self, call: ExprId, site: Call) -> LoweredCall {
         let declaration = self.file.scopes.function_called_by_name(call);
         let callee = match declaration {
             Some(_) => Callee::without_key(self.builder.undefined(), None, None),
             None => self.lower_callee(site.callee, None, None),
         };
-        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
-            unreachable!("a call with a spread argument is not a known call");
-        };
-        self.set_position(self.file.hir[call].pos);
         LoweredCall {
             call,
             callee,
             declaration,
-            arguments,
+            arguments: SmallVec::new(),
             slow_path: self.create_block(),
         }
     }
@@ -411,6 +418,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         lowered: LoweredCall,
         fast_result: ValueId,
+    ) -> ValueId {
+        self.finish_with_slow_path_of(lowered, fast_result, |_, arguments| arguments)
+    }
+
+    pub(super) fn finish_with_slow_path_of(
+        &mut self,
+        lowered: LoweredCall,
+        fast_result: ValueId,
+        complete_arguments: impl FnOnce(&mut Self, SmallVec<[ValueId; 4]>) -> SmallVec<[ValueId; 4]>,
     ) -> ValueId {
         self.file.known_helpers_lowered.calls += 1;
         let result = self.builder.create_variable(None);
@@ -426,6 +442,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             arguments,
             ..
         } = lowered;
+        let arguments = complete_arguments(self, arguments);
         let returned = self.emit_slow_call(call, callee, declaration, arguments);
         self.builder.write_variable(result, returned);
         self.jump(done);

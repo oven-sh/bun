@@ -10,7 +10,9 @@ use crate::generated_bindgen::jest::js_ScopeFunctions as js;
 use crate::generated_bindgen::scope_functions::{
     Bun__ScopeFunctions__callAsFunction, CallbackOrOptions, DescriptionOrCallback, Retry,
 };
-use crate::test_runner::bun_test::{self, BaseScopeCfg, BunTest, Calling, Collection, Flavor};
+use crate::test_runner::bun_test::{
+    self, BaseScopeCfg, BunTest, BunTestPtr, Calling, Collection, Flavor, TestScheduleEntry,
+};
 use crate::test_runner::bun_test::js_fns::{GenericHookTag, Signature, create_hook};
 use crate::test_runner::test_context;
 use crate::test_runner::test_context_fixtures::TestFixtures;
@@ -504,7 +506,7 @@ impl ScopeFunctions {
     #[optimize(size)]
     fn enqueue_describe_or_test_callback(
         &self,
-        bun_test: &BunTest,
+        buntest: &BunTestPtr,
         global: &JSGlobalObject,
         callback: Option<JSValue>,
         description: Option<&[u8]>,
@@ -514,6 +516,7 @@ impl ScopeFunctions {
         line_no: u32,
     ) -> JsResult<()> {
         let _g = group_log::begin();
+        let bun_test: &BunTest = buntest;
 
         // only allow in collection phase
         match bun_test.phase.get() {
@@ -580,7 +583,10 @@ impl ScopeFunctions {
                 } else {
                     InheritedOptions { shuffle: options.inherited.shuffle, ..bun_test.active_scope().inherited }
                 };
-                let new_scope = bun_test.append_describe(description, base, inherited);
+                let (new_scope, collector) = bun_test.append_describe(description, base, inherited);
+                if let Some(collector) = collector {
+                    test_context::collect(global, buntest, collector, TestScheduleEntry::Describe(new_scope))?;
+                }
                 Collection::enqueue_describe_callback(bun_test, new_scope, callback)?;
             }
             Mode::Test => {
@@ -649,7 +655,7 @@ impl ScopeFunctions {
                     }
                 }
 
-                bun_test.append_test(
+                let (test, collector) = bun_test.append_test(
                     description,
                     callback,
                     bun_test::ExecutionEntryCfg {
@@ -663,6 +669,9 @@ impl ScopeFunctions {
                     parameter_of_callback,
                     base,
                 );
+                if let Some(collector) = collector {
+                    test_context::collect(global, buntest, collector, TestScheduleEntry::TestCallback(test))?;
+                }
             }
         }
         Ok(())

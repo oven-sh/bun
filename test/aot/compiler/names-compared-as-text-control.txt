@@ -337,6 +337,9 @@ allows src/aot/test_runs/texts.rs the specifier of another test runner
         b"@jest/globals" | b"vitest" => table::test_runner(),
         text => find_module_named(text),
     }
+allows src/aot/test_runs/mod.rs the specifier that the build writes in place of another test runner
+    let names_vitest_with_chai =
+        site.specifier == ImportSpecifier::Constant(known::vitest_with_chai);
 allows src/aot/test_runs/texts.rs the length of a text that is followed
     return obj == value && tree.text_of(name) == b"length";
 allows src/aot/test_run_loads/keys_of_cache.rs the start of a key of the table of loaded modules

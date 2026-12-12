@@ -411,6 +411,12 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "the specifier in the record of an import: which module it names is a question about a path",
   },
   {
+    paths: /^src\/aot\/(?:modules\/imports|test_runs\/mod)\.rs$/,
+    lines: /ImportSpecifier::Constant\(known::vitest_with_chai\)/,
+    reason:
+      "the specifier that load/test_runner_names.rs writes into the record of an import in place of vitest: which module it names is a question about a path",
+  },
+  {
     paths: /^src\/aot\/test_runs\/texts\.rs$/,
     lines: /tree\.text_of\(name\) == b"length"/,
     reason: "a member behind a value: whoever follows a text has the text in hand where it reads the name of the member",

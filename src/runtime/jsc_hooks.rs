@@ -4381,7 +4381,7 @@ pub(crate) extern "C" fn Bun__resolveAndFetchBuiltinModule(
         return false;
     };
     let Some(&hardcoded) = HardcodedModule::MAP.get(alias.path.as_bytes()) else {
-        debug_assert!(false);
+        debug_assert!(alias.is_vitest_with_chai());
         return false;
     };
     let Some(resolved) = get_hardcoded_module(specifier, hardcoded) else {

@@ -200,7 +200,14 @@ impl Linker {
                             {
                                 continue;
                             }
-                            import_record.path.text = replacement.path;
+                            import_record.path.text = if import_record
+                                .flags
+                                .contains(ImportRecordFlags::READS_CHAI_OF_VITEST)
+                            {
+                                bun_ast::import_record::VITEST_WITH_CHAI
+                            } else {
+                                replacement.path
+                            };
                             import_record.tag = replacement.tag;
                             import_record
                                 .flags

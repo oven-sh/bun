@@ -1382,6 +1382,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let import_record_index =
                 self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
 
+            // With an options argument, the module would be another one for each set of attributes.
+            if self.options.features.inject_jest_globals
+                && state.import_options.is_missing()
+                && self.import_records.items()[import_record_index as usize]
+                    .path
+                    .text
+                    == b"vitest"
+            {
+                self.import_records.items_mut()[import_record_index as usize]
+                    .flags
+                    .insert(bun_ast::ImportRecordFlags::READS_CHAI_OF_VITEST);
+            }
+
             if let Some(loader) = state.import_loader {
                 self.import_records.items_mut()[import_record_index as usize].loader = Some(loader);
             }
@@ -4182,7 +4195,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && path.text == b"vitest"
                 && let Some(name) = crate::parser::ChaiImports::name(alias)
             {
-                self.chai_imports.0.push((name, r#ref));
+                self.chai_imports
+                    .push(stmt.import_record_index, name, r#ref);
                 self.did_apply_test_feature = true;
                 continue;
             }
@@ -5882,7 +5896,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.expr_can_be_removed_if_unused_without_dce_check(expr)
     }
 
-    fn expr_can_be_removed_if_unused_without_dce_check(&mut self, expr: &Expr) -> bool {
+    pub(crate) fn expr_can_be_removed_if_unused_without_dce_check(&mut self, expr: &Expr) -> bool {
         if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
             self.report_stack_overflow(expr.loc);
             return false;

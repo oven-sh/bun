@@ -496,6 +496,7 @@ known_atoms! {
     setup = "setup",
     jest_globals = "@jest/globals",
     vitest = "vitest",
+    vitest_with_chai = "bun:test/vitest-with-chai",
     doMock = "doMock",
     importActual = "importActual",
     importMock = "importMock",

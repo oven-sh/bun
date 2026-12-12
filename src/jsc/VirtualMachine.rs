@@ -4434,6 +4434,13 @@ impl VirtualMachine {
             ret.path = specifier;
             return Ok(());
         }
+        // A key of `bun_resolve_builtins::vitest_with_chai`, which compiled code names to load the module again.
+        if specifier.starts_with(bun_ast::import_record::VITEST_WITH_CHAI)
+            && ModuleLoader::alias_cfg().rewrite_jest_for_tests
+        {
+            ret.path = specifier;
+            return Ok(());
+        }
         if let Some(result) = ModuleLoader::HardcodedModule::Alias::get(
             specifier,
             bun_ast::Target::Bun,
@@ -4630,6 +4637,35 @@ impl VirtualMachine {
         resolve(vitest_dir, b"chai")
     }
 
+    /// The key of what [`bun_ast::import_record::VITEST_WITH_CHAI`] names for the importing module `source`: "vitest"
+    /// with the `assert` and `should` of the chai that `import { assert } from "vitest"` finds from `source`, or
+    /// "bun:test/vitest" when it finds none. A missing chai is not an error here: the file may not read the two names.
+    fn resolve_vitest_with_chai(
+        &self,
+        source: &bun_core::String,
+        is_a_file_path: bool,
+    ) -> bun_core::String {
+        let source = source.to_utf8();
+        let source = normalize_source(source.slice());
+        let _log = self.log.set_for_scope(bun_ast::Log::default());
+        let mut chai = ResolveFunctionResult::default();
+        // The names are imported, also where `require.resolve()` asks. Chai is not installed for a file that may never read it.
+        let (is_esm, global_cache) = (true, bun_resolver::GlobalCache::disable);
+        match self._resolve(
+            &mut chai,
+            b"chai",
+            source,
+            is_esm,
+            is_a_file_path,
+            global_cache,
+        ) {
+            Ok(()) => bun_core::String::clone_latin1(&bun_resolve_builtins::vitest_with_chai::key(
+                chai.path,
+            )),
+            Err(_) => bun_core::String::static_(b"bun:test/vitest"),
+        }
+    }
+
     /// Whether the importing module at `source` is a file that the executable loaded from disk.
     fn is_code_from_disk(&self, source: &[u8]) -> bool {
         let graph = self.standalone_module_graph;
@@ -4767,19 +4803,22 @@ impl VirtualMachine {
 
         // Bare/`node:` builtins: answer from the alias table before paying for UTF-8 copies and the resolver.
         // (Alias names are ASCII, so the Latin-1 bytes are the UTF-8 bytes whenever they can match.)
+        let key_of_alias = |hardcoded: bun_resolve_builtins::Alias| {
+            if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
+                specifier.clone()
+            } else if hardcoded.is_vitest_with_chai() {
+                jsc_vm.resolve_vitest_with_chai(source, IS_A_FILE_PATH)
+            } else {
+                bun_core::String::static_(hardcoded.path.as_bytes())
+            }
+        };
         if specifier.is_8bit() {
             if let Some(hardcoded) = ModuleLoader::HardcodedModule::Alias::get(
                 specifier.latin1(),
                 bun_ast::Target::Bun,
                 ModuleLoader::alias_cfg(),
             ) {
-                return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
-                        specifier.clone()
-                    } else {
-                        bun_core::String::static_(hardcoded.path.as_bytes())
-                    },
-                ));
+                return Ok(Ok(key_of_alias(hardcoded)));
             }
         }
 
@@ -4791,13 +4830,7 @@ impl VirtualMachine {
             bun_ast::Target::Bun,
             ModuleLoader::alias_cfg(),
         ) {
-            return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.node_builtin {
-                    specifier.clone()
-                } else {
-                    bun_core::String::static_(hardcoded.path.as_bytes())
-                },
-            ));
+            return Ok(Ok(key_of_alias(hardcoded)));
         }
 
         // Node's `--expose-internals`.

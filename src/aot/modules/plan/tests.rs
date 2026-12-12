@@ -476,7 +476,10 @@ fn a_pattern_evaluates_the_es_modules_that_a_written_name_evaluates() {
 #[test]
 fn a_site_in_a_function_is_not_bare_and_still_binds() {
     let main = "require('./m.cjs'); exports.f = function () { const a = require('./m.cjs'); return a.c; };";
-    let files = [("main.cjs", main), ("m.cjs", "exports.c = 1;")];
+    let files = [
+        ("main.cjs", main),
+        ("m.cjs", "exports.c = globalThis.run();"),
+    ];
     with_plan(&files, |plan| {
         let sites = [
             plan.evaluates("m.cjs", true),
@@ -961,7 +964,7 @@ fn the_run_time_answers_a_require_of_a_file_that_a_module_it_requires_imports() 
         ),
         ("k.cjs", "exports.one = 1; require('./other.mjs');"),
         ("other.mjs", "import './k.cjs';"),
-        ("beside.cjs", "exports.two = 2;"),
+        ("beside.cjs", "exports.two = globalThis.run();"),
         (
             "late.cjs",
             "exports.f = () => require('./k.cjs').one + require('./beside.cjs').two;",

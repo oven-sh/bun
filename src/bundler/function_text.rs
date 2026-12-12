@@ -1,5 +1,7 @@
 //! Finds the package that reads `fn.toString()` where `may_read_function_text` did not, and starts over.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Loader, Log, NamedImport};
 
 use crate::Graph::InputFileFlags;
@@ -98,6 +100,12 @@ impl Transpiler<'_> {
         let Some(record) = imports.find_reader() else {
             return false;
         };
+        options.keep_function_text = true;
+        // Each `transform()` has its own copy of the options.
+        static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+        if HAS_WARNED.swap(true, Ordering::Relaxed) {
+            return true;
+        }
         // Not in the log, where `Bun.Transpiler` takes any message for a failure.
         bun_core::warn!(
             "{} reads fn.toString(), but functions are rewritten in the files that are transpiled apart from {}",
@@ -106,7 +114,6 @@ impl Transpiler<'_> {
         );
         bun_core::note!("Add \"elysia\" to a package.json in or above the working directory");
         bun_core::Output::flush();
-        options.keep_function_text = true;
         true
     }
 }

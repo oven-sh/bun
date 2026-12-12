@@ -2678,6 +2678,14 @@ describe("bundler", () => {
       });
     });
 
+    test("Bun.Transpiler warns once", async () => {
+      using dir = tempDir("function-text", files);
+      const script = `const transpiler = new Bun.Transpiler({ minify: true }), code = await Bun.file("external.ts").text();
+        console.log(...(await Promise.all([code, code, code].map(it => transpiler.transform(it)))));`;
+      const { stdout, stderr, exitCode } = await run(`${dir}`, "-e", script);
+      expect([stdout.split(kept).length - 1, stderr.split(warning).length - 1, exitCode]).toEqual([3, 1, 0]);
+    });
+
     test("--no-bundle warns", async () => {
       using dir = tempDir("function-text", files);
       const result = await run(`${dir}`, "build", "--minify", "--no-bundle", "--outdir=out", "hook.ts", "external.ts");

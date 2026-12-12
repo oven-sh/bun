@@ -1498,9 +1498,27 @@ export function toBeWorkspaceLink(actual: any, expectedLinkPath: string) {
   return { pass, message };
 }
 
+function listFDs(): string[] {
+  if (isMacOS) return fs.readdirSync("/dev/fd");
+  // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+  const open = new Set(
+    fs.readdirSync("/proc/self/fd").filter(fd => {
+      try {
+        return !fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("/sys/");
+      } catch {
+        return false;
+      }
+    }),
+  );
+  // That of the listing itself, so that getMaxFD() sees the gaps fill up.
+  let lowestFree = 0;
+  while (open.has(String(lowestFree))) lowestFree++;
+  return [...open, String(lowestFree)];
+}
+
 export function getFDCount(): number {
   if (isMacOS || isLinux) {
-    return fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd").length;
+    return listFDs().length;
   }
 
   const maxFD = openSync("/dev/null", "r");
@@ -1512,7 +1530,7 @@ export function getMaxFD(): number {
   if (isMacOS || isLinux) {
     let max = -1;
     // https://github.com/python/cpython/commit/e21a7a976a7e3368dc1eba0895e15c47cb06c810
-    for (let entry of fs.readdirSync(isMacOS ? "/dev/fd" : "/proc/self/fd")) {
+    for (let entry of listFDs()) {
       const fd = parseInt(entry.trim(), 10);
       if (Number.isSafeInteger(fd) && fd >= 0) {
         max = Math.max(max, fd);

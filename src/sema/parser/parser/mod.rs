@@ -158,7 +158,7 @@ file_lists! {
     jsx_expressions, body_starts, specifier_uses,
     decorators, modifiers_of_params, modifiers_of_stmts, modifiers_of_props, with_bodies, detached_semicolons,
     import_attributes,
-    deferred_import_calls, import_call_type_args, keyword_identifier_positions, comments,
+    import_call_type_args, keyword_identifier_positions, comments,
     mentioned, diagnostics, after_skipped, stray_decorators,
     specifier_expressions, exports_from_expressions,
     expr_flags, template_parts, template_part_starts, jsx_attribute_texts, export_star_attributes,
@@ -376,7 +376,6 @@ struct Harvest<'a> {
     lx: Lexer<'a>,
     stacks: Stacks,
     declared: Declared,
-    ahead: ahead::Ahead,
     end: (u32, u32),
     has_top_level_await: bool,
     has_plain_top_level_await: bool,
@@ -410,7 +409,7 @@ pub(crate) fn run<'a>(
             scratch.names.begin_own(len.min(1 << 12));
         }
     }
-    let jsdoc = jsdoc::State::new(&options, atoms.is_some(), scratch.jsdoc_wanted);
+    let jsdoc = jsdoc::State::new(&options, atoms.is_some(), scratch.reads_typescript_jsdoc);
     let atoms = atoms.unwrap_or(&crate::names::NoInterner);
     let mut file = *scratch.recycled.take().unwrap_or_default();
     file.clear();
@@ -428,14 +427,13 @@ pub(crate) fn run<'a>(
     lx.comments = std::mem::take(&mut file.comments);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.is_javascript && !options.is_json;
-    let is_general = options.recovers || jsdoc.wanted != 0 || is_flow || options.attach_comments;
+    let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
 
     let Harvest {
         file: mut f,
         lx,
         stacks,
         declared,
-        ahead,
         end,
         has_top_level_await,
         has_plain_top_level_await,
@@ -513,7 +511,6 @@ pub(crate) fn run<'a>(
         has_top_level_await,
         names_await_at_top_level,
         end,
-        tags_in_first_comments: (ahead.tags, ahead.comments_read),
     })
 }
 
@@ -603,7 +600,8 @@ pub(crate) fn run_appended(
         lx.start_at(expression.start);
         lx.set_src(text.get(..expression.end as usize).unwrap_or(text));
         set_language(&mut lx, &options);
-        let jsdoc = jsdoc::State::new(&options, true, 0);
+        let (has_interner, reads_typescript) = (true, false);
+        let jsdoc = jsdoc::State::new(&options, has_interner, reads_typescript);
         let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
         if expression.is_strict {
             parser.context |= ctx::STRICT;
@@ -760,7 +758,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             class_depth: 0,
             options,
             recovers: options.recovers,
-            reads_jsdoc: jsdoc.wanted != 0,
+            reads_jsdoc: jsdoc.reads,
             jsdoc,
             comments: comments::CommentTracker::default(),
             lists: 0,
@@ -839,7 +837,6 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             lx: self.lx,
             stacks: self.s,
             declared: self.declared,
-            ahead: self.ahead,
             end: self.end,
             has_top_level_await: self.has_top_level_await,
             has_plain_top_level_await: self.has_plain_top_level_await,
@@ -1414,6 +1411,26 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
     }
 
+    /// `discard_nodes` for syntax that TypeScript's tree doesn't have either: no file is loaded for a module specifier
+    /// in it, and the binder and the checker report nothing in it. The errors of another parser's dialect stay: that
+    /// parser reports them where it reads the text.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn discard_syntax(&mut self, since: &Checkpoint) {
+        self.discard_nodes(since);
+        let before = &since.file;
+        self.f
+            .specifier_uses
+            .truncate(before.specifier_uses as usize);
+        if self.options.dialect != Default::default() {
+            return;
+        }
+        let from = (before.diagnostics as usize).min(self.f.diagnostics.len());
+        let mut reported = self.f.diagnostics.split_off(from);
+        reported.retain(|it| !matches!(it.kind, DiagnosticKind::Grammar | DiagnosticKind::Checker));
+        self.f.diagnostics.append(&mut reported);
+    }
+
     /// `tryParse`: keeps what `parse` built if it returns `Some` and hit no syntax error. Otherwise rolls back.
     /// Kept out of line because the checkpoint is about 500 bytes, and a caller that recurses would hold one at every level.
     #[inline(never)]
@@ -1617,8 +1634,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     }
 
     /// Records the decorators among the modifiers from `base` on, then pops those modifiers. The decorators belong to a
-    /// `MissingDeclaration` or a `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`.
-    /// `end` is the start of whatever follows the decorators.
+    /// `this` parameter, which `checkDecorators` doesn't visit. See `File::stray_decorators`. `end` is the start of
+    /// whatever follows the decorators.
     #[cold]
     #[inline(never)]
     #[track_caller]

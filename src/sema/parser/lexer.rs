@@ -925,20 +925,17 @@ impl<'a> Lexer<'a> {
     /// `isConflictMarkerTrivia`
     fn is_conflict_marker(&self, pos: usize) -> bool {
         let src = self.src;
-        let is_first_in_line = pos == 0 || matches!(src.get(pos - 1), Some(b'\n' | b'\r'));
         let Some([marker @ .., after]) = src.get(pos..pos + 8) else {
             return false;
         };
+        // A line starts after `\n`, `\r`, U+2028 or U+2029.
+        let is_first_in_line = matches!(
+            src[..pos],
+            [] | [.., b'\n' | b'\r'] | [.., 0xE2, 0x80, 0xA8 | 0xA9]
+        );
         marker.iter().all(|&c| c == marker[0])
             && (marker[0] == b'=' || *after == b' ')
-            && (is_first_in_line || self.recovers && self.is_third_in_line(pos))
-    }
-
-    /// `isConflictMarkerTrivia` also treats the third byte of a line as its start.
-    fn is_third_in_line(&self, pos: usize) -> bool {
-        let before = pos.checked_sub(2).and_then(|end| self.src.get(..end));
-        decode_last(before.unwrap_or_default())
-            .is_some_and(|(c, _)| matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029))
+            && is_first_in_line
     }
 
     /// `scanConflictMarkerTrivia`, at `pos`. Returns the end of the skipped text.
@@ -1239,7 +1236,7 @@ impl<'a> Lexer<'a> {
         // "'#!' can only be used at the start of a file."
         if self.at(start + 1) == b'!' {
             self.report(18026, (start, start + 2), &[]);
-            return self.set(T::Invalid, start, start + 1);
+            return self.set(T::Invalid, start, start + 2);
         }
         self.report(1127, (start, start + 1), &[]);
         self.has_escape = false;

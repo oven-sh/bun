@@ -133,7 +133,7 @@ src/runtime.version
 test.txt
 test/js/bun/glob/fixtures
 test/node.js/upstream
-tsconfig.tsbuildinfo
+*.tsbuildinfo
 txt.js
 x64
 yarn.lock

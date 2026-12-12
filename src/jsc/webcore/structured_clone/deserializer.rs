@@ -1816,7 +1816,10 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     fn buffer(&mut self, tag: u8) -> Result<JsLocal<'a, JSArrayBuffer>> {
         let buffer = match tag {
             tag::TRANSFERRED_BUFFER => return self.transferred_buffer(),
-            tag::ATTACHED_BUFFER => self.attached_contents()?.try_into_js(self.heap),
+            tag::ATTACHED_BUFFER => {
+                let buffer = self.attached_contents()?.try_into_js(self.heap);
+                Some(buffer.ok_or(Failure::OutOfMemory)?)
+            }
             tag::RESIZABLE_BUFFER => {
                 let (length, max_length) = (self.input.u64()?, self.input.u64()?);
                 self.heap
@@ -1839,7 +1842,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         let attached = &mut self.envelope()?.attached;
         let buffer = attached.take_contents(index)?.try_into_js(heap);
-        let buffer = buffer.ok_or(Failure::Invalid)?;
+        let buffer = buffer.ok_or(Failure::OutOfMemory)?;
         if transferred.len() == 0 {
             transferred.push_empty_slots(attached.all().len());
         }

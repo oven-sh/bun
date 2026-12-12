@@ -397,6 +397,10 @@ fn a_name_or_this_that_belongs_to_a_function_is_not_the_object() {
         "function f() { var exports = {}; exports.z = 1; return exports; } exports.a = f;",
         "function f(module) { module.exports = 1; return module; } exports.a = f;",
         "exports.a = function () { this.z = 1; return this; };",
+        "exports.a = function (o) { const { z = this.z } = o; return z; };",
+        "exports.a = class { m(o) { const { y: [z = this.z] } = o; } };",
+        "class A { m({ [this.y]: z }) {} } exports.a = A;",
+        "exports.a = function (o) { for (const [z = () => this.z] of o) {} };",
     ] {
         assert_eq!(summarize(source), "a", "{source}");
     }
@@ -702,6 +706,9 @@ fn a_name_the_body_may_not_store_is_checked_at_link_time() {
 fn an_import_of_a_settled_name_is_bound_to_the_variable() {
     for module in [
         "exports.a = 1;",
+        "exports.a = 1; class C { m(o) { const { b = this.b } = o; } }",
+        "exports.a = 1; exports.f = function ({ [this.b]: c }) {};",
+        "exports.a = 1; exports.f = function (o) { for (const [b = () => this.b] of o) {} };",
         "exports.a = void 0; exports.a = 1;",
         "{ exports.a = 1; }",
         "var b = (exports.a = 1, 2);",

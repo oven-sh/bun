@@ -296,6 +296,7 @@ fn churn(heaps: &'static [(usize, &'static Heap, bool)], threads: u64, steps: us
                         0 => mi_collect(true),
                         1 => mi_on_thread_idle(),
                         2 => mi_heap_collect(heap, false),
+                        6 => mi_thread_share_slabs(),
                         // SAFETY: nothing is allocated or freed before the end.
                         3..6 if unsafe { mi_on_thread_idle_start() } => {
                             thread::yield_now();

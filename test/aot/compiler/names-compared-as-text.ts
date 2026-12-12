@@ -306,7 +306,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths:
-      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(referents|wrapped))\.rs$/,
+      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
     lines: /known::(?:require|exports)\b/,
     reason:
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
@@ -476,6 +476,18 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/aot\/modules\/evicted\.rs$/,
     lines: /atoms\.bytes\(name\) == b"call"/,
     reason: "a member of a function in hand",
+  },
+  {
+    paths: /^src\/aot\/modules\/quiet_files\.rs$/,
+    lines: /^PropKey::Name\(name\) if .*== b"value"$/,
+    reason:
+      "a key of the descriptor that is written in a call of the built-in `Object.defineProperty`, which find_locked_builtin() finds: the language reads `value` off it",
+  },
+  {
+    paths: /^src\/sema\/import_sites\/made_requires\.rs$/,
+    lines: /name == known::__defineGetter__ \|\| name == known::__defineSetter__/,
+    reason:
+      "members that define accessors: a function that the program calls one of them on is not taken to be only called or read. A function of the program with such a name only takes that answer away",
   },
   {
     paths: /^src\/sema\/import_sites\/made_requires\.rs$/,

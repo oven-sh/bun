@@ -9,20 +9,33 @@
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/ThreadRestriction.h>
 #include <optional>
+#include <wtf/HashMap.h>
 #include <wtf/Vector.h>
 
 namespace Bun {
 
 struct OwnEnumerableProperties {
-    WTF::Vector<WTF::UniquedStringImpl*, 16> names;
+    static constexpr size_t numberOfNamesSearched = 16;
+    WTF::Vector<WTF::UniquedStringImpl*, numberOfNamesSearched> names;
     JSC::MarkedArgumentBuffer values;
 
-    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected) const
+    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected)
     {
         if (expected < names.size() && names[expected] == name)
             return expected;
-        return names.find(name);
+        if (names.size() <= numberOfNamesSearched)
+            return names.find(name);
+        if (m_indices.isEmpty()) {
+            m_indices.reserveInitialCapacity(static_cast<unsigned>(names.size()));
+            for (size_t i = 0; i < names.size(); i++)
+                m_indices.add(names[i], i);
+        }
+        auto found = m_indices.find(name);
+        return found == m_indices.end() ? notFound : found->value;
     }
+
+private:
+    WTF::HashMap<WTF::UniquedStringImpl*, size_t> m_indices;
 };
 
 inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, OwnEnumerableProperties& properties)

@@ -20,6 +20,8 @@ mod capi;
 mod cell;
 #[forbid(unsafe_code)]
 mod class;
+#[forbid(unsafe_code)]
+mod commons;
 #[allow(unsafe_code)]
 mod cpu;
 #[forbid(unsafe_code)]
@@ -48,6 +50,8 @@ mod orphans;
 #[allow(unsafe_code)]
 mod os;
 mod page;
+#[allow(unsafe_code)]
+pub mod patient;
 #[forbid(unsafe_code)]
 mod profile;
 #[forbid(unsafe_code)]

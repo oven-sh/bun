@@ -185,6 +185,27 @@ const cases = {
     };
     race(write, i => box.latest?.[i & 15].push(i, i, i) > 200 && (box.latest = undefined));
   },
+
+  // The reverser wins nearly every race for the lock. It gives up after 300 reversals for each search.
+  searchesGetPastLoopThatLocks() {
+    const searches = 300_000;
+    const state = { step: 0, list: [box] };
+    const reverser = new Thread(() => {
+      Atomics.store(state, "step", 1);
+      let rounds = 0;
+      for (; rounds < searches && Atomics.load(state, "step") === 1; rounds++)
+        for (let i = 0; i < 300; i++) state.list.reverse();
+      return rounds;
+    });
+    while (!Atomics.load(state, "step"));
+    for (let i = 0, random = 1; i < searches; i++) {
+      for (let k = 0; k < 100; k++) random = (Math.imul(random, 1664525) + 1) | 0;
+      if (i % 50 === 0) state.list = [box, 1, 2, 3, 4, 5, 6, 7];
+      check(state.list.includes(box), random);
+    }
+    Atomics.store(state, "step", 2);
+    check(reverser.join() < searches, "the searches starve");
+  },
 };
 
 cases[process.argv[2]]();

@@ -57,6 +57,7 @@ test.each([
   "entriesAreWholeWhileTableGrows",
   "closureIsCalledWhileItGetsProperty",
   "storesToRowsSurviveTheirGrowth",
+  "searchesGetPastLoopThatLocks",
 ])("%s", async name => {
   expect(await run([executable, name])).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
 });

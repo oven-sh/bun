@@ -331,11 +331,11 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
-extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
+extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler, uint8_t decimalOptions)
 {
     static std::once_flag jsc_init_flag;
     // NOLINTBEGIN
-    std::call_once(jsc_init_flag, [evalMode, oneShotStartup, shortLivedGlobals, runsCompiledCode, locksBuiltins, isCompiler, envp, envc, onCrash]() {
+    std::call_once(jsc_init_flag, [evalMode, oneShotStartup, shortLivedGlobals, runsCompiledCode, locksBuiltins, isCompiler, decimalOptions, envp, envc, onCrash]() {
         locksBuiltinsWithoutImage = locksBuiltins;
         if (locksBuiltins)
             JSC::AOT::lockBuiltinsWithoutImage();
@@ -487,6 +487,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
             if (runsCompiledCode || locksBuiltins || JSC::isFeatureRemoved(JSC::RemovableFeature::ShadowRealm))
                 JSC::Options::useShadowRealm() = false;
+            // After the loop: DecimalOptions::of_process() in decimal_options.rs has read the variables.
+            JSC::Options::useDecimal() = decimalOptions & (1 << 0);
+            JSC::Options::useDecimalLiterals() = decimalOptions & (1 << 1);
             // This is the only assertOptionsAreCoherent() rule that BUN_JSC_* can break, and that assertion aborts.
             if (JSC::Options::useWasm() && !JSC::Options::useWasmIPInt() && !(JSC::Options::useBBQJIT() && JSC::Options::useJIT())) [[unlikely]] {
                 constexpr auto message = "BUN_JSC_useWasmIPInt=0 (needs useJIT and useBBQJIT, or BUN_JSC_useWasm=0)"_s;

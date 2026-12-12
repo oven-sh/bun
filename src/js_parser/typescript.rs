@@ -119,6 +119,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             | T::TFalse
             | T::TNumericLiteral
             | T::TBigIntegerLiteral
+            | T::TDecimalLiteral
             | T::TStringLiteral
             | T::TNoSubstitutionTemplateLiteral
             | T::TTemplateHead

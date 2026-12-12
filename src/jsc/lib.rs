@@ -503,6 +503,8 @@ pub struct InitializeOptions {
     pub locks_builtins: bool,
     /// This process is `bun compile`: a release build of Bun takes no B3, Air or macro assembler option from `BUN_JSC_*`.
     pub is_compiler: bool,
+    /// What this executable, or the compiled program that runs in place, was built with.
+    pub decimal: bun_core::decimal_options::DecimalOptions,
 }
 
 /// Binding for JSCInitialize in ZigGlobalObject.cpp
@@ -512,6 +514,15 @@ pub fn initialize(options: InitializeOptions) {
     bun_core::analytics::Features::jsc_inc();
     if options.runs_compiled_code {
         bindgen::hold_results_to_declared_types();
+    }
+    options
+        .decimal
+        .add_to_executable(options.runs_compiled_code);
+    let decimal = bun_core::decimal_options::DecimalOptions::of_process();
+    if decimal.has_decimal()
+        && bun_removable_features::is_removed(bun_removable_features::Feature::Decimal)
+    {
+        exit_without_decimal();
     }
     // SAFETY: nothing changes the environment during the call, which is made once at startup;
     // `on_jsc_invalid_env_var` only reads the (ptr,len) it is handed.
@@ -527,8 +538,20 @@ pub fn initialize(options: InitializeOptions) {
             options.runs_compiled_code,
             options.locks_builtins,
             options.is_compiler,
+            decimal,
         )
     };
+}
+
+/// An executable can be written onto one that was cut for another program.
+#[cold]
+#[inline(never)]
+fn exit_without_decimal() -> ! {
+    bun_core::Output::err_generic(
+        "this executable doesn't include Decimal, and BUN_JSC_useDecimal was set for its build or for this run. Unset the variable, or build from bun itself",
+        (),
+    );
+    bun_core::Global::exit(1)
 }
 
 #[bun_core::define_linked(bun_yarr)]
@@ -1488,6 +1511,7 @@ unsafe extern "C" {
         runs_compiled_code: bool,
         locks_builtins: bool,
         is_compiler: bool,
+        decimal: bun_core::decimal_options::DecimalOptions,
     );
     fn JSC__useOptionsForConfiguration(env: *const *const c_char, count: usize);
     fn JSC__useOptionsForFewLintVMs(env: *const *const c_char, count: usize);

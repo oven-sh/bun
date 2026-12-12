@@ -285,7 +285,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 ExprKind::Binary { op, left, .. } => {
                     matches!(self.find_left_constant(op, left), Some((_, false)))
                 }
-                _ => false,
+                _ => hir.decimal_literal(expression).is_some(),
             }
     }
 

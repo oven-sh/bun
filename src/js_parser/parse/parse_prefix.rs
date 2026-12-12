@@ -239,6 +239,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 | T::TTrue
                                 | T::TNumericLiteral
                                 | T::TBigIntegerLiteral
+                                | T::TDecimalLiteral
                                 | T::TStringLiteral => {
                                     p.log().add_range_error(
                                         Some(p.source),
@@ -317,6 +318,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // markSyntaxFeature bigInt
         p.lexer.next()?;
         Ok(p.new_expr(E::BigInt { value }, loc))
+    }
+
+    #[cold]
+    fn pfx_t_decimal_literal(p: &mut Self) -> PResult<Expr> {
+        let loc = p.lexer.loc();
+        let value = E::Str::new(p.lexer.identifier);
+        p.lexer.next()?;
+        Ok(p.new_expr(E::Decimal { value }, loc))
     }
 
     fn pfx_t_slash(p: &mut Self) -> PResult<Expr> {
@@ -454,11 +463,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::SyntaxError);
         }
 
+        let mut flags = UnaryFlags::default();
+        if value.data.is_decimal_literal() {
+            flags |= UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL;
+        }
+
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnNeg,
                 value,
-                flags: UnaryFlags::default(),
+                flags,
             },
             loc,
         ))
@@ -1007,6 +1021,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             T::TTemplateHead => Self::pfx_t_template_head(p),
             T::TNumericLiteral => Self::pfx_t_numeric_literal(p),
             T::TBigIntegerLiteral => Self::pfx_t_big_integer_literal(p),
+            T::TDecimalLiteral => Self::pfx_t_decimal_literal(p),
             T::TStringLiteral | T::TNoSubstitutionTemplateLiteral => p.parse_string_literal(),
             T::TSlashEquals | T::TSlash => Self::pfx_t_slash(p),
             T::TVoid => Self::pfx_t_void(p),

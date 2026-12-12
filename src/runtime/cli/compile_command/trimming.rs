@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use bun_core::decimal_options::DecimalOptions;
 use bun_core::{ZBox, ZStr};
 use bun_options_types::aot_options::{AotOptions, ExplainSet};
 use bun_options_types::trim::{Feature, TrimRequest};
@@ -21,6 +22,7 @@ pub(crate) fn collect_exec_argv_requirements(exec_argv: &[u8]) -> Vec<OptionRequ
 // An embedded `--inspect` admits the inspector too, and is listed already.
 pub(super) fn add_build_option_requirements(
     options: &AotOptions,
+    decimal: DecimalOptions,
     requirements: &mut Vec<OptionRequirement>,
 ) {
     let is_listed = requirements
@@ -36,6 +38,12 @@ pub(super) fn add_build_option_requirements(
         requirements.push(OptionRequirement {
             requirement: RuntimeRequirement::Feature(Feature::OrderRecorder),
             label: Box::from(&b"--aot-record-order"[..]),
+        });
+    }
+    if decimal.has_decimal() {
+        requirements.push(OptionRequirement {
+            requirement: RuntimeRequirement::Feature(Feature::Decimal),
+            label: Box::from(&b"BUN_JSC_useDecimal"[..]),
         });
     }
 }
@@ -126,7 +134,11 @@ fn find_settings_and_template(
         executable.exec_argv,
         executable.embeds_source_maps,
     );
-    add_build_option_requirements(request.options, &mut settings.exec_argv);
+    add_build_option_requirements(
+        request.options,
+        executable.runtime_options.decimal,
+        &mut settings.exec_argv,
+    );
     // SAFETY: the loader outlives the request, and nothing below this call reaches the transpiler.
     let env = unsafe { &mut *executable.env };
     let template = target_executable(executable.target, env, executable.executable_path)

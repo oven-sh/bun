@@ -4,10 +4,10 @@ use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
+    Binding, Bound, Decl, FunctionFlags, PrivateNameId, ScopeId, ScopeKind, SymbolId,
 };
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
+use bun_sema::hir::{ExprId, ExprKind, File};
 use bun_sema::program::FileId;
 use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
@@ -218,30 +218,19 @@ impl FileLowering<'_, '_, '_, '_> {
         false
     }
 
-    /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
-    /// AOT leaves out a name that nothing reads.
-    pub(in crate::lower) fn find_key_shown_as_name(
-        &self,
-        value: ExprId,
-        own_name: Binding,
-    ) -> Option<Atom> {
+    /// The minifier of a build without AOT leaves out the name of a function or class expression that nothing reads. The
+    /// function or class is then named like one that is written without a name.
+    pub(in crate::lower) fn leaves_out_own_name(&self, value: ExprId, own_name: Binding) -> bool {
         let options = &self.inputs.options;
         let minifies_syntax =
             options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
-        let shows_keys = minifies_syntax && !options.obfuscates;
-        if !shows_keys || self.shown_names.short_function_names.is_none() {
-            return None;
-        }
-        let own_name = self.find_shortened_symbol(own_name)?;
-        let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
-            return None;
-        };
-        let property = &self.hir[property];
-        let key = match (property.kind, property.key) {
-            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => key,
-            _ => return None,
-        };
-        (!self.reads_own_name(value, own_name)).then_some(key)
+        let may_leave_out = minifies_syntax
+            && !options.obfuscates
+            && self.shown_names.short_function_names.is_some();
+        may_leave_out
+            && self
+                .find_shortened_symbol(own_name)
+                .is_some_and(|own_name| !self.reads_own_name(value, own_name))
     }
 
     fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {

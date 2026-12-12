@@ -63,26 +63,22 @@ impl FileLowering<'_, '_, '_, '_> {
         Binding::Symbol(self.bound.declared_symbol(Decl::Class(class)))
     }
 
-    pub(in crate::lower) fn find_key_shown_as_class_name(
-        &mut self,
-        class: ClassId,
-    ) -> Option<Atom> {
-        let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
-            return None;
-        };
-        if self.has_standard_class_decorators(class) {
-            return None;
+    /// Whether the class has a name of its own, and shows it.
+    pub(in crate::lower) fn shows_own_class_name(&mut self, class: ClassId) -> bool {
+        if self.hir[class].name.is_none() {
+            return false;
         }
-        self.find_key_shown_as_name(value, self.class_binding(class))
+        let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
+            return true;
+        };
+        self.has_standard_class_decorators(class)
+            || !self.leaves_out_own_name(value, self.class_binding(class))
     }
 
     pub(in crate::lower) fn intern_class_name(&mut self, class: ClassId) -> StringId {
         let node = self.hir[class];
         if self.has_standard_class_decorators(class) {
             return self.intern_atom(node.name);
-        }
-        if let Some(key) = self.find_key_shown_as_class_name(class) {
-            return self.intern_atom(key);
         }
         let binding = self.class_binding(class);
         self.intern_function_name(binding, node.name)
@@ -703,9 +699,8 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let definition = Layout {
             kind: LayoutKind::Instance,
-            name: node
-                .name
-                .is_some()
+            name: self
+                .shows_own_name(function.function)
                 .then(|| self.intern_own_name(function.function)),
             module: Some(self.module_id()),
             position: node.start,
@@ -1267,7 +1262,9 @@ pub(in crate::lower) fn define_class_layout(
     };
     let definition = Layout {
         kind: LayoutKind::Instance,
-        name: node.name.is_some().then(|| file.intern_class_name(class)),
+        name: file
+            .shows_own_class_name(class)
+            .then(|| file.intern_class_name(class)),
         module: Some(file.module_id()),
         position: class_position(&node),
         base,

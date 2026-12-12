@@ -240,4 +240,26 @@ describe("a rule asks about an import with a type error that no check of the run
     expect(right).toBeGreaterThan(0);
     expect(wrong).toBe(right);
   });
+
+  // With `--type-check` and lib.ts among the linted files, the check of lib.ts reports the error, whichever file
+  // comes first and whichever task gets there first.
+  test.concurrent.each(
+    [
+      ["lib.ts", "demo.ts"],
+      ["demo.ts", "lib.ts"],
+      ["demo.ts", "reads.ts", "lib.ts"],
+    ].flatMap(linted => [1, 2, 8].map(threads => [linted, threads] as const)),
+  )("the check of the import reports the error once: %j at %d threads", async (linted, threads) => {
+    const { errors, exitCode } = await lint(
+      {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...es2022 } }),
+        "lib.ts": read("c.k0.missing"),
+        "demo.ts": 'import { read } from "./lib";\n' + passed.declared + passed.statement.repeat(20),
+        "reads.ts": 'import { read } from "./lib";\nexport const value = read();\n',
+      },
+      [...rule(passed.ruleName), "--type-check", `--threads=${threads}`, ...linted],
+    );
+    expect(errors).toEqual(["4:26 Property 'missing' does not exist on type '{ a: number; }'."]);
+    expect(exitCode).toBe(1);
+  });
 });

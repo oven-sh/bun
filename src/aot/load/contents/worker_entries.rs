@@ -278,6 +278,16 @@ impl ContentsScan<'_, '_> {
         }
     }
 
+    pub(super) fn may_have_module_that_forks(&self) -> bool {
+        let builtins = worker_builtins();
+        let modules = [builtins.child_processes, builtins.cluster];
+        let mut sites = 0..self.request.resolutions.len();
+        sites.any(|site| {
+            let mut modules = modules.into_iter().flatten();
+            modules.any(|module| self.loads_module(Some(site), module))
+        })
+    }
+
     pub(super) fn look_at_fork(&mut self, expression: ExprId, call: CallId) {
         let &FinishedFile {
             hir, bound, atoms, ..

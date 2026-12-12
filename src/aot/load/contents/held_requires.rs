@@ -6,11 +6,11 @@ use bun_sema::bind::{
 };
 use bun_sema::hir::{
     BinOp, Call, CallId, ExprId, ExprKind, File, FnId, MemberKey, MemberKind, PatId, PatKind,
-    PropKind,
+    PropKey, PropKind,
 };
 use bun_sema::import_sites::{OwnRequire, find_own_require, is_call_of_create_require};
 use bun_sema::resolve::FinishedFile;
-use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
 use super::entry_points::is_relative_path;
 use super::load_names::constant_text;
@@ -30,7 +30,12 @@ struct HeldRequires<'a, 's> {
 }
 
 /// The relative paths that the file may load through a `require()` that it doesn't call by its own name.
-pub(super) fn find_names_for_held_requires<'a>(request: &'a FinishedFile<'a, '_>) -> Vec<Atom> {
+/// `mentions` are the expressions of the names `require` and `module`.
+pub(super) fn find_names_for_held_requires<'a>(
+    request: &'a FinishedFile<'a, '_>,
+    mut mentions: Vec<ExprId>,
+    reads_create_require: bool,
+) -> Vec<Atom> {
     let (hir, bound) = (request.hir, request.bound);
     if !bound.may_name_own_require() {
         return Vec::new();
@@ -47,10 +52,14 @@ pub(super) fn find_names_for_held_requires<'a>(request: &'a FinishedFile<'a, '_>
         is_bound: false,
         names: Vec::new(),
     };
-    for expression in expressions() {
-        if request.analysis.decisions.is_dead_expr(expression) {
-            continue;
-        }
+    if reads_create_require || names_create_require(hir) {
+        mentions.extend(expressions().filter(|&it| {
+            matches!(hir[it].kind, ExprKind::Call(_))
+                && !request.analysis.decisions.is_dead_expr(it)
+        }));
+        mentions.shared_sort_unstable();
+    }
+    for expression in mentions {
         if yields_require(request, expression) {
             held.to_follow.push(expression);
         } else if is_module_object(hir, bound, expression) && is_handed_on(hir, bound, expression) {
@@ -79,6 +88,13 @@ pub(super) fn find_names_for_held_requires<'a>(request: &'a FinishedFile<'a, '_>
     let mut seen = FxHashSet::default();
     held.names.retain(|&name| seen.insert(name));
     held.names
+}
+
+fn names_create_require(hir: &File<'_>) -> bool {
+    let mut specifiers = hir.import_specs.iter();
+    let mut properties = hir.pat_props.iter();
+    specifiers.any(|it| it.imported == known::createRequire)
+        || properties.any(|it| matches!(it.key, PropKey::Name(known::createRequire)))
 }
 
 fn yields_require(request: &FinishedFile<'_, '_>, expression: ExprId) -> bool {

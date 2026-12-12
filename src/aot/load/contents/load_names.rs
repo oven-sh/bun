@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::mem::take;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
@@ -1409,7 +1410,11 @@ impl ContentsScan<'_, '_> {
 
     pub(super) fn finish_names(&mut self) {
         self.look_at_mentions_of_functions_that_load();
-        let held = find_names_for_held_requires(self.request);
+        let held = find_names_for_held_requires(
+            self.request,
+            take(&mut self.mentions_of_require),
+            self.reads_create_require,
+        );
         self.found.names.names_for_held_require.extend(held);
         let (request, builtins, input) = (self.request, self.builtins, self.input);
         let atoms = request.atoms;

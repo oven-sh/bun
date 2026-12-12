@@ -230,6 +230,7 @@ macro_rules! buffered_fields {
             decorator_diagnostics
             effects_signatures resolved_effects_signatures context_free_expr_types context_free_types
             type_predicates_from_body initializer_is_undefined circular_initializers circular_returns deferred_nodes
+            unstored_call_failures
             resolved_parameter_symbols instantiated_symbol_types
             calls_before_signatures accesses_of_any_in_cycles untyped_signatures_in_js jsx_fragment_types
             members_bound_in_several_calls
@@ -294,6 +295,21 @@ struct ContextCheck {
     assigned_this: Option<TypeId>,
     /// False for `CheckModeNormal`.
     has_check_mode: bool,
+}
+
+/// An entry of `Checker::context_checked_under`.
+#[derive(Copy, Clone)]
+struct KeptContextCheck {
+    /// The lowest tainted frame at the check, or the resolution of `keep_context_checks_for_enclosing_resolution`.
+    under: FrameId,
+    function: (FileId, FnId),
+    assigned: AssignedSignature,
+    /// See `ContextCheck::assigned_this`.
+    assigned_this: Option<TypeId>,
+    /// `signature.resolvedReturnType` of the first look, if `is_final` and the next request wouldn't compute another.
+    first_look_return: Option<TypeId>,
+    /// The check read a loop's temporary types, which no later check gets again: it's published when `under` is popped.
+    is_final: bool,
 }
 
 /// A stack in which no function is twice.
@@ -650,6 +666,11 @@ pub struct Program<'s> {
     /// `links.deferredNodes` for a file that the task wasn't checking at the time. See `check_node_deferred`. Also the
     /// unresolved identifiers that it got to in the body of that file's `with` statements.
     deferred_nodes: ByNode<(FileId, ExprId), (), buffered!(deferred_nodes), &'s Session>,
+    /// Calls whose last resolution failed in the task of another file. See `Checker::publish_unstored_failures`.
+    unstored_call_failures:
+        ByNode<(FileId, ExprId), (), buffered!(unstored_call_failures), &'s Session>,
+    /// True if there have been any `unstored_call_failures`.
+    has_unstored_call_failures: std::sync::atomic::AtomicBool,
     /// `links.jsxFragmentType` of a source file.
     jsx_fragment_types: ByKey<FileId, TypeId, buffered!(jsx_fragment_types), &'s Session>,
     /// `getEffectiveFirstArgumentForJsxSignature` of the signature a JSX element is resolved to,
@@ -1000,6 +1021,8 @@ impl<'s> Program<'s> {
             calls: ByNode::new_in(&exprs, session),
             call_return_types: ByNode::new_in(&exprs, session),
             deferred_nodes: ByNode::new_in(&exprs, session),
+            unstored_call_failures: ByNode::new_in(&exprs, session),
+            has_unstored_call_failures: Default::default(),
             jsx_fragment_types: ByKey::new_in(session),
             blocks_too_large_for_flow_analysis: ByKey::new_in(session),
             jsx_attributes_types: ByNode::new_in(&exprs, session),
@@ -1599,6 +1622,7 @@ impl<'s> Program<'s> {
             literal_members_assigned_within: Default::default(),
             signature_return_types_assigned_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
+            unstored_call_outcomes: Default::default(),
             restrictive_instantiations: Default::default(),
             unresolved_renamed_params: Default::default(),
             pinned_restrictive_instantiations: Default::default(),
@@ -3560,13 +3584,7 @@ pub struct Checker<'p, 's> {
     /// The functions whose first check isn't published because a frame in progress is tainted, with the index and
     /// serial of the lowest such frame. tsgo sets `NodeCheckFlagsContextChecked` and assigns the parameter types no
     /// matter what's in progress. So until that frame is popped, the function counts as checked, with that signature.
-    context_checked_under: Vec<(
-        usize,
-        u64,
-        (FileId, crate::hir::FnId),
-        AssignedSignature,
-        Option<TypeId>,
-    )>,
+    context_checked_under: Vec<KeptContextCheck>,
     /// The function whose body is checked before `assignContextualParameterTypes`. See
     /// `is_checked_before_failed_call`.
     function_without_parameter_types: Option<(FileId, crate::hir::FnId)>,
@@ -3619,6 +3637,8 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
+    /// Whether the last resolution here of a call failed, where no stored signature says it: `is_call_failed_unstored`.
+    unstored_call_outcomes: FxHashMap<(FileId, ExprId), bool>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,
     /// `varianceTypeParameter`: its name.
@@ -5062,7 +5082,9 @@ impl<'p, 's> Checker<'p, 's> {
             has_flow_loops: !self.flow_loops.is_empty(),
             inference_context: last_entry(&self.inference_contexts, |it| (it.file, it.node)),
             context_check: last_entry(&self.context_checking.checks, |it| it.function),
-            context_checked_under: last_entry(&self.context_checked_under, |it| (it.1, it.2)),
+            context_checked_under: last_entry(&self.context_checked_under, |it| {
+                (it.under.serial, it.function)
+            }),
             quick_initializer: last_entry(&self.quick_initializers, |it| *it),
             barrier: self.innermost_barrier(),
         }
@@ -5094,7 +5116,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             Some(ContextInProgress::CheckedUnder(at)) => {
                 let it = &self.context_checked_under[at];
-                contexts.context_checked_under = Some((at, (it.1, it.2)));
+                contexts.context_checked_under = Some((at, (it.under.serial, it.function)));
                 return Some(contexts);
             }
             None => {}
@@ -5194,7 +5216,7 @@ impl<'p, 's> Checker<'p, 's> {
             && still_has(
                 &self.context_checked_under,
                 contexts.context_checked_under,
-                |it| (it.1, it.2),
+                |it| (it.under.serial, it.function),
             )
             && still_has(&self.quick_initializers, contexts.quick_initializer, |it| {
                 *it
@@ -5256,7 +5278,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if function.1.is_some() {
                     check = check.or_else(|| self.context_checking.position(file, function.1));
                     let mut entries = self.context_checked_under.iter();
-                    under = under.or_else(|| entries.position(|it| it.2 == function));
+                    under = under.or_else(|| entries.position(|it| it.function == function));
                 }
                 check.is_some()
             });

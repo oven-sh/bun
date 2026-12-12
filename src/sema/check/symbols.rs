@@ -3455,6 +3455,7 @@ impl<'p, 's> Checker<'p, 's> {
                                     stored,
                                 );
                             }
+                            self.forget_unstored_failure(file, e);
                             self.cache_call(file, e, signature, stored);
                         }
                     }
@@ -5420,6 +5421,12 @@ impl<'p, 's> Checker<'p, 's> {
             );
             if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
                 return known;
+            }
+            // `signature.resolvedReturnType` of a check that isn't published yet.
+            if let Some(kept) = self.kept_context_check(file, func)
+                && let Some(first_look) = kept.first_look_return
+            {
+                return first_look;
             }
         }
         if let Some(raw) = self.provisional(Query::Return(file, func)) {

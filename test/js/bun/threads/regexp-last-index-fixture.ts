@@ -18,6 +18,15 @@ function meanwhile(work: () => unknown) {
   mailbox.work = work;
   while (mailbox.work);
 }
+// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
+const fenceWord = new Int32Array(new SharedArrayBuffer(4));
+const isOrdered = process.arch === "x64";
+function keepOrder() {
+  if (isOrdered) return;
+  Atomics.store(fenceWord, 0, 0);
+  Atomics.load(fenceWord, 0);
+}
+
 function disturb(regExp: RegExp) {
   meanwhile(() => (regExp.lastIndex = 1));
 }
@@ -266,7 +275,9 @@ const cases: Record<string, () => unknown> = {
           while (!state.isDone) {
             const { count } = state;
             if (count % 2 !== parity) continue;
+            keepOrder();
             word.lastIndex = count + 1;
+            keepOrder();
             state.count = count + 1;
           }
         }),
@@ -274,6 +285,7 @@ const cases: Record<string, () => unknown> = {
     let mistakes = 0;
     for (let i = 0, last = 0; i < 100_000 || last < 100; i++) {
       const least = Math.max(last, state.count);
+      keepOrder();
       last = word.lastIndex;
       if (last < least) mistakes++;
       if (i % 25_000 === 0) Bun.gc(true);

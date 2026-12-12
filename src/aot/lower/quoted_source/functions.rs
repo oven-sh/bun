@@ -272,7 +272,10 @@ impl Printer<'_, '_, '_, '_, '_> {
             || match hir[expression].kind {
                 ExprKind::This | ExprKind::Regex { .. } | ExprKind::Fn(_) => true,
                 ExprKind::Ident(_) => {
-                    matches!(self.file.bound.binding(expression), Binding::Symbol(_))
+                    matches!(
+                        self.file.bound.static_binding(expression),
+                        Some(Binding::Symbol(_))
+                    )
                 }
                 ExprKind::Binary {
                     op: BinOp::Comma,
@@ -1252,7 +1255,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Object(_) => self.brace_would_open_block(),
             ExprKind::Array(_) => false,
             ExprKind::Jsx(_) => level >= Level::Postfix,
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 self.word(b"import(");
                 self.list(hir.ids(args));
                 self.text.push(b')');

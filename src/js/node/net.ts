@@ -4175,11 +4175,6 @@ function emitListeningNextTick(self) {
 const { isPrimary } = require("internal/cluster/isPrimary");
 let cluster;
 
-// fe80::/10
-function isIPv6LinkLocal(ip) {
-  return isIP(ip) === 6 && (parseInt(ip, 16) & 0xffc0) === 0xfe80;
-}
-
 function listenInCluster(
   server,
   address,
@@ -4215,7 +4210,10 @@ function listenInCluster(
         server.emit("error", err);
         return;
       }
-      const { address: ip, family } = addresses.find(({ address }) => !isIPv6LinkLocal(address)) ?? addresses[0];
+      // The first that is not IPv6 link-local (fe80::/10).
+      const { address: ip, family } =
+        addresses.find(({ address }) => isIP(address) !== 6 || (parseInt(address, 16) & 0xffc0) !== 0xfe80) ??
+        addresses[0];
       try {
         // A setSecureContext() made during the lookup counts.
         if (tls) {

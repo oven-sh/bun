@@ -1,8 +1,10 @@
 use core::alloc::{GlobalAlloc, Layout};
 
 use crate::capi::*;
+use crate::patient;
 
-/// For `#[global_allocator]`.
+/// For `#[global_allocator]`. It cannot tell `Vec::try_reserve` from what ends the process without the memory, so on
+/// Windows both may wait for it.
 pub struct Global;
 
 /// The end of a larger block was never touched, and takes no memory.
@@ -12,12 +14,12 @@ const LARGEST_BLOCK_MOVED: usize = 64 << 10;
 unsafe impl GlobalAlloc for Global {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        mi_malloc_auto_align(layout.size(), layout.align()).cast()
+        patient::mi_malloc_auto_align(layout.size(), layout.align()).cast()
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        mi_zalloc_auto_align(layout.size(), layout.align()).cast()
+        patient::mi_zalloc_auto_align(layout.size(), layout.align()).cast()
     }
 
     #[inline]
@@ -31,7 +33,7 @@ unsafe impl GlobalAlloc for Global {
         // SAFETY: `ptr` is live and the caller's, and where it is copied both blocks have `new_size` bytes.
         unsafe {
             if must_use_aligned_alloc(new_size, layout.align()) {
-                return mi_realloc_aligned(ptr.cast(), new_size, layout.align()).cast();
+                return patient::mi_realloc_aligned(ptr.cast(), new_size, layout.align()).cast();
             }
             // `mi_realloc` leaves a block that stays half full, so `shrink_to_fit` would give nothing back.
             if (new_size + 1..=LARGEST_BLOCK_MOVED).contains(&layout.size())
@@ -43,7 +45,7 @@ unsafe impl GlobalAlloc for Global {
                 mi_free(ptr.cast());
                 return moved;
             }
-            mi_realloc(ptr.cast(), new_size).cast()
+            patient::mi_realloc(ptr.cast(), new_size).cast()
         }
     }
 }

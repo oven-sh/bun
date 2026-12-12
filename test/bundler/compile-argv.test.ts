@@ -638,4 +638,93 @@ describe("bundler", () => {
     },
     run: { stdout: "ERR_INVALID_ARG_VALUE\nchild" },
   });
+
+  const refused = "ERR_INVALID_ARG_VALUE";
+  const grants = ["--permission", "--allow-net", "--allow-child-process"];
+  for (const [name, execArgv, env, forks] of [
+    [
+      "WithGrants",
+      ["--smol", ...grants],
+      {},
+      [
+        [`{}`, "net, fs refused"],
+        [`{ execArgv: ["--no-warnings", ...own] }`, "net, fs refused"],
+        [`{ execArgv: own.slice(1).reverse() }`, "net, fs refused"],
+        [`{ execArgv: ["--permission"] }`, refused],
+        [`{ execArgv: [...own, "--no-allow-net"] }`, refused],
+      ],
+    ],
+    [
+      "InAuditMode",
+      ["--permission-audit"],
+      {},
+      [
+        [`{ execArgv: [...own, "--permission-audit"] }`, "no net, fs read"],
+        [`{ execArgv: ["--permission"] }`, refused],
+        [`{ execArgv: [...own, "--permission"] }`, refused],
+      ],
+    ],
+    [
+      "WithGrantsOfTheEnvironment",
+      [],
+      { BUN_OPTIONS: grants.join(" ") },
+      [
+        [`{}`, "net, fs refused"],
+        [`{ env: { ...process.env, BUN_OPTIONS: "" } }`, refused],
+        [`{ env: { ...process.env, BUN_OPTIONS: process.env.BUN_OPTIONS + " --smol" } }`, "net, fs refused"],
+      ],
+    ],
+    [
+      "InAuditModeOfTheEnvironment",
+      [],
+      { BUN_OPTIONS: "--permission-audit" },
+      [[`{ env: { ...process.env, BUN_OPTIONS: "" } }`, "no net, fs read"]],
+    ],
+    [
+      "WithInheritedNodeOptions",
+      grants,
+      { NODE_OPTIONS: grants.join(" ") },
+      [[`{ env: { ...process.env, NODE_OPTIONS: process.env.NODE_OPTIONS + " --no-warnings" } }`, "net, fs refused"]],
+    ],
+    [
+      "InOtherWays",
+      [],
+      {},
+      [
+        [`{ env: { ...process.env, NODE_OPTIONS: "--permission" } }`, refused],
+        [`(process.execArgv.push("--permission"), {})`, refused],
+      ],
+    ],
+  ] as [string, string[], Record<string, string>, [string, string][]][]) {
+    itBundled("compile/PermissionCannotRestrictAForkedModule" + name, {
+      compile: execArgv.length ? { execArgv } : true,
+      backend: "cli",
+      files: {
+        "/entry.ts": /* js */ `
+          import { fork } from "node:child_process";
+          import { once } from "node:events";
+          import { readdirSync } from "node:fs";
+          if (process.send) {
+            let fs = "read";
+            try {
+              readdirSync(".");
+            } catch {
+              fs = "refused";
+            }
+            console.log((process.permission?.has("net") ? "net" : "no net") + ", fs " + fs);
+          } else {
+            const own = process.execArgv;
+            for (const options of [${forks.map(([options]) => `() => (${options})`).join(", ")}]) {
+              try {
+                await once(fork(process.argv[1], [], options()), "exit");
+              } catch (error) {
+                console.log((error as { code: string }).code);
+              }
+            }
+          }
+        `,
+      },
+      run: { env, stdout: forks.map(([, printed]) => printed).join("\n") },
+    });
+  }
 });

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 032493fba13c1406e611075a7eeff54f2d9fa938f0358fd1396642585e3a2889.
+// Written against that file with the SHA-256 94456cc89c97a803e06d91bb1361767980a57375fce0dd22175606681c73d535.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -4653,11 +4653,6 @@ function emitListeningNextTick(self: $Node.NetServer) {
 const { isPrimary, loadChild } = require("internal/cluster/isPrimary");
 let cluster: typeof import("internal/cluster/child").default | undefined;
 
-// fe80::/10
-function isIPv6LinkLocal(ip: string): boolean {
-  return isIP(ip) === 6 && (parseInt(ip, 16) & 0xffc0) === 0xfe80;
-}
-
 function listenInCluster(
   server: $Node.NetServer,
   address: string | null,
@@ -4695,7 +4690,10 @@ function listenInCluster(
         server.emit("error", err);
         return;
       }
-      const { address: ip, family } = addresses.find(({ address }) => !isIPv6LinkLocal(address)) ?? addresses[0];
+      // The first that is not IPv6 link-local (fe80::/10).
+      const { address: ip, family } =
+        addresses.find(({ address }) => isIP(address) !== 6 || (parseInt(address, 16) & 0xffc0) !== 0xfe80) ??
+        addresses[0];
       try {
         // A setSecureContext() made during the lookup counts.
         if (tls) {

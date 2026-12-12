@@ -59,8 +59,8 @@ impl BoundBuilder {
 
     #[inline(never)]
     fn find_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
     }
 }
 

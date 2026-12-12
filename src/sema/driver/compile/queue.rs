@@ -18,6 +18,8 @@ pub(super) fn run_queue<'s>(
     debug_assert!(to_check.is_sorted_by_key(|&file| files.rank_of_file(file)));
     check_loaded_files(LoadedFiles {
         reparser: None,
+        to_infer: None,
+        found_by_pass: None,
         host,
         request: &queue_request(request),
         program: loaded.program(),
@@ -32,6 +34,7 @@ pub(super) fn run_queue<'s>(
         explain_files: &|_| Vec::new(),
         lists_files_only: false,
         about_options: Vec::new(),
+        about_content_mappers: Vec::new(),
         always_reported: 0,
         checking: Instant::now(),
         file_work: Some(work),

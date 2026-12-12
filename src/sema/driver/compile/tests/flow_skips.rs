@@ -1,4 +1,4 @@
-use super::support::{check, with_program};
+use super::support::{check, walks_of_bun_check, with_program};
 use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
 use bun_sema::hir::{ExprId, ExprKind};
 use bun_sema::program::{FileId, FileRole};
@@ -593,4 +593,220 @@ fn names_behind_many_loops_do_not_each_leave_a_type_at_every_loop() {
     assert_eq!(skipping, through);
     assert!(kept_through > COUNT * COUNT / 4, "{kept_through}");
     assert!(kept_skipping < COUNT * 40, "{kept_skipping}");
+}
+
+/// The type of every expression of `text`, asked in source order or from the last one back, and how many walks that
+/// took. With `walks_all` every reference is walked.
+fn ask_for_every_expression(
+    text: &str,
+    from_the_last: bool,
+    walks_all: bool,
+) -> (Vec<String>, u64) {
+    let text = &unchecked(text);
+    with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
+        let all = program.files();
+        let roles = vec![FileRole::Checked; all.modules.len()];
+        let inputs = QueryInputs {
+            roles: &roles,
+            checked_elsewhere: &[],
+            builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+            named_values: &NoNamedValues,
+            alias_mentions: None,
+            max_inference_nodes: 0,
+            limits: Default::default(),
+        };
+        let main = program.file("main.ts");
+        let answer = Mutex::new((Vec::new(), 0));
+        check(program, &|checker, file| {
+            if file != main {
+                return;
+            }
+            if walks_all {
+                checker.walk_every_reference();
+            }
+            let walks_before = checker.count_walks();
+            let types = checker.with_queries(file, &inputs, |queries| {
+                let expressions = queries.hir().exprs.iter().enumerate();
+                let mut asked: Vec<(u32, u32, ExprId)> = expressions
+                    .map(|(index, it)| (it.pos, it.end, ExprId(index as u32)))
+                    .collect();
+                asked.sort();
+                if from_the_last {
+                    asked.reverse();
+                }
+                let mut types: Vec<String> = Vec::new();
+                for (position, end, expression) in asked {
+                    let text = match queries.expression_type(expression) {
+                        Ok(ty) => String::from_utf8(queries.type_text(ty)).unwrap(),
+                        Err(reason) => format!("{reason:?}"),
+                    };
+                    types.push(format!("{position}..{end}: {text}"));
+                }
+                types.sort();
+                types
+            });
+            *answer.lock().unwrap() = (types, checker.count_walks() - walks_before);
+        });
+        answer.into_inner().unwrap()
+    })
+}
+
+/// More names are tested than a set of subjects has bits, so behind them every bit is set.
+const TESTED_NAMES: usize = 70;
+
+/// A function in which `TESTED_NAMES` names are tested, or asserted, one after the other. `behind_each` follows each
+/// of the tests, and `behind_all` the last of them.
+fn write_function_of_tested_names(
+    is_asserted: bool,
+    behind_each: &str,
+    behind_all: &str,
+) -> String {
+    let mut text = String::from(
+        "declare function pick(index: number): string | number | undefined;
+declare function must(value: unknown): asserts value;
+declare function isText(value: unknown): value is string;
+declare function every(...values: unknown[]): boolean;
+declare function lastIsText(a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown, g: unknown, value: unknown): value is string;
+declare function lastIsOne(a: unknown, b: unknown, c: unknown, d: unknown, e: unknown, f: unknown, g: unknown, value: unknown): value is 1;
+declare function fail(): never;
+declare const flag: boolean;
+declare const key: \"n\" | \"m\";
+class Holder {
+  n = 1;
+  early() { return this.n ? 1 : 0; }
+  count(base: string | number | undefined, o: { n?: number; m?: string }, list: (string | number)[], plain: number) {
+    let found = 0;
+    let local = pick(-1);
+",
+    );
+    for index in 0..TESTED_NAMES {
+        let test = match is_asserted {
+            true => format!("must(v{index});"),
+            false => format!("if (typeof v{index} === \"string\") found += 1;"),
+        };
+        writeln!(
+            text,
+            "    const v{index} = pick({index});\n    {test}\n    {behind_each}"
+        )
+        .unwrap();
+    }
+    writeln!(
+        text,
+        "    {behind_all}\n    return [base, o.n, o.m, this.n, found, local, list, plain];\n  }}\n}}"
+    )
+    .unwrap();
+    text
+}
+
+/// Nothing on the way is about any of them. Another method tests `this.n`.
+const READS_THAT_NOTHING_NAMES: &[&str] = &["plain;", "o.m;", "this.n;", "found;"];
+
+/// One flow node that is about eight subjects, none of which is one of `READS_THAT_NOTHING_NAMES`, and an assertion
+/// that is.
+const ABOUT_MANY_OTHER_NAMES: &[&str] = &[
+    "",
+    "if (every(base, local, flag, key, list, o.n, pick, must)) list.pop();",
+    "must(lastIsText(base, local, flag, key, list, o.n, pick, base));",
+];
+
+/// A bit that another subject has set is no reason to walk.
+#[test]
+fn a_reference_that_nothing_names_is_not_walked_behind_tests_of_many_other_names() {
+    for is_asserted in [false, true] {
+        for about_others in ABOUT_MANY_OTHER_NAMES {
+            let without = write_function_of_tested_names(is_asserted, about_others, "");
+            let (walks_without, codes_without) = walks_of_bun_check(&[("main.ts", &without)]);
+            for read in READS_THAT_NOTHING_NAMES {
+                let behind_each = format!("{about_others} {read}");
+                let text = write_function_of_tested_names(is_asserted, &behind_each, "");
+                let (walks, codes) = walks_of_bun_check(&[("main.ts", &text)]);
+                let case = format!("{behind_each}, asserted: {is_asserted}");
+                assert_eq!(codes, codes_without, "{case}");
+                assert_eq!(walks, walks_without, "{case}");
+            }
+        }
+    }
+}
+
+/// While types are read alone, only the number that is assigned and what an assertion may be about are asked
+/// exactly. See `is_never_narrowed`.
+#[test]
+fn a_number_that_no_test_names_is_not_walked_for_a_question_behind_tests_of_many_other_names() {
+    for (is_asserted, reads) in [(false, &["found;"][..]), (true, READS_THAT_NOTHING_NAMES)] {
+        for from_the_last in [false, true] {
+            let without = write_function_of_tested_names(is_asserted, "", "");
+            let (_, walks_without) = ask_for_every_expression(&without, from_the_last, false);
+            for read in reads {
+                let text = write_function_of_tested_names(is_asserted, read, "");
+                let (types, walks) = ask_for_every_expression(&text, from_the_last, false);
+                let (walked, _) = ask_for_every_expression(&text, from_the_last, true);
+                assert_eq!(types, walked, "{read}, asserted: {is_asserted}");
+                assert_eq!(
+                    walks, walks_without,
+                    "{read}, asserted: {is_asserted}, from the last: {from_the_last}"
+                );
+            }
+        }
+    }
+}
+
+/// Each of them is about a reference that the function returns.
+const STATEMENTS_THAT_NAME_A_REFERENCE: &[&str] = &[
+    "if (typeof base === \"string\") return [base];",
+    "if (o.n === undefined) return [o.n];",
+    "if (!o.m) return []; else found = o.m.length;",
+    "for (const item of list) { local = item; }",
+    "for (const item of list) { if (typeof local === \"number\") break; local = item; }",
+    "const read = () => { if (typeof local === \"string\") return local; return base; }; list.push(read() ?? 0);",
+    "switch (true) { case typeof base === \"string\": return [base]; case typeof local === \"number\": found = local; }",
+    "switch (typeof base) { case \"string\": return [base]; case \"number\": found = base; }",
+    "if (o[key]) return [o.n, o.m];",
+    "must(base);",
+    "must(typeof local === \"number\" && o.n);",
+    "must(false);",
+    "for (let round = 0; round < 2; round++) { let inner = 0; inner += round; if (inner > 0) found = inner; }",
+    "if (isText(local)) found = local.length; else local = 1;",
+    "if (every(v0, v1, v2, v3, v4, v5, v6, v7, base)) return [v0, v7, base];",
+    "if (base === local || base === o.n || base === o.m || base === found) return [base, local];",
+    "base = 1;",
+    "o.n = 1;",
+    "o = { m: \"text\" };",
+    "found++;",
+    "found = found > 3 ? 3 : found;",
+    "local ??= 2;",
+    "if (this.n > 1) this.n = 0;",
+    "if (flag) { base = local; } else if (typeof base === \"number\") { local = base; }",
+    "try { must(o.n); } finally { local = 0; }",
+    // One flow node is about eight subjects, and the reference is the last of them.
+    "if (lastIsText(v0, v1, v2, v3, v4, v5, v6, base)) return [base];",
+    "if (lastIsOne(v0, v1, v2, v3, v4, v5, v6, found)) return [found];",
+    "must(lastIsText(v0, v1, v2, v3, v4, v5, v6, base));",
+    // The number is read in a function that is evaluated behind its test.
+    "if (found === 3) { (async () => { list.push(found); })(); (function* () { list.push(found); })(); }",
+    "found = plain; if (found === 3) { const read = () => found; list.push(read()); }",
+    // Code that nothing reaches meets the code behind a test.
+    "if (typeof base === \"string\") return; if (o.n === undefined) return; if (flag) { local = (() => { throw 0; })(); fail(); }",
+    "if (flag) { fail(); } else { local = (() => { throw 0; })(); if (typeof base === \"string\") return; if (!o.m) return; }",
+];
+
+/// The sets say that a reference may be named. What confirms it may only err towards a walk.
+#[test]
+fn a_reference_that_a_test_an_assignment_or_an_assertion_names_has_the_type_that_its_walk_finds() {
+    for is_asserted in [false, true] {
+        for statement in STATEMENTS_THAT_NAME_A_REFERENCE {
+            for text in [
+                write_function_of_tested_names(is_asserted, "", statement),
+                write_function_of_tested_names(is_asserted, statement, ""),
+            ] {
+                for from_the_last in [false, true] {
+                    let (types, _) = ask_for_every_expression(&text, from_the_last, false);
+                    let (walked, _) = ask_for_every_expression(&text, from_the_last, true);
+                    assert_eq!(
+                        types, walked,
+                        "{statement}, asserted: {is_asserted}, from the last: {from_the_last}"
+                    );
+                }
+            }
+        }
+    }
 }

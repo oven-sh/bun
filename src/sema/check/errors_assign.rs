@@ -221,6 +221,9 @@ impl Checker<'_, '_> {
     /// `c.checkTypeAssignableToAndOptionallyElaborate(c.checkExpressionCached(initializer), t, node, initializer, nil, nil)`
     fn check_initializer(&mut self, file: FileId, initializer: ExprId, t: TypeId, node: FileSpan) {
         let source = self.type_of_expr(file, initializer);
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, t) {
+            self.note_signatures_resolved(file, source);
+        }
         let expr = Some((file, initializer));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,
@@ -234,8 +237,7 @@ impl Checker<'_, '_> {
     }
 
     /// `checkVariableLikeDeclaration` for a variable, starting at "validate the initializer". `type_of_name` is what
-    /// `getTypeOfSymbol` returned. `links.resolvedType` may be another type, if a loop's back edge led here again and assigned
-    /// it from what the loop had collected until then.
+    /// `getTypeOfSymbol` returned for a name: the type it computed, even if a resolution inside it assigned another one.
     pub(super) fn check_variable_initializer(
         &mut self,
         file: FileId,
@@ -278,10 +280,7 @@ impl Checker<'_, '_> {
         if self.is_binding_pattern_in_ambient_or_type_node(file, decl.pat) {
             return;
         }
-        let target = match type_of_name {
-            Some(ty) => ty,
-            None => self.type_of_pat(file, decl.pat),
-        };
+        let target = type_of_name.unwrap_or_else(|| self.type_of_pat(file, decl.pat));
         let target = self.convert_auto_to_any(target);
         let source = self.type_of_expr(file, decl.init);
         // `getESSymbolLikeTypeForNode`, `isValidESSymbolDeclaration`: for a `const` with an identifier name, in its own
@@ -297,6 +296,9 @@ impl Checker<'_, '_> {
             }
             _ => source,
         };
+        if self.orders_clones_as_created() && self.compares_signatures_with(source, target) {
+            self.note_signatures_resolved(file, source);
+        }
         let at = (file, hir[decl.pat].pos, self.end_of_pat(file, decl.pat));
         self.check_type_assignable_to_and_optionally_elaborate(
             source,
@@ -507,7 +509,7 @@ impl Checker<'_, '_> {
     }
 
     /// True if `pat` is, or is part of, a parameter of a function without a body.
-    fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
+    pub(super) fn is_in_parameter_without_body(&self, file: FileId, mut pat: PatId) -> bool {
         use crate::bind::PatParent;
         let (hir, bound) = (self.hir(file), self.bound(file));
         loop {
@@ -1034,7 +1036,7 @@ impl Checker<'_, '_> {
             }
             if is_variable
                 && let TypeNodeKind::Mapped(m) = hir[parent].kind
-                && ty == self.type_param(file, hir[m].param)
+                && self.non_distributed(ty) == self.type_param(file, hir[m].param)
                 && let Some((_, constraint)) = self.mapped_key_flow_constraint(file, parent, node)
             {
                 constraints.push(constraint);
@@ -1103,8 +1105,9 @@ impl Checker<'_, '_> {
     }
 
     /// The mapped type arm of `getConditionalFlowTypeOfType`. If `node` is the template `X` of the mapped type
-    /// `parent`, written `{ [K in keyof T]: X }` without an `as` clause, and the constraint of `T` is arrays and tuples
-    /// only, returns `K` and the constraint `number | `${number}`` that `K` has inside `X`.
+    /// `parent`, which has no `as` clause and whose keys are those of a type parameter `T`
+    /// (`getHomomorphicTypeVariable`), and the constraint of `T` is arrays and tuples only, returns `K` and the
+    /// constraint `number | `${number}`` that `K` has inside `X`.
     fn mapped_key_flow_constraint(
         &mut self,
         file: FileId,
@@ -1118,10 +1121,7 @@ impl Checker<'_, '_> {
         if hir[m].ty != node || hir[m].name_ty.is_some() {
             return None;
         }
-        let Some((source, true)) = self.mapped_modifiers_source(file, parent) else {
-            return None;
-        };
-        let source = self.actual_type_variable(source);
+        let source = self.homomorphic_type_variable(file, parent, MapperId::IDENTITY)?;
         let constraint = self.constraint_of_type_param(source)?;
         // `everyType` applies the predicate to `never` itself, which has no parts.
         if constraint.is_never()
@@ -1468,6 +1468,7 @@ impl Checker<'_, '_> {
         if self.try_is_type_related_to(source, target, Relation::Assignable, false) == Ok(true) {
             return true;
         }
+        // Nothing a discarded task reports is kept.
         if error_node.is_none() || self.task.was_discarded() {
             return false;
         }
@@ -2040,38 +2041,31 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── diagnostics ─────────────────────────────
 
-    /// `checkTypeRelatedToEx(source, target, assignableRelation, errorNode, headMessage)` with 2684 as the head message,
-    /// for two types that the caller already found to be unrelated. `error_span` is the span of `errorNode`.
-    pub(super) fn report_this_not_assignable(
+    /// `checkTypeRelatedToEx(source, target, assignableRelation, errorNode, headMessage)` with 2684 as the head message.
+    /// `error_span` is the span of `errorNode`.
+    pub(super) fn check_this_assignable(
         &mut self,
         source: TypeId,
         target: TypeId,
         error_span: FileSpan,
-    ) {
+    ) -> bool {
         let relation = Relation::Assignable;
         let (is_related, diagnostic) =
             self.relation_diagnostic(source, target, relation, error_span, Some(2684));
-        let diagnostic = match diagnostic {
-            // The caller used a different relation, so there's no elaboration to give.
-            None if is_related && self.related(source, target, relation) => {
-                self.relation_error_without_elaboration(source, target, error_span)
-            }
-            Some(diagnostic) => diagnostic,
-            None => return,
+        let Some(diagnostic) = diagnostic else {
+            return is_related;
         };
         let RelationDiagnostic {
             at,
             mut lines,
             related,
         } = diagnostic;
-        if lines.is_empty() {
-            return;
-        }
         let first = lines.remove(0);
         let mut diagnostic = Reported::new(at, first.code, first.args);
         super::explain::add_lines(&mut diagnostic.message_chain, lines);
         diagnostic.related_information = related;
         self.add_diagnostic(diagnostic);
+        false
     }
 
     /// True if `getTypeWithThisArgument` changes `ty`: a reference with a `this` type to instantiate, or an

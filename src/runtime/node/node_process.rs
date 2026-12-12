@@ -383,6 +383,11 @@ mod _impl {
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
         let args: Vec<BunString> = crate::cli::node_options::exec_argv_words(&argv)
             .into_iter()
+            // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
+            .filter(|arg| {
+                *arg != b"--runExternalCode"
+                    || crate::cli::check_command::command_runs_external_code()
+            })
             .map(|arg| {
                 if arg.starts_with(b"--aot-graph-fd=") {
                     BunString::static_("--debug-aot")

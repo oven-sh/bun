@@ -102,7 +102,8 @@ const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_3
 // And with oven-sh/bun#50217, from 30,979,223 against 30,974,665 for main, both in local links, which are larger than those of CI.
 // And with oven-sh/WebKit#1146, from 31,026,490 in front of #50217.
 // And with oven-sh/WebKit#1147, from 31,064,593.
-const mostBytesOfCompiler = 31_090_000;
+// And with oven-sh/WebKit#1160, to 31,101,760 before its last commits.
+const mostBytesOfCompiler = 31_140_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

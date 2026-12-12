@@ -779,7 +779,10 @@ impl Subcommand {
 
     /// These warn when the root package.json asks for another Bun than the one that runs.
     pub(crate) fn checks_declared_bun(self) -> bool {
-        matches!(self, Self::Install | Self::Add | Self::Remove | Self::Update)
+        matches!(
+            self,
+            Self::Install | Self::Add | Self::Remove | Self::Update
+        )
     }
 
     /// `init` opens package.json read-write for these so a read-only file fails before any work.

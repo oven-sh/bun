@@ -91,7 +91,7 @@ pub fn install_with_manager(
 
     // Before the lockfile loads: a lockfile that a newer Bun wrote can fail the install.
     if manager.subcommand.checks_declared_bun() {
-        check_declared_bun(manager, root_package_json_path)?;
+        check_declared_bun(manager, root_package_json_path);
     }
 
     let load_result = if manager.options.do_.load_lockfile() {
@@ -1550,10 +1550,7 @@ fn overrides_field(
 
 /// Reads the root package.json into the cache, where the later readers find it. Warns when it
 /// asks for another Bun than this one.
-fn check_declared_bun(
-    manager: &mut PackageManager,
-    root_package_json_path: &ZStr,
-) -> crate::Result<()> {
+fn check_declared_bun(manager: &mut PackageManager, root_package_json_path: &ZStr) {
     let path = root_package_json_path.as_bytes();
     let (verb, err) = match manager.workspace_package_json_cache.get_with_path(
         manager.log,
@@ -1562,14 +1559,14 @@ fn check_declared_bun(
     ) {
         WorkspacePackageJsonCacheResult::Entry(entry) => {
             if manager.options.skips_declared_bun_check() {
-                return Ok(());
+                return;
             }
             let package_manager = entry.root.get(b"packageManager");
             let engines = entry.root.get(b"engines");
             if package_manager.is_some() || engines.is_some() {
                 warn_unless_declared_bun_matches(path, package_manager, engines);
             }
-            return Ok(());
+            return;
         }
         WorkspacePackageJsonCacheResult::ReadErr(err) => ("read", err),
         WorkspacePackageJsonCacheResult::ParseErr(err) => ("parse", err),
@@ -1617,8 +1614,7 @@ fn warn_unless_declared_bun_matches(
     }
     // Without the `-canary` or `-debug` suffix: a canary of 1.2.3 writes the lockfile of 1.2.3.
     let running_text = bun_core::env::VERSION_STRING.as_bytes();
-    let Some(running) = Version::parse_exact(SlicedString::init(running_text, running_text))
-    else {
+    let Some(running) = Version::parse_exact(SlicedString::init(running_text, running_text)) else {
         return;
     };
 
@@ -2143,14 +2139,14 @@ fn root_package_json_source(
 
 #[cold]
 #[inline(never)]
-fn exit_on_root_package_json_error<T>(
+fn exit_on_root_package_json_error(
     manager: &PackageManager,
     verb: &str,
     err: crate::Error,
     root_package_json_path: &[u8],
-) -> crate::Result<T> {
+) -> ! {
     if manager.log.has_errors() {
-        manager.log.print(Output::error_writer())?;
+        let _ = manager.log.print(Output::error_writer());
     }
     Output::err(
         err,

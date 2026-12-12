@@ -127,15 +127,13 @@ var __commonJS = (cb, mod) => function __require() {
 };
 
 // node_modules/react/index.js
-var require_react = __commonJS({
-  "node_modules/react/index.js"(exports) {
-    exports.useSyncExternalStore = () => 0;
-    exports.useContext = () => 0;
-    exports.createContext = () => ({});
-    exports.createElement = () => null;
-    exports.default = exports;
-  }
-});
+var require_react = __commonJS({ "node_modules/react/index.js"(exports) {
+  exports.useSyncExternalStore = () => 0;
+  exports.useContext = () => 0;
+  exports.createContext = () => ({});
+  exports.createElement = () => null;
+  exports.default = exports;
+} });
 
 // entry.tsx
 var import_react = __toESM(require_react());

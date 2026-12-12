@@ -916,6 +916,8 @@ fn method_named_after_file(path: &[u8], func: &G::Fn) -> Expr {
     Expr::init(
         E::Object {
             properties: bun_alloc::AstAlloc::vec_from_iter([method]),
+            // Saves a level of indentation on each line of the file
+            is_single_line: true,
             ..Default::default()
         },
         loc,

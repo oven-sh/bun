@@ -141,6 +141,7 @@ const receivers = {
   },
   view: () => new Uint8Array(2),
   map: () => new Map([[1, 2]]),
+  mapWithProperties: () => fill(new Map(), ["k1", "k19", "x"]),
   set: () => new Set(),
   regExp: () => /a/,
   closure: () => (a, b) => a + b,
@@ -245,6 +246,22 @@ function seesChangeOfPrototype(makeHeir, change, use) {
   );
 }
 
+// The site meets the accessor once for each object, so its newest answer stays that of the value.
+function readsUntilAccessor(key, read) {
+  const objects = Array.from({ length: 2000 }, () => fill(new Map(), names.slice(10, 15)));
+
+  const reached = new Int32Array(new SharedArrayBuffer(4));
+  const end = performance.now() + 500;
+  const reader = new Thread(() => objects.filter(object => (Atomics.add(reached, 0, 1), hide(read)(object) !== 2)));
+  const descriptor = { get: () => 2 };
+  objects.forEach((object, index) => {
+    while (Atomics.load(reached, 0) <= index && performance.now() < end);
+    for (let i = 0; i < 2000; i++) Atomics.load(reached, 0);
+    Object.defineProperty(object, key, descriptor);
+  });
+  check(reader.join().length, 0);
+}
+
 const cases = {
   readsUnderKeys() {
     table(make => {
@@ -295,6 +312,103 @@ const cases = {
           }
         }
       }).join();
+    }
+  },
+
+  readsInLoopsAndAbove() {
+    const readers = hide([
+      (object, count) => {
+        let value;
+        while (count--) value = object.k1;
+        return value;
+      },
+      (object, count) => {
+        let value;
+        while (count--) value = object.k19;
+        return value;
+      },
+      (object, count) => {
+        let value;
+        while (count--) value = object.x;
+        return value;
+      },
+      (object, count) => {
+        let value;
+        while (count--) value = object.lastIndex;
+        return value;
+      },
+      (object, count) => {
+        let seen = 0;
+        while (count--) if (object.k1) seen++;
+        return seen;
+      },
+      object =>
+        ({
+          __proto__: Object(object),
+          read() {
+            return super.k1;
+          },
+        }).read(),
+      object =>
+        ({
+          __proto__: Object(object),
+          read() {
+            return super.x;
+          },
+        }).read(),
+      object =>
+        ({
+          __proto__: Object(object),
+          read() {
+            return super.size;
+          },
+        }).read(),
+      object =>
+        ({
+          __proto__: Object(object),
+          read() {
+            return super.length;
+          },
+        }).read(),
+    ]);
+    table(make =>
+      readers.map(read => {
+        const object = make();
+        return outcomes(200, () => read(object, 5));
+      }),
+    );
+  },
+
+  valueBecomesAccessorInLoop() {
+    readsUntilAccessor(names[12], object => {
+      for (let count = 2 ** 30; count--;) {
+        const value = object.k12;
+        if (value !== "k12") return value === 2 ? 2 : 0;
+      }
+    });
+  },
+
+  valueBecomesAccessorInLoopWithCall() {
+    const same = hide(value => value);
+    readsUntilAccessor(names[14], object => {
+      for (;;) {
+        const value = same(object.k14);
+        if (value !== "k14") return value;
+      }
+    });
+  },
+
+  loopSeesStore() {
+    const wait = hide((object, turns) => {
+      while (object.k13 === "k13") turns[0]++;
+    });
+    for (const keys of [["k13"], names.slice(0, 20)]) {
+      const object = fill(new Map(), keys);
+      const turns = hide([0]);
+      const waiter = new Thread(wait, object, turns);
+      while (Atomics.load(turns, 0) < 100000);
+      put(object, names[13], 0);
+      waiter.join();
     }
   },
 

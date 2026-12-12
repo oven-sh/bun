@@ -92,11 +92,14 @@ test("${nameOf(chain, kind, which)}", async () => {
 // A run that hangs is killed at its limit, and gives its slot back.
 const limit = isASAN || isDebug ? limitWithASAN : limitOfARun;
 
-/** Of a run that ended otherwise than it should: what it wrote besides the tests that passed, from both ends. A run that dies says why there, and nowhere else. */
+/**
+ * Of a run that ended otherwise than it should: what it wrote besides the tests that passed, from both ends. A run that dies says why there, and nowhere else.
+ * Its last line is kept whatever it is: there a run that was cut short names the test file that it was in.
+ */
 function lastWordsOf(stderr: string) {
-  const lines = stderr
-    .split("\n")
-    .filter(line => line && !/^(\(pass\) |t\/|  c\/)/.test(line))
+  const all = stderr.split("\n").filter(Boolean);
+  const lines = all
+    .filter((line, at) => at === all.length - 1 || !/^(\(pass\) |t\/|  c\/)/.test(line))
     .map(line => line.slice(0, 200));
   return lines.length > 16 ? [...lines.slice(0, 8), "...", ...lines.slice(-8)] : lines;
 }
@@ -116,14 +119,18 @@ async function ran(dir: string, cases: string[], ...flags: string[]) {
   );
   const printed = [...stdout.matchAll(/^\| (\S+): (.*)$/gm)].map(([, name, words]) => [name, words] as const);
   const lines = new Map(printed);
+  const passed = new Set([...stderr.matchAll(/^\(pass\) (\S+)/gm)].map(([, name]) => name));
   const count = (word: string) => Number(stderr.match(new RegExp(`^ *(\\d+) ${word}$`, "m"))?.[1]);
   const counted = { pass: count("pass"), fail: count("fail"), exitCode };
-  // A test that comes to its end has printed its line, and passes. So what the run counts and how it ends follow from what it printed.
-  const follows = { pass: lines.size, fail: cases.length - lines.size, exitCode: lines.size === cases.length ? 0 : 1 };
+  // A test that comes to its end has printed its line, and passes. So what the run counts and how it ends follow from the cases that printed.
+  const silent = cases.filter(name => !lines.has(name));
+  const follows = { pass: cases.length - silent.length, fail: silent.length, exitCode: silent.length ? 1 : 0 };
   const asked = command.slice(1).join(" ");
-  const notOnce = printed
-    .map(([name]) => name)
-    .filter((name, at, all) => !cases.includes(name) || all.indexOf(name) !== at);
+  // A line of no case, a second line of a case, and a case that passed without a line.
+  const notOnce = [
+    ...printed.map(([name]) => name).filter((name, at, all) => !cases.includes(name) || all.indexOf(name) !== at),
+    ...silent.filter(name => passed.has(name)),
+  ];
   const lastWords = [...threw.map(String), ...(Bun.deepEquals(counted, follows) ? [] : lastWordsOf(stderr))];
   return {
     lines,

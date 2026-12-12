@@ -28,7 +28,9 @@ use crate::builtins::resolve::{
     ModuleObjectOwner, ModuleObjectUse, redeclares_what_wrapper_hands_in,
 };
 use crate::ir::for_each_mut;
-use crate::known_helpers::{Helper, KnownReference, Quiet, Shape as HelperShape};
+use crate::known_helpers::{
+    Helper, KnownFunction, KnownHelpers, KnownReference, Quiet, Shape as HelperShape,
+};
 use crate::load::SourceKind;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, Interner, known};
@@ -153,6 +155,8 @@ impl Creation {
     }
 }
 
+const NAME_OF_EXPORT_STAR: &[u8] = b"__exportStar";
+
 #[derive(Copy, Clone, Debug)]
 struct Star {
     module: ModuleRef,
@@ -165,6 +169,8 @@ struct Star {
     redefines_names: bool,
     leaves_listed_names: bool,
     copies_hidden_names: bool,
+    /// The module that exports the helper, and its name there: `tslib_1.__exportStar`.
+    helper: Option<(ModuleRef, Atom)>,
 }
 
 /// `...require("./a")` in the literal that the body stores as its exports.
@@ -275,6 +281,25 @@ impl ModuleText {
             },
             None => ModuleRef::File(self.file),
         }
+    }
+
+    /// Nothing reads the names that `star` brings, if listing those of its module has no effects.
+    fn only_loads(&self, star: &Star) -> bool {
+        self.first_exports_are_unread && star.is_onto_first_exports
+    }
+
+    fn lists_names_without_effects(&self) -> bool {
+        self.has_names || self.exports_ordinary_object
+    }
+
+    fn forget_names(&mut self) {
+        self.has_names = false;
+        self.creations = Vec::new();
+        self.aliases = Vec::new();
+        self.erased = Vec::new();
+        self.evaluated_at_store = None;
+        self.defined_values = Vec::new();
+        self.marker = None;
     }
 
     fn creations_of(&self, name: Atom) -> &[Creation] {
@@ -966,9 +991,13 @@ impl TakenObjects {
         text: &Text<'_, '_>,
         call: ExprId,
         module: ModuleRef,
+        is_linked_by_star: &dyn Fn(ExprId) -> bool,
         holders: &mut Vec<(SymbolId, Held, ModuleRef)>,
     ) {
-        if is_read_only_by_star(text, call) || is_read_by_spread_alone(text, call) {
+        if is_read_only_by_star(text, call)
+            || is_linked_by_star(call)
+            || is_read_by_spread_alone(text, call)
+        {
             return;
         }
         let (answer, held) = match find_call_of_helper_with_argument(text, call) {
@@ -988,6 +1017,7 @@ fn find_taken_objects(
     scan: &FileScan,
     commonjs_file_may_be_main: bool,
     find_open_marker: &dyn Fn(ModuleRef) -> Option<bool>,
+    is_linked_by_star: &dyn Fn(ExprId) -> bool,
 ) -> TakenObjects {
     let (hir, bound, decisions) = (text.hir, text.bound, text.decisions);
     let mut taken = TakenObjects::default();
@@ -1032,7 +1062,7 @@ fn find_taken_objects(
             match site.kind {
                 ImportSiteKind::Require(call) | ImportSiteKind::ImportMetaRequire(call) => {
                     if !decisions.is_dead_expr(call) {
-                        taken.look_at_answer(text, call, module, &mut holders);
+                        taken.look_at_answer(text, call, module, is_linked_by_star, &mut holders);
                     }
                 }
                 ImportSiteKind::RequireByTestRunner(_) => taken.take(Held::Object, module),
@@ -1078,7 +1108,7 @@ fn find_taken_objects(
     }
     for (call, module) in text.places.calls_of_inner_commonjs_modules() {
         if find_open_marker(module).is_some() {
-            taken.look_at_answer(text, call, module, &mut holders);
+            taken.look_at_answer(text, call, module, is_linked_by_star, &mut holders);
         }
     }
     if holders.is_empty() {
@@ -1247,6 +1277,28 @@ struct Replacement {
     declared_at: Option<StmtId>,
     value: Option<ExprId>,
     stores_ordinary_object: bool,
+}
+
+fn binds_getters(helpers: &KnownHelpers, file: FileId, star: &KnownFunction) -> bool {
+    let is_getter = |shape: HelperShape| {
+        matches!(
+            shape,
+            HelperShape::CreateBindingDefinesGetter | HelperShape::CreateBindingReusesDescriptor
+        )
+    };
+    star.references.iter().all(|reference| match *reference {
+        KnownReference::Helper { symbol, .. } => {
+            helpers.binding(file, symbol).is_some_and(|values| {
+                !values.functions.is_empty()
+                    && values.functions.iter().all(|held| {
+                        let known = helpers.function(file, held.definition);
+                        known.is_some_and(|it| is_getter(it.shape))
+                    })
+            })
+        }
+        KnownReference::Global { .. } => true,
+        KnownReference::Loaded { .. } | KnownReference::Holder { .. } => false,
+    })
 }
 
 struct Scan<'t, 'a, 's> {
@@ -1738,10 +1790,16 @@ impl Scan<'_, '_, '_> {
             return None;
         }
         let arguments: Vec<ExprId> = hir.ids(call.args).collect();
-        let shape = (self.certain_helper)(call.callee)?;
+        let own = (self.certain_helper)(call.callee);
+        let helper = match own {
+            Some(_) => None,
+            None => Some(self.find_library_of_star(call_node, call.callee)?),
+        };
+        let shape = own.unwrap_or(HelperShape::ExportStarBindsNamesTheTargetLacks);
         let source = match (shape, &arguments[..]) {
             (HelperShape::ExportStarBindsNamesTheTargetLacks, &[source, target])
-                if target == exports && self.star_binds_getters(call.callee) =>
+                if target == exports
+                    && (helper.is_some() || self.star_binds_getters(call.callee)) =>
             {
                 source
             }
@@ -1770,8 +1828,34 @@ impl Scan<'_, '_, '_> {
             redefines_names: false,
             leaves_listed_names: false,
             copies_hidden_names: shape == HelperShape::ReExportCopiesAllButDefault,
+            helper,
         });
         Some(())
+    }
+
+    fn find_library_of_star(&self, call: ExprId, callee: ExprId) -> Option<(ModuleRef, Atom)> {
+        let (text, hir) = (self.text, self.text.hir);
+        let (object, MemberKey::Name(name)) = hir.member_key(hir.skip_type_assertions(callee))?
+        else {
+            return None;
+        };
+        let object = hir.skip_type_assertions(object);
+        if text.atoms.bytes(name) != NAME_OF_EXPORT_STAR
+            || !matches!(hir[object].kind, ExprKind::Ident(_))
+        {
+            return None;
+        }
+        let (library, site) = self.find_required_module(object)?;
+        let ModuleRef::File(file) = library else {
+            return None;
+        };
+        let mut functions = text.bind.known_helpers.file(file)?.functions();
+        let has_star = functions
+            .any(|(_, known)| known.shape == HelperShape::ExportStarBindsNamesTheTargetLacks);
+        (has_star
+            && self.position_of(site) == SitePosition::InOrder
+            && hir[site].end <= hir[call].pos)
+            .then_some((library, name))
     }
 
     // `module.exports = __toCommonJS(index_exports)`: the summary has found every mention of the object.
@@ -1840,36 +1924,15 @@ impl Scan<'_, '_, '_> {
             redefines_names: star.redefines_names,
             leaves_listed_names: star.list.is_some(),
             copies_hidden_names: false,
+            helper: None,
         });
         true
     }
 
     fn star_binds_getters(&self, callee: ExprId) -> bool {
         let (text, helpers) = (self.text, self.text.bind.known_helpers);
-        let binds_getters = |shape: HelperShape| {
-            matches!(
-                shape,
-                HelperShape::CreateBindingDefinesGetter
-                    | HelperShape::CreateBindingReusesDescriptor
-            )
-        };
         let known = helpers.certain_callee(text.bind.files, text.file, callee);
-        known.is_some_and(|known| {
-            known.references.iter().all(|reference| match *reference {
-                KnownReference::Helper { symbol, .. } => {
-                    let values = helpers.binding(text.file, symbol);
-                    values.is_some_and(|values| {
-                        !values.functions.is_empty()
-                            && values.functions.iter().all(|held| {
-                                let known = helpers.function(text.file, held.definition);
-                                known.is_some_and(|it| binds_getters(it.shape))
-                            })
-                    })
-                }
-                KnownReference::Global { .. } => true,
-                KnownReference::Loaded { .. } | KnownReference::Holder { .. } => false,
-            })
-        })
+        known.is_some_and(|known| binds_getters(helpers, text.file, known))
     }
 
     fn add_definitions_of_helper(&mut self, call_node: ExprId) -> Option<()> {
@@ -2920,6 +2983,7 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
     let inner_modules = &mut texts.index.inner_modules;
     inner_modules.shared_sort_unstable_by_key(|entry| entry.0);
     texts.hold_aliases_to_markers();
+    texts.hold_stars_to_helpers(bind);
     texts.expand_stars();
     let find_open_marker_of = |module: ModuleRef| match modules.interop(module).kind {
         ModuleKind::CommonJs => {
@@ -2942,7 +3006,13 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
     for_each_mut(&mut taken_in_files, bind.in_parallel, &|(file, taken)| {
         if let Some(text) = Text::new(bind, &modules.wrapped, *file) {
             let scan = scans.of(*file);
-            *taken = find_taken_objects(&text, scan, commonjs_file_may_be_main, &find_open_marker);
+            *taken = find_taken_objects(
+                &text,
+                scan,
+                commonjs_file_may_be_main,
+                &find_open_marker,
+                &|required| texts.is_required_by_star(*file, required),
+            );
         }
     });
     let mut all_taken = TakenObjects::default();
@@ -2977,17 +3047,50 @@ impl CommonJsTexts {
                 }
                 AliasTarget::Binding(_) => false,
             });
-            if holds {
-                continue;
+            if !holds {
+                self.modules[number].forget_names();
             }
+        }
+    }
+
+    fn hold_stars_to_helpers(&mut self, bind: &BindInput<'_, '_>) {
+        let holds = |&(library, name): &(ModuleRef, Atom)| {
+            let text = self.index.find(library).map(|number| &self.modules[number]);
+            let text = text.filter(|text| {
+                text.has_names
+                    && !text.is_half
+                    && !text.is_replaced_late
+                    && text.alias_of(name).is_none()
+            });
+            let Some(text) = text else {
+                return false;
+            };
+            let [creation] = text.creations_of(name) else {
+                return false;
+            };
+            let value = creation.value_node.some();
+            let helpers = bind.known_helpers;
+            let known =
+                value.and_then(|value| helpers.callee_after_load(bind.files, text.file, value));
+            creation.is_in_order()
+                && !bind.runs_tests
+                && known.is_some_and(|known| {
+                    known.shape == HelperShape::ExportStarBindsNamesTheTargetLacks
+                        && binds_getters(helpers, text.file, known)
+                })
+        };
+        let texts = self.modules.iter().zip(0usize..);
+        let refuted: Vec<usize> = texts
+            .filter(|(text, _)| {
+                let mut helpers = text.stars.iter().filter_map(|star| star.helper.as_ref());
+                !helpers.all(holds)
+            })
+            .map(|(_, number)| number)
+            .collect();
+        for number in refuted {
             let text = &mut self.modules[number];
-            text.has_names = false;
-            text.creations = Vec::new();
-            text.aliases = Vec::new();
-            text.erased = Vec::new();
-            text.evaluated_at_store = None;
-            text.defined_values = Vec::new();
-            text.marker = None;
+            text.stars.retain(|star| star.helper.is_none());
+            text.forget_names();
         }
     }
 
@@ -3050,13 +3153,7 @@ impl CommonJsTexts {
                     }
                     None => {
                         text.spreads = Vec::new();
-                        text.has_names = false;
-                        text.creations = Vec::new();
-                        text.aliases = Vec::new();
-                        text.erased = Vec::new();
-                        text.evaluated_at_store = None;
-                        text.defined_values = Vec::new();
-                        text.marker = None;
+                        text.forget_names();
                     }
                 }
             }
@@ -3256,15 +3353,18 @@ impl CommonJsTexts {
         let number = self.index.find(ModuleRef::File(file));
         let text = number.map(|number| &self.modules[number]);
         text.is_some_and(|text| {
-            text.has_names
-                && (text
-                    .stars
-                    .iter()
-                    .any(|star| !star.is_in_line && star.required == required)
-                    || text
-                        .spreads
-                        .iter()
-                        .any(|spread| spread.required == required))
+            let mut stars = text.stars.iter();
+            let mut spreads = text.spreads.iter();
+            let star = stars.find(|star| !star.is_in_line && star.required == required);
+            match text.has_names {
+                true => star.is_some() || spreads.any(|spread| spread.required == required),
+                false => star.is_some_and(|star| {
+                    star.helper.is_none() && text.only_loads(star) && {
+                        let source = self.index.find(star.module);
+                        source.is_some_and(|it| self.modules[it].lists_names_without_effects())
+                    }
+                }),
+            }
         })
     }
 
@@ -3597,6 +3697,10 @@ impl CommonJsExports {
         let mut is_bound = true;
         for star in &text.stars {
             if text.has_names {
+                if let Some(library) = star.helper.and_then(|(library, _)| self.number_of(library))
+                {
+                    self.dependents[library].push(module);
+                }
                 self.add_name_source(number, module, star.module);
                 self.object_sources[number].push(star.module);
             }
@@ -3679,6 +3783,15 @@ impl CommonJsExports {
                 *stored.or_insert(true) &= ignores_this;
             }
         }
+        let is_replaced = |star: &Star| {
+            let helper = star.helper.as_ref();
+            helper.is_some_and(|helper| self.stored_by_other_files.contains_key(helper))
+        };
+        let replaced = self
+            .modules
+            .iter()
+            .filter(|text| text.stars.iter().any(is_replaced));
+        looked_at.extend(replaced.map(ModuleText::module));
         for module in looked_at {
             self.look_at(module);
         }
@@ -4098,15 +4211,17 @@ impl CommonJsExports {
         let text = &self.modules[number];
         let mut stars = text.stars.iter();
         let star = stars.find(|star| !star.is_in_line && star.call == call)?;
-        let brings_unread_names = text.first_exports_are_unread
-            && star.is_onto_first_exports
-            && self.lists_names_without_effects(star.module);
+        let is_helper_kept = star.helper.is_none_or(|(library, name)| {
+            self.has_names(library) && !self.stored_by_other_files.contains_key(&(library, name))
+        });
+        if !is_helper_kept {
+            return None;
+        }
+        let brings_unread_names = text.only_loads(star)
+            && self
+                .text_of(star.module)
+                .is_some_and(ModuleText::lists_names_without_effects);
         (self.keeps_names(number) || brings_unread_names).then_some(star.required)
-    }
-
-    fn lists_names_without_effects(&self, module: ModuleRef) -> bool {
-        self.text_of(module)
-            .is_some_and(|text| text.has_names || text.exports_ordinary_object)
     }
 
     /// `{ ...required }` in the literal that the body of `file` stores as its exports: the module and its names, in their order.

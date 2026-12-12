@@ -1858,3 +1858,75 @@ Object.defineProperty(exports, 'types', {{ enumerable: true, get: function () {{
         assert!(!only_loads(&seen), "{seen}");
     }
 }
+
+#[test]
+fn star_by_the_helper_of_a_library_lists_names() {
+    const LIBRARY: &str = r#"Object.defineProperty(exports, "__esModule", { value: true });
+exports.__createBinding = void 0;
+exports.__exportStar = __exportStar;
+var __createBinding = Object.create
+    ? function (o, m, k, k2) {
+        if (k2 === void 0)
+            k2 = k;
+        var desc = Object.getOwnPropertyDescriptor(m, k);
+        if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+            desc = {
+                enumerable: true,
+                get: function () {
+                    return m[k];
+                },
+            };
+        }
+        Object.defineProperty(o, k2, desc);
+    }
+    : function (o, m, k, k2) {
+        if (k2 === void 0)
+            k2 = k;
+        o[k2] = m[k];
+    };
+exports.__createBinding = __createBinding;
+function __exportStar(m, o) {
+    for (var p in m)
+        if (p !== "default" && !Object.prototype.hasOwnProperty.call(o, p))
+            __createBinding(o, m, p);
+}
+"#;
+    const STAR: &str = "const library_1 = require('./library.cjs'); library_1.__exportStar(require('./k.cjs'), exports);";
+    let keeps_names = |main: &str, module: &str, library: &str| {
+        let files = [
+            ("main.cjs", main),
+            ("m.cjs", module),
+            ("library.cjs", library),
+            K,
+        ];
+        with_program(&files, |program| {
+            let keeps = program.keeps_names("m.cjs");
+            if keeps {
+                assert_eq!(program.member("m.cjs", "b"), "k.cjs b", "{module}");
+            }
+            keeps
+        })
+    };
+    let main = "const m = require('./m.cjs'); console.log(m.b);";
+    let module = format!("{MARKER} {STAR}");
+    assert!(keeps_names(main, &module, LIBRARY));
+    for changed in [
+        LIBRARY.replace(
+            "__createBinding(o, m, p)",
+            "__createBinding(o, m, p), o.z = 1",
+        ),
+        format!("{LIBRARY} if (globalThis.x) exports.__exportStar = () => {{}};"),
+        format!("{LIBRARY} __exportStar = () => {{}};"),
+        format!("{LIBRARY} globalThis.x = exports;"),
+    ] {
+        assert!(!keeps_names(main, &module, &changed), "{changed}");
+    }
+    let stored = "require('./library.cjs').__exportStar = () => {};";
+    assert!(!keeps_names(&format!("{stored} {main}"), &module, LIBRARY));
+    let seen = format!("{MARKER} {STAR} console.log(library_1);");
+    assert!(!keeps_names(main, &seen, LIBRARY));
+    let called_early = format!(
+        "{MARKER} library_1.__exportStar(require('./k.cjs'), exports); var library_1 = require('./library.cjs');"
+    );
+    assert!(!keeps_names(main, &called_early, LIBRARY));
+}

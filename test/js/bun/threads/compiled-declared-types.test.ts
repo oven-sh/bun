@@ -33,9 +33,26 @@ test("a field that is leaving its slot still hides a setter of its name", async 
   expect(await run(executable)).toEqual({ stdout: "0 calls of the setter\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
+test.concurrent.each(["constructor", "getter"])(
+  "proof checks pass in a %s once the fields of its layout move without a stop",
+  async name => {
+    using dir = tempDir("threads-compiled-declared-types-" + name, {});
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const source = join(import.meta.dir, `compiled-declared-types-${name}-fixture.ts`);
+    expect(await run(bunExe(), "compile", "--aot-harden=proof-checks", source, "--outfile", executable)).toMatchObject({
+      exitCode: 0,
+    });
+    const { stdout, stderr, exitCode } = await runWith({ BUN_JSC_logGC: "1" }, executable);
+    expect({ stdout, exitCode }).toEqual({ stdout: "text\n", exitCode: 0 });
+    expect(stderr.split("one stopped the others").length - 1).toBeWithin(1, 1000);
+  },
+  120_000,
+);
+
 describe.each([
   ["as analyzed", []],
   ["with everything shared", validatedAndShared],
+  ["with proof checks", ["--aot-harden=proof-checks"]],
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
   let executable: string;

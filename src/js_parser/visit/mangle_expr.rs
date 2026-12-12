@@ -49,6 +49,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.options.bundle && result.known_primitive() == PrimitiveType::String
     }
 
+    /// A variable that holds a constant is inlined: as a path, or for a macro even if it changes.
+    pub(crate) fn must_not_become_constant(&self, result: Expr) -> bool {
+        result.can_be_const_value()
+            && (self.macro_call_count > 0 || self.hides_from_bundler(result))
+    }
+
     fn name_of_global(&self, expr: Expr) -> Option<&'a [u8]> {
         let id = expr.data.e_identifier()?;
         (self.is_unbound(id.ref_) && !id.must_keep_due_to_with_stmt())
@@ -166,7 +172,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match found {
             Some(value) => (value.can_be_inlined_from_property_access()
-                && (is_only_property || !self.hides_from_bundler(value))
+                && (is_only_property
+                    || !(self.hides_from_bundler(value) || self.must_not_become_constant(value)))
                 // "{ [name]: class {} }[name]" gives a name that survives minifying
                 && (!value.is_anonymous_named() || (!self.should_mangle() && self.may_lose_name_for_text())))
             .then_some(value),
@@ -179,6 +186,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn mangle_index(&self, index: &mut E::Index) {
         if !index.is_import_property_use
+            // "[() => {}][0]" is folded, which can name the function
+            && !matches!(index.target.data, ExprData::EArray(_))
             && let Some(int) = self.equivalent_int_of_string(index.index)
         {
             index.index.data = ExprData::ENumber(E::Number::new(int.into()));

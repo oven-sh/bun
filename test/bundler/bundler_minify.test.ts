@@ -2877,6 +2877,7 @@ describe("bundler", () => {
           a => { const path = String("./hidden.js") || a; return require(path); },
           a => { const path = \`./\${"hidden".toString()}.js\`; return require(path); },
           a => { const path = { a: "./hidden.js", b: 1 }.a; return import(path); },
+          a => { const path = a ? "./hidden.js" : "./hidden.js"; return require(path); },
           a => { const path = String("./hidden.js"); return require(path); },
           a => { const path = (() => "./hidden.js")(); return require(path); },
           a => (() => module)().require("./hidden.js"),
@@ -2888,6 +2889,22 @@ describe("bundler", () => {
     target: "bun",
     minifySyntax: true,
     dce: true,
+  });
+
+  itBundled("minify/FoldingUncoversNothing", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        const list = { a: echo([]), b: 1 }.a, unnamed = [() => {}]["0"];
+        list.push(1);
+        function id(a) { return a; }
+        try { id?.(list.none?.a).b; } catch (e) { console.log(e.name, list.length, unnamed.name.length); }
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "TypeError 1 0" },
   });
 
   itBundled("minify/NoBundleDoesNotInlineConstants", {

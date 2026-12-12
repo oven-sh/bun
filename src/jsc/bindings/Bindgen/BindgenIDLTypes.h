@@ -21,7 +21,6 @@ struct IDLRawAny : WebCore::IDLType<JSC::JSValue> {
     // `Vector<JSValue>`, whose contents are invisible to the GC.
     using SequenceStorageType = void;
     using NullableType = JSC::JSValue;
-    using NullableInnerParameterType = JSC::JSValue;
     static JSC::JSValue nullValue() { return {}; }
 };
 
@@ -88,7 +87,6 @@ struct IDLArray : Detail::IDLMimallocSequence<IDL> {
 template<typename T, typename RefDerefTraits = WTF::DefaultRefDerefTraits<T>>
 struct IDLRef : WebCore::IDLType<WTF::RefPtr<T, WTF::RawPtrTraits<T>, RefDerefTraits>> {
     using NullableType = WTF::RefPtr<T, WTF::RawPtrTraits<T>, RefDerefTraits>;
-    using NullableInnerParameterType = NullableType;
 
     static inline std::nullptr_t nullValue() { return nullptr; }
 };
@@ -120,7 +118,6 @@ struct IDLTaggedUnion : WebCore::IDLType<T> {};
 struct IDLStrictUTF8String : WebCore::IDLType<JSStringUTF8View> {
     using SequenceStorageType = void;
     using NullableType = JSStringUTF8View;
-    using NullableInnerParameterType = JSStringUTF8View;
     static JSStringUTF8View nullValue() { return {}; }
 };
 // `ToString`.
@@ -156,7 +153,6 @@ template<typename Sink, BytesOptions>
 struct IDLBytes : WebCore::IDLType<Sink> {
     using SequenceStorageType = void;
     using NullableType = Sink;
-    using NullableInnerParameterType = Sink;
     static Sink nullValue() { return {}; }
 };
 
@@ -171,7 +167,6 @@ struct IDLRawCallable : IDLRawAny {};
 struct IDLRawString : WebCore::IDLType<JSC::JSString*> {
     using SequenceStorageType = void;
     using NullableType = JSC::JSString*;
-    using NullableInnerParameterType = JSC::JSString*;
     static JSC::JSString* nullValue() { return nullptr; }
 };
 
@@ -206,7 +201,6 @@ template<typename JSClass, auto name>
 struct IDLWrappedInterface : WebCore::IDLType<void*> {
     using SequenceStorageType = void;
     using NullableType = void*;
-    using NullableInnerParameterType = void*;
     static void* nullValue() { return nullptr; }
 };
 

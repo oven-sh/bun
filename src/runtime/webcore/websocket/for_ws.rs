@@ -9,7 +9,7 @@ use bun_url::whatwg::Parsed;
 use bun_websocket::deflate::Params;
 use bun_websocket::frame::Opcode;
 
-use super::client::{Client, ConnectedOptions, Deflate, Frame};
+use super::client::{Client, ConnectedOptions, Deflate, Frame, Role};
 use super::options::Options;
 use super::payload::{Accept, Payload};
 use super::request::without_credentials;
@@ -33,7 +33,7 @@ fn connected_options(
     max_payload: Option<f64>,
     auto_pong: bool,
     skip_utf8_validation: bool,
-    is_server: bool,
+    role: Role,
 ) -> ConnectedOptions {
     let default = ConnectedOptions::default().max_payload_length;
     let max_safe = bun_jsc::MAX_SAFE_INTEGER as usize;
@@ -42,7 +42,7 @@ fn connected_options(
         auto_pong,
         ws_mode: true,
         skip_utf8_validation,
-        is_server,
+        role,
     }
 }
 
@@ -62,8 +62,12 @@ pub(crate) fn create_web_socket<'a>(
             format_args!("Invalid character in header content [\"Sec-WebSocket-Extensions\"]"),
         ));
     }
-    options.connected =
-        connected_options(ws.max_payload, ws.auto_pong, ws.skip_utf8_validation, false);
+    options.connected = connected_options(
+        ws.max_payload,
+        ws.auto_pong,
+        ws.skip_utf8_validation,
+        Role::Client,
+    );
     options.extensions = ws.extensions;
     let handlers = Handlers { owner, table };
     WebSocket::open(cx, &context, None, url, options, None, Some(handlers))
@@ -89,7 +93,11 @@ pub(crate) fn create_web_socket_over_stream<'a>(
         options.max_payload,
         options.auto_pong,
         options.skip_utf8_validation,
-        options.is_server,
+        if options.is_server {
+            Role::Server
+        } else {
+            Role::Client
+        },
     );
     let (state, flags) = (State::Open, Flags::empty());
     let socket = WebSocket::new(&context, state, Route::Stream, flags, connected, shown);

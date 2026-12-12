@@ -63,7 +63,7 @@ impl NoRestrictedTypes {
             .report(at, BANNED_TYPE_MESSAGE)
             .data("name", name.to_vec())
             .data("customMessage", ban.custom_message.clone());
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             // Without the leading space.
             report = report.help_with(|| match ban.custom_message.get(1..) {
                 Some(message) => std::str::from_utf8(message).unwrap_or_default().to_owned(),

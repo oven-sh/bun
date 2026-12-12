@@ -1422,6 +1422,25 @@ done({ success, main: fs.readFileSync("out/main.d.ts", "utf8"), app: fs.readFile
       });
     });
 
+    test("an entry point that is data has the type of its value, whatever the mapper makes of it", async () => {
+      const program = `
+const more = { entrypoints: ["./main.ts", "./data.yaml"], format: "cjs", dts: true, outdir: "out" };
+const { success } = await build({ runExternalCode: true }, undefined, more);
+const [main, data, mapped] = ["main.d.ts", "data.d.ts", "data.d.yaml.ts"].map(it => fs.readFileSync("out/" + it, "utf8"));
+done({ success, main, data, mapped });`;
+      const options = {
+        mapper: `serve({ transform: () => ({ text: "export default { a: 1 } as const;", extension: ".ts" }) });`,
+        config: { contentMappers: [{ package: "m", extensions: [".yaml"] }] },
+        files: { "data.yaml": "a: 1\n", "main.ts": `export { default as data } from "./data.yaml";\n` },
+      };
+      expect(await run(options, program)).toEqual({
+        success: true,
+        main: `export { default as data } from "./data.yaml";\n`,
+        data: "declare const value: {\n    a: number;\n};\nexport = value;\n",
+        mapped: "declare const _default: {\n    readonly a: 1;\n};\nexport default _default;\n",
+      });
+    });
+
     test("the errors in App.vue fail the build", async () => {
       const program = `done(await build({ runExternalCode: true }, ${dts}));`;
       expect(await run({ mapper: `${recordsPid} serve();`, files: wrong }, program)).toEqual({

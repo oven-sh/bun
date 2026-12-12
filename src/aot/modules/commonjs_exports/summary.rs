@@ -10,7 +10,7 @@ use crate::builtins::resolve::{
 use crate::known_helpers::Quiet;
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{InnerModule, ModuleRef};
+use crate::modules::{InnerModule, ModuleRef, parent_of_pattern};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, Bound, CodeUnit, CommonJsVariable, FnOwner,
@@ -71,6 +71,8 @@ pub(super) struct ExportsSummary {
     pub object_escapes: bool,
     pub module_object_escapes: bool,
     pub replaced_by: Option<ExprId>,
+    /// `module.exports = value` takes the place of the object that `exports` names, which nothing reads.
+    pub first_exports_are_unread: bool,
     pub names_read_by_own_text: Vec<Atom>,
     pub names_exports_of_file: bool,
 }
@@ -83,6 +85,7 @@ impl ExportsSummary {
             object_escapes: false,
             module_object_escapes: false,
             replaced_by: None,
+            first_exports_are_unread: false,
             names_read_by_own_text: Vec::new(),
             names_exports_of_file: false,
         }
@@ -765,6 +768,13 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
                 TextNode::Expression(expression) => bound.parent_of_expr(expression),
                 TextNode::Statement(statement) => bound.parent_of_stmt(statement),
             };
+            let parent = match parent {
+                Parent::PatPropDefault(property) | Parent::PatKey(property) => {
+                    parent_of_pattern(bound, hir[property].value)
+                }
+                Parent::PatElemDefault(element) => parent_of_pattern(bound, hir[element].pat),
+                _ => parent,
+            };
             let function = match parent {
                 Parent::Expr(user) => {
                     node = TextNode::Expression(user);
@@ -1384,6 +1394,12 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
 
     fn finish(mut self) -> ExportsSummary {
         self.finish_replacement();
+        self.summary.first_exports_are_unread = self.summary.replaced_by.is_some()
+            && !self.summary.object_escapes
+            && !self.summary.module_object_escapes
+            && !self.renames_exports
+            && !self.is_half
+            && self.summary.names_read_by_own_text.is_empty();
         self.check_names_that_calls_define();
         self.check_names_visible_mid_evaluation();
         self.sort_names();

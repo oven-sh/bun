@@ -237,6 +237,13 @@ struct Returning {
     answers: u8,
 }
 
+#[derive(PartialEq, Eq)]
+enum Walk {
+    NotStarted,
+    Started,
+    Finished,
+}
+
 /// The two things `Components.detect` passes to a rule: `components` and `utils`.
 pub(crate) struct Components<'a> {
     file: &'a File<'a>,
@@ -250,8 +257,7 @@ pub(crate) struct Components<'a> {
     queue: Queue<'a>,
     /// `None` while it's being called.
     stages: Vec<Option<Box<dyn Instructions<'a> + 'a>>>,
-    is_started: bool,
-    is_finished: bool,
+    walk: Walk,
     /// See [`Components::closest_candidate`].
     candidates: IdMap<Scope<'a>, Option<Scope<'a>>>,
     /// Cache of [`Components::get_pragma_component_wrapper`] for a function, where the result
@@ -303,8 +309,7 @@ impl<'a> Components<'a> {
             returning: RefCell::new(IdMap::new()),
             queue: Queue::default(),
             stages: Vec::new(),
-            is_started: false,
-            is_finished: false,
+            walk: Walk::NotStarted,
             candidates: IdMap::new(),
             wrappers: IdMap::new(),
             wrapped: IdMap::new(),
@@ -360,9 +365,10 @@ impl<'a> Components<'a> {
 
     /// Collects the nodes where upstream's visitors do something.
     fn start(&mut self) {
-        if std::mem::replace(&mut self.is_started, true) {
+        if self.walk != Walk::NotStarted {
             return;
         }
+        self.walk = Walk::Started;
         let file = self.file;
         let pragmas = *self.pragmas();
         let mentions = |name: &[u8]| std::str::from_utf8(name).is_ok_and(|it| file.mentions(it));
@@ -511,7 +517,7 @@ impl<'a> Components<'a> {
     /// Runs the rest of the walk, then the stages' `Program:exit`.
     pub(crate) fn finish(&mut self) {
         self.advance(At::END);
-        if std::mem::replace(&mut self.is_finished, true) {
+        if std::mem::replace(&mut self.walk, Walk::Finished) == Walk::Finished {
             return;
         }
         for stage in 0..self.stages.len() {

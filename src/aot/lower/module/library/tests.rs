@@ -18,7 +18,8 @@ use super::{
 };
 use crate::builtins::id::RuntimeFunction;
 use crate::builtins::{
-    BuiltinNames, ImportTargets, Platforms, ResolveInput, SourceDialect, resolve_file, table,
+    BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput, SourceDialect,
+    resolve_file, table,
 };
 use crate::compile::testing::lower_program;
 use crate::diagnostic_codes::Code;
@@ -79,8 +80,7 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         dialect: SourceDialect::Runtime,
         replaced: &[],
         runs_tests: false,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     });
     then(&LibrarySource {
         hir: &hir,
@@ -140,6 +140,7 @@ fn lower_library_file_for(
         minifies_identifiers: false,
         minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,

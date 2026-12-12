@@ -1,6 +1,7 @@
 //! A port of `yaml-unist-parser` 3.2. Builds the tree that Prettier prints from the output of Bun's parser: the
 //! documents give the nesting, and the tokens give the source positions.
 
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
 use bun_ast::expr::Data;
@@ -1237,12 +1238,11 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
     if start.offset == end.offset {
         return;
     }
-    let column_of = |id: Id, is_start: bool| {
+    let column_of = |id: Id, edge: Edge| {
         let position = nodes[id.index()].position;
-        if is_start {
-            position.start.column
-        } else {
-            position.end.column
+        match edge {
+            Edge::Start => position.start.column,
+            Edge::End => position.end.column,
         }
     };
     let (start_line, end_line) = (start.line as usize - 1, end.line as usize - 1);
@@ -1250,7 +1250,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
         && let Some(line) = table.get_mut(start_line)
         && line
             .leading_attachable_node
-            .is_none_or(|it| start.column < column_of(it, true))
+            .is_none_or(|it| start.column < column_of(it, Edge::Start))
     {
         line.leading_attachable_node = Some(id);
     }
@@ -1260,7 +1260,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
         && let Some(line) = table.get_mut(end_line)
         && line
             .trailing_attachable_node
-            .is_none_or(|it| end.column >= column_of(it, false))
+            .is_none_or(|it| end.column >= column_of(it, Edge::End))
     {
         line.trailing_attachable_node = Some(id);
     }
@@ -1278,7 +1278,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
             if let Some(line) = table.get_mut(index)
                 && line
                     .trailing_node
-                    .is_none_or(|it| end.column >= column_of(it, false))
+                    .is_none_or(|it| end.column >= column_of(it, Edge::End))
             {
                 line.trailing_node = Some(id);
             }

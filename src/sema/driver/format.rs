@@ -6,7 +6,7 @@
 use crate::{Category, Diagnostic, Report, TaskOutput};
 use bstr::{BStr, BString, ByteSlice};
 use bun_core::strings;
-use bun_sema::resolve::{get_relative_path_from_directory, parent_directory};
+use bun_sema::resolve::{CaseSensitivity, get_relative_path_from_directory, parent_directory};
 use bun_sema::util::FxHashMap;
 use bun_sema::util::SharedSort;
 use std::io::Write;
@@ -40,8 +40,8 @@ pub struct Style<'a> {
     pub color: bool,
     /// The directory that displayed paths are relative to, in the checker's path format.
     pub cwd: &'a [u8],
-    /// `UseCaseSensitiveFileNames`: `Report::is_case_sensitive`.
-    pub is_case_sensitive: bool,
+    /// `UseCaseSensitiveFileNames`: `Report::case_sensitivity`.
+    pub case_sensitivity: CaseSensitivity,
     /// Also print `::error` workflow commands, which GitHub Actions turns into annotations.
     pub github_annotations: bool,
     /// The terminal width in columns. 0 if it's unknown or not a terminal.
@@ -62,7 +62,7 @@ fn display_path(path: &[u8], style: &Style) -> BString {
 
 /// `ConvertToRelativePath`
 fn relative_path(path: &[u8], from: &[u8], style: &Style) -> BString {
-    get_relative_path_from_directory(from, path, style.is_case_sensitive).into()
+    get_relative_path_from_directory(from, path, style.case_sensitivity).into()
 }
 
 /// Formats `1234` as `1,234`.

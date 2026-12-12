@@ -11,6 +11,7 @@
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/TypedArrayInlines.h>
 #include <JavaScriptCore/VMGroup.h>
@@ -39,6 +40,28 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 // While there are any, a destructor leaves its statement to the connection, which may be in the middle of anything.
 inline thread_local unsigned numberOfThreadsParkedInSqlite = 0;
 int pollDuringSqliteQuery(void*);
+
+// Those of a shared cache, for one. Another Thread of this VM would wait for it without parking. Not counted with the system's library.
+inline thread_local unsigned numberOfHeldSqliteMutexes = 0;
+
+// A guess, where the mutexes are not counted.
+inline bool opensSharedSqliteCache(const char* path, int flags)
+{
+    return LAZY_LOAD_SQLITE && JSC::threadsEnabled() && ((flags & SQLITE_OPEN_SHAREDCACHE) || (!strncmp(path, "file:", 5) && strstr(path, "cache=shared")));
+}
+
+// Around a callback. SQLite holds the mutex of a shared cache meanwhile, also that of an attached database.
+class SqliteSharedCacheScope {
+public:
+    SqliteSharedCacheScope(JSC::VM& vm, bool hasSharedCache)
+    {
+        if (JSC::threadsEnabled() && vm.isThreadVM() && (hasSharedCache || numberOfHeldSqliteMutexes)) [[unlikely]]
+            m_noSwitch.emplace(vm, "A thread cannot wait in a callback of a SQLite connection that has a shared cache"_s);
+    }
+
+private:
+    std::optional<JSC::ThreadScheduler::NoSwitchScope> m_noSwitch;
+};
 
 inline void letOtherThreadsRunDuringQueries(sqlite3* db)
 {
@@ -205,6 +228,7 @@ template<typename Module>
 JSC::JSValue callSqliteCallback(const Module& module, JSC::JSObject* callback, JSC::JSValue thisValue, const JSC::ArgList& arguments)
 {
     typename Module::CallbackScope callbackScope { module };
+    SqliteSharedCacheScope sharedCacheScope { JSC::getVM(module.globalObject), module.hasSharedCache() };
     return JSC::call(module.globalObject, callback, JSC::getCallData(callback), thisValue, arguments);
 }
 

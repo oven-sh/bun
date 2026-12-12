@@ -301,6 +301,10 @@ const users = new Thread(() => {
 
 On macOS, or with SQLite's shared cache, a query that waits or runs for long can hold up other threads. A thread that blocks inside a transaction can then cause `SQLITE_BUSY` in another thread despite its `busy_timeout`.
 
+With a shared cache (`cache=shared`), SQLite keeps other connections out while it runs a user function, a hook or an authorizer. On a `Thread`, such a callback can't wait: `join()`, `Atomics.wait()`, `condition.wait()` and `Bun.sleepSync()` throw a `TypeError`, and a wait in WebAssembly traps. `lock.hold()` can throw when another thread has the lock, so prefer `Atomics`. `require()` and `error.stack` wait up to ten seconds for another thread that is loading the same module or reading the same stack, and then throw. An ES module that fails this way stays failed for every thread, so load modules before the query. Other threads may not run until the query returns, so don't spin or do I/O there that depends on them.
+
+A thread that waits for a shared cache can't be paused. Garbage collection can stall for seconds meanwhile, and a callback hangs if it has to pause the other threads, for example to transfer or shrink an `ArrayBuffer`. Prefer WAL mode to a shared cache.
+
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores. There are two exceptions: a call that takes or returns a JavaScript value can run on another native thread, with another `errno`, and a call that is given WebAssembly memory can hold up other threads.
@@ -340,4 +344,5 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
 - **Scheduling.** Many threads take turns on each native thread. One long regular expression match holds up the others on it. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
+- **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

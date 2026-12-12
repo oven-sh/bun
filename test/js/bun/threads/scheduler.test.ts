@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
@@ -432,6 +432,232 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await run(cmd, oneCarrier)).toMatchObject({
       stderr: expect.stringContaining(" 2 pass\n 0 fail"),
       exitCode: 0,
+    });
+  });
+
+  test.skipIf(isWindows)("short and long Bun.write() calls compete for the room in a pipe", async () => {
+    const result = await runScript(`
+      import { openSync, readSync } from "node:fs";
+      Bun.spawnSync(["mkfifo", import.meta.dir + "/fifo"]);
+      const fd = openSync(import.meta.dir + "/fifo", "r+"), total = 20_000_000;
+      const write = (step, bytes) => () => {
+        until(step), go(step + 1), until(3);
+        for (let sent = 0; sent < total / 2; sent += bytes.length) Bun.write(Bun.file(fd), bytes);
+      };
+      await all(write(0, Buffer.alloc(200_000)), write(1, Buffer.alloc(4000)), () => {
+        until(2), go(3);
+        for (let read = 0, page = Buffer.alloc(65536); read < total; ) read += readSync(fd, page);
+      });
+      console.log("done");`);
+    expect(result).toEqual(prints("done\n"));
+  });
+
+  test.skipIf(!isLinux)("a short Bun.write() to a socket with room keeps the carrier", async () => {
+    const script = `
+      let turns = 0;
+      function keepsCarrier() {
+        const before = turns;
+        for (let i = 0; i < 5; i++) Bun.write(Bun.stderr, "x");
+        return turns === before;
+      }
+      await all(
+        async () => { for (go(1); state.step < 2; turns++) await new Promise(setImmediate); },
+        // It can be preempted.
+        () => (until(1), console.log(Array(10).fill().some(keepsCarrier)), go(2)),
+      );`;
+    const { stdout, exitCode } = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "2000" } });
+    expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
+  });
+
+  describe("a shared cache of SQLite", () => {
+    const setup = `
+      import { Database, constants } from "bun:sqlite";
+      import { DatabaseSync } from "node:sqlite";
+      const uri = "file:shared?mode=memory&cache=shared";
+      const flags = constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE;
+      const open = () => new DatabaseSync(uri);
+      globalThis.kept = open();
+      kept.exec("create table t(x); insert into t values (7)");
+      const select = (db, what = "x") => db.prepare("select " + what + " x from t").get().x;
+      const inFunction = (call, db = open()) => (db.function("f", x => (call(), x)), select(db, "f(x)"));
+      function compute() { for (const end = performance.now() + 150; performance.now() < end; ); }`;
+    const message = "A thread cannot wait in a callback of a SQLite connection that has a shared cache";
+
+    test.each([
+      ["a function of node:sqlite", "inFunction(call)"],
+      ["a function of bun:sqlite", "inFunction(call, new Database(uri, flags))"],
+      ["an aggregate", `db.aggregate("a", { start: 0, step: (_, x) => (call(), x) }), select(db, "a(x)")`],
+      ["an authorizer", "db.setAuthorizer(() => (call(), 0)), select(db)"],
+      ["a hook", `Object.assign(new Database(uri, flags), { onInsert: call }).run("insert into t values (8)"), 7`],
+      // Nothing tells which mutexes the library of macOS holds.
+      ...(isMacOS
+        ? []
+        : [["an attached database", `plain.exec("attach '" + uri + "' as a"), inFunction(call, plain)`]]),
+    ])("others query, collect and close it while %s computes", async (_, query) => {
+      const result = await runScript(`${setup}
+        const later = (step, use) => () => { until(step); const box = [open()]; go(step + 1), until(4); return use(box); };
+        console.log(...(await all(
+          later(0, ([db]) => select(db)),
+          later(1, box => (box.pop(), Bun.gc(true), "collected")),
+          later(2, () => "ended"),
+          () => {
+            until(3);
+            const db = open(), plain = new DatabaseSync(":memory:"), call = () => (go(4), compute());
+            return ${query};
+          },
+        )));`);
+      expect(result).toEqual(prints("7 collected ended 7\n"));
+    });
+
+    test.each([
+      "Bun.sleepSync(1000)",
+      "until(2)",
+      "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)",
+      "holder.join()",
+      "new Thread(() => {}).join()",
+      "held.hold(() => {})",
+      "free.hold(() => new Condition().wait(free))",
+    ])("%s throws in a callback", async wait => {
+      const result = await runScript(`${setup}
+        const held = new Lock(), free = new Lock();
+        const holder = new Thread(() => held.hold(() => (go(1), until(2))));
+        await all(() => {
+          until(1);
+          try { inFunction(() => ${wait}); } catch (error) { console.log(String(error)); }
+          go(2);
+          holder.join();
+          console.log(held.hold(() => free.hold(() => select(open()))));
+        });`);
+      expect(result).toEqual(prints(`TypeError: ${message}\n7\n`));
+    });
+
+    test("a callback gets a Lock from the main thread and makes system calls", async () => {
+      const result = await runScript(`${setup}
+        import { readFileSync } from "node:fs";
+        const lock = new Lock();
+        const use = () => (go(2), lock.hold(() => {}), readFileSync(import.meta.path), Bun.spawnSync([process.execPath, "--version"]));
+        const results = lock.hold(() => {
+          const results = all(() => (go(1), until(2), select(open())), () => (until(1), inFunction(use)));
+          return until(2), compute(), results;
+        });
+        console.log(...(await results));`);
+      expect(result).toEqual(prints("7 7\n"));
+    });
+
+    test.each([
+      ["waits for it", "(until(1), go(2), lock.hold(() => {}))", ""],
+      ["has been notified", "lock.hold(() => (go(2), condition.wait(lock)))", "until(2)"],
+    ])("a callback gets a Lock while another Thread of its carrier %s", async (_, wait, first) => {
+      const result = await runScript(`${setup}
+        const lock = new Lock(), condition = new Condition();
+        function use() {
+          for (go(3); Atomics.load(state, "step") < 4; );
+          for (let i = 0; i < 3; i++) lock.hold(() => {});
+        }
+        const results = all(() => (${wait}, "other"), () => (until(2), Bun.sleepSync(1), inFunction(use)));
+        ${first};
+        lock.hold(() => (state.step || go(1), until(3), condition.notify(), go(4), compute()));
+        console.log(...(await results));`);
+      expect(result).toEqual(prints("other 7\n"));
+    });
+
+    test("a callback gets a Lock that has just been handed to another Thread of its carrier", async () => {
+      const result = await runScript(`${setup}
+        const lock = new Lock();
+        console.log(...(await all(() => (until(1), go(2), lock.hold(() => "other")), () => {
+          const db = open();
+          db.function("f", x => lock.hold(() => x));
+          const query = db.prepare("select f(x) x from t");
+          // Only a waiter of more than a millisecond is handed the lock.
+          lock.hold(() => (go(1), until(2), Bun.sleepSync(5)));
+          return query.get().x;
+        })));`);
+      expect(result).toEqual(prints("other 7\n"));
+    });
+
+    test("the main thread does not wait for a Lock behind a Thread that a callback keeps from running", async () => {
+      const result = await runScript(`${setup}
+        const outer = new Lock(), inner = new Lock();
+        const results = all(() => (until(1), go(2), inner.hold(() => "other")), async () => {
+          const release = await inner.asyncHold();
+          go(1), until(2), Bun.sleepSync(1), go(3), until(4);
+          // Nothing shows that a thread sleeps for a Lock, so each is given time to.
+          return inFunction(() => (compute(), release(), outer.hold(() => {})));
+        });
+        until(3);
+        outer.hold(() => (go(4), inner.hold(() => {})));
+        console.log(...(await results));`);
+      expect(result).toEqual(prints("other 7\n"));
+    });
+
+    test("a callback gets the exports so far of a module that waits for it", async () => {
+      const result = await runScript(`${setup}
+        const path = import.meta.dir + "/slow.cjs";
+        await Bun.write(path, "exports.value = 1; whileLoading(); exports.value = 2;");
+        globalThis.whileLoading = () => (go(2), until(3));
+        const user = new Thread(() => (go(1), until(2), Bun.sleepSync(1), inFunction(() => console.log(require(path).value)), go(3)));
+        until(1);
+        const loader = new Thread(() => require(path).value);
+        user.join();
+        console.log(loader.join());`);
+      expect(result).toEqual(prints("1\n2\n"));
+    });
+
+    test("a callback gives up early on a module that another Thread of its carrier is loading", async () => {
+      const result = await runScript(`${setup}
+        const path = import.meta.dir + "/slow.cjs";
+        await Bun.write(path, "whileLoading(); exports.value = 1;");
+        globalThis.whileLoading = () => (go(1), until(2));
+        console.log(...(await all(() => require(path).value, () => {
+          until(1);
+          const start = Date.now();
+          expect(() => inFunction(() => require(path))).toThrow("${message}");
+          go(2);
+          return Date.now() - start < 4000 && require(path).value;
+        })));`);
+      expect(result).toEqual(prints("1 1\n"));
+    });
+
+    test("a callback waits for a module that the main thread is loading", async () => {
+      const result = await runScript(`${setup}
+        const path = import.meta.dir + "/slow.cjs";
+        await Bun.write(path, "whileLoading(); exports.value = 1;");
+        globalThis.whileLoading = () => (go(1), until(2), compute());
+        const results = all(() => (until(1), inFunction(() => (go(2), console.log(require(path).value)))));
+        require(path);
+        await results;`);
+      expect(result).toEqual(prints("1\n"));
+    });
+
+    test("a refused join() does not hide the failure of that Thread", async () => {
+      const result = await runScript(`${setup}
+        process.on("uncaughtException", error => console.log(error.message));
+        await all(() => {
+          const child = new Thread(() => { until(1); throw new Error("failed"); });
+          expect(() => inFunction(() => child.join())).toThrow(TypeError);
+          go(1);
+        });`);
+      expect(result).toEqual(prints("failed\n"));
+    });
+
+    test("others run between the queries", async () => {
+      const result = await runScript(`${setup}
+        await all(() => (until(1), select(open()), go(2)), () => {
+          for (const db = open(); Atomics.load(state, "step") < 2; ) inFunction(() => (state.step || go(1), compute()), db);
+        });
+        console.log("done");`);
+      expect(result).toEqual(prints("done\n"));
+    });
+
+    test("a callback can wait without one, and on the main thread", async () => {
+      const result = await runScript(`${setup}
+        const wait = () => new Thread(() => Bun.sleepSync(1)).join();
+        console.log(inFunction(wait), ...(await all(() => {
+          const shared = open(), plain = new DatabaseSync(":memory:");
+          plain.exec("create table t(x); insert into t values (1)");
+          return inFunction(wait, plain) + select(shared);
+        })));`);
+      expect(result).toEqual(prints("7 8\n"));
     });
   });
 

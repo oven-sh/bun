@@ -396,6 +396,7 @@ static SqliteFromJS sqliteFromJS(JSGlobalObject* globalObject, ThrowScope& scope
 struct NodeSqliteCallbacks {
     JSGlobalObject* globalObject;
     bool useBigInts;
+    bool isOfSharedCache;
 
     JSValue toJS(sqlite3_value* value) const { return sqliteToJS(globalObject, SqliteArgument { value }, useBigInts); }
 
@@ -420,6 +421,7 @@ struct NodeSqliteCallbacks {
     struct CallbackScope {
         explicit CallbackScope(const NodeSqliteCallbacks&) {}
     };
+    bool hasSharedCache() const { return isOfSharedCache; }
     static constexpr bool undefinedKeepsAccumulator = false;
     static JSValue thisOfStartAndResult() { return jsNull(); }
 };
@@ -872,6 +874,7 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
     }
 
     Bun::letOtherThreadsRunDuringQueries(db.get());
+    m_hasSharedCache = Bun::opensSharedSqliteCache(utf8.legacyCStringPointer(), flags);
 
     if (int r = sqlite3_busy_timeout(db.get(), m_config.timeout); r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, db.get(), r);
@@ -1221,7 +1224,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, fn);
+    int r = SqliteUserFunction<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs, self->m_hasSharedCache }, fn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1310,7 +1313,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject
     REQUIRE_DB_OPEN(self);
     auto nameUtf8 = tryUTF8(globalObject, scope, name);
     RETURN_IF_EXCEPTION(scope, {});
-    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs }, startV, stepFn, inverseFn, resultFn);
+    int r = SqliteUserAggregate<NodeSqliteCallbacks>::create(self->connection(), nameUtf8.legacyCStringPointer(), argc, textRep, { globalObject, useBigIntArgs, self->m_hasSharedCache }, startV, stepFn, inverseFn, resultFn);
     if (r != SQLITE_OK) {
         throwSqliteReturnCodeError(globalObject, scope, self->connection(), r);
         return {};
@@ -1599,6 +1602,7 @@ static int nodeSqliteAuthorizerCallback(void* userData, int actionCode, const ch
     args.append(toJS(p3));
     args.append(toJS(p4));
 
+    Bun::SqliteSharedCacheScope sharedCacheScope { vm, db->m_hasSharedCache };
     auto callData = JSC::getCallData(fn);
     JSValue result = JSC::call(globalObject, fn, callData, jsUndefined(), args);
     if (scope.exception()) [[unlikely]] {

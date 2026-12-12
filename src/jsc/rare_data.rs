@@ -255,7 +255,7 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    pub(crate) spawn_sync_event_loop_: JsCell<Option<Box<SpawnSyncEventLoop>>>,
+    pub(crate) spawn_sync_event_loop_: JsCell<Option<std::rc::Rc<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
@@ -822,13 +822,17 @@ impl RareData {
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
-    pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
+    /// Another Thread of the VM can replace the cached one during a call.
+    pub fn spawn_sync_event_loop(
+        &self,
+        vm: &VirtualMachine,
+    ) -> Option<std::rc::Rc<SpawnSyncEventLoop>> {
         if self.spawn_sync_event_loop_.get().is_none() {
-            // SAFETY: `self` keeps it, and is dropped with the VM.
+            // SAFETY: only `self`, which is dropped with the VM, and a running call keep it.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
             self.spawn_sync_event_loop_.set(Some(el));
         }
-        self.spawn_sync_event_loop_.get().as_deref()
+        self.spawn_sync_event_loop_.get().clone()
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────

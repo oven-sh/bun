@@ -422,9 +422,9 @@ extern "C" bool Bun__JSThreads__sharesVM()
     return vm && ThreadScheduler::hasOtherThreads(*vm);
 }
 
-extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*))
+extern "C" void Bun__JSThreads__runElsewhere(void* function, void (*call)(void*), bool isLikelyBrief)
 {
-    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }))
+    if (!ThreadScheduler::tryRunElsewhere(*VMGroup::currentVM(), [&] { call(function); }, isLikelyBrief ? 5_ms : 0_ms))
         Bun__JSThreads__runBlocking(function, call);
 }
 

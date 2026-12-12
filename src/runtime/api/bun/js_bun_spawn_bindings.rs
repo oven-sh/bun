@@ -947,11 +947,13 @@ fn spawn_maybe_sync(
 
     // For spawnSync, use an isolated event loop to prevent JavaScript timers from firing
     // and to avoid interfering with the main event loop.
+    let held_sync_loop;
     let sync_loop = if is_sync {
         let Some(sync_loop) = jsc_vm.rare_data().spawn_sync_event_loop(jsc_vm) else {
             return Err(throw_spawn_sync_loop_init_failed(cx.global()));
         };
-        Some(sync_loop.prepare())
+        held_sync_loop = sync_loop;
+        Some(held_sync_loop.prepare())
     } else {
         None
     };

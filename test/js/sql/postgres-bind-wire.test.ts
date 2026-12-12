@@ -59,6 +59,8 @@ function described(query: string): { params: number[]; cols: number[] } {
 const received = new Map<Socket, Buffer[]>();
 const lastParse = new Map<Socket, { params: number[]; cols: number[] }>();
 const mock = await pgMockServer((type, body, socket) => {
+  // The Terminate of a connection that one describe closes would be in the first drain() of the next.
+  if (type === "X") return;
   if (!received.has(socket)) received.set(socket, []);
   received.get(socket)!.push(pgRaw(type, body));
   switch (type) {

@@ -123,7 +123,7 @@ enum Writer {
     Encoding {
         start: usize,
     },
-    /// That request was dropped. The server answers those ahead of it and hangs up.
+    /// Nothing more is written: a dropped request or an idle close ended in Terminate, or the server left.
     Terminated,
 }
 
@@ -209,6 +209,30 @@ impl PostgresSQLConnection {
                 out.truncate(start);
                 out.extend_from_slice(&frontend::TERMINATE);
             });
+        }
+    }
+
+    /// Without a Terminate the server counts an abandoned session.
+    fn terminate(&self) {
+        let socket = self.socket.get();
+        if self.is_ready()
+            && matches!(self.writer.get(), Writer::Idle | Writer::Advancing)
+            && !self.pipeline.get().awaits_reply()
+            && self.write_buffer.get().is_empty()
+            && !self.flags.get().contains(ConnectionFlags::HAS_BACKPRESSURE)
+            && !socket.is_closed()
+        {
+            self.writer.set(Writer::Terminated);
+            // Best effort: the close that follows does not wait for the socket to take it.
+            let wrote = socket.write(&frontend::TERMINATE).max(0) as usize;
+            SocketMonitor::write(&frontend::TERMINATE[..wrote]);
+        }
+    }
+
+    /// The server ended the session, so it is owed no Terminate.
+    fn server_left(&self) {
+        if let Writer::Idle | Writer::Advancing = self.writer.get() {
+            self.writer.set(Writer::Terminated);
         }
     }
 }
@@ -414,6 +438,7 @@ impl PostgresSQLConnection {
         }
 
         let asked = matches!(self.state(), Phase::CancelSent) && self.write_buffer.get().is_empty();
+        self.terminate();
         self.handshake.with_mut(Handshake::close);
 
         // Read first: without a socket nothing native keeps the wrapper of a failed connection.
@@ -463,7 +488,9 @@ impl PostgresSQLConnection {
 
     fn on_close(&self) {
         self.handle_socket_failure(|this| match this.state() {
-            Phase::Ready { .. } | Phase::Closed { .. } => {
+            // Whoever closed the socket is failing the connection.
+            Phase::Closed { .. } => this.release_wrapper(),
+            Phase::Ready { .. } => {
                 this.fail(b"Connection closed", AnyPostgresError::ConnectionClosed)
             }
             // The pool dials again: the database may still be starting, behind a proxy that is up.
@@ -484,6 +511,7 @@ impl PostgresSQLConnection {
         self.unregister_auto_flusher();
         let _entered = self.event_loop().enter_scope();
         self.poll_ref.unref(self.vm_ctx());
+        self.server_left();
         fail(self);
     }
 
@@ -969,8 +997,11 @@ impl PostgresSQLConnection {
 
     pub fn do_close(&self, _: &mut JsScope<'_>) {
         match self.state() {
-            // `on_close` fails it before this returns.
-            Phase::Ready { .. } => self.close_socket(),
+            Phase::Ready { .. } => {
+                // The socket's close event comes back inside `fail`: its scope would run microtasks ahead of `onclose`.
+                let _entered = self.event_loop().enter_scope();
+                self.fail(b"Connection closed", AnyPostgresError::ConnectionClosed);
+            }
             Phase::Closed { .. } => {}
             _ => self.fail(b"Connection closed", AnyPostgresError::ConnectionClosed),
         }
@@ -1635,6 +1666,7 @@ impl PostgresSQLConnection {
         let global = self.global();
         let js_err = error_response_jsc::to_js(&err, global);
         if !self.is_ready() || err.is_fatal() {
+            self.server_left();
             return self.fail_with_js_value(js_err);
         }
         let (kind, err) = (err.kind(), StatementError::Protocol(err));

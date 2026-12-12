@@ -138,6 +138,8 @@ const cases = {
             for (const listener of listeners.slice(0, count)) emitter[add]("event", listener);
             emitter.off("event", listeners[removed]);
             log(add, emitter.emit("event"), emitter.emit("event"), calls.join(), emitter.eventNames());
+            log(emitter.on("other", listeners[0]).removeAllListeners("event").eventNames(), calls.join());
+            log(emitter.removeAllListeners().eventNames(), calls.join());
           }
     }),
 

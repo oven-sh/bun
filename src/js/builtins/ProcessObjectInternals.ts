@@ -500,7 +500,7 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   if (USES_THREADS) {
     const { onSpawnedThread } = require("internal/threads");
     const ofEveryThread = {
-      nextTick(cb: TickCallback, ...args: unknown[]) {
+      nextTick(cb: TickCallback, ..._args: unknown[]) {
         if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
         require("internal/process/next_tick_queue").nextTick.$apply(undefined, arguments);
       },

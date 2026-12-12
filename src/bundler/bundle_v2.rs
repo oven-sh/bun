@@ -2322,7 +2322,7 @@ pub mod bv2_impl {
                 .zip(self.graph.input_files.items_source())
                 .filter(|(_, importer)| !importer.path.is_node_module())
                 .flat_map(|(records, _)| records.as_slice())
-                .filter(|record| !record.flags.intersects(unresolved))
+                .filter(|record| !record.flags.intersects(unresolved) && !record.kind.is_from_css())
                 .map(|record| (record.original_path, record.source_index.is_valid()))
                 .collect();
             let external = &self.transpiler.options.external;

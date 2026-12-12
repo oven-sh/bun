@@ -50,6 +50,8 @@ mod orphans;
 #[allow(unsafe_code)]
 mod os;
 mod page;
+#[allow(unsafe_code)]
+pub mod patient;
 #[forbid(unsafe_code)]
 mod profile;
 #[forbid(unsafe_code)]

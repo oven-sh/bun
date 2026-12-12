@@ -1,6 +1,7 @@
 // Schedules that an idle machine with several cores almost never picks.
 import { afterAll, beforeAll, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { constants, setPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { allowCores, allowedCores, hasAffinity } from "./affinity";
 
@@ -24,8 +25,17 @@ export const badSchedules: Record<string, Schedule> = {
   ...(hasAffinity && { "on one core": { env: { BUN_JSC_jsThreadCarriers: "8" }, isOnOneCore: true } }),
 };
 
-/** Threads that take turns by spinning need a time slice for each turn on one core. Windows Server gives 180 ms. */
+/** Threads that take turns by spinning need a time slice for each turn on one core. The shortest of Windows is 31 ms. */
 export const hasLongTimeSlices = isWindows;
+
+// Windows Server gives 187 ms, except to the idle class. A thread that wakes up waits that long for each busy one on its core.
+function shortenTimeSlices(pid: number) {
+  try {
+    setPriority(pid, constants.priority.PRIORITY_LOW);
+  } catch {
+    // It has ended already. schedules.test.ts measures the slices.
+  }
+}
 
 // The child of a concurrent test that has timed out would spin on behind the run.
 const children: Bun.Subprocess[] = [];
@@ -36,7 +46,8 @@ const freeCores = [...cores];
 const waitingForCore: ((core: number) => void)[] = [];
 
 /** Runs no more children at a time than there are cores. */
-export async function run(cmd: string[], { env, isOnOneCore }: Schedule = {}, moreEnv: NodeJS.Dict<string> = {}) {
+export async function run(cmd: string[], schedule: Schedule = {}, moreEnv: NodeJS.Dict<string> = {}) {
+  const { env, isOnOneCore } = schedule;
   using dir = tempDir("threads-schedule", {});
   const core = freeCores.pop() ?? (await new Promise<number>(resolve => waitingForCore.push(resolve)));
   function spawn() {
@@ -50,6 +61,7 @@ export async function run(cmd: string[], { env, isOnOneCore }: Schedule = {}, mo
   try {
     await using proc = spawn();
     children.push(proc);
+    if (isWindows && Object.values(badSchedules).includes(schedule)) shortenTimeSlices(proc.pid);
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, stderr, exitCode };
   } finally {

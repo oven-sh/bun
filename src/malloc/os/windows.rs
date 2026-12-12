@@ -1,9 +1,9 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
 
-use super::patience::Patience;
+use super::patience::{self, Patience};
 use super::{ProcessInfo, Purged};
 use crate::options::Opt;
 use crate::stats;
@@ -206,6 +206,21 @@ pub(crate) fn has_overcommit() -> bool {
     false
 }
 
+/// In milliseconds.
+fn longest_wait(size: usize) -> u64 {
+    match size <= 4 << 30 {
+        true => Opt::RetryOnOom.amount().min(2000) as u64,
+        false => 0,
+    }
+}
+
+/// Repeats `attempt`, which just failed to allocate `size` bytes that the caller cannot do without. It must hold no lock.
+pub(crate) fn outlast_refusal<T>(size: usize, attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    static WITHOUT_RECORD: AtomicU64 = AtomicU64::new(0);
+    let waits_from = Thread::current().map_or(&WITHOUT_RECORD, |it| &it.waits_from);
+    patience::outlast(longest_wait(size), waits_from, attempt)
+}
+
 fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {
     allocate_or_wait(start, size, kind, true)
 }
@@ -219,7 +234,7 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
     }
     let _error = keep_last_error();
     let milliseconds = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
-        MEM_COMMIT if may_wait && size <= 4 << 30 => Opt::RetryOnOom.amount().min(2000) as u64,
+        MEM_COMMIT if may_wait => longest_wait(size),
         _ => 0,
     };
     let more = if kind & MEM_COMMIT == 0 { 0 } else { size };

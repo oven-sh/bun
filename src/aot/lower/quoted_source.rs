@@ -388,7 +388,39 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn is_hidden(&self, constant: Atom) -> bool {
+        self.prints_functions && self.file.may_hide_constant(constant)
+    }
+
+    /// Prints an operation that gives a constant whose name a variable hides.
+    fn operation_of_constant(&mut self, operation: &[u8], own: Level, level: Level) {
+        let wraps = level >= own;
+        if wraps {
+            self.text.push(b'(');
+        }
+        match operation.strip_prefix(b"-") {
+            Some(operation) => {
+                self.operator(b"-");
+                self.text.extend_from_slice(operation);
+            }
+            None => self.word(operation),
+        }
+        if wraps {
+            self.text.push(b')');
+        }
+    }
+
     fn number(&mut self, number: f64, level: Level) {
+        if number.is_nan() && self.is_hidden(known::NaN) {
+            return self.operation_of_constant(b"0/0", Level::Multiply, level);
+        }
+        if number.is_infinite() && self.is_hidden(known::Infinity) {
+            let operation: &[u8] = match number.is_sign_negative() {
+                true => b"-1/0",
+                false => b"1/0",
+            };
+            return self.operation_of_constant(operation, Level::Multiply, level);
+        }
         if number.is_nan() {
             return self.word(b"NaN");
         }
@@ -423,6 +455,9 @@ impl Printer<'_, '_, '_, '_, '_> {
 
     fn constant(&mut self, constant: Constant, level: Level) {
         match constant {
+            Constant::Undefined if self.is_hidden(known::undefined) => {
+                self.operation_of_constant(b"void 0", Level::Prefix, level);
+            }
             Constant::Undefined => self.word(b"undefined"),
             Constant::Null => self.word(b"null"),
             Constant::Boolean(value) => self.word(if value { b"true" } else { b"false" }),
@@ -992,7 +1027,17 @@ impl Printer<'_, '_, '_, '_, '_> {
             UnOp::PreInc => self.operator(b"++"),
             UnOp::PreDec => self.operator(b"--"),
         }
-        self.expression(operand, Level::Prefix.below(), Around::default());
+        let constant = self.constant_of(self.file.skip_to_written_expression(operand));
+        let is_printed_as_name = match constant {
+            Some(Constant::Undefined) => true,
+            Some(Constant::Number(number)) => !number.is_finite(),
+            _ => false,
+        };
+        match op == UnOp::Delete && is_printed_as_name {
+            // Strict code may not delete a name.
+            true => self.operation_of_constant(b"void 0", Level::Prefix, Level::Prefix.below()),
+            false => self.expression(operand, Level::Prefix.below(), Around::default()),
+        }
         (start, wraps)
     }
 

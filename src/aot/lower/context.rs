@@ -132,6 +132,7 @@ pub struct LoweringOptions {
     pub minifies_identifiers: bool,
     pub minifies_whitespace: bool,
     pub obfuscates: bool,
+    pub lists_names_in_map: bool,
     pub counts_executions: bool,
     pub runs_tests: bool,
     pub divides_small_files: bool,

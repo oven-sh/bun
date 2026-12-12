@@ -15,7 +15,7 @@ use crate::lower::scope;
 
 type Properties = Vec<(PropertyName, ValueId, ExprId)>;
 
-enum Source {
+pub(super) enum Source {
     Literal(ExprId, Properties),
     MadeLiteral(ValueId, SmallVec<[PropertyName; 16]>),
     Value(ValueId),
@@ -40,7 +40,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             || arguments.iter().any(is_spread)
             || !sources
                 .iter()
-                .any(|&source| self.is_literal_of_plain_names(source))
+                .any(|&source| self.is_literal_of_plain_names(source, usize::MAX))
         {
             return None;
         }
@@ -48,12 +48,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_locked_builtin(BuiltinId::ObjectAssign);
         let is_object = self.makes_object(target) || self.is_variable_of_literal(target);
         let target = self.lower_expression(target);
-        let sources: SmallVec<[Source; 2]> = (sources.iter())
-            .map(|&source| match self.is_literal_of_plain_names(source) {
-                true => self.lower_source_literal(source),
-                false => Source::Value(self.lower_expression(source)),
-            })
-            .collect();
+        let sources = self.lower_sources_of_assignment(sources, usize::MAX);
         let outer = self.builder.set_tail_position(false);
         let is_tail = matches!(tail, Tail::Yes { .. });
         self.set_position(self.file.call_position(site));
@@ -67,6 +62,33 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.set_tail_position(outer);
         self.set_position(hir[call].pos);
         Some(self.claim_call_result(call, result))
+    }
+
+    pub(super) fn lower_sources_of_assignment(
+        &mut self,
+        sources: &[ExprId],
+        most_names: usize,
+    ) -> SmallVec<[Source; 2]> {
+        (sources.iter())
+            .map(
+                |&source| match self.is_literal_of_plain_names(source, most_names) {
+                    true => self.lower_source_literal(source),
+                    false => Source::Value(self.lower_expression(source)),
+                },
+            )
+            .collect()
+    }
+
+    pub(super) fn make_sources(&mut self, sources: &[Source]) -> SmallVec<[ValueId; 4]> {
+        (sources.iter())
+            .map(|source| match source {
+                Source::Literal(literal, properties) => {
+                    let made = self.begin_literal_of(*literal, properties);
+                    finish_object(self, made)
+                }
+                &Source::MadeLiteral(value, _) | &Source::Value(value) => value,
+            })
+            .collect()
     }
 
     fn makes_object(&self, expression: ExprId) -> bool {
@@ -103,7 +125,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         is_plain_name && self.makes_object(value)
     }
 
-    fn store_sources(&mut self, object: ValueId, sources: &[Source], is_tail: bool) {
+    pub(super) fn store_sources(&mut self, object: ValueId, sources: &[Source], is_tail: bool) {
         let outer = self.builder.set_tail_position(is_tail);
         let function = Some(BuiltinId::ObjectAssign);
         for source in sources {
@@ -127,7 +149,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.set_tail_position(outer);
     }
 
-    fn store_sources_into_object(
+    pub(super) fn store_sources_into_object(
         &mut self,
         target: ValueId,
         sources: &[Source],
@@ -144,15 +166,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.switch_to(split.not_taken);
         let mut written: SmallVec<[ValueId; 4]> = SmallVec::new();
         written.push(split.not_taken_value);
-        for source in sources {
-            written.push(match source {
-                Source::Literal(literal, properties) => {
-                    let made = self.begin_literal_of(*literal, properties);
-                    finish_object(self, made)
-                }
-                &Source::MadeLiteral(value, _) | &Source::Value(value) => value,
-            });
-        }
+        written.extend(self.make_sources(sources));
         let outer = self.builder.set_tail_position(is_tail);
         let made = self.emit_builtin_call(BuiltinId::ObjectAssign, &written);
         self.builder.set_tail_position(outer);
@@ -163,11 +177,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.read_variable(result)
     }
 
-    fn is_literal_of_plain_names(&mut self, source: ExprId) -> bool {
+    pub(super) fn is_literal_of_plain_names(&mut self, source: ExprId, most_names: usize) -> bool {
         let hir = self.file.hir;
         let ExprKind::Object(properties) = hir[hir.skip_type_assertions(source)].kind else {
             return false;
         };
+        if properties.len() > most_names {
+            return false;
+        }
         let mut names: SmallVec<[_; 8]> = SmallVec::new();
         properties.iter().all(|id| {
             let property = hir[id];

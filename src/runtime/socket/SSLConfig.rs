@@ -13,6 +13,7 @@ use crate::webcore::blob::store::Data as StoreData;
 // Canonical re-exports (struct + registry live in bun_http now)
 // ──────────────────────────────────────────────────────────────────────────
 
+use bun_http::ssl_config::CertificateList;
 pub(crate) use bun_http::ssl_config::SSLConfig;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -41,10 +42,14 @@ type CStrSlice = Option<Box<[SensitiveCString]>>;
 fn from_string(string: &bun_core::String) -> SensitiveCString {
     let mut utf8 = string.to_utf8();
     let copy = SensitiveCString::new(utf8.slice());
-    if let bun_core::Utf8Bytes::Owned(transcoded) = &mut utf8 {
+    zero_transcoded(&mut utf8);
+    copy
+}
+
+fn zero_transcoded(utf8: &mut bun_core::Utf8Bytes<'_>) {
+    if let bun_core::Utf8Bytes::Owned(transcoded) = utf8 {
         bun_core::secure_zero(transcoded);
     }
-    copy
 }
 
 fn read_from_blob(
@@ -190,7 +195,8 @@ impl ParsedTls {
             (bytes.slice() != b"auto").then(|| SensitiveCString::new(bytes.slice()))
         });
 
-        result.ca = handle_file_for_field(global, "ca", &generated.ca)?;
+        result.ca = certificates(global, &generated.ca)
+            .map_err(|error| throw_read_error(global, "ca", &error))?;
         result.cert = handle_file_for_field(global, "cert", &generated.cert)?;
         result.key = handle_file_for_field(global, "key", &generated.key)?;
         result.crl = handle_file_for_field(global, "crl", &generated.crl)?;
@@ -239,7 +245,7 @@ impl ParsedTls {
         if matches!(&generated.ca, generated::TLSOptionsFile::Array(list) if list.is_empty())
             && (any || !is_server)
         {
-            result.ca = Some(Box::default());
+            result.ca = Some(CertificateList::new(core::iter::empty()));
             result.requires_custom_request_ctx = true;
             return Ok(Some(result));
         }
@@ -330,19 +336,76 @@ fn handle_file_for_field(
     field: &'static str,
     file: &generated::TLSOptionsFile,
 ) -> JsResult<CStrSlice> {
-    match handle_file(global, file) {
-        Ok(v) => Ok(v),
-        Err(ReadFromBlobError::Js(e)) => Err(e),
-        Err(ReadFromBlobError::EmptyFile) => {
-            Err(global
-                .throw_invalid_arguments(format_args!("TLSOptions.{} is an empty file", field)))
+    handle_file(global, file).map_err(|error| throw_read_error(global, field, &error))
+}
+
+fn throw_read_error(
+    global: &JSGlobalObject,
+    field: &'static str,
+    error: &ReadFromBlobError,
+) -> JsError {
+    match error {
+        ReadFromBlobError::Js(e) => *e,
+        ReadFromBlobError::EmptyFile => {
+            global.throw_invalid_arguments(format_args!("TLSOptions.{field} is an empty file"))
         }
-        Err(ReadFromBlobError::NullStore) | Err(ReadFromBlobError::NotAFile) => Err(global
+        ReadFromBlobError::NullStore | ReadFromBlobError::NotAFile => global
             .throw_invalid_arguments(format_args!(
-                "TLSOptions.{} is not a valid BunFile (non-BunFile `Blob`s are not supported)",
-                field
-            ))),
+                "TLSOptions.{field} is not a valid BunFile (non-BunFile `Blob`s are not supported)"
+            )),
     }
+}
+
+enum CertificateText<'a> {
+    String(bun_core::Utf8Bytes<'a>),
+    Buffer(jsc::ArrayBuffer),
+    File(SensitiveCString),
+}
+
+impl Drop for CertificateText<'_> {
+    fn drop(&mut self) {
+        if let Self::String(string) = self {
+            zero_transcoded(string);
+        }
+    }
+}
+
+impl CertificateText<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::String(string) => string.slice(),
+            Self::Buffer(buffer) => buffer.byte_slice(),
+            Self::File(contents) => contents.as_bytes(),
+        }
+    }
+}
+
+/// Reads them where they are. A list can be long, and is often the one of the last request.
+fn certificates(
+    global: &JSGlobalObject,
+    file: &generated::TLSOptionsFile,
+) -> Result<Option<CertificateList>, ReadFromBlobError> {
+    let read = |file| {
+        Ok::<_, ReadFromBlobError>(match file {
+            SingleFile::String(string) => CertificateText::String(string.to_utf8()),
+            SingleFile::Buffer(buffer) => CertificateText::Buffer(buffer.as_array_buffer()),
+            SingleFile::File(blob) => CertificateText::File(read_from_blob(global, blob)?),
+        })
+    };
+    let texts = match file {
+        generated::TLSOptionsFile::None => return Ok(None),
+        generated::TLSOptionsFile::Array(list) if list.is_empty() => return Ok(None),
+        generated::TLSOptionsFile::String(val) => vec![read(SingleFile::String(val))?],
+        generated::TLSOptionsFile::Buffer(val) => vec![read(SingleFile::Buffer(val))?],
+        generated::TLSOptionsFile::File(val) => vec![read(SingleFile::File(val))?],
+        generated::TLSOptionsFile::Array(list) => {
+            let files = list.iter().map(SingleFile::from);
+            files.map(read).collect::<Result<_, _>>()?
+        }
+    };
+    Ok(Some(CertificateList::new(
+        texts.iter().map(CertificateText::bytes),
+    )))
 }
 
 fn handle_file(
@@ -373,14 +436,7 @@ fn handle_file_array(
     }
     let mut result = Vec::with_capacity(elements.len());
     for elem in elements {
-        result.push(handle_single_file(
-            global,
-            match elem {
-                generated::TLSOptionsSingleFile::String(val) => SingleFile::String(val),
-                generated::TLSOptionsSingleFile::Buffer(val) => SingleFile::Buffer(val),
-                generated::TLSOptionsSingleFile::File(val) => SingleFile::File(val),
-            },
-        )?);
+        result.push(handle_single_file(global, elem.into())?);
     }
     Ok(Some(result.into_boxed_slice()))
 }
@@ -390,6 +446,16 @@ enum SingleFile<'a> {
     String(&'a bun_core::String),
     Buffer(&'a jsc::JSCArrayBuffer),
     File(&'a crate::webcore::Blob),
+}
+
+impl<'a> From<&'a generated::TLSOptionsSingleFile> for SingleFile<'a> {
+    fn from(file: &'a generated::TLSOptionsSingleFile) -> Self {
+        match file {
+            generated::TLSOptionsSingleFile::String(val) => SingleFile::String(val),
+            generated::TLSOptionsSingleFile::Buffer(val) => SingleFile::Buffer(val),
+            generated::TLSOptionsSingleFile::File(val) => SingleFile::File(val),
+        }
+    }
 }
 
 fn handle_single_file(

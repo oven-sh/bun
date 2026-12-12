@@ -2,7 +2,7 @@
 // names, while another thread keeps storing the new value. The program prints every function that gave an answer
 // which no moment of that change explains, and then "done".
 //
-// For other seeds: bun compiled-racing-loads-generator.ts SEED COUNT > program.ts && bun compile program.ts && ./program
+// For other seeds: bun compiled-racing-loads-generator.ts SEED COUNT [loops] > program.ts && bun compile program.ts && ./program
 
 // The type, the old value, the new value, and tests of `$`.
 const kinds: Record<string, [string, string, string, string[]]> = {
@@ -99,10 +99,11 @@ function makeCase(random: () => number) {
 }`;
 }
 
+const randomFrom = (state: number) => () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+
 // With an odd seed the objects escape, so that their slots are tested before they are read.
 export function generate(seed: number, count: number) {
-  let state = seed;
-  const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+  const random = randomFrom(seed);
   return `
 class Leaf { weight = 7; }
 const leaf = new Leaf();
@@ -148,4 +149,335 @@ console.log("done");
 `;
 }
 
-if (import.meta.main) console.log(generate(Number(process.argv[2]), Number(process.argv[3])));
+// What holds the place, its type, the ways to read the place in `$`, and how to store `#` there. Each `@` is a position of zero.
+const placesInLoops: [string, string, string[], string][] = [
+  ["", "Holder", ["$.whole", "$.whole", "$.got", "$.read()"], "$.whole = #"],
+  ["", "Holder", ["$.real"], "$.real = # + 0.5"],
+  ["", "Holder", ["$.readHidden()"], "$.storeHidden(#)"],
+  ["", "Holder", ["$.leaf.weight"], "$.leaf = leaves[#]"],
+  ["", "Holder", ["$.row[@]"], "$.row = rows[#]"],
+  ["", "Holder", ["$.wholes[@]"], "$.wholes[@] = #"],
+  ["", "Holder", ["variable", "$.readVariable()"], "variable = #"],
+  [".wholes", "number[]", ["$[@]", "$[@]", "$[@]", "$[@]", "$.at(@)", "first($)"], "$[@] = #"],
+  [".wholes", "number[]", ["$[@]"], "$[@] = #"],
+  [".reals", "number[]", ["$[@]"], "$[@] = # + 0.5"],
+  [".reals", "number[]", ["$[@]"], "$[@] = # + 0.5"],
+  [".leaves", "Leaf[]", ["$[@].weight"], "$[@] = leaves[#]"],
+  [".rows", "number[][]", ["$[@][@]"], "$[@] = rows[#]"],
+  [".rows", "number[][]", ["$[@][@]"], "$[@][@] = # + 0.5"],
+  [".holey", "number[]", ["($[@] ?? 0)"], "$[@] = #"],
+  ["", "Holder", ["($.maybe ?? 0)"], "$.maybe = #"],
+  [".growing", "number[]", ["$.length"], "$.push(#)"],
+  [".growing", "number[]", ["$.length"], "$.push(#)"],
+  [".scope.read", "() => number", ["$()"], "same.scope.store(#)"],
+  [".parsed", "any", ["$.count"], "$.count = #"],
+];
+
+function makeLoop(random: () => number) {
+  const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
+  const [path, type, forms, store] = pick(placesInLoops);
+  // `z` is the same again, out of a list.
+  const names = pick(["xy", "xy", "xz", "xyz", "x", "zw"]);
+  const positions = pick([["0"], ["0", "zero"], ["0", "i & zero"], ["i & zero"], ["i & zero", "i * zero"]]);
+  const spell = (form: string, name: string) => form.replace("$", name).replaceAll("@", () => pick(positions));
+  const reads = Array.from({ length: pick([2, 3, 3, 4]) }, (_, index) =>
+    spell(pick(forms), random() < 0.8 ? names[index % names.length] : pick(names)),
+  );
+  const locals = reads.map((read, index) => `const v${index} = ${read}; `).join("");
+  const values = ["last", ...reads.map((_, index) => `v${index}`)];
+  const compare = (write: (earlier: string, later: string) => string) =>
+    locals + reads.map((_, index) => write(values[index], values[index + 1])).join("") + `last = ${values.at(-1)};`;
+  let turn = pick([
+    compare((earlier, later) => `if (${later} < ${earlier}) older = 1; `),
+    compare((earlier, later) => `older |= (${later} - ${earlier}) >>> 31; `),
+    reads.map(read => `{ const v = ${read}; if (v < last) older = 1; last = v; } `).join(""),
+    reads
+      .map(read => `if (i & ${pick([1, 3, 31])}) { const v = ${read}; if (v < last) return 1; last = v; } `)
+      .join(""),
+    `if (${reads[0]} > ${reads[1]} || ${reads[1]} > ${reads[0]}) older = 1;`,
+    `older = Math.max(older, ${reads[0]} * 0 + ${reads[1]} - ${reads[0]});`,
+  ]);
+  if (store.includes("=") && random() < 0.15) turn = `${spell(store, names[0]).replace("#", "0")}; last = 0; ${turn}`;
+  if (names.includes("w")) turn = `const w = all[i ^ 1]; ${turn}`;
+  const body = names.includes("z")
+    ? pick([
+        `for (let i = 0; i < all.length; i++) { const z = all[i]; ${turn} }`,
+        `let i = 0; for (const z of all) { ${turn} i++; }`,
+        `all.forEach((z, i) => { ${turn} });`,
+      ])
+    : pick([
+        `for (let i = 0; i < steps.length; i++) { older += steps[i]; ${turn} }`,
+        `for (let i = 0; i < 24; i++) { older += word[140 + i]; ${turn} }`,
+        `for (let i = 0; i < 24 + zero; i++) { ${turn} }`,
+      ]);
+  return writeLoop(path, type, body, store.replace("$", "y").replace("#", "i").replaceAll("@", "i & zero"));
+}
+
+// Loops that are run several turns or columns at once. Only one element is not zero, so a sum tells what was read of it.
+// The writer also stores to `busy`, so that a read of that delays the read behind it.
+function makeWideLoops() {
+  const sums = (term: string) =>
+    writeLoop(
+      ".wide",
+      "number[]",
+      `const out = one.out[0], busy = one.busy; for (let i = 0; i < 20 + zero; i++) out[i] = ${term}; older = olderAmong(out, 20);`,
+      "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
+    );
+  const columns = (names: string, term: string, change: string, width = 8) =>
+    writeLoop(
+      "",
+      "Holder",
+      `const c = x.out, n = 8 + zero, m = ${width} + zero, ${names}; for (let j = 0; j < m; j++) { let sum = 0; ` +
+        `for (let k = 0; k < n; k++) sum += ${term}; c[zero][j] = sum; } older = olderAmong(c[0], 8);`,
+      change,
+    );
+  return [
+    ...["x[i] + busy[i] + x[i + 1]", "x[i] + busy[i] + y[i + 1]", "x[i + 1] + y[i]", "x[i + 2] + x[i + 1] + x[i]"].map(
+      sums,
+    ),
+    // These follow the end of a list.
+    ...[
+      ["x", "y"],
+      ["z", "w"],
+      ["x", "z"],
+    ].map(([a, b]) =>
+      writeLoop(
+        ".growing",
+        "number[]",
+        `for (let i = 0, end = x.length & 65535; i < 23; i++) { const z = all[i], w = all[i + 1], p = ${a}[end], q = ${b}[end], r = ${a}[end + zero]; ` +
+          `if (r !== undefined) end = (end + 1) & 65535; else if (p !== undefined || q !== undefined) older = 1; }`,
+        "y.push(i)",
+      ),
+    ),
+    ...[
+      "x[5] * 65536 + busy[i] + y[i]",
+      "x[5] * 65536 + busy[i] + y[5 + zero]",
+      "x[i] * 0 + busy[i] + y[i + 3] * 65536 + x[i + 3]",
+    ].map(sums),
+    // The store to `x` is made behind the last test of the turn, and the last read takes its value.
+    ...[
+      "last = busy[i]; older += busy[i + 1] + y[i] - x[i]",
+      "if (busy[i] === undefined) last++; older += busy[i + 1] + y[i] - x[i]",
+      "word[150] = busy[i] | 0; older += busy[i + 1] + y[i] - x[i]",
+      "out[i] = busy[i] + y[i] - x[i]; older += out[i]",
+      "out[i] = busy[0] + busy[i] + y[i] - x[i]; older += out[i]",
+    ].map(rest =>
+      writeLoop(
+        ".wide",
+        "number[]",
+        `const out = one.out[0], busy = one.busy; for (let i = 0; i < 20 + zero; i++) { x[i] = busy[i] * 0.5; ${rest}; older = Math.max(older, 0); }`,
+        "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
+      ),
+    ),
+    columns(
+      "a = x.square, d = y.square, b = x.rowsOfSquare",
+      "a[zero][k] * 65536 + x.busy[k] + d[0][k] + b[k][j]",
+      "{ y.square[i & zero] = wideRows[i]; y.busy = busy; }",
+    ),
+    ...["x[i] * 65536 + y[i]", "x[i + 2] * 65536 + y[i + 2] + x[i]"].map(sums),
+    columns(
+      "a = x.wide, busy = x.busy, d = y.wide, b = x.square",
+      "a[k] * 65536 + busy[k] + d[k] + b[k][j]",
+      "{ wide[5 + (i & zero)] = i; busy[5] = 0; }",
+    ),
+    columns(
+      "b = x.square",
+      "x.wide[k] * 65536 + x.busy[k] + y.wide[k] + b[k][j]",
+      "{ y.wide[5 + (i & zero)] = i; busy[5 + (i & zero)] = 0; }",
+    ),
+    columns("a = x.square[7], b = y.square", "a[k] * 65536 + b[k][j]", "y.square[7][i & zero] = i"),
+    columns("a = x.square, b = y.square", "a[7][k] * 65536 + b[k][j]", "y.square[7][1 + (i & zero)] = i"),
+    columns("a = x.square, b = y.square", "a[7][k] * 65536 + b[k][j]", "y.square[7 + (i & zero)] = wideRows[i]"),
+    columns("a = x.square, b = y.rowsOfSquare", "a[7][k] * 65536 + b[k][j]", "y.square[7][i & zero] = i", 2),
+    columns("a = x.square, b = y.rowsOfSquare", "a[7][k] * 65536 + b[k][j]", "y.square[7][i & zero] = i"),
+    columns("b = x.square", "y.wide[k] * 65536 + x.wide[k] + b[k][j]", "y.wide = wideRows[i]"),
+    columns("a = x.square, b = y.square", "a[zero][k] * 65536 + b[k][j]", "y.square[i & zero] = wideRows[i]"),
+  ];
+}
+
+function writeLoop(path: string, type: string, body: string, change: string) {
+  return `(() => {
+  // @ts-ignore
+  function run(x: ${type}, y: ${type}, all: (${type})[], zero: number) { let older = 0, last = 0; ${body} return older; }
+  const all: (${type})[] = [];
+  return {
+    text: ${JSON.stringify(`${body} beside ${change}`)},
+    prepare() { for (let i = 0; i < 24; i++) all[i] = same${path}; },
+    run: () => run(one${path}, same${path}, all, word[130] & 1),
+    change() { const y = same${path}, { wide, busy } = same, zero = word[130] & 1; for (let i = 1; i < last; i++) ${change}; },
+  };
+})()`;
+}
+
+// The same for loops, which may read a place in front of their turns. In each round another thread counts the place up.
+export function generateLoops(seed: number, count: number) {
+  const random = randomFrom(seed);
+  return `
+class Leaf { weight: number; constructor(weight: number) { this.weight = weight; } }
+const word = new Int32Array(new SharedArrayBuffer(1024)), last = 20000;
+const leaves: Leaf[] = [], rows: number[][] = [], wideRows: number[][] = [], steps: number[] = [];
+function reals(length: number, first: number) { const list = [word[130] + 0.5]; while (list.length < length) list.push(0); list[0] = first; return list; }
+function matrix() { const list: number[][] = []; while (list.length < 8) list.push(reals(8, 0)); return list; }
+for (let i = 0; i < last; i++) { leaves.push(new Leaf(i)); rows.push([i + 0.5, 0.5]); wideRows.push(reals(8, i)); }
+function olderAmong(sums: number[], count: number) {
+  for (let i = 0, last = 0; i < 2 * count; i++) { const value = i & 1 ? sums[i >> 1] & 65535 : sums[i >> 1] >> 16; if (value && value < last) return 1; last = value || last; }
+  return 0;
+}
+let variable = 0;
+function first([value]: number[]) { return value; }
+function makeScope() { let count = 0; return { read: () => count, store(value: number) { count = value; } }; }
+class Holder {
+  whole = 0; real = 0.5; #hidden = 0; leaf = leaves[0]; row = rows[0]; scope = makeScope(); parsed = JSON.parse('{"count":0}');
+  wholes = [word[130], 0]; reals = [word[130] + 0.5, 0.5]; leaves = [leaves[0]]; rows = [[word[130] + 0.5, 0.5]]; growing = [word[130]];
+  wide = reals(24, 0); busy = reals(24, 0); out = [reals(24, 0)]; square = matrix(); rowsOfSquare = this.square.slice();
+  holey = [, word[130]] as number[]; maybe?: number;
+  get got() { return this.whole; }
+  read() { return this.whole; }
+  readHidden() { return this.#hidden; }
+  storeHidden(value: number) { this.#hidden = value; }
+  readVariable() { return variable; }
+}
+let one = new Holder(), same = one;
+${seed % 2 ? 'JSON.parse("{}")[process.argv[0]] = one;' : ""}
+const cases = [${[...makeWideLoops(), ...Array.from({ length: count }, () => makeLoop(random))].join(", ")}];
+
+const writer = new Thread(() => {
+  for (let next; (next = Atomics.load(word, 0)) >= 0; ) {
+    if (!next) continue;
+    cases[next - 1].change();
+    Atomics.compareExchange(word, 0, next, 0);
+  }
+});
+try {
+  for (let i = 0; i < 24; i++) steps.push(0);
+  for (let index = 0; index < cases.length; index++) {
+    const { text, prepare, run } = cases[index];
+    let older = 0;
+    for (const end = performance.now() + 8; !older && performance.now() < end; ) {
+      one = same = new Holder();
+      variable = 0;
+      prepare();
+      Atomics.store(word, 0, index + 1);
+      while (Atomics.load(word, 0)) older += run();
+    }
+    if (older !== 0) console.log(older + " from " + text);
+  }
+} finally {
+  Atomics.store(word, 0, -1);
+  writer.join();
+}
+console.log("done");
+export {};
+`;
+}
+
+if (import.meta.main) {
+  console.log((process.argv[4] ? generateLoops : generate)(Number(process.argv[2]), Number(process.argv[3])));
+}
+
+// The back end gives a read another form by what its one user is. No thread writes while these run, so the interpreter gives the answers.
+export function generateUses(seed: number, count: number) {
+  const random = randomFrom(seed);
+  const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
+  const uses = [
+    "t += view[$]",
+    "box.any = $",
+    "t += $ | 0",
+    "t += $ * 2",
+    "t += $ >>> 1",
+    "if ($) t++",
+    "if ($ < i) t++",
+    "if ($ === undefined) t++",
+    "t += $ ?? 7",
+    "view[8 + (i & 7)] = $",
+    "reals[i & 7] = $",
+    "t += Math.floor($)",
+    "t += steps[$]",
+    "kept = $",
+    "out[i] = $ + steps[i]",
+  ];
+  const lists = ["wholes", "halves", "holey", "short"];
+  const holders: [type: string, reads: string[], values: string[]][] = [
+    ["number[]", ["$[0]", "$[0]", "$[zero]", "$[1]", "$[i]"], lists],
+    ["number[]", ["$[0]", "$[1]"], lists],
+    ["number[][]", ["$[0][0]", "$[zero][1]", "$[0][i]", "$[i][0]"], ["rows", "mixedRows"]],
+    ["Item", ["$.whole", "$.whole", "$.real", "$.maybe", "$.list[0]"], ["items[0]", "items[1]"]],
+    ["Item[]", ["$[0].whole", "$[zero].whole", "$[i & 1].whole"], ["items"]],
+  ];
+  const pairs =
+    seed === 1
+      ? uses.flatMap(one => uses.map(other => `${one.replace("$", "x[0]")}; ${other.replace("$", "y[0]")}`))
+      : [];
+  const cases = Array.from({ length: count }, (_, index) => {
+    const [type, reads, values] = pairs[index] ? holders[0] : pick(holders);
+    const turn =
+      pairs[index] ??
+      Array.from(pick(["xy", "xy", "xyx", "xx"]), name => pick(uses).replace("$", pick(reads).replace("$", name))).join(
+        "; ",
+      );
+    const [one, other] = pairs[index] ? values : [pick(values), pick(values)];
+    const calls = [
+      [one, one],
+      [one, other],
+      [other, one],
+    ].map(([x, y]) => `show(run${index}(${x}, word[0] ? ${x} : ${y}, 24 + word[0], word[0] & 1))`);
+    return `function run${index}(x: ${type}, y: ${type}, n: number, zero: number) { let t = 0, kept = 0; for (let i = 0; i < n; i++) { ${turn}; } return [t, kept]; }
+cases.push(() => console.log(${JSON.stringify(turn)}, ${calls.join(", ")}));`;
+  });
+  return `// @ts-nocheck
+const word = new Int32Array(new SharedArrayBuffer(8)), view = new Int32Array(16), reals = new Float64Array(8);
+for (let i = 0; i < 16; i++) view[i] = i * 3;
+class Box { any: unknown = "text"; }
+const box = new Box(), cases: (() => void)[] = [];
+function count(first: number) { const list = [first]; while (list.length < 24) list.push(first + list.length); return list; }
+const wholes = count(word[0] + 1), halves = count(1.5), holey: number[] = new Array(24), short = [2], steps = count(0.5), out = count(0.5);
+const rows = wholes.map(i => count(i + 0.5)), mixedRows = wholes.map(i => (i & 1 ? wholes : halves));
+class Item { whole = 1; real = 2.5; maybe: number | undefined = undefined; list = wholes; }
+const items = [new Item(), new Item()];
+const show = (result: number[]) => result[0] + " " + result[1] + " " + box.any + " " + view[8] + " " + reals[0] + " " + out[1];
+${cases.join("\n")}
+const writer = new Thread(() => {
+  for (const list of [wholes, halves, holey, rows[0], steps, out]) list[1] = 3;
+  short[0] = 2; rows[1] = rows[0]; mixedRows[2] = wholes; items[1] = new Item();
+  items[1].whole = 2; items[1].real = 3.5; items[1].maybe = 4; items[1].list = halves;
+  Atomics.store(word, 1, 1);
+});
+while (!Atomics.load(word, 1));
+for (const run of cases) run();
+writer.join();
+export {};
+`;
+}
+
+// The same for loops that become vectors, over lists that may be one.
+export function generateSums(seed: number, count: number) {
+  const random = randomFrom(seed);
+  const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
+  const cases = Array.from({ length: count }, (_, index) => {
+    const read = () => `${pick("xxy")}[${pick(["i", "i", "i + 1", "i + 2", "0", "at", "at"])}]`;
+    const turn = `z[${pick(["i", "i", "i + 1"])}] ${pick(["=", "+="])} ${read()} * 0.5 + ${read()} ${pick("+-*")} ${read()}`;
+    return `function run${index}(x: number[], y: number[], z: number[], n: number, at: number) { for (let i = 0; i < n; i++) ${turn}; }
+for (let way = 0; way < 200; way++) { prepare(way); run${index}(lists[0], lists[1], lists[2], 19 + (word[0] & 1), places[way % 5] & 63); digest(); }
+console.log(${JSON.stringify(turn)}, hash);`;
+  });
+  return `
+const word = new Int32Array(new SharedArrayBuffer(8)), places = [0, 9, 20, 23, 24], lists: number[][] = [];
+function count(first: number) { const list = [first]; while (list.length < 24) list.push(first + list.length); return list; }
+function prepare(way: number) {
+  const kind = (way / 40) | 0;
+  lists[0] = count(kind === 1 ? word[0] + 1 : 1.5);
+  lists[1] = way & 1 ? lists[0] : count(kind === 2 ? word[0] + 2 : 0.25);
+  lists[2] = way & 2 ? lists[(way >> 2) & 1] : count(2.5);
+  if (kind === 3) delete lists[0][23];
+  if (kind === 4) delete lists[0][9];
+}
+let hash = 0;
+function digest() { for (const value of lists[2]) hash = (hash * 31 + (value === value ? (value * 64) % 1e6 | 0 : 7)) | 0; }
+prepare(0);
+const writer = new Thread(() => { lists[0][0] = 0.5; Atomics.store(word, 1, 1); });
+while (!Atomics.load(word, 1));
+${cases.join("\n")}
+writer.join();
+export {};
+`;
+}

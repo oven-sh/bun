@@ -1086,6 +1086,7 @@ impl Build<'_> {
             counts_executions: self.options.aot.counts_executions,
             runs_tests: self.options.load.runs_tests,
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
+            lists_layouts_at_places: self.explains_causes(),
         }
     }
 
@@ -1200,6 +1201,22 @@ impl Build<'_> {
         let compiled = files.compiled_files().iter().copied();
         let mut files_of_dependencies: Vec<FileId> = compiled.filter(is_in_dependency).collect();
         files_of_dependencies.sort_numbers();
+        let mut files_of_program_in_report = Vec::new();
+        if self.explains_causes() && project == ProjectId::Application {
+            let root = &self.options.load.project_root;
+            let packages = InstalledPackages::new(loaded_project.host, root);
+            let view = loaded_project.view();
+            let is_of_program = |file: &FileId| {
+                let file = ProgramFile {
+                    project,
+                    file: *file,
+                };
+                find_origin_and_package(view, &packages, file).0 == ModuleOrigin::Program
+            };
+            let compiled = files.compiled_files().iter().copied();
+            files_of_program_in_report.extend(compiled.filter(is_of_program));
+            files_of_program_in_report.sort_numbers();
+        }
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
             && (loaded.can_load_code_at_run_time
@@ -1233,6 +1250,7 @@ impl Build<'_> {
             modules: &bound_project.graph,
             unreached_files,
             files_of_dependencies: &files_of_dependencies,
+            files_of_program_in_report: &files_of_program_in_report,
             library_functions: &library_functions,
             known_helpers: &bound_project.known_helpers,
             commonjs_exports: bound_project.graph.commonjs(),

@@ -389,6 +389,16 @@ impl FileLowering<'_, '_, '_, '_> {
         })
     }
 
+    /// What the type is mapped to if the file has met it. Unlike `find_mapped`, it leaves the row as it is.
+    pub(in crate::lower) fn find_type_mapped_in_file(
+        &mut self,
+        ty: CheckerTypeId,
+    ) -> Option<Mapped> {
+        let row = self.queries.row_of_type(ty) as usize;
+        let entry = self.task.memo.rows.get(row)?;
+        (entry.seen_in == self.task.visit).then_some(entry.mapped)
+    }
+
     pub(super) fn keep_mapped(
         &mut self,
         ty: CheckerTypeId,

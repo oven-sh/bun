@@ -3311,6 +3311,16 @@ impl<'p, 's> Checker<'p, 's> {
             .collect()
     }
 
+    /// The type that an earlier `type_from_node` has left for `node`.
+    #[inline]
+    pub(super) fn cached_type_of_type_node(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+    ) -> Option<TypeId> {
+        self.p.type_node_types.get(&self.task, &(file, node))
+    }
+
     /// The type `node` denotes, with the type parameters in scope left uninstantiated.
     #[inline]
     pub fn type_from_node(&mut self, file: FileId, node: TypeNodeId) -> TypeId {

@@ -5,10 +5,9 @@ use core::ops::Range;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{BindingKind, Decl, FnOwner, Parent, PatParent, SymbolId};
 use bun_sema::hir::{
-    CallId, ExprId, ExprKind, File, Flags, FnId, ParamId, PatKind, PropKey, StmtKind, TypeNodeId,
-    TypeNodeKind,
+    CallId, ExprId, ExprKind, File, Flags, FnId, ParamId, StmtKind, TypeNodeId, TypeNodeKind,
 };
-use bun_sema::program::FileId;
+use bun_sema::program::{FileId, Sym};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -56,8 +55,15 @@ pub(in crate::report) enum HandoverKind {
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(in crate::report) enum Subject {
+    /// The name of a class where it is declared, or of a type where it is used.
     TypeNamedAt(u32),
-    Field(Atom),
+    /// What `new` makes of a name that is imported. Only the file of `export` knows whether it is a class.
+    ClassBehindImport {
+        export: Sym,
+        named_at: u32,
+    },
+    /// `a.b`, which ends there. Only its type says what it holds.
+    MemberEndingAt(u32),
     ObjectLiteralAt(u32),
     ArrayLiteralAt(u32),
 }
@@ -124,13 +130,10 @@ fn is_method_of_collection(name: &[u8]) -> bool {
 
 type Subjects = SmallVec<[Subject; 2]>;
 
-/// With the start of each object literal among the subjects, and where the name of one of its fields is.
-type Handovers = (Vec<Handover>, Vec<Relay>, Vec<(u32, u32)>);
+type Handovers = (Vec<Handover>, Vec<Relay>);
 
 /// Where they are written.
-pub(in crate::report) type NamesInType = SmallVec<[u32; 2]>;
-
-fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
+fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> SmallVec<[u32; 2]> {
     let mut names = SmallVec::new();
     let mut pending: SmallVec<[TypeNodeId; 4]> = written.some().into_iter().collect();
     while let Some(next) = pending.pop() {
@@ -150,6 +153,30 @@ fn names_in_type(hir: &File<'_>, written: TypeNodeId) -> NamesInType {
 impl Tree<'_, '_> {
     fn is_own_class(&self, name: ExprId) -> bool {
         (self.symbol_of(name)).is_some_and(|it| self.bound.binding_kind(it) == BindingKind::Class)
+    }
+
+    /// What a name is bound to says which class `new` makes. Two classes can have one name.
+    fn class_made(&self, site: CallId, links: &Links<'_>) -> Subject {
+        let callee = self.callee(site);
+        let symbol = self.symbol_of(callee);
+        let declarations = symbol.map(|it| self.bound.symbol(it).decls);
+        let declared = declarations.into_iter().flatten().find_map(|it| match *it {
+            Decl::Class(class) => Some(self.hir[class].name_pos),
+            _ => None,
+        });
+        if let Some(name) = declared {
+            return Subject::TypeNamedAt(name);
+        }
+        let is_import = |&it: &SymbolId| self.bound.binding_kind(it) == BindingKind::Import;
+        let export = match symbol.filter(is_import) {
+            Some(import) => (links.export_behind_import)(import),
+            None => (links.export_behind_member)(callee),
+        };
+        let named_at = last_token(self.hir, callee);
+        match export {
+            Some(export) => Subject::ClassBehindImport { export, named_at },
+            None => Subject::TypeNamedAt(named_at),
+        }
     }
 
     fn recipient_of_arguments(&self, site: CallId, links: &Links<'_>) -> Option<Recipient> {
@@ -220,8 +247,8 @@ impl Tree<'_, '_> {
         while let ExprKind::Index { obj, .. } = self.kind(value) {
             value = hir.skip_type_assertions(obj);
         }
-        if let ExprKind::Dot { name, .. } = hir.written_kind(value) {
-            return once(Subject::Field(name)).collect();
+        if let ExprKind::Dot { .. } = hir.written_kind(value) {
+            return once(Subject::MemberEndingAt(last_token(hir, value))).collect();
         }
         let symbol = self.symbol_of(value);
         let declaration = symbol.and_then(|it| self.bound.symbol(it).decls.first().copied());
@@ -452,7 +479,6 @@ impl Tracer<'_, '_, '_> {
             let values = entries.filter(|it| !matches!(it.kind, EntryKind::MappedList { .. }));
             values.take(MAX_DEFINITIONS).map(|it| it.value.clone())
         };
-        let (mut literals, mut fields) = (FxHashSet::default(), Vec::new());
         for (at, to, source, is_whole) in sources {
             let held = entries_of(source.clone());
             let held = held.flat_map(|it| once(it.clone()).chain(entries_of(it)));
@@ -461,24 +487,14 @@ impl Tracer<'_, '_, '_> {
             for &object in objects_given.filter_map(|it| objects.get(&it)) {
                 let start = hir[object].pos;
                 match tree.kind(object) {
-                    ExprKind::New(site) => {
-                        subjects.push(Subject::TypeNamedAt(last_token(hir, tree.callee(site))));
-                    }
-                    ExprKind::Object(properties) => {
-                        subjects.push(Subject::ObjectLiteralAt(start));
-                        if literals.insert(object) {
-                            let named = properties.iter().map(|it| hir[it]);
-                            let named = named.filter(|it| matches!(it.key, PropKey::Name(_)));
-                            fields.extend(named.map(|it| (start, it.pos)));
-                        }
-                    }
+                    ExprKind::New(site) => subjects.push(tree.class_made(site, links)),
+                    ExprKind::Object(_) => subjects.push(Subject::ObjectLiteralAt(start)),
                     _ => subjects.push(Subject::ArrayLiteralAt(start)),
                 }
             }
             add(at, to, subjects);
         }
-        sort_by_offset(&mut fields, |it: &(u32, u32)| it.0);
-        (handovers, relays, fields)
+        (handovers, relays)
     }
 }
 
@@ -504,33 +520,6 @@ pub(super) fn collect_relays(outlines: &mut [Option<Outline>]) -> RelaysByName {
 }
 
 impl Outline {
-    pub(super) fn add_types(&mut self, tree: &Tree<'_, '_>) {
-        let hir = tree.hir;
-        let interfaces = hir.interfaces.iter().map(|it| (it.name_pos, it.members));
-        let aliases = hir.aliases.iter().filter_map(|it| match hir[it.ty].kind {
-            TypeNodeKind::Object(members) => Some((it.name_pos, members)),
-            _ => None,
-        });
-        for (name, members) in interfaces.chain(aliases) {
-            let fields = members.iter().map(|it| (name, hir[it].name_pos));
-            self.fields_of_types.extend(fields);
-        }
-        let members = hir.members.iter().filter_map(|it| match it.key {
-            PropKey::Name(name) | PropKey::Private(name) if it.func.is_none() => {
-                Some((name, it.ty))
-            }
-            _ => None,
-        });
-        let properties = hir.params.iter().filter_map(|it| match hir[it.pat].kind {
-            PatKind::Ident(name) if it.flags.contains(Flags::PARAMETER_PROPERTY) => {
-                Some((name, it.ty))
-            }
-            _ => None,
-        });
-        let fields = members.chain(properties);
-        self.types_of_fields = (fields.map(|it| (it.0, names_in_type(hir, it.1)))).collect();
-    }
-
     pub(super) fn add_foreign_calls(&mut self, tree: &Tree<'_, '_>, links: &Links<'_>) {
         let hir = tree.hir;
         for expression in tree.expressions() {
@@ -590,11 +579,6 @@ impl Outline {
         self.foreign_calls.shrink_to_fit();
     }
 
-    pub(super) fn forget_fields_but(&mut self, typed: &FxHashSet<Atom>) {
-        (self.handovers)
-            .retain(|it| !matches!(it.subject, Subject::Field(it) if !typed.contains(&it)));
-    }
-
     /// At a call with arguments, unless the function may be the program's.
     pub(in crate::report) fn is_foreign_call(&self, offset: u32) -> bool {
         (self.foreign_calls.binary_search_by_key(&offset, |it| it.at)).is_ok()
@@ -607,22 +591,5 @@ impl Outline {
 
     pub(in crate::report) fn handovers(&self) -> &[Handover] {
         &self.handovers
-    }
-
-    /// Where the names of an interface or of a type alias, and of one of its fields, are.
-    pub(in crate::report) fn fields_of_types(&self) -> &[(u32, u32)] {
-        &self.fields_of_types
-    }
-
-    /// One for each declaration.
-    pub(in crate::report) fn types_of_fields(&self) -> &[(Atom, NamesInType)] {
-        &self.types_of_fields
-    }
-
-    /// Where their names are.
-    pub(in crate::report) fn fields_of_literal(&self, start: u32) -> impl Iterator<Item = u32> {
-        let first = self.fields_of_literals.partition_point(|it| it.0 < start);
-        let fields = self.fields_of_literals[first..].iter();
-        fields.take_while(move |it| it.0 == start).map(|it| it.1)
     }
 }

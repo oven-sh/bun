@@ -219,6 +219,7 @@ mod tests {
             counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
+            lists_layouts_at_places: false,
         };
         let mut lowered = lower_program(&[("main.ts", source)], options);
         assert_eq!(lowered.len(), 1);

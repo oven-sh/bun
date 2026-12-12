@@ -1,6 +1,7 @@
 use bun_core::strings;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::messages::Category;
+use bun_sema::util::SharedSort;
 use bun_sema_driver::{self as driver, TextLocator};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -173,7 +174,12 @@ pub struct SourceTexts {
     outlines: Vec<Option<Outline>>,
     layout_origins: Vec<Option<ModuleOrigin>>,
     class_origins: FxHashMap<Box<[u8]>, Option<ModuleOrigin>>,
+    /// `None` if two classes of the program and its packages have the name.
+    class_layouts: FxHashMap<Box<[u8]>, Option<LayoutId>>,
     field_names: FxHashSet<Box<[u8]>>,
+    /// A layout of the objects that the text at a place stands for: the name of a class or of a type, an object
+    /// literal, what `new` calls, or an expression whose member is read. In the order of the places.
+    layouts_at_places: Vec<(Position, bool, LayoutId)>,
 }
 
 impl SourceTexts {
@@ -186,7 +192,9 @@ impl SourceTexts {
             outlines: Vec::new(),
             layout_origins: Vec::new(),
             class_origins: FxHashMap::default(),
+            class_layouts: FxHashMap::default(),
             field_names: FxHashSet::default(),
+            layouts_at_places: Vec::new(),
         }
     }
 
@@ -264,10 +272,13 @@ impl SourceTexts {
         self.outlines.get(module.index())?.as_ref()
     }
 
-    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+    pub(super) fn outlines(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
         let outlines = self.outlines.iter().enumerate();
-        let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
-        outlines.filter(|it| self.origin(it.0) == ModuleOrigin::Program)
+        outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)))
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+        (self.outlines()).filter(|it| self.origin(it.0) == ModuleOrigin::Program)
     }
 
     /// The layouts come in the order of their ids.
@@ -286,6 +297,42 @@ impl SourceTexts {
         if origin.is_some_and(|origin| origin != ModuleOrigin::Runtime) {
             self.field_names.extend(fields.map(Box::from));
         }
+    }
+
+    /// After `add_layout` for it. `layout` is that of the instances of a class or of a constructor function.
+    pub fn add_class(&mut self, name: &[u8], layout: LayoutId) {
+        let origin = self.layout_origin(layout);
+        if !name.is_empty() && origin.is_some_and(|origin| origin != ModuleOrigin::Runtime) {
+            let only = self.class_layouts.entry(name.into());
+            only.and_modify(|it| *it = None).or_insert(Some(layout));
+        }
+    }
+
+    /// `is_of_contents`: the objects are in a list or the like that the text stands for.
+    pub fn add_layouts_at_places(
+        &mut self,
+        places: impl Iterator<Item = (Position, bool, LayoutId)>,
+    ) {
+        self.layouts_at_places.extend(places);
+        self.layouts_at_places.shared_sort_unstable();
+        self.layouts_at_places.dedup();
+    }
+
+    /// The layouts of the objects that the text at `place` stands for, and whether they are only among its contents.
+    pub(super) fn layouts_at(
+        &self,
+        place: Position,
+    ) -> impl Iterator<Item = (LayoutId, bool)> + '_ {
+        let first = self.layouts_at_places.partition_point(|it| it.0 < place);
+        let found = self.layouts_at_places[first..].iter();
+        found
+            .take_while(move |it| it.0 == place)
+            .map(|it| (it.2, it.1))
+    }
+
+    /// The one class of that name in the program and its packages.
+    pub(super) fn class_layout(&self, name: &[u8]) -> Option<LayoutId> {
+        *self.class_layouts.get(name)?
     }
 
     pub fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {

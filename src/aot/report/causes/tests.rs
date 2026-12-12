@@ -8,8 +8,8 @@ use crate::engine::{AccessCountRecord, SourceLocation, TextRange};
 use crate::ir::generated::KnowledgeLevel;
 use crate::ir::ids::ABSENT_WORD;
 use crate::report::testing::{
-    BODY_OF_PROGRAM, DEPENDENCY, LINE_1_COLUMN_5, LINE_2_COLUMN_14, PROGRAM, RUNTIME,
-    ReportFixture, text_and_places, unlinked_outlines_of,
+    BODY_OF_PROGRAM, DEPENDENCY, LAYOUT_WITHOUT_NAME, LINE_1_COLUMN_5, LINE_2_COLUMN_14, PROGRAM,
+    RUNTIME, ReportFixture, declared_types, text_and_places, types_named_in, unlinked_outlines_of,
 };
 use crate::report::{ModuleSource, SourceTexts};
 
@@ -143,9 +143,26 @@ impl Marked {
         let source = ModuleSource::new(b"a.ts", text.as_bytes());
         let mut texts = SourceTexts::new(vec![Some(source)]);
         texts.set_outlines(unlinked_outlines_of(&[text.as_bytes()], &[]), &run_serially);
+        let declared = declared_types(text.as_bytes());
         let fields: [&[u8]; 2] = [b"price", b"size"];
         let module = Some(ModuleId::from_word(PROGRAM));
         texts.add_layout(b"Item", module, fields.into_iter());
+        let mut layouts = vec![LayoutId::from_word(ITEM); declared.len()];
+        let others = declared.iter().zip(&mut layouts);
+        for (next, (&(name, _, is_class), layout)) in
+            (1..).zip(others.filter(|it| it.0.0 != b"Item"))
+        {
+            texts.add_layout(if is_class { name } else { b"" }, module, [].into_iter());
+            *layout = LayoutId::from_word(next);
+        }
+        for (&(name, _, is_class), &layout) in declared.iter().zip(&layouts) {
+            if is_class {
+                texts.add_class(name, layout);
+            }
+        }
+        let place = |offset| at(PROGRAM, offset).expect("a position");
+        let named = types_named_in(text.as_bytes(), &declared);
+        texts.add_layouts_at_places(named.map(|(at, ty)| (place(at), false, layouts[ty])));
         Marked { texts, places }
     }
 
@@ -993,12 +1010,7 @@ fn blamed_on(text: &str, reason: TypeOriginReason, others: &[Operation]) -> (Mar
 #[test]
 fn exposed_object_is_reported_where_it_leaves() {
     use Exposure::{Decorated, PassedOn, SeenByEval, TypeIsShared};
-    let cases: [(&str, &[Operation], _); 10] = [
-        (
-            "class ^A {} for (;;) ^b.c; class D { e: A } interface F { e: A } throw ^g.e",
-            &[],
-            PassedOn,
-        ),
+    let cases: [(&str, &[Operation], _); 9] = [
         (
             "class A { d(e) {} } const a = new A(); a.^d(1); for (;;) ^b.c; throw ^a",
             &[],
@@ -1057,10 +1069,7 @@ fn exposed_object_is_reported_where_it_leaves() {
 #[test]
 fn exposed_object_is_no_warning_if_nothing_shows_where_it_leaves() {
     let cases: [(&str, &[Operation]); 5] = [
-        (
-            "class ^A {} for (;;) ^b.c; class D { e: A } class F { e: number } throw g.e",
-            &[],
-        ),
+        ("class ^A {} for (;;) ^b.c; class D { e: A } throw g.e", &[]),
         ("class ^A {} ^b.c", &[]),
         ("class ^A {} for (;;) ^b.c; const f = g(); f(new A())", &[]),
         ("const d = []; d.^push(new A()); ^b.c", &[]),
@@ -1123,24 +1132,123 @@ fn object_that_is_stored_by_key_shares_the_entry_of_the_store() {
     assert_eq!(found, [(Topic::Origin(ComputedName), at(PROGRAM, store))]);
 }
 
-#[test]
-fn check_without_origin_is_due_to_a_cast() {
-    let program = Marked::new("^b.c; d.json() as ^Item");
+/// `layout` is the one of the read at the first place, which has no origin.
+fn place_of_proven_check(program: &Marked, layout: u32) -> (Option<Position>, Exposure) {
     let read = AccessRecord {
         level: KnowledgeLevel::Proven,
-        ..in_loop(CHECK_FOR_ITEM(program.places[0]))
+        layout,
+        ..in_loop(CHECK(program.places[0]))
     };
     let cause = program.causes(b"", &[read], &[]).remove(0);
-    assert_eq!(
-        (cause.position, cause.exposure),
-        (at(PROGRAM, program.places[1]), Exposure::TypeIsShared)
+    (cause.position, cause.exposure)
+}
+
+#[test]
+fn check_without_origin_is_due_to_a_cast() {
+    let program = Marked::new("^b.c; d.json() as ^Item; class Item {}");
+    let cast = (at(PROGRAM, program.places[1]), Exposure::TypeIsShared);
+    assert_eq!(place_of_proven_check(&program, ITEM), cast);
+}
+
+#[test]
+fn cast_is_not_to_blame_for_objects_of_another_layout_with_a_field_of_that_name() {
+    let types = "interface Item { price: 1 } class Order {} interface Other { price: 1 }";
+    let program = Marked::new(&format!("^b.price; d.json() as Item; {types}"));
+    let read = (at(PROGRAM, program.places[0]), Exposure::Unknown);
+    assert_eq!(place_of_proven_check(&program, LAYOUT_WITHOUT_NAME), read);
+}
+
+#[test]
+fn cast_to_any_type_of_a_layout_is_to_blame() {
+    let text = "^b.c; d.json() as ^Other; class Item {} interface Other {}";
+    let mut program = Marked::new(text);
+    let cast = at(PROGRAM, program.places[1]).expect("a position");
+    let item = LayoutId::from_word(ITEM);
+    (program.texts).add_layouts_at_places([(cast, false, item)].into_iter());
+    let cast = (Some(cast), Exposure::TypeIsShared);
+    assert_eq!(place_of_proven_check(&program, ITEM), cast);
+}
+
+#[test]
+fn type_of_the_object_stands_for_a_layout_that_the_engine_leaves_out() {
+    let text = "class ^A {} for (;;) ^b.c; console.log(^new A())";
+    let mut program = Marked::new(text);
+    let [_, read, argument] = program.places[..] else {
+        panic!("three places");
+    };
+    let exposed = [origin_at(TypeOriginReason::ExposedObject, NO_LOCATION)];
+    let records = [in_loop(with_origin(CHECK(read), 0))];
+    let place = |program: &Marked| program.causes(b"", &records, &exposed)[0].position;
+    assert_eq!(place(&program), at(PROGRAM, read));
+    let (read_at, class) = (
+        at(PROGRAM, read).expect("a position"),
+        LayoutId::from_word(1),
     );
+    (program.texts).add_layouts_at_places([(read_at, true, class)].into_iter());
+    assert_eq!(place(&program), at(PROGRAM, read));
+    (program.texts).add_layouts_at_places([(read_at, false, class)].into_iter());
+    assert_eq!(place(&program), at(PROGRAM, argument));
+}
+
+#[test]
+fn member_that_is_handed_over_is_known_by_its_type_alone() {
+    let text = "class ^A {} for (;;) ^b.c; class D { e: A } throw h.e; throw ^g.^e";
+    let mut program = Marked::new(text);
+    let [class, read, thrown, end] = program.places[..] else {
+        panic!("four places");
+    };
+    let origin = origin_at(TypeOriginReason::ExposedObject, location(PROGRAM, class));
+    let (records, origins) = (
+        [in_loop(with_origin(CHECK(read), 0))],
+        [named(origin, b"A")],
+    );
+    let found = |program: &Marked| {
+        let cause = program.causes(b"A", &records, &origins).remove(0);
+        (cause.position, cause.exposure)
+    };
+    assert_eq!(found(&program), (at(PROGRAM, class), Exposure::Unknown));
+    let (end, class) = (
+        at(PROGRAM, end).expect("a position"),
+        LayoutId::from_word(1),
+    );
+    (program.texts).add_layouts_at_places([(end, true, class)].into_iter());
+    assert_eq!(found(&program), (at(PROGRAM, thrown), Exposure::PassedOn));
+}
+
+#[test]
+fn class_at_the_place_tells_two_classes_of_one_name_apart() {
+    let text = "class ^A {} for (;;) ^b.c; console.log(^new A()); { class A {} }";
+    let (program, causes) = blamed_on(text, TypeOriginReason::ExposedObject, &[]);
+    assert_eq!(causes[0].position, at(PROGRAM, program.places[2]));
+}
+
+#[test]
+fn type_of_the_object_tells_two_classes_of_one_name_apart() {
+    let text = "class Order {} for (;;) ^b.c; console.log(^new Order()); { class Order {} }";
+    let mut program = Marked::new(text);
+    let [read, argument] = program.places[..] else {
+        panic!("two places");
+    };
+    let exposed = origin_at(TypeOriginReason::ExposedObject, NO_LOCATION);
+    let (records, origins) = (
+        [in_loop(with_origin(CHECK(read), 0))],
+        [named(exposed, b"Order")],
+    );
+    let place = |program: &Marked| program.causes(b"Order", &records, &origins)[0].position;
+    assert_eq!(place(&program), at(PROGRAM, read));
+    let read_at = at(PROGRAM, read).expect("a position");
+    let typed_as = |layout| [(read_at, false, LayoutId::from_word(layout))].into_iter();
+    (program.texts).add_layouts_at_places(typed_as(LAYOUT_WITHOUT_NAME));
+    assert_eq!(place(&program), at(PROGRAM, read));
+    program.texts.add_layouts_at_places(typed_as(ORDER));
+    assert_eq!(place(&program), at(PROGRAM, argument));
 }
 
 #[test]
 fn name_of_a_class_can_have_any_letter() {
     let name = "Größe".as_bytes();
-    let program = Marked::new("class ^A {} for (;;) ^b.c; d.json() as ^Größe");
+    let text = "class ^A {} for (;;) ^b.c; d.json() as ^Größe; class Größe {}";
+    let program = Marked::new(text);
     let exposed = origin_at(
         TypeOriginReason::ExposedObject,
         location(PROGRAM, program.places[0]),
@@ -1207,7 +1315,7 @@ fn places_with_the_same_effect_are_named() {
             &[],
         ),
         (
-            "Object.^assign(new A(), d); for (;;) ^b.c; const a = new A(); Reflect.^set(a); Reflect.set(e)",
+            "Object.^assign(new A(), d); for (;;) ^b.c; const a = new A(); Reflect.^set(a); Reflect.set(e); class A {}",
             ChangedShape,
             &[],
             &[2],
@@ -1234,7 +1342,7 @@ fn places_with_the_same_effect_are_named() {
 #[test]
 fn what_an_exposed_object_holds_shares_its_entry() {
     use TypeOriginReason::{ExposedObject, PropertyRead};
-    let text = "const l = [new A()]; for (const ^a of l) t += ^a.b; console.log(^l)";
+    let text = "const l = [new A()]; for (const ^a of l) t += ^a.b; console.log(^l); class A {}";
     let program = Marked::new(text);
     let [step, read, argument] = program.places[..] else {
         panic!("three places");

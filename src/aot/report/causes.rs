@@ -5,6 +5,7 @@ use bun_options_types::aot_options::ExplainSet;
 use bun_sema::util::{SharedSort, fx_hash};
 use bun_sema_driver::{ThreadCaches, for_each_parallel_in_runs};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use super::blocks::sort_by_id;
 use super::entry::EntryLevel;
@@ -700,34 +701,18 @@ fn exposure_at(place: Option<Position>, known: &KnownPlaces<'_>, names: Names<'_
 
 /// Where the program gives its objects away.
 #[derive(Default)]
-struct Handovers<'a> {
-    by_type: FxHashMap<&'a [u8], Vec<Departure>>,
-    types_by_field: FxHashMap<&'a [u8], Vec<&'a [u8]>>,
-    of_literals_by_field: FxHashMap<&'a [u8], Vec<Departure>>,
+struct Handovers {
+    /// Only the layout of an object says which type of the program it has.
+    by_layout: FxHashMap<LayoutId, Vec<Departure>>,
     of_arrays: FxHashMap<Position, Vec<Departure>>,
     calls_that_change_shapes: BTreeSet<Position>,
 }
 
-impl<'a> Handovers<'a> {
-    fn new(known: &KnownPlaces<'_>, names: Names<'a>) -> Handovers<'a> {
-        // The name of a field only tells its type if the declarations agree.
-        let mut types_of_fields = FxHashMap::default();
-        for (module, outline) in names.outlines_of_program() {
-            let word_at = |&offset: &u32| names.word_at(Position { module, offset });
-            for (field, written) in outline.types_of_fields() {
-                let types = || written.iter().map(word_at);
-                let known = types_of_fields.entry(*field);
-                let known: &mut Vec<_> = known.or_insert_with(|| types().collect());
-                if !known.iter().copied().eq(types()) {
-                    known.clear();
-                }
-            }
-        }
+impl Handovers {
+    fn new(known: &KnownPlaces<'_>, names: Names<'_>) -> Handovers {
         let mut handovers = Handovers::default();
-        let mut of_literals: FxHashMap<_, Vec<_>> = FxHashMap::default();
         for (module, outline) in names.outlines_of_program() {
             let at = |offset| Position { module, offset };
-            let word_at = |offset| names.word_at(at(offset));
             let is_into_literal = |store| {
                 let reading = reading_at(Some(store), names);
                 reading.is_some_and(|it| it.source_kind == SourceKind::ObjectLiteral)
@@ -756,18 +741,36 @@ impl<'a> Handovers<'a> {
                     operation,
                     is_behind_relay: handover.to.is_behind_relay,
                 };
-                let by_type = &mut handovers.by_type;
+                let by_layout = &mut handovers.by_layout;
+                let add_for = |layout: LayoutId| {
+                    by_layout.entry(layout).or_default().push(departure);
+                };
+                // The check leaves no type for a class that comes from code without types. Then what the name is
+                // bound to says which class it is, and only without a binding the name itself has to.
+                let layouts_named = |name: Position, declared: Option<Position>| {
+                    let mut layouts: SmallVec<[LayoutId; 2]> = names.layouts_at(name).collect();
+                    if layouts.is_empty() {
+                        layouts.extend(declared.into_iter().flat_map(|it| names.layouts_at(it)));
+                    }
+                    if layouts.is_empty() {
+                        layouts.extend(names.only_class_named(names.word_at(name)));
+                    }
+                    layouts
+                };
                 match handover.subject {
                     Subject::TypeNamedAt(name) => {
-                        by_type.entry(word_at(name)).or_default().push(departure);
+                        layouts_named(at(name), None).into_iter().for_each(add_for);
                     }
-                    Subject::Field(name) => {
-                        for &name in types_of_fields.get(&name).into_iter().flatten() {
-                            by_type.entry(name).or_default().push(departure);
-                        }
+                    Subject::ClassBehindImport { export, named_at } => {
+                        let declared = names.class_behind_import(export);
+                        let layouts = layouts_named(at(named_at), declared);
+                        layouts.into_iter().for_each(add_for);
+                    }
+                    Subject::MemberEndingAt(end) => {
+                        names.layouts_given_at(at(end)).for_each(add_for);
                     }
                     Subject::ObjectLiteralAt(start) => {
-                        of_literals.entry(start).or_default().push(departure);
+                        names.layouts_at(at(start)).for_each(add_for);
                     }
                     Subject::ArrayLiteralAt(start) => {
                         let departures = handovers.of_arrays.entry(at(start)).or_default();
@@ -775,26 +778,8 @@ impl<'a> Handovers<'a> {
                     }
                 }
             }
-            for (start, mut departures) in of_literals.drain() {
-                departures.shared_sort_unstable();
-                departures.truncate(MAX_LISTED_USES);
-                for name in outline.fields_of_literal(start) {
-                    let with_field = handovers.of_literals_by_field.entry(word_at(name));
-                    with_field.or_default().extend(&departures);
-                }
-            }
         }
-        for (module, outline) in names.outlines_of_program() {
-            let word_at = |offset| names.word_at(Position { module, offset });
-            for &(holder, field) in outline.fields_of_types() {
-                if handovers.by_type.contains_key(word_at(holder)) {
-                    let types = handovers.types_by_field.entry(word_at(field)).or_default();
-                    types.push(word_at(holder));
-                }
-            }
-        }
-        let by_field = handovers.of_literals_by_field.values_mut();
-        for departures in handovers.by_type.values_mut().chain(by_field) {
+        for departures in handovers.by_layout.values_mut() {
             let direct = departures.iter().filter(|it| !it.is_behind_relay);
             let direct: FxHashSet<_> = direct.map(|it| it.operation).collect();
             departures.retain(|it| !it.is_behind_relay || !direct.contains(&it.operation));
@@ -804,16 +789,41 @@ impl<'a> Handovers<'a> {
         handovers
     }
 
-    fn of_objects(&self, class: &[u8], access: Position, names: Names<'_>) -> Option<&[Departure]> {
-        if !class.is_empty() {
-            return Some(self.by_type.get(class)?);
+    fn of_layout(&self, layout: LayoutId) -> Option<&[Departure]> {
+        Some(self.by_layout.get(&layout)?)
+    }
+
+    /// `class` is what the engine names, and `place` is where it says the objects are exposed.
+    fn of_objects(
+        &self,
+        class: &[u8],
+        place: Option<Position>,
+        operation: &SlowRecord<'_>,
+        names: Names<'_>,
+    ) -> Option<&[Departure]> {
+        let is_named = |layout: &LayoutId| class.is_empty() || names.layout_name(*layout) == class;
+        if let Some(layout) = operation.record.layout_id().filter(is_named) {
+            return self.of_layout(layout);
         }
-        let field = names.member_at(access)?.0;
-        match self.types_by_field.get(field).map(|it| &it[..]) {
-            Some([only]) => Some(self.by_type.get(only)?),
-            Some(_) => None,
-            None => Some(self.of_literals_by_field.get(field)?),
+        // Two classes can have the name. The place may be in one of them.
+        let around_place = || {
+            let place = place?;
+            let offset = names
+                .outline(place.module)?
+                .name_of_class_at(place.offset)?;
+            let name = Position { offset, ..place };
+            let mut layouts = names.layouts_at(name);
+            (names.word_at(name) == class).then(|| layouts.next())?
+        };
+        let only_of_name = || names.only_class_named(class);
+        if let Some(layout) = around_place().or_else(only_of_name) {
+            return self.of_layout(layout);
         }
+        // The engine leaves the layout out of some records. The type that the program gives the object stands for it.
+        let access = operation.position()?;
+        let is_in_program = names.module_origin(access.module) == ModuleOrigin::Program;
+        let mut layouts = (names.layouts_at(access)).filter(|it| is_in_program && is_named(it));
+        layouts.find_map(|it| self.of_layout(it))
     }
 
     fn place<'r>(
@@ -831,22 +841,22 @@ impl<'a> Handovers<'a> {
                     && load_at(place, names).is_none()
                     && !known.names_of_heirs.contains(name);
                 is_to_move.then_some(())?;
-                (origin.name, self.of_objects(name, access, names)?)
+                (origin.name, self.of_objects(name, place, slow, names)?)
             }
             Some(origin) if is_result_of_decorators(&origin) || slow.is_on_exposed_this(names) => {
                 let place = place_of(&origin, names)?;
                 let offset = names
                     .outline(place.module)?
                     .name_of_class_at(place.offset)?;
-                let handovers = self
-                    .by_type
-                    .get(names.word_at(Position { offset, ..place }))?;
+                let mut class = names.layouts_at(Position { offset, ..place });
+                let handovers = class.find_map(|it| self.of_layout(it))?;
                 let decorators = handovers.partition_point(|it| it.kind == HandoverKind::Decorator);
                 (origin.name, &handovers[..decorators])
             }
             None if slow.record.level == KnowledgeLevel::Proven => {
-                let name = names.range_of_layout_name(slow.record.layout_id()?)?;
-                let handovers = self.of_objects(names.text(name), access, names)?;
+                let layout = slow.record.layout_id()?;
+                let name = names.range_of_layout_name(layout)?;
+                let handovers = self.of_layout(layout)?;
                 let casts = handovers.partition_point(|it| it.kind <= HandoverKind::Cast);
                 (name, &handovers[..casts])
             }
@@ -883,7 +893,7 @@ impl<'a> Handovers<'a> {
         }
         let origin = slow.origin?;
         let (class, place) = (names.text(origin.name), place_of(&origin, names)?);
-        let departures = self.of_objects(class, slow.position()?, names);
+        let departures = self.of_objects(class, Some(place), slow, names);
         let departures = departures.unwrap_or_default().iter();
         let departures = departures.filter(|it| it.operation != place);
         let mut places: Vec<Position> = match origin.reason {
@@ -949,7 +959,7 @@ impl<'r> ReadsOfExposedObjects<'r> {
     fn adopt(
         &self,
         slow: &mut SlowRecord<'r>,
-        handovers: &Handovers<'_>,
+        handovers: &Handovers,
         names: Names<'_>,
     ) -> Option<()> {
         let origin = slow.origin?;
@@ -1551,7 +1561,7 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
 fn cause_of(
     group: &[&SlowRecord<'_>],
     known: &KnownPlaces<'_>,
-    handovers: &Handovers<'_>,
+    handovers: &Handovers,
     names: Names<'_>,
 ) -> Cause {
     let first = group[0];

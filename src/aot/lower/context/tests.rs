@@ -59,6 +59,7 @@ fn lowering_options(embeds_function_source: bool) -> LoweringOptions {
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,
+        lists_layouts_at_places: false,
     }
 }
 

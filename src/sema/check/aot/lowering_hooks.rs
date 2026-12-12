@@ -1,7 +1,7 @@
 use super::kept_answers::RowsCarriedOver;
 use super::queries::Queries;
 use crate::check::Checker;
-use crate::hir::ExprId;
+use crate::hir::{ExprId, TypeNodeId};
 use crate::table::Id;
 use crate::types::TypeId;
 use core::any::Any;
@@ -35,6 +35,19 @@ impl Queries<'_, '_, '_> {
     #[inline]
     pub fn row_of_type(&mut self, ty: TypeId) -> u32 {
         self.kept.type_row(ty).number()
+    }
+
+    /// What the check of the file has left for `expression`. It asks nothing, so it costs a report no check.
+    pub fn find_type_left_at_expression(&mut self, expression: ExprId) -> Option<TypeId> {
+        let left = self.c.cached_type_of_expr(self.file, expression)?;
+        self.resolved(left).ok()
+    }
+
+    /// What the check of the file has left for a type that is written at `node`.
+    pub fn find_type_left_at_type_node(&mut self, node: TypeNodeId) -> Option<TypeId> {
+        let written = self.kept.written_forms.get(&(self.file, node)).copied();
+        let left = written.or_else(|| self.c.cached_type_of_type_node(self.file, node))?;
+        self.resolved(left).ok()
     }
 
     #[inline]

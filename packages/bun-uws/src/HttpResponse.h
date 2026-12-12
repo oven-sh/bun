@@ -81,14 +81,16 @@ public:
         return (size_t) length;
     }
 
-    /* Called only once per request */
-    void writeMark() {
+    /* Called only once per request, from terminateHeaders(). */
+    __attribute__((always_inline)) void writeMark() {
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER) {
             return;
         }
         /* Date is always written */
         struct us_loop_t *loop = us_socket_group_loop(us_socket_group((us_socket_t *) this));
-        writeHeaderLine("Date", ((LoopData *) us_loop_ext(loop))->dateHeader(loop));
+        std::string_view date = ((LoopData *) us_loop_ext(loop))->dateHeader(loop);
+        /* Every response writes this line. Inlined, the lengths are known and it is one copy into the cork buffer. */
+        [[clang::always_inline]] writeHeaderLine("Date", date);
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 

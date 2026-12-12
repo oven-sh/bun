@@ -56,7 +56,7 @@ struct Http3Response {
         return this;
     }
 
-    void writeMark() {
+    __attribute__((always_inline)) void writeMark() {
         Http3ResponseData *d = getHttpResponseData();
         if (d->state & Http3ResponseData::HTTP_WROTE_DATE_HEADER) return;
         us_loop_t *loop = (us_loop_t *) us_quic_socket_context_loop(us_quic_stream_context((us_quic_stream_t *) this));

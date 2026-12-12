@@ -1517,10 +1517,12 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
 
 /* ─── Http2Response out-of-line ───────────────────────────────────────────── */
 
-inline void Http2Response::writeMark() {
+__attribute__((always_inline)) inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
     struct us_loop_t *loop = us_socket_group_loop(us_socket_group(conn->s));
-    writeHeader("date", ((LoopData *) us_loop_ext(loop))->dateHeader(loop));
+    std::string_view date = ((LoopData *) us_loop_ext(loop))->dateHeader(loop);
+    /* Every response writes this header. Inlined, writeHeader() knows the name. */
+    [[clang::always_inline]] writeHeader("date", date);
 }
 
 inline Http2Response *Http2Response::writeContinue() {

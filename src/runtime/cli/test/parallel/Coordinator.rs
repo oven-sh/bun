@@ -192,6 +192,9 @@ impl<'a> Coordinator<'a> {
         self.spawned_count < self.workers.len() && self.has_work_to_hand_out()
     }
 
+    /// How long a signal can wait for `drive` to read it while the workers send nothing.
+    const MS_BETWEEN_ABORT_CHECKS: i64 = 1000;
+
     pub(crate) fn drive(&mut self, abort_guard: &abort_handler::Guard) {
         let _ = self.spawn_worker();
         self.handle_worker_events();
@@ -213,22 +216,24 @@ impl<'a> Coordinator<'a> {
             if !self.has_live_workers() {
                 break;
             }
-            // Bound the wait so we wake to scale up, or to look at the workers' children, even if no I/O arrives.
+            // Bound the wait so we wake to scale up, to look at the workers' children, or to read
+            // `ABORT_SIGNAL`, even if no I/O arrives. A signal does not end the wait: the poll retries on EINTR.
             let longest_wait_ms = [
+                Some(Self::MS_BETWEEN_ABORT_CHECKS),
                 self.may_scale_up().then_some(self.scale_up_after_ms),
                 (self.children_of_workers.as_ref()).map(|_| ChildrenOfWorkers::MS_BETWEEN_LOOKS),
             ];
-            if let Some(wait_ms) = longest_wait_ms.into_iter().flatten().min() {
-                const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
-                let ts = bun_core::Timespec {
-                    sec: wait_ms / MS_PER_S,
-                    nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
-                };
-                let loop_ = self.spawn.vm.event_loop().usockets_loop();
-                loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
-            } else {
-                self.spawn.vm.event_loop().auto_tick();
-            }
+            let wait_ms = longest_wait_ms
+                .into_iter()
+                .flatten()
+                .fold(i64::MAX, i64::min);
+            const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
+            let ts = bun_core::Timespec {
+                sec: wait_ms / MS_PER_S,
+                nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
+            };
+            let loop_ = self.spawn.vm.event_loop().usockets_loop();
+            loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
             self.handle_worker_events();
         }
         debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());
@@ -860,7 +865,7 @@ fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
 }
 
 /// Coordinator-side SIGINT/SIGTERM handling. The signal handler only sets a
-/// flag and wakes the loop; `Coordinator::drive` checks it and tears down workers itself so we
+/// flag; `Coordinator::drive` checks it and tears down workers itself so we
 /// don't do non-signal-safe work in the handler. Linux PDEATHSIG and the
 /// Windows Job Object are the safety net for when the coordinator can't run
 /// this (SIGKILL).
@@ -870,18 +875,9 @@ pub(crate) mod abort_handler {
     /// The signal that asked for the abort, or 0. Windows console events count as SIGINT.
     pub(crate) static ABORT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-    /// The loop that `Coordinator::drive` waits in.
-    static LOOP: bun_uws::LoopWaker = bun_uws::LoopWaker::unset();
-
-    /// Runs in a signal handler on POSIX, and on the console control thread on Windows.
-    fn request_abort(signal: i32) {
-        ABORT_SIGNAL.store(signal, Ordering::Release);
-        LOOP.wake();
-    }
-
     #[cfg(unix)]
     extern "C" fn posix_handler(sig: i32, _: *const libc::siginfo_t, _: *const c_void) {
-        request_abort(sig);
+        ABORT_SIGNAL.store(sig, Ordering::Release);
     }
 
     #[cfg(windows)]
@@ -891,7 +887,7 @@ pub(crate) mod abort_handler {
         use bun_sys::windows;
         match ctrl {
             windows::CTRL_C_EVENT | windows::CTRL_BREAK_EVENT | windows::CTRL_CLOSE_EVENT => {
-                request_abort(libc::SIGINT);
+                ABORT_SIGNAL.store(libc::SIGINT, Ordering::Release);
                 windows::TRUE
             }
             _ => windows::FALSE,
@@ -912,9 +908,7 @@ pub(crate) mod abort_handler {
         }
     }
 
-    /// `loop_` is the loop that `Coordinator::drive` waits in: the main thread's.
-    pub(crate) fn install(loop_: &'static bun_uws::Loop) -> Guard {
-        LOOP.set(loop_);
+    pub(crate) fn install() -> Guard {
         #[cfg(windows)]
         let _ =
             bun_sys::c::SetConsoleCtrlHandler(Some(windows_ctrl_handler), bun_sys::windows::TRUE);
@@ -925,7 +919,7 @@ pub(crate) mod abort_handler {
                 act.sa_sigaction = posix_handler as *const () as usize;
                 act.sa_flags = libc::SA_SIGINFO;
                 let mut previous = bun_core::ffi::zeroed();
-                // SAFETY: the handler has the signature that `SA_SIGINFO` asks for, and is async-signal-safe.
+                // SAFETY: the handler has the signature that `SA_SIGINFO` asks for, and only stores to an atomic.
                 unsafe {
                     libc::sigemptyset(&raw mut act.sa_mask);
                     libc::sigaction(signal, &raw const act, &raw mut previous);
@@ -947,7 +941,6 @@ pub(crate) mod abort_handler {
                 Some(windows_ctrl_handler),
                 bun_sys::windows::FALSE,
             );
-            LOOP.clear();
         }
     }
 }

@@ -1252,7 +1252,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Object(_) => self.brace_would_open_block(),
             ExprKind::Array(_) => false,
             ExprKind::Jsx(_) => level >= Level::Postfix,
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 self.word(b"import(");
                 self.list(hir.ids(args));
                 self.text.push(b')');

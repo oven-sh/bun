@@ -58,15 +58,18 @@ export function hold() { return holder; }
 export declare function probe(): Shop.Gadget;
 ";
 
+/// `stop` is inherited so that it follows `[key]`: a late-bound name is listed after the other declared members.
 const GADGET: &str = "import { holder } from \"./holder\";
 const key: typeof holder.key = holder.key;
 declare global {
     interface Symbol {}
     namespace Shop {
-        interface Gadget {
+        interface Stoppable {
+            stop: boolean;
+        }
+        interface Gadget extends Stoppable {
             start(): number;
             [key]?: string;
-            stop: boolean;
         }
     }
 }

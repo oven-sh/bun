@@ -130,7 +130,7 @@ pub(super) fn find_module_reads(
                 if clause.namespace.is_some() {
                     held_by.push(bound.declared_symbol(Decl::ImportNamespace(import)).some());
                 }
-                !clause.is_deferred
+                clause.phase == hir::ImportPhase::Evaluation
             }
             ImportSiteKind::ExportFrom(export) if !hir[export].type_only => {
                 let items = hir[export].items.iter().filter(|&it| !hir[it].type_only);

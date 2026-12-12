@@ -44,6 +44,8 @@ const programs: Record<string, { files: Record<string, string>; errors: string[]
     },
     errors: [`a.ts(2,14): ${variable("v")}`, `b.ts(2,17): ${returned("f")}`],
   },
+  // No cycle in TypeScript 7.1: it prints the type of `f` for TS2339 when the file's check ends. 7.0.2 prints it at
+  // `f.a`, while `v` is resolved, and reports TS7022 for `v` and TS7023 for `f` instead of the TS2339 for `s`.
   "a property of the function": {
     files: {
       "a.ts": 'import { f } from "./b";\nexport const v = { a: f.a };\n',
@@ -51,9 +53,8 @@ const programs: Record<string, { files: Record<string, string>; errors: string[]
         'import { v } from "./a";\nexport function f() { let a = null; for (let i = 0; i < 2; i++) { a = v.s; } return a; }\n',
     },
     errors: [
-      `a.ts(2,14): ${variable("v")}`,
       "a.ts(2,25): error TS2339: Property 'a' does not exist on type '() => any'.",
-      `b.ts(2,17): ${returned("f")}`,
+      "b.ts(2,73): error TS2339: Property 's' does not exist on type '{ a: any; }'.",
     ],
   },
   "an export of an import": {

@@ -1062,6 +1062,16 @@ impl<'a> Printer<'a, '_> {
             && self.kind(sentence.parent) == Some(Kind::Paragraph)
     }
 
+    /// True if `id` is in the paragraph behind the `[ ] ` of a task. Its other lines are printed four columns to the
+    /// right of the item's content, so whatever they start with is text. oxfmt keeps markup off the start of those
+    /// lines too.
+    fn can_start_lines_with_markup(&self, id: NodeId) -> bool {
+        let paragraph = self.find_ancestor(id, |it| it.kind == Kind::Paragraph);
+        let item = paragraph.and_then(|it| self.node(self.node(it)?.parent));
+        !self.options.flavor.is_oxfmt()
+            && item.is_some_and(|it| it.checked != 0 && Some(it.first_child) == paragraph)
+    }
+
     /// Prettier's `printSentence`
     fn print_sentence(&mut self, id: NodeId, node: &Node) -> Doc<'a> {
         if node.number == preprocess::PLAIN {
@@ -1092,8 +1102,9 @@ impl<'a> Printer<'a, '_> {
                 && !(self.options.prose_wrap == ProseWrap::Preserve && is_next_fake_setext_line))
                 || (can_break
                     && (is_after_backslash
-                        || (index == 0 && self.is_after_first_tag(node))
-                        || self.must_not_start_line(node, tokens, index + 1)));
+                        || (!self.can_start_lines_with_markup(id)
+                            && ((index == 0 && self.is_after_first_tag(node))
+                                || self.must_not_start_line(node, tokens, index + 1)))));
             let prose_wrap = if joins {
                 ProseWrap::Never
             } else {

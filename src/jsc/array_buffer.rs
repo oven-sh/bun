@@ -66,7 +66,7 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
+    pub(crate) safe fn Bun__allocUint8ArrayForCopy(
         global: &JSGlobalObject,
         len: usize,
         out: &mut *mut u8,

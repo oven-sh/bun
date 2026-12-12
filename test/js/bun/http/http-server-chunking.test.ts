@@ -180,6 +180,16 @@ describe("HTTP server handles chunked transfer encoding", () => {
       body: "Hello",
     },
     {
+      name: "a quoted chunk extension value with a space, a ';' and escapes",
+      segments: [chunkedRequest() + '5;ext="a b; \\"c\\\\"\r\nHello\r\n0;last=" "\r\n\r\n'],
+      body: "Hello",
+    },
+    {
+      name: "a quoted chunk extension value split after a backslash",
+      segments: [chunkedRequest(), '5;ext="a ', "b\\", '" c"\r\nHello\r\n0\r\n\r\n'],
+      body: "Hello",
+    },
+    {
       // 80 KiB of extension bytes in total, but the 16 KiB cap is per chunk, as in llhttp.
       name: "an 8 KiB chunk extension on each of 10 chunks",
       segments: [

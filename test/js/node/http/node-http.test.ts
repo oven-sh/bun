@@ -4874,6 +4874,16 @@ describe("malformed request line reaches 'connection' and 'clientError' with a w
     }
   });
 
+  it("OPTIONS * is a request", async () => {
+    await using server = createServer((req, res) => res.end(`${req.method} ${req.url}`));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    socket.write("OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const received = (await Array.fromAsync(socket)).join("");
+    expect(received).toStartWith("HTTP/1.1 200 OK\r\n");
+    expect(received).toEndWith("\r\n\r\nOPTIONS *");
+  });
+
   // Node accepts some of these (asterisk-form, HTTP/0.9) and fires 'request';
   // Bun rejects them and fires 'clientError'. Either is observable. The bug
   // was that the parser returned short-read on complete input and nothing

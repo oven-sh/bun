@@ -286,3 +286,58 @@ describe.each(["bun --useJSThreads", "bun compile"])("marking between pauses in 
     expect(exitCode).toBe(0);
   });
 });
+
+describe.each(["bun --useJSThreads", "bun compile"])("marking while events are served in %s", mode => {
+  const fixture = join(import.meta.dir, "gc-serving-fixture.ts");
+  let dir: ReturnType<typeof tempDir>;
+  let cmd = [bunExe(), "--useJSThreads", fixture];
+
+  beforeAll(async () => {
+    dir = tempDir("threads-gc-serving", {});
+    if (mode !== "bun compile") return;
+    cmd = [join(String(dir), isWindows ? "serving.exe" : "serving")];
+    expect(await run(bunExe(), "compile", fixture, "--outfile", cmd[0])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  function start(name: string, turns: number, options: Record<string, string>) {
+    return Bun.spawn({
+      cmd: [...cmd, name, `${turns}`],
+      env: {
+        ...bunEnv,
+        WTF_numberOfProcessorCores: "4",
+        BUN_JSC_numberOfGCMarkers: "4",
+        BUN_JSC_gcMaxHeapSize: "8000000",
+        BUN_JSC_concurrentGCMaxHeadroom: "8",
+        BUN_JSC_minimumGCPauseMS: "0.01",
+        BUN_JSC_scribbleFreeCells: "1",
+        ...options,
+      },
+      stderr: "pipe",
+    });
+  }
+
+  describe.each([
+    ["eden collections", "1"],
+    ["full collections", "0"],
+  ])("long arrays in %s", (_, BUN_JSC_useGenerationalGC) => {
+    const names = ["new cells", "cells from other arrays", "pushed cells", "more cells than a log takes"];
+    test.concurrent.each(names)("keep %s alive", async name => {
+      await using proc = start(name, 200, { BUN_JSC_verifyGC: "1", BUN_JSC_useGenerationalGC });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[0,0,0,0]\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  test.concurrent("an event loop marks instead of waiting", async () => {
+    await using proc = start("new cells", 10_000, { BUN_JSC_logGC: "1", BUN_JSC_useGenerationalGC: "0" });
+    const pattern = /idle=[0.]*[1-9]/;
+    let log = "";
+    for await (const chunk of proc.stderr) {
+      log = log.slice(-100) + Buffer.from(chunk).toString();
+      if (pattern.test(log)) break;
+    }
+    expect(log).toMatch(pattern);
+  });
+});

@@ -43,7 +43,8 @@ extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull release
     ASSERT(vm);
     // Any other thread can need a collection while this one sleeps.
     if (JSC::threadsEnabled()) [[unlikely]] {
-        if (tryWaitForLoopOfThread(loop, timeout))
+        ++vm->groupMember()->numberOfWaitsForEvents;
+        if (tryWaitForLoopOfThread(loop, timeout) || vm->group()->markWhileIdle(*vm))
             return true;
         *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;
         return false;

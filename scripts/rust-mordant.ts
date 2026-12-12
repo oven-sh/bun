@@ -80,7 +80,9 @@ if (isTest) {
   must(run("cargo", ["test", "--workspace", "--locked"], env, source));
   must(run("cargo", ["clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
   const itself = join(env.CARGO_TARGET_DIR, host, "debug/cargo-mordant");
-  process.exit(run(itself, ["mordant", "--workspace", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source));
+  process.exit(
+    run(itself, ["mordant", "--workspace", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source),
+  );
 }
 
 // CI caches the two binaries and names their directory.

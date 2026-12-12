@@ -121,6 +121,8 @@ export default b.declarations(
   operation("beginHold", "BeginHold"),
   operation("acquireLock", "AcquireLock"),
   operation("endHold", "EndHold"),
+  operation("lockForLibrary", "LockForLibrary"),
+  operation("unlockForLibrary", "UnlockForLibrary"),
   operation("arrayStorageKind", "ArrayStorageKind"),
   b.intrinsic("call", "Call", inlinableCall),
   b.intrinsic("callNoInline", "Call", { intrinsic: "Call", isNeverInlined: true }),

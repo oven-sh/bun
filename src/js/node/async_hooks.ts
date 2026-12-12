@@ -569,10 +569,6 @@ function createHook(hook: HookCallbacks) {
           require("internal/process/next_tick_queue").whileHooked.push =
             require("internal/process/tick_ring").pushInsideNextTick;
         }
-        if (USES_THREADS) {
-          require("internal/process/thread_ticks").whileHooked.run =
-            require("internal/process/thread_ticks").runInitHooks;
-        }
         require("internal/async_hooks_tick").tickInitHooks.push(enabledInit);
       }
       if (before !== undefined || after !== undefined || destroy !== undefined || promiseResolve !== undefined) {

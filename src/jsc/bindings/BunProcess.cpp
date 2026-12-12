@@ -2499,6 +2499,17 @@ static bool isJSValueEqualToASCIILiteral(JSC::JSGlobalObject* globalObject, JSC:
     return view == literal;
 }
 
+extern "C" bool Bun__Process__programListensForWarnings(Zig::GlobalObject* globalObject)
+{
+    if (!globalObject->hasProcessObject())
+        return false;
+    auto listeners = globalObject->processObject()->wrapped().getListeners(builtinNames(globalObject->vm()).warningPublicName());
+    return std::ranges::any_of(listeners, [](JSObject* listener) {
+        auto* function = dynamicDowncast<JSFunction>(listener);
+        return !function || !function->isHostFunction() || function->nativeFunction() != toTagged(Process_functionDefaultOnWarning);
+    });
+}
+
 extern "C" void Bun__Process__emitWarning(Zig::GlobalObject* globalObject, EncodedJSValue warning, EncodedJSValue type, EncodedJSValue code, EncodedJSValue ctor)
 {
     // ignoring return value -- emitWarning only ever returns undefined or throws

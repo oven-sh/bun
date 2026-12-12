@@ -30,7 +30,6 @@ public:
         return globalObject->m_nextTickQueue.get();
     }
     static JSNextTickQueue* ofSpawnedThread(JSC::ThreadRealmState&);
-    static JSNextTickQueue* ensureOfSpawnedThread(JSC::JSGlobalObject*, JSC::ThreadRealmState&);
 
     DECLARE_EXPORT_INFO;
     DECLARE_VISIT_CHILDREN;

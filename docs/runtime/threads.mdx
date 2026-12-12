@@ -18,6 +18,7 @@ description: Run a function on another core, with the same globals, modules and 
 - **Immer** keeps the current `produce()` call in a module-level variable, so calls that overlap can return incomplete state or revoked proxies.
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
+- **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 
@@ -45,7 +46,7 @@ In such an executable, storing an object, a string or a symbol in a typed array 
 
 The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
-The compiler doesn't track values through `node:` modules, `setTimeout()`, `setInterval()`, `fetch()`, `globalThis`, `eval` and some Bun APIs. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
+The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
 

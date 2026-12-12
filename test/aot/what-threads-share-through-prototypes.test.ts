@@ -1,7 +1,7 @@
 // Ways from one thread to another through prototypes. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
 import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
-import { test } from "./supported";
+import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
   const wide: HeadsAndBodies = {
@@ -68,5 +68,52 @@ inBothModes("the library on a thread", flags => {
   };
   test.each(Object.keys(wide))("shares what goes through %s", async name => {
     expect(await analyze(withLog(wide[name]), ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("a name that the program adds to a locked built-in", () => {
+  const onTwoThreads = (head: string, body: string) => `${lose}
+    const log = [];
+    const note = () => log.push(1); // shared
+    ${head}
+    for (const thread of [0, 1].map(() => new Thread(() => {
+      ${body}
+    }))) thread.join();
+    console.log(log.length > 0);`;
+  const defines = (holder: string, name: string, descriptor: string) =>
+    `Object.defineProperty(${holder}, "${name}", { ${descriptor}, configurable: true });`;
+
+  test("shares nothing by itself", async () => {
+    const program = `${defines("Function.prototype", "once", "value() { return this; }")}
+      const own = [];
+      const thread = new Thread(() => [].push(1));
+      (() => own.push(1)).once()();
+      console.log(thread.join() === own.length);`;
+    expect(await analyze(program)).toEqual({ missed: [], needless: [], untracked: [], run: passed });
+  });
+
+  test.each([
+    [
+      "a method under a name that the host has too",
+      defines("Function.prototype", "once", "value: note"),
+      `(() => {}).once();`,
+    ],
+    ["a method under a name of its own", `Array.prototype.madeUp = note;`, `[].madeUp();`],
+    ["a method of a primitive", `String.prototype.once = note;`, `"a".once();`],
+    ["a method of a built-in function", `Function.prototype.once = note;`, `Math.abs.once();`],
+    ["a static function", `Promise.once = note;`, `Promise.once();`],
+    ["a getter", defines("Array.prototype", "once", "get: note"), `[].once;`],
+    ["a setter", defines("Array.prototype", "once", "set: note"), `[].once = 1;`],
+    ["a computed key", `Array.prototype.once = note;`, `[]["onc" + String.fromCharCode(101)]();`],
+    ["an enumeration", `Array.prototype.once = note;`, `for (const key in []) [][key]();`],
+    ["an option that the engine reads", defines("Array.prototype", "cause", "get: note"), `new Error("", []);`],
+    [
+      "a store to the holder as an untracked value",
+      `Array.prototype.once = 1; lose(Array.prototype).once = note;`,
+      `[].once();`,
+    ],
+    ["a store by a thread", ``, `(Array.prototype.once ??= []).push(note()); // shared`],
+  ])("is followed through %s", async (_, head, body) => {
+    expect(await analyze(onTwoThreads(head, body))).toMatchObject({ missed: [], run: passed });
   });
 });

@@ -1,10 +1,11 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 97704255c541bbc0bc2609f0c9f3994793464ae728ec69a63f10885179ced224.
+// Written against that file with the SHA-256 93cc1a33c9b85ae0b79a128f174b837ec9be5bcc51371d15567f68c8c85ab092.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.
-const { ring, takeTick, asyncContext } = require("internal/process/next_tick_queue");
+const { ring: onlyRing, takeTick, asyncContext } = require("internal/process/next_tick_queue");
 const asyncHooksTick = require("internal/async_hooks_tick");
+const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 
 const tickInitHooks = asyncHooksTick.tickInitHooks;
 const kFreeTicksKept = 4096;
@@ -44,7 +45,7 @@ class Tick {
   }
 }
 
-/** It belongs to internal/process/next_tick_queue, where it is a constant of the functions that add a tick. Empty until the first tick. */
+/** It belongs to internal/process/next_tick_queue, where it is a constant of the functions that add a tick. Empty until the first tick. Each thread has one. */
 interface Ring {
   read: Tick | undefined;
   write: Tick | undefined;
@@ -59,6 +60,7 @@ interface Ring {
 }
 
 function growRing(after: Tick): Tick {
+  const ring = USES_THREADS ? currentThread().ring : onlyRing;
   const tick = new Tick();
   tick.next = after.next;
   after.next = tick;
@@ -81,6 +83,7 @@ function growRing(after: Tick): Tick {
 // the ticks of a burst are let go as they run, and each walk over nodes is paid for by as many ticks. Where fewer wait it is the last: their nodes stay until the ring next grows.
 // What still refers to a dropped node holds no node that is dropped later.
 function dropFreeTicks(): void {
+  const ring = USES_THREADS ? currentThread().ring : onlyRing;
   const read = ring.read!;
   const write = ring.write!;
   let before = read;
@@ -130,6 +133,7 @@ function dropFreeTicks(): void {
 
 // Queues a tick with one or two arguments ahead of the ticks that wait, in the async context that is current.
 function queueTickInFront(callback: TickCallback, count: number, first: unknown, second: unknown): void {
+  const ring = USES_THREADS ? currentThread().ring : onlyRing;
   const read = ring.read!;
   const write = ring.write!;
   // A step for each tick that was queued or has run since the last time.
@@ -151,12 +155,12 @@ function queueTickInFront(callback: TickCallback, count: number, first: unknown,
   }
   ring.beforeRead = before;
   free.callback = callback;
-  free.frame = $getInternalField(asyncContext, 0);
+  free.frame = $getInternalField(USES_THREADS ? $asyncContext : asyncContext, 0);
   free.count = count;
   free.first = first;
   free.second = second;
   ring.read = free;
-  $putInternalField(nextTickQueue, 0, 1);
+  $putInternalField(USES_THREADS ? currentThread().tickQueue : nextTickQueue, 0, 1);
   if (grows && ring.spare > 0 && !ring.willDropFreeTicks) {
     ring.willDropFreeTicks = true;
     takeTick(dropFreeTicks, undefined).count = 0;
@@ -214,11 +218,12 @@ function pushWithInitHooks(cb: TickCallback, args: unknown[] | undefined, frame:
 }
 
 function start(process: NodeJS.Process, marker: any, processTicksAndRejections: () => void): void {
+  const ring = USES_THREADS ? currentThread().ring : onlyRing;
   ring.read = ring.write = ring.beforeRead = new Tick();
   ring.spare = -kFreeTicksKept;
   tickingProcess = process;
   nextTickQueue = marker;
-  $putInternalField(marker, 2, processTicksAndRejections);
+  $putInternalField(USES_THREADS ? (currentThread().tickQueue ??= marker) : marker, 2, processTicksAndRejections);
 }
 
 // pushWithInitHooks() as a part of process.nextTick: without ahead-of-time compilation nextTick calls the hooks itself, so a hook finds nextTick below it.

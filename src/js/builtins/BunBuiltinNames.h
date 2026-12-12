@@ -148,6 +148,7 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(parse) \
     macro(path) \
     macro(paths) \
@@ -224,6 +225,7 @@ using namespace JSC;
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(requestListener) \
     macro(resumeUnlessFlowing)
 

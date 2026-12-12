@@ -497,6 +497,18 @@ const cases = {
     );
   },
 
+  spreadBehindNumbersTakesNoObjectForOne() {
+    const object = {};
+    const source = hidden([object, ...range(400)]);
+    source[0] = 0;
+    const heads = hidden([[0.5], [1]]);
+    const spread = i => {
+      const last = opaque([...heads[i & 1], ...source]).at(-1);
+      check(last === 7 || last === 399 || last === object, last);
+    };
+    race(i => void (source[400] = i & 1 ? 7 : object), spread, spread);
+  },
+
   arrayIteratorGivesEachOnce: () => shareIterator(list => list.values()),
   viewIteratorGivesEachOnce: () => shareIterator(list => new Int32Array(list).values()),
   setIteratorGivesEachOnce: () => shareIterator(list => new Set(list).values()),
@@ -558,6 +570,19 @@ const cases = {
       object => Object.keys(Object.freeze(object)).length,
       object => Reflect.set(object, opaque("added"), 1),
     );
+  },
+
+  tableOfSecondFreezes() {
+    const makers = [() => ({ a: 1 }), () => JSON.parse('{"a":1}'), () => JSON.parse('{"0":1}'), () => range(2), Array];
+    const freezeAfter = first => subject => Object.getOwnPropertyDescriptors(Object.freeze(first(subject)));
+    table(
+      makers,
+      [Object.freeze, Object.seal, Object.preventExtensions].map(first => x => JSON.stringify(freezeAfter(first)(x))),
+    );
+    for (const make of makers) {
+      const subject = Object.freeze(Thread.restrict(opaque(make())));
+      console.log(new Thread(() => attempt(() => typeof Object.freeze(subject))).join());
+    }
   },
 
   newPrototypeKeepsAddedProperty() {

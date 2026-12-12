@@ -859,10 +859,10 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--runExternalCode                With --check: run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
         ),
         parse_param!(
-            "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts, experimental), to --outdir. Implies --check"
+            "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
         ),
         parse_param!(
-            "--library                        (EXPERIMENTAL) Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
+            "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
         ),
         parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."

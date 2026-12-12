@@ -6503,6 +6503,8 @@ describe("tls.connect() attaches onConnectEnd to 'end' exactly once", () => {
         port: portOf(server),
         rejectUnauthorized: false,
         autoSelectFamily: true,
+        // The refusal ends the first attempt, however late it is.
+        autoSelectFamilyAttemptTimeout: 2 ** 31 - 1,
         lookup: lookupIPv6LoopbackFirst,
       } as tls.ConnectionOptions);
       try {

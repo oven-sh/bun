@@ -169,7 +169,7 @@ enum Child {
     OutputEnded(sys::Result<Vec<u8>>),
 }
 
-/// The calls in flight. Not dropped with the runtime state: their polls are slots of `RareData`, which is freed first.
+/// The calls in flight, in the order they were made. Not dropped with the runtime state: their polls are slots of `RareData`, which is freed first.
 #[derive(Default)]
 pub(crate) struct OsJobs(ManuallyDrop<JsCell<Vec<RefPtr<OsJob>>>>);
 
@@ -195,6 +195,8 @@ pub(crate) struct OsJob {
     promise: JsCell<JSPromiseStrong>,
     global: GlobalRef,
     _keep_alive: JsKeepAlive,
+    /// Taken once the job has its turn.
+    first: Cell<Option<Result<Command, Failure>>>,
     /// `None` between two steps.
     step: Cell<Option<(Step, Child)>>,
     process: Cell<Option<ProcessHandle>>,
@@ -218,6 +220,7 @@ impl OsJob {
             promise: JsCell::new(JSPromiseStrong::init(global)),
             global: GlobalRef::from(global),
             _keep_alive: JsKeepAlive::active(),
+            first: Cell::new(Some(first)),
             step: Cell::new(None),
             process: Cell::new(None),
             output: BufferedReader::init(),
@@ -226,9 +229,20 @@ impl OsJob {
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { job.output.set_owner(owner) };
         let promise = job.promise.get().value();
-        (runtime_state().cron_os_jobs.0).with_mut(|jobs| jobs.push(job.clone()));
-        job.run(first.map(Some));
+        let has_turn = (runtime_state().cron_os_jobs.0).with_mut(|jobs| {
+            jobs.push(job.clone());
+            jobs.len() == 1 || !backend::EDITS_ONE_TABLE
+        });
+        if has_turn {
+            job.run_first();
+        }
         promise
+    }
+
+    fn run_first(self: &RefPtr<Self>) {
+        if let Some(first) = self.first.take() {
+            self.run(first.map(Some));
+        }
     }
 
     fn run(self: &RefPtr<Self>, next: Next) {
@@ -352,7 +366,7 @@ impl OsJob {
         let _entered = VirtualMachine::get().enter_event_loop_scope();
         let Some(job) = runtime_state().cron_os_jobs.0.with_mut(|jobs| {
             let i = jobs.iter().position(|job| job.as_ptr() == self.as_ptr())?;
-            Some(jobs.swap_remove(i))
+            Some(jobs.remove(i))
         }) else {
             return;
         };
@@ -365,6 +379,11 @@ impl OsJob {
                 promise.reject_with_async_stack(&global, Ok(error))
             }
         });
+        if backend::EDITS_ONE_TABLE
+            && let Some(next) = (runtime_state().cron_os_jobs.0.get().first()).cloned()
+        {
+            next.run_first();
+        }
     }
 }
 
@@ -418,6 +437,9 @@ fn write_temp_file(
 mod backend {
     use super::*;
     use bun_cron::crontab;
+
+    /// Two calls at once would each install the table without the other's change.
+    pub(super) const EDITS_ONE_TABLE: bool = true;
 
     pub(super) enum Step {
         /// `crontab -l`, to install what it prints with `entry` in place of the entry of `title`.
@@ -485,6 +507,8 @@ mod backend {
     use super::*;
     use bun_core::env_var::HOME;
     use bun_sys::FdDirExt as _;
+
+    pub(super) const EDITS_ONE_TABLE: bool = false;
 
     pub(super) enum Step {
         /// `launchctl bootout` of what the title named before, to load the new plist.
@@ -568,6 +592,8 @@ mod backend {
 #[cfg(windows)]
 mod backend {
     use super::*;
+
+    pub(super) const EDITS_ONE_TABLE: bool = false;
 
     pub(super) enum Step {
         /// `schtasks /create`

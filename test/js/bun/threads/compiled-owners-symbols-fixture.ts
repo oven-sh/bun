@@ -3,6 +3,8 @@
 import { edenGC } from "bun:jsc";
 
 const scale = Number(process.argv[3] ?? 1);
+// Other processors may reorder plain accesses to different properties.
+const isOrdered = process.arch === "x64";
 
 function same(actual: unknown, expected: unknown) {
   if (actual !== expected) throw new Error(`expected ${String(expected)}, got ${String(actual)}`);
@@ -140,12 +142,19 @@ class Export {
   binding = newBinding("name" + scale);
   sought = newBinding("name" + scale);
   isDone = false;
+  isPublished = false;
 }
 function missesExport(state: Export, binding: Binding, sought: Binding) {
   if (binding.name === sought.name && binding.exported) return false;
   const wasDone = state.isDone;
   if (binding.name === sought.name && binding.exported) return false;
   return wasDone;
+}
+function missesPublishedExport(state: Export, binding: Binding, sought: Binding) {
+  if (binding.name === sought.name && binding.exported) return false;
+  const wasPublished = Atomics.load(state, "isPublished");
+  if (binding.name === sought.name && binding.exported) return false;
+  return wasPublished;
 }
 
 const names = Array.from({ length: 200 }, (_, i) => `a rather long name, number ${i}`);
@@ -244,12 +253,24 @@ const cases: Record<string, () => void> = {
     intrude(
       3000,
       () => new Export(),
-      state => same(missesExport(state, state.binding, state.sought), false),
+      state => same(missesExport(state, state.binding, state.sought) && isOrdered, false),
       state => {
         declare(state.binding, 0, state.sought);
         state.isDone = true;
       },
       state => same(missesExport(state, state.binding, state.sought), false),
+    );
+  },
+  comparisonSeesPublishedField() {
+    intrude(
+      3000,
+      () => new Export(),
+      state => same(missesPublishedExport(state, state.binding, state.sought), false),
+      state => {
+        declare(state.binding, 0, state.sought);
+        Atomics.store(state, "isPublished", true);
+      },
+      state => same(missesPublishedExport(state, state.binding, state.sought), false),
     );
   },
   clearMeetsInsertions() {

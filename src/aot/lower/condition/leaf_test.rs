@@ -203,7 +203,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | BindingKind::Let
             | BindingKind::Parameter
             | BindingKind::SimpleCatchParameter => true,
-            BindingKind::Var => (self.typeof_variables.iter()).any(|kept| kept.symbol == symbol),
+            BindingKind::Var => self.place_of_kept_typeof(symbol).is_some(),
             _ => false,
         };
         (has_no_value_before && bound.is_stable_binding(symbol)).then_some(symbol)
@@ -230,8 +230,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         (is_kept_of_now
             || self
                 .find_unchanging_local(file.skip_type_syntax(operand))
-                .is_some())
+                .is_some_and(|operand| self.had_its_value_before(operand, kind)))
         .then_some(initializer)
+    }
+
+    fn place_of_kept_typeof(&self, symbol: SymbolId) -> Option<usize> {
+        (self.typeof_variables.iter()).position(|kept| kept.symbol == symbol)
+    }
+
+    fn had_its_value_before(&self, operand: SymbolId, kept: SymbolId) -> bool {
+        self.file.bound.binding_kind(operand) != BindingKind::Var
+            || (self.place_of_kept_typeof(operand))
+                .zip(self.place_of_kept_typeof(kept))
+                .is_some_and(|(operand, kept)| operand < kept)
     }
 
     /// A test in front of which the operands of kept `typeof`s are compared with what they were.

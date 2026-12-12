@@ -62,6 +62,18 @@
 // KEPTTHROUGHYIELD-LABEL: function {{*}}name="keptThroughYield"
 // KEPTTHROUGHYIELD-NOT: TypeTest
 // KEPTTHROUGHYIELD: = StrictEq
+// RUN(LATERSTORE): lower
+// LATERSTORE-LABEL: function {{*}}name="keptBesideLaterStore"
+// LATERSTORE: = StrictEq
+// RUN(KEPTASSIGNMENT): lower
+// KEPTASSIGNMENT-LABEL: function {{*}}name="keptOfAssignment"
+// KEPTASSIGNMENT: = Call
+// KEPTASSIGNMENT-NOT: = Call
+// KEPTASSIGNMENT: = StrictEq
+// RUN(LATERTYPEOF): lower
+// LATERTYPEOF-LABEL: function {{*}}name="keptOfLaterTypeof"
+// LATERTYPEOF-NOT: TypeTest
+// LATERTYPEOF: = StrictEq
 export function changedKind(value) { let kind = typeof value; if (value === null) kind = "null"; return kind === "string"; }
 export function changedValue(value) { const kind = typeof value; value = 1; return kind === "string"; }
 export function hoistedKind(value) { const early = kind === "string"; var kind = typeof value; return early; }
@@ -78,3 +90,6 @@ export function* keptThroughYield(value) { const kind = typeof value; value = yi
 export function keptUntilChanged(value) { const kind = typeof value; if (kind === "string") return value.length; value = value.other; if (kind === "number") return value; return 0; }
 export function keptAroundLoop(value) { const kind = typeof value; while (true) { if (kind === "string") return value; value = value.next; } }
 export function ofMember(holder) { const kind = typeof holder.held; return kind === "string"; }
+export function keptBesideLaterStore(value, next) { const kind = typeof value, stored = value = next; if (kind === "string") return stored; return value; }
+export function keptOfAssignment(value, f) { const kind = typeof (value = f()); if (kind === "string") return value.length; return 0; }
+export function keptOfLaterTypeof(value) { var kind = typeof later; var later = typeof value; if (kind === "string") return later; return 0; }

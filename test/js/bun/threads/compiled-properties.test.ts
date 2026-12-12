@@ -11,7 +11,7 @@ async function run(...cmd: string[]) {
 }
 
 describe.each([
-  ["as analyzed", []],
+  ["as analyzed", ["--aot-check=Validate"]],
   ["with everything shared", ["--aot-testing=ShareEverything"]],
 ])("%s", (_, flags) => {
   let dir: ReturnType<typeof tempDir>;
@@ -38,6 +38,12 @@ describe.each([
     "restrictedObjects",
     "valueBecomesAccessor",
     "valueBecomesAccessorInUnknownStructure",
+    "accessorBecomesValue",
+    "fieldIsDeletedWhileRead",
+    "fieldIsFrozenWhileStored",
+    "publishedObjectGetsFieldsInOrder",
+    "publishedObjectGetsFieldFromOtherThread",
+    "bothAddToClosure",
     "dictionaryGrows",
     "absentKeyAppearsAbove",
     "absentNameAppearsAbove",
@@ -45,6 +51,7 @@ describe.each([
     "storesWhileStorageGrows",
     "bothAddProperties",
     "elementsOfLiteralGrow",
+    "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });

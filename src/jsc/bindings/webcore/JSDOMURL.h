@@ -28,6 +28,7 @@ namespace WebCore {
 class JSDOMURL final : public JSDOMInterface<JSDOMURL, DOMURL> {
 public:
     using JSDOMInterface::JSDOMInterface;
+    static constexpr bool ownerMayMove = true;
 
     DECLARE_INFO;
     static constexpr auto subspaceSlots = BUN_SUBSPACE_SLOTS(m_clientSubspaceForDOMURL, m_subspaceForDOMURL);

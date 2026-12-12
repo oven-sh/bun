@@ -148,6 +148,7 @@ const accessesByName = [
   object => object.missing,
   object => object.length,
   object => object.size,
+  object => object.name,
   object => (object.y ? "truthy" : "falsy"),
   object => "length" in object,
   object => ((object.x = 1.5), object.x),
@@ -185,14 +186,31 @@ const kinds = [
   () => new Point(true),
 ];
 const anyKind = round => kinds[round % kinds.length]();
+const withK11 = fill(parsed(), ["k11"]);
 
-// The reader learns of the change by a plain read, with no poll in between.
+class Published {
+  static newest = null;
+  constructor(delay) {
+    if (delay < 0) return;
+    Published.newest = this;
+    for (let i = 0; i < delay; i++) hide(i);
+    this.first = delay;
+    this.second = null;
+    this.third = true;
+    this.fourth = null;
+    this.fifth = delay;
+    this.sixth = false;
+  }
+}
+
+// The reader learns of the change by a plain read, with no poll in between. A search of this takes time and has none.
+const longText = "a".repeat(1 << 20);
 function seesChangeOfPrototype(makeHeir, change, use) {
   meet(
     () => {
       const prototype = parsed();
       const pair = hide({ prototype, heir: makeHeir(prototype), isChanged: false });
-      for (let i = 0; i < 1000; i++) use(pair);
+      for (let i = 0; i < 1000; i++) use(pair, longText.length);
       return pair;
     },
     use,
@@ -244,7 +262,7 @@ const cases = {
       const restricted = receivers[name]();
       Thread[hide("restrict")](restricted);
       new Thread(() => {
-        for (const key of ["x", "missing", 1, 2, "1"]) {
+        for (const key of ["x", "missing", 1, 2, "1", text.slice(1, 30)]) {
           for (const access of accesses) {
             outcomes(40, () => access(receivers[name](), key));
             check(
@@ -279,6 +297,114 @@ const cases = {
     );
   },
 
+  accessorBecomesValue() {
+    const getter = { get: () => "k11", configurable: true };
+    const other = { get: () => "other" };
+    meet(
+      () => Object.defineProperty(Object.setPrototypeOf(parsed(), withK11), "k11", getter),
+      (object, turns) => check(turns & 7 ? object.k11 : get(object, "k11"), "k11"),
+      (object, round) => {
+        if (round & 4) return Object.defineProperty(object, "k11", { value: "k11" });
+        remove(object, "k11");
+        Object.defineProperty(object, "other", other);
+      },
+    );
+  },
+
+  fieldIsDeletedWhileRead() {
+    const record = { comes: hide("text"), stays: 1 };
+    race(
+      () => {
+        delete record.comes;
+        record.comes = "text";
+      },
+      () => {
+        for (let i = 0; i < 100; i++) {
+          const value = hide(record.comes);
+          if (value !== undefined) check(value, "text");
+        }
+      },
+    );
+  },
+
+  fieldIsFrozenWhileStored() {
+    const table = { counter: null, last: 0 };
+    function count(counter, box) {
+      for (let i = 1; !box.isDone; i++) counter.count = i;
+    }
+    race(
+      (round, box) => {
+        const counter = { count: hide(0) };
+        table.counter = counter;
+        try {
+          count(counter, box);
+        } catch {}
+        while (table.counter && !box.isDone);
+        if (!table.counter) check(counter.count, table.last);
+      },
+      () => {
+        const { counter } = table;
+        if (!counter) return;
+        table.last = Object.freeze(counter).count;
+        table.counter = null;
+      },
+    );
+  },
+
+  publishedObjectGetsFieldsInOrder() {
+    const countKeys = hide(object => {
+      let count = 0;
+      for (const key in object) count++;
+      return count;
+    });
+    const withoutFields = new Published(-1);
+    race(
+      (round, box) => {
+        new Published(1000);
+        while (Published.newest && !box.isDone);
+      },
+      () => {
+        check(countKeys(withoutFields), 0);
+        const object = Published.newest;
+        if (!object) return;
+        while (object.third === undefined);
+        check(countKeys(object) >= 2, true);
+        Published.newest = null;
+      },
+    );
+  },
+
+  publishedObjectGetsFieldFromOtherThread() {
+    const table = hide({ changed: null });
+    race(
+      (round, box) => {
+        const object = new Published(round & 1023);
+        while (table.changed !== object && !box.isDone);
+        if (table.changed === object) check(Object.keys(object).length, 7);
+      },
+      () => {
+        const object = Published.newest;
+        if (!object || table.changed === object) return;
+        object.late = 1;
+        table.changed = object;
+      },
+    );
+  },
+
+  bothAddToClosure() {
+    let delay;
+    meet(
+      round => ((delay = 1 + (round % 61)), hide(() => round)),
+      (closure, turns) => void (turns === delay && (closure.own = "own")),
+      closure => put(closure, "foreign", "foreign"),
+      (closure, turns) => {
+        check(typeof closure(), "number");
+        check(closure.foreign, "foreign");
+        check(closure.own, turns < delay ? undefined : "own");
+      },
+    );
+  },
+
   dictionaryGrows() {
     meet(
       round => fill(anyKind(round & 1), names.slice(0, 140)),
@@ -298,7 +424,8 @@ const cases = {
     seesChangeOfPrototype(
       prototype => Object.create(prototype),
       prototype => put(prototype, key, 1),
-      pair => {
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
         const { isChanged, heir } = pair;
         const value = heir[key];
         if (isChanged) check(value, 1);
@@ -310,7 +437,8 @@ const cases = {
     seesChangeOfPrototype(
       prototype => Object.create(prototype),
       prototype => put(prototype, "y2", 1),
-      pair => {
+      (pair, start) => {
+        if (longText.includes("b", start)) return;
         const { isChanged, heir } = pair;
         const value = heir.y2;
         if (isChanged) check(value, 1);
@@ -322,8 +450,9 @@ const cases = {
     seesChangeOfPrototype(
       () => null,
       prototype => Object.defineProperty(prototype, "y2", { set() {} }),
-      pair => {
+      (pair, start) => {
         const heir = hide(Object.create(pair.prototype));
+        if (longText.includes("b", start)) return;
         const { isChanged } = pair;
         heir.y2 = 1;
         if (isChanged) check(isOwn(heir, "y2"), false);
@@ -376,6 +505,32 @@ const cases = {
       object => fill(object, added),
       object => added.forEach(key => check(get(object, key), String(key))),
     );
+  },
+
+  elementsAreOverwrittenWhileJoined() {
+    const words = ["a", "b".repeat(40), "\u1234\u1234", "1"];
+    const values = [...words, 1, { toString: () => "a" }];
+    const lists = [3, 12, 60].map(length => Array.from({ length }, () => words[0]));
+    const numbers = Array.from({ length: 12 }, (_, i) => (i ? 1 : undefined));
+    const cyclic = hide([1]);
+    cyclic.push(cyclic);
+    const withOwnIterator = Object.assign([1, 2], { [Symbol.iterator]: () => [3].values() });
+    const read = round => {
+      const list = lists[round % 3];
+      for (const word of list.join(":").split(":")) check(words.includes(word), true);
+      for (const value of new Set(list)) check(values.includes(value), true);
+      check(new Uint8Array(numbers).lastIndexOf(0), 0);
+      check(cyclic.join(":"), "1:");
+      check(new Set(withOwnIterator).size, 1);
+    };
+    // A loop like this one holds the list under a shared lock.
+    const overwrite = list => {
+      for (let i = 0; i < 6000; i++) list[2] = values[i % 6];
+    };
+    race(read, read, read, round => {
+      overwrite(lists[round % 3]);
+      numbers[11] = round & 1 ? "1" : 1;
+    });
   },
 
   sparseElementsAreRehashed() {

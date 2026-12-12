@@ -77,6 +77,18 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect((await import("./data.txt", { with: { type: "text" } })).default).toBe("the text");
       });`,
   },
+  "only the main thread can use fake timers": {
+    "one.test.js": `
+      import { expect, jest, test, vi } from "bun:test";
+      test("clock", () => {
+        jest.useFakeTimers({ now: 50_000 });
+        for (const call of [() => jest.useFakeTimers(), () => vi.useFakeTimers(), () => jest.useRealTimers(), () => jest.setSystemTime(0), () => jest.advanceTimersByTime(1), () => jest.runAllTimers(), () => jest.clearAllTimers()]) {
+          expect(() => new Thread(call).join()).toThrow(ConcurrentAccessError);
+        }
+        expect(Date.now()).toBe(50_000);
+        jest.useRealTimers();
+      });`,
+  },
   "a function that was assigned to Date.now makes way for the fake clock": {
     "one.test.js": `
       import { expect, jest, test } from "bun:test";

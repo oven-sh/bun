@@ -186,7 +186,6 @@ A few operations pause all other threads while they run. That's harmless now and
 In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
 
 - `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor
-- Storing a value that doesn't match a field's TypeScript type, other than `undefined` or `null`. That includes a fraction in a `number` field that's otherwise used as an integer.
 - `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
 - Replacing a function that a TypeScript `namespace` exports
 - Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
@@ -215,6 +214,8 @@ const render = Thread.restrict(new Proxy(renderOnMainThread, {}));
 ## Promises
 
 A callback passed to `.then()`, or the code after an `await`, runs on the thread that settles the promise. If you `await` a promise that another thread resolves, your function continues on that thread. `AsyncLocalStorage` follows it there.
+
+In a program with threads, `for await` behaves like `await iterator.next()`. If an async generator calls `enterWith()` after an `await`, the loop keeps its own store, as it does in Node.js. Without threads, the loop continues with the generator's store. For the same reason, `require()` can load some modules with a top-level `for await` that it refuses without threads.
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
@@ -339,7 +340,9 @@ createServer(async (req, res) => {
 });
 ```
 
-`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector` and `postMessageToThread()`.
+A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
+
+`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
 
 ## Limits
 

@@ -19,14 +19,18 @@ async function run(cmd: string[], env = {}) {
 }
 
 const cases = [
+  "fs: short calls on local files keep the carrier",
   "SQLite: the busy handler waits for the transaction of another Thread",
   "SQLite: the other Threads run during a query",
   "SQLite: long queries on a shared cache",
+  "SQLite: a busy handler that cannot give way waits for a Thread that computes",
   "FFI: a call waits for another Thread",
   "FFI: each Thread calls from one native thread of its own",
   "FFI: a Thread keeps its native thread when more Threads start",
   "FFI: a callback runs on the calling Thread, and can block, call and throw",
   "FFI: a string argument outlasts the calls of other Threads",
+  "FFI: a task wakes a Thread that has made a call",
+  "FFI: a call that is given the memory of WebAssembly is made from the same native thread",
   "FFI: a call has megabytes of stack",
 ];
 
@@ -43,6 +47,15 @@ function testCases(command: () => string[]) {
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
+
+// A compiled program cannot use cc().
+test.concurrent.skipIf(!hasCompiler).each(["1", "8"])("cc() calls as dlopen() does, on %s carriers", async count => {
+  const result = await run([bunExe(), "--useJSThreads", join(import.meta.dir, "native-waits-cc-fixture.js")], {
+    BUN_JSC_jsThreadCarriers: count,
+    BUN_JSC_jsThreadSpareCarriers: String(+count - 1),
+  });
+  expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
 
 describe("bun compile", () => {
   let dir: ReturnType<typeof tempDir>;

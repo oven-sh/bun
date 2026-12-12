@@ -2371,6 +2371,7 @@ impl VirtualMachine {
     pub(crate) unsafe fn free_js_thread(this: *mut Self) {
         // SAFETY: fn contract.
         unsafe {
+            debug_assert!((*this).handle.closed());
             (*this).finish_teardown(Teardown::JsThread);
             crate::js_threads::seats::drop_runtime_states();
             bun_core::heap::destroy(this);

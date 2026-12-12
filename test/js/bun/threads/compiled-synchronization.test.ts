@@ -55,6 +55,11 @@ describe.each([
     ])("%s", async name => {
       expect(await run([executable(), name])).toEqual(printing(name + "\n"));
     });
+
+    test("sleeperIsHandedTheLock", async () => {
+      const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+      expect(await run([executable(), "sleeperIsHandedTheLock"], env)).toEqual(printing("sleeperIsHandedTheLock\n"));
+    });
   });
 
   describe("a time limit", () => {
@@ -88,12 +93,17 @@ describe.each([
       "segmentsOfNumbersKeepNewValues",
       "deletedEntriesAreCollected",
       "keysThatDoNotSpread",
+      "sparseDirectoryIsGivenUp",
     ])("%s", async name => {
       expect(await run([executable(), name], eagerly)).toEqual(printing(name + "\n"));
     });
 
     test.skipIf(availableParallelism() < 2)("come of contention", async () => {
       expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
+    });
+
+    test.each(["deadTablesLeaveNoContention", "deadTablesLeaveNoSoughtStrings"])("%s", async name => {
+      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
     });
 
     test("come of many lookups of short strings, at the next write", async () => {
@@ -103,6 +113,15 @@ describe.each([
 
     test.each(["iterationsBesideWriter", "iterationsBesideDeletions"])("%s without stripes", async name => {
       const env = { BUN_JSC_contendedWritesToStripeMap: "0" };
+      expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
+    });
+
+    test.each([
+      ["insertionThrows", eagerly],
+      ["stripedMapsAreSettled", eagerly],
+      ["fullMapCanBeRead", {}],
+    ])("in a small cage: %s", async (name, options) => {
+      const env = { ...options, BUN_JSC_markedBlockCageSizeInMB: "128" };
       expect(await run([executable(), name], env)).toEqual(printing(name + "\n"));
     });
 

@@ -254,14 +254,17 @@ describe("IOWriter file output redirection", () => {
     // command caused the same file descriptor to be closed twice, resulting
     // in an EBADF error. The issue was that two separate IOWriter instances
     // were created for the same fd when both stdout and stderr were redirected.
-    TestBuilder.command`pwd &> pwd_output.txt`.exitCode(0).runAsTest("builtin pwd with &> redirect");
+    TestBuilder.command`pwd &> pwd_output.txt`.ensureTempDir().exitCode(0).runAsTest("builtin pwd with &> redirect");
 
     TestBuilder.command`echo "hello" &> echo_output.txt`
       .exitCode(0)
       .fileEquals("echo_output.txt", "hello\n")
       .runAsTest("builtin echo with &> redirect");
 
-    TestBuilder.command`pwd &>> append_output.txt`.exitCode(0).runAsTest("builtin pwd with &>> append redirect");
+    TestBuilder.command`pwd &>> append_output.txt`
+      .ensureTempDir()
+      .exitCode(0)
+      .runAsTest("builtin pwd with &>> append redirect");
   });
 });
 

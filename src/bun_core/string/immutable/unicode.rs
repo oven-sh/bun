@@ -419,12 +419,6 @@ pub fn utf8_codepoint_with_fffd(bytes: &[u8]) -> UTF16Replacement {
     }
 }
 
-// SWAR body moved down into `crate::strings_impl` (T0) so the canonical
-// `copy_latin1_into_utf8` is the spec-faithful fast path. Re-export here so
-// `pub use unicode_draft::copy_latin1_into_utf8_stop_on_non_ascii` in
-// `immutable.rs` keeps resolving.
-pub use crate::strings_impl::copy_latin1_into_utf8_stop_on_non_ascii;
-
 pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> EncodeIntoResult {
     let buf_total = buf_.len();
     let latin1_total = latin1_.len();
@@ -651,7 +645,7 @@ pub enum DecodedUtf8 {
 
 /// `None` unless `bytes` is valid UTF-8 without a code point above U+00FF, and there is memory for the result.
 #[inline(always)]
-pub(super) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
+pub(crate) fn utf8_to_latin1(bytes: &[u8], first_non_ascii_idx: usize) -> Option<Vec<u8>> {
     debug_assert!(bytes[..first_non_ascii_idx].is_ascii());
     match bytes.get(first_non_ascii_idx) {
         // `None` if the caller has cut the lead byte off.

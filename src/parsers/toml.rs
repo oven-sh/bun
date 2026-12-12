@@ -86,12 +86,20 @@ struct KeySeg<'a> {
 // Each scan mode returns its own narrow token type: a token that is illegal
 // at a grammar position cannot be produced there.
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    /// `[a.b]`
+    Table,
+    /// `[[a.b]]`
+    ArrayOfTables,
+}
+
 /// What begins a top-level expression.
 enum LineStart<'a> {
     Eof,
-    /// `[` (`aot` for `[[`) at `pos`.
+    /// `[` or `[[` at `pos`.
     TableOpen {
-        aot: bool,
+        header: HeaderKind,
         pos: usize,
     },
     Key(KeySeg<'a>),
@@ -488,11 +496,13 @@ impl<'a, 'log> Scanner<'a, 'log> {
             let pos = self.pos;
             self.pos += 1;
             // `array-table-open = %x5B.5B`: the second bracket is adjacent.
-            let aot = self.peek() == b'[';
-            if aot {
+            let header = if self.peek() == b'[' {
                 self.pos += 1;
-            }
-            return Ok(LineStart::TableOpen { aot, pos });
+                HeaderKind::ArrayOfTables
+            } else {
+                HeaderKind::Table
+            };
+            return Ok(LineStart::TableOpen { header, pos });
         }
         Ok(LineStart::Key(self.scan_key_segment()?))
     }
@@ -548,7 +558,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
 
     /// After a key segment in a header: `ws` then `.` or the closing
     /// bracket(s). `]]` must be adjacent (`array-table-close = %x5D.5D`).
-    fn scan_header_sep(&mut self, aot: bool) -> PResult<HeaderSep> {
+    fn scan_header_sep(&mut self, header: HeaderKind) -> PResult<HeaderSep> {
         self.skip_ws();
         match self.peek() {
             b'.' => {
@@ -557,7 +567,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
             }
             b']' => {
                 self.pos += 1;
-                if aot {
+                if header == HeaderKind::ArrayOfTables {
                     if self.peek() != b']' {
                         return Err(self.err_char(
                             self.pos,
@@ -568,13 +578,14 @@ impl<'a, 'log> Scanner<'a, 'log> {
                 }
                 Ok(HeaderSep::Close)
             }
-            _ => Err(if aot {
-                self.err_char(
+            _ => Err(match header {
+                HeaderKind::ArrayOfTables => self.err_char(
                     self.pos,
                     "Expected ']]' to close an array-of-tables header but found",
-                )
-            } else {
-                self.err_char(self.pos, "Expected ']' to close a table header but found")
+                ),
+                HeaderKind::Table => {
+                    self.err_char(self.pos, "Expected ']' to close a table header but found")
+                }
             }),
         }
     }
@@ -1576,21 +1587,23 @@ impl<'a> Tokenizer<'a, '_> {
         loop {
             match self.scanner.scan_line_start()? {
                 LineStart::Eof => return Ok(()),
-                LineStart::TableOpen { aot, pos } => {
-                    let (open, close) = match aot {
-                        true => (TokenKind::ArrayTableOpen, TokenKind::ArrayTableClose),
-                        false => (TokenKind::TableOpen, TokenKind::TableClose),
+                LineStart::TableOpen { header, pos } => {
+                    let (open, close) = match header {
+                        HeaderKind::ArrayOfTables => {
+                            (TokenKind::ArrayTableOpen, TokenKind::ArrayTableClose)
+                        }
+                        HeaderKind::Table => (TokenKind::TableOpen, TokenKind::TableClose),
                     };
                     self.push(open, pos);
                     loop {
                         let key = self.scanner.scan_key_after_sep()?;
                         self.push(TokenKind::Key, key.pos);
-                        match self.scanner.scan_header_sep(aot)? {
+                        match self.scanner.scan_header_sep(header)? {
                             HeaderSep::Dot => self.push_last(TokenKind::Dot, 1),
                             HeaderSep::Close => break,
                         }
                     }
-                    self.push_last(close, 1 + usize::from(aot));
+                    self.push_last(close, 1 + usize::from(header == HeaderKind::ArrayOfTables));
                     self.scanner.scan_line_end(b"a table header")?;
                 }
                 LineStart::Key(first) => {
@@ -1724,8 +1737,8 @@ impl<'a, 'log> Parser<'a, 'log> {
         loop {
             match self.scanner.scan_line_start()? {
                 LineStart::Eof => return Ok(root),
-                LineStart::TableOpen { aot, pos } => {
-                    current = self.parse_table_header(root_ptr, aot, pos)?;
+                LineStart::TableOpen { header, pos } => {
+                    current = self.parse_table_header(root_ptr, header, pos)?;
                     self.scanner.scan_line_end(b"a table header")?;
                 }
                 LineStart::Key(first) => {
@@ -1741,27 +1754,27 @@ impl<'a, 'log> Parser<'a, 'log> {
     fn parse_table_header(
         &mut self,
         root: StoreRef<E::Object>,
-        aot: bool,
+        header: HeaderKind,
         header_pos: usize,
     ) -> PResult<StoreRef<E::Object>> {
         let mut path: ArenaVec<'a, KeySeg<'a>> = ArenaVec::with_capacity_in(0, self.bump);
         path.push(self.scanner.scan_key_after_sep()?);
         loop {
-            match self.scanner.scan_header_sep(aot)? {
+            match self.scanner.scan_header_sep(header)? {
                 HeaderSep::Dot => path.push(self.scanner.scan_key_after_sep()?),
                 HeaderSep::Close => break,
             }
         }
 
         self.block += 1;
-        self.navigate_header(root, &path, aot, header_pos)
+        self.navigate_header(root, &path, header, header_pos)
     }
 
     fn navigate_header(
         &mut self,
         root: StoreRef<E::Object>,
         path: &[KeySeg<'a>],
-        is_aot: bool,
+        header: HeaderKind,
         header_pos: usize,
     ) -> PResult<StoreRef<E::Object>> {
         let mut cur: StoreRef<E::Object> = root;
@@ -1770,7 +1783,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             let existing = cur.as_property(seg.text).map(|q| q.expr);
             match existing {
                 None => {
-                    if last && is_aot {
+                    if last && header == HeaderKind::ArrayOfTables {
                         let array = self.new_array(seg.pos, Kind::AotArray);
                         let elem = self.append_aot_elem(array.1, seg.pos)?;
                         self.insert_key(cur, *seg, array.0)?;
@@ -1790,7 +1803,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     if let Some(obj) = found.data.e_object() {
                         let meta = self.meta_of(obj.as_ptr() as usize);
                         if last {
-                            if is_aot {
+                            if header == HeaderKind::ArrayOfTables {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
                                     "Cannot redefine table",
@@ -1848,7 +1861,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             ));
                         }
                         if last {
-                            if !is_aot {
+                            if header == HeaderKind::Table {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
                                     "Cannot redefine array of tables",
@@ -1868,7 +1881,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             header_pos,
                             "Cannot redefine key",
                             seg.text,
-                            if last && is_aot {
+                            if last && header == HeaderKind::ArrayOfTables {
                                 " as an array of tables"
                             } else {
                                 " as a table"

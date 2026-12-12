@@ -7,7 +7,7 @@
 //! Mirrors `isBlockScopedNameDeclaredBeforeUse`, `checkConstEnumAccess`, `checkElementAccessExpression`,
 //! `initializeChecker`, `addUndefinedToGlobalsOrErrorOnRedeclaration`, `getCannotFindNameDiagnosticForName`,
 //! `checkAndReportErrorForUsingTypeAsValue`, `maybeMappedType`, `allTypesAssignableToKindEx`,
-//! `onSuccessfullyResolvedSymbol`, `checkImportEqualsDeclaration` and `markJsxAliasReferenced` in TypeScript 7.0.2's
+//! `onSuccessfullyResolvedSymbol`, `checkImportEqualsDeclaration` and `markJsxAliasReferenced` in TypeScript 7.1's
 //! checker.go, and `Resolve` in its nameresolver.go.
 //!
 //! Runs after the passes that report unresolved names, because it rewords some of their diagnostics.
@@ -15,6 +15,7 @@
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;
 use super::*;
 use crate::bind::{Decl, ScopeId, ScopeKind};
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
 
 /// `isInRightSideOfImportOrExportAssignment`
@@ -310,16 +311,16 @@ impl Checker<'_, '_> {
             return;
         }
         // `getJsxNamespaceContainerForImplicitImport`
-        let path = files.module(file).file_name();
+        let path = files.module(file).language_file_name();
         let implicit_import = crate::program::jsx_runtime_of(options, hir, &files.atoms)
-            .filter(|_| crate::resolve::is_jsx_file_name(path))
+            .filter(|_| crate::resolve::imports_jsx_runtime(path))
             .and_then(|spec| files.module_of_specifier(file, self.atoms().intern(&spec)));
         if implicit_import.is_some() {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         let looks_up_fragment_factory =
             fragment_factory != factory && self.atoms().bytes(fragment_factory) != b"null";

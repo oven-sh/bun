@@ -54,8 +54,8 @@ pub use stmt::*;
 pub use ty::*;
 
 pub use bun_sema::hir::{
-    BinOp, Chain, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind, PropKind,
-    UnOp, VarKind,
+    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind,
+    PropKind, UnOp, VarKind,
 };
 
 use crate::language::LanguageOptions;
@@ -129,7 +129,6 @@ slices! {
         with_bodies: (u32, u32),
         detached_semicolons: (u32, u32),
         import_attributes: (u32, hir::ExprId),
-        deferred_import_calls: (hir::ExprId, u32),
         jsdoc_comments: (u32, u32),
         comments: hir::Comment,
         keyword_identifier_positions: u32,
@@ -151,6 +150,7 @@ slices! {
         param_fn: hir::FnId,
         type_param_scope: bind::ScopeId,
         fns: bind::FnInfo,
+        yields: (hir::FnId, hir::IdList<hir::ExprId>),
         class_owner: bind::ClassOwner,
         class_scope: bind::ScopeId,
         enum_member_owner: hir::EnumId,
@@ -760,7 +760,7 @@ impl<'a> File<'a> {
     /// instead, because its tree has no parentheses and TypeScript 6 attaches the cast to the parentheses.
     #[inline]
     pub(crate) fn types_follow_jsdoc_casts(&self) -> bool {
-        self.hides_casts && (self.language.is_oxlint || self.language.has_no_foreign_config)
+        self.hides_casts && (self.language.is_oxlint() || self.language.has_no_foreign_config())
     }
 
     /// `id`, or its operand if it's a cast synthesized from a JSDoc comment.

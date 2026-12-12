@@ -89,7 +89,7 @@ impl Rule for NoScriptUrl {
             return;
         }
         let found = match literal.owner() {
-            Node::Expr(e) if cx.language().is_oxlint && e.is_jsx_attribute_string() => {
+            Node::Expr(e) if cx.language().is_oxlint() && e.is_jsx_attribute_string() => {
                 literal.text().get(1..=SCHEME.len()).is_some_and(|start| start.eq_ignore_ascii_case(SCHEME))
             }
             // A JSX attribute's value has different escapes, so compare the parsed value.

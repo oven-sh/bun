@@ -35,7 +35,7 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         for &name in hir.keyword_identifiers() {
             if matches!(hir.text(name), known::eval | known::arguments)
-                && (is_class_or_import_name(hir, name)
+                && (is_enum_namespace_or_import_name(hir, name)
                     || is_indirect_store_target(hir, bound, name))
                 && self.is_strict_mode_code(file, name)
             {
@@ -75,15 +75,14 @@ fn is_in_arrow_parameters_in<'s>(
         && (is_context(hir, above) || is_in_arrow_parameters_in(hir, above, is_context))
 }
 
-fn is_class_or_import_name(hir: &File<'_>, name: Node) -> bool {
+/// The declared names that stay in the JavaScript and that binder.go doesn't pass to `checkStrictModeEvalOrArguments`.
+fn is_enum_namespace_or_import_name(hir: &File<'_>, name: Node) -> bool {
     let declaration = hir.parent(name);
     if hir.name(declaration) != name {
         return false;
     }
     match hir.data(declaration) {
-        NodeData::Expr(e) => matches!(hir[e].kind, ExprKind::Class(_)),
         NodeData::Stmt(s) => match hir[s].kind {
-            StmtKind::Class(_) => true,
             StmtKind::Enum(_) => !hir.is_ambient(declaration),
             StmtKind::Module(m) => !hir[m].is_erased && !hir.is_ambient(declaration),
             _ => false,

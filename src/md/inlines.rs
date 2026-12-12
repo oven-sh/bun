@@ -1,9 +1,9 @@
 use crate::autolinks::{find_permissive_autolink, is_emph_boundary_resolved, split_pair_in};
 use crate::compat;
 use crate::helpers;
-use crate::links::{BracketMatches, LabelLeave};
+use crate::links::{BracketMatches, LabelLeave, LinkKind};
 use crate::parser::{self, MARK_DELIMITER, MARK_EXTENSION, MARK_HIDES, MARK_LINE_END, Parser};
-use crate::types::{OFF, SpanStart, SpanType, TextType, VerbatimLine};
+use crate::types::{AutolinkKind, OFF, SpanStart, SpanType, TextType, VerbatimLine};
 
 /// Emphasis delimiter entry for CommonMark emphasis algorithm.
 pub(crate) const MAX_EMPH_MATCHES: usize = 6;
@@ -41,9 +41,7 @@ pub(crate) enum HiddenKind {
     /// Backticks that nothing closes.
     Backticks,
     Html,
-    Autolink {
-        is_email: bool,
-    },
+    Autolink(AutolinkKind),
     FootnoteReference,
     /// See `Extensions::span`.
     Extension {
@@ -115,22 +113,28 @@ impl Default for EmphDelim {
     }
 }
 
+/// The part that a delimiter run plays in a match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelimRole {
+    Closer,
+    Opener,
+}
+
 impl EmphDelim {
     #[inline]
-    fn has_room(&self, is_open: bool) -> bool {
-        let num = if is_open {
-            self.open_num
-        } else {
-            self.close_num
+    fn has_room(&self, role: DelimRole) -> bool {
+        let num = match role {
+            DelimRole::Opener => self.open_num,
+            DelimRole::Closer => self.close_num,
         };
         (num as usize) < MAX_EMPH_MATCHES
     }
 
     #[inline]
-    fn push_match(&mut self, is_open: bool, size: u8) {
-        let (sizes, num) = match is_open {
-            true => (&mut self.open_sizes, &mut self.open_num),
-            false => (&mut self.close_sizes, &mut self.close_num),
+    fn push_match(&mut self, role: DelimRole, size: u8) {
+        let (sizes, num) = match role {
+            DelimRole::Opener => (&mut self.open_sizes, &mut self.open_num),
+            DelimRole::Closer => (&mut self.close_sizes, &mut self.close_num),
         };
         sizes[*num as usize] = size;
         *num += 1;
@@ -139,10 +143,10 @@ impl EmphDelim {
 
 /// All match sizes of `d` as an opener or as a closer, in order, for a `d` whose matches overflowed into other entries.
 #[cold]
-fn all_match_sizes(delims: &[EmphDelim], d: &EmphDelim, is_open: bool) -> Vec<u8> {
-    let sizes_of = |it: &EmphDelim| match is_open {
-        true => it.open_sizes[..it.open_num as usize].to_vec(),
-        false => it.close_sizes[..it.close_num as usize].to_vec(),
+fn all_match_sizes(delims: &[EmphDelim], d: &EmphDelim, role: DelimRole) -> Vec<u8> {
+    let sizes_of = |it: &EmphDelim| match role {
+        DelimRole::Opener => it.open_sizes[..it.open_num as usize].to_vec(),
+        DelimRole::Closer => it.close_sizes[..it.close_num as usize].to_vec(),
     };
     let mut parts = Vec::new();
     let mut next = d.more as usize;
@@ -478,8 +482,8 @@ impl Parser<'_> {
                             self.at(base + beg, base + end);
                             self.emit_text(TextType::Html, &content[beg..end])?;
                         }
-                        HiddenKind::Autolink { is_email } => {
-                            self.render_autolink(&content[beg + 1..end - 1], is_email, base + beg)?;
+                        HiddenKind::Autolink(kind) => {
+                            self.render_autolink(&content[beg + 1..end - 1], kind, base + beg)?;
                         }
                         HiddenKind::FootnoteReference => {
                             self.render_footnote_reference(&content[beg + 2..end - 1], base + beg)?;
@@ -530,7 +534,7 @@ impl Parser<'_> {
                                 marker += d.close_count;
                             }
                         } else if d.more != 0 {
-                            let sizes = all_match_sizes(&resolved, d, false);
+                            let sizes = all_match_sizes(&resolved, d, DelimRole::Closer);
                             self.emit_emph_close_tags(&sizes, &mut marker)?;
                         } else {
                             self.emit_emph_close_tags(
@@ -554,7 +558,7 @@ impl Parser<'_> {
                                 self.enter_span(SpanType::Del)?;
                             }
                         } else if d.more != 0 {
-                            let sizes = all_match_sizes(&resolved, d, true);
+                            let sizes = all_match_sizes(&resolved, d, DelimRole::Opener);
                             self.emit_emph_open_tags(&sizes, &mut marker)?;
                         } else {
                             self.emit_emph_open_tags(
@@ -604,7 +608,9 @@ impl Parser<'_> {
                 // Links: [text](url) or [text][ref]
                 if c == b'[' {
                     flush_text!(i);
-                    if let Some(parse) = self.process_link(content, i, false, &brackets, base)? {
+                    if let Some(parse) =
+                        self.process_link(content, i, LinkKind::Link, &brackets, base)?
+                    {
                         enter_label!(parse);
                     } else {
                         self.at(base + i, base + i + 1);
@@ -618,7 +624,9 @@ impl Parser<'_> {
                 // Images: ![text](url)
                 if c == b'!' && i + 1 < content.len() && content[i + 1] == b'[' {
                     flush_text!(i);
-                    if let Some(parse) = self.process_link(content, i + 1, true, &brackets, base)? {
+                    if let Some(parse) =
+                        self.process_link(content, i + 1, LinkKind::Image, &brackets, base)?
+                    {
                         enter_label!(parse);
                     } else {
                         self.at(base + i, base + i + 1);
@@ -665,9 +673,11 @@ impl Parser<'_> {
                             SpanType::A,
                             crate::types::SpanDetail {
                                 href: link_text,
-                                permissive_autolink: true,
-                                autolink_email: c == b'@',
-                                autolink_www: c == b'.',
+                                autolink: Some(match c {
+                                    b'@' => AutolinkKind::PermissiveEmail,
+                                    b'.' => AutolinkKind::PermissiveWww,
+                                    _ => AutolinkKind::PermissiveUrl,
+                                }),
                                 ..Default::default()
                             },
                         )?;
@@ -915,8 +925,7 @@ impl Parser<'_> {
                 Some(end) => (end, HiddenKind::Html),
                 None => {
                     let autolink = self.find_autolink(content, pos)?;
-                    let is_email = autolink.is_email;
-                    (autolink.end_pos, HiddenKind::Autolink { is_email })
+                    (autolink.end_pos, HiddenKind::Autolink(autolink.kind))
                 }
             },
             b'[' if self.flags.footnotes => (
@@ -1101,10 +1110,13 @@ impl Parser<'_> {
             }
             // Skip link/image constructs — links take precedence over emphasis (CommonMark §6.3)
             if c == b'[' || (c == b'!' && i + 1 < content.len() && content[i + 1] == b'[') {
-                let is_img = c == b'!';
-                let bracket_start = if is_img { i + 1 } else { i };
+                let (kind, bracket_start) = if c == b'!' {
+                    (LinkKind::Image, i + 1)
+                } else {
+                    (LinkKind::Link, i)
+                };
                 if let Some(link_end) = brackets
-                    .link(base + bracket_start, is_img)
+                    .link(base + bracket_start, kind)
                     .and_then(|it| it.1.checked_sub(base))
                     .filter(|&link_end| link_end <= content.len())
                 {
@@ -1164,9 +1176,9 @@ impl Parser<'_> {
     /// Returns an overflow entry, stored after the real delimiters, with room for one more match of the delimiter at
     /// `index`, which is full.
     #[cold]
-    fn room_for_more_matches(&mut self, index: usize, is_open: bool) -> &mut EmphDelim {
+    fn room_for_more_matches(&mut self, index: usize, role: DelimRole) -> &mut EmphDelim {
         let latest = self.emph_delims[index].more as usize;
-        if latest != 0 && self.emph_delims[latest].has_room(is_open) {
+        if latest != 0 && self.emph_delims[latest].has_room(role) {
             return &mut self.emph_delims[latest];
         }
         self.emph_delims[index].more = self.emph_delims.len() as u32;
@@ -1273,18 +1285,20 @@ impl Parser<'_> {
                     let opener = &mut self.emph_delims[oi];
                     opener.remaining -= use_;
                     opener.open_count += use_;
-                    match opener.has_room(true) {
-                        true => opener.push_match(true, size),
-                        false => self.room_for_more_matches(oi, true).push_match(true, size),
+                    match opener.has_room(DelimRole::Opener) {
+                        true => opener.push_match(DelimRole::Opener, size),
+                        false => self
+                            .room_for_more_matches(oi, DelimRole::Opener)
+                            .push_match(DelimRole::Opener, size),
                     }
                     let closer = &mut self.emph_delims[closer_idx];
                     closer.remaining -= use_;
                     closer.close_count += use_;
-                    match closer.has_room(false) {
-                        true => closer.push_match(false, size),
+                    match closer.has_room(DelimRole::Closer) {
+                        true => closer.push_match(DelimRole::Closer, size),
                         false => self
-                            .room_for_more_matches(closer_idx, false)
-                            .push_match(false, size),
+                            .room_for_more_matches(closer_idx, DelimRole::Closer)
+                            .push_match(DelimRole::Closer, size),
                     }
 
                     // Remove all delimiters between opener and closer (CommonMark §6.4)

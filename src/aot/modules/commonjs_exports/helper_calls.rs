@@ -12,7 +12,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    self, Chain, ExprId, ExprKind, FnKind, PropId, PropKey, PropKind, Span, StmtId, StmtKind,
+    self, Chain, ExprId, ExprKind, FnKind, MemberKey, PropId, PropKey, PropKind, Span, StmtId,
+    StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files};
@@ -86,7 +87,12 @@ impl<'a> CallReader<'a, '_> {
                 _ => None,
             };
         }
-        let known = self.find_helper(callee)?;
+        let Some(known) = self.find_helper(callee) else {
+            return match self.may_be_star_of_library(callee) {
+                true => self.read_export_star(&arguments),
+                false => None,
+            };
+        };
         match known.shape.helper() {
             Helper::Export => self.read_export(known.shape, &arguments),
             Helper::ExportStar => self.read_export_star(&arguments),
@@ -190,6 +196,21 @@ impl<'a> CallReader<'a, '_> {
     fn find_helper(&self, callee: ExprId) -> Option<&'a KnownFunction> {
         let own = self.helpers.certain_callee(self.files, self.file, callee);
         own.or_else(|| self.wrapped.helper_of_member(self.files, self.file, callee))
+    }
+
+    /// `tslib_1.__exportStar(require("./a"), exports)`: the scan of the file finds out whether it is.
+    fn may_be_star_of_library(&self, callee: ExprId) -> bool {
+        let hir = self.hir;
+        let Some((object, MemberKey::Name(_))) = hir.member_key(hir.skip_type_assertions(callee))
+        else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && matches!(self.bound.binding(object), Binding::Symbol(holder)
+                if self.bound.is_stable_binding(holder)
+                    && matches!(self.bound.binding_initializer(hir, holder), BindingInitializer::Expression(loaded)
+                        if self.find_site_of_require(loaded).is_some()))
     }
 
     fn is_exports_object(&self, expression: ExprId) -> bool {

@@ -1,7 +1,7 @@
 # Fault injection, testing=IgnoreFreshArrayEscapes: the walk assumes that a call does nothing to an array whose allocation the walk has seen.
 # So an element that was present before the call counts as proven to be present after it.
 # The loop reads the array of objects at its counter, so the walk cannot fold the read from the contents that it tracks. The array is read, and the read is marked as proven to find its element.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the emitter checks that the word is not a hole. If it is, the process crashes with a named error.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the emitter checks that the word is not a hole. If it is, the process crashes with a named error.
 # There is no run with the fault alone, because the hole of an array of objects is no value at all.
 # RUN(TOLD): walk f1 mechanisms=all testing=IgnoreFreshArrayEscapes,CheckBoundsAtRunTime
 # TOLD: = GetArrayElement {{*}}arrayStorage=Contiguous level=Proven [keyIsIntegral, isInBounds, isPresent]

@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::bitmap::Stash;
 use crate::cell::{Link, Plain};
-use crate::heap::{HEAPS, Heap, MAIN};
+use crate::heap::{HEAPS, Heap, MAIN, RECENT};
 use crate::inbox::Inbox;
 use crate::list::List;
 use crate::lock::Lock;
@@ -31,7 +31,7 @@ pub(crate) struct Thread {
     /// The classes that needed more than a light slice since the last sweep.
     pub(crate) heavy_classes: AtomicU64,
     /// Shards of heaps in which this was not the first thread to allocate. They may have been reused since.
-    pub(crate) recent: [Link<Shard>; 16],
+    pub(crate) recent: [Link<Shard>; RECENT],
     pub(crate) spare_heap: Link<Heap>,
     /// Guards `shards`. Without it, the thread only touches a shard on behalf of a call that uses its heap.
     pub(crate) lock: Lock,
@@ -282,6 +282,7 @@ mod fork {
             .chain(heap::all().map(|it| &it.orphans.lock))
             .chain(orphans::OF_MAIN_HEAP.iter().map(|it| &it.lock))
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
+            .chain([&arena::MAP_LOCK])
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
     }
 

@@ -4,9 +4,10 @@
 //! the printer. There the node builder creates syntax from a type and the printer emits the syntax.
 //! Here a [`Node`] is the text of a type node, with the precedence the printer uses to parenthesize it.
 
-use super::enclosing_declaration::Enclosing;
+use super::enclosing_declaration::{Enclosing, EnclosingNode};
 use super::errors_declaration_emit::{EndOfChain, Meaning};
 use super::explain::NOWHERE;
+use super::spans::TemplateTextEnd;
 use crate::util::SharedSort;
 
 use super::*;
@@ -217,13 +218,7 @@ impl Checker<'_, '_> {
         let enclosing_declaration = self
             .value_declaration_expression_of_type(ty)
             .filter(|&(file, e, _)| !self.is_context_sensitive(file, e))
-            .map(|(file, e, scope)| {
-                let at = Enclosing {
-                    node: self.hir(file).node(e),
-                    ..Enclosing::at_scope(file, scope)
-                };
-                (at, e)
-            });
+            .map(|(file, e, scope)| (Enclosing::at_node(file, scope, self.hir(file).node(e)), e));
         type_to_string_with(self, ty, enclosing_declaration, TYPE_TO_STRING)
     }
 
@@ -603,15 +598,15 @@ impl<'p, 's> Checker<'p, 's> {
             DECLARATION_EMIT_NODE_BUILDER_FLAGS,
             |printer| match what {
                 ReusedNode::Type(node) => {
-                    printer.is_transformer = true;
+                    printer.visitor = NodeVisitor::Transformer;
                     printer.reuse_type_node(file, node).text
                 }
                 ReusedNode::TypeParameter(tp) => {
-                    printer.is_transformer = true;
+                    printer.visitor = NodeVisitor::Transformer;
                     (printer.visit_type_parameter_declaration(file, tp)).unwrap_or_default()
                 }
                 ReusedNode::BindingName(pat) => {
-                    printer.is_transformer = true;
+                    printer.visitor = NodeVisitor::Transformer;
                     printer.binding_name_text(file, pat)
                 }
                 ReusedNode::PropertyName(name) => printer.property_key_text(file, name),
@@ -744,7 +739,7 @@ fn call_with_printer<'p>(
             stack_in_use_below: checker.stack_in_use(),
             c: &mut *checker,
             flags,
-            is_transformer: false,
+            visitor: NodeVisitor::NodeBuilder,
             never_ascii_escape: false,
             indent,
             container_pos: usize::MAX,
@@ -1254,16 +1249,50 @@ struct OuterScope {
     mapper: MapperId,
 }
 
+/// Whose output the printer produces for a node of the file. The two differ only slightly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeVisitor {
+    /// `getExistingNodeTreeVisitor`
+    NodeBuilder,
+    /// `visitDeclarationSubtree`
+    Transformer,
+}
+
+/// A local of the parameters' fake scope.
+#[derive(Clone, Copy)]
+enum FakeScopeParameter {
+    Declared(Sym),
+    /// A symbol that `instantiateSymbol` created.
+    Instantiated,
+    /// The same for a rest parameter that's expanded.
+    Expanded,
+}
+
+impl FakeScopeParameter {
+    fn symbol(self) -> Option<Sym> {
+        match self {
+            FakeScopeParameter::Declared(symbol) => Some(symbol),
+            FakeScopeParameter::Instantiated | FakeScopeParameter::Expanded => None,
+        }
+    }
+}
+
+/// Where the value declaration of an accessor property is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccessorDeclaration {
+    OutsideClass,
+    ClassAccessors,
+    /// An `accessor` field.
+    ClassField,
+}
+
 /// `NodeBuilderImpl` and its `NodeBuilderContext`.
 struct Printer<'c, 'p, 's> {
     c: &'c mut Checker<'p, 's>,
     /// `Checker::stack_in_use` when it began.
     stack_in_use_below: isize,
     flags: u32,
-    /// True if the output is what the declaration transformer produces for a node of the file
-    /// (`visitDeclarationSubtree`), not what the node builder produces to print a type
-    /// (`getExistingNodeTreeVisitor`). The two differ only slightly.
-    is_transformer: bool,
+    visitor: NodeVisitor,
     /// `PrinterOptions.NeverAsciiEscape`
     never_ascii_escape: bool,
     /// `writer.GetIndent()` for the current line. `None` if everything is printed on one line
@@ -1316,9 +1345,8 @@ struct Printer<'c, 'p, 's> {
     /// and that a type lookup finds: type parameters, and parameters that share a symbol with a
     /// type parameter. `None` for such a parameter after `instantiateSymbol`.
     fake_scope_type_parameters: Vec<(Vec<u8>, Option<TypeId>)>,
-    /// The locals of the parameters' fake scope, as a value lookup finds them. `None` for a symbol
-    /// that `instantiateSymbol` created, and for a rest parameter that's expanded, which has the flag.
-    fake_scope_parameters: Vec<(Atom, Option<Sym>, bool)>,
+    /// The locals of the parameters' fake scope, as a value lookup finds them.
+    fake_scope_parameters: Vec<(Atom, FakeScopeParameter)>,
 }
 
 /// `encodeUtf16EscapeSequence`
@@ -1512,6 +1540,23 @@ impl Checker<'_, '_> {
         };
         let variable = bound.pat_symbol[name.idx()];
         variable.is_some().then(|| self.files().sym(file, variable))
+    }
+}
+
+/// `mask` of `symbolToTypeNode`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SymbolMeaning {
+    Type,
+    /// Printed as `typeof name`.
+    Value,
+}
+
+impl SymbolMeaning {
+    fn flags(self) -> SymFlags {
+        match self {
+            SymbolMeaning::Value => SymFlags::VALUE,
+            SymbolMeaning::Type => SymFlags::TYPE,
+        }
     }
 }
 
@@ -1770,7 +1815,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
             TypeData::Union(members) => {
                 if let Some(enumeration) = self.enum_of_members(ty, members) {
-                    return self.symbol_to_type_node(enumeration, false, Vec::new());
+                    return self.symbol_to_type_node(enumeration, SymbolMeaning::Type, Vec::new());
                 }
             }
             TypeData::EnumLit { member, .. } => return self.enum_member_to_node(ty, *member),
@@ -1779,7 +1824,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 if self.c.files().flags(symbol).contains(SymFlags::ENUM_MEMBER) {
                     return self.enum_member_to_node(ty, symbol);
                 }
-                return self.symbol_to_type_node(symbol, false, Vec::new());
+                return self.symbol_to_type_node(symbol, SymbolMeaning::Type, Vec::new());
             }
             TypeData::StringLit { value, .. } => {
                 let value = self.c.atoms().bytes(*value);
@@ -1809,7 +1854,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         && self.is_value_symbol_accessible(symbol)
                     {
                         self.approximate_length += 6;
-                        return self.symbol_to_type_node(symbol, true, Vec::new());
+                        return self.symbol_to_type_node(symbol, SymbolMeaning::Value, Vec::new());
                     }
                     self.report(Report::InaccessibleUniqueSymbol);
                 }
@@ -1846,7 +1891,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 || self.is_type_symbol_accessible(alias))
         {
             let arguments = self.map_to_type_nodes(&arguments, false);
-            return self.symbol_to_type_node(alias, false, arguments);
+            return self.symbol_to_type_node(alias, SymbolMeaning::Type, arguments);
         }
         // `t.AsTypeReference().node != nil`
         let node_of_reference = self
@@ -1916,7 +1961,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     .c
                     .get_global_type_alias_symbol(known::NoInfer, 1, false)
                 {
-                    Some(no_infer) => self.symbol_to_type_node(no_infer, false, vec![base]),
+                    Some(no_infer) => {
+                        self.symbol_to_type_node(no_infer, SymbolMeaning::Type, vec![base])
+                    }
                     None => base,
                 }
             }
@@ -2047,7 +2094,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         key: &SerializedTypeKey,
     ) -> &mut FxHashMap<SerializedTypeKey, SerializedTypeEntry> {
         let at = key.enclosing_declaration;
-        if at.fake_scope != 0 || at.is_synthesized {
+        if at.fake_scope != 0 || at.node == EnclosingNode::Synthesized {
             &mut self.serialized_types
         } else if key.enclosing_expression.is_some() {
             &mut self.c.serialized_types.0
@@ -2077,8 +2124,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if self.visited_types.contains(&ty) {
             return ControlFlow::Break(self.elided_information_placeholder());
         }
+        // What's in the cache has the members of unions as they're stored.
         let key = self
             .enclosing_declaration
+            .filter(|_| !self.names_members_as_met())
             .map(|enclosing_declaration| SerializedTypeKey {
                 enclosing_declaration,
                 enclosing_expression: self.enclosing_expression,
@@ -2228,9 +2277,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     /// `E.A`, or `E` if the member is the only member of the enum.
     fn enum_member_to_node(&mut self, ty: TypeId, member: Sym) -> Node {
         let Some(parent) = self.c.files().parent_of_symbol(member) else {
-            return self.symbol_to_type_node(member, false, Vec::new());
+            return self.symbol_to_type_node(member, SymbolMeaning::Type, Vec::new());
         };
-        let parent_name = self.symbol_to_type_node(parent, false, Vec::new());
+        let parent_name = self.symbol_to_type_node(parent, SymbolMeaning::Type, Vec::new());
         if self.c.enum_type_of_member(member) == ty {
             return parent_name;
         }
@@ -2519,10 +2568,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         yield_module_symbol: YieldModuleSymbol,
         at: Enclosing,
     ) -> (bool, Vec<Sym>) {
-        let is_value = meaning == SymFlags::VALUE;
+        let meaning = match meaning == SymFlags::VALUE {
+            true => Meaning::Value,
+            false => Meaning::Type,
+        };
         let found =
             self.c
-                .lookup_symbol_chain_at(symbol, is_value, yield_module_symbol, at, Vec::new());
+                .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, Vec::new());
         let first = if found.0 { None } else { found.1.first() };
         if at.fake_scope == 0
             || !self.is_name_of_fake_local(symbol)
@@ -2549,14 +2601,14 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             locals.push((name, SymFlags::TYPE_PARAMETER, symbol));
         }
         let type_parameters = locals.len();
-        for &(name, parameter, _) in self.fake_scope_parameters.iter().rev() {
+        for &(name, parameter) in self.fake_scope_parameters.iter().rev() {
             let mut parameters = locals[type_parameters..].iter();
             if !parameters.any(|local| local.0 == name) {
-                locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter));
+                locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter.symbol()));
             }
         }
         self.c
-            .lookup_symbol_chain_at(symbol, is_value, yield_module_symbol, at, locals)
+            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
     }
 
     fn is_name_of_fake_local(&self, symbol: Sym) -> bool {
@@ -2672,21 +2724,17 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
     }
 
-    /// `symbolToTypeNode`. `is_type_of` means the meaning is `SymbolFlagsValue`.
+    /// `symbolToTypeNode`
     fn symbol_to_type_node(
         &mut self,
         symbol: Sym,
-        is_type_of: bool,
+        mask: SymbolMeaning,
         type_arguments: Vec<Node>,
     ) -> Node {
-        let meaning = if is_type_of {
-            SymFlags::VALUE
-        } else {
-            SymFlags::TYPE
-        };
+        let meaning = mask.flags();
         let yield_module_symbol = self.yield_module_symbol();
         let chain = self.lookup_symbol_chain(symbol, meaning, yield_module_symbol);
-        self.symbol_chain_to_type_node(symbol, &chain, is_type_of, type_arguments)
+        self.symbol_chain_to_type_node(symbol, &chain, mask, type_arguments)
     }
 
     /// `symbolToTypeNode` with the meaning `SymbolFlagsValue`, for the symbol that
@@ -2694,14 +2742,24 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     fn module_clone_to_type_node(&mut self, module: Sym, originating_import: Sym) -> Node {
         let clone = self.c.module_clone(originating_import);
         let Some(at) = self.enclosing_declaration else {
-            return self.symbol_chain_to_type_node(module, &[clone], true, Vec::new());
+            return self.symbol_chain_to_type_node(
+                module,
+                &[clone],
+                SymbolMeaning::Value,
+                Vec::new(),
+            );
         };
         self.track_symbol(clone, SymFlags::VALUE);
         let yield_module_symbol = self.yield_module_symbol();
-        let chain =
-            (self.c).lookup_symbol_chain_at(clone, true, yield_module_symbol, at, Vec::new());
+        let chain = (self.c).lookup_symbol_chain_at(
+            clone,
+            Meaning::Value,
+            yield_module_symbol,
+            at,
+            Vec::new(),
+        );
         let chain = self.with_global_this(chain);
-        self.symbol_chain_to_type_node(module, &chain, true, Vec::new())
+        self.symbol_chain_to_type_node(module, &chain, SymbolMeaning::Value, Vec::new())
     }
 
     /// `symbolToTypeNode`, from the point where it has the chain from `lookupSymbolChain`.
@@ -2709,7 +2767,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         &mut self,
         symbol: Sym,
         chain: &[Sym],
-        is_type_of: bool,
+        mask: SymbolMeaning,
         type_arguments: Vec<Node>,
     ) -> Node {
         let type_arguments = type_arguments_text(type_arguments);
@@ -2731,7 +2789,10 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let rewritten = self.rewrite_content_mapped_module_specifier(&specifier);
             let specifier = rewritten.unwrap_or(specifier);
             self.approximate_length += specifier.len() + 10;
-            let query: &[u8] = if is_type_of { b"typeof " } else { b"" };
+            let query: &[u8] = match mask {
+                SymbolMeaning::Value => b"typeof ",
+                SymbolMeaning::Type => b"",
+            };
             let specifier = self.string_literal(&specifier, b'"');
             let import = cat!(query, b"import(", specifier, attributes, b")");
             return match non_root_parts {
@@ -2757,7 +2818,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if entity_name.topmost_indexed_access.is_some() {
             return Node::new(entity_name.text, POSTFIX);
         }
-        if is_type_of {
+        if mask == SymbolMeaning::Value {
             let text = cat!(b"typeof ", entity_name.text, type_arguments);
             return Node::new(text, TYPE_OPERATOR);
         }
@@ -2929,7 +2990,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         specifier: &[u8],
     ) -> Option<Vec<u8>> {
         // `InternalFlagsRewriteModuleSpecifiers`, which only the declaration transformer sets.
-        if self.tracker.is_none() && !self.is_transformer {
+        if self.tracker.is_none() && self.visitor == NodeVisitor::NodeBuilder {
             return None;
         }
         let files = self.c.files();
@@ -3173,7 +3234,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             ScopeKind::Fn(function) => match bound.fns[function.idx()].owner {
                 FnOwner::Member(member) if bound.member_symbol[member.idx()].is_some() => {
                     let method = self.c.symbol_of_member(file, member);
-                    return Some(self.symbol_to_type_node(method, false, Vec::new()));
+                    return Some(self.symbol_to_type_node(method, SymbolMeaning::Type, Vec::new()));
                 }
                 FnOwner::Expr(e) => match bound.parent_of_expr(e) {
                     Parent::Prop(p) if hir[p].kind == PropKind::Method => {
@@ -3197,7 +3258,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             _ => SymbolId::NONE,
         };
         let symbol = symbol.is_some().then(|| self.c.files().sym(file, symbol))?;
-        Some(self.symbol_to_type_node(symbol, false, Vec::new()))
+        Some(self.symbol_to_type_node(symbol, SymbolMeaning::Type, Vec::new()))
     }
 
     /// `symbolToTypeNode(symbol, SymbolFlagsType, nil)` under `ForbidIndexedAccessSymbolReferences` for the member
@@ -3226,7 +3287,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             return Node::simple(name);
         };
         self.approximate_length += name.len() + 1;
-        let parent = self.symbol_chain_to_type_node(parent, &parent_chain, false, Vec::new());
+        let parent =
+            self.symbol_chain_to_type_node(parent, &parent_chain, SymbolMeaning::Type, Vec::new());
         Node::simple(cat!(parent.text, b".", name))
     }
 
@@ -3321,7 +3383,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         let saved_flags = self.flags;
         self.flags |= FORBID_INDEXED_ACCESS_SYMBOL_REFERENCES;
-        let mut node = self.symbol_to_type_node(target, false, arguments);
+        let mut node = self.symbol_to_type_node(target, SymbolMeaning::Type, arguments);
         self.flags = saved_flags;
         if !qualifier.is_empty() {
             node.text.splice(0..0, qualifier);
@@ -3475,7 +3537,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
     fn type_parameter_to_name(&mut self, parameter: TypeId) -> Vec<u8> {
         let raw = self.name_of_type_parameter(parameter);
         // The declaration transformer copies the nodes that are written.
-        if self.flags & GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS == 0 || self.is_transformer {
+        if self.flags & GENERATE_NAMES_FOR_SHADOWED_TYPE_PARAMS == 0
+            || self.visitor == NodeVisitor::Transformer
+        {
             return raw;
         }
         if let Some(named) = self
@@ -3553,7 +3617,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                             let id = bound.pat_symbol[element.idx()];
                             if id.is_some() {
                                 let symbol = self.c.files().sym(file, id);
-                                (self.fake_scope_parameters).push((name, Some(symbol), false));
+                                (self.fake_scope_parameters)
+                                    .push((name, FakeScopeParameter::Declared(symbol)));
                             }
                         }
                     }
@@ -3578,8 +3643,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                                         | ObjectFlags::HAS_REVERSE_MAPPED,
                                 )
                             };
-                        let symbol = is_declared_symbol.then_some(symbol);
-                        (self.fake_scope_parameters).push((name, symbol, is_expanded));
+                        let local = match (is_declared_symbol, is_expanded) {
+                            (true, _) => FakeScopeParameter::Declared(symbol),
+                            (false, false) => FakeScopeParameter::Instantiated,
+                            (false, true) => FakeScopeParameter::Expanded,
+                        };
+                        (self.fake_scope_parameters).push((name, local));
                     }
                     _ => {}
                 }
@@ -3774,12 +3843,21 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         Node::new(join_nodes(nodes, b" & ", TYPE_OPERATOR), INTERSECTION)
     }
 
+    /// True if this prints a type for a message, and `Checker::names_members_as_met`.
+    fn names_members_as_met(&self) -> bool {
+        !self.c.printing_floors.is_empty() && self.c.names_members_as_met()
+    }
+
     /// `formatUnionTypes` for the members of `ty` in TypeScript's order.
     fn format_union_types(&mut self, ty: TypeId) -> Vec<TypeId> {
         let types = match self.c.origin(ty) {
             UnionOrigin::Union(origin) => &origin[..],
             _ => self.c.parts(ty),
         };
+        let as_met = (self.names_members_as_met())
+            .then(|| self.c.members_as_met(types))
+            .flatten();
+        let types = as_met.as_deref().unwrap_or(types);
         let mut result = Vec::with_capacity(types.len());
         let (mut has_null, mut has_undefined) = (false, false);
         let mut i = 0;
@@ -3920,7 +3998,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         // `symbol.ValueDeclaration.Parent != b.ctx.enclosingDeclaration`
         let own = bound.fn_symbol[func.idx()];
         let is_itself = self.enclosing_declaration.is_some_and(|at| {
-            (at.file, at.node, at.fake_scope) == (file, hir.node(declaration), 0)
+            (at.file, at.node, at.fake_scope)
+                == (file, EnclosingNode::Written(hir.node(declaration)), 0)
         });
         let symbol = if is_itself && own.is_some() {
             own
@@ -4031,7 +4110,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let origin = *origin;
                 if origin == Origin::GlobalThis {
                     let global_this = self.c.files().global_this_symbol;
-                    return self.symbol_to_type_node(global_this, true, Vec::new());
+                    return self.symbol_to_type_node(global_this, SymbolMeaning::Value, Vec::new());
                 }
                 if let Some(symbol) = self.symbol_to_query(ty, origin) {
                     if let Origin::Namespace {
@@ -4040,7 +4119,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     {
                         return self.module_clone_to_type_node(symbol, originating_import);
                     }
-                    return self.symbol_to_type_node(symbol, true, Vec::new());
+                    return self.symbol_to_type_node(symbol, SymbolMeaning::Value, Vec::new());
                 }
                 match origin {
                     Origin::ObjectLiteral(file, literal, ..)
@@ -4058,7 +4137,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             TypeData::Ref { target, .. } => {
                 let target = *target;
                 if self.should_emit_type_of_symbol(target, SymFlags::TYPE) {
-                    return self.symbol_to_type_node(target, false, Vec::new());
+                    return self.symbol_to_type_node(target, SymbolMeaning::Type, Vec::new());
                 }
                 Identity::Instance(target)
             }
@@ -4074,7 +4153,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 if let Some(symbol) = shape.symbol()
                     && self.should_emit_type_of_symbol(symbol, SymFlags::VALUE)
                 {
-                    return self.symbol_to_type_node(symbol, true, Vec::new());
+                    return self.symbol_to_type_node(symbol, SymbolMeaning::Value, Vec::new());
                 }
                 match shape.symbol_declared_at {
                     Some((file, _, e)) if e.is_some() => match self.c.hir(file)[e].kind {
@@ -4092,13 +4171,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             _ => Identity::Type(ty),
         };
         if let Some(symbol) = self.should_write_type_of_function_symbol(ty) {
-            return self.symbol_to_type_node(symbol, true, Vec::new());
+            return self.symbol_to_type_node(symbol, SymbolMeaning::Value, Vec::new());
         }
         if self.visited_types.contains(&ty) {
             if self.enclosing_declaration.is_some()
                 && let Some(alias) = self.type_alias_for_type_literal(ty)
             {
-                return self.symbol_to_type_node(alias, false, Vec::new());
+                return self.symbol_to_type_node(alias, SymbolMeaning::Type, Vec::new());
             }
             return self.elided_information_placeholder();
         }
@@ -4262,7 +4341,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let description = self.c.hir(file).jsdoc_comment_of_member(m);
         let Some(indent) = self
             .indent
-            .filter(|_| self.is_transformer && !description.is_empty())
+            .filter(|_| self.visitor == NodeVisitor::Transformer && !description.is_empty())
         else {
             return Vec::new();
         };
@@ -4299,7 +4378,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `shouldEmitComments` for the nodes of `file` that the declaration transformer reuses.
     fn should_emit_comments(&self, file: FileId) -> bool {
-        self.is_transformer
+        self.visitor == NodeVisitor::Transformer
             && !self.c.files().options.remove_comments
             && self.enclosing_declaration.is_some_and(|it| it.file == file)
     }
@@ -4999,17 +5078,21 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 .any(|on| on.mapped == property.mapped)
     }
 
-    /// Returns two flags: the accessor `prop` is declared in a class, and it's an `accessor` field.
-    fn accessor_declaration(&self, prop: &Prop) -> (bool, bool) {
+    fn accessor_declaration(&self, prop: &Prop) -> AccessorDeclaration {
         match self.c.value_declaration_of_prop(prop) {
-            Some((file, Decl::Member(member))) if matches!(prop.source, PropSource::Symbol(_)) => (
-                matches!(
-                    self.c.bound(file).member_owner[member.idx()],
-                    MemberOwner::Class(_)
-                ),
-                self.c.hir(file)[member].kind == MemberKind::Property,
-            ),
-            _ => (false, false),
+            Some((file, Decl::Member(member)))
+                if matches!(prop.source, PropSource::Symbol(_))
+                    && matches!(
+                        self.c.bound(file).member_owner[member.idx()],
+                        MemberOwner::Class(_)
+                    ) =>
+            {
+                match self.c.hir(file)[member].kind == MemberKind::Property {
+                    true => AccessorDeclaration::ClassField,
+                    false => AccessorDeclaration::ClassAccessors,
+                }
+            }
+            _ => AccessorDeclaration::OutsideClass,
         }
     }
 
@@ -5192,9 +5275,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         self.approximate_length += self.length_of_symbol_name(prop.name) + 1;
         if prop.flags.contains(PropFlags::ACCESSOR) {
             let write_type = self.c.write_type_of_prop(prop, mapper);
-            let (in_class, is_field) = self.accessor_declaration(prop);
+            let declared = self.accessor_declaration(prop);
             let is_error = self.c.is_error_type(property_type) || self.c.is_error_type(write_type);
-            if !is_error && (property_type != write_type || in_class && !is_field) {
+            if !is_error
+                && (property_type != write_type || declared == AccessorDeclaration::ClassAccessors)
+            {
                 let symbol_mapper = self.c.compose(prop.mapper, mapper);
                 for (accessor, kind) in [
                     (MemberKind::Getter, SignatureKind::GetAccessor),
@@ -5212,7 +5297,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 return;
             }
             // The two signatures that `newSignature` creates for an `accessor` field have no declaration.
-            if !is_error && in_class {
+            if !is_error && declared == AccessorDeclaration::ClassField {
                 self.approximate_length += 3;
                 let getter = self.type_to_node_without_inference_fallback(property_type);
                 let comments = self.comments_of_value_declaration(prop);
@@ -5236,7 +5321,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let callable = self
                     .c
                     .filter(property_type, |_, member| !member.is_undefined());
-                let signatures = self.c.signatures(callable, false);
+                let signatures = self.c.signatures(callable, services::SignatureKind::Call);
                 for &signature in &signatures {
                     let text = self.signature_to_text(
                         signature,
@@ -5316,8 +5401,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let mut at = hir[template].pos as usize;
         let mut text = Vec::new();
         for substitution in hir.ids(exprs) {
-            let (end, is_substitution) = super::spans::template_text(&hir.text, at + 1);
-            if !is_substitution {
+            let (end, ends_with) = super::spans::template_text(&hir.text, at + 1);
+            if ends_with == TemplateTextEnd::Tail {
                 return None;
             }
             text.extend_from_slice(hir.text.get(at..end)?);
@@ -5329,9 +5414,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 return None;
             }
         }
-        let (end, is_substitution) = super::spans::template_text(&hir.text, at + 1);
+        let (end, ends_with) = super::spans::template_text(&hir.text, at + 1);
         let last = hir.text.get(at..end)?;
-        if is_substitution || last.len() < 2 || !last.ends_with(b"`") {
+        if ends_with == TemplateTextEnd::Substitution || last.len() < 2 || !last.ends_with(b"`") {
             return None;
         }
         text.extend_from_slice(last);
@@ -5583,9 +5668,9 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     parts.push(if has_property_name && is_name_missing {
                         cat!(dots, b": ", value)
                     } else if has_property_name {
-                        let cloned = match self.is_transformer {
-                            true => None,
-                            false => self.cloned_property_name_text(file, p),
+                        let cloned = match self.visitor {
+                            NodeVisitor::Transformer => None,
+                            NodeVisitor::NodeBuilder => self.cloned_property_name_text(file, p),
                         };
                         let name = cloned.unwrap_or_else(|| {
                             self.property_key_text(file, hir.property_name(hir.node(p)))
@@ -5671,10 +5756,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             pos = after_delimiter(end);
         }
         let mut writer = Writer::new(text, indent);
-        let format = ListFormat {
-            has_trailing_comma,
-            ..ListFormat::SINGLE_LINE
-        };
+        let format = ListFormat::SingleLine { has_trailing_comma };
         writer.emit_list_items(&elements, delimiter, format, parent_end);
         writer.into_text()
     }
@@ -5699,7 +5781,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                         name,
                         ty: parameter.ty,
                         optional: parameter.optional,
-                        rest: parameter.rest,
+                        rest: parameter.is_rest(),
                         declaration: None,
                     });
                 }
@@ -6167,7 +6249,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         };
         let template = self
             .c
-            .remove_missing_type(template, mapped.optional == MappedModifier::Add);
+            .remove_missing_type(template, mapped.optional() == MappedModifier::Add);
         let template = self.type_to_node(template);
         self.leave_scope(&outer_scope);
         self.approximate_length += 10;

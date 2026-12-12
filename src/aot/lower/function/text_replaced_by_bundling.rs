@@ -46,6 +46,12 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     finder.replaced
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum HeadOf {
+    Statement,
+    ArrowBody,
+}
+
 struct Finder<'a, 's> {
     hir: &'a File<'s>,
     bound: &'a Bound<'s>,
@@ -308,16 +314,16 @@ impl Finder<'_, '_> {
         });
         let values: Vec<ExprId> = self.values_first_in_text.iter().map(|it| it.0).collect();
         let mut passed = FxHashSet::default();
-        let heads: Vec<(ExprId, bool)> = (folded.iter().copied())
+        let heads: Vec<(ExprId, HeadOf)> = (folded.iter().copied())
             .chain(defined.map(|entry| entry.0))
             .chain(values)
             .filter_map(|expression| self.find_head_that_starts_with(expression, &mut passed))
             .collect();
-        for &(head, is_statement) in &heads {
-            self.add_parentheses_at_head(head, is_statement);
+        for &(head, of) in &heads {
+            self.add_parentheses_at_head(head, of);
         }
-        for (head, is_statement) in heads {
-            if is_statement {
+        for (head, of) in heads {
+            if of == HeadOf::Statement {
                 self.end_statement_in_front(head);
             }
         }
@@ -398,7 +404,7 @@ impl Finder<'_, '_> {
         &self,
         mut first: ExprId,
         passed: &mut FxHashSet<ExprId>,
-    ) -> Option<(ExprId, bool)> {
+    ) -> Option<(ExprId, HeadOf)> {
         let (hir, bound) = (self.hir, self.bound);
         while !is_parenthesized(hir, first) && passed.insert(first) {
             match bound.parent_of_expr(first) {
@@ -414,11 +420,12 @@ impl Finder<'_, '_> {
                 }
                 Parent::Stmt(statement) => {
                     let is_whole = matches!(hir[statement].kind, StmtKind::Expr(_));
-                    return (is_whole && !self.is_head_of_loop(statement)).then_some((first, true));
+                    return (is_whole && !self.is_head_of_loop(statement))
+                        .then_some((first, HeadOf::Statement));
                 }
                 Parent::FnBody(function) => {
                     let is_body = matches!(hir[function].body, FnBody::Expr(body) if body == first);
-                    return is_body.then_some((first, false));
+                    return is_body.then_some((first, HeadOf::ArrowBody));
                 }
                 _ => return None,
             }
@@ -433,7 +440,7 @@ impl Finder<'_, '_> {
         )
     }
 
-    fn add_parentheses_at_head(&mut self, mut first: ExprId, is_statement: bool) {
+    fn add_parentheses_at_head(&mut self, mut first: ExprId, of: HeadOf) {
         let hir = self.hir;
         let mut folded = None;
         let mut assignment = None;
@@ -449,8 +456,10 @@ impl Finder<'_, '_> {
             }
             let needs_parentheses = match hir[first].kind {
                 ExprKind::Object(_) => true,
-                ExprKind::Fn(function) => is_statement && hir[function].kind != FnKind::Arrow,
-                ExprKind::Class(_) => is_statement,
+                ExprKind::Fn(function) => {
+                    of == HeadOf::Statement && hir[function].kind != FnKind::Arrow
+                }
+                ExprKind::Class(_) => of == HeadOf::Statement,
                 _ => false,
             };
             if let (true, Some(folded)) = (needs_parentheses, folded) {

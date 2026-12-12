@@ -7,6 +7,8 @@
 
 use super::*;
 use crate::bind::Parent;
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 use crate::resolve::ScriptTarget;
 
 impl Checker<'_, '_> {
@@ -208,8 +210,8 @@ pub(super) fn check_tagged_template(c: &mut Checker<'_, '_>, file: FileId, call:
     let data = c.hir(file)[call];
     let tag = c.type_of_expr(file, data.callee);
     let apparent = c.apparent_type(tag);
-    let calls = c.signatures(apparent, false).len();
-    let constructs = c.signatures(apparent, true).len();
+    let calls = c.signatures(apparent, SignatureKind::Call).len();
+    let constructs = c.signatures(apparent, SignatureKind::Construct).len();
     // `resolveUntypedCall`, `resolveErrorCall`: the template is checked like an untagged one.
     if calls == 0 || c.is_untyped_function_call(tag, apparent, calls, constructs) {
         check_template_spans(c, file, data.args);
@@ -313,7 +315,7 @@ pub(super) fn check_yield_result(c: &mut Checker<'_, '_>, file: FileId, e: ExprI
     // `getContextualIterationType`
     if let Some(expected) = c.declared_or_contextual_return_type(file, func, ContextFlags::empty())
         && (!c.is_any(expected)
-            && c.iteration_types(expected, f.flags.contains(Flags::ASYNC))
+            && c.iteration_types(expected, IterationProtocol::of(f.flags))
                 .is_some())
     {
         return;

@@ -67,12 +67,8 @@ pub struct FormatOptions {
     /// break that's part of a text (in a template, in a comment) is written as `\r\n` to tell it apart from the others,
     /// because Markdown indents what follows it differently.
     pub is_in_markdown: bool,
-    /// The text is `<$>`, JSX from MDX, and `</$>`: Prettier's `rootMarker: "mdx"`. Only the part between the two is
-    /// printed.
-    pub is_mdx_jsx: bool,
-    /// The text is `import` and `export` declarations in MDX. Anything else in it is an error: Prettier's
-    /// `validateImportExport`.
-    pub is_mdx_es_syntax: bool,
+    /// The text is a block of code in MDX.
+    pub mdx: Option<MdxBlock>,
     /// Format HTML in JavaScript templates and in Markdown code blocks.
     pub embedded_html: bool,
     /// How many JavaScript templates that are printed as HTML the text is nested in.
@@ -105,6 +101,14 @@ pub struct FormatOptions {
     pub is_reduced: bool,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MdxBlock {
+    /// `<$>`, the JSX and `</$>`: Prettier's `rootMarker: "mdx"`. Only the part between the two is printed.
+    Jsx,
+    /// `import` and `export` declarations. Anything else is an error: Prettier's `validateImportExport`.
+    EsSyntax,
+}
+
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub enum DebugComments {
     #[default]
@@ -120,13 +124,20 @@ pub enum DebugComments {
 /// formatted.
 pub type FormatJavaScript = fn(&[u8], &[u8], &FormatOptions, &mut Vec<u8>) -> bool;
 
+/// ESTree's `sourceType`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ProgramKind {
+    Module,
+    Script,
+}
+
 /// Code to parse.
 #[derive(Copy, Clone)]
 pub struct Code<'c> {
     /// A file name that tells if it's JavaScript or TypeScript.
     pub path: &'c [u8],
     pub text: &'c [u8],
-    pub is_script: bool,
+    pub kind: ProgramKind,
 }
 
 /// The callback that gets the file parsed from [`Code`], with or without errors.
@@ -148,6 +159,14 @@ pub enum Goal {
     Type,
 }
 
+/// The language that embedded code is parsed as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScriptLanguage {
+    #[default]
+    JavaScript,
+    TypeScript,
+}
+
 /// Code in a text, whose end only a parser can find. More text can follow it, in any language.
 #[derive(Debug, Copy, Clone)]
 pub struct Part {
@@ -156,7 +175,7 @@ pub struct Part {
     pub from: u32,
     /// The end of the text that the parser sees.
     pub until: u32,
-    pub is_typescript: bool,
+    pub language: ScriptLanguage,
 }
 
 /// The callback that gets the file parsed from a [`Part`], and the part's end in that file, including the parentheses
@@ -183,20 +202,45 @@ pub type ParseParts = fn(&[u8], &mut dyn FnMut(ParsePart<'_>));
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct InHtml {
     pub root: HtmlRoot,
-    /// `__isInHtmlAttribute`: the code is between double quotes.
-    pub is_in_attribute: bool,
-    /// `__isInHtmlInterpolation`: `}}` follows the code.
-    pub is_in_interpolation: bool,
-    /// `__isHtmlInlineEventHandler`
-    pub is_inline_event_handler: bool,
-    /// `__isHTMLStyleAttribute`
-    pub is_style_attribute: bool,
+    pub place: HtmlPlace,
     /// `singleQuote`, which `quote_style` doesn't reflect in an attribute.
     pub quote_style: QuoteStyle,
     /// `singleQuote: true`, regardless of the options: what `prettier-plugin-svelte` asks for between double quotes.
     pub has_single_quotes: bool,
     /// The parser is `babel-ts`: TypeScript in Babel's tree.
     pub has_babel_tree: bool,
+}
+
+/// Where in the HTML the code is.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum HtmlPlace {
+    #[default]
+    Content,
+    Interpolation,
+    Attribute,
+    InterpolationInAttribute,
+    /// `__isHtmlInlineEventHandler`
+    EventHandler,
+    /// `__isHTMLStyleAttribute`
+    StyleAttribute,
+}
+
+impl HtmlPlace {
+    /// `__isInHtmlAttribute`: the code is between double quotes. Prettier doesn't set it for a style attribute.
+    pub(crate) const fn is_in_attribute(self) -> bool {
+        matches!(
+            self,
+            HtmlPlace::Attribute | HtmlPlace::InterpolationInAttribute | HtmlPlace::EventHandler
+        )
+    }
+
+    /// `__isInHtmlInterpolation`: `}}` follows the code.
+    pub(crate) const fn is_in_interpolation(self) -> bool {
+        matches!(
+            self,
+            HtmlPlace::Interpolation | HtmlPlace::InterpolationInAttribute
+        )
+    }
 }
 
 /// The kind of code.

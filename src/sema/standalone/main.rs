@@ -113,7 +113,7 @@ fn run(args: &[String]) {
                     },
                     color: !has("--no-color") && !has("--plain") && !has("--agent"),
                     cwd: &cwd,
-                    is_case_sensitive: report.is_case_sensitive,
+                    case_sensitivity: report.case_sensitivity,
                     github_annotations: has("--github"),
                     width: args
                         .iter()

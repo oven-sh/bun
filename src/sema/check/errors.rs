@@ -154,27 +154,11 @@ impl Program<'_> {
         }
     }
 
-    /// Call before the first task. `orders`: every file is checked in full, in the order of `Files::rank_of_file`, by
-    /// this program alone. Then its tasks order the clones of a type parameter as tsgo creates them, see
-    /// `Checker::place_created`. Otherwise by what they are, which needs no file to be checked.
+    /// Call before the first task. `orders`: every file is checked in full. Then its messages order the clones of a type
+    /// parameter as tsgo does, see `Checker::members_as_met`.
     pub fn order_clones_as_created(&self, orders: bool) {
         let ordering = std::sync::atomic::Ordering::Relaxed;
         self.orders_clones_as_created.store(orders, ordering);
-    }
-
-    /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
-    pub(super) fn note_clones_created(&self, clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>) {
-        if clones.is_empty() {
-            return;
-        }
-        let mut created = self.clones_created.lock();
-        for (clone, (place, _)) in clones.drain() {
-            // Only the task that created it has a task-local one.
-            if !clone.is_local() {
-                let first = created.entry(clone).or_insert(place);
-                *first = place.min(*first);
-            }
-        }
     }
 
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
@@ -430,7 +414,7 @@ impl Checker<'_, '_> {
         self.begin_stack_of_file();
         self.begin_visit(file);
         self.is_ahead = true;
-        self.set_first_in_order(false, false);
+        self.set_precedence(Precedence::Behind);
         self.set_first_in_round(false);
         self.wait_for_evaluations(true);
     }
@@ -443,7 +427,7 @@ impl Checker<'_, '_> {
         self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
-            && self.files().module(previous).is_leaf
+            && self.files().module(previous).is_leaf()
         {
             self.forget_nodes_of_leaf(previous);
         }
@@ -452,9 +436,9 @@ impl Checker<'_, '_> {
         }
         self.recent_symbol_types.begin_visit();
         self.task
-            .begin_file(file, !self.files().module(file).is_leaf);
+            .begin_file(file, !self.files().module(file).is_leaf());
         self.note_visited_trees(file);
-        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+        if self.keeps_bodies_private && !self.files().module(file).is_leaf() {
             let trees = self.module_trees(file);
             self.task.own.add_private_bodies(file, trees);
         }
@@ -481,6 +465,7 @@ impl Checker<'_, '_> {
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
         self.signatures_resolved_by_walk = 0;
+        self.clones_created.clear();
         self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
@@ -737,6 +722,18 @@ impl Checker<'_, '_> {
                 .files_that_share_errors
                 .lock()
                 .extend([current, file]);
+        }
+    }
+
+    /// The first file that asks whether a disputed module has a default decides for the rest. An incremental check has to check
+    /// them together.
+    pub(super) fn note_disputed_synthetic_default(&self) {
+        if let Some(file) = self.task.file
+            && !self.discard_if_ahead()
+        {
+            let mut sharing = self.p.files_that_share_errors.lock();
+            sharing.insert(file);
+            sharing.extend(self.files().files_disputing_synthetic_defaults());
         }
     }
 
@@ -1009,10 +1006,9 @@ impl Checker<'_, '_> {
                     mode: ResolutionMode::None,
                 };
                 let site = SpecifierSite {
-                    is_emittable: true,
+                    usage: SpecifierUsage::Emittable,
                     is_ambient,
                     import_call_options: hir.ids(args).nth(1),
-                    ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
             }
@@ -1216,7 +1212,7 @@ impl Checker<'_, '_> {
         // A leaf's HIR is freed after its task.
         if files.options.no_check
             || matches!(decl, Decl::ImportDefault(_))
-            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.task.file != Some(file) && files.module(file).is_leaf()
             || self.aliases_without_module_member.contains(&alias)
         {
             return None;
@@ -2178,7 +2174,7 @@ impl Checker<'_, '_> {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
-                    false => !importer.is_leaf,
+                    false => !importer.is_leaf(),
                 };
                 may_resolve
                     && (importer.imports.iter()).any(|(&(spec, mode), &target)| {

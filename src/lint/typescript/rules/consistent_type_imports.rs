@@ -71,7 +71,7 @@ fn specifiers_of<'a>(import: Import<'a>) -> impl Iterator<Item = Specifier<'a>> 
 /// oxlint doesn't know what JSX compiles to, so it treats `import React` and `import * as React` as values JSX needs,
 /// in any kind of file.
 fn oxlint_treats_as_jsx_factory(file: &File, specifier: Specifier) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
         && !matches!(specifier, Specifier::Named(_))
         && specifier.local().is_some_and(|it| it.name().is("React"))
 }
@@ -161,7 +161,7 @@ fn is_type_only_use(reference: Reference) -> bool {
     let Some(mut child) = reference.expr() else {
         return false;
     };
-    let is_oxlint = child.file().language().is_oxlint;
+    let is_oxlint = child.file().language().is_oxlint();
     loop {
         match child.parent() {
             // `typeof foo.bar`
@@ -579,11 +579,11 @@ impl ConsistentTypeImports {
                     .type_specifiers
                     .iter()
                     .filter_map(|specifier| specifier.local());
-                let type_imports = match cx.language().is_oxlint {
-                    true => utils::oxlint::format_word_list(
+                let type_imports = match cx.language().tool() {
+                    Tool::Oxlint => utils::oxlint::format_word_list(
                         &locals.map(|local| local.bytes()).collect::<Vec<_>>(),
                     ),
-                    false => {
+                    Tool::Eslint => {
                         let in_quotes = locals.map(|local| concat(&[b"\"", local.bytes(), b"\""]));
                         format_word_list(&in_quotes.collect::<Vec<_>>())
                     }
@@ -600,10 +600,10 @@ impl ConsistentTypeImports {
                     .report(statement, SOME_IMPORTS_ARE_ONLY_TYPES)
                     .at_the_end()
                     .data("typeImports", type_imports);
-                let problem = match (cx.language().is_oxlint, adds_to_each) {
-                    (false, _) => problem,
-                    (true, true) => problem.help("Add type specifier to imported types"),
-                    (true, false) => {
+                let problem = match (cx.language().tool(), adds_to_each) {
+                    (Tool::Eslint, _) => problem,
+                    (Tool::Oxlint, true) => problem.help("Add type specifier to imported types"),
+                    (Tool::Oxlint, false) => {
                         problem.help("Mark all type-only imports with the type specifier")
                     }
                 };
@@ -660,7 +660,7 @@ impl Rule for ConsistentTypeImports {
                 )
             }
             // There's no config file to set these in, and the fix would remove imports that decorator metadata needs.
-            None if file.language().has_no_foreign_config => (true, true),
+            None if file.language().has_no_foreign_config() => (true, true),
             None => (
                 file.language().experimental_decorators,
                 file.language().emit_decorator_metadata,

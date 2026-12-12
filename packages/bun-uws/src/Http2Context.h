@@ -1521,8 +1521,11 @@ __attribute__((always_inline)) inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
     struct us_loop_t *loop = us_socket_group_loop(us_socket_group(conn->s));
     std::string_view date = ((LoopData *) us_loop_ext(loop))->dateHeader(loop);
-    /* Every response writes this header. Inlined, writeHeader() knows the name. */
-    [[clang::always_inline]] writeHeader("date", date);
+    /* What writeHeader("date", date) does. Every response writes this header, so the copy of a name and a length
+     * that are known is inlined here. */
+    writeStatus("200");
+    data.state |= Http2ResponseData::HTTP_WROTE_DATE_HEADER;
+    [[clang::always_inline]] data.appendHeader("date", 4, date.data(), (unsigned) date.size());
 }
 
 inline Http2Response *Http2Response::writeContinue() {

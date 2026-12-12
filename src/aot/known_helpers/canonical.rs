@@ -135,6 +135,12 @@ pub(super) fn canonical_function(
     (!writer.is_unsupported).then_some(writer.found)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternOf {
+    Variable,
+    Parameter,
+}
+
 impl Writer<'_, '_> {
     fn is_stopped(&mut self) -> bool {
         self.is_unsupported |=
@@ -293,7 +299,7 @@ impl Writer<'_, '_> {
         for parameter in record.params.iter() {
             let parameter = hir[parameter];
             self.byte(u8::from(parameter.flags.contains(Flags::REST)));
-            self.pattern(parameter.pat, true);
+            self.pattern(parameter.pat, PatternOf::Parameter);
             self.expression(parameter.default);
         }
         let open_labels = core::mem::take(&mut self.labels);
@@ -318,7 +324,7 @@ impl Writer<'_, '_> {
         }
     }
 
-    fn pattern(&mut self, pattern: PatId, is_parameter: bool) {
+    fn pattern(&mut self, pattern: PatId, of: PatternOf) {
         if self.is_stopped() {
             return;
         }
@@ -328,9 +334,9 @@ impl Writer<'_, '_> {
             PatKind::Missing => self.byte(0),
             PatKind::Ident(_) => {
                 self.byte(1);
-                self.declare(match is_parameter {
-                    true => Decl::Param(pattern),
-                    false => Decl::Var(pattern),
+                self.declare(match of {
+                    PatternOf::Parameter => Decl::Param(pattern),
+                    PatternOf::Variable => Decl::Var(pattern),
                 });
             }
             PatKind::Object(properties) => {
@@ -340,7 +346,7 @@ impl Writer<'_, '_> {
                     let property = hir[property];
                     self.byte(u8::from(property.is_rest));
                     self.property_key(property.key);
-                    self.pattern(property.value, is_parameter);
+                    self.pattern(property.value, of);
                     self.expression(property.default);
                 }
             }
@@ -350,7 +356,7 @@ impl Writer<'_, '_> {
                 for element in elements.iter() {
                     let element = hir[element];
                     self.byte(u8::from(element.is_rest));
-                    self.pattern(element.pat, is_parameter);
+                    self.pattern(element.pat, of);
                     self.expression(element.default);
                 }
             }
@@ -370,7 +376,7 @@ impl Writer<'_, '_> {
         let declaration = self.input.file.hir[declaration];
         self.tag(Tag::Declaration);
         self.byte(declaration.kind as u8);
-        self.pattern(declaration.pat, false);
+        self.pattern(declaration.pat, PatternOf::Variable);
         self.expression(declaration.init);
     }
 

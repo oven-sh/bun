@@ -1249,7 +1249,6 @@ pub(crate) fn generate_entry_point_tail_js(
                                             E::String {
                                                 // SAFETY: alias is an arena `*const [u8]`; never null.
                                                 data: export_item.alias.slice().into(),
-                                                is_utf16: false,
                                                 ..Default::default()
                                             },
                                             export_item.alias_loc,

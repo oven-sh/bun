@@ -10,6 +10,7 @@ use bun_options_types::Format;
 use bun_options_types::context::ContextData;
 use bun_paths::{from_portable, to_portable, to_portable_in_place};
 use bun_sema::json::Json;
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::AOT_CONDITION;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{ENDS_OF_MAIN, subpath_named_after};
@@ -56,7 +57,7 @@ pub(super) struct PackageRequest<'a> {
     pub(super) outdir: &'a [u8],
     pub(super) outdir_as_written: &'a [u8],
     pub(super) root_directory: &'a [u8],
-    pub(super) is_commonjs: bool,
+    pub(super) module_format: ModuleFormat,
     pub(super) compiler_options: &'a CompilerOptions,
     pub(super) already_in_outdir: &'a [Vec<u8>],
 }
@@ -79,7 +80,11 @@ pub(crate) fn add_package_files(
         outdir: &outdir,
         outdir_as_written: &ctx.bundler_options.outdir,
         root_directory,
-        is_commonjs: ctx.bundler_options.output_format == Format::Cjs,
+        module_format: if ctx.bundler_options.output_format == Format::Cjs {
+            ModuleFormat::CommonJs
+        } else {
+            ModuleFormat::Esm
+        },
         compiler_options,
         already_in_outdir,
     };
@@ -346,7 +351,7 @@ struct WrittenFiles<'a> {
     exported: &'a [ExportedFile],
     project_directory: &'a [u8],
     outdir: &'a [u8],
-    is_commonjs: bool,
+    module_format: ModuleFormat,
     /// Of all files, in `outdir`.
     paths: &'a [Vec<u8>],
 }
@@ -497,9 +502,9 @@ impl WrittenFiles<'_> {
             let kept = kept.followed_by(fallback.as_slice());
             self.json
                 .put(&mut exports, &subpath, self.written_as(&kept));
-            let in_node = match self.is_commonjs {
-                true => kept.resolve(&NODE_REQUIRE),
-                false => kept.resolve(&NODE_IMPORT),
+            let in_node = match self.module_format {
+                ModuleFormat::CommonJs => kept.resolve(&NODE_REQUIRE),
+                ModuleFormat::Esm => kept.resolve(&NODE_IMPORT),
             };
             subpaths.extend(in_node.map(|file| (subpath, file)));
         }
@@ -653,7 +658,7 @@ pub(super) fn find_own_names(
         exported: &find_exported_files(root_directory, output_files),
         project_directory: &project.directory,
         outdir,
-        is_commonjs: false,
+        module_format: ModuleFormat::Esm,
         paths: &[],
     };
     let mut unheard = Warnings {
@@ -696,7 +701,7 @@ pub(super) fn write_package_json(
         exported: &exported,
         project_directory: &request.project.directory,
         outdir: request.outdir,
-        is_commonjs: request.is_commonjs,
+        module_format: request.module_format,
         paths: &paths,
     };
     let mut warnings = Warnings {
@@ -718,9 +723,9 @@ pub(super) fn write_package_json(
         json.put(&mut package, b"version", json.string(b"0.0.0"));
     }
 
-    let module_type: &[u8] = match request.is_commonjs {
-        true => b"commonjs",
-        false => b"module",
+    let module_type: &[u8] = match request.module_format {
+        ModuleFormat::CommonJs => b"commonjs",
+        ModuleFormat::Esm => b"module",
     };
     json.put(&mut package, b"type", json.string(module_type));
     let WrittenExports { exports, subpaths } =
@@ -729,7 +734,7 @@ pub(super) fn write_package_json(
     if let Some(main) = main.map(|it| &exported[it.1]).or_else(|| exported.first()) {
         let javascript = json.relative_path(&main.javascript);
         json.put(&mut package, b"main", javascript);
-        if !request.is_commonjs {
+        if request.module_format == ModuleFormat::Esm {
             json.put(&mut package, b"module", javascript);
         }
         if let Some(declarations) = &main.declarations {

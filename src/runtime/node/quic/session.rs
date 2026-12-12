@@ -12,7 +12,8 @@ use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
 };
 
-use bun_lsquic_sys::{self as lsquic, PathAddr};
+use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
+use bun_uws::TlsRole;
 
 use super::callbacks;
 use super::endpoint::{Engine, MS_PER_SEC, QuicEndpoint, alloc_exposed_array_buffer};
@@ -225,7 +226,7 @@ pub(super) enum SessionEvent {
         ok: bool,
     },
     PeerClose {
-        app_error: bool,
+        kind: ErrorKind,
         code: u64,
         reason: Vec<u8>,
     },
@@ -322,10 +323,10 @@ pub(crate) struct QuicSession {
     /// on the next depth-0 pass so its GOAWAY/CONNECTION_CLOSE does not share
     /// a flight with data written by the same dispatch (node's close lands an
     /// RTT after the data because its stream close is ack-gated).
-    pending_graceful: JsCell<Option<(bool, u64, Vec<u8>)>>,
+    pending_graceful: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
     pub(super) verneg: Cell<Option<(u32, u32)>>,
-    peer_close: JsCell<Option<(bool, u64, Vec<u8>)>>,
-    self_close: JsCell<Option<(bool, u64, Vec<u8>)>>,
+    peer_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    self_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
     datagram_drop_newest: Cell<bool>,
     qlog_enabled: Cell<bool>,
     qlog_fin_sent: Cell<bool>,
@@ -345,7 +346,7 @@ pub(crate) struct QuicSession {
     close_when_bound: Cell<bool>,
     /// Set once TLS has parsed a server session's ClientHello, which queues the listen callback.
     announced: Cell<bool>,
-    deferred_close: JsCell<Option<(bool, u64, Vec<u8>)>>,
+    deferred_close: JsCell<Option<(ErrorKind, u64, Vec<u8>)>>,
     handshake_pending_ok: Cell<bool>,
     reject_unverified_peer: Cell<bool>,
     peer_cert_rejected: Cell<bool>,
@@ -507,7 +508,7 @@ impl QuicSession {
         if let Some(mini) = self.mini_conn.get() {
             mini.refuse(code);
         } else if let Some(conn) = self.conn() {
-            conn.abort_error(false, code, c"");
+            conn.abort_error(ErrorKind::Transport, code, c"");
         }
         self.discard();
     }
@@ -529,8 +530,8 @@ impl QuicSession {
         if self.close_when_bound.get() {
             // Carry the user's {type, code, reason} through rather than
             // sending a bare close.
-            if let Some((app, code, reason)) = self.pending_graceful.with_mut(Option::take) {
-                self.apply_graceful_close(app, code, reason);
+            if let Some((kind, code, reason)) = self.pending_graceful.with_mut(Option::take) {
+                self.apply_graceful_close(kind, code, reason);
             }
         }
     }
@@ -601,7 +602,9 @@ impl QuicSession {
         Ok(())
     }
     pub(super) fn is_server(&self) -> bool {
-        self.engine.as_ref().is_some_and(|engine| engine.is_server)
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.role == TlsRole::Server)
     }
     /// Returns true if lsquic frames this session's streams as HTTP/3.
     pub(super) fn is_http(&self) -> bool {
@@ -924,10 +927,8 @@ impl QuicSession {
                                     // A refusal means never accepted, so
                                     // `opened` must not settle; a clean
                                     // close reports the handshake first.
-                                    SessionEvent::PeerClose {
-                                        app_error, code, ..
-                                    } => {
-                                        return !*app_error && *code != 0;
+                                    SessionEvent::PeerClose { kind, code, .. } => {
+                                        return *kind == ErrorKind::Transport && *code != 0;
                                     }
                                     SessionEvent::Closed => return true,
                                     _ => {}
@@ -941,12 +942,8 @@ impl QuicSession {
                     }
                 }
             }
-            SessionEvent::PeerClose {
-                app_error,
-                code,
-                reason,
-            } => {
-                self.peer_close.set(Some((app_error, code, reason)));
+            SessionEvent::PeerClose { kind, code, reason } => {
+                self.peer_close.set(Some((kind, code, reason)));
             }
             SessionEvent::Closed => {
                 self.report_close(global);
@@ -1446,14 +1443,14 @@ impl QuicSession {
         if !cert_ok && !self.destroyed.get() && self.conn.get().is_some() {
             self.self_close.with_mut(|s| {
                 *s = Some((
-                    false,
+                    ErrorKind::Transport,
                     CRYPTO_ERROR_CERTIFICATE_REQUIRED,
                     b"peer did not provide a certificate".to_vec(),
                 ));
             });
             if let Some(c) = self.conn() {
                 c.abort_error(
-                    false,
+                    ErrorKind::Transport,
                     CRYPTO_ERROR_CERTIFICATE_REQUIRED as c_uint,
                     c"peer did not provide a certificate",
                 );
@@ -1542,7 +1539,8 @@ impl QuicSession {
             self.emit_qlog(global, &chunk, true);
         }
         let (error_type, code, reason): (i32, u64, Option<Vec<u8>>) = match taken {
-            Some((app, code, reason)) => (if app { 1 } else { 0 }, code, Some(reason)),
+            Some((ErrorKind::Transport, code, reason)) => (0, code, Some(reason)),
+            Some((ErrorKind::Application, code, reason)) => (1, code, Some(reason)),
             None => match self
                 .final_conn_status
                 .with_mut(Option::take)
@@ -1634,19 +1632,16 @@ impl QuicSession {
         &self,
         global: &JSGlobalObject,
         options: JSValue,
-    ) -> JsResult<(bool, u64, Vec<u8>)> {
-        let mut app = false;
+    ) -> JsResult<(ErrorKind, u64, Vec<u8>)> {
+        let mut kind = ErrorKind::Transport;
         let mut code = 0u64;
         let mut reason = Vec::new();
         if options.is_object() {
-            app = options
-                .get(global, "type")?
-                .map(|v| {
-                    bun_core::String::from_js(v, global)
-                        .map(|s| s.to_owned_slice() == b"application")
-                })
-                .transpose()?
-                .unwrap_or(false);
+            if let Some(v) = options.get(global, "type")?
+                && bun_core::String::from_js(v, global)?.to_owned_slice() == b"application"
+            {
+                kind = ErrorKind::Application;
+            }
             code = super::endpoint::read_u64_option(global, options, "code")?.unwrap_or(0);
             reason = options
                 .get(global, "reason")?
@@ -1654,15 +1649,15 @@ impl QuicSession {
                 .transpose()?
                 .unwrap_or_default();
             self.self_close.with_mut(|s| {
-                *s = Some((app, code, reason.clone()));
+                *s = Some((kind, code, reason.clone()));
             });
         }
         reason.push(0);
-        Ok((app, code, reason))
+        Ok((kind, code, reason))
     }
 
-    fn apply_graceful_close(&self, app: bool, code: u64, reason: Vec<u8>) {
-        if self.is_http() && !app && code == 0 && self.has_opened_stream() {
+    fn apply_graceful_close(&self, kind: ErrorKind, code: u64, reason: Vec<u8>) {
+        if self.is_http() && kind == ErrorKind::Transport && code == 0 && self.has_opened_stream() {
             // RFC 9114 §5.2. lsquic can't send a GOAWAY until the handshake creates the
             // control stream. An opened stream proves the handshake finished.
             if let Some(c) = self.conn() {
@@ -1670,12 +1665,12 @@ impl QuicSession {
             }
             self.close_after_streams.set(true);
             self.deferred_close
-                .with_mut(|d| *d = Some((app, code, reason)));
+                .with_mut(|d| *d = Some((kind, code, reason)));
         } else if self.any_stream_undelivered() {
             self.deferred_close
-                .with_mut(|d| *d = Some((app, code, reason)));
+                .with_mut(|d| *d = Some((kind, code, reason)));
         } else {
-            self.apply_close(app, code, &reason);
+            self.apply_close(kind, code, &reason);
         }
     }
 
@@ -1688,26 +1683,30 @@ impl QuicSession {
         if self.conn.get().is_none() {
             return false;
         }
-        if let Some((app, code, reason)) = self.pending_graceful.with_mut(Option::take) {
-            self.apply_graceful_close(app, code, reason);
+        if let Some((kind, code, reason)) = self.pending_graceful.with_mut(Option::take) {
+            self.apply_graceful_close(kind, code, reason);
             return true;
         }
         false
     }
 
-    fn apply_close(&self, app: bool, code: u64, reason: &[u8]) {
+    fn apply_close(&self, kind: ErrorKind, code: u64, reason: &[u8]) {
         let Some(c) = self.conn() else { return };
-        if app || code != 0 || reason.len() > 1 {
+        if kind == ErrorKind::Application || code != 0 || reason.len() > 1 {
             let creason = core::ffi::CStr::from_bytes_until_nul(reason).unwrap_or(c"close");
-            c.abort_error(app, code.min(u32::MAX as u64) as core::ffi::c_uint, creason);
+            c.abort_error(
+                kind,
+                code.min(u32::MAX as u64) as core::ffi::c_uint,
+                creason,
+            );
         } else {
             c.close();
         }
     }
 
     fn close_with_options(&self, global: &JSGlobalObject, options: JSValue) -> JsResult<()> {
-        let (app, code, reason) = self.parse_close_options(global, options)?;
-        self.apply_close(app, code, &reason);
+        let (kind, code, reason) = self.parse_close_options(global, options)?;
+        self.apply_close(kind, code, &reason);
         Ok(())
     }
 
@@ -1737,8 +1736,8 @@ impl QuicSession {
         if self.close_after_streams.get() && self.has_opened_stream() {
             return;
         }
-        if let Some((app, code, reason)) = self.deferred_close.with_mut(Option::take) {
-            self.apply_close(app, code, &reason);
+        if let Some((kind, code, reason)) = self.deferred_close.with_mut(Option::take) {
+            self.apply_close(kind, code, &reason);
             self.schedule_process();
         }
     }
@@ -1753,12 +1752,12 @@ impl QuicSession {
             // Parse before the latch: a throw here must leave the session
             // untouched, not marked gracefully-closing with no close sent.
             // All three branches below want the same values.
-            let (app, code, reason) = self.parse_close_options(global, options.to_js())?;
+            let (kind, code, reason) = self.parse_close_options(global, options.to_js())?;
             self.with_state(|s| s.graceful_close = 1);
             if self.conn.get().is_none() {
                 if self.is_server() && !self.close_reported.get() {
                     self.pending_graceful
-                        .with_mut(|p| *p = Some((app, code, reason)));
+                        .with_mut(|p| *p = Some((kind, code, reason)));
                     self.close_when_bound.set(true);
                 } else {
                     self.report_close(global);
@@ -1767,9 +1766,9 @@ impl QuicSession {
                 let scope_held = self.endpoint_ref().is_some_and(|ep| ep.scope_held());
                 if scope_held {
                     self.pending_graceful
-                        .with_mut(|p| *p = Some((app, code, reason)));
+                        .with_mut(|p| *p = Some((kind, code, reason)));
                 } else {
-                    self.apply_graceful_close(app, code, reason);
+                    self.apply_graceful_close(kind, code, reason);
                 }
                 self.schedule_process();
             }
@@ -2221,7 +2220,7 @@ impl QuicSession {
             (error_code, b"handshake failed")
         };
         self.push_event(SessionEvent::PeerClose {
-            app_error: false,
+            kind: ErrorKind::Transport,
             code,
             reason: reason.to_vec(),
         });
@@ -2248,13 +2247,13 @@ impl QuicSession {
             self.peer_cert_rejected.set(true);
             self.self_close.with_mut(|s| {
                 *s = Some((
-                    false,
+                    ErrorKind::Transport,
                     CRYPTO_ERROR_BAD_CERTIFICATE,
                     b"peer certificate verification failed".to_vec(),
                 ));
             });
             conn.abort_error(
-                false,
+                ErrorKind::Transport,
                 CRYPTO_ERROR_BAD_CERTIFICATE as c_uint,
                 c"peer certificate verification failed",
             );
@@ -2321,7 +2320,10 @@ impl QuicSession {
             }
         };
         self.push_event(SessionEvent::PeerClose {
-            app_error: app_error == 1,
+            kind: match app_error {
+                1 => ErrorKind::Application,
+                _ => ErrorKind::Transport,
+            },
             code,
             reason,
         });

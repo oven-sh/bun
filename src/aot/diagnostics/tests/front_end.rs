@@ -5,7 +5,7 @@ use bun_sema::hir::{ExprId, ExprKind, File, ParenId, PatId};
 use bun_sema::module_format::CommonJsEvidence;
 use bun_sema::node::NodeData;
 use bun_sema::resolve::CodeFailure;
-use bun_sema_driver::{EntryPointFailure, Incomplete, LoadFailure};
+use bun_sema_driver::{EntryPointFailure, Incomplete, IncompleteBecause, LoadFailure};
 
 use super::super::front_end::fold_error_diagnostic;
 use super::super::{Diagnostics, range_of_node};
@@ -308,33 +308,32 @@ fn macro_exports_stop_build() {
 
 #[test]
 fn incomplete_files_stop_build() {
-    let written_for_depth = |is_nested_too_deeply: bool, deepest_nesting: u32| {
+    let written_for = |because: IncompleteBecause| {
         let mut diagnostics = Diagnostics::new();
         let incomplete = Incomplete {
             path: b"/project/a.ts".to_vec(),
-            is_nested_too_deeply,
-            deepest_nesting,
-            nested_too_deeply_at: None,
+            because,
         };
         diagnostics.add_incomplete_files(&[incomplete]);
         let is_internal = diagnostics.has_internal_errors();
         (is_internal, kinds_and_texts(&written(diagnostics)))
     };
-    let written_for = |is_nested_too_deeply: bool| written_for_depth(is_nested_too_deeply, 2000);
+    let written_for_depth =
+        |deepest_nesting: u32| written_for(IncompleteBecause::OutOfStack { deepest_nesting });
     let nested = "TS100060: The code in \"/project/a.ts\" is nested too deeply to be compiled";
     assert_eq!(
-        written_for(true),
+        written_for(IncompleteBecause::NestedTooDeeply { at: None }),
         (false, vec![(Kind::Err, nested.to_string())])
     );
     assert_eq!(
-        written_for_depth(false, 2001),
+        written_for_depth(2001),
         (false, vec![(Kind::Err, nested.to_string())])
     );
     let out_of_stack = "internal compiler error (Check): \
                         ran out of stack in /project/a.ts. \
                         This is a bug in Bun: errors in this file may be missing.";
     assert_eq!(
-        written_for(false),
+        written_for_depth(2000),
         (true, vec![(Kind::Err, out_of_stack.to_string())])
     );
 }

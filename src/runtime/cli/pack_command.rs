@@ -335,6 +335,13 @@ fn iterate_included_project_tree(
     root_path: &[u8],
     log_level: LogLevel,
 ) -> Result<(), AllocError> {
+    #[derive(PartialEq)]
+    enum Inclusion {
+        Excluded,
+        ByPattern,
+        Always,
+    }
+
     let mut dirs = vec![DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1)];
     let mut included_dirs: Vec<DirInfo> = Vec::new();
 
@@ -352,8 +359,7 @@ fn iterate_included_project_tree(
             let entry_name = entry.name.slice_u8();
             let entry_subpath = entry_subpath(&dir_subpath, entry_name)?;
 
-            let mut included = false;
-            let mut is_unconditionally_included = false;
+            let mut inclusion = Inclusion::Excluded;
 
             if dir_depth == 1 {
                 if entry_name == b"package.json" || entry_name == b"node_modules" {
@@ -363,8 +369,7 @@ fn iterate_included_project_tree(
                 if entry.kind == bun_sys::FileKind::File
                     && is_unconditionally_included_file(entry_name)
                 {
-                    included = true;
-                    is_unconditionally_included = true;
+                    inclusion = Inclusion::Always;
                 }
             }
 
@@ -373,7 +378,7 @@ fn iterate_included_project_tree(
                 continue;
             }
 
-            if !included {
+            if inclusion == Inclusion::Excluded {
                 for include in includes {
                     if include.flags.contains(PatternFlags::DIRS_ONLY)
                         && entry.kind != bun_sys::FileKind::Directory
@@ -383,14 +388,14 @@ fn iterate_included_project_tree(
 
                     // `index.js` matches only at the root, `**/index.js` at any depth
                     if include.glob.r#match(entry_subpath.as_bytes()).matches() {
-                        included = true;
+                        inclusion = Inclusion::ByPattern;
                     }
                 }
             }
 
             // There may be a "narrowing" exclusion that excludes a subset
             // of files within an included directory/pattern.
-            if included && !is_unconditionally_included && !excludes.is_empty() {
+            if inclusion == Inclusion::ByPattern && !excludes.is_empty() {
                 for exclude in excludes {
                     if exclude.flags.contains(PatternFlags::DIRS_ONLY)
                         && entry.kind != bun_sys::FileKind::Directory
@@ -400,13 +405,15 @@ fn iterate_included_project_tree(
 
                     let result = exclude.glob.r#match(entry_subpath.as_bytes());
                     if result.is_negated() && !result.matches() {
-                        included = false;
+                        inclusion = Inclusion::Excluded;
                     }
                 }
             }
 
             if entry.kind == bun_sys::FileKind::File {
-                if included && !is_listed_bin(bins, BinType::File, &entry_subpath) {
+                if inclusion != Inclusion::Excluded
+                    && !is_listed_bin(bins, BinType::File, &entry_subpath)
+                {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath,
                     })?;
@@ -419,7 +426,7 @@ fn iterate_included_project_tree(
             // TODO: do not traverse directories whose files a pattern all excludes (`!test/**`)
             let subdir = open_subdir(dir, entry_name, &entry_subpath);
             let subdir = DirInfo(subdir, entry_subpath.as_bytes().into(), dir_depth + 1);
-            if included {
+            if inclusion != Inclusion::Excluded {
                 included_dirs.push(subdir);
             } else {
                 dirs.push(subdir);

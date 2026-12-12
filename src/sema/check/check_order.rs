@@ -15,7 +15,8 @@
 //!   only the callee.
 //! - `checkIndexConstraints` for a class
 
-use super::call::{AllowMembers, SignatureKind};
+use super::call::AllowMembers;
+use super::services::SignatureKind;
 use super::*;
 use crate::bind::{Decl, FnOwner, PatParent};
 use crate::util::FxHashSet;

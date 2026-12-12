@@ -1,5 +1,6 @@
 use bun_lint::prelude::*;
 use bun_lint_eslint::rules::no_magic_numbers::Checker;
+use bun_lint_eslint::rules::no_shadow::Dialect;
 
 /// Disallow magic numbers.
 pub struct NoMagicNumbers(Checker);
@@ -11,7 +12,7 @@ impl Rule for NoMagicNumbers {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        NoMagicNumbers(Checker::new(options, true))
+        NoMagicNumbers(Checker::new(options, Dialect::TypeScriptEslint))
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

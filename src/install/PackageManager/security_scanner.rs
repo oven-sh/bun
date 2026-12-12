@@ -250,7 +250,7 @@ fn scan_installing_scanner_if_needed(
         scan_all,
         seeds,
         original_cwd,
-        false,
+        Attempt::First,
     )? {
         ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
         ScanAttemptResult::NeedsInstall(pkg_id) => {
@@ -265,7 +265,7 @@ fn scan_installing_scanner_if_needed(
                 scan_all,
                 seeds,
                 original_cwd,
-                true,
+                Attempt::AfterInstall,
             )? {
                 ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
                 ScanAttemptResult::NeedsInstall(_) => Err(crate::Error::SecurityScannerRetryFailed),
@@ -656,13 +656,20 @@ fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
     [&source[..index], with, &source[index + placeholder.len()..]].concat()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    /// The scanner was missing and has been installed since.
+    AfterInstall,
+}
+
 fn attempt_security_scan(
     manager: &mut PackageManager,
     security_scanner: &[u8],
     scan_all: bool,
     seeds: &[PackageID],
     original_cwd: &[u8],
-    is_retry: bool,
+    attempt: Attempt,
 ) -> Result<ScanAttemptResult, Error> {
     if manager.options.log_level == crate::package_manager::Options::LogLevel::Verbose {
         bun_core::pretty_errorln!(
@@ -753,7 +760,7 @@ fn attempt_security_scan(
         packages_scanned,
         security_scanner,
         security_scanner_pkg_id,
-        is_retry,
+        attempt,
     )
 }
 
@@ -1054,7 +1061,7 @@ impl<'a> SecurityScanSubprocess<'a> {
         packages_scanned: usize,
         security_scanner: &[u8],
         security_scanner_pkg_id: Option<PackageID>,
-        is_retry: bool,
+        attempt: Attempt,
     ) -> Result<ScanAttemptResult, Error> {
         let Some(status) = self.exit_status.clone() else {
             Output::err_generic(
@@ -1134,7 +1141,7 @@ impl<'a> SecurityScanSubprocess<'a> {
             let (what, err) = match code_str {
                 b"MODULE_NOT_FOUND" => {
                     // Only the first attempt installs it, and only a dependency of the root.
-                    if let (false, Some(pkg_id)) = (is_retry, security_scanner_pkg_id) {
+                    if let (Attempt::First, Some(pkg_id)) = (attempt, security_scanner_pkg_id) {
                         return Ok(ScanAttemptResult::NeedsInstall(pkg_id));
                     }
                     let name = BStr::new(security_scanner);
@@ -1146,7 +1153,7 @@ impl<'a> SecurityScanSubprocess<'a> {
                             ),
                             (name,),
                         );
-                    } else if is_retry {
+                    } else if attempt == Attempt::AfterInstall {
                         Output::err_generic(
                             bun_core::pretty_str!(
                                 stderr,
@@ -1163,10 +1170,9 @@ impl<'a> SecurityScanSubprocess<'a> {
                             (name, name),
                         );
                     }
-                    return Err(if is_retry {
-                        crate::Error::SecurityScannerNotFound
-                    } else {
-                        crate::Error::SecurityScannerNotInDependencies
+                    return Err(match attempt {
+                        Attempt::AfterInstall => crate::Error::SecurityScannerNotFound,
+                        Attempt::First => crate::Error::SecurityScannerNotInDependencies,
                     });
                 }
                 b"INVALID_VERSION" => ("error", crate::Error::InvalidScannerVersion),

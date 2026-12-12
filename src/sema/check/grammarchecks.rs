@@ -624,7 +624,7 @@ impl Checker<'_, '_> {
         let is_ambient = is_ambient(hir, member.flags);
         if is_ambient {
             let is_readonly = member.flags.contains(Flags::READONLY);
-            self.check_ambient_initializer(file, member.init, member.ty, is_readonly, None);
+            self.check_ambient_initializer(file, member.init, member.ty, is_readonly, None, None);
         }
         if !matches!(owner, MemberOwner::Class(_)) || !member.flags.contains(Flags::DEFINITE) {
             return false;
@@ -654,7 +654,7 @@ impl Checker<'_, '_> {
     }
 
     /// `checkAmbientInitializer`. `name` is the position of the variable's name, if it's a plain
-    /// identifier.
+    /// identifier. `unvisited_below` is the start of the declaration, if its check leaves the initializer unvisited.
     fn check_ambient_initializer(
         &mut self,
         file: FileId,
@@ -662,16 +662,25 @@ impl Checker<'_, '_> {
         type_node: TypeNodeId,
         is_const_or_readonly: bool,
         name: Option<u32>,
+        unvisited_below: Option<u32>,
     ) -> bool {
         if initializer.is_none() {
             return false;
         }
         let at = self.span_of_initializer(file, initializer, name);
-        if !is_const_or_readonly || type_node.is_some() {
-            return self.grammar_error_at(at, 1039, &[]);
+        let code = if !is_const_or_readonly || type_node.is_some() {
+            1039
+        } else if self.is_invalid_ambient_initializer(file, initializer) {
+            1254
+        } else {
+            return false;
+        };
+        let from = self.reported.len();
+        let has_reported = self.grammar_error_at(at, code, &[]);
+        if let Some(parent) = unvisited_below {
+            self.keep_reported_by_check_of(from, file, parent);
         }
-        self.is_invalid_ambient_initializer(file, initializer)
-            && self.grammar_error_at(at, 1254, &[])
+        has_reported
     }
 
     /// `checkAmbientInitializer`'s `isInvalidInitializer`.
@@ -752,7 +761,10 @@ impl Checker<'_, '_> {
         if !matches!(list_parent, Kind::ForInStatement | Kind::ForOfStatement) {
             if is_ambient {
                 let is_const_like = !keyword.is_empty();
-                self.check_ambient_initializer(file, node.init, node.ty, is_const_like, name);
+                // `checkVariableLikeDeclaration` doesn't check the initializer of a binding pattern here.
+                let unvisited_below = is_binding_pattern.then_some(hir[node.pat].pos);
+                let (init, ty) = (node.init, node.ty);
+                self.check_ambient_initializer(file, init, ty, is_const_like, name, unvisited_below);
             } else if node.init.is_none() {
                 if is_binding_pattern {
                     return self.early_grammar_error_on_node(file, d, 1182, &[]);

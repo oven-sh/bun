@@ -250,6 +250,23 @@ impl<'s> Checker<'_, 's> {
             || self.is_in_dead_code(pos)
     }
 
+    /// Marks what was reported since `from` as reported by the check of the node at `parent` in `file`, on a child that
+    /// the check leaves unvisited (`Reported::by_another_node`). Not if `checkSourceFile` never visits `parent` either:
+    /// a pass can evaluate a class expression there, and tsc reports nothing for it.
+    pub(super) fn keep_reported_by_check_of(&mut self, from: usize, file: FileId, parent: u32) {
+        let is_never_checked = match self.task.file == Some(file) {
+            true => self.is_never_checked(parent),
+            // Of the walk over another file, this task only knows what a build leaves out.
+            false => self.is_left_out_of_build(file, parent),
+        };
+        if is_never_checked {
+            return;
+        }
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.by_another_node = true;
+        }
+    }
+
     /// Records that `getTypeFromBindingElement` has checked `initializer`, in the parameter `root`.
     pub(super) fn note_checked_with_contextual_type(
         &mut self,

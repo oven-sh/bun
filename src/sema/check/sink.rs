@@ -118,7 +118,8 @@ pub(super) struct Reported {
     /// Once settled, the value of `is_bare` before `end` was filled in.
     pub(super) was_bare: bool,
     /// It was reported by the check of a node other than the one it points at:
-    /// `checkUnusedIdentifiers` for the container of a declaration, `resolveAlias` for a reference.
+    /// `checkUnusedIdentifiers` for the container of a declaration, `resolveAlias` for a reference, the check of a
+    /// class, an interface, a destructuring pattern or an ambient declaration for a child that it leaves unvisited.
     /// It's kept even in a range that `checkSourceFile` never visits.
     pub(super) by_another_node: bool,
     /// It isn't reported if the check of an earlier file got there first and dropped it. See

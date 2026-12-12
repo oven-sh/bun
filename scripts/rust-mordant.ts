@@ -15,11 +15,12 @@
  *   bun run rust:mordant -p bun_paths  # extra args go to `cargo mordant`
  *   bun run rust:mordant:baseline      # regenerate mordant-baseline.toml
  *   bun run rust:mordant:test          # mordant's own tests and lints
+ *   bun run rust:mordant --build       # only build mordant
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "..");
@@ -41,7 +42,9 @@ const toolchain: string = (Bun.TOML.parse(readFileSync(join(source, "rust-toolch
 function run(cmd: string, args: string[], env: Record<string, string> = {}, cwd = repo): number {
   console.log(`\x1b[36m[mordant]\x1b[0m ${cmd} ${args.join(" ")}`);
   const all = { ...process.env, RUSTUP_TOOLCHAIN: toolchain, ...env };
-  return spawnSync(cmd, args, { stdio: "inherit", cwd, env: all }).status ?? 1;
+  const { status, error } = spawnSync(cmd, args, { stdio: "inherit", cwd, env: all });
+  if (error) console.error(`rust-mordant: ${error.message}`);
+  return status ?? 1;
 }
 
 function must(status: number) {
@@ -64,22 +67,28 @@ if (spawnSync("rustup", ["run", toolchain, "rustc", "-V"]).status !== 0) {
 must(run("rustup", ["component", "add", ...components]));
 must(run("rustup", ["target", "add", ...TARGETS]));
 
+// Named, so that a `build.target` in a cargo config moves neither the platform nor the directory of the binaries.
+const host = spawnSync("rustup", ["run", toolchain, "rustc", "--print", "host-tuple"], {
+  encoding: "utf8",
+}).stdout.trim();
+
 if (isTest) {
   // Outside the repository: the tests write workspaces under the target directory, and
   // mordant looks for a baseline upward from there, where it would find this repository's.
-  const env = { CARGO_TARGET_DIR: join(tmpdir(), "bun-mordant-test") };
+  const env = { CARGO_TARGET_DIR: join(homedir(), ".cache/bun-mordant-test"), CARGO_BUILD_TARGET: host };
   must(run("cargo", ["fmt", "--check"], env, source));
   must(run("cargo", ["test", "--locked"], env, source));
   must(run("cargo", ["clippy", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
-  const itself = join(env.CARGO_TARGET_DIR, "debug/cargo-mordant");
+  const itself = join(env.CARGO_TARGET_DIR, host, "debug/cargo-mordant");
   process.exit(run(itself, ["mordant", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source));
 }
 
 // CI caches the two binaries and names their directory.
-const bin = process.env.MORDANT_BIN_DIR ?? join(source, "target/release");
+const bin = resolve(repo, process.env.MORDANT_BIN_DIR ?? join(source, "target", host, "release"));
 if (process.env.MORDANT_BIN_DIR === undefined) {
-  must(run("cargo", ["build", "--release", "--locked", "--target-dir", "target"], {}, source));
+  must(run("cargo", ["build", "--release", "--locked", "--target-dir", "target", "--target", host], {}, source));
 }
+if (args.includes("--build")) process.exit(0);
 
 if (!args.includes("--baseline")) {
   process.exit(mordant(TARGETS, ["--keep-going", ...args]));

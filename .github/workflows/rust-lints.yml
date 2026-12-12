@@ -133,25 +133,20 @@ jobs:
     if: github.event_name != 'merge_group'
     # Advisory while the pack is new: shows up on the PR, does not block it.
     continue-on-error: true
+    env:
+      BIN: tools/mordant/target/x86_64-unknown-linux-gnu/release
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Read mordant's toolchain
-        # mordant links this nightly's rustc, so it is also the compiler that
-        # checks this workspace while the lints run.
-        run: echo "MORDANT_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' tools/mordant/rust-toolchain)" >> "$GITHUB_ENV"
-
       - name: Setup
         uses: ./.github/actions/rust-lint-setup
         with:
           bun-version: ${{ env.BUN_VERSION }}
           llvm-version: ${{ env.LLVM_VERSION_MAJOR }}
-          toolchain: ${{ env.MORDANT_TOOLCHAIN }}
-          # What building against rustc's own crates (`rustc_private`) needs.
-          components: rustc-dev llvm-tools-preview
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           targets: codegen clone-lolhtml clone-rust-argon2
           webkit-generators-only: "1"
 
@@ -162,13 +157,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/cargo-mordant
-            ~/.cargo/bin/mordant-driver
+            ${{ env.BIN }}/cargo-mordant
+            ${{ env.BIN }}/mordant-driver
           key: mordant-bin-${{ runner.os }}-${{ hashFiles('tools/mordant/**') }}
 
       - name: Build the mordant binaries
         if: steps.mordant-bin.outputs.cache-hit != 'true'
-        run: cargo +"$MORDANT_TOOLCHAIN" install --locked --path tools/mordant
+        run: bun scripts/rust-mordant.ts --build
 
       - name: Save the mordant binaries
         # Here, and not in the post step of actions/cache, which a failed job
@@ -178,13 +173,13 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.cargo/bin/cargo-mordant
-            ~/.cargo/bin/mordant-driver
+            ${{ env.BIN }}/cargo-mordant
+            ${{ env.BIN }}/mordant-driver
           key: ${{ steps.mordant-bin.outputs.cache-primary-key }}
 
       - name: mordant
         # scripts/rust-mordant.ts names the targets (Linux, Windows and macOS
-        # in one run) and installs their std, so that the job and `bun run
-        # rust:mordant` cannot drift apart. `cargo mordant` exits with 101 when
+        # in one run) and installs mordant's nightly, so that the job and `bun
+        # run rust:mordant` cannot drift apart. `cargo mordant` exits with 101 when
         # any crate has more findings than mordant-baseline.toml allows.
-        run: MORDANT_BIN_DIR=~/.cargo/bin bun scripts/rust-mordant.ts
+        run: MORDANT_BIN_DIR="$BIN" bun scripts/rust-mordant.ts

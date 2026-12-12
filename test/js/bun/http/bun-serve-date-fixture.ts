@@ -1,7 +1,9 @@
 // Server for bun-serve-date.test.ts. PROTOCOL picks what it speaks: "http1.1" is plain HTTP, "http2" is TLS with
-// ALPN h2, and "http3" is QUIC with no TCP listener. With UNREF the server does not keep the process alive, which
-// `bun --hot` does by itself. Every response carries x-now, the clock of this process when the handler ran.
-// Prints the port once it listens, and stops when stdin ends.
+// ALPN h2, and "http3" is QUIC with no TCP listener. Every response carries x-now, the clock of this process when
+// the handler ran. Prints the port once it listens, and stops when stdin ends.
+//
+// UNREF and UNHANDLED_REJECTION are for `bun --hot`, which keeps the process alive after either: the server does
+// not keep the process alive, or a promise is rejected with no handler. The test ends that process.
 const protocol = process.env.PROTOCOL;
 
 const server = Bun.serve({
@@ -17,6 +19,8 @@ console.log(server.port);
 
 if (process.env.UNREF) {
   server.unref();
+} else if (process.env.UNHANDLED_REJECTION) {
+  Promise.reject(new Error("rejected for bun-serve-date.test.ts"));
 } else {
   // Bun.stdin and not process.stdin: node's streams take about a second to load on a debug build.
   for await (const _ of Bun.stdin.stream()) {

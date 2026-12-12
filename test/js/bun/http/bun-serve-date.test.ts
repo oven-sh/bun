@@ -126,13 +126,18 @@ describe.concurrent("Date header is current after the server was idle", () => {
     expect(await server.exited).toBe(0);
   });
 
-  // A timer used to refresh the header, and the timers of a process that `bun --hot` alone keeps alive never ran.
-  test("with bun --hot and a server that does not keep the process alive", async () => {
+  // A timer used to refresh the header. After either of these, `bun --hot` keeps the process alive in a wait that
+  // runs no timers.
+  test.each([
+    ["a server that does not keep the process alive", "UNREF"],
+    ["an unhandled rejection", "UNHANDLED_REJECTION"],
+  ])("with bun --hot and %s", async (_, shape) => {
     await using server = Bun.spawn({
       cmd: [bunExe(), "--hot", fixture],
-      env: { ...env, PROTOCOL: "http1.1", UNREF: "1" },
+      env: { ...env, PROTOCOL: "http1.1", [shape]: "1" },
       stdout: "pipe",
-      stderr: "inherit",
+      // The rejection is printed.
+      stderr: "ignore",
     });
     const origin = `http://127.0.0.1:${Number(await lineReader(server.stdout)())}/`;
 

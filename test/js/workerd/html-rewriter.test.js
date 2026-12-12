@@ -3743,6 +3743,99 @@ describe("tagName, endTag.name, and comment.text setters", () => {
   });
 });
 
+// "Raw Text Elements" in docs/runtime/html-rewriter.mdx and the JSDoc of Element.tagName and
+// Element.removeAndKeepContent() state what this block pins.
+describe("raw text elements", () => {
+  const contents = "<img src=x onerror=run()>a &amp; b<i>y</i>";
+
+  // Reports the output and every element handler call for a tag inside the rewritten element.
+  function rewrite(html, selector, element) {
+    const calls = [];
+    const output = new HTMLRewriter()
+      .on(selector, { element })
+      .on("img, i, g", {
+        element(el) {
+          calls.push(el.tagName);
+        },
+      })
+      .transform(html);
+    return { output, calls };
+  }
+  const untouched = () => {};
+  const removeAndKeepContent = el => {
+    el.removeAndKeepContent();
+  };
+  const renameTo = name => el => {
+    el.tagName = name;
+  };
+  const remove = el => {
+    el.remove();
+  };
+
+  it.each(["script", "style", "textarea", "title", "noscript", "iframe", "xmp", "noembed", "noframes"])(
+    "the contents of <%s> are text",
+    name => {
+      const html = `<p>before</p><${name}>${contents}</${name}><p>after</p>`;
+      expect({
+        untouched: rewrite(html, name, untouched),
+        removeAndKeepContent: rewrite(html, name, removeAndKeepContent),
+        tagName: rewrite(html, name, renameTo("div")),
+        remove: rewrite(html, name, remove),
+      }).toEqual({
+        untouched: { output: html, calls: [] },
+        removeAndKeepContent: { output: `<p>before</p>${contents}<p>after</p>`, calls: [] },
+        tagName: { output: `<p>before</p><div>${contents}</div><p>after</p>`, calls: [] },
+        remove: { output: "<p>before</p><p>after</p>", calls: [] },
+      });
+    },
+  );
+
+  it("the rest of the input is the text of <plaintext>", () => {
+    const rest = `${contents}</plaintext><p>after</p>`;
+    const html = `<p>before</p><plaintext>${rest}`;
+    expect({
+      untouched: rewrite(html, "plaintext", untouched),
+      removeAndKeepContent: rewrite(html, "plaintext", removeAndKeepContent),
+      tagName: rewrite(html, "plaintext", renameTo("div")),
+      remove: rewrite(html, "plaintext", remove),
+    }).toEqual({
+      untouched: { output: html, calls: [] },
+      removeAndKeepContent: { output: `<p>before</p>${rest}`, calls: [] },
+      tagName: { output: `<p>before</p><div>${rest}`, calls: [] },
+      remove: { output: "<p>before</p>", calls: [] },
+    });
+  });
+
+  it("the contents of a <div> are markup, also after a rename to textarea", () => {
+    const html = `<div>${contents}</div>`;
+    expect({
+      untouched: rewrite(html, "div", untouched),
+      tagName: rewrite(html, "div", renameTo("textarea")),
+    }).toEqual({
+      untouched: { output: html, calls: ["img", "i"] },
+      tagName: { output: `<textarea>${contents}</textarea>`, calls: ["img", "i"] },
+    });
+  });
+
+  it.each(["svg", "math"])("inside <%s> the contents of these elements are markup", ns => {
+    const calls = ["style", "script", "title", "textarea"].map(
+      name => rewrite(`<${ns}><${name}><g></g></${name}></${ns}>`, name, untouched).calls,
+    );
+    expect(calls).toEqual([["g"], ["g"], ["g"], ["g"]]);
+  });
+
+  it("the example in the docs", () => {
+    const input = "<textarea><img src=x onerror=run()></textarea>";
+    expect({
+      removeAndKeepContent: rewrite(input, "textarea", removeAndKeepContent),
+      tagName: rewrite(input, "textarea", renameTo("div")),
+    }).toEqual({
+      removeAndKeepContent: { output: "<img src=x onerror=run()>", calls: [] },
+      tagName: { output: "<div><img src=x onerror=run()></div>", calls: [] },
+    });
+  });
+});
+
 // `transform(await fetch(url)).text()` never stores the output Response, and
 // the upstream ByteStream dispatches in via a SinkHandle raw pointer between
 // event-loop turns, so the input source's `sinkOwner` slot is what keeps the

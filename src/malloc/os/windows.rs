@@ -1,7 +1,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
 
 use super::patience::{self, Patience};
 use super::{ProcessInfo, Purged};
@@ -216,7 +216,9 @@ fn longest_wait(size: usize) -> u64 {
 
 /// Repeats `attempt`, which just failed to allocate `size` bytes that the caller cannot do without. It must hold no lock.
 pub(crate) fn outlast_refusal<T>(size: usize, attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    patience::outlast(longest_wait(size), attempt)
+    static WITHOUT_RECORD: AtomicU64 = AtomicU64::new(0);
+    let waits_from = Thread::current().map_or(&WITHOUT_RECORD, |it| &it.waits_from);
+    patience::outlast(longest_wait(size), waits_from, attempt)
 }
 
 fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {

@@ -56,19 +56,32 @@ impl Patience {
 
 /// For a caller that cannot go on without the memory, whose `attempt` was just refused: the process may end here, so it
 /// waits even for a limit that has stayed. It must hold no lock, since others may be about to free memory.
-pub(super) fn outlast<T>(milliseconds: u64, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
-    let deadline = super::now() + milliseconds;
+///
+/// A thread that waited in vain and is still there could go on. `waits_from` is that thread's: when it may wait again.
+pub(super) fn outlast<T>(
+    milliseconds: u64,
+    waits_from: &AtomicU64,
+    mut attempt: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let start = super::now();
+    if milliseconds == 0 || start < waits_from.get() {
+        return None;
+    }
+    let deadline = start + milliseconds;
     while super::now() < deadline {
         super::wait(&AtomicU32::new(0), 0, Some(20));
         if let result @ Some(_) = attempt() {
             return result;
         }
     }
+    waits_from.set(super::now() + REMEMBERED_FOR);
     None
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use core::sync::atomic::AtomicU64;
+
     use super::{Patience, outlast};
 
     fn outlasts_a_refusal(patience: &Patience, total: usize) -> bool {
@@ -102,8 +115,11 @@ mod tests {
         };
         assert_eq!(allocate(), None);
         assert_eq!(allocate(), None);
-        assert_eq!(outlast(10_000, &mut allocate), Some(()));
-        assert_eq!(outlast(0, || Some(())), None);
-        assert_eq!(outlast(30, || None::<()>), None);
+        let waits_from = AtomicU64::new(0);
+        assert_eq!(outlast(10_000, &waits_from, &mut allocate), Some(()));
+        assert_eq!(outlast(0, &waits_from, || Some(())), None);
+        assert_eq!(outlast(30, &waits_from, || None::<()>), None);
+        assert_eq!(outlast(10_000, &waits_from, || Some(())), None);
+        assert_eq!(outlast(10_000, &AtomicU64::new(0), || Some(())), Some(()));
     }
 }

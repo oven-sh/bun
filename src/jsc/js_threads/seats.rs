@@ -1,0 +1,738 @@
+//! An event loop for each of the Threads that share a VM.
+//!
+//! A seat is what a Thread has started: its tasks, timers and references to the loop. That of the
+//! running Thread is in the VM, where it is without threads, and is swapped out when another Thread
+//! needs the VM. Threads that have started nothing use one seat, until one of them claims it.
+//! A seat has a uSockets loop of its own, and so descriptors, only if it polls something.
+//! Until then it can have another one after any script or wait, so none may be kept across those.
+
+use core::any::Any;
+use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+
+use bun_collections::HashMap;
+use bun_core::Timespec;
+use bun_core::js_threads::SeatId;
+use bun_event_loop::ConcurrentTask::{OwnedConcurrentTask, Queue as ConcurrentQueue};
+use bun_threading::Guarded;
+use bun_uws::{Loop, SocketGroup, ThreadLoop};
+
+use super::runner::{did_post_task, with_thread_set_aside};
+use crate::VM;
+use crate::event_loop::QueuesOfThread;
+use crate::rare_data::SocketGroups;
+use crate::virtual_machine::{VirtualMachine, runtime_hooks};
+use crate::webcore::DomContext;
+
+unsafe extern "C" {
+    safe fn Bun__JSThreads__waitForEvents(vm: &VM, descriptor: isize, seconds: f64) -> bool;
+    safe fn Bun__JSThreads__isBeingTerminated(vm: &VM) -> bool;
+    fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
+    safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
+    safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
+    #[cfg(windows)]
+    safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
+    #[cfg(not(windows))]
+    safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
+    safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
+    safe fn uws_set_loop(loop_: &ThreadLoop);
+}
+
+/// How other threads reach a seat. It lives as long as its VM.
+#[derive(Default)]
+pub struct Inbox {
+    news: AtomicUsize,
+    tasks: ConcurrentQueue,
+    state: Guarded<InboxState>,
+}
+
+#[derive(Default)]
+struct InboxState {
+    refs: i32,
+    is_closed: bool,
+    mailbox: Option<NonNull<c_void>>,
+    /// The mailbox's `JSThread`. Only a thread with heap access reads it, and the `JSThread` is running until the
+    /// mailbox is taken out.
+    thread: Option<NonNull<c_void>>,
+    polled_loop: Option<&'static ThreadLoop>,
+}
+
+// SAFETY: another thread only wakes the mailbox or the loop, and holds the lock meanwhile.
+// - It gets here through `Shared::deliver_to`, `add_keep_alive_of` or `Owner::post`, with a `Ticket` or an `Access` of
+//   this VM. `close_and_wait` waits for those and admits no more, and only then are the loops and the inbox freed.
+// - The mailbox ends earlier, with its Thread. A Thread that has put it here cannot end but through
+//   `run_until_thread_ends`, which takes it out under the lock.
+unsafe impl Send for InboxState {}
+
+impl Inbox {
+    pub(super) fn thread(&self) -> Option<NonNull<c_void>> {
+        self.state.lock().thread
+    }
+
+    /// Gives the task back if the seat is not in use.
+    ///
+    /// # Safety
+    /// `vm` is the VM of the seat, and alive. Any thread.
+    #[cold]
+    pub(crate) unsafe fn deliver(
+        &self,
+        vm: *const VirtualMachine,
+        task: OwnedConcurrentTask,
+    ) -> Option<OwnedConcurrentTask> {
+        let state = self.state.lock();
+        if state.is_closed || task.tag().is_plugin_request() {
+            return Some(task);
+        }
+        self.tasks.push(task);
+        if !self.wake(&state) {
+            // SAFETY: fn contract.
+            unsafe { did_post_task(vm) };
+        }
+        None
+    }
+
+    #[cold]
+    pub(crate) fn add_keep_alive(&self, delta: i32) {
+        let mut state = self.state.lock();
+        state.refs += delta;
+        self.wake(&state);
+    }
+
+    fn wake(&self, state: &InboxState) -> bool {
+        let had_news = self.news.fetch_add(1, Ordering::SeqCst) > 0;
+        match (state.mailbox, state.polled_loop) {
+            (None, _) => return false,
+            _ if had_news => {}
+            (_, Some(loop_)) => loop_.wakeup(),
+            // SAFETY: it is taken out, under the lock, before its Thread ends.
+            (Some(mailbox), None) => unsafe { Bun__JSThreads__ring(mailbox) },
+        }
+        true
+    }
+}
+
+struct Poller {
+    loop_: &'static ThreadLoop,
+    /// Of clients and for IPC. The VM's first loop has those of `RareData`.
+    groups: Option<(SocketGroups, SocketGroup)>,
+    /// One can be registered again at any time.
+    #[cfg(not(windows))]
+    had_file_poll: Cell<bool>,
+}
+
+impl Poller {
+    #[cfg(not(windows))]
+    fn has_idle_polls(&self) -> bool {
+        self.had_file_poll
+            .update(|had| had | bun_core::js_threads::DID_MAKE_FILE_POLL.take());
+        self.had_file_poll.get()
+    }
+
+    /// A handle stays with the port that it has been bound to.
+    #[cfg(windows)]
+    fn has_idle_polls(&self) -> bool {
+        self.loop_.port().is_in_use()
+    }
+
+    fn wake_owner_when_ready(&self, vm: &VirtualMachine, id: u64) {
+        #[cfg(not(windows))]
+        Bun__JSThreads__wakeOwnerWhenReadable(vm.jsc_vm(), id, self.loop_.fd());
+        #[cfg(windows)]
+        {
+            let vm = vm.handle_ref().clone();
+            self.loop_.port().stop_watching();
+            self.loop_.port().try_watch(move || {
+                let task = Bun__JSThreads__createEmptyTask();
+                super::Owner { vm, id }.post::<crate::cpp_task::CppTask>(task);
+            });
+        }
+    }
+
+    fn is_in_use(&self) -> bool {
+        // A reference counts as both.
+        self.has_idle_polls()
+            || self.loop_.poll_count() != self.loop_.active_count().cast_signed()
+            || !self.loop_.internal_loop_data.head().is_null()
+            || self.loop_.has_quic()
+    }
+}
+
+/// Changes when something is tied to the loop that does not count among its polls yet.
+#[inline]
+pub(super) fn count_idle_polls() -> usize {
+    #[cfg(windows)]
+    return seats().poller.get().loop_.port().user_count();
+    #[cfg(not(windows))]
+    return usize::from(bun_core::js_threads::DID_MAKE_FILE_POLL.get());
+}
+
+#[derive(Default)]
+struct Seat {
+    id: SeatId,
+    inbox: Inbox,
+    is_claimed: Cell<bool>,
+    /// The ID of its Thread, or of the one whose heir that is.
+    owner: Cell<u64>,
+    poller: Cell<Option<&'static Poller>>,
+    // These are empty while it is in the VM.
+    refs: Cell<u32>,
+    queues: QueuesOfThread,
+    active_tasks: Cell<usize>,
+    child_workers: Cell<crate::web_worker::Children>,
+    of_runtime: RefCell<Option<Box<dyn Any>>>,
+}
+
+struct Seats {
+    all: RefCell<Vec<&'static Seat>>,
+    free: RefCell<Vec<&'static Seat>>,
+    current: Cell<&'static Seat>,
+    pollers: RefCell<Vec<&'static Poller>>,
+    free_pollers: RefCell<Vec<&'static Poller>>,
+    /// With what outlives its Thread, as a child process does. By owner.
+    pollers_for_heirs: RefCell<HashMap<u64, VecDeque<&'static Poller>>>,
+    poller: Cell<&'static Poller>,
+    #[cfg(not(windows))]
+    suspended_dispatches: Cell<u32>,
+}
+
+#[thread_local]
+static SEATS: Cell<Option<&'static Seats>> = Cell::new(None);
+
+fn seats() -> &'static Seats {
+    SEATS.get().expect("the VM of a Thread has seats")
+}
+
+impl Seats {
+    fn claim_poller(&self) {
+        let (seat, poller) = (self.current.get(), self.poller.get());
+        if seat.poller.replace(Some(poller)).is_none() {
+            seat.inbox.state.lock().polled_loop = Some(poller.loop_);
+        }
+    }
+
+    fn polls(&self) -> bool {
+        if self.poller.get().is_in_use() {
+            self.claim_poller();
+        }
+        self.current.get().poller.get().is_some()
+    }
+
+    fn create_seat(&self) -> &'static Seat {
+        let mut all = self.all.borrow_mut();
+        let seat = &*Box::leak(Box::new(Seat {
+            id: SeatId::from_index(all.len() as u32),
+            ..Seat::default()
+        }));
+        all.push(seat);
+        seat
+    }
+
+    fn create_poller(&self, vm: &VirtualMachine) -> &'static Poller {
+        let loop_ = uws_create_unopened_loop();
+        vm.event_loop().as_handle().set_as_parent_of(loop_);
+        (loop_.internal_loop_data.jsc_vm).set(ptr::from_ref(vm.jsc_vm()).cast());
+        let poller = Box::leak(Box::new(Poller {
+            loop_,
+            groups: Some((SocketGroups::new(), SocketGroup::default())),
+            #[cfg(not(windows))]
+            had_file_poll: Cell::new(false),
+        }));
+        self.pollers.borrow_mut().push(poller);
+        poller
+    }
+
+    fn take_free_poller(&self, vm: &VirtualMachine) -> &'static Poller {
+        let free = self.free_pollers.borrow_mut().pop();
+        free.unwrap_or_else(|| self.create_poller(vm))
+    }
+
+    fn install_poller(&self, vm: &VirtualMachine, poller: &'static Poller) {
+        self.poller.set(poller);
+        uws_set_loop(poller.loop_);
+        vm.event_loop_handle.set(Some(poller.loop_));
+        vm.event_loop().uws_loop.set(Some(poller.loop_));
+    }
+
+    /// Of a seat that no Thread has. Its references stay with the seat.
+    fn replace_poller(&self, vm: &VirtualMachine, new: &'static Poller) -> &'static Poller {
+        let (seat, old) = (self.current.get(), self.poller.get());
+        let refs = old.loop_.active.take();
+        old.loop_.num_polls.update(|n| n - refs.cast_signed());
+        new.loop_.num_polls.update(|n| n + refs.cast_signed());
+        new.loop_.active.update(|n| n + refs);
+        seat.poller.set(None);
+        seat.inbox.state.lock().polled_loop = None;
+        self.install_poller(vm, new);
+        old
+    }
+
+    fn switch_to(&self, vm: &VirtualMachine, to: &'static Seat) {
+        let (from, poller) = (self.current.get(), self.poller.get());
+        vm.event_loop().apply_concurrent_ref_delta();
+        poller.loop_.unref_count(vm.take_pending_unref());
+        if self.polls() {
+            #[cfg(not(windows))]
+            (self.suspended_dispatches).update(|n| n + u32::from(poller.loop_.is_dispatching()));
+        } else {
+            from.refs.set(poller.loop_.active.take());
+            poller.loop_.num_polls.set(0);
+            self.free_pollers.borrow_mut().push(poller);
+        }
+
+        for seat in [from, to] {
+            vm.event_loop().swap_queues(&seat.queues);
+            vm.active_tasks.swap(&seat.active_tasks);
+            (seat.child_workers).set(vm.child_workers.replace(seat.child_workers.take()));
+            if let Some(hooks) = runtime_hooks() {
+                (hooks.swap_seat)(&mut seat.of_runtime.borrow_mut());
+            }
+        }
+
+        let poller = match to.poller.get() {
+            Some(own) => {
+                #[cfg(not(windows))]
+                (self.suspended_dispatches).update(|n| n - u32::from(own.loop_.is_dispatching()));
+                own
+            }
+            None => {
+                let poller = self.take_free_poller(vm);
+                (poller.loop_.num_polls).update(|n| n + to.refs.get().cast_signed());
+                poller.loop_.active.set(to.refs.take());
+                poller
+            }
+        };
+        self.install_poller(vm, poller);
+        self.current.set(to);
+        vm.inbox.set(Some(&to.inbox));
+        to.id.make_current();
+    }
+}
+
+pub(super) fn create(vm: &VirtualMachine) {
+    let seat = &*Box::leak(Box::<Seat>::default());
+    let poller = &*Box::leak(Box::new(Poller {
+        loop_: Loop::get(),
+        groups: None,
+        #[cfg(not(windows))]
+        had_file_poll: Cell::new(false),
+    }));
+    vm.inbox.set(Some(&seat.inbox));
+    (vm.event_loop().deferred_tasks.unregister_elsewhere).set(Some(unregister_deferred_task));
+    SEATS.set(Some(Box::leak(Box::new(Seats {
+        all: RefCell::new(vec![seat]),
+        free: RefCell::default(),
+        current: Cell::new(seat),
+        pollers: RefCell::new(vec![poller]),
+        free_pollers: RefCell::default(),
+        pollers_for_heirs: RefCell::default(),
+        poller: Cell::new(poller),
+        #[cfg(not(windows))]
+        suspended_dispatches: Cell::new(0),
+    }))));
+}
+
+/// From here on the VM has one event loop.
+pub(super) fn will_destroy_vm(vm: &VirtualMachine) {
+    vm.owners.close(vm);
+    let seats = seats();
+    debug_assert!((seats.all.borrow().iter()).all(|it| it.inbox.state.lock().mailbox.is_none()));
+    // For `visit_others_that_poll`.
+    #[cfg(windows)]
+    for poller in seats.pollers_for_heirs.take().values().flatten() {
+        poller.loop_.port().stop_watching();
+        seats.create_seat().poller.set(Some(poller));
+    }
+    let enter = |seat: &'static Seat| {
+        let last = seats.current.get();
+        if !ptr::eq(last, seat) {
+            seats.switch_to(vm, seat);
+            Bun__JSThreads__switchContext(vm.jsc_vm(), last.id.index(), seat.id.index());
+        }
+        close(vm, last);
+    };
+    let all = seats.all.borrow().clone();
+    // The Threads that `process.exit()` has ended have left everything open.
+    if !vm.script_allowed() {
+        for &seat in &all[1..] {
+            enter(seat);
+            vm.close_what_js_thread_left_open();
+        }
+    }
+    enter(all[0]);
+}
+
+/// With that of the current seat, while there still is a `VirtualMachine`.
+pub(crate) fn drop_runtime_states() {
+    for seat in seats().all.borrow().iter() {
+        drop(seat.of_runtime.take());
+    }
+}
+
+/// # Safety
+/// The VM has been freed, and with it the current loop.
+pub(super) unsafe fn destroy() {
+    // SAFETY: each is a leaked box, and by fn contract nothing refers to it.
+    unsafe {
+        let seats = Box::from_raw(ptr::from_ref(seats()).cast_mut());
+        SEATS.set(None);
+        for poller in seats.pollers.take() {
+            if !ptr::eq(poller, seats.poller.get()) {
+                uws_set_loop(poller.loop_);
+                bun_uws::us_internal_free_closed_sockets(poller.loop_);
+                bun_uws::free_thread_loop();
+            }
+            drop(Box::from_raw(ptr::from_ref(poller).cast_mut()));
+        }
+        for seat in seats.all.take() {
+            drop(Box::from_raw(ptr::from_ref(seat).cast_mut()));
+        }
+    }
+}
+
+/// Leaves the tasks that came after its Thread had ended to the current seat.
+fn close(vm: &VirtualMachine, seat: &Seat) {
+    seat.inbox.state.lock().is_closed = true;
+    vm.event_loop().take_queues(&seat.queues);
+    for task in seat.inbox.tasks.pop_batch() {
+        vm.event_loop().enqueue_task(task);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__claimEventLoop(
+    mailbox: NonNull<c_void>,
+    thread: Option<NonNull<c_void>>,
+    id: u64,
+) -> *const c_void {
+    let seat = seats().current.get();
+    seat.is_claimed.set(true);
+    let mut state = seat.inbox.state.lock();
+    (state.mailbox, state.thread) = (Some(mailbox), thread);
+    drop(state);
+    if seat.owner.get() == 0 {
+        seat.owner.set(id);
+    }
+    let vm = VirtualMachine::get();
+    vm.owners.add(vm, seat.owner.get(), &seat.inbox);
+    ptr::from_ref(seat).cast()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__becomeHeir() {
+    let (vm, seats) = (VirtualMachine::get(), seats());
+    let Some(owner) = vm.owners.take_one_in_need_of_heir() else {
+        return;
+    };
+    let mut all = seats.pollers_for_heirs.borrow_mut();
+    if let Some(poller) = all.get_mut(&owner).and_then(VecDeque::pop_front) {
+        #[cfg(windows)]
+        poller.loop_.port().stop_watching();
+        let unused = seats.replace_poller(vm, poller);
+        seats.free_pollers.borrow_mut().push(unused);
+    }
+    seats.current.get().owner.set(owner);
+    super::runner::will_use_event_loop();
+}
+
+pub(super) fn may_have_file_polls() -> bool {
+    let poller = seats().poller.get();
+    #[cfg(windows)]
+    return poller.loop_.port().has_requests_with_callbacks();
+    #[cfg(not(windows))]
+    return poller.has_idle_polls() && poller.loop_.poll_count() > 0;
+}
+
+/// Those of a port are short, and watching it does not tell when they are over.
+#[cfg(windows)]
+pub(super) fn has_delayed_requests() -> bool {
+    may_have_file_polls() && seats().poller.get().loop_.port().next_due_ns().is_some()
+}
+
+/// The Thread of `owner` has released the seat.
+pub(super) fn leave_file_polls_to_heir(vm: &VirtualMachine, owner: u64) {
+    let seats = seats();
+    let mut all = seats.pollers_for_heirs.borrow_mut();
+    let mut pollers = all.remove(&owner).unwrap_or_default();
+    if may_have_file_polls() {
+        pollers.push_back(seats.replace_poller(vm, seats.take_free_poller(vm)));
+    }
+    for poller in &pollers {
+        poller.wake_owner_when_ready(vm, owner);
+    }
+    if !pollers.is_empty() {
+        all.insert(owner, pollers);
+    }
+}
+
+/// 0 if the current Thread has no event loop.
+// HOST_EXPORT(Bun__JSThreads__ownerOfSeat, c)
+pub fn owner() -> u64 {
+    SEATS
+        .get()
+        .map_or(0, |seats| seats.current.get().owner.get())
+}
+
+/// False if something has come, unless that is to be ignored.
+pub(super) fn try_release(despite_news: bool) -> bool {
+    let inbox = &seats().current.get().inbox;
+    (VirtualMachine::get().owners).remove_if(owner(), inbox, || try_release_inbox(despite_news))
+}
+
+fn try_release_inbox(despite_news: bool) -> bool {
+    let seats = seats();
+    let seat = seats.current.get();
+    let mut state = seat.inbox.state.lock();
+    if has_news() && !despite_news {
+        return false;
+    }
+    (state.mailbox, state.thread) = (None, None);
+    seat.is_claimed.set(false);
+    seat.owner.set(0);
+    if !seats.poller.get().is_in_use() {
+        state.polled_loop = None;
+        seat.poller.set(None);
+    }
+    true
+}
+
+/// # Safety
+/// `to` is null, or what `Bun__JSThreads__claimEventLoop` has returned on this VM.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__switchToEventLoop(to: *const c_void) {
+    let (vm, seats) = (VirtualMachine::get(), seats());
+    let from = seats.current.get();
+    // SAFETY: fn contract.
+    let known = unsafe { to.cast::<Seat>().as_ref() }.or_else(|| {
+        let free = seats.free.borrow_mut().pop()?;
+        free.inbox.state.lock().is_closed = false;
+        Some(free)
+    });
+    let to = known.unwrap_or_else(|| seats.create_seat());
+    seats.switch_to(vm, to);
+    Bun__JSThreads__switchContext(vm.jsc_vm(), from.id.index(), to.id.index());
+    if !to.is_claimed.get() {
+        take_news(vm);
+    }
+    if !from.is_claimed.get() {
+        close(vm, from);
+        seats.free.borrow_mut().push(from);
+    }
+}
+
+#[inline]
+pub(super) fn has_news() -> bool {
+    count_news() > 0
+}
+
+#[inline]
+pub(super) fn count_news() -> usize {
+    seats().current.get().inbox.news.load(Ordering::SeqCst)
+}
+
+pub(super) fn take_news(vm: &VirtualMachine) {
+    if !has_news() {
+        return;
+    }
+    let (inbox, event_loop) = (&seats().current.get().inbox, vm.event_loop());
+    let mut state = inbox.state.lock();
+    inbox.news.store(0, Ordering::SeqCst);
+    (event_loop.concurrent_ref).fetch_add(core::mem::take(&mut state.refs), Ordering::SeqCst);
+    drop(state);
+    for task in inbox.tasks.pop_batch() {
+        event_loop.enqueue_task(task);
+    }
+}
+
+/// Whether anything on this thread can belong to another seat than the current one.
+#[inline]
+pub fn are_several() -> bool {
+    super::enabled() && (SEATS.get()).is_some_and(|seats| seats.all.borrow().len() > 1)
+}
+
+fn seat_with(id: SeatId) -> Option<&'static Seat> {
+    SEATS.get()?.all.borrow().get(id.index() as usize).copied()
+}
+
+/// For taking back what another Thread has started. `f` must not run script.
+#[cold]
+pub fn visit(id: SeatId, f: &mut dyn FnMut()) {
+    let Some(seat) = seat_with(id).filter(|_| id != SeatId::current()) else {
+        return f();
+    };
+    let (vm, seats) = (VirtualMachine::get(), seats());
+    let own = seats.current.get();
+    seats.switch_to(vm, seat);
+    f();
+    seats.switch_to(vm, own);
+    seat.inbox.add_keep_alive(0);
+}
+
+fn others() -> impl Iterator<Item = &'static Seat> {
+    let all = (0..).map_while(|index| seat_with(SeatId::from_index(index)));
+    all.filter(|seat| seat.id != SeatId::current())
+}
+
+/// Calls `f` with each other seat in the VM.
+pub fn visit_others(f: &mut dyn FnMut()) {
+    others().for_each(|seat| visit(seat.id, f));
+}
+
+/// Calls `f` with each other seat that has a uSockets loop in the VM.
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn visit_others_that_poll(f: &mut dyn FnMut()) {
+    for seat in others().filter(|seat| seat.poller.get().is_some()) {
+        visit(seat.id, f);
+    }
+}
+
+pub fn is_claimed(id: SeatId) -> bool {
+    seat_with(id).is_some_and(|seat| seat.is_claimed.get())
+}
+
+/// A finalizer runs on any Thread of the VM.
+fn unregister_deferred_task(context: Option<NonNull<c_void>>) -> bool {
+    (seats().all.borrow().iter()).any(|seat| seat.queues.deferred_tasks.unregister_task(context))
+}
+
+/// Whether what that seat has opened is among what is being closed.
+// HOST_EXPORT(Bun__JSThreads__isClosingSeat, c)
+pub fn is_closing(index: u32) -> bool {
+    !are_several() || !is_claimed(SeatId::from_index(index)) || index == SeatId::current().index()
+}
+
+// HOST_EXPORT(Bun__JSThreads__newContextIdentifier, c)
+pub fn new_context_identifier() -> u32 {
+    DomContext::generate_identifier()
+}
+
+// HOST_EXPORT(Bun__JSThreads__currentSeat, c)
+pub fn current_index() -> u32 {
+    SeatId::current().index()
+}
+
+pub(crate) fn socket_groups() -> Option<&'static (SocketGroups, SocketGroup)> {
+    SEATS.get()?.poller.get().groups.as_ref()
+}
+
+/// Another Thread is in the middle of a list of ready polls, which may have any that has been closed.
+#[cfg(not(windows))]
+pub(crate) fn is_dispatch_suspended() -> bool {
+    (SEATS.get()).is_some_and(|seats| seats.suspended_dispatches.get() > 0)
+}
+
+fn wait(vm: &VirtualMachine, descriptor: isize, timeout: Option<&Timespec>) -> bool {
+    let seconds = timeout.map_or(f64::INFINITY, |it| it.sec as f64 + it.nsec as f64 / 1e9);
+    with_thread_set_aside(vm, || {
+        Bun__JSThreads__waitForEvents(vm.jsc_vm(), descriptor, seconds)
+    })
+}
+
+#[cfg(not(windows))]
+fn wait_for_loop(vm: &VirtualMachine, loop_: &Loop, timeout: Option<&Timespec>) -> bool {
+    wait(vm, loop_.fd() as isize, timeout)
+}
+
+#[cfg(windows)]
+fn wait_for_loop(vm: &VirtualMachine, loop_: &Loop, timeout: Option<&Timespec>) -> bool {
+    let until_due = loop_.port().next_due_ns().map(|due_ns| {
+        let now = Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+        Timespec::EPOCH.add_ms(due_ns.saturating_sub(now.ns()).div_ceil(1_000_000) as i64)
+    });
+    let timeout = timeout
+        .into_iter()
+        .chain(&until_due)
+        .min_by_key(|it| it.ns());
+    wait(
+        vm,
+        ptr::from_ref(loop_).expose_provenance().cast_signed(),
+        timeout,
+    )
+}
+
+/// # Safety
+/// The mailbox stays alive until `Bun__JSThreads__stopWatchingLoop`.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__tryWatchLoop(loop_: &Loop, mailbox: NonNull<c_void>) -> bool {
+    let address = mailbox.expose_provenance();
+    // SAFETY: fn contract. Any thread may ring it.
+    let ring = move || unsafe { Bun__JSThreads__ring(NonNull::with_exposed_provenance(address)) };
+    loop_.port().try_watch(ring)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__stopWatchingLoop(loop_: &Loop) {
+    loop_.port().stop_watching();
+}
+
+/// Or a timer of the engine would wake every Thread of the VM.
+#[cold]
+pub fn try_leave_to_any_seat(vm: &VirtualMachine, deadline: &Timespec) -> bool {
+    let now = Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+    let seconds = deadline.ns().saturating_sub(now.ns()) as f64 / 1e9;
+    Bun__JSThreads__trySetTimerOfVM(vm.jsc_vm(), seconds)
+}
+
+/// For about a millisecond.
+pub(super) fn let_others_run(vm: &VirtualMachine) {
+    wait(
+        vm,
+        -1,
+        Some(&Timespec {
+            sec: 0,
+            nsec: 1_000_000,
+        }),
+    );
+}
+
+/// In place of a tick of the uSockets loop. False if that is needed.
+#[inline(never)]
+pub fn try_wait_without_polling(vm: &VirtualMachine, timeout: Option<&Timespec>) -> bool {
+    let is_due = timeout.is_some_and(|it| it.sec == 0 && it.nsec == 0);
+    if seats().polls() {
+        if is_due {
+            wait(vm, -1, timeout);
+        }
+        return false;
+    }
+    let was_woken = vm.uws_loop().take_wakeups() || has_news();
+    wait(vm, -1, was_woken.then_some(&Timespec::EPOCH).or(timeout))
+}
+
+/// A tick is about to block. True if it has waited here instead.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__JSThreads__tryWaitForLoop(loop_: &Loop, timeout: Option<&Timespec>) -> bool {
+    let Some(seats) = SEATS.get() else {
+        return false;
+    };
+    let vm = VirtualMachine::get();
+    if ptr::eq(loop_, &raw const **seats.poller.get().loop_) {
+        super::runner::will_use_event_loop();
+        seats.claim_poller();
+        #[cfg(not(windows))]
+        if !loop_.try_open() {
+            let_others_run(vm);
+            return true;
+        }
+        return has_news() || wait_for_loop(vm, loop_, timeout);
+    }
+    debug_assert!(
+        !(seats.pollers.borrow().iter()).any(|it| ptr::eq(loop_, &raw const **it.loop_)),
+        "this is the loop of another Thread"
+    );
+    let of_spawn_sync = &vm.rare_data().spawn_sync_event_loop_;
+    let own = of_spawn_sync.take();
+    let did_wait = wait_for_loop(vm, loop_, timeout);
+    // That wait ends at once then, but spawnSync() goes on until its child has exited.
+    if did_wait && Bun__JSThreads__isBeingTerminated(vm.jsc_vm()) {
+        let pause = || std::thread::sleep(core::time::Duration::from_millis(5));
+        // SAFETY: it only sleeps.
+        with_thread_set_aside(vm, || unsafe { super::blocking_elsewhere(pause) });
+    }
+    of_spawn_sync.set(own);
+    did_wait
+}

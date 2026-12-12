@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 73e3144dc28ed7b6e8981c2de686c0a5effc5eab9908dd2267c9d4465b78d34c.
+// Written against that file with the SHA-256 0515ed075b15ef3c120e79e85705b615e7dec0895495016ad41a4b3dcf10f3b7.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1454,10 +1454,12 @@ const SocketHandlers = {
   pskCallback(socket: $Node.SocketHandle<$Node.TLSSocket>, peerName) {
     const self = socket.data;
     const psk = self[kPsk];
-    if (self.destroyed || !psk) return;
+    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (self.destroyed || !psk || !self._handle) return;
+    if (self.isServer) self.servername = socket.getServername();
     const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
-    // destroy() has no handle to close while upgradeTLS() is feeding `initialData`.
-    return self.destroyed ? undefined : answer;
+    // The close of a transport comes later. A client's can be that of an earlier connection.
+    return self.destroyed || (self.isServer && self[kupgraded]?.destroyed) ? undefined : answer;
   },
   serverName(server, servername, socketHandle, socket = socketHandle?.data) {
     // Returns what the SNICallback selects for this handshake:

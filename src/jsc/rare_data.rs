@@ -94,6 +94,14 @@ impl HotMap {
         });
     }
 
+    pub fn remove_entry_of(&self, ptr: *const ()) {
+        self._map.with_mut(|map| {
+            if let Some(i) = (map.values().iter()).position(|entry| core::ptr::eq(entry.ptr, ptr)) {
+                map.swap_remove_at(i);
+            }
+        });
+    }
+
     pub fn remove(&self, key: &[u8]) {
         // The map owns the Box<[u8]> key and `swap_remove` drops it. The
         // aliasing assert below means the caller must not pass the map's own
@@ -247,7 +255,7 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+    pub(crate) spawn_sync_event_loop_: JsCell<Option<std::rc::Rc<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
@@ -286,7 +294,7 @@ impl RareData {
             node_quic_callbacks: JsCell::new(Strong::empty()),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
-            spawn_sync_event_loop_: OnceCell::new(),
+            spawn_sync_event_loop_: JsCell::new(None),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
             last_base_url: Default::default(),
@@ -814,13 +822,17 @@ impl RareData {
     }
 
     /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
-    pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
+    /// Another Thread of the VM can replace the cached one during a call.
+    pub fn spawn_sync_event_loop(
+        &self,
+        vm: &VirtualMachine,
+    ) -> Option<std::rc::Rc<SpawnSyncEventLoop>> {
         if self.spawn_sync_event_loop_.get().is_none() {
-            // SAFETY: `self` keeps it, and is dropped with the VM.
+            // SAFETY: only `self`, which is dropped with the VM, and a running call keep it.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
-            let _ = self.spawn_sync_event_loop_.set(el);
+            self.spawn_sync_event_loop_.set(Some(el));
         }
-        self.spawn_sync_event_loop_.get().map(|el| &**el)
+        self.spawn_sync_event_loop_.get().clone()
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────
@@ -836,8 +848,12 @@ impl RareData {
     }
 
     // ── socket groups: lazy init ──────────────────────────────────────────
+    pub(crate) fn current_ipc_group(&self) -> &uws::SocketGroup {
+        let of_thread = crate::js_threads::seats::socket_groups();
+        of_thread.map_or(&self.spawn_ipc_group, |groups| &groups.1)
+    }
     pub fn spawn_ipc_group(&self, loop_: &'static uws::Loop) -> InitializedGroup<'_> {
-        lazy_group(&self.spawn_ipc_group, loop_, None, core::ptr::null_mut())
+        lazy_group(self.current_ipc_group(), loop_, None, core::ptr::null_mut())
     }
     pub fn test_parallel_ipc_group(
         &self,

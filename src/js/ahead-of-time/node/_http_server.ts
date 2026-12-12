@@ -4008,6 +4008,7 @@ function ServerResponse(
   nativeHasBody?: boolean,
   nativeIsLast?: boolean,
 ): void {
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   if (options === kResponseMadeOverHandle) {
     // In front of every store and every read: a branch amid the stores of a birth makes each of them dearer.
     if (!(IS_COMPILED_AHEAD_OF_TIME && new.target === ServerResponse && $isPrototypeChainPlain(ServerResponse))) {

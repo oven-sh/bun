@@ -1,5 +1,6 @@
 // An executable compiled ahead of time never starts the JIT and never acts as `bun`, so `bun build --compile --aot` leaves both out, with or without --trim.
 // So does the test runner where nothing in the executable can come by it: trim-keeps-the-test-runner-only-when-named.test.ts.
+// So do threads, unless the program was compiled for them.
 // What the program itself can use stays. Each way into what was left out answers with a sentence.
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
@@ -13,6 +14,12 @@ import { readRemovedFeatures } from "./trimmed-against-whole/removed-features";
 
 const programs = {
   "hello.ts": `console.log("hello world");`,
+  "starts-a-thread.ts": `console.log(new Thread(() => 1 + 2).join());`,
+  "starts-a-worker.ts": `
+    const worker = new Worker(new URL("./answers.ts", import.meta.url), { execArgv: process.argv.slice(2) } as object);
+    worker.onmessage = event => console.log(event.data);
+  `,
+  "answers.ts": `postMessage("answered");`,
   "evaluates-text.ts": `
     const text = process.argv[2]!;
     console.log((0, eval)(text), new Function("return " + text)(), new RegExp(process.argv[3]!).test("aaa"));
@@ -113,7 +120,7 @@ const programs = {
 };
 
 const commandLineAndJit = model.features
-  .filter(each => each.enteredFrom === "command-line" || each.name === "JIT")
+  .filter(each => each.enteredFrom === "command-line" || each.name === "JIT" || each.name === "Threads")
   .map(each => each.name)
   .sort();
 const commandLineJitAndTestRunner = [...commandLineAndJit, "Test"].sort();
@@ -147,6 +154,21 @@ function removedFeaturesOf(executable: Build): string[] {
     expect(removedFeaturesOf(hello)).toEqual(commandLineJitAndTestRunner);
     expect(await run([hello.executable], folder)).toEqual({ stdout: "hello world\n", stderr: "", exitCode: 0 });
     expect(sizeOf(await shared.build("hello.ts")) - sizeOf(hello)).toBeGreaterThan(30_000_000);
+  }, 600_000);
+
+  test("keeps threads for a program that has them", async () => {
+    const executable = await built("starts-a-thread");
+    expect(removedFeaturesOf(executable)).not.toContain("Threads");
+    expect(await run([executable.executable], folder)).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+  }, 600_000);
+
+  test("a program without threads and its Worker ignore a request for them", async () => {
+    const executable = await built("starts-a-worker");
+    expect(removedFeaturesOf(executable)).toContain("Threads");
+    const answered = { stdout: "answered\n", stderr: "", exitCode: 0 };
+    for (const asks of [{}, { BUN_OPTIONS: "--useJSThreads" }, { BUN_JSC_useJSThreads: "1" }])
+      expect(await run([executable.executable], folder, { ...bunEnv, ...asks })).toEqual(answered);
+    expect(await run([executable.executable, "--useJSThreads"], folder)).toEqual(answered);
   }, 600_000);
 
   test("install.auto in a bunfig.toml beside the program doesn't stop it", async () => {

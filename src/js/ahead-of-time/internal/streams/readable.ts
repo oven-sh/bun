@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 633f630e156d83557d5c8a73f70528d5c7401dbc78c76a36c8097670547fe245.
+// Written against that file with the SHA-256 78d08af13c307eef20bf9ac470d9ecc53347ac4c096c62e8dc396bdd851a9aa1.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -263,6 +263,7 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
 
   this._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -332,6 +333,7 @@ Readable.ReadableState = ReadableState;
 function constructReadable(stream: $Node.Readable, highWaterMark: unknown): void {
   stream._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) require("internal/threads").takeOwnership(stream);
   stream._readableState = createByteReadableState(highWaterMark);
 
   Stream.$call(stream, undefined);
@@ -1256,6 +1258,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
       // handler in flow(), but adding and removing repeatedly is
       // too slow.
       ondrain = pipeOnDrain(src, dest);
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
       dest.on("drain", ondrain);
     }
   }
@@ -1331,6 +1334,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
     $debug("unpipe");
     src.unpipe(dest);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(unpipe);
 
   // Tell the dest that it's being piped to.
   dest.emit("pipe", src);

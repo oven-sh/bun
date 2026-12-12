@@ -2191,9 +2191,14 @@ impl<const SSL: bool> NewServer<SSL> {
                 .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         }
 
-        self.vm()
-            .jsc_vm()
-            .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
+        let size = core::mem::size_of::<ServerRequestContext<SSL, MUX>>();
+        let jsc_vm = self.vm().jsc_vm();
+        if bun_jsc::js_threads::enabled() {
+            // The other counts as old until a full collection, so it causes those, and they pause every thread.
+            jsc_vm.report_extra_memory_allocated(JSValue::UNDEFINED, size);
+        } else {
+            jsc_vm.deprecated_report_extra_memory(size);
+        }
 
         let global = self.global_this();
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();

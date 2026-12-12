@@ -82,7 +82,11 @@ fn count_resident(blocks: &[usize]) -> usize {
     let is_resident = |address: &&usize| {
         let (page, mut state) = (at(**address & !(page_size() - 1)), 0);
         // SAFETY: the range is one page.
-        assert_eq!(unsafe { libc::mincore(page, 1, &raw mut state) }, 0);
+        if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
+            // With domains, free memory is unmapped.
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+        }
         state & 1 != 0
     };
     blocks.iter().filter(is_resident).count()
@@ -305,6 +309,9 @@ fn the_blocks_of_short_lived_heaps_are_sampled_like_any_others() {
             unsafe { mi_heap_destroy(heap) };
         }
         let samples = statistic("malloc_guarded_count");
+        if cfg!(bun_hardened_malloc) {
+            return assert_eq!(samples, 0, "a guarded block is in no domain");
+        }
         assert!((30..300).contains(&samples), "{samples}, not about 100");
     });
 }
@@ -416,8 +423,13 @@ fn a_thread_can_start_after_buffers_ran_out_of_address_space() {
         while !mi_malloc(200_000).is_null() {}
         let other = thread::Builder::new().stack_size(8 * MIB).spawn(|| ());
         other.unwrap().join().unwrap();
-        // What was left is for any request from then on.
-        assert!(!mi_malloc(200_000).is_null());
+        // What was left is for any request from then on. Domains keep it for small blocks.
+        let size = if cfg!(bun_hardened_malloc) {
+            2_000
+        } else {
+            200_000
+        };
+        assert!(!mi_malloc(size).is_null());
     });
 }
 
@@ -484,7 +496,9 @@ fn buffers_do_not_add_to_the_room_for_the_collector() {
         let heap = heap_in_uncommitted_arena();
         set_data_limit(4096 << 20);
         mi_let_exclusive_arenas_fail(&REFUSE);
-        let has_buffers = (0..40).all(|_| !mi_malloc(100 * MIB).is_null());
+        // A domain leaves 256 MiB of this limit to the others and to stacks.
+        let count = if cfg!(bun_hardened_malloc) { 38 } else { 40 };
+        let has_buffers = (0..count).all(|_| !mi_malloc(100 * MIB).is_null());
         let has_objects = (0..1000).all(|_| !mi_heap_malloc(heap, 16_000).is_null());
         set_data_limit(8 << 30);
         assert!(has_buffers && has_objects, "{has_buffers} {has_objects}");
@@ -574,6 +588,15 @@ fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
 }
 
 #[test]
+fn a_thread_stops_sharing_slabs_when_it_says_so() {
+    in_own_process(|| {
+        mi_thread_share_slabs();
+        mi_thread_stop_sharing_slabs();
+        assert!(allocate(16, 16).iter().any(|it| it % 64 != 0));
+    });
+}
+
+#[test]
 fn a_thread_that_allocates_much_stops_sharing_slabs() {
     in_own_process(|| {
         mi_thread_share_slabs();
@@ -581,5 +604,55 @@ fn a_thread_that_allocates_much_stops_sharing_slabs() {
         blocks.sort_unstable();
         blocks.dedup_by_key(|it| *it / 64);
         assert!(blocks.len() < 1300, "{}", blocks.len());
+    });
+}
+
+#[test]
+fn memory_is_ready_in_front_of_an_exclusive_arena_only_while_it_grows() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+        return;
+    }
+    in_own_process(|| {
+        Opt::HugePagesFrom.set(4096);
+        let (size, mut arena) = (64 * MIB, None);
+        // SAFETY: the mapping is new and is never unmapped.
+        let start = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(
+                at(0),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            );
+            libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+            mi_manage_os_memory_ex(start, size, true, false, true, -1, true, &mut arena);
+            start
+        };
+        let heap = mi_heap_new_in_arena(arena).unwrap();
+        let resident = || {
+            let mut pages = vec![0u8; size / 4096];
+            // SAFETY: there is a byte for each page.
+            unsafe { libc::mincore(start, size, pages.as_mut_ptr()) };
+            pages.iter().filter(|&it| it & 1 != 0).count() * 4096
+        };
+        let becomes = |is_so: &dyn Fn() -> bool| {
+            (0..10_000).any(|_| {
+                thread::sleep(Duration::from_millis(1));
+                is_so()
+            })
+        };
+        // A second thread starts the scavenger.
+        on_another_thread(|| free(&allocate(1, 64)));
+
+        // Nothing touches this block, so what is resident is in front of it.
+        assert!(!mi_heap_malloc(heap, 8 * MIB).is_null());
+        assert!(becomes(&|| resident() >= 4 * MIB), "{}", resident());
+        assert!(resident() <= 7 * MIB, "{}", resident());
+        assert!(becomes(&|| resident() < MIB), "{}", resident());
+        let mappings = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        assert!(!mappings.contains(" hg "));
     });
 }

@@ -7,11 +7,12 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use bun_collections::ArrayHashMap;
 use bun_event_loop::{BoxedTask, ContextId, TaskTag, task_tag};
 
 use super::{AbortSignal, AbortSignalRef, EventTarget, Object, Outcome, create_common_reason, js};
 use crate::bindgen::{JsHeap, JsLocal, JsScope, StrongWrapper};
-use crate::js_threads::Locker;
+use crate::js_threads::{Locker, Owner, seats};
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     CommonAbortReason, JSGlobalObject, JSValue, JsResult, Stopped, VmHandle, WeakDomContext,
@@ -23,13 +24,58 @@ pub(super) struct State {
     /// The JS object has its final `reason`.
     is_published: AtomicBool,
     has_stand_ins: AtomicBool,
-    threads_to_tell: Cell<Option<Box<Threads>>>,
+    stand_ins: Cell<Option<Box<StandIns>>>,
 }
 
 #[derive(Default)]
-struct Threads(Vec<VmHandle>);
+struct StandIns(Vec<StandInsOfVm>);
+
+struct StandInsOfVm {
+    vm: VmHandle,
+    /// `standInForSignal()` keeps them alive for as long as the signal.
+    by_owner: ArrayHashMap<u64, JSValue>,
+    next_to_reuse: usize,
+}
+
+impl StandInsOfVm {
+    /// It looks at a few, so that their number stays in proportion to those that are needed.
+    fn take_unneeded(&mut self, vm: &VirtualMachine) -> Option<JSValue> {
+        for _ in 0..self.by_owner.len().min(4) {
+            let index = self.next_to_reuse % self.by_owner.len();
+            let stand_in = self.by_owner.values()[index];
+            let is_followed = stand_in
+                .payload_in_this_vm(js::from_js_of_any_thread)?
+                .is_followed();
+            if !vm.owners.has_event_loop(self.by_owner.keys()[index]) && !is_followed {
+                self.by_owner.swap_remove_at(index);
+                return Some(stand_in);
+            }
+            self.next_to_reuse = index + 1;
+        }
+        None
+    }
+}
 
 impl State {
+    fn with_stand_ins_of<R>(
+        &self,
+        vm: &VirtualMachine,
+        f: impl FnOnce(&mut StandInsOfVm) -> R,
+    ) -> R {
+        let mut all = self.stand_ins.take().unwrap_or_default();
+        let index = (all.0.iter().position(|it| it.vm == *vm.handle_ref())).unwrap_or_else(|| {
+            all.0.push(StandInsOfVm {
+                vm: vm.handle_ref().clone(),
+                by_owner: ArrayHashMap::default(),
+                next_to_reuse: 0,
+            });
+            all.0.len() - 1
+        });
+        let result = f(&mut all.0[index]);
+        self.stand_ins.set(Some(all));
+        result
+    }
+
     #[inline]
     pub(super) fn is_published(&self) -> bool {
         self.is_published.load(Ordering::Acquire)
@@ -59,10 +105,19 @@ pub(super) fn publish<'a>(
     }
     js::set_reason(signal, heap, reason);
     state.is_published.store(true, Ordering::Release);
-    let threads = state.threads_to_tell.take();
+    let stand_ins = state.stand_ins.take();
+    let owners: Vec<Owner> = (stand_ins.iter().flat_map(|all| &all.0))
+        .flat_map(|it| {
+            (it.by_owner.keys().iter()).map(|&id| Owner {
+                vm: it.vm.clone(),
+                id,
+            })
+        })
+        .collect();
+    state.stand_ins.set(stand_ins);
     drop(locker);
-    for thread in threads.into_iter().flat_map(|it| it.0) {
-        AbortCatchUpTask::post(heap, &thread, signal);
+    for owner in owners {
+        AbortCatchUpTask::post(heap, &owner, signal);
     }
     None
 }
@@ -77,7 +132,7 @@ pub(in crate::webcore) fn abort<'a>(
         reason = create_common_reason(&cx.heap, CommonAbortReason::UserAbort);
     }
     if publish(&cx.heap, signal, reason).is_none() {
-        AbortCatchUpTask::post(&cx.heap, &signal.owning_thread(), signal);
+        AbortCatchUpTask::post(&cx.heap, &Owner::of(signal.to_js()), signal);
     }
     catch_up(cx, signal)
 }
@@ -113,9 +168,8 @@ pub(super) fn to_follow(value: JSValue) -> JSValue {
 
 /// Brings the signal, or this thread's stand-in for it, up to date with [`State`].
 fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
-    let own = of_this_thread(&cx.heap, signal.to_js())
-        .payload_guard()
-        .ref_();
+    let own = of_this_thread(&cx.heap, signal.to_js());
+    let own = own.payload_guard().ref_();
     match published_reason(&cx.heap, signal) {
         Some(reason) => own.abort_with(cx, reason),
         None => {
@@ -125,32 +179,59 @@ fn catch_up<'a>(cx: &mut JsScope<'a>, signal: Object<'a>) -> Outcome {
     }
 }
 
+impl AbortSignal {
+    fn is_followed(&self) -> bool {
+        self.has_listener()
+            || self.pending.get() > 0
+            || self.links.get().is_some_and(|links| {
+                !links.listeners_to_remove.borrow().is_empty()
+                    || !links.algorithms.borrow().is_empty()
+                    || !links.dependents.borrow().is_empty()
+            })
+    }
+}
+
 impl AbortSignalRef {
+    /// One that need not be kept alive again, or else `undefined`.
+    pub(crate) fn find_stand_in<'a>(&self, original: Object<'a>, heap: &JsHeap<'a>) -> JSValue {
+        let (vm, owner) = (VirtualMachine::get(), seats::owner());
+        let locker = Locker::cell(original.to_js());
+        let reason = published_reason(heap, original);
+        let found = self.across_threads.with_stand_ins_of(vm, |stand_ins| {
+            let own = stand_ins.by_owner.get(&owner).copied();
+            if own.is_some() || reason.is_some() {
+                return own;
+            }
+            let reused = stand_ins.take_unneeded(vm)?;
+            bun_core::handle_oom(stand_ins.by_owner.put(owner, reused));
+            Some(reused)
+        });
+        drop(locker);
+        (found.or_else(|| Some(Self::abort(heap, reason?).to_js()))).unwrap_or(JSValue::UNDEFINED)
+    }
+
     pub(crate) fn create_stand_in<'a>(
         &self,
         original: Object<'a>,
         heap: &JsHeap<'a>,
     ) -> Object<'a> {
+        let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
+        EventTarget::stand_in_for(stand_in.base(), heap, original.base());
         let state = &self.across_threads;
         let locker = Locker::cell(original.to_js());
         if let Some(reason) = published_reason(heap, original) {
             drop(locker);
             return Self::abort(heap, reason);
         }
-        let mut threads = state.threads_to_tell.take().unwrap_or_default();
-        let this_thread = VirtualMachine::get().handle();
-        if !threads.0.contains(&this_thread) {
-            threads.0.push(this_thread);
-        }
-        state.threads_to_tell.set(Some(threads));
+        state.with_stand_ins_of(VirtualMachine::get(), |stand_ins| {
+            bun_core::handle_oom(stand_ins.by_owner.put(seats::owner(), stand_in.to_js()));
+        });
         let had_stand_ins = state.has_stand_ins.swap(true, Ordering::Relaxed);
         drop(locker);
         // The owner keeps a signal alive that can abort by itself, once it knows that someone would notice.
         if !had_stand_ins {
-            AbortCatchUpTask::post(heap, &original.owning_thread(), original);
+            AbortCatchUpTask::post(heap, &Owner::of(original.to_js()), original);
         }
-        let stand_in = AbortSignal::in_context(WeakDomContext::current(heap)).object_in(heap);
-        EventTarget::stand_in_for(stand_in.base(), heap, original.base());
         stand_in
     }
 }
@@ -169,8 +250,8 @@ impl BoxedTask for AbortCatchUpTask {
 }
 
 impl AbortCatchUpTask {
-    fn post<'a>(heap: &JsHeap<'a>, thread: &VmHandle, signal: Object<'a>) {
-        drop(thread.post::<Self>(Box::new(Self(StrongWrapper::in_heap(signal, heap)))));
+    fn post<'a>(heap: &JsHeap<'a>, thread: &Owner, signal: Object<'a>) {
+        thread.post::<Self>(Box::new(Self(StrongWrapper::in_heap(signal, heap))));
     }
 
     pub fn run(self, global: &JSGlobalObject) -> JsResult<()> {

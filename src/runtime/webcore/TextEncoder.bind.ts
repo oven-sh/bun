@@ -9,6 +9,7 @@ export const TextEncoderEncodeIntoResult = b.dictionary({ read: b.usize, written
 export const TextEncoder = b.class({
   rustPath: "crate::webcore::TextEncoder",
   threads: "any",
+  ownerMayMove: true,
   webIDL: true,
   construct: {},
   proto: {

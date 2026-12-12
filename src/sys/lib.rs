@@ -281,6 +281,29 @@ pub mod dir_iterator {
         }
     }
 
+    /// The kernel writes the names of the entries here, which input can choose. With domains they have a block of their own: an iterator in
+    /// a `Vec` or a `Box` would have them among Rust's objects.
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    type EntriesBuf = bun_alloc::ApartBox<AlignedBuf>;
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        EntriesBuf::new(AlignedBuf::uninit())
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    type EntriesBuf = AlignedBuf;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        AlignedBuf::uninit()
+    }
+
     /// Parses the record at `index`. The last refill wrote `end_index` bytes. Returns `None` if the
     /// record is malformed.
     #[cfg(unix)]
@@ -299,7 +322,7 @@ pub mod dir_iterator {
     // `linux_syscall::getdents64` is a raw syscall (no libc wrapper involved).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     struct State {
-        buf: AlignedBuf,
+        buf: EntriesBuf,
         index: usize,
         end_index: usize,
     }
@@ -308,7 +331,7 @@ pub mod dir_iterator {
         #[inline]
         fn new() -> State {
             State {
-                buf: AlignedBuf::uninit(),
+                buf: new_entries_buf(),
                 index: 0,
                 end_index: 0,
             }
@@ -824,6 +847,8 @@ impl AsFd for &Dir {
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux_syscall;
+#[cfg(target_os = "linux")]
+pub mod local_file;
 
 #[inline]
 pub fn is_regular_file(mode: Mode) -> bool {

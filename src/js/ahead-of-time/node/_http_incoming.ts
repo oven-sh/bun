@@ -247,6 +247,7 @@ function IncomingMessage(
   nativeSocket: $Node.HttpServerSocket | undefined = undefined,
   nativeHighWaterMark: number | undefined = undefined,
 ) {
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
   const isFromNativeServer = socket === kMadeOverHandle;
   const isUnreadFromNativeServer =
     isFromNativeServer &&

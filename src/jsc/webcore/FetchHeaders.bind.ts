@@ -123,6 +123,7 @@ export const Headers = b.class({
   rustPath: "crate::webcore::Headers",
   threads: "locked",
   ownLock: true,
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,
@@ -154,6 +155,7 @@ export const Headers = b.class({
 export const HeadersIterator = b.class({
   rustPath: "crate::webcore::HeadersIterator",
   threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   className: "Headers Iterator",
   prototypeBase: "Iterator",

@@ -321,14 +321,16 @@ function _duplexify(pair: { readable?: $Node.Readable | false; writable?: $Node.
       onfinish = callback;
     };
 
-    w!.on("drain", function drained() {
+    const drained = function drained() {
       if (USES_THREADS && require("internal/threads").leavesCallToItsThread(drained)) return;
       if (ondrain) {
         const cb = ondrain;
         ondrain = null;
         cb();
       }
-    });
+    };
+    if (USES_THREADS) require("internal/threads").markAsOfThisThread(drained);
+    w!.on("drain", drained);
 
     w!.on("finish", function () {
       if (onfinish) {

@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 let dir: ReturnType<typeof tempDir>;
 let executable: string;
@@ -84,20 +85,44 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+test.concurrent("threads may allocate less during marking if most of their first cycle has survived", async () => {
+  async function headroomAfter(name: string) {
+    const env = { BUN_JSC_logGC: "1", WTF_numberOfProcessorCores: "8" };
+    const { stdout, stderr, exitCode } = await run([executable, name], env);
+    const [, beforeEden, afterEden] = stderr.split(/threads start|second collection/);
+    // Nothing but the first of the two collects while the threads allocate.
+    const collections = beforeEden?.match(/START/g)?.length;
+    const headroom = Number(afterEden?.match(/ h=(\d+)/)?.[1]);
+    expect({ stdout, collections, exitCode }).toEqual({ stdout: "[64,64,64,64]", collections: 1, exitCode: 0 });
+    return headroom;
+  }
+  const [survives, dies] = await Promise.all(["first cycle survives", "first cycle dies"].map(headroomAfter));
+  expect(survives).toBeLessThan(dies / 2);
+});
+
 describe.concurrent("out of memory", () => {
   // 60% of what the cage holds. A thread finds no room in a page of the allocator in which another has a live block, and the blocks
   // of Linux for ARM64 lie in pages of 4 MB. That takes some 14 MB from a cage of any size.
   const [cageInMB, links] = isLinux && isArm64 ? [128, 800_000] : [64, 320_000];
   // With ASAN every other cell is a red zone.
   const smallCage = { BUN_JSC_markedBlockCageSizeInMB: `${isASAN ? 2 * cageInMB : cageInMB}` };
-  const inSmallCage = (name: string) => run([executable, name, `${links}`], smallCage);
+  const inSmallCage = (name: string, ...more: string[]) => run([executable, name, `${links}`, ...more], smallCage);
 
   test("each thread that fills the cage gets an error, and the room comes back", async () => {
     expect(await inSmallCage("all fill the cage")).toEqual(printing(...Array(4).fill("RangeError"), links));
   });
 
   test("a loop that cannot collect where it allocates gets the room back after an error", async () => {
-    expect(await inSmallCage("fills in a row")).toEqual(printing(...Array(4).fill("RangeError")));
+    const kinds = ["records", "keys", "records", "matches"];
+    if (!hasHardenedMalloc) {
+      return expect(await inSmallCage("fills in a row", ...kinds)).toEqual(printing(...Array(4).fill("RangeError")));
+    }
+    // The room stays with the records, so the others may get their error early. The reserve has to last all the same.
+    expect(await inSmallCage("fills in a row", ...kinds, ...kinds)).toEqual({
+      stdout: expect.stringMatching(/^\[("RangeError",(\d+|"RangeError"),?){4}\]$/),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test("the garbage of a blocked thread is room for the others", async () => {
@@ -105,7 +130,9 @@ describe.concurrent("out of memory", () => {
   });
 
   test("new Thread() throws while the cage is full", async () => {
-    expect(await inSmallCage("threads in a full cage")).toEqual(printing(true, "RangeError", links));
+    // With hardened malloc the room stays with the links, and the heap of a thread needs other kinds of cells.
+    const afterward = hasHardenedMalloc ? "RangeError" : links;
+    expect(await inSmallCage("threads in a full cage")).toEqual(printing(true, "RangeError", afterward));
   });
 
   // ASAN does not start under such a limit.
@@ -114,5 +141,31 @@ describe.concurrent("out of memory", () => {
     expect(
       await run(["sh", "-c", `ulimit -v ${limitInKB} && exec "$@"`, "sh", executable, "as many threads as fit"]),
     ).toEqual(printing("RangeError", 7, true));
+  });
+});
+
+describe.skipIf(!hasHardenedMalloc || isASAN || isDebug).concurrent("with hardened malloc", () => {
+  const kinds = () => join(String(dir), "kinds");
+
+  beforeAll(async () => {
+    const fixture = join(import.meta.dir, "compiled-heap-kinds-fixture.ts");
+    expect(await run([bunExe(), "compile", fixture, "--outfile", kinds()])).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  test("what one thread has freed is room for the same kind of cell on another", async () => {
+    expect(await run([kinds(), "kindsThatAreNotReused"])).toEqual(printing());
+  });
+
+  test("an address keeps its kind of cell while threads come and go", async () => {
+    expect(await run([kinds(), "kindsThatMix"])).toEqual(printing());
+  });
+
+  test("a Worker ends with blocks that its threads have had", async () => {
+    expect(await run([kinds(), "reuseInWorkers"])).toEqual(printing([], 0, [], 0, [], 0));
+  });
+
+  test("the entries of a striped Map lie with those of other Maps", async () => {
+    const env = { BUN_JSC_contendedWritesToStripeMap: "1" };
+    expect(await run([kinds(), "countTablesOfStripedMap"], env)).toEqual(printing(true, 0, 0, 20_000));
   });
 });

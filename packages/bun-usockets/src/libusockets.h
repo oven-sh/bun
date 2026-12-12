@@ -131,6 +131,23 @@
 #include "stddef.h"
 #include <stdint.h>
 
+/* Memory for bytes that a peer chooses. us_free() frees it. In a build with domains it lies apart from everything that has pointers. */
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *Bun__allocateBytes(size_t size);
+void *Bun__reallocateBytes(void *block, size_t size);
+#ifdef __cplusplus
+}
+#endif
+#define us_malloc_bytes Bun__allocateBytes
+#define us_realloc_bytes Bun__reallocateBytes
+#else
+#define us_malloc_bytes us_malloc
+#define us_realloc_bytes us_realloc
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -166,6 +183,8 @@ enum {
      * for connects, and ignored for TLS sockets: the handshake needs the reads, the owner pauses
      * those sockets itself. */
     LIBUS_SOCKET_OPEN_PAUSED = 256,
+    /* With LIBUS_LISTEN_REUSE_PORT, on Linux: see accept_turns.c. */
+    LIBUS_LISTEN_TAKE_TURNS = 512,
 };
 
 /* Library types publicly available */
@@ -389,6 +408,8 @@ struct us_listen_socket_t *us_socket_group_listen_fd(us_socket_group_r group,
     LIBUS_SOCKET_DESCRIPTOR fd, int backlog, int options, int socket_ext_size, int *error)
     __attribute__((nonnull(1, 8)));  /* ssl_ctx nullable */
 void us_listen_socket_close(struct us_listen_socket_t *ls) nonnull_fn_decl;
+/* Before a graceful close: opens the connections that it was handed. on_open must not close it. */
+void us_listen_socket_stop_taking_turns(struct us_listen_socket_t *ls) nonnull_fn_decl;
 
 /* SNI: the names outlive us_listen_socket_close() for the connections already
  * accepted. ssl_ctx is up_ref'd. The last registration of a name replaces the
@@ -413,6 +434,8 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
 void us_socket_sni_resolve(us_socket_r s, struct ssl_ctx_st *ctx, int error);
 /* For a context that didn't get the digest of its options as session id context (create_ssl_context_with_digest). */
 void us_ssl_ctx_set_own_session_id_context(struct ssl_ctx_st *ctx);
+/* Whether the application named the sessions of `ctx`. Without a name, a server that calls us_ssl_on_psk resumes none. */
+void us_ssl_ctx_set_has_session_name(struct ssl_ctx_st *ctx, int has_name);
 /* 1 iff a client-certificate verification error has to close the connection: request_cert and reject_unauthorized. */
 int us_socket_rejects_unauthorized(us_socket_r s);
 int us_ssl_ctx_reject_unauthorized(struct ssl_ctx_st *ctx);
@@ -580,6 +603,12 @@ void *us_socket_session_sink(us_socket_r s);
 
 /* Returns a new event loop with user data extension */
 struct us_loop_t *us_create_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+
+/* It cannot fail, because it takes its descriptors with its first poll, or when it is opened. */
+struct us_loop_t *us_create_unopened_loop(void (*pre_cb)(us_loop_r loop), void (*post_cb)(us_loop_r loop), unsigned int ext_size);
+#ifndef _WIN32
+int us_loop_try_open(us_loop_r loop);
+#endif
 
 /* Frees the loop immediately */
 void us_loop_free(us_loop_r loop) nonnull_fn_decl;

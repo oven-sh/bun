@@ -36,6 +36,7 @@ const locked = { configurable: false, writable: false } as const;
 export const FormData = b.class({
   rustPath: "crate::webcore::DOMFormData",
   threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   jsType: "WebCore::JSDOMWrapperType",
   outlivesFeature: true,
@@ -62,6 +63,7 @@ export const FormData = b.class({
 export const FormDataIterator = b.class({
   rustPath: "crate::webcore::FormDataIterator",
   threads: "locked",
+  ownerMayMove: true,
   webIDL: true,
   className: "FormData Iterator",
   prototypeBase: "Iterator",

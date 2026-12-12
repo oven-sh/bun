@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6caf2b702303738696ad3275f0ec572cdfea00b991e2c87a70a4d185029a1db5.
+// Written against that file with the SHA-256 224127a526d74254805d6fcb4ee8cf134c7d89b7626014f798dd10f33b11db6f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -285,6 +285,7 @@ function OutgoingMessage(this: $Node.OutgoingMessage, options?: $Node.OutgoingMe
   const kept = this.$exchange;
   if (kept !== undefined) http.responseRoad.spillStateReachedThrough!(this);
   Stream.$call(this, options);
+  if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
   // Queue that holds all currently pending data, until the response will be
   // assigned to the socket (until it will its turn in the HTTP pipeline).

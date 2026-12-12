@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 async function run(cmd: string[], env = {}) {
@@ -71,6 +71,22 @@ test.concurrent.each([
          const mine = (box = new Box());
          mine.size = mine.label = mine.next = lies[i & 1];
          if (mine.label !== lies[i & 1] || ![1, 0, NaN].includes(box.size * 1)) throw new Error("wrong value");
+       }
+     }`,
+  ],
+  [
+    "a value of another type in a shared field of a declared type",
+    `class Box { value: unknown[] | null = null; }
+     const G = globalThis as any;
+     G.rings = [];
+     G.lies = JSON.parse('[1, 0.5, "text", {}]');
+     function work() {
+       const ring: any[] = new Array(64).fill(null);
+       G.rings.push(ring);
+       for (let i = 0; i < 2000; i++) {
+         ring[i & 63] = new Box();
+         ring[i & 63].value = G.lies[i & 3];
+         if (ring[i & 63].value !== G.lies[i & 3]) throw new Error("wrong value");
        }
      }`,
   ],
@@ -154,3 +170,73 @@ test.concurrent.each([
   },
   120_000,
 );
+
+// One at a time, since the races need the cores.
+test.each([
+  "a value becomes a getter",
+  "a getter becomes a value",
+  "an inherited value stays hidden",
+  "an inherited setter stays hidden",
+  "the key is computed",
+  "a getter is hidden on the main thread",
+  "a constructor function hides a symbol",
+  "the getter of a literal replaces what it has spread",
+  "no addition is lost",
+  "no store follows the definition",
+  "an instance freezes itself",
+])(
+  "no thread is stopped: %s",
+  async name => {
+    using dir = tempDir("threads-compiled-libraries", {});
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-redefinition-fixture.js");
+    expect(await run([bunExe(), "compile", `--define=CASE="${name}"`, fixture, "--outfile", executable])).toMatchObject(
+      { exitCode: 0 },
+    );
+    expect(await runAndCountStops(executable, isASAN || isDebug ? "300" : "10000")).toEqual({
+      stdout: "ok\n",
+      error: undefined,
+      stops: 0,
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
+test("only a redefinition that replaces more than a value of a prototype stops the threads that use it", async () => {
+  using dir = tempDir("threads-compiled-prototypes", {
+    "main.js": `
+      class B { m() {} get g() { return 1; } static s() {} static t() {} }
+      class C extends B {}
+      const o = new C();
+      const define = (object, name, descriptor) => Object.defineProperty(object, name, descriptor);
+      const newGetter = value => ({ get: () => value, configurable: true });
+      define(globalThis, "context", newGetter(0));
+      const state = { step: 0 };
+      const thread = new Thread(() => {
+        for (let i = 0; i < 100; i++) for (const name of ["m", "g", "s"]) state.last = [o[name], C[name], globalThis.context, typeof window];
+        Atomics.store(state, "step", 1);
+        Atomics.wait(state, "step", 1);
+      });
+      while (!Atomics.load(state, "step")) await new Promise(setImmediate);
+      const change = {
+        assign: i => (B.prototype.m = () => i),
+        define: i => define(B.prototype, "m", { value: () => i, writable: true, enumerable: false }),
+        sameGetter: () => define(B.prototype, "g", Object.getOwnPropertyDescriptor(B.prototype, "g")),
+        freeze: () => Object.freeze(B),
+        global: i => define(globalThis, "context", newGetter(i)),
+        getter: i => define(B.prototype, "g", newGetter(i)),
+      }[process.argv[2]];
+      for (let i = 0; i < 10; i++) change(i);
+      Atomics.store(state, "step", 2);
+      Atomics.notify(state, "step");
+      thread.join();`,
+  });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const source = join(String(dir), "main.js");
+  expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  const expected = Object.entries({ assign: 0, define: 0, sameGetter: 0, freeze: 0, global: 0, getter: 10 });
+  expect(await Promise.all(expected.map(async ([name]) => [name, await runAndCountStops(executable, name)]))).toEqual(
+    expected.map(([name, stops]) => [name, { stdout: "", error: undefined, stops, exitCode: 0 }]),
+  );
+}, 120_000);

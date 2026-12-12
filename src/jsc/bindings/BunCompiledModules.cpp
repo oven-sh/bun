@@ -2008,6 +2008,18 @@ bool isDiagnosingLoadFailure()
     return isDiagnosingFailure;
 }
 
+void setLoadsOfThreadAside(const ScopedLambda<void()>& function)
+{
+    SetForScope transferredRequire(s_transferredRequire, TransferredRequire {});
+    SetForScope isDiagnosing(isDiagnosingFailure, false);
+    AnswersOfPlugins& answers = threadPluginResolutions();
+    SetForScope engineAsks(answers.engineAsks, false);
+    auto gotByEngine = std::exchange(answers.gotByEngine, {});
+    function();
+    ASSERT(answers.gotByEngine.isEmpty());
+    answers.gotByEngine = WTF::move(gotByEngine);
+}
+
 // The file is read and parsed as by `require`, but not evaluated.
 static JSValue createLoadError(JSGlobalObject* realm, const String& path)
 {

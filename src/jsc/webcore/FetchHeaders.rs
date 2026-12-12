@@ -496,6 +496,15 @@ impl HeadersRef {
         this
     }
 
+    /// Only `Content-Type`, with the value of `MimeType::JSON`.
+    pub fn create_for_json() -> Self {
+        let json = WTFString::try_from_latin1(&bun_http_types::MimeType::JSON.value);
+        let name = Name::Known(HTTPHeaderName::ContentType);
+        let this = Self::create_empty();
+        (this.list.borrow_mut()).push(name, bun_core::handle_oom(json));
+        this
+    }
+
     /// `None` if `value` has no fields.
     pub fn create_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
         JsScope::of(global, |cx| {

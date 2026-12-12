@@ -238,8 +238,12 @@ function closeSharedHandle(handle: any): Promise<void> | undefined {
   return closing;
 }
 
+function newCloser() {
+  return {};
+}
+
 function refSharedHandle(handle: any): void {
-  const { lock, unlock, isOfAnotherThread } = require("internal/threads");
+  const { lock, unlock, ofThread } = require("internal/threads");
   lock(handle);
   try {
     handle[kRefs]++;
@@ -247,18 +251,19 @@ function refSharedHandle(handle: any): void {
     unlock(handle);
   }
   // The caller may have read the descriptor before that.
-  if (isOfAnotherThread(handle[kClosedBy])) throwEBADFIfNecessary("close", -1);
+  const closedBy = handle[kClosedBy];
+  if (closedBy !== undefined && closedBy !== ofThread(newCloser)) throwEBADFIfNecessary("close", -1);
 }
 
 function unrefSharedHandle(handle: any, close: (fd: number) => Promise<void>): void {
-  const { lock, unlock } = require("internal/threads");
+  const { lock, unlock, ofThread } = require("internal/threads");
   let fd: number;
   lock(handle);
   try {
     if (--handle[kRefs] !== 0 || handle[kClosedBy] !== undefined) return;
     fd = handle[kFd];
     handle[kFd] = -1;
-    Object.$defineProperty(handle, kClosedBy, { __proto__: null, value: {} } as PropertyDescriptor);
+    Object.$defineProperty(handle, kClosedBy, { __proto__: null, value: ofThread(newCloser) } as PropertyDescriptor);
   } finally {
     unlock(handle);
   }

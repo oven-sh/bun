@@ -24,6 +24,13 @@ describe.each([
 
   afterAll(() => dir[Symbol.dispose]());
 
+  test("a slot that is tested for its declared type is loaded once", async () => {
+    const program = join(String(dir), isWindows ? "slots.exe" : "slots");
+    const fixture = join(import.meta.dir, "compiled-typed-slots-fixture.ts");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", program)).toMatchObject({ exitCode: 0 });
+    expect(await run(program)).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
   test.each([
     "optionalFields",
     "oneFieldIsCreatedOnce",
@@ -33,6 +40,7 @@ describe.each([
     "globalObject",
     "deleteOutOfSight",
     "deleteInSight",
+    "runOfStoresEndsAtFreeze",
     "nullishInTypedField",
     "otherTypeInField",
     "placeIsReused",
@@ -136,5 +144,29 @@ describe.concurrent("compiled with everything shared", () => {
     const flags = ["--aot-testing=ShareEverything", "--aot-harden=proof-checks", "--outfile", executable];
     expect(await run(bunExe(), "compile", ...flags, join(String(dir), "main.ts"))).toMatchObject({ exitCode: 0 });
     expect(await run(executable)).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+});
+
+describe("short cuts of the runtime", () => {
+  let dir: ReturnType<typeof tempDir>;
+  let executable: string;
+
+  beforeAll(async () => {
+    dir = tempDir("threads-compiled-runtime-paths", {});
+    executable = join(String(dir), isWindows ? "program.exe" : "program");
+    const fixture = join(import.meta.dir, "compiled-runtime-paths-fixture.js");
+    expect(await run(bunExe(), "compile", fixture, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  }, 120_000);
+
+  afterAll(() => dir[Symbol.dispose]());
+
+  // One at a time, since the races need the cores.
+  test.each([
+    "readersMakeLazyProperties",
+    "ownerLocksWhileArrayIsTaken",
+    "structuresAreFiledAndFound",
+    "structuresAreFoundInOutgrownTable",
+  ])("%s", async name => {
+    expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
 });

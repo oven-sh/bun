@@ -3,6 +3,7 @@
 
 use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
+use bun_jsc::js_threads::seats;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
@@ -189,6 +190,7 @@ impl Default for EventLoopDelayMonitor {
 
 impl EventLoopDelayMonitor {
     pub(crate) fn enable(&self, interval: &Arc<Interval>) {
+        bun_jsc::js_threads::runner::will_use_event_loop();
         let now = Timespec::now(TimespecMockMode::ForceRealTime);
         // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
         unsafe { &mut *self.enabled.get() }.push(EnabledInterval {
@@ -310,7 +312,79 @@ pub(crate) struct All {
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
+/// Those of [`All`] while another Thread has the VM.
+#[derive(Default)]
+pub(crate) struct TimersOfThread {
+    timers: ParentOfTimers,
+    active_timer_count: Cell<i32>,
+    immediate_ref_count: Cell<i32>,
+    delayed_at_ms: Cell<Option<i64>>,
+    zero_delay_is_due_when_idle: Cell<bool>,
+    enabled_intervals: Cell<Vec<EnabledInterval>>,
+    embedded: [Cell<EmbeddedTimer>; 2],
+}
+
+/// The state of a timer whose node is a field of [`All`], while another Thread uses that node.
+#[derive(Copy, Clone, Default)]
+struct EmbeddedTimer {
+    is_active: bool,
+    next: Timespec,
+    epoch: u32,
+}
+
+struct ParentOfTimers(Box<EventLoopTimer>);
+
+impl Default for ParentOfTimers {
+    fn default() -> Self {
+        Self(Box::new(EventLoopTimer::init_paused(
+            EventLoopTimerTag::TimeoutObject,
+        )))
+    }
+}
+
 impl All {
+    pub(crate) fn swap(&self, other: &TimersOfThread) {
+        let nodes = [
+            &self.event_loop_delay.event_loop_timer,
+            &self.date_header_timer.event_loop_timer,
+        ];
+        let leaving = nodes.map(|node| {
+            let is_active = node.state.get() == EventLoopTimerState::ACTIVE;
+            self.remove(node);
+            EmbeddedTimer {
+                is_active,
+                next: node.next.get(),
+                epoch: node.epoch.get(),
+            }
+        });
+        // SAFETY: it is in no heap, and a seat never frees it.
+        unsafe { self.timers.0.swap_with_child_of(&other.timers.0) };
+        for ((node, leaving), saved) in nodes.into_iter().zip(leaving).zip(&other.embedded) {
+            let coming = saved.replace(leaving);
+            node.next.set(coming.next);
+            node.epoch.set(coming.epoch);
+            if coming.is_active {
+                // SAFETY: it has been unlinked above, and lives as long as the heap.
+                unsafe { self.timers.insert(node) };
+                node.state.set(EventLoopTimerState::ACTIVE);
+            }
+        }
+        // SAFETY: JS thread; no borrow of it lasts over a switch of Threads.
+        Cell::from_mut(unsafe { &mut *self.event_loop_delay.enabled.get() })
+            .swap(&other.enabled_intervals);
+        self.active_timer_count.swap(&other.active_timer_count);
+        self.immediate_ref_count.swap(&other.immediate_ref_count);
+        self.delayed_at_ms.swap(&other.delayed_at_ms);
+        (self.zero_delay_is_due_when_idle).swap(&other.zero_delay_is_due_when_idle);
+    }
+
+    pub(crate) fn epoch_of_program_timers(&self) -> u32 {
+        if self.timers.peek().is_some() && self.timers.has_program_timer() {
+            return (self.epoch.get() << 1) | 1;
+        }
+        0
+    }
+
     pub(crate) fn init(vm: &VirtualMachine) -> Self {
         Self {
             last_id: Cell::new(if vm.is_js_thread() {
@@ -402,7 +476,7 @@ impl All {
             return;
         }
         match timer.clock.get() {
-            // SAFETY: linked, in the heap of its clock.
+            // SAFETY: linked, in the heap of its clock or in the `TimersOfThread` of another Thread.
             Clock::Real => unsafe { self.timers.remove(timer) },
             // SAFETY: as above.
             Clock::Fake => unsafe { self.fake_timers.timers.remove(timer) },
@@ -501,7 +575,8 @@ impl All {
 
         let maybe_now: &mut Option<Timespec> = now_out;
 
-        let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
+        let wtf_next = (self.drain_due_wtf_timers(maybe_now, vm))
+            .filter(|next| !(vm.is_js_thread() && seats::try_leave_to_any_seat(vm, next)));
 
         let reg_next = self.timers.peek().map(|first| {
             // SAFETY: `peek` returns a live heap node.

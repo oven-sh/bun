@@ -643,8 +643,7 @@ impl BlobExt for Blob {
         let mut ct = Vec::with_capacity(CONTENT_TYPE_PREFIX.len() + boundary.len());
         ct.extend_from_slice(CONTENT_TYPE_PREFIX);
         ct.extend_from_slice(boundary);
-        blob.content_type
-            .set(BlobContentType::Owned(std::sync::Arc::from(ct)));
+        blob.content_type.set(BlobContentType::owned(ct));
         blob.content_type_was_set.set(true);
 
         Ok(blob)
@@ -3870,6 +3869,19 @@ fn write_short<const IS_NONBLOCKING: bool>(
     file: &bun_sys::File,
     bytes: &[u8],
 ) -> bun_sys::Result<usize> {
+    if !IS_NONBLOCKING && jsc::js_threads::shares_vm() {
+        let write = || bun_sys::write(file.fd(), bytes);
+        #[cfg(target_os = "linux")]
+        if node::node_fs_binding::is_short_and_local(file.fd(), Some(bytes.len() as u64)) {
+            return jsc::js_threads::blocking(write);
+        }
+        // Only a hint: another writer can take the room, and the reader can be a Thread of this VM.
+        // Even RWF_NOWAIT waits for the mutex of a pipe, which splice() holds while it blocks.
+        let has_room = bytes.len() <= libc::PIPE_BUF
+            && bun_core::is_writable(file.fd()) == bun_core::Pollable::Ready;
+        // SAFETY: it only makes a system call. `bytes` is a copy, or of a string that the caller holds.
+        return unsafe { jsc::js_threads::blocking_elsewhere_with_hint(has_room, write) };
+    }
     let _blocking = (!IS_NONBLOCKING).then(bun_core::js_threads::Blocking::enter);
     bun_sys::write(file.fd(), bytes)
 }
@@ -4434,8 +4446,7 @@ pub(crate) fn from_bytes_with_type(
     let blob = from_bytes(global_this, bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
-        blob.content_type
-            .set(BlobContentType::Owned(mime_slice.into()));
+        blob.content_type.set(BlobContentType::owned(mime_slice));
         blob.content_type_was_set.set(true);
     }
     blob
@@ -4475,8 +4486,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
         let blob = Blob::init_with_store(store, global_this);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {
-            blob.content_type
-                .set(BlobContentType::Owned(mime_slice.into()));
+            blob.content_type.set(BlobContentType::owned(mime_slice));
             blob.content_type_was_set.set(true);
         }
         Blob::new(blob)

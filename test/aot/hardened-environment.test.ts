@@ -47,7 +47,7 @@ async function start(command: (mark: string) => string[], environment: Record<st
 const runWith = (words: Record<string, string>, road = "--version") =>
   start(mark => [executable, road, mark], { ...bunEnv, ...words });
 
-const asAlways = { stdout: "--version object", stderr: "", exitCode: 0, ran: true };
+const asAlways = { stdout: `--version ${typeof WebAssembly}`, stderr: "", exitCode: 0, ran: true };
 const listOf = (names: string[]) => [names.slice(0, -1).join(", "), names.at(-1)].filter(Boolean).join(" and ");
 const sentenceThatNames = (...names: string[]) =>
   `error: can't run this executable's compiled code: the environment sets ${listOf(names)}, which this build of Bun never reads\n`;
@@ -86,13 +86,21 @@ const harmlessValues: Record<string, string> = {
   heapGrowthMaxIncrease: "2",
   heapGrowthSteepnessFactor: "1",
   jitMemoryReservationSize: String(2 ** 27),
+  jsThreadCarriers: "2",
+  jsThreadSpareCarriers: "2",
+  jsThreadsKeptApart: "2",
+  jsThreadStacksPerCarrier: "0",
+  jsThreadStealDelay: "5",
+  jsThreadTimeSlice: "2000",
   largeHeapSize: String(2 ** 24),
+  logJSThreadScheduler: "0",
   mediumHeapSize: String(2 ** 23),
   numberOfGCMarkers: "2",
   smallHeapSize: String(2 ** 20),
   structureHeapSizeInKB: String(2 ** 18),
   useConcurrentGC: "0",
   useConcurrentJIT: "0",
+  useJSThreadInlineJoin: "0",
   useWasm: "1",
 };
 

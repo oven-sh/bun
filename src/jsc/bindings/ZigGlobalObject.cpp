@@ -73,6 +73,7 @@
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
 #include "BunJSThreads.h"
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
@@ -312,13 +313,21 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "heapGrowthMaxIncrease"_s,
         "heapGrowthSteepnessFactor"_s,
         "jitMemoryReservationSize"_s,
+        "jsThreadCarriers"_s,
+        "jsThreadSpareCarriers"_s,
+        "jsThreadsKeptApart"_s,
+        "jsThreadStacksPerCarrier"_s,
+        "jsThreadStealDelay"_s,
+        "jsThreadTimeSlice"_s,
         "largeHeapSize"_s,
+        "logJSThreadScheduler"_s,
         "mediumHeapSize"_s,
         "numberOfGCMarkers"_s,
         "smallHeapSize"_s,
         "structureHeapSizeInKB"_s,
         "useConcurrentGC"_s,
         "useConcurrentJIT"_s,
+        "useJSThreadInlineJoin"_s,
         "useWasm"_s,
     };
     return std::ranges::any_of(names, [&](ASCIILiteral name) {
@@ -1626,13 +1635,20 @@ static ALWAYS_INLINE std::pair<Bun::RejectedPromiseQueue&, JSCell*> rejectedProm
 }
 
 // When another thread rejects a promise, the one that made it can be just about to add a handler.
-static NEVER_INLINE void leaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
+static NEVER_INLINE bool tryLeaveRejectionToThreadOfPromise(GlobalObject* globalObject, Bun::RejectedPromiseQueue& queueOfRealm, JSPromise* promise, JSObject* rejectionOwner)
 {
     VM& vm = globalObject->vm();
+    if (!Bun::isInHeapOfAnotherVM(promise)) {
+        if (ThreadScheduler::tryLeaveRejectionToMaker(vm, promise))
+            return true;
+        Bun::markAsOfThisThread(globalObject, promise);
+        return false;
+    }
     Bun::postToThreadOf(promise, [realm = Strong<GlobalObject>(vm, globalObject), &queueOfRealm, promise = Strong<JSPromise>(vm, promise), rejectionOwner = Strong<JSObject>(vm, rejectionOwner)] {
         auto [queue, owner] = rejectedPromisesOfThread(realm.get(), queueOfRealm);
         queue.append(realm->vm(), owner, promise.get(), rejectionOwner.get());
     });
+    return true;
 }
 
 // On the thread that has reported it, so that the two events come in order.
@@ -2077,9 +2093,7 @@ extern "C" JSC::EncodedJSValue Bun__makeArrayBufferWithBytesNoCopy(JSC::JSGlobal
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
 
     JSArrayBuffer* jsBuffer = JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2094,9 +2108,7 @@ extern "C" JSC::EncodedJSValue Bun__makeTypedArrayWithBytesNoCopy(JSC::JSGlobalO
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer_ = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer_ = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
     RefPtr<ArrayBuffer>&& buffer = WTF::move(buffer_);
     if (!buffer) {
         throwOutOfMemoryError(globalObject, scope);
@@ -3925,10 +3937,8 @@ void GlobalObject::handleRejectedPromises()
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
                 continue;
-            if (Bun::belongsToAnotherThread(promise)) [[unlikely]] {
-                leaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject());
+            if (JSC::threadsEnabled() && tryLeaveRejectionToThreadOfPromise(this, m_aboutToBeNotifiedRejectedPromises, promise, rejectionOwners.at(i).getObject())) [[unlikely]]
                 continue;
-            }
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
                 continue;

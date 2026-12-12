@@ -365,6 +365,26 @@ type H2FrameParserHiveAllocator = HiveArrayFallback<H2FrameParser, 256>;
 // a tiny flush of their own.
 const H2_CORK_BUFFER_SIZE: usize = 16384;
 
+/// What a Thread has corked, while another has its VM. That one would flush it to take the slot.
+#[derive(Default)]
+pub(crate) struct CorkOfThread {
+    parser: Option<RefPtr<H2FrameParser>>,
+    bytes: Vec<u8>,
+}
+
+impl CorkOfThread {
+    pub(crate) fn swap(&mut self) {
+        self.parser = H2FrameParser::set_corked(self.parser.take());
+        let length = usize::from(CORK_OFFSET.replace(self.bytes.len() as u16));
+        if length > 0 || !self.bytes.is_empty() {
+            CORK_BUFFER.with_borrow_mut(|buffer| {
+                let own = core::mem::replace(&mut self.bytes, buffer[..length].to_vec());
+                buffer[..own.len()].copy_from_slice(&own);
+            });
+        }
+    }
+}
+
 thread_local! {
     // Boxed so only a pointer lives in static TLS — a 16 KB buffer would otherwise
     // dominate PT_TLS MemSiz on every thread (see test/js/bun/binary/tls-segment-size).

@@ -88,6 +88,7 @@ bun compile ./server.ts --target=bun-linux-arm64 --outfile server
 - **`__dirname` and `__filename` are spelled for the target.** In an executable for Windows that you build on Linux, `/app/src` is `C:\app\src`. The other way around, `C:\app\src` is `/C/app/src`. With `--obfuscate`, they're paths in the executable.
 - **Write the names of files with `/`.** The machine that builds looks for the files that your code imports, or starts with `Worker` or `fork()`. Only Windows finds `".\\lib\\a.js"`.
 - **The icon and the metadata of a Windows executable need Windows.** `--windows-icon`, `--windows-title` and the like [only work there](/compiler/executables#windows-specific-flags).
+- **`bun check --aot` checks for the platform it runs on.** It can skip the code behind a test of `process.platform` or `process.arch` that is false there. To check that code, pass the value of the target: `--define process.platform='"win32"'`.
 - **The code is optimized as it is on the target, but for `Intl` and macOS.** macOS has its own locale data. An executable that you build on macOS for another system, or on another system for macOS, looks up date and number formats when it runs.
 
 ### Compile a CLI from npm
@@ -122,7 +123,7 @@ error: TS2322: Type 'string' is not assignable to type 'number'.
 
 `bun run` removes your types and never checks them. `bun compile` relies on them, so it type checks the program first. If there's a type error, it writes no executable and exits with code `1`.
 
-[`bun check --aot`](/runtime/check) reports the same errors and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
+[`bun check --aot`](/runtime/check) reports the same errors, for the [platform it runs on](#cross-compile), and builds nothing. If you can't fix an error yet, you can [suppress it](/compiler/troubleshooting#the-build-stops-at-a-type-error).
 
 The build only stops where `tsc` reports an error under your own `tsconfig.json`. Without a `tsconfig.json`, it uses [the options of `bun check`](/runtime/check#without-a-tsconfigjson).
 

@@ -19,7 +19,6 @@ use bun_sema_driver::declaration_imports::{
 use bun_sema_driver::host::package_around;
 
 use super::package_files::find_own_names;
-use super::typed_files::is_typed_file;
 use crate::cli::check_command::{DeclarationFile, Origin};
 
 const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
@@ -37,10 +36,6 @@ const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 3] = [
     (b".d.mts", b".mjs"),
     (b".d.cts", b".cjs"),
 ];
-
-pub(crate) fn is_declaration_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset && file.loader == Loader::Ts && !is_typed_file(file)
-}
 
 /// Why a declaration file is written. Of two that have the same path, the one with the earlier reason keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -608,7 +603,7 @@ fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
     OutputFile {
         loader: Loader::Ts,
         input_loader: Loader::Ts,
-        output_kind: OutputKind::Asset,
+        output_kind: OutputKind::Declaration,
         dest_path: path.into_boxed_slice(),
         size: text.len(),
         size_without_sourcemap: text.len(),

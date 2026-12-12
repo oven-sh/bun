@@ -55,6 +55,12 @@ const cases = {
     // For RESOLVE_CACHED.
     if (release().localeCompare("5.12", "en", { numeric: true }) >= 0)
       calls.push(() => assert.strictEqual(fs.readFileSync(path, "utf8"), "text"));
+    if (isExpected) {
+      assert.ok(Bun.spawnSync(["mkfifo", "fifo"]).success);
+      const pipe = fs.openSync("fifo", "r+");
+      calls.push(() => Bun.write(Bun.file(fd), Buffer.alloc(5000)));
+      calls.push(() => Bun.write(Bun.file(pipe), "text"));
+    }
     const keepsCarrier = call => {
       const { turns } = state;
       for (let i = 0; i < 20; i++) call();

@@ -167,14 +167,17 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       Atomics.wait(server, "url", "");
       return server.url;
     }
+    async function poll(isDone) {
+      for (const deadline = Date.now() + 4000; !isDone() && Date.now() < deadline; ) await Bun.sleep(1);
+    }
     const callsWhenPrinted = (message, call) =>
       Object.assign(new Error(message), { map: new (class extends Map { get size() { const once = call; call = null; once?.(); return 0; } })() });
   `;
 
-  async function runScript(script: string) {
+  async function runScript(script: string, { flags = [] as string[], env = {} } = {}) {
     using dir = tempDir("threads-shared-carrier", { "main.mjs": prelude + script });
-    const cmd = [bunExe(), "--no-warnings", "--useJSThreads", join(String(dir), "main.mjs")];
-    return await run(cmd, oneCarrier);
+    const cmd = [bunExe(), "--no-warnings", "--useJSThreads", ...flags, join(String(dir), "main.mjs")];
+    return await run(cmd, { ...oneCarrier, ...env });
   }
   const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 
@@ -274,6 +277,181 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       const [after] = await all(() => Bun.inspect(error));
       console.log(before === after);`);
     expect(result).toEqual(prints("true\n"));
+  });
+
+  test("the text of an error that is being reported", async () => {
+    const { stderr, exitCode } = await runScript(`
+      const serve = error => serveOnThread({ development: false, fetch() { throw error; } });
+      const slow = serve(Object.assign(callsWhenPrinted("mark-" + 1, () => (go(1), until(2))), { last: "mark-" + 2 }));
+      const quick = serve(new Error("mark-" + 3));
+      const response = fetch(slow);
+      await all(() => until(1));
+      await fetch(quick);
+      go(2);
+      await response;
+      process.exit();`);
+    expect({ marks: stderr.match(/mark-\d/g), exitCode }).toEqual({
+      marks: ["mark-3", "mark-1", "mark-2"],
+      exitCode: 0,
+    });
+  });
+
+  test("the observers of the Thread that is the first to use `performance`", async () => {
+    const result = await runScript(`
+      for (const name of ["first", "second"]) await all(async () => {
+        const seen = [];
+        new PerformanceObserver(list => seen.push(...list.getEntries())).observe({ type: "mark", buffered: true });
+        performance.mark(name);
+        await poll(() => seen.length);
+        console.log(seen.map(entry => entry.name).join());
+      });`);
+    expect(result).toEqual(prints("first\nsecond\n"));
+  });
+
+  test("the listeners of the Thread that is the first to use `performance`", async () => {
+    const result = await runScript(`
+      import { getEventListeners, listenerCount } from "node:events";
+      console.log(...(await all(() => {
+        performance.addEventListener("x", () => {});
+        return getEventListeners(performance, "x").length + " " + listenerCount(performance, "x");
+      })));`);
+    expect(result).toEqual(prints("1 1\n"));
+  });
+
+  test("the wait of a spawnSync() without pipes", async () => {
+    const result = await runScript(`
+      const url = serveOnThread({ fetch: () => new Response("7") });
+      const child = "process.exit(+(await (await fetch(process.argv[1])).text()))";
+      console.log(...(await all(() => Bun.spawnSync([process.execPath, "-e", child, url], { stdio: ["ignore", "ignore", "ignore"] }).exitCode)));
+      process.exit();`);
+    expect(result).toEqual(prints("7\n"));
+  });
+
+  test.skipIf(isWindows).each(["ignore", "pipe"])("spawnSync() does not spin once terminated: %s", async stdout => {
+    const script = `
+      import fs from "node:fs";
+      import { Worker, isMainThread } from "node:worker_threads";
+      const flags = ["a", "b"].map(name => import.meta.dir + "/" + name);
+      if (isMainThread) {
+        const worker = new Worker(import.meta.path);
+        await poll(() => flags.every(flag => fs.existsSync(flag) && fs.statSync(flag).size));
+        const children = flags.map(flag => parseInt(fs.readFileSync(flag, "utf8")));
+        const ended = worker.terminate();
+        let isIdle = false;
+        for (let tries = 0; tries < 20 && !isIdle; tries++) {
+          const before = process.cpuUsage();
+          await Bun.sleep(100);
+          const { user, system } = process.cpuUsage(before);
+          isIdle = user + system < 25_000;
+        }
+        for (const pid of children) process.kill(pid);
+        await ended;
+        console.log(isIdle);
+      } else all(...flags.map((flag, index) => () => {
+        until(index), go(index + 1), until(2);
+        Bun.spawnSync(["sh", "-c", 'echo $$ > "$0"; exec sleep 20', flag], { stdio: ["ignore", "${stdout}", "ignore"] });
+      }));`;
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000" } })).toEqual(prints("true\n"));
+  });
+
+  test.skipIf(isWindows).each(["bytes", "bytes.toString()"])("the wait of Bun.write(pipe, %s)", async data => {
+    const result = await runScript(`
+      import fs from "node:fs";
+      const path = import.meta.dir + "/pipe";
+      Bun.spawnSync(["mkfifo", path]);
+      const fd = fs.openSync(path, "r+"), bytes = Buffer.alloc(200_000, "x");
+      console.log(...(await all(
+        () => (until(1), Bun.write(Bun.file(fd), ${data})),
+        () => {
+          go(1);
+          let total = 0;
+          while (total < bytes.length) total += fs.readSync(fd, Buffer.alloc(10_000));
+          return total;
+        },
+      )));`);
+    expect(result).toEqual(prints("200000 200000\n"));
+  });
+
+  test.each([
+    ["it ends by itself", "server.stop(true)", {}],
+    ["process.exit()", "process.exit()", {}],
+    ["the waiter thread", "server.stop(true)", { BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: isLinux ? "1" : undefined }],
+  ])("the IPC channel of an unref'd child outlives its Thread: %s", async (_, end, env) => {
+    const script = `
+      const ended = Promise.withResolvers();
+      const server = Bun.serve({ port: 0, fetch: () => ended.promise.then(() => new Response()) });
+      const child = 'process.on("message", () => {}); process.send("started"); await fetch(process.argv[1]); process.send("connected");';
+      const outcomes = [null, null, null];
+      await all(...outcomes.map((_, index) => async () => {
+        const started = Promise.withResolvers();
+        until(index);
+        const subprocess = Bun.spawn([process.execPath, "-e", child, server.url.href], {
+          stdio: ["ignore", "ignore", "ignore"],
+          // Only its Thread or the heir of that can use it.
+          ipc: message => (message === "started" ? started.resolve() : (subprocess.unref(), (outcomes[index] ??= message))),
+          onDisconnect: () => started.reject(new Error((outcomes[index] ??= "disconnected"))),
+        });
+        go(index + 1);
+        await started.promise;
+        until(outcomes.length);
+        subprocess.unref();
+      }));
+      ended.resolve();
+      await poll(() => !outcomes.includes(null));
+      console.log(...outcomes);
+      ${end};`;
+    const result = await runScript(script, { env: { BUN_DESTRUCT_VM_ON_EXIT: "1", ...env } });
+    expect(result).toEqual(prints("connected connected connected\n"));
+  });
+
+  test.skipIf(isWindows)("the IPC channel of a child is closed when --isolate terminates its Thread", async () => {
+    const header = `${prelude}
+      import { test } from "bun:test";
+      import fs from "node:fs";
+      const flags = ["a", "b", "c"].map(name => import.meta.dir + "/" + name);`;
+    using dir = tempDir("threads-shared-carrier", {
+      "child.js": `
+        process.on("SIGTERM", () => {}).on("message", () => {});
+        process.on("disconnect", () => require("fs").writeFileSync(process.argv[2], "")).send("started");`,
+      "a.test.js": `${header}
+        test("starts them", async () => {
+          for (const flag of flags) new Thread(() => void Bun.spawn([process.execPath, import.meta.dir + "/child.js", flag], {
+            stdio: ["ignore", "ignore", "ignore"],
+            ipc: () => Atomics.add(state, "step", 1),
+          }));
+          await poll(() => state.step === flags.length);
+          expect(state.step).toBe(flags.length);
+        });`,
+      "b.test.js": `${header}
+        test("finds them disconnected", async () => {
+          await poll(() => flags.every(fs.existsSync));
+          expect(flags.map(fs.existsSync)).toEqual([true, true, true]);
+        });`,
+    });
+    const cmd = [bunExe(), "test", `--cwd=${dir}`, "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    expect(await run(cmd, oneCarrier)).toMatchObject({
+      stderr: expect.stringContaining(" 2 pass\n 0 fail"),
+      exitCode: 0,
+    });
+  });
+
+  test("a server under --hot", async () => {
+    const script = `
+      const serve = text => Bun.serve({ port: 0, fetch: () => new Response(text) });
+      const read = async url => (await fetch(url)).text();
+      const urls = ["first", "second"].map(text => serveOnThread({ fetch: () => new Response(text) }));
+      await all(async () => {
+        const server = serve("old");
+        const reloaded = serve("reloaded");
+        console.log(reloaded === server, await read(server.url));
+        await Promise.all([server.stop(true), reloaded.stop(true)]);
+        using next = serve("new");
+        console.log(next === server, await read(next.url));
+      }).catch(error => console.log(error.name));
+      for (const url of urls) console.log(await read(url).catch(error => error.code));
+      process.exit();`;
+    const result = await runScript(script, { flags: ["--hot", "--no-clear-screen"] });
+    expect(result).toEqual(prints("true reloaded\nfalse new\nfirst\nsecond\n"));
   });
 });
 

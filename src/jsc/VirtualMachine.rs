@@ -1933,6 +1933,15 @@ impl VirtualMachine {
         Some(self.rare_data().hot_map())
     }
 
+    /// The key in [`Self::hot_map`] of a server. A Thread reloads only its own.
+    pub fn hot_map_key<'a>(&self, id: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.is_js_thread {
+            return id.into();
+        }
+        let thread = crate::js_threads::runner::current_id(self);
+        [&thread.to_ne_bytes(), id].concat().into()
+    }
+
     pub fn on_before_exit(&self) {
         // Node only emits 'beforeExit' on a natural drain; a fatal uncaught
         // exception that brought us here is an implicit process.exit(1). Arm
@@ -5327,6 +5336,10 @@ impl VirtualMachine {
     /// own inbound IPC included) and the test-parallel channel.
     fn is_test_runner_socket_group(&self, group: *const uws::SocketGroup) -> bool {
         self.rare_data.get().is_some_and(|rare| {
+            // The channel of a child outlives its Thread, unless that is terminated and gets no heir.
+            if self.is_js_thread {
+                return self.script_allowed() && core::ptr::eq(group, rare.current_ipc_group());
+            }
             core::ptr::eq(group, &raw const rare.spawn_ipc_group)
                 || core::ptr::eq(group, &raw const rare.test_parallel_ipc_group)
         })

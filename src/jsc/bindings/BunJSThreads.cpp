@@ -274,7 +274,8 @@ class ThreadHost final : public ThreadScheduler::Client {
             keep(entry.rejectionOwner.get());
         }
         setCallsAside(vm, function);
-        stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        auto leftByOthers = stateOfThisThread->rejectedPromises.exchangeHeld(vm, stateOfThisThread->ownerOfRejectedPromises, WTF::move(held));
+        ASSERT_UNUSED(leftByOthers, leftByOthers.isEmpty());
         for (auto [promise, owner] : rejections)
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner);
     }
@@ -393,6 +394,11 @@ extern "C" void Bun__JSThreads__switchContext(VM* vm, uint32_t from, uint32_t to
 extern "C" bool Bun__JSThreads__waitForEvents(VM* vm, intptr_t descriptor, double seconds)
 {
     return ThreadScheduler::waitForEvents(*vm, descriptor, Seconds { seconds });
+}
+
+extern "C" bool Bun__JSThreads__isBeingTerminated(VM* vm)
+{
+    return vm->hasPendingTermination() || vm->groupMember()->isTerminated.load();
 }
 
 extern "C" bool Bun__JSThreads__trySetTimerOfVM(VM* vm, double seconds)

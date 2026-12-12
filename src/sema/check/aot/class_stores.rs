@@ -47,7 +47,6 @@ impl FirstExits {
     }
 }
 
-#[derive(Copy, Clone)]
 pub(in crate::check) struct WrittenStores<'s> {
     names_stored_into_this: &'s [(FnId, Atom)],
     binding_stores: &'s [BindingStore],
@@ -204,8 +203,8 @@ fn find_stores_of_binding(stores: &[BindingStore], symbol: SymbolId) -> &[Bindin
 }
 
 impl<'s> Checker<'_, 's> {
-    pub(super) fn written_stores(&mut self, file: FileId) -> WrittenStores<'s> {
-        if let Some(&stores) = self.p.aot_written_stores_of(file).get() {
+    pub(super) fn written_stores(&mut self, file: FileId) -> &'s WrittenStores<'s> {
+        if let Some(stores) = self.p.aot_written_stores_of(file).get() {
             return stores;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -306,8 +305,7 @@ impl<'s> Checker<'_, 's> {
         named_prototype_literals.sort_numbers();
         named_prototype_literals.dedup();
         computed_prototype_keys.shared_sort_unstable_by_key(|&key| key);
-        *self
-            .p
+        self.p
             .aot_written_stores_of(file)
             .get_or_init(|| WrittenStores {
                 names_stored_into_this: list_in(self.arena, &names_stored_into_this),

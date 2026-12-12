@@ -622,7 +622,7 @@ fn is_stored_into(
 fn is_written_as_method(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     function: FnId,
 ) -> bool {
     let FnOwner::Expr(expression) = bound.fns[function.idx()].owner else {

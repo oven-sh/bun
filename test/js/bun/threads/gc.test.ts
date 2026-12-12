@@ -141,3 +141,36 @@ test("threads run while a full collection that their allocations have started is
   }
   expect(pauses).toContain("...]");
 }, 60_000);
+
+// Without threads, JavaScriptCore stops the program every other millisecond while it marks on fewer than four cores.
+test.concurrent.each([1, 2, 3])("threads on %d cores are not stopped while the markers have work", async cores => {
+  // One long list, which more markers do not make shorter.
+  const program = /* js */ `
+    globalThis.list = null;
+    for (let i = 0; i < 1_000_000; i++) list = { next: list };
+    const state = new Int32Array(1);
+    const thread = new Thread(() => {
+      Atomics.store(state, 0, 1);
+      while (Atomics.load(state, 0) === 1);
+    });
+    while (!Atomics.load(state, 0));
+    Bun.gc(true);
+    console.error("<collections>");
+    for (let i = 0; i < 4; i++) Bun.gc(true);
+    console.error("<collections>");
+    Atomics.store(state, 0, 2);
+    thread.join();
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: { ...bunEnv, WTF_numberOfProcessorCores: `${cores}`, BUN_JSC_logGC: "1", BUN_JSC_minimumGCPauseMS: "0.01" },
+    stderr: "pipe",
+  });
+  const [log, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  // A pause that finds no work left starts with the constraints, "i#". Any other logs the sizes of the mark stacks.
+  const laterPauses = log.split("<collections>")[1].matchAll(/\.\.\.\].*? b=\d+ (i#|\d+\+\d+)/gs);
+  const starts = Array.from(laterPauses, match => match[1]);
+  expect(starts).not.toBeEmpty();
+  expect(starts.filter(start => start !== "i#")).toEqual([]);
+  expect(exitCode).toBe(0);
+});

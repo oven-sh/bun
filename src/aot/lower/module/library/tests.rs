@@ -140,6 +140,7 @@ fn lower_library_file_for(
         minifies_identifiers: false,
         minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: false,
         runs_tests: false,
         divides_small_files: false,

@@ -338,13 +338,30 @@ let hasFailed = false;
 
 let free = jobs;
 const waiting: (() => void)[] = [];
-const waitingBuilds: { weight: number; start: (slots: number) => void }[] = [];
+type WaitingBuild = { weight: number; asksFor: { room: boolean; last: boolean }; start: (slots: number) => void };
+const waitingBuilds: WaitingBuild[] = [];
 /** The longest first: what is left for the end is short. */
 function takeLongestBuild() {
-  let longest = 0;
-  for (let index = 1; index < waitingBuilds.length; index++)
-    if (waitingBuilds[index].weight > waitingBuilds[longest].weight) longest = index;
-  return waitingBuilds.splice(longest, 1)[0];
+  const isFull = !hasRoomForExecutables();
+  let longest = -1;
+  for (let index = 0; index < waitingBuilds.length; index++) {
+    const [one, other] = [waitingBuilds[index], waitingBuilds[longest]];
+    if (isFull && one.asksFor.room) continue;
+    if (!other || (one.asksFor.last === other.asksFor.last ? one.weight > other.weight : other.asksFor.last))
+      longest = index;
+  }
+  return longest < 0 ? undefined : waitingBuilds.splice(longest, 1)[0];
+}
+/** Whenever slots are free again, or an executable is gone. A build that waits for room holds no slots: the runs that make room need them. */
+function startBuilds() {
+  while (free > 0) {
+    const build = takeLongestBuild();
+    if (!build) return;
+    const given = Math.min(free, sharesOf(build.weight));
+    takeFreeSlots(given);
+    onDisk.underWay++;
+    build.start(given);
+  }
 }
 let expectedTimeOfAll = Infinity;
 /** On one thread the longest build of a shard takes nearly as long as all the others together on the other slots. How many slots' worth of all the builds one is. */
@@ -401,15 +418,12 @@ function withEverySlot<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 function giveBack(slots: number) {
-  while (slots > 0) {
+  for (; slots > 0; slots--) {
     const next = waiting.shift();
-    const build = next ? undefined : takeLongestBuild();
-    const given = build ? Math.min(slots, sharesOf(build.weight)) : 1;
     if (next) next();
-    else if (build) build.start(given);
     else takeFreeSlots(-1);
-    slots -= given;
   }
+  startBuilds();
 }
 const memory = endAtMemoryLimitTogether(
   Number(option("memory")) * 2 ** 20 || (availableMemory() * 7) / 8,
@@ -431,12 +445,16 @@ async function untilThereIsRoom(isBuild = false) {
   noteTime();
   waitForMemory--;
 }
-const onDisk = { bytes: 0, executables: 0, mostBytes: 0, mostExecutables: 0 };
+const onDisk = { bytes: 0, executables: 0, mostBytes: 0, mostExecutables: 0, largest: 0, underWay: 0 };
+/** Where starts are slow (seconds for the first start of each executable on macOS), builds would fill the disk with what waits for its run. With nothing under way one build may always start. */
+const hasRoomForExecutables = () =>
+  free === jobs || onDisk.bytes + onDisk.underWay * onDisk.largest <= leftOnDisk() / 4;
 /** Answers what removes it. */
 function noteExecutable(path: string) {
   let size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
   onDisk.bytes += size;
   onDisk.executables += size ? 1 : 0;
+  onDisk.largest = Math.max(onDisk.largest, size);
   onDisk.mostBytes = Math.max(onDisk.mostBytes, onDisk.bytes);
   onDisk.mostExecutables = Math.max(onDisk.mostExecutables, onDisk.executables);
   return () => {
@@ -444,17 +462,22 @@ function noteExecutable(path: string) {
     onDisk.bytes -= size;
     onDisk.executables -= size ? 1 : 0;
     size = 0;
+    startBuilds();
   };
 }
 let buildsToStart = 0;
 /** A build has a thread for each slot that it holds: as many as it has shares of all the builds while others wait, and its share of the free ones when few are left. */
-async function withSlotsOfBuild<T>(weight: number, work: (threads: number) => Promise<T>): Promise<T> {
+async function withSlotsOfBuild<T>(
+  weight: number,
+  asksFor: WaitingBuild["asksFor"],
+  work: (threads: number) => Promise<T>,
+): Promise<T> {
   buildsToStart++;
+  const slots = new Promise<number>(start => waitingBuilds.push({ weight, asksFor, start }));
   // The builds that are asked for in one turn all count.
   await Promise.resolve();
-  let held = 1;
-  if (free > 0) takeFreeSlots(1);
-  else held = await new Promise<number>(start => waitingBuilds.push({ weight, start }));
+  startBuilds();
+  let held = await slots;
   const more = Math.max(Math.min(sharesOf(weight) - held, free), Math.floor(free / buildsToStart--));
   takeFreeSlots(more);
   held += more;
@@ -462,6 +485,7 @@ async function withSlotsOfBuild<T>(weight: number, work: (threads: number) => Pr
     await untilThereIsRoom(true);
     return await work(held);
   } finally {
+    onDisk.underWay--;
     // Once whoever waits for the build has asked for the runs of what it made: they come first.
     setImmediate(giveBack, held);
   }
@@ -1299,7 +1323,9 @@ async function run(program: Program): Promise<void> {
     "--outfile",
     outfile,
   ];
-  const build = await withSlotsOfBuild(expectedTimeOf(program), threads => {
+  // What runs by itself runs behind all others, and until then its executable would take the room of theirs.
+  const asksFor = { room: true, last: program.runsByItself };
+  const build = await withSlotsOfBuild(expectedTimeOf(program), asksFor, threads => {
     say((lastTaken = { file: program.file, way: program.way, state: "compiling" }));
     const cmd = command(threads);
     return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
@@ -1518,7 +1544,9 @@ async function run(program: Program): Promise<void> {
     writeFileSync(entry, behindTheSameFrames(program.path));
     let removeOther = () => {};
     try {
-      const rebuilt = await withSlotsOfBuild(expectedTimeOf(program), threads => {
+      // The first executable is still there: whoever holds one does not wait for room.
+      const asksFor = { room: false, last: false };
+      const rebuilt = await withSlotsOfBuild(expectedTimeOf(program), asksFor, threads => {
         const cmd = command(threads, entry, other);
         return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
       });

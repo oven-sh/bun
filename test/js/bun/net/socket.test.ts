@@ -461,12 +461,14 @@ describe.concurrent("socket", () => {
           `
           import { sweepSocketTimers } from "bun:internal-for-testing";
           const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
+          // The event loop's clock. On macOS the system adjusts its rate, and not that of performance.now().
+          const now = () => setTimeout(() => {}, 0)._idleStart;
           let setAt;
           function timeout(socket) {
-            if (setAt) return fired.resolve(performance.now() - setAt);
+            if (setAt) return fired.resolve(now() - setAt);
             // The sweep began a while before this call, which the 4 seconds count from.
             Bun.sleepSync(100);
-            setAt = performance.now();
+            setAt = now();
             socket.timeout(4);
           }
           using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
@@ -480,8 +482,7 @@ describe.concurrent("socket", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      // libuv's timers count whole milliseconds.
-      expect(Number(stdout)).toBeWithin(isWindows ? 3999 : 4000, 7500);
+      expect(Number(stdout)).toBeWithin(4000, 7500);
       expect(exitCode).toBe(0);
     },
     20_000,

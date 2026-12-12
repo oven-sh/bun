@@ -1015,6 +1015,7 @@ pub(crate) mod js_bundler {
             global_this: &JSGlobalObject,
             config: JSValue,
             target: JSValue,
+            plugins: Option<&Plugin>,
         ) -> JsResult<Config> {
             let mut this = Config::for_target(global_this, target)?;
             let did_set_target = !target.is_undefined_or_null();
@@ -1404,11 +1405,14 @@ pub(crate) mod js_bundler {
                 this.files = file_map_from_js(global_this, files_obj)?;
             }
 
-            let written = core::mem::take(&mut this.entry_points);
-            for entry_point in
-                bun_bundler::entry_point_globs::expand(written.keys(), Some(&this.files))
-            {
-                this.entry_points.insert(&entry_point)?;
+            let mut entry_files = StringSet::default();
+            for written in core::mem::take(&mut this.entry_points).keys() {
+                use bun_bundler::entry_point_globs::{expand, is_for_plugins};
+                let stays = plugins.is_some_and(|it| is_for_plugins(written, it));
+                for file in &expand(core::slice::from_ref(written), Some(&this.files)) {
+                    entry_files.insert(file)?;
+                    (this.entry_points).insert(if stays { written } else { file })?;
+                }
             }
 
             if let Some(flag) =
@@ -1479,7 +1483,9 @@ pub(crate) mod js_bundler {
 
                     break 'brk Utf8Bytes::Borrowed(match entry_points {
                         [dir] if is_own_root_dir(dir) => bun_paths::without_trailing_sep(dir),
-                        _ => options::default_root_dir(entry_points),
+                        _ => Some(options::default_root_dir(entry_points))
+                            .filter(|root| !bun_core::strings::contains_char(root, b'*'))
+                            .unwrap_or_else(|| options::default_root_dir(entry_files.keys())),
                     });
                 };
 
@@ -1840,7 +1846,7 @@ pub(crate) mod js_bundler {
                     }
 
                     if compile.outfile.is_empty() {
-                        let entry_point: &[u8] = &this.entry_points.keys()[0];
+                        let entry_point: &[u8] = &entry_files.keys()[0];
                         // The build expands the patterns again, and reports one without a match.
                         let expanded_entry_points = compile.aot.as_ref().and_then(|_| {
                             bun_bundler::aot::expand_entry_points(
@@ -2182,7 +2188,7 @@ pub(crate) mod js_bundler {
         returned: Option<Returned>,
     ) -> JsResult<JSValue> {
         let context = global_this.bun_vm().context_of_caller().id();
-        let config = Config::from_js(global_this, config, target)?;
+        let config = Config::from_js(global_this, config, target, plugins.as_deref())?;
         let log = match plugins {
             Some(plugins) => crate::api::bundler_plugin::start_messages(global_this, plugins)?,
             None => bun_ast::Log::init(),

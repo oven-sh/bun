@@ -148,6 +148,37 @@ describe("Bun.build", () => {
     expect(await Promise.all(outputs.map(output => output.text()))).toEqual([expect.stringContaining(`"found"`)]);
   });
 
+  test.concurrent.each([
+    ["*.ts", true, /./, ["*.ts"], ["plugin"]],
+    ["*.ts last.js", true, /./, ["*.ts", "last.js"], ["plugin", "last"]],
+    ["*.ts last.js", false, /./, ["*.ts", "last.js", "a.ts", "b.ts"], ["a", "b", "last"]],
+    ["*.ts last.js", false, /\*/, ["*.ts"], ["a", "b", "last"]],
+    ["**/*.ts", false, /[*b]\.ts$/, ["*.ts", "b.ts"], ["a", "b", "c"]],
+  ])("onResolve gets the entry points %s as written (resolves: %p, %p)", async (entries, resolves, filter, ...want) => {
+    const files = ["a.ts", "b.ts", "sub/c.ts", "last.js", "plugin.js"];
+    using dir = tempDir(
+      "bun-build-api-glob-plugin",
+      Object.fromEntries(files.map(it => [it, `console.log("${path.parse(it).name}")`])),
+    );
+    const seen: string[] = [];
+    const { outputs } = await Bun.build({
+      entrypoints: entries.split(" ").map(it => join(String(dir), it)),
+      plugins: [
+        {
+          name: "glob",
+          setup(build) {
+            build.onResolve({ filter }, args => {
+              seen.push(path.basename(args.path));
+              if (resolves && args.path.includes("*")) return { path: join(String(dir), "plugin.js") };
+            });
+          },
+        },
+      ],
+    });
+    const logged = await Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]));
+    expect([seen, logged]).toEqual(want);
+  });
+
   test.skipIf(isWindows)("a backslash in the name of a source does not lead a browser to another host", async () => {
     using dir = tempDir("bun-build-api-backslash-source", {
       "entry.js": `

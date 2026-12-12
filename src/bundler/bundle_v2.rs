@@ -96,6 +96,9 @@ pub struct BundleV2<'a> {
     /// The files that have import records at the onResolve plugins, by source index.
     pub(crate) records_at_plugins: ArrayHashMap<IndexInt, RecordsAtPlugins>,
 
+    /// The entry point patterns at the onResolve plugins: the first place held in `graph.entry_points`, and the matches.
+    globs_at_plugins: Vec<(u32, Vec<Box<[u8]>>)>,
+
     /// Allocations not tracked by a threadlocal heap.
     pub(crate) free_list: Vec<Box<[u8]>>,
 
@@ -2825,6 +2828,7 @@ pub mod bv2_impl {
                 thread_lock: bun_core::ThreadLock::init_locked(),
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
+                globs_at_plugins: Vec::new(),
                 free_list: Vec::new(),
                 unique_key: 0,
                 dynamic_import_entry_points: ArrayHashMap::new(),
@@ -2986,13 +2990,51 @@ pub mod bv2_impl {
                     Some(self.graph.entry_points.len()),
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
-                    self.graph.entry_points.push(bun_ast::Index::INVALID);
+                    let slot = self.graph.entry_points.len();
+                    let files = crate::entry_point_globs::expand_one(entry_point, self.file_map);
+                    let end = slot + files.as_ref().map_or(1, Vec::len);
+                    self.graph.entry_points.resize(end, bun_ast::Index::INVALID);
+                    if let Some(files) = files {
+                        self.globs_at_plugins.push((slot as u32, files));
+                    }
                     continue;
                 }
 
                 let _ = self.enqueue_unmatched_entry_point(entry_point)?;
             }
             Ok(())
+        }
+
+        #[optimize(size)]
+        fn enqueue_declined_entry_point(&mut self, entry_point: &[u8], slot: u32) {
+            if let Some(glob) = self.globs_at_plugins.iter().position(|it| it.0 == slot) {
+                let (_, files) = self.globs_at_plugins.swap_remove(glob);
+                for (file, slot) in files.iter().zip(slot..) {
+                    if !self.enqueue_entry_point_on_resolve_plugin_if_needed(
+                        file,
+                        self.transpiler.options.target,
+                        None,
+                        Some(slot as usize),
+                    ) {
+                        self.enqueue_declined_entry_point(file, slot);
+                    }
+                }
+                return;
+            }
+            match self.enqueue_unmatched_entry_point(entry_point) {
+                Ok(EntryPointModule::New) => {
+                    if let Some(source_index) = self.graph.entry_points.pop() {
+                        self.set_entry_point(slot, source_index);
+                    }
+                }
+                // An import made the module first. It is an entry point too.
+                Ok(EntryPointModule::Existing(index))
+                    if !self.graph.entry_points.iter().any(|it| it.get() == index) =>
+                {
+                    self.set_existing_entry_point(slot, index);
+                }
+                _ => {}
+            }
         }
 
         /// An entry point that no onResolve plugin resolves.
@@ -4684,27 +4726,10 @@ pub mod bv2_impl {
                         if resolve.import_record.kind == ImportKind::EntryPointBuild {
                             if this.framework.is_none() {
                                 // `Bun.build` and `bun build`: the entry point goes on as if no plugin matched it.
-                                let slot = resolve.import_record.import_record_index;
-                                match this
-                                    .enqueue_unmatched_entry_point(resolve.import_record.specifier)
-                                {
-                                    Ok(EntryPointModule::New) => {
-                                        if let Some(source_index) = this.graph.entry_points.pop() {
-                                            this.set_entry_point(slot, source_index);
-                                        }
-                                    }
-                                    // An import made the module first. It is an entry point too.
-                                    Ok(EntryPointModule::Existing(index))
-                                        if !this
-                                            .graph
-                                            .entry_points
-                                            .iter()
-                                            .any(|entry_point| entry_point.get() == index) =>
-                                    {
-                                        this.set_existing_entry_point(slot, index);
-                                    }
-                                    _ => {}
-                                }
+                                this.enqueue_declined_entry_point(
+                                    resolve.import_record.specifier,
+                                    resolve.import_record.import_record_index,
+                                );
                                 return;
                             }
 

@@ -3,7 +3,8 @@ use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
 use bun_paths::Path;
 use bun_sema::util::SharedSort;
 
-use crate::bundle_v2::FileMap;
+use crate::bundle_v2::api::JSBundler::PluginHook;
+use crate::bundle_v2::{FileMap, JSBundlerPlugin};
 
 /// The entry points of a bundle, with the files that a `*` matches in its place. One that matches none is left for a plugin or an error.
 pub fn expand(entry_points: &[Box<[u8]>], file_map: Option<&FileMap>) -> Vec<Box<[u8]>> {
@@ -12,7 +13,13 @@ pub fn expand(entry_points: &[Box<[u8]>], file_map: Option<&FileMap>) -> Vec<Box
         .collect()
 }
 
-fn expand_one(entry: &[u8], file_map: Option<&FileMap>) -> Option<Vec<Box<[u8]>>> {
+/// The `onResolve` callbacks get such a pattern as it is written. The bundle expands it if they decline.
+pub fn is_for_plugins(entry: &[u8], plugins: &JSBundlerPlugin) -> bool {
+    strings::contains_char(entry, b'*')
+        && plugins.has_any_matches(&bun_paths::fs::Path::init(entry), PluginHook::OnResolve)
+}
+
+pub(crate) fn expand_one(entry: &[u8], file_map: Option<&FileMap>) -> Option<Vec<Box<[u8]>>> {
     let absolute = |path: &[u8]| Path::resolve(&[bun_core::top_level_dir(), path]);
     let (before_star, _) = strings::split_once_char(entry, b'*')?;
     if is_file(file_map, entry, &absolute(entry)) {

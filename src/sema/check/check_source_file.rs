@@ -2175,7 +2175,13 @@ impl<'s> Checker<'_, 's> {
                 if self.is_checking_in_flow_loop && !self.is_in_flow_loop() {
                     self.resolved_signature(file, e);
                 }
-                if self.is_call_deferred(file, e) {
+                // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
+                if (self.p.call_diagnostics)
+                    .get_ref(&self.task, &(file, e))
+                    .is_some()
+                {
+                    self.check_node_deferred(file, e);
+                } else if self.is_call_failed_unstored(file, e) {
                     // For another file's call, see `publish_unstored_failures`.
                     if self.task.file == Some(file) {
                         self.check_node_deferred(file, e);

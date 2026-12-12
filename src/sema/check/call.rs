@@ -812,18 +812,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `checkNodeDeferred(node)` of `getCandidateForOverloadFailure`: the last resolution of `call` chose no candidate.
+    /// `checkNodeDeferred(node)` of `getCandidateForOverloadFailure`, where `Program::call_diagnostics` doesn't say it.
     #[inline]
-    pub(super) fn is_call_deferred(&self, file: FileId, call: ExprId) -> bool {
-        (self.p.call_diagnostics)
-            .get_ref(&self.task, &(file, call))
-            .is_some()
-            || (!self.unstored_call_outcomes.is_empty()
-                || self.p.has_unstored_call_failures.load(SeqCst))
-                && self.is_unstored_failure(file, call)
+    pub(super) fn is_call_failed_unstored(&self, file: FileId, call: ExprId) -> bool {
+        (!self.unstored_call_outcomes.is_empty() || self.p.has_unstored_call_failures.load(SeqCst))
+            && self.is_unstored_failure(file, call)
     }
 
-    /// `is_call_deferred` without a stored signature: this checker's own resolution, or `publish_unstored_failures`.
+    /// The last resolution of `call` chose no candidate: this checker's own resolution, or `publish_unstored_failures`.
     #[cold]
     #[inline(never)]
     fn is_unstored_failure(&self, file: FileId, call: ExprId) -> bool {
@@ -851,25 +847,24 @@ impl<'p, 's> Checker<'p, 's> {
         self.unstored_call_outcomes.insert((file, call), true);
     }
 
-    /// A later resolution of `call` chose a candidate.
+    /// A resolution of `call` chose a candidate.
     #[inline(always)]
     fn note_unstored_choice(&mut self, file: FileId, call: ExprId) {
-        if !self.unstored_call_outcomes.is_empty() {
+        if !self.unstored_call_outcomes.is_empty() || self.p.has_unstored_call_failures.load(SeqCst)
+        {
             self.end_unstored_failure(file, call);
         }
     }
 
-    /// The entry stays where another task has published a failure of `call`: this later choice decides over it.
+    /// The choice has an entry where another task has published a failure of `call`: it came later and decides over it.
     #[cold]
     #[inline(never)]
     fn end_unstored_failure(&mut self, file: FileId, call: ExprId) {
         let key = (file, call);
-        if let Entry::Occupied(mut own) = self.unstored_call_outcomes.entry(key) {
-            if (self.p.unstored_call_failures.get(&self.task, &key)).is_some() {
-                *own.get_mut() = false;
-            } else {
-                own.remove();
-            }
+        if (self.p.unstored_call_failures.get(&self.task, &key)).is_some() {
+            self.unstored_call_outcomes.insert(key, false);
+        } else if !self.unstored_call_outcomes.is_empty() {
+            self.unstored_call_outcomes.remove(&key);
         }
     }
 

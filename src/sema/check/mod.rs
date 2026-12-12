@@ -3637,7 +3637,7 @@ pub struct Checker<'p, 's> {
     frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
-    /// Whether the last resolution here of a call failed, where no stored signature says it. See `is_call_deferred`.
+    /// Whether the last resolution here of a call failed, where no stored signature says it: `is_call_failed_unstored`.
     unstored_call_outcomes: FxHashMap<(FileId, ExprId), bool>,
     /// During declaration emit: the indentation depth of the current line.
     declaration_indent: Option<usize>,

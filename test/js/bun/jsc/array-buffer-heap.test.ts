@@ -605,13 +605,15 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
         JSON.stringify({ text }),
         JSON.stringify({ text: text + "\\u3042" }),
         new TextDecoder("utf-16le").decode(new Uint8Array(100_000).fill(66)),
+        new TextDecoder().decode(new Uint8Array(2 << 20).fill(66)),
       ];
       console.log(JSON.stringify(made.map(string => [domainOf(string, "string"), domainOf(string, "characters")])));
     `;
-    // JavaScriptCore allocated the first two buffers, Rust the third.
+    // JavaScriptCore allocated the first two buffers, Rust the third, Bun's C++ the fourth.
     await expectWithAndWithoutLimit(
       script,
       prints([
+        [5, 1],
         [5, 1],
         [5, 1],
         [5, 1],

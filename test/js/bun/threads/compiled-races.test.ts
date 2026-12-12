@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { statSync } from "node:fs";
+import { totalmem } from "node:os";
 import { join } from "node:path";
 import { generateRaces, kindNames } from "./race-generator.mjs";
 
@@ -9,8 +11,25 @@ async function run(...cmd: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// Each is as large as Bun. A few are deleted before they reach the disk. With more, the kernel makes the compiler wait for it.
+let roomForExecutables = Math.max(2, Math.floor(totalmem() / 8 / statSync(bunExe()).size));
+const waitingForRoom: (() => void)[] = [];
+
+async function dirForExecutable(name: string, files: Record<string, string>) {
+  const dir = tempDir(name, files);
+  if (--roomForExecutables < 0) await new Promise<void>(resolve => waitingForRoom.push(resolve));
+  return {
+    toString: () => String(dir),
+    [Symbol.dispose]() {
+      roomForExecutables++;
+      waitingForRoom.shift()?.();
+      dir[Symbol.dispose]();
+    },
+  };
+}
+
 async function compileAndRun(text: string, args: string[] = [], flags: string[] = []) {
-  using dir = tempDir("threads-compiled-races", { "races.js": text });
+  using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
   const executable = join(String(dir), isWindows ? "races.exe" : "races");
   const source = join(String(dir), "races.js");
   expect(await run(bunExe(), "compile", ...flags, source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
@@ -174,9 +193,26 @@ test.concurrent.each([
 );
 
 test.concurrent(
+  "buffer.write() with an encoding converts an object on the thread",
+  async () => {
+    const result = await compileAndRun(
+      `${onFourThreads}
+    const calls = [];
+    onFourThreads(() => Buffer.alloc(8).write({ toString() { calls.push({}); return "ab"; } }, "latin1"));
+    console.log(calls.length);
+  `,
+      [],
+      ["--aot-testing=CheckSharingAtRunTime"],
+    );
+    expect(result).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "an argument that keeps its constructor runs no untracked code",
   async () => {
-    using dir = tempDir("threads-compiled-races", {
+    using dir = await dirForExecutable("threads-compiled-races", {
       "races.js": `${onFourThreads}
     class Chunks extends Array {}
     onFourThreads(() => {
@@ -231,7 +267,7 @@ test("threads evaluate a class while its first evaluation gets its members", asy
     return new Base().m0 === 1 + id;
   }`,
   );
-  using dir = tempDir("threads-compiled-races", {
+  using dir = await dirForExecutable("threads-compiled-races", {
     "races.js": `${onFourThreads}
     const arrived = new Int32Array(${makers.length});
     function meet(i) { Atomics.add(arrived, i, 1); for (let n = 0; n < 1e6 && Atomics.load(arrived, i) < 4; n++); }
@@ -417,7 +453,7 @@ test.concurrent(
       kept[0].data = new Float64Array(2);
       console.log(new Thread(run).join(), kept[0].data.length);
     `;
-    using dir = tempDir("threads-returned-fields", { "main.js": program });
+    using dir = await dirForExecutable("threads-returned-fields", { "main.js": program });
     const executable = join(String(dir), isWindows ? "main.exe" : "main");
     const flags = ["--aot-testing=ShareEverything", "--aot-harden=proof-checks", "--explain=statistics"];
     const build = await run(bunExe(), "compile", ...flags, join(String(dir), "main.js"), "--outfile", executable);
@@ -521,7 +557,7 @@ test.concurrent(
 // Link assumes that these operations do not race, and runs again if the sharing analysis says that they can.
 describe.concurrent("what Link assumes of races", () => {
   async function build(text: string, ...flags: string[]) {
-    using dir = tempDir("threads-link-assumptions", { "main.cjs": text });
+    using dir = await dirForExecutable("threads-link-assumptions", { "main.cjs": text });
     const executable = join(String(dir), isWindows ? "main.exe" : "main");
     await using proc = Bun.spawn({
       cmd: [bunExe(), "compile", "main.cjs", "--explain=statistics", ...flags, "--outfile", executable],
@@ -821,7 +857,7 @@ describe("the old member of a prototype is not used once the new one has been se
     "%s",
     async name => {
       const [setup, change, guarded = "o.m()", cached = `get(o, "m")()`] = cases[name];
-      using dir = tempDir("threads-prototypes", {
+      using dir = await dirForExecutable("threads-prototypes", {
         "main.ts": `// @ts-nocheck
           ${setup}
           const never = process.argv.length > 9;

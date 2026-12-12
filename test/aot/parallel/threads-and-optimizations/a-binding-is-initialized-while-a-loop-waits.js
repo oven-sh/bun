@@ -3,15 +3,20 @@
 const gate = { isOpen: false, turns: 0 };
 const three = process.argv.length > 9 ? 0 : 3;
 
+// A plain flag orders nothing, and Atomics in a loop would keep its reads in place. A collection stops every thread.
+const synchronize = () => Bun.gc(true);
+
 function start(fn) {
   gate.isOpen = false;
   gate.turns = 0;
   const thread = new Thread(fn);
   while (!gate.turns);
+  synchronize();
   return thread;
 }
 
 function finish(thread) {
+  synchronize();
   gate.isOpen = true;
   console.log(thread.join());
 }

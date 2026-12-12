@@ -100,7 +100,7 @@ extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
 extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
 extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
-extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, uint64_t threadID);
+extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, JSThread*, uint64_t threadID);
 extern "C" void Bun__JSThreads__becomeHeir();
 extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
 extern "C" void Bun__JSThreads__switchToEventLoop(void* seat);
@@ -245,7 +245,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         --stateOfThisThread->numberOfEventLoops;
     }
 
-    void* claimEventLoop(VM& vm, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox, vm.groupMember()->threadID); }
+    void* claimEventLoop(VM& vm, ThreadMailbox& mailbox) final { return Bun__JSThreads__claimEventLoop(&mailbox, vm.groupMember()->thread, vm.groupMember()->threadID); }
     void switchToEventLoop(VM&, void* seat) final { Bun__JSThreads__switchToEventLoop(seat); }
 
 #if OS(WINDOWS)

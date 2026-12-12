@@ -54,7 +54,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
         ...env,
       };
       const { stdout, stderr: log, exitCode } = await run([executable(), name], options);
-      const stderr = log.replace(/^\[Threads: .*\n/gm, "");
+      const stderr = log.replace(/^\[Threads: .*\r?\n/gm, "");
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
       const moves = Array.from(log.matchAll(/(\d+) moved/g), match => +match[1]);
       expect(Math.max(0, ...moves)).toBeWithin(fewestMoves, mostMoves + 1);

@@ -50,6 +50,11 @@ JSC::EncodedJSValue throwConstructorScriptExecutionContextUnavailableError(JSC::
 String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functionName);
 
 WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName, ASCIILiteral attributeName);
+// Without a scope, a generated host function jumps to these and needs no frame for them.
+JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral functionName);
+JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral message);
+void throwSetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
+JSC::EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject&);
 
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithGetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(DeferredPromise&, ASCIILiteral interfaceName, ASCIILiteral operationName);
@@ -59,7 +64,7 @@ String retrieveErrorMessage(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue excepti
 WEBCORE_EXPORT void reportException(JSC::JSGlobalObject*, JSC::Exception*, CachedScript* = nullptr, bool = false, ExceptionDetails* = nullptr);
 
 JSC::JSValue createDOMException(JSC::JSGlobalObject&, Exception&&);
-JSC::JSValue createDOMException(JSC::JSGlobalObject*, ExceptionCode, const String& = emptyString(), const String& extra = String());
+JSC::JSValue createDOMException(JSC::JSGlobalObject*, ExceptionCode, const String& = emptyString());
 // Always a DOMException: createDOMException() turns ExceptionCode::SyntaxError into JavaScript's own SyntaxError.
 JSC::JSValue createDOMExceptionObject(JSC::JSGlobalObject*, ExceptionCode, const String& message);
 
@@ -82,30 +87,6 @@ inline void propagateException(JSC::JSGlobalObject& lexicalGlobalObject, JSC::Th
 ALWAYS_INLINE void propagateException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, Exception&& exception)
 {
     return propagateException(*lexicalGlobalObject, throwScope, WTF::move(exception));
-}
-
-template<typename Functor> void invokeFunctorPropagatingExceptionIfNecessary(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& throwScope, Functor&& functor)
-{
-    using ReturnType = std::invoke_result_t<Functor>;
-
-    if constexpr (IsExceptionOr<ReturnType>) {
-        auto result = functor();
-        if (result.hasException()) [[unlikely]]
-            propagateException(lexicalGlobalObject, throwScope, result.releaseException());
-    } else
-        functor();
-}
-
-template<typename Functor> void invokeFunctorPropagatingExceptionIfNecessary(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, Functor&& functor)
-{
-    using ReturnType = std::invoke_result_t<Functor>;
-
-    if constexpr (IsExceptionOr<ReturnType>) {
-        auto result = functor();
-        if (result.hasException()) [[unlikely]]
-            propagateException(lexicalGlobalObject, throwScope, result.releaseException());
-    } else
-        functor();
 }
 
 } // namespace WebCore

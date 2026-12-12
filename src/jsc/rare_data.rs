@@ -259,6 +259,9 @@ pub struct RareData {
 
     pub path_buf: JsCell<PathBuf>,
     pub(crate) last_ropes: LastRopes,
+    pub(crate) last_base_url: crate::webcore::dom_url::LastBaseURL,
+    /// What the last `node:http` request had for the headers that a client sends again with each one.
+    pub node_http_header_values: [Cell<Option<bun_core::WTFString>>; 12],
 }
 
 #[cfg(not(windows))]
@@ -294,6 +297,8 @@ impl RareData {
             spawn_sync_event_loop_: JsCell::new(None),
             path_buf: JsCell::default(),
             last_ropes: LastRopes::default(),
+            last_base_url: Default::default(),
+            node_http_header_values: Default::default(),
         }
     }
 }
@@ -686,6 +691,8 @@ impl RareData {
     pub(crate) fn release_js_handles(&self) {
         self.s3_default_client.set(Default::default());
         self.node_quic_callbacks.set(Default::default());
+        self.last_base_url.clear();
+        (self.node_http_header_values.iter()).for_each(|it| it.set(None));
     }
 
     // ── lazy-init: hot_map ─────────────────────────────────────────────────

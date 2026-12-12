@@ -39,9 +39,9 @@ const prelude = `
   }
 `;
 
-async function run(body: string, env = bunEnv) {
+async function run(body: string, env = bunEnv, flags: string[] = []) {
   const source = `${prelude}; console.log(JSON.stringify(await (async () => { ${body} })())); process.exit();`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", source], env, stderr: "pipe" });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", ...flags, "-e", source], env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
   return JSON.parse(stdout);
@@ -170,6 +170,25 @@ test("WebSockets stay on the server's event loop when another Thread of its VM t
     { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
   );
   expect(messages).toEqual(["ConcurrentAccessError", "sent", "published"]);
+});
+
+test("with --hot a Thread does not reload the server of another Thread of its VM", async () => {
+  const answers = await run(
+    `
+    const ports = { a: 0, b: 0 };
+    for (const name in ports) {
+      new Thread(() => {
+        ports[name] = Bun.serve({ id: "same", hostname: "127.0.0.1", port: 0, routes: { "/": () => new Response(name) } }).port;
+        Atomics.notify(ports, name);
+      });
+      await Atomics.waitAsync(ports, name, 0).value;
+    }
+    return Promise.all(Object.values(ports).map(async port => (await fetch("http://127.0.0.1:" + port)).text()));
+    `,
+    { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    ["--hot"],
+  );
+  expect(answers).toEqual(["a", "b"]);
 });
 
 test("requests that have been answered do not count as old memory", async () => {

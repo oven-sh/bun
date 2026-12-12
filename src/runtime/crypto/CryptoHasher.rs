@@ -1,5 +1,6 @@
 use core::any::Any;
 
+use bun_alloc::ApartBox;
 use bun_boringssl_sys as boring_ssl;
 use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsPayload as _, JsWrapper};
@@ -109,9 +110,9 @@ fn finish_with<'a>(
 
 pub(crate) enum CryptoHasher {
     /// `None` once digested. HMAC_CTX contains 3 EVP_CTX, so let's store it as a pointer.
-    Hmac(Option<Box<HMAC>>),
-    /// `EVP_MD_CTX` holds its state inline. Boxed, so that the cell stays small.
-    Evp(Box<EVP>),
+    Hmac(Option<ApartBox<HMAC>>),
+    /// `EVP_MD_CTX` holds its state, and bytes of the input, inline. Boxed, so that the cell stays small.
+    Evp(ApartBox<EVP>),
     Zig(CryptoHasherZig),
 }
 
@@ -129,7 +130,7 @@ pub(crate) fn get_by_name(name: &[u8]) -> Option<Box<crate::crypto::crypto_hashe
         | evp::Algorithm::Blake2b512
         | evp::Algorithm::Sha512_224 => {
             if let Some(md) = algorithm.md() {
-                return Some(Box::new(CryptoHasher::Evp(Box::new(EVP::init(
+                return Some(Box::new(CryptoHasher::Evp(ApartBox::new(EVP::init(
                     algorithm, md,
                 )))));
             }
@@ -156,7 +157,7 @@ impl CryptoHasher {
                     Ok(e) => e,
                     Err(_) => return None,
                 };
-                Some(Box::new(CryptoHasher::Evp(Box::new(evp))))
+                Some(Box::new(CryptoHasher::Evp(ApartBox::new(evp))))
             }
             _ => None,
         }
@@ -279,7 +280,7 @@ impl CryptoHasher {
         }
 
         if let Some(evp) = EVP::by_name(algorithm) {
-            return Ok(CryptoHasher::Evp(Box::new(evp)));
+            return Ok(CryptoHasher::Evp(ApartBox::new(evp)));
         }
         CryptoHasherZig::init(algorithm)
             .map(CryptoHasher::Zig)
@@ -326,7 +327,7 @@ impl CryptoHasher {
 
     pub(crate) fn copy<'a>(&self, heap: &JsHeap<'a>) -> bindgen::Result<'a, JsWrapper<'a, Self>> {
         let copied = match self {
-            CryptoHasher::Evp(evp) => CryptoHasher::Evp(Box::new(evp.copy()?)),
+            CryptoHasher::Evp(evp) => CryptoHasher::Evp(ApartBox::new(evp.copy()?)),
             CryptoHasher::Hmac(hmac) => {
                 let hmac = hmac.as_ref().ok_or_else(|| Self::hmac_consumed(heap))?;
                 CryptoHasher::Hmac(Some(
@@ -426,8 +427,23 @@ impl CryptoHasher {
 // CryptoHasherZig
 // ───────────────────────────────────────────────────────────────────────────
 
+/// What `CryptoHasherZig::state` holds for an algorithm `T`. The state has bytes of the input in it: with domains it has a block of its own.
+#[cfg(bun_hardened_malloc)]
+type StateOf<T> = ApartBox<T>;
+#[cfg(not(bun_hardened_malloc))]
+type StateOf<T> = T;
+
+#[inline]
+fn state_of<T>(state: T) -> StateOf<T> {
+    #[cfg(bun_hardened_malloc)]
+    return ApartBox::new(state);
+    #[cfg(not(bun_hardened_malloc))]
+    state
+}
+
 pub(crate) struct CryptoHasherZig {
     pub(crate) algorithm: evp::Algorithm,
+    /// A [`StateOf`] the algorithm.
     pub(crate) state: Box<dyn Any + Send>,
     pub(crate) digest_length: u8,
 }
@@ -548,7 +564,7 @@ impl CryptoHasherZig {
                 if $alg == <$ty as ZigHashAlgo>::ALGORITHM {
                     let handle = CryptoHasherZig {
                         algorithm: <$ty as ZigHashAlgo>::ALGORITHM,
-                        state: Box::new(<$ty as ZigHashAlgo>::init()),
+                        state: Box::new(state_of(<$ty as ZigHashAlgo>::init())),
                         digest_length: <$ty as ZigHashAlgo>::DIGEST_LENGTH,
                     };
                     return Some(handle);
@@ -564,7 +580,10 @@ impl CryptoHasherZig {
             ($ty:ty, $self:expr, $bytes:expr) => {
                 if $self.algorithm == <$ty as ZigHashAlgo>::ALGORITHM {
                     // SAFETY: tag matches type stored in `state` (set in init).
-                    let state = $self.state.downcast_mut::<$ty>().expect("unreachable");
+                    let state = $self
+                        .state
+                        .downcast_mut::<StateOf<$ty>>()
+                        .expect("unreachable");
                     return <$ty as ZigHashAlgo>::update(state, $bytes);
                 }
             };
@@ -577,7 +596,10 @@ impl CryptoHasherZig {
         macro_rules! arm {
             ($ty:ty, $self:expr) => {
                 if $self.algorithm == <$ty as ZigHashAlgo>::ALGORITHM {
-                    let state = $self.state.downcast_ref::<$ty>().expect("unreachable");
+                    let state = $self
+                        .state
+                        .downcast_ref::<StateOf<$ty>>()
+                        .expect("unreachable");
                     return CryptoHasherZig {
                         algorithm: $self.algorithm,
                         state: Box::new(state.clone()),
@@ -598,7 +620,10 @@ impl CryptoHasherZig {
         macro_rules! arm {
             ($ty:ty, $self:expr, $out:expr, $len:expr) => {
                 if $self.algorithm == <$ty as ZigHashAlgo>::ALGORITHM {
-                    let state = $self.state.downcast_mut::<$ty>().expect("unreachable");
+                    let state: &mut $ty = $self
+                        .state
+                        .downcast_mut::<StateOf<$ty>>()
+                        .expect("unreachable");
                     <$ty as ZigHashAlgo>::final_(state, $out);
                     *state = <$ty as ZigHashAlgo>::init();
                     return &mut $out[0..$len];

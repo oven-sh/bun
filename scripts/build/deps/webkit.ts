@@ -6,7 +6,7 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1153-d992ecda";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1153-b8d443a9";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -76,6 +76,7 @@ function prebuiltSuffix(cfg: Config): string {
   if (cfg.hardened) s += "-hardened";
   // config.ts refuses every other combination.
   if (!cfg.webAssembly) s += "-no-webassembly";
+  if (cfg.hardenedMalloc) s += "-hardened-malloc";
   return s;
 }
 
@@ -2024,11 +2025,16 @@ function forwardingSource(wk: WebKitBuild, program: string, source: string): Mad
 /**
  * `operator new` reports out of memory through a function bun's runtime defines
  * (src/global_allocator). These programs link the same allocator without that runtime.
+ * Where WebKit sorts what it allocates into domains, it refers to the parts of bun that
+ * do so as well (bmalloc/MimallocDomains.cpp): of bun's C++ there is none here.
  */
 function outOfMemoryHook(cfg: Config, program: string): MadeUpSource {
+  const sortsBindings = cfg.hardenedMalloc
+    ? `extern "C" const unsigned char Bun__bindingsSortIntoDomains;\nconst unsigned char Bun__bindingsSortIntoDomains = 1;\n`
+    : "";
   return [
     join(depBuildDir(cfg, "WebKit"), "programs", program, "OutOfMemory.cpp"),
-    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n`,
+    `#include <cstdlib>\nextern "C" [[noreturn]] void Bun__outOfMemory();\nvoid Bun__outOfMemory() { std::abort(); }\n${sortsBindings}`,
   ];
 }
 

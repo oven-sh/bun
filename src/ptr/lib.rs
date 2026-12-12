@@ -1,14 +1,11 @@
-#![feature(allocator_api)]
 #![allow(
     non_snake_case,
     non_camel_case_types,
     non_upper_case_globals,
     deprecated
 )]
-// bun_ptr is a T0 foundation crate that bun_threading and bun_collections
-// depend on; importing either to satisfy disallowed-types would create a
-// dependency cycle.
-#![allow(clippy::disallowed_types)]
+// Tests lock std's Mutex: bun_threading depends on this crate.
+#![cfg_attr(test, allow(clippy::disallowed_types))]
 #![warn(unused_must_use)]
 //! The `ptr` module contains smart pointer types that are used throughout Bun.
 //!
@@ -16,12 +13,12 @@
 //! types (`Box`, `Rc`, `Arc`, `Cow`) and `bun_collections` (`TaggedPtr`,
 //! `TaggedPtrUnion`). This crate hosts the intrusive/FFI-crossing variants.
 
-// `bun.ptr.CowSlice(T)` / `CowSliceZ` — the lifetime-free struct port (owns or
-// borrows a raw slice with `init_owned`/`borrow_subslice`/`length`). Callers
-// that need the struct-shaped API (e.g. `pack_command::Pattern`) reach for
-// `cow_slice::CowSlice<u8>`.
-#[path = "CowSlice.rs"]
-pub mod cow_slice;
+#[cfg(test)]
+extern crate self as bun_ptr;
+
+mod cell_ext;
+pub use cell_ext::{CellExt, OptionCellExt, RefPtrCellExt, VecCellExt};
+
 mod js_cell;
 pub use js_cell::JsCell;
 
@@ -33,7 +30,12 @@ pub use bun_core::{ExternalShared, ExternalSharedDescriptor, WTFString};
 // `cast_fn_ptr` and `RawSlice` likewise moved to `bun_core`; re-export.
 pub use bun_core::{RawSlice, cast_fn_ptr};
 
-pub mod raw_ref_count;
+mod aliasable_box;
+pub use aliasable_box::AliasableBox;
+
+mod intrusive_ptr;
+pub use intrusive_ptr::{IntrusivePtr, Unique};
+
 pub mod weak_ptr;
 
 pub mod tagged_pointer;
@@ -41,8 +43,8 @@ pub use tagged_pointer::TaggedPtr;
 
 pub mod ref_count;
 pub use ref_count::{
-    AnyRefCounted, CellRefCounted, RefCount, RefCounted, RefPtr, ThreadSafeRefCount,
-    ThreadSafeRefCounted,
+    AnyRefCounted, Attached, CellRefCounted, Detach, RefCount, RefCounted, RefPtr,
+    ThreadSafeRefCount, ThreadSafeRefCounted,
 };
 // Derive macros — same names as the traits (separate namespace). The derives
 // expand to `::bun_ptr::…` paths, so this crate is the canonical re-export
@@ -51,16 +53,12 @@ pub use bun_core_macros::{CellRefCounted, RefCounted, ThreadSafeRefCounted};
 
 pub mod parent_ref;
 pub use parent_ref::ParentRef;
-pub use raw_ref_count::RawRefCount;
 pub use weak_ptr::WeakPtr;
 
 // Intrusive parent-from-field recovery — canonical helpers live in `bun_core`
 // (lowest tier, every crate can reach them); re-exported here so callers can
 // spell `bun_ptr::container_of` / `bun_ptr::from_field_ptr!`.
-pub use bun_core::{
-    IntrusiveField, assert_not_freeze, container_of, from_field_ptr, impl_field_parent,
-    intrusive_field,
-};
+pub use bun_core::{IntrusiveField, container_of, from_field_ptr, intrusive_field};
 
 // C-callback `void *user_data` → `&mut T` recovery — same tiering rationale
 // as `container_of`; canonical impl lives in `bun_core`, re-exported here so
@@ -86,10 +84,6 @@ pub use bun_core::callback_ctx;
 
 pub struct Shared;
 pub struct Mut;
-/// Provenance marker: the back-reference was minted from a [`ThisPtr`] (or a
-/// leaked `Box`), i.e. it is the root pointer of a live heap allocation, so it
-/// may hand a [`ThisPtr`] back out. `BackRef<T, Mut>` (any `&mut T`) may not.
-pub struct Root;
 
 /// Non-owning, non-null back-reference to an object that outlives `self`.
 /// For struct fields where the pointee is the owner/parent and is
@@ -162,13 +156,6 @@ impl<T: ?Sized> BackRef<T, Mut> {
     }
 }
 
-impl<T, P> BackRef<T, P> {
-    #[inline]
-    pub const fn dangling() -> Self {
-        BackRef(core::ptr::NonNull::dangling(), core::marker::PhantomData)
-    }
-}
-
 impl<T: ?Sized> BackRef<T, Mut> {
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
@@ -194,44 +181,6 @@ impl<T: ?Sized, P> BackRef<T, P> {
         // SAFETY: BackRef invariant — pointee outlives holder; non-null,
         // aligned, dereferenceable.
         unsafe { self.0.as_ref() }
-    }
-}
-
-impl<T> BackRef<T, Root> {
-    /// View the pointee as a [`ThisPtr`] again for the dispatch entry points
-    /// that take one. Safe under the `BackRef` invariant (the pointee is live
-    /// for as long as this back-reference is held — [`ThisPtr::new`]'s
-    /// precondition) plus what `Root` records: this pointer *is* a heap
-    /// allocation's root, so the callee may release refs through it.
-    #[inline]
-    pub fn this_ptr(&self) -> ThisPtr<T> {
-        // SAFETY: see above.
-        unsafe { ThisPtr::new(self.0.as_ptr()) }
-    }
-
-    /// Wrap the root pointer of a live heap allocation.
-    ///
-    /// # Safety
-    /// [`BackRef::from_raw`]'s contract, and `p` is what `Box::into_raw` /
-    /// `heap::into_raw` returned for an allocation that stays live while the
-    /// result is held.
-    #[inline]
-    pub const unsafe fn from_root(p: *mut T) -> Self {
-        // SAFETY: caller contract — `p` is non-null.
-        BackRef(
-            unsafe { core::ptr::NonNull::new_unchecked(p) },
-            core::marker::PhantomData,
-        )
-    }
-}
-
-impl<T> From<ThisPtr<T>> for BackRef<T, Root> {
-    /// Record a dispatch-time [`ThisPtr`] as a back-reference. The holder takes
-    /// on the `BackRef` invariant: it must drop/clear this before the pointee
-    /// can be freed.
-    #[inline]
-    fn from(p: ThisPtr<T>) -> Self {
-        BackRef(p.0, core::marker::PhantomData)
     }
 }
 
@@ -335,92 +284,9 @@ pub unsafe fn detach_lifetime_mut<'a, T: ?Sized>(r: &mut T) -> &'a mut T {
     unsafe { &mut *core::ptr::from_mut::<T>(r) }
 }
 
-/// Marker trait for types whose `&mut self` methods launder `self` through
-/// `core::hint::black_box` (PORT_NOTES_PLAN **R-2**) before dispatching a
-/// re-entrant parent/user callback, then reborrow via [`LaunderedSelf::r`].
-///
-/// This trait makes the reborrow sound without scattering
-/// `unsafe { &mut *this }` at every field access.
-///
-/// # Safety (impl contract)
-/// For every method on `Self` that calls [`r`](Self::r):
-/// - `Self` is an inline/intrusive field of a heap object that is **never
-///   freed** during the re-entrant callback (the laundered raw pointer aliases
-///   a `&mut self` whose stack frame is still live);
-/// - re-entry runs on the **single JS thread** (no concurrent `&mut Self`);
-/// - each `&mut Self` produced by [`r`](Self::r) is short-lived and is the
-///   sole live borrow at the point of use — never held across the next
-///   parent/user dispatch.
-pub unsafe trait LaunderedSelf: Sized {
-    /// Reborrow a PORT_NOTES_PLAN R-2 laundered self-pointer.
-    ///
-    /// `this` is the `black_box`-laundered address of an outer `&mut self`;
-    /// the laundered raw pointer carries no `noalias`, so the compiler may not
-    /// cache fields across re-entry. See the trait-level safety contract for
-    /// the encapsulated invariant.
-    // The safety contract is on `unsafe impl LaunderedSelf` (the implementor
-    // promises every `this` it passes is a live laundered `&mut self`); the
-    // method is safe-to-call by design — that's the point of `unsafe trait`.
-    // Clippy's `not_unsafe_ptr_arg_deref` doesn't see the trait-level
-    // invariant; making this `unsafe fn` would force 89 call sites to restate
-    // a contract they cannot violate.
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    #[inline(always)]
-    fn r<'a>(this: *mut Self) -> &'a mut Self {
-        debug_assert!(!this.is_null());
-        // SAFETY: `LaunderedSelf` impl contract — `this` aliases a live
-        // `&mut self` on the single JS thread; sole borrow at point of use.
-        unsafe { &mut *this }
-    }
-}
-
 /// Shorter alias for [`detach_lifetime_ref`] — two workstreams converged on
 /// slightly different names; both are kept so callers from either land cleanly.
 pub use detach_lifetime_ref as detach_ref;
-
-/// Reinterpret `&[Box<[T]>]` as `&[&[T]]` for read-only fan-out.
-///
-/// `Box<[T]>` and `&[T]` are both `(NonNull<T>, len: usize)` fat pointers with
-/// identical layout (guaranteed by the unsized-pointer ABI), so a column of
-/// owned boxed slices can be viewed as a column of borrows without copying.
-/// Used by the bundler's SoA columns (`items_unique_key_for_additional_file`)
-/// where the printer API wants `&[&[u8]]`.
-///
-/// The returned borrows are valid for the input borrow `'a` only — the boxes
-/// are not moved or dropped while the view is live.
-///
-/// # Safety
-/// Relies on `Box<[T]>` and `&[T]` having identical fat-pointer **field
-/// order** (data-ptr then len). This is de-facto stable on every supported
-/// rustc but is not a language guarantee — the const block below proves only
-/// size/align. `unsafe` + `#[doc(hidden)]` so the layout assumption stays
-/// visible at each call site rather than inviting new callers; do not use
-/// outside the bundler SoA-column read-only fan-out it was written for.
-#[doc(hidden)]
-#[inline(always)]
-pub unsafe fn boxed_slices_as_borrowed<T, A: core::alloc::Allocator>(s: &[Box<[T], A>]) -> &[&[T]] {
-    const {
-        assert!(core::mem::size_of::<Box<[T], A>>() == core::mem::size_of::<&[T]>());
-        assert!(core::mem::align_of::<Box<[T], A>>() == core::mem::align_of::<&[T]>());
-    }
-    // SAFETY: layout-identical per the const asserts above; every `Box<[T]>`
-    // element is a valid non-null `(ptr, len)` pair, which is exactly the
-    // validity invariant of `&[T]`. Read-only, lifetime tied to `s`.
-    let view: &[&[T]] = unsafe { core::slice::from_raw_parts(s.as_ptr().cast::<&[T]>(), s.len()) };
-    // Fat-pointer field order (ptr-then-len) is de-facto stable but not
-    // language-guaranteed; spot-check first+last in debug so an ABI flip
-    // would trip here rather than silently misbehaving downstream. (Checking
-    // every element is O(n) per call and the bundler passes thousands of
-    // entries inside per-chunk loops; first/last is sufficient to detect a
-    // field-order swap since it would affect every element uniformly.)
-    #[cfg(debug_assertions)]
-    if let (Some(bf), Some(bl)) = (s.first(), s.last()) {
-        let (vf, vl) = (view[0], view[view.len() - 1]);
-        debug_assert!(bf.as_ptr() == vf.as_ptr() && bf.len() == vf.len());
-        debug_assert!(bl.as_ptr() == vl.as_ptr() && bl.len() == vl.len());
-    }
-    view
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Interned — process-lifetime byte-slice proof type.
@@ -434,22 +300,18 @@ pub unsafe fn boxed_slices_as_borrowed<T, A: core::alloc::Allocator>(s: &[Box<[T
 //     bare `&'static [u8]` carries no proof, so a refactor can silently feed
 //     it a stack slice.
 //   • Population B (~24) — bytes are owned by a value with a `Drop` that runs
-//     before process exit (UserOptions arena, FetchTasklet, JSC slice, SSL
+//     before process exit (FetchTasklet, JSC slice, SSL
 //     session). The widen is unsound the moment the value escapes the holder.
 //
 // `Interned` is the type-level proof that a `&'static [u8]` came from
-// Population A. Safe constructors accept only genuinely-process-lifetime
-// inputs (`from_static`, `leak`, `leak_vec`); the single `unsafe` escape hatch
-// (`assume`) forces every Population-B caller to spell out — in its SAFETY
-// comment — exactly which owner backs the bytes and when it drops, so the lie
-// is grep-able rather than ambient.
+// Population A. Its constructors accept only genuinely-process-lifetime inputs.
 //
 // `repr(transparent)` over `&'static [u8]`: zero-cost, FFI-identical to the
 // fields it replaces, `Option<Interned>` niche-packs, and `Send + Sync` is
 // inherited via auto-traits (no `unsafe impl` needed).
 //
 // This does NOT cover `&'static mut [u8]` / `&'static mut T` forges (e.g.
-// `FileReader::pending_view`, `Decompressor::seat` output, `CmdHandle::cmd_mut`)
+// `Decompressor::seat` output)
 // — those are tracked under the sibling `static-widen-mut` pattern and want a
 // raw-pointer field or a future `RawSliceMut<T>`.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -463,9 +325,7 @@ pub unsafe fn boxed_slices_as_borrowed<T, A: core::alloc::Allocator>(s: &[Box<[T
 ///
 /// `Interned` exists so that the ~80 open-coded `&[u8] → &'static [u8]` widens
 /// become a safe value flowing from the store, and so that the ~24 sites whose
-/// backing **does** drop can no longer pretend to be `'static` — they must
-/// spell `unsafe { Interned::assume(..) }` and name the owner in the SAFETY
-/// comment, or (correctly) switch to [`RawSlice<u8>`] / [`BackRef<T>`].
+/// backing **does** drop can no longer pretend to be `'static`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Interned(&'static [u8]);
@@ -479,20 +339,6 @@ impl Interned {
     #[inline]
     pub const fn from_static(s: &'static [u8]) -> Self {
         Interned(s)
-    }
-
-    /// Escape hatch for storage this module cannot see (mmap'd standalone
-    /// graph, mimalloc arena leaked for the process, C-side constant table).
-    ///
-    /// # Safety
-    /// `s` must remain valid and immutable for the rest of the process. Name
-    /// the owning store in the SAFETY comment. **Never** call this on bytes
-    /// owned by a value with a `Drop` impl that runs before process exit — use
-    /// [`RawSlice<u8>`] for holder-lifetime slices instead.
-    #[inline]
-    pub const unsafe fn assume(s: &[u8]) -> Self {
-        // SAFETY: caller contract — `s` is process-lifetime and immutable.
-        Interned(unsafe { &*core::ptr::from_ref::<[u8]>(s) })
     }
 
     /// Recover the underlying `&'static [u8]` (for storing into legacy fields
@@ -560,88 +406,6 @@ impl core::fmt::Debug for Interned {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ThisPtr<T> — callback-dispatch self-pointer
-//
-// uSockets / C++ FFI dispatch hands every socket-event handler a raw
-// `*mut Self` recovered from the userdata slot. `ThisPtr` wraps it under ONE
-// constructor SAFETY contract: wrap the raw pointer once at fn entry, then
-// read fields via `Deref` and hold `RefPtr::from_this(this)` across any
-// re-entrant call that could drop the last ref.
-//
-// Unlike [`BackRef`] (owner-outlives-holder back-reference), a `ThisPtr` is for
-// the *callee-is-the-allocation* case: the pointee is an intrusively-refcounted
-// heap object that may be **freed during the call** (a reentrant `deref()`
-// reaching zero). `ThisPtr` therefore:
-//   • is `Copy` and holds no ref of its own — it is purely a typed view of the
-//     incoming `*mut Self`;
-//   • only ever vends fresh short-lived `&T` (no `DerefMut`): handlers that
-//     re-enter via the same userdata pointer would alias a held `&mut T`.
-//     Mutation goes through `as_ptr()` with a per-site `unsafe { (*p).… }`.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Non-owning, `Copy` self-pointer for uSockets / FFI callback dispatch.
-///
-/// See the module comment above for the full rationale. Construct once per
-/// handler entry with [`ThisPtr::new`], then use `Deref` for field reads and
-/// [`RefPtr::from_this`] for the keep-alive bracket.
-#[repr(transparent)]
-pub struct ThisPtr<T>(core::ptr::NonNull<T>);
-
-impl<T> ThisPtr<T> {
-    /// Wrap the raw `*mut Self` arriving from a uWS / FFI callback.
-    ///
-    /// # Safety
-    /// `p` must be non-null and point to a live `T` (heap-allocated via
-    /// `heap::alloc`, intrusively refcounted) that remains live for every
-    /// subsequent access through this `ThisPtr` and its copies — i.e. either
-    /// the caller already holds a ref, or the first thing it does is take a
-    /// [`RefPtr::from_this`]. No `&mut T` to `*p` may be live across
-    /// any `Deref` borrow produced from this `ThisPtr`.
-    #[inline]
-    pub unsafe fn new(p: *mut T) -> Self {
-        debug_assert!(!p.is_null(), "ThisPtr::new: null callback self-pointer");
-        // SAFETY: caller contract — `p` is non-null.
-        ThisPtr(unsafe { core::ptr::NonNull::new_unchecked(p) })
-    }
-
-    /// Recover the raw pointer (root provenance) for mutation or for forwarding
-    /// to another raw-ptr handler. Mutation still requires a per-site `unsafe`.
-    #[inline]
-    pub fn as_ptr(self) -> *mut T {
-        self.0.as_ptr()
-    }
-
-    /// Fresh shared borrow of the pointee.
-    ///
-    /// Sound under the [`new`](Self::new) invariant: the pointee is live and
-    /// no `&mut T` overlaps the returned `&T`. Each call materialises a NEW
-    /// short-lived `&T` (autoref scope only); do not hold the result across a
-    /// call that may form `&mut T` to the same allocation.
-    #[inline]
-    pub fn get(&self) -> &T {
-        // SAFETY: `ThisPtr::new` invariant — pointee is live, non-null,
-        // aligned, and no exclusive borrow overlaps this shared one.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl<T> Copy for ThisPtr<T> {}
-impl<T> Clone for ThisPtr<T> {
-    #[inline]
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> core::ops::Deref for ThisPtr<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        self.get()
-    }
-}
-
 // SAFETY: `BackRef<T, P>` is morally `&T` (Deref/get) with, for `P = Mut`, an
 // unsafe `get_mut` escape hatch whose exclusivity is the caller's per-site
 // obligation. Match `&T` auto-trait bounds: `&T: Send ⇔ T: Sync`,
@@ -661,7 +425,7 @@ unsafe impl<T: ?Sized + Sync, P> Sync for BackRef<T, P> {}
 // of one synchronous call; the handler needs to expose `X` to re-entrant code
 // (JS host-fns) that can only reach it through `&self` on a long-lived wrapper.
 // The handler erases the lifetime and parks the pointer with [`set`]; host-fns
-// read it via [`get_mut`]; a scopeguard calls [`detach`] before the closure
+// read it via [`get_mut`]; a guard calls [`detach`] before the closure
 // returns the borrow to the library. A detached slot reads as `None`, so a
 // wrapper retained past its handler scope never reaches a dangling pointer.
 //
@@ -673,7 +437,7 @@ unsafe impl<T: ?Sized + Sync, P> Sync for BackRef<T, P> {}
 // it across a call that could reach the same slot. Under that protocol the
 // single `unsafe` in [`get_mut`] is sound; keeping it here (rather than at
 // each host-fn call site) is the same centralisation trade-off `BackRef::get`
-// / `LaunderedSelf::r` already make in this crate.
+// already makes in this crate.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A nullable slot for a lifetime-erased `&mut T` borrowed from an outer scope.
@@ -764,9 +528,7 @@ impl<T> Default for DetachablePtr<T> {
 // `RefCount::deref`). Consumers must deref as `&*p` and route mutation
 // through `Cell` / `JsCell` / `UnsafeCell` interior-mutability fields.
 //
-// Blanket-implemented for all `T`: bring the trait into scope with
-// `use bun_ptr::AsCtxPtr;` and the inherent-looking `self.as_ctx_ptr()`
-// resolves on any type.
+// For counted types only, so that on a `RefPtr<T>` it is the address of the `T`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `&self` → `*mut Self` with shared provenance, for C-callback / scopeguard
@@ -785,72 +547,24 @@ pub trait AsCtxPtr {
         core::ptr::from_ref::<Self>(self).cast_mut()
     }
 }
-impl<T: ?Sized> AsCtxPtr for T {}
+impl<T: AnyRefCounted> AsCtxPtr for T {}
 
 #[cfg(test)]
 mod container_of_tests {
-    //! The shapes `container_of` / `impl_field_parent!` are used in, kept
-    //! Miri-clean under Tree Borrows (`bun run rust:miri`). Stacked Borrows
-    //! rejects every reference-derived form by design; only
-    //! `raw_place_projection` is defined under both models.
-    use core::cell::{Cell, UnsafeCell};
-
     struct Parent {
-        count: Cell<u32>,
         plain: u32,
-        by_mut: ByMut,
-        by_shared: UnsafeCell<ByShared>,
+        child: Child,
     }
-    /// A `Freeze` child reached through `&mut self`.
-    struct ByMut {
+    struct Child {
         hits: u32,
     }
-    /// A `!Freeze` child reached through `&self`, itself sitting in an
-    /// interior-mutable slot the parent writes through (the `JsCell` shape).
-    struct ByShared {
-        hits: Cell<u32>,
-    }
-
-    bun_core::impl_field_parent! { ByMut => Parent.by_mut; fn parent; fn mut parent_ptr; }
-    bun_core::impl_field_parent! { ByShared => Parent.by_shared; fn shared parent; }
 
     impl Parent {
         fn boxed() -> *mut Parent {
             bun_core::heap::into_raw(Box::new(Parent {
-                count: Cell::new(0),
                 plain: 0,
-                by_mut: ByMut { hits: 0 },
-                by_shared: UnsafeCell::new(ByShared { hits: Cell::new(0) }),
+                child: Child { hits: 0 },
             }))
-        }
-        /// Parent method that reaches back into the child it was called from.
-        fn bump_shared_child(&self) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe {
-                (*self.by_shared.get())
-                    .hits
-                    .set((*self.by_shared.get()).hits.get() + 1)
-            };
-            self.count.set(self.count.get() + 1);
-        }
-    }
-
-    impl ByMut {
-        fn touch(&mut self) {
-            self.hits += 1;
-            self.parent().count.set(10);
-            // SAFETY: `plain` is disjoint from `by_mut`; deref at point of use.
-            unsafe { (*self.parent_ptr()).plain = 20 };
-            self.hits += 1;
-        }
-    }
-
-    impl ByShared {
-        fn touch(&self) {
-            self.hits.set(1);
-            self.parent().count.set(30);
-            self.parent().bump_shared_child();
-            assert_eq!(self.hits.get(), 2);
         }
     }
 
@@ -859,62 +573,13 @@ mod container_of_tests {
         let p = Parent::boxed();
         // SAFETY: `p` is live; the field pointer keeps whole-`Parent` provenance.
         unsafe {
-            let field = &raw mut (*p).by_mut;
-            let back: *mut Parent = bun_core::from_field_ptr!(Parent, by_mut, field);
+            let field = &raw mut (*p).child;
+            let back: *mut Parent = bun_core::from_field_ptr!(Parent, child, field);
             assert!(core::ptr::eq(back, p));
             (*back).plain = 1;
-            (*back).by_mut.hits = 1;
-            assert_eq!(((*p).plain, (*p).by_mut.hits), (1, 1));
+            (*back).child.hits = 1;
+            assert_eq!(((*p).plain, (*p).child.hits), (1, 1));
             drop(bun_core::heap::take(p));
         }
-    }
-
-    /// `&mut self` arms, called the way the runtime calls them: through a
-    /// `&mut Parent` that is a protected function argument.
-    #[test]
-    fn mut_receiver_under_parent_borrow() {
-        fn drive(parent: &mut Parent) {
-            parent.by_mut.touch();
-            assert_eq!(
-                (parent.count.get(), parent.plain, parent.by_mut.hits),
-                (10, 20, 2)
-            );
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live and uniquely owned here.
-        unsafe {
-            drive(&mut *p);
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    /// `shared` arm: `&self` on a `!Freeze` child, writing the parent's cells
-    /// and letting the parent write back into the child mid-call.
-    #[test]
-    fn shared_receiver_with_reentrant_parent() {
-        fn drive(parent: &Parent) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe { (*parent.by_shared.get()).touch() };
-            assert_eq!(parent.count.get(), 31);
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live.
-        unsafe {
-            drive(&*p);
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    #[test]
-    fn freeze_detection() {
-        use bun_core::__NotFreeze as _;
-        const {
-            assert!(<bun_core::__IsFreeze<ByMut>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<ByShared>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<Parent>>::IS_FREEZE);
-            // Interior mutability behind a pointer does not count.
-            assert!(<bun_core::__IsFreeze<Box<Cell<u32>>>>::IS_FREEZE);
-        }
-        bun_core::assert_not_freeze!(ByShared, Parent);
     }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { gc as gcTrace, withoutAggressiveGC } from "harness";
+import { isStringOneByteRepresentation } from "node:v8";
 
 const getByteLength = str => {
   // returns the byte length of an utf8 string
@@ -516,6 +517,29 @@ describe("TextEncoder", () => {
     var encoder = new TextEncoder();
     expect(new TextDecoder().decode(encoder.encode(text))).toBe(textReal);
   });
+
+  describe("substring of a string whose storage changes width", () => {
+    const narrow = (a, b) => [a, b].join("");
+    const wide = (a, b) => `${a}\u0100${b}`.replace(/\u0100/g, "");
+
+    // A property lookup swaps the key's storage for the equal string already used as a key.
+    it.each([
+      { name: "8-bit to 16-bit", makeBase: narrow, makeKey: wide, a: "encode-narrow-", b: "to-wide-base" },
+      { name: "16-bit to 8-bit", makeBase: wide, makeKey: narrow, a: "encode-wide-", b: "to-narrow-base" },
+    ])("$name", ({ makeBase, makeKey, a, b }) => {
+      const table = { [makeKey(a, b)]: 1 };
+      const base = makeBase(a, b);
+      const part = base.slice(3, base.length - 3);
+      const expected = Array.from(a + b, c => c.charCodeAt(0)).slice(3, -3);
+
+      const encoder = new TextEncoder();
+      expect(Array.from(encoder.encode(part))).toEqual(expected);
+      expect(isStringOneByteRepresentation(base)).toBe(makeBase === narrow);
+      expect(table[base]).toBe(1);
+      expect(isStringOneByteRepresentation(base)).toBe(makeBase !== narrow);
+      expect(Array.from(encoder.encode(part))).toEqual(expected);
+    });
+  });
 });
 
 function utf8Reference(str) {
@@ -604,6 +628,19 @@ describe("TextEncoder latin1 ASCII fast path boundaries", () => {
     expect(Array.from(dest.subarray(8))).toEqual(new Array(8).fill(0xaa));
   });
 
+  it("encodeInto should fill a destination of any size with whole characters", () => {
+    const characters = [..."aé€😀\ud800b€é😀\udc00a"];
+    const all = encoder.encode(characters.join(""));
+    for (let size = 0; size <= all.length + 4; size++) {
+      const fitting = characters.findIndex((_, i) => encoder.encode(characters.slice(0, i + 1).join("")).length > size);
+      const read = characters.slice(0, fitting < 0 ? Infinity : fitting).join("");
+      const written = encoder.encode(read).length;
+      const dest = new Uint8Array(size + 4).fill(0xaa);
+      expect(encoder.encodeInto(characters.join(""), dest.subarray(0, size))).toEqual({ read: read.length, written });
+      expect([...dest]).toEqual([...all.subarray(0, written), ...Array(size + 4 - written).fill(0xaa)]);
+    }
+  });
+
   it("encodeInto should stop cleanly mid-ASCII-run when the destination is smaller than the input", () => {
     const text = flatten("a".repeat(150));
     const dest = new Uint8Array(200).fill(0xaa);
@@ -612,6 +649,13 @@ describe("TextEncoder latin1 ASCII fast path boundaries", () => {
     expect(result.written).toBe(70);
     expect(Array.from(dest.subarray(0, 70))).toEqual(new Array(70).fill(0x61));
     expect(Array.from(dest.subarray(70))).toEqual(new Array(130).fill(0xaa));
+  });
+
+  // Rust checks for the null destination pointer only in builds with debug assertions (debug, ASAN).
+  it.each(["abc", "a😀"])("encodeInto should write nothing into a detached destination (%s)", text => {
+    const dest = new Uint8Array(8);
+    dest.buffer.transfer();
+    expect(encoder.encodeInto(text, dest)).toEqual({ read: 0, written: 0 });
   });
 });
 
@@ -681,5 +725,38 @@ describe("TextEncoder UTF-16 exact-size path", () => {
         expect(encoded).toEqual(expected);
       }
     }
+  });
+});
+
+describe("no more of a long string is read than fits", () => {
+  const encoder = new TextEncoder();
+  const rest = Buffer.alloc(32 * 1024 * 1024, "a").toString();
+
+  it.each([
+    ["UTF-16", "\u4e2d", 2, 1_000],
+    ["Latin-1", "\xe9", 3, 10_000],
+  ])("%s", (_, first, units, calls) => {
+    const text = first + rest;
+    const buffer = Buffer.alloc(4);
+    let [read, written] = [0, 0];
+    for (let i = 0; i < calls; i++) {
+      read += encoder.encodeInto(text, buffer).read;
+      written += buffer.write(text);
+    }
+    expect({ read, written }).toEqual({ read: calls * units, written: calls * 4 });
+  });
+
+  it.each([
+    ["abc\u{1f600}\u4e2d", 3, 3],
+    ["\u{1f600}\u4e2dabcd", 2, 4],
+    ["abcd\ud83d\u4e2d", 4, 4],
+    ["a\ud83d\u4e2dabcd", 2, 4],
+  ])("%j", (text, read, written) => {
+    expect(encoder.encodeInto(text, new Uint8Array(4))).toEqual({ read, written });
+    expect(Buffer.alloc(4).write(text)).toBe(written);
+  });
+
+  it("fill() cuts a surrogate pair at the end", () => {
+    expect([...Buffer.alloc(4).fill("abc\u{1f600}\u4e2d")]).toEqual([0x61, 0x62, 0x63, 0xf0]);
   });
 });

@@ -128,7 +128,7 @@ describe("url", () => {
   });
 
   // Unicode 16 changed these code points' UTS #46 status; ICU 76 is the first release with that table.
-  it.skipIf(parseInt(process.versions.icu) < 76)("special-scheme hosts use the Unicode 16 IDNA table", () => {
+  it.skipIf(parseInt(process.versions.icu!) < 76)("special-scheme hosts use the Unicode 16 IDNA table", () => {
     expect(new URL("http://\u1E9E.com/").href).toBe("http://xn--zca.com/");
     expect(new URL("file://\u1E9E/x").host).toBe("xn--zca");
     expect(new URL("http://foo\u180E:80/").href).toBe("http://foo/");
@@ -324,6 +324,29 @@ describe("url", () => {
     // A path whose first segment merely starts with "." gets no guard.
     expect(util.inspect(new URL("foo:/.foo"), { showHidden: true })).toContain("pathname_start: 4,");
   });
+  it("the getters of URLContext only read data properties", () => {
+    let context: any;
+    (Object.prototype as any)[util.inspect.custom] = function () {
+      if (this.constructor?.name === "URLContext") context = this;
+      return this;
+    };
+    try {
+      util.inspect(new URL("http://a:1/?x"), { showHidden: true });
+    } finally {
+      delete (Object.prototype as any)[util.inspect.custom];
+    }
+    expect([context.hasPort, context.hasSearch, context.hasHash]).toEqual([true, true, false]);
+    expect(Object.getOwnPropertyDescriptor(context.constructor, "prototype")!.writable).toBe(false);
+    const hasPort = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(context), "hasPort")!.get!;
+    const receivers = [
+      { port: 1 },
+      Object.create({ port: 1 }),
+      Object.defineProperty({}, "port", { get: expect.unreachable }),
+      new Proxy({ port: 1 }, { get: expect.unreachable, getOwnPropertyDescriptor: expect.unreachable }),
+    ];
+    expect(receivers.map(it => hasPort.call(it))).toEqual([true, false, false, false]);
+  });
+
   it("works", () => {
     const inputs = [
       [
@@ -618,6 +641,11 @@ describe("object URL prefix check", () => {
     });
     URL.revokeObjectURL(real);
     expect(resolveObjectURL(real)).toBeUndefined();
+  });
+
+  it("createObjectURL without an argument reports its type, as in Node", () => {
+    // @ts-expect-error
+    expect(() => URL.createObjectURL()).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
   });
 
   // `is_string()` admits `StringObject`, so `to_bun_string` can hit a user

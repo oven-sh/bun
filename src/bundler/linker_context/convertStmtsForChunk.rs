@@ -46,16 +46,15 @@ use crate::options::Format;
 /// namespace object (foo) because we cannot know what they are going to
 /// attempt to access statically
 pub(crate) fn convert_stmts_for_chunk(
-    c: &mut LinkerContext<'_>,
+    c: &LinkerContext<'_, '_>,
     source_index: u32,
     stmts: &mut StmtList,
     part_stmts: &[bun_ast::Stmt],
-    chunk: &mut Chunk,
+    chunk: &Chunk,
     bump: &Bump,
     wrap: WrapKind,
     ast: &JSAst<'_>,
 ) -> Result<(), crate::Error> {
-    let _ = bump;
     let should_extract_esm_stmts_for_wrap = wrap != WrapKind::None;
     let should_strip_exports = c.options.mode != LinkerOptionsMode::Passthrough
         || c.graph.files.items_entry_point_kind()[source_index as usize] != EntryPoint::Kind::None;
@@ -213,7 +212,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             // Prefix this module with "__reExport(exports, ns, module.exports)"
                             let export_star_ref = c.runtime_function(b"__reExport");
                             let args_len = 2 + usize::from(module_exports_for_export.is_some());
-                            let mut args: Vec<Expr> = Vec::with_capacity(args_len);
+                            let mut args = ExprNodeList::init_capacity(args_len);
                             args.push(Expr::init(
                                 E::Identifier {
                                     ref_: ast.exports_ref,
@@ -251,9 +250,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                                     },
                                                     stmt.loc,
                                                 ),
-                                                args: bun_ast::ExprNodeList::from_owned_slice(
-                                                    args.into_boxed_slice(),
-                                                ),
+                                                args,
                                                 ..Default::default()
                                             },
                                             stmt.loc,
@@ -275,27 +272,18 @@ pub(crate) fn convert_stmts_for_chunk(
                             let flag = c.graph.meta.items_flags()[other_source_index];
                             let wrapper_ref = c.graph.ast.items_wrapper_ref()[other_source_index];
                             if flag.wrap == WrapKind::Esm && wrapper_ref.is_valid() {
-                                stmts
-                                    .inside_wrapper_prefix
-                                    .append_non_dependency(Stmt::alloc(
-                                        S::SExpr {
-                                            value: Expr::init(
-                                                E::Call {
-                                                    target: Expr::init(
-                                                        E::Identifier {
-                                                            ref_: wrapper_ref,
-                                                            ..Default::default()
-                                                        },
-                                                        stmt.loc,
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                                stmt.loc,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        stmt.loc,
-                                    ))?;
+                                let init_call = Expr::init(
+                                    E::Call {
+                                        target: Expr::init_identifier(wrapper_ref, stmt.loc),
+                                        ..Default::default()
+                                    },
+                                    stmt.loc,
+                                );
+                                stmts.inside_wrapper_prefix.append_dependency_in_order(
+                                    init_call,
+                                    flag.is_async_or_has_async_dependency,
+                                    c.promise_all_runtime_ref,
+                                )?;
                             }
                         }
 
@@ -353,7 +341,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             // Prefix this module with "__reExport(exports, require(path), module.exports)"
                             let export_star_ref = c.runtime_function(b"__reExport");
                             let args_len = 2 + usize::from(module_exports_for_export.is_some());
-                            let mut args: Vec<Expr> = Vec::with_capacity(args_len);
+                            let mut args = ExprNodeList::init_capacity(args_len);
                             args.push(Expr::init(
                                 E::Identifier {
                                     ref_: ast.exports_ref,
@@ -380,9 +368,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                                     },
                                                     stmt.loc,
                                                 ),
-                                                args: ExprNodeList::from_owned_slice(
-                                                    args.into_boxed_slice(),
-                                                ),
+                                                args,
                                                 ..Default::default()
                                             },
                                             stmt.loc,
@@ -464,13 +450,7 @@ pub(crate) fn convert_stmts_for_chunk(
                     // Strip the "export" keyword while bundling
                     if should_strip_exports && s.func.flags.contains(G::FnFlags::IsExport) {
                         // Be c areful to not modify the original statement
-                        stmt = Stmt::alloc(
-                            S::Function {
-                                // SAFETY: shallow bitwise copy of arena-backed G::Fn.
-                                func: unsafe { core::ptr::read(&raw const s.func) },
-                            },
-                            stmt.loc,
-                        );
+                        stmt = Stmt::alloc(S::Function { func: s.func }, stmt.loc);
                         stmt.data
                             .s_function_mut()
                             .unwrap()
@@ -486,8 +466,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         // Be careful to not modify the original statement
                         stmt = Stmt::alloc(
                             S::Class {
-                                // SAFETY: shallow bitwise copy of arena-backed E::Class.
-                                class: unsafe { core::ptr::read(&raw const s.class) },
+                                class: s.class,
                                 is_export: false,
                             },
                             stmt.loc,
@@ -571,15 +550,8 @@ pub(crate) fn convert_stmts_for_chunk(
                                         // "export default function foo() {}" => "function foo() {}"
 
                                         // Be careful to not modify the original statement
-                                        stmt = Stmt::alloc(
-                                            S::Function {
-                                                // SAFETY: shallow bitwise copy of arena-backed G::Fn.
-                                                func: unsafe {
-                                                    core::ptr::read(&raw const s2.func)
-                                                },
-                                            },
-                                            stmt.loc,
-                                        );
+                                        stmt =
+                                            Stmt::alloc(S::Function { func: s2.func }, stmt2.loc);
                                         stmt.data.s_function_mut().unwrap().func.name =
                                             Some(s.default_name);
                                     }
@@ -591,13 +563,10 @@ pub(crate) fn convert_stmts_for_chunk(
                                         // Be careful to not modify the original statement
                                         stmt = Stmt::alloc(
                                             S::Class {
-                                                // SAFETY: shallow bitwise copy of arena-backed E::Class.
-                                                class: unsafe {
-                                                    core::ptr::read(&raw const s2.class)
-                                                },
+                                                class: s2.class,
                                                 is_export: false,
                                             },
-                                            stmt.loc,
+                                            stmt2.loc,
                                         );
                                         stmt.data.s_class_mut().unwrap().class.class_name =
                                             Some(s.default_name);
@@ -606,17 +575,8 @@ pub(crate) fn convert_stmts_for_chunk(
                                     _ => unreachable!(
                                         "Unexpected type in source file {}",
                                         bstr::BStr::new(
-                                            &c.parse_graph()
-                                                .input_files
-                                                .get(
-                                                    c.graph
-                                                        .files
-                                                        .get(source_index as usize)
-                                                        .input_file
-                                                        .get()
-                                                        as usize
-                                                )
-                                                .source
+                                            &c.parse_graph().input_files.items_source()
+                                                [source_index as usize]
                                                 .path
                                                 .text
                                         ),

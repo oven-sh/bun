@@ -2,8 +2,7 @@
 
 #include "root.h"
 #include "BunClientData.h"
-#include "JSEventTarget.h"
-#include "WebViewEventTarget.h"
+#include "GeneratedEventTarget.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/LazyClassStructure.h>
@@ -65,14 +64,10 @@ inline const char* screenshotMimeType(ScreenshotFormat f)
 // WriteBarrier slots — no Strong<>.
 //
 // Inherits JSEventTarget so addEventListener/removeEventListener/
-// dispatchEvent work. The EventTarget impl (m_wrapped) is a thin
-// WebViewEventTarget that holds just the listener map — all WebView state
-// stays on this wrapper. The Ref<EventTarget> keeps the impl alive; the
-// impl's Weak<JSDOMObject> points back here (set by setWrapper in create).
-class JSWebView final : public WebCore::JSEventTarget {
+// dispatchEvent work.
+class JSWebView final : public Bindgen::Generated::JSEventTarget {
 public:
-    using Base = WebCore::JSEventTarget;
-    using DOMWrapped = WebViewEventTarget;
+    using Base = Bindgen::Generated::JSEventTarget;
     static constexpr unsigned StructureFlags = Base::StructureFlags;
 
     WebViewBackend m_backend = WebViewBackend::WebKit;
@@ -142,11 +137,9 @@ public:
     // AFTER slot.clear(), so GC never sees a set slot with count==0.
     std::atomic<uint32_t> m_pendingActivityCount { 0 };
 
-    static JSWebView* create(JSC::Structure*, WebCore::JSDOMGlobalObject*, Ref<WebViewEventTarget>&&);
+    static JSWebView* create(JSC::Structure*, Zig::GlobalObject*);
     static void destroy(JSC::JSCell*);
     ~JSWebView();
-
-    WebViewEventTarget& wrapped() const { return static_cast<WebViewEventTarget&>(Base::wrapped()); }
 
     // Instance-level operations. Called from JSWebViewPrototype.cpp after arg
     // validation. Each branches on m_backend: WebKit path encodes binary
@@ -213,14 +206,8 @@ public:
     }
 
 private:
-    JSWebView(JSC::Structure*, WebCore::JSDOMGlobalObject&, Ref<WebViewEventTarget>&&);
+    JSWebView(JSC::VM&, JSC::Structure*);
 };
-
-// toJS overload for WebViewEventTarget. EventTargetFactory dispatches here
-// when event.target (or event.currentTarget) needs to produce a JS wrapper
-// for a WebViewEventTarget impl. The impl's ScriptWrappable holds a
-// Weak<JSDOMObject> set by create() → wrapper().
-JSC::JSValue toJS(JSC::JSGlobalObject*, WebCore::JSDOMGlobalObject*, WebViewEventTarget&);
 
 void setupJSWebViewClassStructure(JSC::LazyClassStructure::Initializer&);
 

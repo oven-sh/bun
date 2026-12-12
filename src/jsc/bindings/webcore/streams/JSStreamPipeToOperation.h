@@ -4,11 +4,9 @@
 // LIVENESS: the acquired reader and writer each hold a visited m_pipeOperation back-edge to
 // THIS cell, set at acquire and cleared in "finalize". Either stream end reachable ⇒ its
 // reader/writer ⇒ this op ⇒ the other end. Zero Strong handles.
-// The AbortSignal registration MUST go through the GC-visited
-// addAbortAlgorithmToSignal/removeAbortAlgorithmFromSignal API (never
-// AbortSignal::addAlgorithm) and MUST be removed on every terminal path. The registered
+// The algorithm given to JSAbortSignal::addAbortAlgorithm MUST be removed on every terminal path. The registered
 // callable is a JSBoundFunction over the [bound-convention] `boundPipeAbortAlgorithm`
-// target (JSStreamsRuntime.h) with THIS cell bound at argument(0) — JSAbortAlgorithm invokes
+// target (JSStreamsRuntime.h) with THIS cell bound at argument(0) — the signal invokes
 // it as `(reason)` with no context slot, so a reaction-convention handler cannot be used.
 //
 // OWNERSHIP: `readableStreamPipeTo` (ReadableStreamOperations.cpp) only validates, allocates
@@ -46,8 +44,7 @@ public:
         Reader,
         // The acquired writer. Its m_pipeOperation points back here.
         Writer,
-        // The JSAbortSignal wrapper cell (empty = no signal). Roots the impl the abort algorithm
-        // is registered on so removeAbortAlgorithmFromSignal(m_abortAlgorithmId) can always run.
+        // The JSAbortSignal (empty = no signal), which keeps the abort algorithm.
         Signal,
         // Operation state.
         // The promise pipeTo() returned. Roots nothing by itself; kept so finalize can settle it.
@@ -64,12 +61,6 @@ public:
 
     static JSStreamPipeToOperation* create(JSC::VM&, JSC::Structure*);
     static JSC::Structure* createStructure(JSC::VM&, JSC::JSGlobalObject*, JSC::JSValue prototype);
-
-    static size_t allocationSize(Checked<size_t> inlineCapacity)
-    {
-        ASSERT_UNUSED(inlineCapacity, inlineCapacity == 0U);
-        return sizeof(JSStreamPipeToOperation);
-    }
 
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;
@@ -158,8 +149,8 @@ public:
     void setShutdownActionPromise(JSC::VM& vm, JSC::JSPromise* promise) { internalField(Field::ShutdownActionPromise).set(vm, this, promise); }
     void setShutdownError(JSC::VM& vm, JSC::JSValue error) { internalField(Field::ShutdownError).set(vm, this, error); }
 
-    // Handle returned by WebCore::addAbortAlgorithmToSignal; 0 = none registered.
-    uint32_t m_abortAlgorithmId { 0 };
+    // What JSAbortSignal::addAbortAlgorithm returned; 0 = none registered.
+    double m_abortAlgorithmId { 0 };
     // "shutdown with an action" wait-for-all latch: the number of action promises still
     // pending (AbortBoth registers two). The last settlement proceeds.
     uint8_t m_pendingShutdownActions { 0 };

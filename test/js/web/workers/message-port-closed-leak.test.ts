@@ -10,7 +10,7 @@ describe("MessagePortChannel closed port", () => {
         bunExe(),
         "-e",
         `
-          const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+          const rss = process.memoryUsage.rss;
           const { port1, port2 } = new MessageChannel();
           port2.close();
 
@@ -56,8 +56,7 @@ describe("MessagePortChannel closed port", () => {
   }, 60_000);
 
   // A MessagePort transferred via postMessage(_, [port]) that is never received on the other
-  // side (because the carrying message is dropped) must not leak its pipe. Cleanup relies on
-  // ~TransferredMessagePort calling pipe->close(side) when the carrying message is destroyed.
+  // side (because the carrying message is dropped) must not leak its pipe.
   for (const closeBeforePost of [false, true]) {
     test(`transferred port dropped ${closeBeforePost ? "after" : "before"} receiver closed does not leak channel`, async () => {
       await using proc = Bun.spawn({
@@ -65,7 +64,7 @@ describe("MessagePortChannel closed port", () => {
           bunExe(),
           "-e",
           `
-            const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+            const rss = process.memoryUsage.rss;
             const closeBeforePost = ${closeBeforePost};
             const ITERATIONS = 1000;
             const PAYLOAD_SIZE = 128 * 1024;
@@ -80,14 +79,11 @@ describe("MessagePortChannel closed port", () => {
                 inner.port2.postMessage(Buffer.alloc(PAYLOAD_SIZE).toString());
 
                 if (closeBeforePost) {
-                  // Drop path: MessagePortPipe::send() sees the Closed state-bit on the
-                  // destination side and returns; the moved-in message destructs and
-                  // ~TransferredMessagePort closes the inner pipe side.
+                  // The message is dropped when it is sent.
                   carrier.port2.close();
                   carrier.port1.postMessage(null, [inner.port1]);
                 } else {
-                  // Drop path: MessagePortPipe::close() swaps out the inbox; the dropped
-                  // message's TransferredMessagePort is harvested into the close worklist.
+                  // The message is dropped with the inbox.
                   carrier.port1.postMessage(null, [inner.port1]);
                   carrier.port2.close();
                 }
@@ -131,9 +127,7 @@ describe("MessagePortChannel closed port", () => {
   }
 
   // Closing a port whose inbox holds a transferred port whose inbox holds a transferred
-  // port whose... must not overflow the native stack. ~TransferredMessagePort calls
-  // pipe->close(), which drops the inbox, whose destruction calls ~TransferredMessagePort
-  // again; MessagePortPipe::close() must drain that cascade iteratively.
+  // port whose... must not overflow the native stack.
   test("deep chain of nested transferred ports does not overflow on close", async () => {
     await using proc = Bun.spawn({
       cmd: [

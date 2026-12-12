@@ -146,19 +146,13 @@ template<typename... T> struct Converter<IDLUnion<T...>> : DefaultConverter<IDLU
     static constexpr bool hasDictionaryType = numberOfDictionaryTypes != 0;
     using DictionaryType = ConditionalFront<DictionaryTypeList, hasDictionaryType>;
 
-    using RecordTypeList = brigand::filter<TypeList, IsIDLRecord<brigand::_1>>;
-    static constexpr size_t numberOfRecordTypes = brigand::size<RecordTypeList>::value;
-    static_assert(numberOfRecordTypes == 0 || numberOfRecordTypes == 1, "There can be 0 or 1 record types in an IDLUnion.");
-    static constexpr bool hasRecordType = numberOfRecordTypes != 0;
-    using RecordType = ConditionalFront<RecordTypeList, hasRecordType>;
-
     using ObjectTypeList = brigand::filter<TypeList, std::is_same<IDLObject, brigand::_1>>;
     static constexpr size_t numberOfObjectTypes = brigand::size<ObjectTypeList>::value;
     static_assert(numberOfObjectTypes == 0 || numberOfObjectTypes == 1, "There can be 0 or 1 object types in an IDLUnion.");
     static constexpr bool hasObjectType = numberOfObjectTypes != 0;
     using ObjectType = ConditionalFront<ObjectTypeList, hasObjectType>;
 
-    static constexpr bool hasAnyObjectType = (numberOfSequenceTypes + numberOfFrozenArrayTypes + numberOfDictionaryTypes + numberOfRecordTypes + numberOfObjectTypes) > 0;
+    static constexpr bool hasAnyObjectType = (numberOfSequenceTypes + numberOfFrozenArrayTypes + numberOfDictionaryTypes + numberOfObjectTypes) > 0;
 
     using InterfaceTypeList = brigand::filter<TypeList, IsIDLInterface<brigand::_1>>;
     using TypedArrayTypeList = brigand::filter<TypeList, IsIDLTypedArray<brigand::_1>>;
@@ -198,9 +192,8 @@ template<typename... T> struct Converter<IDLUnion<T...>> : DefaultConverter<IDLU
 
                 using Type = typename std::remove_cvref_t<decltype(type)>::type;
                 using ImplementationType = typename Type::ImplementationType;
-                using RawType = typename Type::RawType;
 
-                auto castedValue = JSToWrappedOverloader<RawType>::toWrapped(lexicalGlobalObject, value);
+                auto castedValue = Converter<Type>::WrapperType::toWrapped(vm, value);
                 if (!castedValue)
                     return;
 
@@ -335,10 +328,6 @@ template<typename... T> struct Converter<IDLUnion<T...>> : DefaultConverter<IDLU
                     //        converting V to that dictionary type.
                     if (hasDictionaryType)
                         RELEASE_AND_RETURN(scope, (ConditionalConverter<ReturnType, DictionaryType, hasDictionaryType>::convert(lexicalGlobalObject, value).value()));
-
-                    //     4. If types includes a record type, then return the result of converting V to that record type.
-                    if (hasRecordType)
-                        RELEASE_AND_RETURN(scope, (ConditionalConverter<ReturnType, RecordType, hasRecordType>::convert(lexicalGlobalObject, value).value()));
 
                     //     5. If types includes a callback interface type, then return the result of converting V to that interface type.
                     //         (FIXME: Add support for callback interface type and step 12.5)

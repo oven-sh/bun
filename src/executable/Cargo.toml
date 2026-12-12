@@ -1,0 +1,17 @@
+[package]
+name = "bun_executable"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+bun_aot = { workspace = true, features = ["linked_names", "linked_archive"] }
+bun_runtime = { path = "../runtime" }
+
+[lints]
+workspace = true

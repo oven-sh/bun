@@ -1,16 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir, withoutAsanQuarantine } from "harness";
 
-// ASAN's quarantine retains freed allocations (default 256 MB) so RSS deltas
-// run far higher under bun-asan; widen the threshold there.
-const thresholdMB = isASAN ? 400 : 100;
+const thresholdMB = isASAN ? 200 : 100;
 const timeout = 60_000;
 
 async function run(dir: string, code: string) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--smol", "-e", code],
     cwd: dir,
-    env: bunEnv,
+    env: withoutAsanQuarantine(bunEnv),
     stdio: ["inherit", "inherit", "inherit"],
   });
   expect(await proc.exited).toBe(0);
@@ -24,7 +22,7 @@ describe("leaks", () => {
       await run(
         String(dir),
         /* ts */ `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const glob = new Bun.Glob("**/*");
         for (let i = 0; i < 1000; i++) Array.from(glob.scanSync());
         Bun.gc(true);
@@ -46,7 +44,7 @@ describe("leaks", () => {
       await run(
         String(dir),
         /* ts */ `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const glob = new Bun.Glob("**/*");
         for (let i = 0; i < 1000; i++) await Array.fromAsync(glob.scan());
         Bun.gc(true);
@@ -68,7 +66,7 @@ describe("leaks", () => {
       await run(
         String(dir),
         /* ts */ `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const glob = new Bun.Glob("*.txt");
         for (let i = 0; i < 1000; i++) Array.from(glob.scanSync());
         Bun.gc(true);
@@ -90,7 +88,7 @@ describe("leaks", () => {
       await run(
         String(dir),
         /* ts */ `
-        const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+        const rss = process.memoryUsage.rss;
         const glob = new Bun.Glob("*.txt");
         for (let i = 0; i < 1000; i++) await Array.fromAsync(glob.scan());
         Bun.gc(true);

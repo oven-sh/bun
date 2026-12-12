@@ -11,7 +11,9 @@ use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition
 use bun_ast::known_value::{
     fold_binary_operator, fold_logical_operator, to_boolean_with_side_effects, to_int32,
 };
-use bun_ast::simplify::{HelperContext, simplify_unused_args, simplify_unused_expr};
+use bun_ast::simplify::{
+    HelperContext, is_nested_too_deep, simplify_unused_args, simplify_unused_expr,
+};
 use bun_ast::{
     E, Expr, ExprData, InlinedEnumValueDecoded, Loc, OpCode, Ref, Stmt, StmtData, StoreRef, symbol,
 };
@@ -27,23 +29,85 @@ fn referenced_symbol(expr: &Expr) -> Option<Ref> {
     }
 }
 
+fn may_be_imported_name(index: &Expr) -> bool {
+    matches!(
+        index.data,
+        ExprData::EDot(_) | ExprData::EImportIdentifier(_)
+    )
+}
+
 impl<W: WriterTrait> Printer<'_, W> {
     #[inline]
     pub(crate) fn folds_late(&self) -> bool {
         self.options.const_values.is_some()
     }
 
-    /// What `print_expr` prints in place of `expr`.
-    #[inline(never)]
-    pub(crate) fn late_fold_with_flags(&mut self, expr: Expr, flags: &mut ExprFlagSet) -> Expr {
+    #[inline(always)]
+    pub(crate) fn needs_late_fold(&self, expr: &Expr, flags: &mut ExprFlagSet) -> bool {
         let is_folded = flags.remove(ExprFlag::ParentWasUnaryOrBinaryOrIfTest)
             && matches!(
                 expr.data,
-                ExprData::EUnary(_) | ExprData::EBinary(_) | ExprData::EIf(_)
+                ExprData::EUnary(_)
+                    | ExprData::EBinary(_)
+                    | ExprData::EIf(_)
+                    | ExprData::ETemplate(_)
             );
-        if is_folded {
-            expr
-        } else if flags.contains(ExprFlag::ExprResultIsUnused) {
+        !is_folded && self.may_fold(expr)
+    }
+
+    /// A quick way to tell that `try_late_fold` finds nothing, as it does for nearly every expression.
+    #[inline(never)]
+    fn may_fold(&self, mut expr: &Expr) -> bool {
+        loop {
+            expr = match &expr.data {
+                ExprData::EIdentifier(id) => return self.may_be_imported_const(id.ref_),
+                ExprData::EImportIdentifier(id) => return self.may_be_imported_const(id.ref_),
+                ExprData::EDot(e) => return e.is_import_property_use,
+                ExprData::EIndex(e) if e.is_import_property_use => return true,
+                ExprData::EIndex(e) if may_be_imported_name(&e.index) => &e.index,
+                ExprData::ECall(e) => {
+                    let callee = referenced_symbol(&e.target);
+                    return (callee.and_then(|it| self.symbols().get_const(it))).is_some_and(
+                        |it| it.has_link() || it.is_empty_function() || it.is_identity_function(),
+                    );
+                }
+                ExprData::EUnary(e) => &e.value,
+                ExprData::EIf(e) => &e.test,
+                ExprData::EBinary(_) | ExprData::ETemplate(_) => {
+                    return self.may_fold_operands(expr);
+                }
+                _ => return false,
+            };
+        }
+    }
+
+    #[inline(never)]
+    fn may_fold_operands(&self, mut expr: &Expr) -> bool {
+        if !self.stack_check.is_safe_to_recurse() {
+            return true;
+        }
+        loop {
+            match &expr.data {
+                ExprData::EBinary(e) if self.may_fold(&e.right) => return true,
+                ExprData::EBinary(e) => expr = &e.left,
+                ExprData::ETemplate(e) => {
+                    return e.tag.is_none() && e.parts().iter().any(|it| self.may_fold(&it.value));
+                }
+                _ => return self.may_fold(expr),
+            }
+        }
+    }
+
+    #[inline]
+    fn may_be_imported_const(&self, ref_: Ref) -> bool {
+        self.options.const_values.is_some_and(|it| !it.is_empty())
+            && (self.symbols().get_const(ref_)).is_some_and(|it| it.can_inline_imported_const())
+    }
+
+    /// What `print_expr` prints in place of `expr`.
+    #[inline(never)]
+    pub(crate) fn late_fold_with_flags(&mut self, expr: Expr, flags: ExprFlagSet) -> Expr {
+        if flags.contains(ExprFlag::ExprResultIsUnused) {
             let effects = self.late_fold_unused(expr);
             self.late_fold(effects.unwrap_or_else(|| Expr::init(E::Undefined {}, expr.loc)))
         } else {
@@ -53,7 +117,7 @@ impl<W: WriterTrait> Printer<'_, W> {
 
     #[inline]
     pub(crate) fn late_fold(&mut self, expr: Expr) -> Expr {
-        if !self.folds_late() {
+        if !self.folds_late() || !self.may_fold(&expr) {
             return expr;
         }
         self.try_late_fold(expr).unwrap_or(expr)
@@ -63,6 +127,7 @@ impl<W: WriterTrait> Printer<'_, W> {
     #[inline]
     pub(crate) fn late_fold_unused(&mut self, expr: Expr) -> Option<Expr> {
         if self.folds_late()
+            && self.may_fold(&expr)
             && let Some(folded) = self.try_late_fold(expr)
         {
             return simplify_unused_expr(self, folded);
@@ -95,11 +160,8 @@ impl<W: WriterTrait> Printer<'_, W> {
     }
 
     pub(crate) fn imported_const_value(&self, expr: &Expr) -> Option<Expr> {
-        let const_values = self.options.const_values.filter(|it| !it.is_empty())?;
-        let ref_ = referenced_symbol(expr)?;
-        if !self.symbols().get_const(ref_)?.can_inline_imported_const() {
-            return None;
-        }
+        let const_values = self.options.const_values?;
+        let ref_ = referenced_symbol(expr).filter(|&it| self.may_be_imported_const(it))?;
         Some(Expr {
             loc: expr.loc,
             data: const_values.get(&self.symbols().follow(ref_))?.data,
@@ -174,10 +236,7 @@ impl<W: WriterTrait> Printer<'_, W> {
         }
 
         // "a[E.b]" => "a.b"
-        if !matches!(
-            e.index.data,
-            ExprData::EDot(_) | ExprData::EImportIdentifier(_)
-        ) {
+        if !may_be_imported_name(&e.index) {
             return None;
         }
         let name = plain_name(self.try_late_fold(e.index)?)?;
@@ -243,6 +302,15 @@ impl<W: WriterTrait> Printer<'_, W> {
             let args: SmallVec<[Expr; 4]> =
                 call.args.iter().map(|&arg| self.late_fold(arg)).collect();
             let undefined = Expr::init(E::Undefined {}, loc);
+            // Each call of "f(a, f(b, f(c)))" would go through the ones inside it again.
+            if args.iter().any(|&arg| is_nested_too_deep(arg))
+                && !args
+                    .iter()
+                    .any(|arg| matches!(arg.data, ExprData::ESpread(_)))
+            {
+                let effects = args.into_iter().fold(Expr::EMPTY, Expr::join_with_comma);
+                return Some(effects.join_with_comma(undefined));
+            }
             return Some(match simplify_unused_args(self, &args) {
                 Some(effects) => self.late_fold(effects).join_with_comma(undefined),
                 None => undefined,

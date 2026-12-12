@@ -3482,8 +3482,8 @@ pub(crate) mod __gated_printer {
             }
 
             let mut flags = in_flags;
-            if self.folds_late() {
-                expr = self.late_fold_with_flags(expr, &mut flags);
+            if self.folds_late() && self.needs_late_fold(&expr, &mut flags) {
+                expr = self.late_fold_with_flags(expr, flags);
             }
 
             match &expr.data {
@@ -4800,9 +4800,13 @@ pub(crate) mod __gated_printer {
                 }
             }
 
+            let part_flags = match e.tag {
+                None => ExprFlag::ParentWasUnaryOrBinaryOrIfTest.into(),
+                Some(_) => ExprFlag::none(),
+            };
             for part in e.parts().iter() {
                 self.print(b"${");
-                self.print_expr(part.value, Level::Lowest, ExprFlag::none());
+                self.print_expr(part.value, Level::Lowest, part_flags);
                 self.print(b"}");
                 match &part.tail {
                     E::TemplateContents::Raw(raw) => self.print_raw_template_literal(raw),

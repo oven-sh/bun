@@ -1735,6 +1735,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 .flags
                 .contains(AstFlags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED),
             const_values: (self.options.minify_syntax
+                && flags.needs_late_fold
                 && !self.options.keep_function_text
                 && self.options.output_format != Format::InternalBakeDev)
                 .then_some(&self.graph.const_values),

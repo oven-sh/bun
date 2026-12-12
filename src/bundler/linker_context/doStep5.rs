@@ -201,6 +201,17 @@ impl LinkerContext<'_, '_> {
         let mut inlined_imports: Vec<Ref> = Vec::new();
 
         let our_imports_to_bind: &RefImportData = &imports_to_bind[id as usize];
+        let imported = || {
+            our_imports_to_bind
+                .values()
+                .iter()
+                .map(|it| &it.data.import_ref)
+        };
+        let imports_constants = !c.graph.const_values.is_empty()
+            && imported().any(|it| c.graph.const_values.contains(it));
+        meta_flags.needs_late_fold = imports_constants
+            || (c.options.minify_syntax && imported().any(|it| c.graph.ts_enums.contains(it)));
+
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
             // accesses off of imported symbols are inlined enum values and
@@ -277,6 +288,7 @@ impl LinkerContext<'_, '_> {
                     && (c.graph.symbols.get_const(call.ref_)).is_some_and(|it| !it.calls_are_kept())
                     && let Some(use_) = symbol_uses.get_ptr_mut(&call.ref_)
                 {
+                    meta_flags.needs_late_fold = true;
                     use_.subtract(1);
                     if use_.count_estimate() == 0 {
                         let _ = symbol_uses.swap_remove(&call.ref_);
@@ -286,7 +298,7 @@ impl LinkerContext<'_, '_> {
             }
 
             // Rare path: an import is an inlined const value
-            if !c.graph.const_values.is_empty() {
+            if imports_constants {
                 symbol_uses.retain(|&ref_, _| {
                     let is_inlined = (c.graph.symbols.get_const(ref_))
                         .is_some_and(|it| it.can_inline_imported_const())

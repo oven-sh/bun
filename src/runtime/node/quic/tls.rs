@@ -119,7 +119,10 @@ impl TlsConfig {
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
         {
-            given.ca = Some(c_strings(&collect_pem(global, v)?).collect());
+            let certificates = collect_pem(global, v)?;
+            given.ca = Some(bun_http::ssl_config::CertificateList::new(
+                certificates.iter().map(Vec::as_slice),
+            ));
         }
         let trust = global.bun_vm().tls_config(given, is_server);
         let mut config = TlsConfig {
@@ -132,7 +135,7 @@ impl TlsConfig {
             ca_pem: trust
                 .ca_bytes()
                 .map(|certs| certs.map(SensitiveCString::new).collect()),
-            ca_is_default: trust.ca_is_default(),
+            ca_is_default: trust.ca_is_default,
             crl_pem: Vec::new(),
             verify_peer_strict: false,
             verify_hostname: false,

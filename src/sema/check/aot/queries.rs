@@ -515,7 +515,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.type_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.type_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -540,7 +540,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.object_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.object_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -559,7 +559,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) {
         if self.unstable_answers == unstable_answers {
             let row = self.kept.type_row(ty);
-            self.kept.type_to_change(row).identity = Some(identity);
+            self.kept.type_at(row).identity = Some(identity);
         }
     }
 
@@ -584,7 +584,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return false;
         }
         let row = self.kept.type_row(ty);
-        self.kept.type_to_change(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
+        self.kept.type_at(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
         true
     }
 
@@ -1792,7 +1792,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.unstable_answers == unstable_answers {
             match answer {
                 Ok(known) if !has_inferred_member => {
-                    self.kept.object_to_change(row).members = Some(known);
+                    self.kept.object_at(row).members = Some(known);
                 }
                 Ok(_) | Err(_) => drop(self.memo.members.insert(object_type, answer)),
             }

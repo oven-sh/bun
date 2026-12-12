@@ -171,7 +171,7 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
@@ -350,7 +350,7 @@ fn custom_conditions_append_once() {
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -367,7 +367,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]

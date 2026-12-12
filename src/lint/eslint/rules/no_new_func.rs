@@ -23,16 +23,14 @@ impl Rule for NoNewFunc {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let (call, is_new) = match e.kind() {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
-            _ => return,
+        let (ExprKind::Call(call) | ExprKind::New(call)) = e.kind() else {
+            return;
         };
         let callee = call.callee();
         let function = match callee.kind() {
             ExprKind::Ident(_) => callee,
             ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
-                if !is_new
+                if e.tag() == ExprTag::Call
                     && obj.is_ident("Function")
                     && ast_utils::is_member_access_of_any(callee, &["apply", "bind", "call"]) =>
             {
@@ -42,7 +40,7 @@ impl Rule for NoNewFunc {
         };
         if function.is_ident("Function") && ast_utils::is_global_reference(function) {
             // oxlint points at the `Function`.
-            let location = if cx.language().is_oxlint { function } else { e };
+            let location = if cx.language().is_oxlint() { function } else { e };
             cx.report(location, NO_FUNCTION_CONSTRUCTOR).labels_with(|labels| {
                 if let (Some(first), Some(last)) = (call.args().first(), call.args().last()) {
                     let arguments = first.outer_span().to(last.outer_span());

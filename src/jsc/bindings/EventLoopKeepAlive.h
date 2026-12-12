@@ -15,7 +15,6 @@ public:
     EventLoopKeepAlive() = default;
     ~EventLoopKeepAlive() { setActive(false); }
 
-    bool isActive() const { return m_isActive; }
     void setActive(bool isActive)
     {
         if (m_isActive == isActive)

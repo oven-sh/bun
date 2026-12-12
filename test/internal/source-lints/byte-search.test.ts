@@ -27,6 +27,7 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 //   .iter().enumerate().filter(|it| *it.1 == b'x')
 //                                             → strings::index_of_char_pos(s, b'x', from) in a loop
 //   .split(|&b| b == b'x')                    → strings::split(s, b"x")
+//   .rsplit(|&b| b == b'x').next()            → strings::after_last_char(s, b'x')
 //
 // A comparand held in a variable (`|&b| b == sep`) is invisible to this lint;
 // use the `strings::` form anyway.
@@ -131,6 +132,11 @@ const BANNED: { name: string; re: RegExp; hint: string }[] = [
     name: "<[u8]>::split(|b| b == byte)",
     re: new RegExp(String.raw`\.split\(\s*${PARAM}${BODY_EQ}`, "g"),
     hint: 'strings::split(s, b"x") / strings::split_any(s, b"xy")',
+  },
+  {
+    name: "<[u8]>::rsplit(|b| b == byte)",
+    re: new RegExp(String.raw`\.rsplit\(\s*${PARAM}${BODY_EQ}`, "g"),
+    hint: "strings::after_last_char(s, b) / strings::last_index_of_char(s, b)",
   },
   {
     name: "portable SIMD",

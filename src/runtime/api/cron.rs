@@ -152,7 +152,7 @@ impl CronJob {
         js::callback_set_cached(js_value, global, handler);
         let vm = global.bun_vm();
         if vm.hot_reload.get() == HotReload::Hot
-            && vm.worker.get().is_none()
+            && vm.worker_ref().is_none()
             && let Some(state) = try_runtime_state()
         {
             let entry = Strong::create(js_value, global);

@@ -1182,6 +1182,59 @@ impl Resolver<'_, '_> {
         })
     }
 
+    pub(super) fn names_no_builtin_member(&self, holder: Option<BuiltinId>, key: ExprId) -> bool {
+        let input = self.input;
+        let is_cast = input.hir.skip_type_assertions(key) != key;
+        if is_cast || input.runs_tests || input.dialect != SourceDialect::Program {
+            return false;
+        }
+        let value = self.find_key_initializer(key);
+        let is_global_object =
+            holder.is_some_and(|it| table::has_flag(it, BuiltinFlags::IS_GLOBAL_OBJECT));
+        if is_global_object && self.find_symbol_function(value).is_some() {
+            return true;
+        }
+        [key, value].into_iter().any(|key| {
+            self.find_written_keys(key).is_some_and(|keys| {
+                let is_listed = |key: &WrittenKey| match *key {
+                    WrittenKey::Text(text) => input.names.get(text).is_some(),
+                    WrittenKey::Symbol(_) => true,
+                };
+                !keys.is_empty() && !keys.iter().any(is_listed)
+            })
+        })
+    }
+
+    fn find_symbol_function(&self, value: ExprId) -> Option<BuiltinId> {
+        let hir = self.input.hir;
+        let ExprKind::Call(call) = hir[value].kind else {
+            return None;
+        };
+        let function = self.value_of(hir.skip_type_assertions(hir[call].callee))?;
+        let function = table::canonical_id(function.path.id);
+        matches!(function, BuiltinId::Symbol | BuiltinId::SymbolFor).then_some(function)
+    }
+
+    fn find_key_initializer(&self, key: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let (ExprKind::Ident(_), Binding::Symbol(variable)) = (hir[key].kind, bound.binding(key))
+        else {
+            return key;
+        };
+        match bound.binding_initializer(hir, variable) {
+            BindingInitializer::Expression(initializer)
+                if self.is_stable(variable)
+                    && bound.dynamic_lookup_scope(NodeData::Expr(key)).is_none() =>
+            {
+                match hir[initializer].kind {
+                    ExprKind::AsConst(value) => value,
+                    _ => initializer,
+                }
+            }
+            _ => key,
+        }
+    }
+
     fn find_written_keys(&self, key: ExprId) -> Option<WrittenKeys> {
         let mut walk = WalkOverKeys::default();
         walk.pending.push(PlaceOfKeys::Key(key));

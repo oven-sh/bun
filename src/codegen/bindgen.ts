@@ -40,7 +40,7 @@ allFiles.forEach(sortTypes);
 const files = allFiles.filter(file => !typesOnly.includes(`${file.origin.stem}.bind.ts`));
 const owners = new Map<string, string>();
 for (const file of files) {
-  for (const { name } of file.types) {
+  for (const { name } of [...file.types, ...file.natives]) {
     assert(!owners.has(name), `${owners.get(name)}.bind.ts and ${file.origin.stem}.bind.ts both export a type ${name}`);
     owners.set(name, file.origin.stem);
   }

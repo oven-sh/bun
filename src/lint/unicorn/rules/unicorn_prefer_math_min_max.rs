@@ -43,9 +43,9 @@ impl Rule for PreferMathMinMax {
         let ExprKind::Binary { op, left, right } = test.kind() else {
             return;
         };
-        let is_less = match op {
-            BinOp::Lt | BinOp::Le => true,
-            BinOp::Gt | BinOp::Ge => false,
+        let (method, swapped_method) = match op {
+            BinOp::Lt | BinOp::Le => ("min", "max"),
+            BinOp::Gt | BinOp::Ge => ("max", "min"),
             _ => return,
         };
         let is_matched =
@@ -54,9 +54,9 @@ impl Rule for PreferMathMinMax {
             return;
         }
         let method = if is_same(left, yes) && is_same(right, no) {
-            if is_less { "min" } else { "max" }
+            method
         } else if is_same(left, no) && is_same(right, yes) {
-            if is_less { "max" } else { "min" }
+            swapped_method
         } else {
             return;
         };

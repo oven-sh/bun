@@ -56,14 +56,12 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunProcess.cpp",
   "src/jsc/bindings/JSBuffer.cpp",
   "src/jsc/bindings/napi.cpp",
-  "src/jsc/bindings/webcore/SerializedScriptValue.cpp",
   "packages/bun-usockets/src/crypto/openssl.cpp",
 
   // Defines malloc and operator new; nothing else belongs in that translation unit.
   "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
   // No longer heavy; kept standalone so webcore bundle composition stays put.
-  "src/jsc/bindings/webcore/HTTPParsers.cpp",
   "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
 
   // The ahead-of-time compiler's files: standalone, so that they move no other file into another bundle.
@@ -75,17 +73,12 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunSignalActions.cpp",
   "src/jsc/bindings/RemovedFeature.cpp",
 
-  // Duplicates static MIME-parsing helpers from JSMIMEParams.cpp verbatim;
-  // both end up in the same bundle. TODO: extract helpers to a shared header.
-  "src/jsc/bindings/webcore/JSMIMEType.cpp",
-
   // These instantiate JSDOMConvert templates with JSC::* types whose toJS()
   // overloads live in namespace WebCore — ADL can't find them, so they rely
   // on ordinary lookup at template definition time. That fails if an earlier
   // file in the bundle already parsed JSDOMConvertInterface.h /
   // JSDOMWrapperCache.h before the overload was visible.
   "src/jsc/bindings/webcore/JSDOMPromiseDeferred.cpp",
-  "src/jsc/bindings/webcore/JSMessageEventCustom.cpp",
   "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
   "src/jsc/bindings/sqlite/NodeSqlite.cpp",
 

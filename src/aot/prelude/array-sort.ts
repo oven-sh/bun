@@ -382,6 +382,11 @@ function putRestOfSortedValues<T>(
   index: number,
   undefinedCount: number,
 ): void {
+  if (index < count && (isContiguousArray(array) || isDoubleArray(array)) && 0 in array) {
+    array[0] = array[0];
+    const areStored: boolean = $tryPutElements(array, from, count);
+    if (areStored) index = count;
+  }
   for (; index < count; index++) {
     const value = $getContiguousIndex<T>(from, index);
     const isStored: boolean = $tryPutIndex(array, index, value);
@@ -600,7 +605,19 @@ function trySortManyNumbers<T>(array: T[], kind: number, count: number, directio
   if (kind !== $arrayStorageInt32 && kind !== $arrayStorageContiguous) return false;
   if (!$hasContiguousIndex(array, 0)) return false;
   const first: unknown = $getContiguousIndex<unknown>(array, 0);
-  if (typeof first !== "number" || !isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  if (typeof first !== "number") return false;
+  const isStored: boolean = $tryPutIndex(array, 0, first);
+  if (!isStored) {
+    // The conversions of what isn't a number run before a frozen array throws.
+    if (kind === $arrayStorageContiguous) {
+      for (let index = 1; index < count; index = (index + 1) | 0) {
+        if (!$hasContiguousIndex(array, index)) return false;
+        const value: unknown = $getContiguousIndex<unknown>(array, index);
+        if (typeof value !== "number") return false;
+      }
+    }
+    if (!isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  }
   return $sortNumbers(array, direction);
 }
 
@@ -627,6 +644,25 @@ function trySortBoxedNumbers<T>(array: T[], count: number, isDescending: boolean
   return true;
 }
 
+function trySortTenOrMoreBoxedNumbers<T>(array: T[], count: number, isDescending: boolean): boolean {
+  const direction = isDescending ? -1 : 1;
+  if ($hasContiguousIndex(array, 0)) {
+    const first: unknown = $getContiguousIndex<unknown>(array, 0);
+    if (typeof first === "number") {
+      const isStored: boolean = $tryPutIndex(array, 0, first);
+      if (isStored && $sortNumbers(array, direction)) return true;
+    }
+  }
+  for (let index = 0; index < count; index = (index + 1) | 0) {
+    if (!$hasContiguousIndex(array, index)) return false;
+    const value: unknown = $getOwnContiguousIndex<unknown>(array, index);
+    if (typeof value !== "number" || value !== value) return false;
+  }
+  if (!isWritableBehindFirstStore<T>(array, $arrayStorageContiguous, count, $getOwnContiguousIndex<number>(array, 0)))
+    return false;
+  return $sortNumbers(array, direction);
+}
+
 // A short list of numbers, sorted where it lies. Any stable order of numbers is the order that sort() makes, and nothing watches: no comparator runs.
 // False where it meets something else: a hole, another kind of list, storage that is not writable. Numbers moved in front of a hole are moved as a stable sort moves them, and sort() ends with the same list.
 // Nothing is called behind the first store, so the kind, the length and the right to write are asked once.
@@ -635,7 +671,10 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
   const count = array.length;
   const kind = $arrayStorageKind(array);
   // Up to this length sort() sorts by insertion as well.
-  if (count > forceRunLength) return trySortManyNumbers<T>(array, kind, count, isDescending ? -1 : 1);
+  if (count >= 10) {
+    if (count > forceRunLength) return trySortManyNumbers<T>(array, kind, count, isDescending ? -1 : 1);
+    if (kind === $arrayStorageContiguous && trySortTenOrMoreBoxedNumbers<T>(array, count, isDescending)) return true;
+  }
   if (kind === $arrayStorageDouble) {
     // In this storage NaN means a hole: a list that holds NaN has boxed values, and goes to sort() with nothing moved.
     const first: number = $getOwnDoubleIndex(array, 0);
@@ -649,8 +688,18 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
         if (!(isDescending ? before < value : value < before)) break;
         $putOwnDoubleIndex(array, position, before);
         position = (position - 1) | 0;
+        if (position > 0) {
+          const next: number = $getOwnDoubleIndex(array, (position - 1) | 0);
+          if (isDescending ? next < value : value < next) {
+            $putOwnDoubleIndex(array, position, next);
+            position = (position - 1) | 0;
+            $putOwnDoubleIndex(array, position, value);
+            continue;
+          }
+        }
+        $putOwnDoubleIndex(array, position, value);
+        break;
       }
-      if (position !== index) $putOwnDoubleIndex(array, position, value);
     }
     return true;
   }
@@ -667,8 +716,18 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
       if (!(isDescending ? before < value : value < before)) break;
       $putOwnInt32Index(array, position, before);
       position = (position - 1) | 0;
+      if (position > 0) {
+        const next: number = $getOwnInt32Index(array, (position - 1) | 0);
+        if (isDescending ? next < value : value < next) {
+          $putOwnInt32Index(array, position, next);
+          position = (position - 1) | 0;
+          $putOwnInt32Index(array, position, value);
+          continue;
+        }
+      }
+      $putOwnInt32Index(array, position, value);
+      break;
     }
-    if (position !== index) $putOwnInt32Index(array, position, value);
   }
   return true;
 }

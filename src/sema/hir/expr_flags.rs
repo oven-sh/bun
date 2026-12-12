@@ -10,6 +10,8 @@ bitflags::bitflags! {
         const PRIVATE_NAME = 1 << 3;
         const TEMPLATE_LITERAL = 1 << 4;
         const RESOLVED_AT_RUNTIME = 1 << 5;
+        /// A literal that the copy of a factory has where the source reads a parameter.
+        const PASSED_LITERAL = 1 << 6;
     }
 }
 
@@ -123,16 +125,9 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    fn is_literal_of_copied_factory(&self, key: ExprId) -> bool {
-        let first = self.text.get(self.exprs[key.idx()].pos as usize);
-        !self.copied_factories.is_empty()
-            && matches!(self.exprs[key.idx()].kind, ExprKind::String(_))
-            && !first.is_some_and(|first| matches!(first, b'"' | b'\'' | b'`'))
-    }
-
     pub fn is_name_resolved_by_transpiler(&self, access: ExprId, name: &[u8]) -> bool {
         if let ExprKind::Index { index, .. } = self.exprs[access.idx()].kind
-            && self.is_literal_of_copied_factory(index)
+            && self.expr_flags(index).contains(ExprFlags::PASSED_LITERAL)
         {
             return false;
         }

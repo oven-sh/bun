@@ -160,8 +160,8 @@ describe.concurrent("a key that may be a string keeps what the object leads to",
       "a symbol made on every call",
       "main.mjs",
       `function mark() {\n  const key = Symbol("made up");\n  return globalThis[key];\n}\nconsole.log(mark());`,
-      223,
-      everyBlocker,
+      163,
+      "dynamic-import eval native-code",
     ],
   ]);
 });

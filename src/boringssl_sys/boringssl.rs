@@ -1261,6 +1261,7 @@ unsafe extern "C" {
     pub fn SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, callback: SSL_verify_cb);
 
     pub safe fn SSL_get_verify_result(ssl: &SSL) -> c_long;
+    pub safe fn SSL_total_renegotiations(ssl: &SSL) -> c_int;
 
     /// Reads the next PEM block whose type is `expected_name` (e.g. `c"CERTIFICATE"`), skipping others, and
     /// returns its decoded (and, with `cb`, decrypted) payload without parsing it.

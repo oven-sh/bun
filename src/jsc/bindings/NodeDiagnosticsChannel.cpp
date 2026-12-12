@@ -184,6 +184,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__requestDiagnosticsHo
     return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::Request));
 }
 
+extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnosticsHook(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(defaultGlobalObject(globalObject)->diagnosticsHook(DiagnosticsHook::WebSocket));
+}
+
 // Holding on to it does not keep a Bun.ModuleGraph alive.
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__currentAsyncLocalStores(JSC::JSGlobalObject* lexicalGlobalObject)
 {

@@ -31,13 +31,19 @@ pub type SizeType = u64;
 /// Maximum blob size (52 bits).
 pub const MAX_SIZE: SizeType = (1u64 << 52) - 1;
 
+/// Behind the counts of an `Arc<[u8]>` the text, which input chooses, would lie among Rust's objects. With domains it has a block of its own.
+#[cfg(bun_hardened_malloc)]
+type OwnedContentType = std::sync::Arc<Box<[u8]>>;
+#[cfg(not(bun_hardened_malloc))]
+type OwnedContentType = std::sync::Arc<[u8]>;
+
 /// A Blob's `type` string with ownership encoded in the variant, so assigning
 /// a new value drops the old one and a static pointer can never be freed.
 /// `Owned` is `Arc` so `clone()` just bumps a refcount.
 #[derive(Clone)]
 pub enum BlobContentType {
     Static(&'static [u8]),
-    Owned(std::sync::Arc<[u8]>),
+    Owned(OwnedContentType),
     /// Script named a type that Bun sends with a charset: `type` is `given`, a `Content-Type` header is `header`.
     Named {
         given: &'static [u8],
@@ -53,6 +59,18 @@ impl Default for BlobContentType {
 }
 
 impl BlobContentType {
+    #[cfg(bun_hardened_malloc)]
+    #[inline]
+    pub fn owned(text: impl Into<Box<[u8]>>) -> Self {
+        Self::Owned(OwnedContentType::new(text.into()))
+    }
+
+    #[cfg(not(bun_hardened_malloc))]
+    #[inline]
+    pub fn owned(text: impl Into<OwnedContentType>) -> Self {
+        Self::Owned(text.into())
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -86,7 +104,7 @@ impl BlobContentType {
     pub fn from_mime(mime: &MimeType) -> Self {
         match &mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v.as_slice())),
+            std::borrow::Cow::Owned(v) => Self::owned(v.as_slice()),
         }
     }
 
@@ -99,7 +117,7 @@ impl BlobContentType {
     pub fn from_clone(given: &[u8]) -> Self {
         Self::from_known_name(given)
             .filter(|known| known.given() == given)
-            .unwrap_or_else(|| Self::Owned(std::sync::Arc::from(given)))
+            .unwrap_or_else(|| Self::owned(given))
     }
 
     fn from_known_name(slice: &[u8]) -> Option<Self> {
@@ -119,7 +137,7 @@ impl BlobContentType {
     pub fn from_lowercased(slice: &[u8]) -> Self {
         let mut buf = vec![0u8; slice.len()];
         bun_core::strings::copy_lowercase(slice, &mut buf);
-        Self::Owned(std::sync::Arc::from(buf))
+        Self::owned(buf)
     }
 }
 
@@ -128,7 +146,7 @@ impl From<MimeType> for BlobContentType {
     fn from(mime: MimeType) -> Self {
         match mime.value {
             std::borrow::Cow::Borrowed(s) => Self::Static(s),
-            std::borrow::Cow::Owned(v) => Self::Owned(std::sync::Arc::from(v)),
+            std::borrow::Cow::Owned(v) => Self::owned(v),
         }
     }
 }
@@ -169,6 +187,13 @@ impl BodyFacts {
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The Web interface that a blob is exposed as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlobInterface {
+    Blob,
+    File,
+}
+
 /// What a JS `Blob` wraps (`src/runtime/webcore/Blob.bind.ts`).
 ///
 /// Every JS-facing host-fn takes `&Blob` (not `&mut Blob`)
@@ -186,8 +211,7 @@ pub struct Blob {
     pub content_type_was_set: Cell<bool>,
     /// Cached encoding probe of `shared_view()`.
     pub charset: Cell<AsciiStatus>,
-    /// Was it created via the `File` constructor?
-    pub is_jsdom_file: Cell<bool>,
+    pub interface: Cell<BlobInterface>,
     /// Set while these are, or were, the bytes of a Request or Response body.
     pub body_facts: Cell<BodyFacts>,
     pub global_this: Cell<Option<GlobalRef>>,
@@ -218,7 +242,7 @@ impl Default for Blob {
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
-            is_jsdom_file: Cell::new(false),
+            interface: Cell::new(BlobInterface::Blob),
             body_facts: Cell::new(BodyFacts::empty()),
             global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
@@ -391,7 +415,7 @@ impl Blob {
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
-            is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
+            interface: Cell::new(self.interface.get()),
             body_facts: Cell::new(self.body_facts.get()),
             global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),
@@ -476,7 +500,7 @@ impl Blob {
     }
 }
 
-/// The pointee of a `JSBlob` and of a `BlobRefPtr`. `Blob::from_js` and `Blob__dupe` read the pointer as `&Blob`.
+/// The pointee of a `JSBlob` and of an `IDLBlobRef`. `Blob::from_js` reads the pointer as `&Blob`.
 #[repr(C)]
 #[derive(bun_ptr::RefCounted)]
 pub struct RefCountedBlob {
@@ -575,6 +599,8 @@ pub mod store {
         File = 0,
         Bytes = 1,
         Empty = 2,
+        /// Nobody can read it: the credentials are not in the record.
+        S3 = 3,
     }
 
     impl SerializeTag {
@@ -584,6 +610,7 @@ pub mod store {
                 0 => Some(Self::File),
                 1 => Some(Self::Bytes),
                 2 => Some(Self::Empty),
+                3 => Some(Self::S3),
                 _ => None,
             }
         }
@@ -932,3 +959,58 @@ pub mod store {
     unsafe impl Sync for Store {}
 }
 pub use store::Store;
+
+/// The classes of `bun_runtime` that a structured clone takes.
+pub mod serializable {
+    use bun_alloc::AllocError;
+    use bun_core::RacyBytes;
+
+    use crate::JSValue;
+    use crate::bindgen::{JsHeap, JsLocal};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Class {
+        Blob,
+        BlockList,
+        Histogram,
+    }
+
+    /// What an object and its clones have in common.
+    pub trait Shared: Send + Sync {
+        fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a>;
+    }
+
+    bun_core::declare_linked! {
+        fn __bun_serializable_class(value: JSValue) -> Option<Class>;
+        fn __bun_share_with_clones(value: JSValue) -> Option<Box<dyn Shared>>;
+        fn __bun_write_blob(value: JSValue, to: &mut dyn bun_io::Write) -> bool;
+        fn __bun_read_blob(
+            heap: &JsHeap<'_>,
+            from: &mut RacyBytes<'_>,
+        ) -> Result<Option<JSValue>, AllocError>;
+    }
+
+    impl Class {
+        pub(crate) fn of(value: JSValue) -> Option<Self> {
+            __bun_serializable_class(value)
+        }
+    }
+
+    /// `None` unless it is a `BlockList` or a `Histogram`.
+    pub(crate) fn share(value: JSValue) -> Option<Box<dyn Shared>> {
+        __bun_share_with_clones(value)
+    }
+
+    /// False if it is no `Blob`.
+    pub(crate) fn write_blob(value: JSValue, to: &mut dyn bun_io::Write) -> bool {
+        __bun_write_blob(value, to)
+    }
+
+    /// `None` if the record is not valid.
+    pub(crate) fn read_blob<'a>(
+        heap: &JsHeap<'a>,
+        from: &mut RacyBytes<'_>,
+    ) -> Result<Option<JsLocal<'a>>, AllocError> {
+        Ok(__bun_read_blob(heap.default_realm(), from)?.map(|it| JsLocal::new(heap, it)))
+    }
+}

@@ -17,7 +17,7 @@ impl Rule for NoDebugger {
     fn stmt<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let report = cx.report(stmt, UNEXPECTED);
         // oxlint suggests removing it, or replacing it with a block where a statement is required.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let is_body = matches!(stmt.parent(), Node::Stmt(parent) if matches!(
                 parent.tag(),
                 StmtTag::If | StmtTag::While | StmtTag::For | StmtTag::ForIn | StmtTag::ForOf

@@ -95,6 +95,13 @@ pub struct ModifierFlags {
     pub dot_all: bool,
 }
 
+/// regexpp's `kind` of a lookaround assertion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookaroundKind {
+    Lookahead,
+    Lookbehind,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Data {
     RegExpLiteral {
@@ -117,7 +124,7 @@ pub(super) enum Data {
         references: Run,
     },
     Lookaround {
-        behind: bool,
+        kind: LookaroundKind,
         negate: bool,
         alternatives: Run,
     },
@@ -608,7 +615,7 @@ impl<'a> Node<'a> {
                 references: self.list(references),
             },
             Data::Lookaround {
-                behind: false,
+                kind: LookaroundKind::Lookahead,
                 negate,
                 alternatives,
             } => Kind::Assertion(Assertion::Lookahead {
@@ -616,7 +623,7 @@ impl<'a> Node<'a> {
                 alternatives: self.list(alternatives),
             }),
             Data::Lookaround {
-                behind: true,
+                kind: LookaroundKind::Lookbehind,
                 negate,
                 alternatives,
             } => Kind::Assertion(Assertion::Lookbehind {

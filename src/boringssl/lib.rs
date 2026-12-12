@@ -386,11 +386,6 @@ fn match_dns_name(pattern: &[u8], hostname: &[u8]) -> bool {
     match_hostname(pattern, hostname, MatchOpts::TLS_CHECK)
 }
 
-unsafe extern "C" {
-    /// UTS #46 ToASCII in NodeURL.cpp, with no URL host parse. `Tag::Dead` when `domain` does not convert.
-    safe fn Bun__idnaToASCII(domain: &bun_core::String) -> bun_core::String;
-}
-
 /// Letters, digits, `-`, `_` and `.`. Not in Node.js: a host with any other byte matches nothing, as in rustls and mozilla::pkix. `*.evil.test` would cover "localhost/.evil.test".
 fn is_hostname(host: &[u8]) -> bool {
     host.iter()
@@ -412,8 +407,7 @@ pub fn idna_to_ascii(host: &[u8]) -> Option<Cow<'_, [u8]>> {
     if strings::first_non_ascii(host).is_none() {
         return Some(Cow::Borrowed(host));
     }
-    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(host));
-    (!ascii.is_dead()).then(|| Cow::Owned(ascii.to_owned_slice()))
+    bun_core::idna::utf8_to_ascii(host).map(Cow::Owned)
 }
 
 pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool {
@@ -784,6 +778,45 @@ pub fn write_server_identity_mismatch_reason(
         Some(cn) => write!(out, "Host: {host}. is not cert's CN: {}", NameBytes(&cn)),
         None => out.write_str(NO_DNS),
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AlpnOffer {
+    H1,
+    H2Only,
+    H1OrH2,
+}
+
+/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
+/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
+/// before a TLS socket's first handshake. It must run even when the hostname is an
+/// IP literal (with empty SNI) so ALPN is still advertised.
+pub fn configure_http_client_with_alpn(
+    ssl: &boring::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
+    offer: AlpnOffer,
+) {
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boring::SSL_set_tlsext_host_name(ssl, hostname);
+    }
+    boring::SSL_clear_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+    boring::SSL_set_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boring::SSL_enable_signed_cert_timestamps(ssl);
+    boring::SSL_enable_ocsp_stapling(ssl);
 }
 
 pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool {

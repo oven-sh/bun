@@ -15,6 +15,7 @@ use bun_jsc::{
     JSFunction, JSGlobalObject, JSHostFn, JSPromiseStrong, JSValue, JsError, JsResult, Strong,
     StrongCell, StrongOptional,
 };
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_ptr::CellExt as _;
 
 // JSMock C++ bindings (fake timers are only used by bun:test, so these stay local).
@@ -138,7 +139,7 @@ impl Api {
         match self {
             Api::NextTick => bun_jsc::cpp::Bun__FakeTimers__processObject(global),
             Api::Date => bun_jsc::cpp::Bun__FakeTimers__dateConstructor(global),
-            Api::Performance => bun_jsc::cpp::Bun__FakeTimers__performanceObject(global),
+            Api::Performance => JsHeap::from_global(global).performance_object().to_js(),
             _ => global.to_js_value(),
         }
     }
@@ -233,6 +234,8 @@ impl TickMode {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Flavor {
     Vi,
+    /// The `vi` of "vitest".
+    ViOfVitest,
     Jest,
 }
 
@@ -253,7 +256,7 @@ impl Options {
             fakes_abort_signal_timeout: true,
             tick_mode: TickMode::Manual,
             loop_limit: match flavor {
-                Flavor::Vi => 10_000,
+                Flavor::Vi | Flavor::ViOfVitest => 10_000,
                 Flavor::Jest => 100_000,
             },
         };
@@ -1137,7 +1140,7 @@ impl FakeTimers {
         if kept.is_none() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
     }
 
@@ -1356,7 +1359,7 @@ impl FakeTimers {
         if !thrown.is_empty() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
         this.post_auto_step();
         Ok(())
@@ -1451,23 +1454,13 @@ fn rethrow(
     Ok(chainable_this(global, this_value))
 }
 
-fn use_fake_timers(
-    global: &JSGlobalObject,
-    this_value: JsLocal<'_>,
-    options: JsLocal<'_>,
-    flavor: Flavor,
-) -> JsResult<JSValue> {
-    use_fake_timers_with_default(global, this_value, options, flavor, ApiSet::DEFAULT, false)
-}
-
 /// `vi.useFakeTimers()` of "vitest".
 pub(crate) fn vitest_use_fake_timers(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
     options: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    let faked = ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0);
-    use_fake_timers_with_default(cx.global(), this_value, options, Flavor::Vi, faked, true)
+    use_fake_timers(cx.global(), this_value, options, Flavor::ViOfVitest)
 }
 
 /// What Vitest starts its clock from: `setSystemTime()`, else `Date.now()`, which can be the previous fake clock's or a test's own spy.
@@ -1499,22 +1492,24 @@ fn date_now_of_script(global: &JSGlobalObject) -> JsResult<f64> {
 }
 
 #[optimize(size)]
-fn use_fake_timers_with_default(
+fn use_fake_timers(
     global: &JSGlobalObject,
     this_value: JsLocal<'_>,
     options: JsLocal<'_>,
     flavor: Flavor,
-    faked: ApiSet,
-    is_of_vitest: bool,
 ) -> JsResult<JSValue> {
+    let faked = match flavor {
+        Flavor::Vi | Flavor::Jest => ApiSet::DEFAULT,
+        Flavor::ViOfVitest => ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0),
+    };
     let mut options = Options::from_js(global, options.to_js(), flavor, faked)?;
-    options.fakes_abort_signal_timeout = !is_of_vitest;
-    if is_of_vitest && options.faked.contains(Api::Performance) {
+    options.fakes_abort_signal_timeout = flavor != Flavor::ViOfVitest;
+    if flavor == Flavor::ViOfVitest && options.faked.contains(Api::Performance) {
         options.faked.0 ^= 1 << Api::Performance as u16 | 1 << Api::PerformanceObject as u16;
     }
     let date_now = match flavor {
         // Vitest calls `Date.now()` even when there's a `now` option.
-        Flavor::Vi => {
+        Flavor::Vi | Flavor::ViOfVitest => {
             let date_now = date_now_of_script(global)?;
             options.now.unwrap_or(date_now)
         }
@@ -1665,7 +1660,7 @@ fn drive_async(
         global,
         drive,
         match flavor {
-            Flavor::Vi => chainable_this(global, this_value),
+            Flavor::Vi | Flavor::ViOfVitest => chainable_this(global, this_value),
             Flavor::Jest => JSValue::UNDEFINED,
         },
     )

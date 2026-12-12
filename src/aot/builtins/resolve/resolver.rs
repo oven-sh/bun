@@ -4,8 +4,8 @@ use super::unnamed_uses::SyntaxOutsideExpressions;
 use super::written_members::find_what_opens_where_handed_on;
 use super::{
     BuiltinPath, CommonJsBuiltins, EvaluatedText, ExposedReceivers, GLOBALS_LEFT_ALONE,
-    KeyOfModuleCache, LOADED_BELOW_VITEST, LOADED_BY_WORKER, ModuleObjectMention, ResolveInput,
-    Resolved, ResolvedBuiltins, SourceDialect, SpyCall, WhereMoreIsHandedOn,
+    KeyOfModuleCache, LOADED_BELOW_VITEST, LOADED_BY_WORKER, LanguageMembers, ModuleObjectMention,
+    ResolveInput, Resolved, ResolvedBuiltins, SourceDialect, SpyCall, WhereMoreIsHandedOn,
     WhereTestsLayNamesAbove,
 };
 use crate::builtins::runtime_uses::{
@@ -293,6 +293,7 @@ pub(super) struct ResolverOutput {
     pub(super) called: Vec<BuiltinId>,
     pub(super) loaded: Vec<BuiltinId>,
     pub(super) exposed: Vec<BuiltinId>,
+    pub(super) receivers: Vec<BuiltinId>,
     pub(super) handed_to_hooks_of_instanceof: Vec<BuiltinId>,
     pub(super) names_asked_for_that_are_not_listed: Vec<(BuiltinId, Atom)>,
     pub(super) imported_replacements: Vec<(BuiltinId, ExprId)>,
@@ -479,7 +480,9 @@ pub(super) fn run(
     resolver.collect_module_object_mentions();
     resolver.visit_implicit_references();
     resolver.visit_import_sites();
-    if input.is_text_asked || resolver.spells_name_that_every_file_is_asked_for() {
+    if input.language_members == LanguageMembers::AskedOfText
+        || resolver.spells_name_that_every_file_is_asked_for()
+    {
         resolver.collect_what_is_reached_without_a_name();
     }
     resolver.finish()
@@ -1098,8 +1101,9 @@ impl<'a, 's> Resolver<'a, 's> {
             roads_to_namespaces: output.roads_to_namespaces,
             namespace_names_read: &sorted_unique(output.namespace_names_read),
             called: &output.called,
+            receivers: &sorted_unique(output.receivers),
             is_of_program: input.dialect == SourceDialect::Program,
-            holds_language: input.holds_language,
+            holds_language: input.language_members == LanguageMembers::Held,
         };
         let uses = RuntimeUses::of_mentions(&mentions, input.platform);
         let leads_alone = |id: &BuiltinId| input.runs_tests && !is_of_loader(*id);

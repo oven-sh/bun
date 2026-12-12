@@ -1,5 +1,5 @@
 use bun_sema::atom::known;
-use bun_sema::bind::{Binding, BindingInitializer, CodeUnit, Decl, Parent, SymbolId};
+use bun_sema::bind::{Binding, BindingInitializer, BindingKind, CodeUnit, Decl, Parent, SymbolId};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
     BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatId, PatKind,
@@ -766,6 +766,22 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let step = self.file.symbol_named_by(target)?;
         let range = hir[test].pos..hir[statement].loc.end;
+        let is_hoisted = bound.binding_kind(step) == BindingKind::Var;
+        let is_declared_apart =
+            bound
+                .symbol(step)
+                .decls
+                .iter()
+                .all(|&declaration| match declaration {
+                    Decl::Var(name) | Decl::Param(name) => {
+                        hir[name].pos < range.start || (is_hoisted && hir[name].pos >= range.end)
+                    }
+                    _ => false,
+                });
+        let may_be_jumped_over = self.file.scopes.is_switch_scope(bound.symbol_scope(step));
+        if !is_declared_apart || may_be_jumped_over {
+            return None;
+        }
         let mut reads = SmallVec::new();
         for &(_, reference) in self.file.queries.references_of_binding(step) {
             if reference == target {
@@ -775,7 +791,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 return None;
             };
             let read = read.some()?;
-            if !range.contains(&hir[read].pos) || !self.file.is_plain_read_of_value(read) {
+            if !range.contains(&hir[read].pos)
+                || bound.static_binding(reference).is_none()
+                || !self.file.is_plain_read_of_value(read)
+            {
                 return None;
             }
             reads.push(read);
@@ -809,7 +828,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let call = opening.init.some()?;
         let iterated = self.read_call_of_loop_helper(call, LoopHelper::Loose)?;
         let calls = self.file.queries.references_of_binding(iterator);
-        if !matches!(calls, [(_, only)] if *only == called) {
+        if !matches!(calls, [(_, only)] if *only == called)
+            || bound.symbol(iterator).decls.len() != 1
+        {
             return None;
         }
         let reads = self.find_reads_of_step(statement, target)?;
@@ -912,7 +933,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let iterated = self.read_call_of_loop_helper(call, LoopHelper::Closing)?;
         let references = self.file.queries.references_of_binding(iterator);
-        if references.len() != names.len() || !references.iter().all(|(_, it)| names.contains(it)) {
+        if references.len() != names.len()
+            || bound.symbol(iterator).decls.len() != 1
+            || !references.iter().all(|(_, it)| names.contains(it))
+        {
             return None;
         }
         let reads = self.find_reads_of_step(statement, target)?;

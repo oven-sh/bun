@@ -18,6 +18,7 @@ pub struct RuntimeUses {
     pub modules_read_whole: Box<[RuntimeModule]>,
     pub exports_read: Box<[(RuntimeModule, &'static str)]>,
     pub functions: Box<[RuntimeFunction]>,
+    pub receivers: Box<[BuiltinId]>,
     pub lets_in_what_nobody_names: bool,
     pub asks: AsksOfText,
 }
@@ -549,6 +550,7 @@ impl Collected {
             modules_read_whole: list_modules(&self.modules_read_whole),
             exports_read: self.exports_read.clone().into(),
             functions: functions.collect(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -871,14 +873,28 @@ pub struct Mentions<'a> {
     pub roads_to_namespaces: RoadsToNamespaces,
     pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
+    pub receivers: &'a [BuiltinId],
     pub is_of_program: bool,
     pub holds_language: bool,
 }
 
 impl RuntimeUses {
     pub fn of_mentions(mentions: &Mentions<'_>, platform: Platforms) -> RuntimeUses {
-        Collector::of_mentions(mentions, platform)
-            .map_or_else(RuntimeUses::default, Collector::finish)
+        let uses = Collector::of_mentions(mentions, platform)
+            .map_or_else(RuntimeUses::default, Collector::finish);
+        RuntimeUses {
+            receivers: mentions.receivers.into(),
+            ..uses
+        }
+    }
+
+    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
+        let mentions = Mentions {
+            mentioned: exposed,
+            exposed,
+            ..Mentions::default()
+        };
+        RuntimeUses::of_mentions(&mentions, platform)
     }
 
     pub fn of_asks(asks: &AsksOfText, platform: Platforms) -> RuntimeUses {
@@ -918,12 +934,7 @@ impl RuntimeUses {
         }
         exposed.sort_numbers();
         exposed.dedup();
-        let mentions = Mentions {
-            mentioned: &exposed,
-            exposed: &exposed,
-            ..Mentions::default()
-        };
-        RuntimeUses::of_mentions(&mentions, platform)
+        RuntimeUses::of_exposed(&exposed, platform)
     }
 }
 
@@ -946,6 +957,7 @@ impl Collector {
             mut roads_to_namespaces,
             namespace_names_read,
             called,
+            receivers: _,
             is_of_program,
             holds_language,
         } = *mentions;

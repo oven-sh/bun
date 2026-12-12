@@ -56,7 +56,7 @@ console.log(
   "settings.json": `{ "count": 21, "unused": "x" }\n`,
   "note.txt": "a note\n",
   "lib/twice.ts": `export function twice(n: number): number {\n  return n * 2;\n}\n`,
-  "lib/names.ts": `export const first = "first";\nexport const second = "second";\n`,
+  "lib/names.ts": `export const first = "first";\nexport const second = "second";\nexport const Ａ = 1;\nexport const 𠮷 = 2;\n`,
   "lib/old.cjs": `exports.name = "old";\nexports.separator = require("node:path").sep;\n`,
   "lib/late.ts": `import { twice } from "./twice";\nexport function late(): string {\n  return "late" + twice(1);\n}\n`,
   "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "type": "module", "main": "./index.js", "sideEffects": false }\n`,
@@ -148,7 +148,8 @@ describe.concurrent("--metafile with --aot", () => {
           inlinedStrings: expect.any(Array),
           entryPoint: "main.ts",
         });
-        expect(output.exports).toEqual(["first", "second"]);
+        // By UTF-16 code units: as UTF-8, "𠮷" is after "Ａ".
+        expect(output.exports).toEqual(["first", "second", "𠮷", "Ａ"]);
         const codeBytes = Object.values(output.inputs).map(it => it.bytesInOutput);
         expect(output.inputs["main.ts"].bytesInOutput).toBeGreaterThan(0);
         expect(output.inputs["lib/late.ts"].bytesInOutput).toBeGreaterThan(0);
@@ -309,7 +310,6 @@ import("./client/late").then(it => it.late());
         const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
         built(await build("--metafile=plain.json", "--outfile", "plain/app"));
         built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
-        // The build without --aot lists a file twice that a page and the program share. The last one stays.
         const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
         const imports = ({ inputs }: Metafile) =>
           Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path, it.imports.map(line).sort()]));
@@ -329,6 +329,26 @@ import("./client/late").then(it => it.late());
           expect({ path, hasBytes: output.inputs[path].bytesInOutput > 0 }).toEqual({ path, hasBytes: true });
         }
         expect(walk(aot, ["main.ts"])).toEqual(Object.keys(aot.inputs).sort());
+      }),
+    buildLimit,
+  );
+
+  test(
+    "--splitting: an import() of an HTML page names its file",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-split-page", {
+          "main.ts": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+          "page.html": `<script type="module" src="./app.ts"></script>\n`,
+          "app.ts": `import("./late").then(it => console.log(it.late));\n`,
+          "late.ts": `export const late = 1;\n`,
+        });
+        const folder = String(dir);
+        const flags = ["--compile", "--aot", "--splitting", "--metafile=aot.json"];
+        built(await bun(folder, "build", ...flags, "--outfile", "app", "main.ts"));
+        expect(read(join(folder, "aot.json")).inputs["app.ts"].imports).toEqual([
+          { path: "late.ts", kind: "dynamic-import", original: "./late" },
+        ]);
       }),
     buildLimit,
   );

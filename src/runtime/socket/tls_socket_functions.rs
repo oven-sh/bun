@@ -9,6 +9,7 @@ use bun_jsc::{
     self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc as _,
 };
 use bun_uws as uws;
+use bun_uws_sys::SniAnswer;
 
 use crate::api::bun_x509 as X509;
 
@@ -862,10 +863,12 @@ impl Members<'_> {
 
     /// Resumes the handshake that an asynchronous SNICallback suspended. `None` keeps the listener's context.
     fn resume_sni(&self, _: &mut JsScope<'_>, context: Option<&SecureContext>, is_error: bool) {
-        let ctx = context
-            .filter(|_| !is_error)
-            .map(|context| context.ctx.clone());
-        self.tls_socket().sni_resolve(ctx, is_error);
+        let answer = match (is_error, context) {
+            (true, _) => SniAnswer::Abort,
+            (false, Some(context)) => SniAnswer::Context(context.ctx.clone()),
+            (false, None) => SniAnswer::DefaultContext,
+        };
+        self.tls_socket().sni_resolve(answer);
     }
 }
 

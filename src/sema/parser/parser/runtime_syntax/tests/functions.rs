@@ -179,10 +179,10 @@ fn text_starts_after_modifiers() {
 fn signatures_are_not_strict() {
     let text = "'use strict'; type A = () => B; interface C { m(): B; [k: string]: B }";
     let (file, _) = parsed(text, typescript());
-    assert!(file.is_strict);
+    assert!(file.is_strict());
     assert_eq!(file.fns.len(), 3);
     for signature in &file.fns {
-        assert!(!signature.is_strict && !signature.is_strict_by_syntax);
+        assert_eq!(signature.strictness, Strictness::Sloppy);
     }
 }
 
@@ -222,22 +222,20 @@ fn component_strictness() {
         (in_strict_file, false, [true, true]),
     ] {
         let options = Options {
-            is_javascript: true,
-            is_jsx: true,
+            language: Language::Jsx,
             dialect: Dialect::flow_parser(false),
             compiles,
             ..Options::default()
         };
         let (file, _) = parsed(text, options);
-        let strict: Vec<bool> = file.fns.iter().map(|it| it.is_strict).collect();
+        let strict: Vec<bool> = file.fns.iter().map(|it| it.is_strict()).collect();
         assert_eq!(strict, expected, "{text}");
     }
 }
 
 fn javascript(dialect: Dialect) -> Options {
     Options {
-        is_javascript: true,
-        is_jsx: true,
+        language: Language::Jsx,
         dialect,
         ..Options::default()
     }

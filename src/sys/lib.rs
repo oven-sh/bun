@@ -281,6 +281,29 @@ pub mod dir_iterator {
         }
     }
 
+    /// The kernel writes the names of the entries here, which input can choose. With domains they have a block of their own: an iterator in
+    /// a `Vec` or a `Box` would have them among Rust's objects.
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    type EntriesBuf = bun_alloc::ApartBox<AlignedBuf>;
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        EntriesBuf::new(AlignedBuf::uninit())
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    type EntriesBuf = AlignedBuf;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        AlignedBuf::uninit()
+    }
+
     /// Parses the record at `index`. The last refill wrote `end_index` bytes. Returns `None` if the
     /// record is malformed.
     #[cfg(unix)]
@@ -299,7 +322,7 @@ pub mod dir_iterator {
     // `linux_syscall::getdents64` is a raw syscall (no libc wrapper involved).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     struct State {
-        buf: AlignedBuf,
+        buf: EntriesBuf,
         index: usize,
         end_index: usize,
     }
@@ -308,7 +331,7 @@ pub mod dir_iterator {
         #[inline]
         fn new() -> State {
             State {
-                buf: AlignedBuf::uninit(),
+                buf: new_entries_buf(),
                 index: 0,
                 end_index: 0,
             }
@@ -529,7 +552,7 @@ pub mod dir_iterator {
                     use crate::windows::sync_io::{Context, complete};
                     let handle = dir.native();
                     // Only watchers open a directory for overlapped I/O.
-                    let (rc, filled) = complete(handle, Context::SYNCHRONOUS, |event, io| {
+                    let (rc, filled) = complete(handle, Context::Synchronous, |event, io| {
                         // SAFETY: all pointer args are valid until `complete` returns.
                         unsafe {
                             w::ntdll::NtQueryDirectoryFile(
@@ -3127,6 +3150,49 @@ mod posix_impl {
         Ok(())
     }
 
+    /// Starts `argv[0]` without stdin and stdout, and ignores a failure. Unlike `fork`, this waits for no allocator's locks.
+    ///
+    /// # Safety
+    /// `argv` must be one or more NUL-terminated strings, and then NULL.
+    pub unsafe fn start_process_after_crash(argv: &[*const core::ffi::c_char]) {
+        #[cfg(not(target_os = "android"))]
+        use libc::posix_spawn;
+        // Since API level 28, which the libc crate does not assume.
+        #[cfg(target_os = "android")]
+        unsafe extern "C" {
+            fn posix_spawn(
+                pid: &mut libc::pid_t,
+                path: *const core::ffi::c_char,
+                actions: *const core::ffi::c_void,
+                attributes: *const core::ffi::c_void,
+                argv: *const *mut core::ffi::c_char,
+                environment: *const *mut core::ffi::c_char,
+            ) -> core::ffi::c_int;
+        }
+        // In place of file actions, which allocate.
+        let old_flags = [Fd::stdin(), Fd::stdout()].map(|fd| {
+            let flags = fcntl(fd, Fcntl::GetFd, 0).ok()?;
+            set_close_on_exec(fd).ok().map(|()| (fd, flags))
+        });
+        let (actions, attributes) = (core::ptr::null(), core::ptr::null());
+        let environment = bun_core::c_environ().cast();
+        // SAFETY: caller contract, and `environment` is the process's own.
+        unsafe {
+            posix_spawn(
+                &mut 0,
+                argv[0],
+                actions,
+                attributes,
+                argv.as_ptr().cast(),
+                environment,
+            )
+        };
+        // The process may yet reload itself.
+        for (fd, flags) in old_flags.into_iter().flatten() {
+            let _ = fcntl(fd, Fcntl::SetFd, flags);
+        }
+    }
+
     /// `socketpair_impl(.., for_shell = false)`.
     /// Linux uses `SOCK_CLOEXEC|SOCK_NONBLOCK` type flags; non-Linux sets
     /// CLOEXEC + nonblock + (Darwin) `SO_NOSIGPIPE` per-fd, closing both on
@@ -3993,6 +4059,42 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
     Some(peak)
 }
 
+/// The microseconds that the calling thread has spent on a CPU: in user mode, and in the kernel.
+pub fn thread_cpu_usage() -> Option<[u64; 2]> {
+    #[cfg(windows)]
+    let usage = {
+        let usage = windows::process_info::thread_cpu_usage().ok()?;
+        [usage.user, usage.system]
+    };
+    #[cfg(target_os = "macos")]
+    let usage = {
+        let mut info = core::mem::MaybeUninit::<libc::thread_basic_info>::uninit();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` has room for `count` integers, all of which a call that succeeds writes.
+        let info = unsafe {
+            let thread = libc::pthread_mach_thread_np(libc::pthread_self());
+            let flavor = libc::THREAD_BASIC_INFO as _;
+            if libc::thread_info(thread, flavor, info.as_mut_ptr().cast(), &raw mut count) != 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        [info.user_time, info.system_time]
+            .map(|it| it.seconds as u64 * 1_000_000 + it.microseconds as u64)
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let usage = {
+        // Not in `libc` for every target. It is the same on Linux and FreeBSD.
+        const RUSAGE_THREAD: core::ffi::c_int = 1;
+        let mut usage: libc::rusage = bun_core::ffi::zeroed();
+        if c::getrusage(RUSAGE_THREAD, &mut usage) != 0 {
+            return None;
+        }
+        [usage.ru_utime, usage.ru_stime].map(|it| it.tv_sec as u64 * 1_000_000 + it.tv_usec as u64)
+    };
+    Some(usage)
+}
+
 /// `bun.sys.PosixStat` — uv-shaped stat struct.
 /// Re-exported here so dependents (`node_fs.rs`, `Stat.rs`) can spell
 /// `bun_sys::PosixStat`.
@@ -4849,7 +4951,7 @@ pub mod macho {
     pub struct segment_command_64 {
         pub cmd: u32,
         pub cmdsize: u32,
-        pub(crate) segname: [u8; 16],
+        pub segname: [u8; 16],
         pub vmaddr: u64,
         pub vmsize: u64,
         pub fileoff: u64,
@@ -5797,11 +5899,11 @@ pub fn openat_windows_a(dir: impl AsFd, path: &[u8], flags: i32, perm: Mode) -> 
 /// `WindowsFileAttributes` — view over the `DWORD` returned
 /// by `GetFileAttributesW`. Only the two bits the resolver inspects are
 /// surfaced as fields so callers
-/// can write `attrs.is_directory` / `attrs.is_reparse_point`.
+/// can write `attrs.kind` / `attrs.is_reparse_point`.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub struct WindowsFileAttributes {
-    pub is_directory: bool,
+    pub kind: ExistsAtType,
     pub is_reparse_point: bool,
 }
 
@@ -5813,7 +5915,11 @@ pub fn get_file_attributes(path: &ZStr) -> Option<WindowsFileAttributes> {
     use bun_windows_sys::externs as w;
     let dword = windows::GetFileAttributesW(&long_path(path, Tag::access).ok()?).ok()?;
     Some(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }
@@ -5910,7 +6016,11 @@ pub fn get_file_attributes_at(dir: Fd, sub: &ZStr) -> Maybe<WindowsFileAttribute
     use bun_windows_sys::externs as w;
     let dword = nt_query_attributes_at(dir, &nt_path(sub, Tag::access)?)?;
     Ok(WindowsFileAttributes {
-        is_directory: (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0,
+        kind: if (dword & w::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            ExistsAtType::Directory
+        } else {
+            ExistsAtType::File
+        },
         is_reparse_point: (dword & w::FILE_ATTRIBUTE_REPARSE_POINT) != 0,
     })
 }
@@ -7376,15 +7486,30 @@ pub mod elf {
         /// `dlpi_addr` — link-map base address (subtract from the lookup address
         /// to get an image-relative offset).
         pub base_address: usize,
-        /// `dlpi_name` copied to an owned buffer (empty when libc reports `NULL`,
-        /// as Android does for the main program).
-        pub name: Box<[u8]>,
+        /// `dlpi_name`. Not a copy, since the crash handler must not allocate.
+        name: *const core::ffi::c_char,
         /// End address (exclusive) of the `PT_LOAD` segment that contains the lookup address.
         pub segment_end: usize,
         /// `dlpi_phdr` — `program_header_count` headers, mapped until the object is unloaded.
         pub program_headers: *const libc::Elf64_Phdr,
         /// `dlpi_phnum`.
         pub program_header_count: usize,
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    impl LoadedModule {
+        /// Empty for the main program.
+        ///
+        /// # Safety
+        /// The object must stay loaded while the name is in use.
+        pub unsafe fn name(&self) -> &[u8] {
+            // Android libc uses NULL instead of an empty string to mark the main program.
+            if self.name.is_null() {
+                return b"";
+            }
+            // SAFETY: the loader keeps this NUL-terminated string as long as the object.
+            unsafe { core::ffi::CStr::from_ptr(self.name) }.to_bytes()
+        }
     }
 
     /// Walk loaded ELF objects via `dl_iterate_phdr`, returning the one whose
@@ -7431,20 +7556,9 @@ pub mod elf {
                 let seg_start = (info.dlpi_addr as usize).wrapping_add(phdr.p_vaddr as usize);
                 let seg_end = seg_start + phdr.p_memsz as usize;
                 if context.address >= seg_start && context.address < seg_end {
-                    // Android libc uses NULL instead of an empty string to mark
-                    // the main program.
-                    let name = if info.dlpi_name.is_null() {
-                        Box::default()
-                    } else {
-                        // SAFETY: dlpi_name is a valid NUL-terminated C string.
-                        unsafe { core::ffi::CStr::from_ptr(info.dlpi_name) }
-                            .to_bytes()
-                            .to_vec()
-                            .into_boxed_slice()
-                    };
                     context.result = Some(LoadedModule {
                         base_address: info.dlpi_addr as usize,
-                        name,
+                        name: info.dlpi_name,
                         segment_end: seg_end,
                         program_headers: info.dlpi_phdr,
                         program_header_count: info.dlpi_phnum as usize,

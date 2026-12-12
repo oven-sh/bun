@@ -11,12 +11,31 @@ pub(super) struct Enclosing {
     /// The scope where name resolution starts: the declaration's locals, or those of the innermost enclosing node that
     /// has locals.
     pub(super) scope: ScopeId,
-    /// Set if the enclosing declaration is this variable declaration.
-    pub(super) variable: VarDeclId,
+    pub(super) node: EnclosingNode,
     /// Nonzero if the enclosing declaration is a synthetic block that `enterNewScope` created for a signature's
     /// parameters or type parameters. The other fields then describe what encloses the block. Blocks are numbered from
     /// 1.
     pub(super) fake_scope: u32,
+}
+
+/// The enclosing declaration itself.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub(super) enum EnclosingNode {
+    /// All that is known is `scope`: it's taken to be the node that has these locals.
+    OfScope,
+    Written(Node),
+    /// A node that the declaration transformer created, as `transformExpandoAssignment` does for the namespace of a
+    /// property. No node of the file is inside it. `scope` is that of its parent.
+    Synthesized,
+}
+
+/// What `getSpecifierForModuleSymbol` reads from `originalModuleSpecifier`.
+#[derive(Copy, Clone)]
+pub(super) struct EnclosingModuleSpecifier {
+    /// `GetModeForUsageLocation`
+    pub(super) mode: ResolutionMode,
+    /// `GetImportAttributes` of the declaration it's in, an `ExprKind::Object`.
+    pub(super) attributes: Option<ExprId>,
 }
 
 impl Enclosing {
@@ -24,7 +43,7 @@ impl Enclosing {
     pub(super) const NONE: Enclosing = Enclosing {
         file: super::explain::NOWHERE.0,
         scope: ScopeId::NONE,
-        variable: VarDeclId::NONE,
+        node: EnclosingNode::OfScope,
         fake_scope: 0,
     };
 
@@ -36,8 +55,18 @@ impl Enclosing {
         Enclosing {
             file,
             scope,
-            variable: VarDeclId::NONE,
+            node: EnclosingNode::OfScope,
             fake_scope: 0,
+        }
+    }
+
+    pub(super) fn at_node(file: FileId, scope: ScopeId, node: Node) -> Enclosing {
+        Enclosing {
+            node: match node.is_some() {
+                true => EnclosingNode::Written(node),
+                false => EnclosingNode::OfScope,
+            },
+            ..Enclosing::at_scope(file, scope)
         }
     }
 }
@@ -56,20 +85,26 @@ fn scope_of_enum_member(bound: &Bound, m: EnumMemberId) -> ScopeId {
 impl Checker<'_, '_> {
     /// `IsFunctionLikeDeclaration(enclosingDeclaration)`
     pub(super) fn is_function_like_declaration(&self, at: Enclosing) -> bool {
-        at.fake_scope == 0
-            && at.variable.is_none()
-            && at.scope.is_some()
-            && matches!(self.bound(at.file).scopes[at.scope.idx()].kind, ScopeKind::Fn(f)
-            if matches!(
-                self.hir(at.file)[f].kind,
-                FnKind::Decl
-                    | FnKind::Expr
-                    | FnKind::Arrow
-                    | FnKind::Method
-                    | FnKind::Getter
-                    | FnKind::Setter
-                    | FnKind::Constructor
-            ))
+        if at.fake_scope != 0 || at.node == EnclosingNode::Synthesized || at.scope.is_none() {
+            return false;
+        }
+        let hir = self.hir(at.file);
+        if let EnclosingNode::Written(node) = at.node {
+            return hir.kind(node).is_function_like_declaration();
+        }
+        let ScopeKind::Fn(f) = self.bound(at.file).scopes[at.scope.idx()].kind else {
+            return false;
+        };
+        matches!(
+            hir[f].kind,
+            FnKind::Decl
+                | FnKind::Expr
+                | FnKind::Arrow
+                | FnKind::Method
+                | FnKind::Getter
+                | FnKind::Setter
+                | FnKind::Constructor
+        )
     }
 
     fn enclosing_scope_of_function(&self, file: FileId, f: FnId) -> ScopeId {

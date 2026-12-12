@@ -141,6 +141,22 @@ private:
     const WTF::ASCIILiteral m_message;
 };
 
+// A value of the wrong type throws `TypeError: Type error`.
+struct WebIDLMemberContext : Detail::ContextBase<WebIDLMemberContext> {
+    using ElementContext = Detail::ElementOf<WebIDLMemberContext>;
+
+    auto source() const
+    {
+        return "member"_s;
+    }
+
+    template<typename String>
+    void throwGenericTypeError(JSC::JSGlobalObject& global, JSC::ThrowScope& scope, String&&) const
+    {
+        JSC::throwTypeError(&global, scope);
+    }
+};
+
 // A value of the wrong type throws what src/runtime/node/util/validators.rs does: `The "name" property must be of type string, got number`.
 struct ValidatorArgumentContext : Detail::ContextBase<ValidatorArgumentContext> {
     using ElementContext = Detail::ElementOf<ValidatorArgumentContext>;

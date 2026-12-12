@@ -37,6 +37,7 @@ describe.concurrent("package.json imports alias as the entry point", () => {
       },
       {
         ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
         LSAN_OPTIONS:
           bunEnv.LSAN_OPTIONS ??

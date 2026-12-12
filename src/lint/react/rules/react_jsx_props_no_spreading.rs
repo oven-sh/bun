@@ -39,7 +39,7 @@ impl Rule for JsxPropsNoSpreading {
         if spread_attrs.peek().is_none() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let tag_name = match jsx.tag().map(Expr::kind) {
             // oxlint uses `a.b.c`. The plugin reads the object's `name`, and `a.b` has none.
             Some(ExprKind::Dot { obj, name, .. }) if !is_oxlint && obj.tag() == ExprTag::Dot => {

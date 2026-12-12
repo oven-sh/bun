@@ -111,6 +111,47 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
   expect([functionName, result.value, await read(proc.stdout, /collected/)]).toEqual(["work", "main", "collected"]);
 });
 
+test("a thread that never waits sweeps a large heap in pieces", async () => {
+  const program = /* js */ `
+    import { fullGC, heapStats } from "bun:jsc";
+    // This counts towards the size of the heap. In a small one, threads give back their blocks earlier.
+    const buffer = new ArrayBuffer(100 << 20);
+    const sizeOfBlocks = () => heapStats().heapCapacity - buffer.byteLength;
+    const state = { isBuilt: false, isDone: false };
+    const build = () => Array.from({ length: 40_000 }, (_, i) => new Array(500).fill(i)).length;
+    const makeGarbage = () => {
+      for (let i = 0; i < 10_000; i++) globalThis.last = [i, i + 1];
+    };
+    const thread = new Thread(() => {
+      build();
+      Atomics.store(state, "isBuilt", true);
+      while (!Atomics.load(state, "isDone")) makeGarbage();
+    });
+    while (!Atomics.load(state, "isBuilt")) makeGarbage();
+    const largest = sizeOfBlocks();
+    fullGC();
+    // Eden gets as large as what the last one has freed.
+    fullGC();
+    console.error("begin");
+    while (sizeOfBlocks() > largest / 2) makeGarbage();
+    console.error("end");
+    Atomics.store(state, "isDone", true);
+    thread.join();
+    console.log(largest > 100 << 20);
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "-e", program],
+    env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_OPTIONS: "" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("true\n");
+  const log = stderr.split(/^.*begin$|^.*end$/m)[1];
+  expect(log).toContain("START");
+  expect(log).not.toContain("Full sweep");
+  expect(exitCode).toBe(0);
+});
+
 test("threads run while a full collection that their allocations have started is marking", async () => {
   // One long list, which more markers do not make shorter.
   const program = /* js */ `

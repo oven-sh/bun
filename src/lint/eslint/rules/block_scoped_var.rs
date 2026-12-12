@@ -81,7 +81,7 @@ impl Rule for BlockScopedVar {
             return;
         };
         // oxlint checks every one of them.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let has_one_name =
             is_oxlint || first.pat().tag() == PatTag::Ident && declarations.iter().nth(1).is_none();
         let mut check_binding = |pat: Pat<'a>| {

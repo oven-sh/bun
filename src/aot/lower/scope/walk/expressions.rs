@@ -2,8 +2,8 @@ use bun_sema::bind::{Binding, CodeUnit, CommonJsVariable, PrivateMembers, ScopeI
 use bun_sema::check::aot::find_super_call;
 use bun_sema::fold::{Decision, TreeNode};
 use bun_sema::hir::{
-    BinOp, Branches, Call, CallId, ExprId, ExprKind, FnId, JsxId, MemberId, NodeData, PatId,
-    PatKind, PropId, PropKey, Span, UnOp,
+    BinOp, Branches, Call, CallId, ClassSide, ExprId, ExprKind, FnId, JsxId, MemberId, NodeData,
+    PatId, PatKind, PropId, PropKey, Span, UnOp,
 };
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, RequireCallForm,
@@ -12,7 +12,10 @@ use bun_sema::import_sites::{
 use smallvec::SmallVec;
 
 use super::walker::bindings_of;
-use super::{ArgumentRead, Context, DeclarationRead, PatternRole, Task, WalkedFunctionId, Walker};
+use super::{
+    Access, ArgumentRead, Context, DeclarationRead, PatternRole, Runs, Task, WalkedFunctionId,
+    Walker,
+};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, Scope};
 use crate::builtins::{Intrinsic, Mutability, Resolved};
@@ -71,7 +74,7 @@ impl Walker<'_, '_> {
                     self.visit_identifier(expression, context);
                 }
                 for binding in bindings_of(&self.jsx_uses, expression) {
-                    self.record_binding_use(context, binding, false);
+                    self.record_binding_use(context, binding, Access::Read);
                 }
                 return;
             }
@@ -120,7 +123,7 @@ impl Walker<'_, '_> {
                 self.push_operands_of_store([target, value], context);
             }
             ExprKind::Fn(function) => {
-                if !context.is_conditional {
+                if context.runs == Runs::Always {
                     self.walk
                         .makers_of_closures_in_every_run
                         .push(context.function);
@@ -232,9 +235,13 @@ impl Walker<'_, '_> {
             self.walk.last_store_times[symbol.idx()] = u32::MAX;
             self.pending_stores.push(symbol);
         }
-        self.record_binding_use(context, binding, is_store);
+        let access = match is_store {
+            true => Access::Store,
+            false => Access::Read,
+        };
+        self.record_binding_use(context, binding, access);
         if let Some(variable) = self.find_value_of_run_behind(identifier, binding) {
-            self.record_binding_use(context, Binding::CommonJs(variable), false);
+            self.record_binding_use(context, Binding::CommonJs(variable), Access::Read);
         }
         if let Some(start) = bound.dynamic_lookup_scope(NodeData::Expr(identifier)) {
             let looked_for = find_binding_looked_for(bound, start, binding);
@@ -291,7 +298,7 @@ impl Walker<'_, '_> {
         &mut self,
         context: Context,
         binding: Binding,
-        is_store: bool,
+        access: Access,
     ) {
         match binding {
             Binding::Symbol(symbol) => {
@@ -319,29 +326,27 @@ impl Walker<'_, '_> {
                         function,
                         owner,
                         reader: context.function,
-                        enclosing_loop: context.enclosing_loop,
-                        is_conditional: context.is_conditional || context.enclosing_loop.is_some(),
+                        runs: context.runs,
                         time,
                     });
-                    let is_made_at_entry =
-                        !context.is_conditional || context.enclosing_loop.is_some();
+                    let is_made_at_entry = context.runs != Runs::Conditionally;
                     if is_made_at_entry && owner == context.function {
                         self.walk.declarations_read_by_every_run.push(symbol);
                         self.walk.makers_of_closures_in_every_run.push(owner);
                     }
                 }
-                if is_store {
+                if access == Access::Store {
                     self.record_store(context, BindingRef::Symbol(symbol));
                 }
             }
-            Binding::Arguments(owner) => self.use_arguments_binding(owner, is_store, context),
+            Binding::Arguments(owner) => self.use_arguments_binding(owner, access, context),
             Binding::CommonJs(variable)
                 if self.walk.wrapper_slots.contains(variable)
                     || self.is_value_of_run(variable, context) =>
             {
                 let slot = ScopeSlot::CommonJs(variable);
                 self.record_slot_use(context.function, self.file_scope, slot);
-                if is_store {
+                if access == Access::Store {
                     self.record_slot_store(context, self.file_scope, slot);
                 }
             }
@@ -665,7 +670,7 @@ impl Walker<'_, '_> {
         }
         for binding in bindings_of(&self.jsx_uses, expression) {
             self.note_binding_is_looked_at(binding);
-            self.record_binding_use(context, binding, false);
+            self.record_binding_use(context, binding, Access::Read);
         }
         let key_argument = find_key_argument(hir, callee, jsx);
         let jsx = hir[jsx];
@@ -690,10 +695,9 @@ impl Walker<'_, '_> {
         };
         let name = *bound.private_name(id);
         let scope = bound.class_scope[name.class.idx()];
-        let brand = if name.is_static {
-            ClassSlot::ClassObject
-        } else {
-            ClassSlot::ClassToken
+        let brand = match name.side {
+            ClassSide::Static => ClassSlot::ClassObject,
+            ClassSide::Instance => ClassSlot::ClassToken,
         };
         self.record_slot_use(function, scope, ScopeSlot::Class(brand));
         let (functions, field): ([Option<MemberId>; 2], Option<MemberId>) = match name.members {
@@ -808,7 +812,7 @@ impl Walker<'_, '_> {
         let binding = bound.initialized_binding(name);
         match binding {
             Binding::Symbol(symbol) => self.record_store(context, BindingRef::Symbol(symbol)),
-            Binding::Arguments(owner) => self.use_arguments_binding(owner, true, context),
+            Binding::Arguments(owner) => self.use_arguments_binding(owner, Access::Store, context),
             Binding::CommonJs(_) | Binding::Free => {}
         }
         if let Some(start) = bound.dynamic_lookup_scope(NodeData::Pat(name)) {

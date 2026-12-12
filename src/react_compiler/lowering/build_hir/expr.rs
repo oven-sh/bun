@@ -1313,7 +1313,7 @@ fn convert_template_contents(
 ) -> Result<TemplateQuasi, CompilerError> {
     match c {
         E::TemplateContents::Cooked(s) => {
-            let cooked = if s.is_utf16 {
+            let cooked = if s.is_utf16() {
                 arena_utf8_from_utf16(s.slice16(), loc)?
             } else if s.next.is_some() {
                 arena_str_from_rope(s)
@@ -1350,7 +1350,7 @@ fn arena_str_from_rope(s: &E::EString) -> StoreStr {
     let mut buf: HirVec<u8> = AstAlloc::vec_with_capacity(s.len());
     let mut cur = Some(s);
     while let Some(seg) = cur {
-        debug_assert!(!seg.is_utf16);
+        debug_assert!(!seg.is_utf16());
         buf.extend_from_slice(seg.slice8());
         cur = seg.next.as_ref().map(|r| r.get());
     }

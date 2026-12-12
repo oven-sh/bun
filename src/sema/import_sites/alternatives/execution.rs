@@ -1,10 +1,10 @@
-use super::{Distinct, Follower, Held, MemberName, Text, Values, find_class_named_by};
+use super::{Distinct, Follower, Held, MemberName, Text, TextOrigin, Values, find_class_named_by};
 use crate::atom::{Atom, known};
 use crate::bind::{
     Binding, BindingInitializer, BindingKind, ClassOwner, CodeUnit, Decl, FnOwner, MemberOwner,
     Parent, PatParent, ScopeId, SymbolId,
 };
-use crate::fold::{Constant, FoldedValue, PathBelowFolder, PathEnd};
+use crate::fold::{Constant, FoldedValue, PathBelowFolder, PathEnd, PathFunction};
 use crate::hir::{
     BinOp, Branches, Call, CaseId, Chain, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, IdList,
     MemberKey, MemberKind, PatId, PatKind, PropKey, PropKind, Span, StmtId, StmtKind, UnOp,
@@ -38,19 +38,33 @@ enum Value {
     Unknown,
 }
 
+#[derive(Copy, Clone, PartialEq, Hash)]
+enum ObjectForm {
+    Literal,
+    Instance(ClassId),
+    List,
+}
+
 #[derive(Clone, PartialEq, Hash)]
 struct Object {
-    class: Option<ClassId>,
-    is_list: bool,
+    form: ObjectForm,
     is_shared: bool,
     is_read: bool,
     fields: Vec<(Vec<u8>, Value)>,
 }
 
 #[derive(Clone, PartialEq, Default, Hash)]
+enum Known {
+    #[default]
+    Nothing,
+    Truthy,
+    Falsy,
+    Equals(Vec<u8>),
+}
+
+#[derive(Clone, PartialEq, Default, Hash)]
 struct EnvironmentVariable {
-    is_set: Option<bool>,
-    equals: Option<Vec<u8>>,
+    known: Known,
     differs: Vec<Vec<u8>>,
 }
 
@@ -582,7 +596,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         bound.stores_to(symbol).is_empty()
             && self.ends.iter().all(|it| {
                 matches!(it.variables.get(&symbol).map(|it| &**it), Some(&Value::Object(list))
-                    if it.objects[list].is_list && !it.objects[list].is_read)
+                    if it.objects[list].form == ObjectForm::List && !it.objects[list].is_read)
             })
     }
 
@@ -689,7 +703,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 }
                 Value::Class(class) => self.escape_class(class),
                 Value::Object(object) if met.insert(object) => {
-                    if let Some(class) = state.objects[object].class {
+                    if let ObjectForm::Instance(class) = state.objects[object].form {
                         self.escape_class(class);
                     }
                     let fields = state.objects[object].fields.iter();
@@ -1131,7 +1145,9 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         let mut ends = Vec::new();
         for (mut state, list) in self.evaluate(state, expr)? {
             let items = match list {
-                Value::Object(object) if state.objects[object].is_list && !is_await => {
+                Value::Object(object)
+                    if state.objects[object].form == ObjectForm::List && !is_await =>
+                {
                     state.mark_read(object);
                     state.objects[object].fields.clone()
                 }
@@ -1293,7 +1309,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         let atoms = self.follower.inputs.atoms;
         let text = |value: &Value| match value {
             Value::Held(Held::Text(text))
-                if text.end.is_none() && !text.starts_at_own_directory && !text.is_file_url =>
+                if text.end.is_none() && text.origin == TextOrigin::Written =>
             {
                 Some(text.start.clone())
             }
@@ -1311,25 +1327,29 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                         if *other != undefined() {
                             return vec![(state, false)];
                         }
-                        return match (&variable.equals, variable.is_set) {
-                            (Some(_), _) | (_, Some(true)) => vec![(state, false)],
-                            _ => vec![(state.clone(), true), (state, false)],
+                        return match variable.known {
+                            Known::Equals(_) | Known::Truthy => vec![(state, false)],
+                            Known::Falsy | Known::Nothing => {
+                                vec![(state.clone(), true), (state, false)]
+                            }
                         };
                     }
                     return vec![(state.clone(), true), (state, false)];
                 };
-                if let Some(known) = &variable.equals {
+                if let Known::Equals(known) = &variable.known {
                     let is_equal = *known == text;
                     return vec![(state, is_equal)];
                 }
-                let is_empty = text.is_empty();
-                if variable.differs.contains(&text) || variable.is_set == Some(is_empty) {
+                if variable.differs.contains(&text)
+                    || matches!(
+                        (&variable.known, text.is_empty()),
+                        (Known::Truthy, true) | (Known::Falsy, false)
+                    )
+                {
                     return vec![(state, false)];
                 }
                 let mut equal = state.clone();
-                let variable = equal.environment_variable(*name);
-                variable.equals = Some(text.clone());
-                variable.is_set = Some(!is_empty);
+                equal.environment_variable(*name).known = Known::Equals(text.clone());
                 state.environment_variable(*name).differs.push(text);
                 vec![(equal, true), (state, false)]
             }
@@ -1460,16 +1480,17 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             Value::Object(_) | Value::Function(_) | Value::Class(_) | Value::Environment => {
                 Some(true)
             }
-            Value::EnvironmentVariable(name) => {
-                let variable = state.environment_variable(*name);
-                if variable.is_set.is_none() {
+            Value::EnvironmentVariable(name) => match &state.environment_variable(*name).known {
+                Known::Nothing => {
                     let mut set = state.clone();
-                    set.environment_variable(*name).is_set = Some(true);
-                    state.environment_variable(*name).is_set = Some(false);
+                    set.environment_variable(*name).known = Known::Truthy;
+                    state.environment_variable(*name).known = Known::Falsy;
                     return vec![(set, true), (state, false)];
                 }
-                variable.is_set
-            }
+                Known::Truthy => Some(true),
+                Known::Falsy => Some(false),
+                Known::Equals(text) => Some(!text.is_empty()),
+            },
             Value::Held(_) | Value::OfEnvironment(_) | Value::Unknown => None,
         };
         if let Some(truth) = truth {
@@ -1625,7 +1646,9 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 for (mut state, value) in written {
                     let mut values = values.clone();
                     match (is_spread, &value) {
-                        (true, Value::Object(object)) if state.objects[*object].is_list => {
+                        (true, Value::Object(object))
+                            if state.objects[*object].form == ObjectForm::List =>
+                        {
                             state.mark_read(*object);
                             let items = state.objects[*object].fields.iter();
                             values.extend(items.map(|it| it.1.clone()));
@@ -1658,7 +1681,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         }
         if self.follower.names_own_directory(e) {
             let own_directory = Text {
-                starts_at_own_directory: true,
+                origin: TextOrigin::OwnDirectory,
                 ..Text::whole(b".")
             };
             return one(state, Value::Held(Held::Text(own_directory)));
@@ -1768,8 +1791,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 }
                 let made = ways.into_iter().map(|(mut state, fields)| {
                     let object = state.add_object(Object {
-                        class: None,
-                        is_list: false,
+                        form: ObjectForm::Literal,
                         is_shared: false,
                         is_read: false,
                         fields,
@@ -1892,7 +1914,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                         Value::Held(held) => self.follower.as_text(&held),
                         _ => None,
                     };
-                    let key = key.filter(|it| it.end.is_none() && !it.starts_at_own_directory);
+                    let key = key.filter(|it| it.end.is_none() && !it.starts_at_own_directory());
                     (state, key.map(|it| it.start))
                 });
                 Some(keys.collect())
@@ -1915,9 +1937,9 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 state.mark_read(*id);
                 let held = &state.objects[*id];
                 let field = held.fields.iter().find(|it| it.0 == key);
-                match (field, held.class) {
+                match (field, held.form) {
                     (Some(field), _) => field.1.clone(),
-                    (None, Some(class)) => {
+                    (None, ObjectForm::Instance(class)) => {
                         let Some((kind, function)) = self.find_method(class, &key) else {
                             self.keys_read.insert(key);
                             return Some(vec![(state, undefined())]);
@@ -1927,8 +1949,8 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                         }
                         Value::Function(function)
                     }
-                    (None, None) if held.is_list => Value::Unknown,
-                    (None, None) => undefined(),
+                    (None, ObjectForm::List) => Value::Unknown,
+                    (None, ObjectForm::Literal) => undefined(),
                 }
             }
             Value::Environment => {
@@ -2078,13 +2100,12 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             }
             Value::EnvironmentVariable(name) => {
                 let variable = state.environment_variable(*name);
-                match variable.is_set {
-                    Some(true) => vec![(state, false)],
-                    _ if variable.equals.is_some() => vec![(state, false)],
-                    Some(false) => vec![(state.clone(), true), (state, false)],
-                    None => {
+                match variable.known {
+                    Known::Truthy | Known::Equals(_) => vec![(state, false)],
+                    Known::Falsy => vec![(state.clone(), true), (state, false)],
+                    Known::Nothing => {
                         let mut missing = state.clone();
-                        missing.environment_variable(*name).is_set = Some(false);
+                        missing.environment_variable(*name).known = Known::Falsy;
                         vec![(missing, true), (state, false)]
                     }
                 }
@@ -2189,13 +2210,12 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                     for (mut state, key) in self.evaluate_key(state, key)? {
                         match (&object, key) {
                             (Value::Object(object), Some(key)) => {
-                                if state.objects[*object].is_list {
-                                    return None;
-                                }
-                                let setter = (state.objects[*object].class)
-                                    .filter(|it| self.has_setter(*it, &key));
-                                if setter.is_some() {
-                                    return None;
+                                match state.objects[*object].form {
+                                    ObjectForm::List => return None,
+                                    ObjectForm::Instance(class) if self.has_setter(class, &key) => {
+                                        return None;
+                                    }
+                                    ObjectForm::Instance(_) | ObjectForm::Literal => {}
                                 }
                                 self.set_field(&mut state, *object, &key, value.clone());
                             }
@@ -2303,7 +2323,8 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
     }
 
     fn note_iteration(&mut self, state: &State, value: &Value) {
-        let is_list = matches!(value, Value::Object(object) if state.objects[*object].is_list);
+        let is_list = matches!(value, Value::Object(object)
+            if state.objects[*object].form == ObjectForm::List);
         if !is_list {
             self.note_possible_throw(state);
         }
@@ -2351,11 +2372,11 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             return self.call_super(state, e, call);
         }
         if let Some(function) = self.follower.find_path_joining_function(callee) {
-            let is_join = function != known::resolve;
+            let function = PathFunction::of(function);
             let ways = self.evaluate_all(state, hir.ids(call.args))?.into_iter();
             let joined = ways.map(|(state, parts)| {
                 self.note_path_parts(&state, &parts);
-                let value = self.join_path(&parts, is_join);
+                let value = self.join_path(&parts, function);
                 (state, value)
             });
             return Some(joined.collect());
@@ -2368,7 +2389,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             let folders = ways.map(|(state, mut values)| {
                 self.note_path_parts(&state, &values);
                 values.push(Value::Held(Held::Text(Text::whole(b".."))));
-                let value = self.join_path(&values, true);
+                let value = self.join_path(&values, PathFunction::Join);
                 (state, value)
             });
             return Some(folders.collect());
@@ -2395,7 +2416,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                 for (state, receiver) in self.evaluate(state, object)? {
                     for (state, key) in self.evaluate_key(state, key)? {
                         if let (Value::Object(list), Some(key)) = (&receiver, &key)
-                            && state.objects[*list].is_list
+                            && state.objects[*list].form == ObjectForm::List
                         {
                             ways.extend(self.call_list_method(state, *list, key, call)?);
                             continue;
@@ -2458,11 +2479,11 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         }
     }
 
-    fn join_path(&self, parts: &[Value], is_join: bool) -> Value {
+    fn join_path(&self, parts: &[Value], function: PathFunction) -> Value {
         let parts: Vec<Value> = (parts.iter())
             .map(|it| with_text(self.follower, it))
             .collect();
-        match join_whole_texts(&parts, is_join) {
+        match join_whole_texts(&parts, function) {
             Some(path) => Value::Held(Held::Text(path)),
             None => Value::Unknown,
         }
@@ -2666,8 +2687,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                     continue;
                 };
                 let object = state.add_object(Object {
-                    class: Some(class),
-                    is_list: false,
+                    form: ObjectForm::Instance(class),
                     is_shared: false,
                     is_read: false,
                     fields: Vec::new(),
@@ -2853,35 +2873,44 @@ fn with_text(follower: &Follower<'_, '_, '_>, value: &Value) -> Value {
     }
 }
 
-fn join_whole_texts(parts: &[Value], is_join: bool) -> Option<Text> {
+fn join_whole_texts(parts: &[Value], function: PathFunction) -> Option<Text> {
     let mut path = PathBelowFolder::default();
-    let mut starts_at_own_directory = false;
+    let mut origin = TextOrigin::Written;
     for (place, part) in parts.iter().enumerate() {
         let Value::Held(Held::Text(text)) = part else {
             return None;
         };
-        if text.end.is_some() || text.is_file_url || place > 0 && text.starts_at_own_directory {
+        if text.end.is_some()
+            || text.origin == TextOrigin::OwnDirectoryUrl
+            || place > 0 && text.starts_at_own_directory()
+        {
             return None;
         }
         if place == 0 {
-            starts_at_own_directory = text.starts_at_own_directory;
-            if !starts_at_own_directory && (!is_join || text.start.starts_with(b"/")) {
+            origin = text.origin;
+            if origin == TextOrigin::Written
+                && (function == PathFunction::Resolve || text.start.starts_with(b"/"))
+            {
                 return None;
             }
         }
-        path.push(&text.start, is_join || place == 0)?;
+        let pushed_by = match place {
+            0 => PathFunction::Join,
+            _ => function,
+        };
+        path.push(&text.start, pushed_by)?;
     }
     let written = path.write(PathEnd {
-        is_join,
+        function,
         is_followed: false,
     });
-    let start = match (starts_at_own_directory, written.strip_prefix(b"/")) {
+    let start = match (origin != TextOrigin::Written, written.strip_prefix(b"/")) {
         (true, _) => [b".", &written[..]].concat(),
         (false, Some(below)) => below.to_vec(),
         (false, None) => b".".to_vec(),
     };
     Some(Text {
-        starts_at_own_directory,
+        origin,
         ..Text::whole(&start)
     })
 }
@@ -2889,8 +2918,7 @@ fn join_whole_texts(parts: &[Value], is_join: bool) -> Option<Text> {
 fn list_of(values: Vec<Value>) -> Object {
     let places = (0..values.len()).map(|it| it.to_string().into_bytes());
     Object {
-        class: None,
-        is_list: true,
+        form: ObjectForm::List,
         is_shared: false,
         is_read: false,
         fields: places.zip(values).collect(),

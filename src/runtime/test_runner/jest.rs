@@ -966,7 +966,7 @@ fn write_vitest_attributes(
     global: &JSGlobalObject,
     text: &[u8],
     items: &[JSValue],
-    is_object_item: bool,
+    object_item: Option<JSValue>,
     title: &mut Vec<u8>,
 ) -> JsResult<()> {
     // `[$\p{ID_Continue}.]`
@@ -976,7 +976,7 @@ fn write_vitest_attributes(
         let end = bun_core::lexer::end_of_run(rest, dollar + 1, is_of_key);
         let key = &rest[dollar + 1..end];
         let is_array_key = key.iter().all(u8::is_ascii_digit);
-        if key.is_empty() || (!is_object_item && !is_array_key) {
+        if key.is_empty() || (object_item.is_none() && !is_array_key) {
             title.extend_from_slice(&rest[..end]);
             rest = &rest[end..];
             continue;
@@ -990,7 +990,10 @@ fn write_vitest_attributes(
             Some(index) if is_index => items.get(index).copied().unwrap_or(JSValue::UNDEFINED),
             _ => JSValue::UNDEFINED,
         };
-        let value = if is_object_item { get_vitest_attribute(global, items[0], key, array_element)? } else { array_element };
+        let value = match object_item {
+            Some(item) => get_vitest_attribute(global, item, key, array_element)?,
+            None => array_element,
+        };
         if value.is_string_literal() {
             write_truncated(global, value, title)?;
         } else {
@@ -1048,9 +1051,9 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
         template = signed.into();
     }
 
-    let is_object_item = match items.first() {
-        Some(&item) => pretty_format::is_object_but_no_array(global, item)?,
-        None => false,
+    let object_item = match items.first() {
+        Some(&item) => pretty_format::is_object_but_no_array(global, item)?.then_some(item),
+        None => None,
     };
     let mut title = Vec::with_capacity(template.len());
     let mut taken = 0;
@@ -1061,7 +1064,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
             searched = percent + 1;
             continue;
         };
-        write_vitest_attributes(global, &rest[..percent], items, is_object_item, &mut title)?;
+        write_vitest_attributes(global, &rest[..percent], items, object_item, &mut title)?;
         if taken < count {
             let item = items.get(taken).copied().unwrap_or(JSValue::UNDEFINED);
             taken += 1;
@@ -1072,7 +1075,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
         rest = &rest[percent + 2..];
         searched = 0;
     }
-    write_vitest_attributes(global, rest, items, is_object_item, &mut title)?;
+    write_vitest_attributes(global, rest, items, object_item, &mut title)?;
     Ok(title)
 }
 

@@ -115,12 +115,19 @@ struct CustomGroup {
     group: usize,
 }
 
+/// `order`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SortOrder {
+    Ascending,
+    Descending,
+}
+
 #[derive(Debug)]
 pub(crate) struct Options {
     pub(super) partition_by_newline: bool,
     pub(super) partition_by_comment: bool,
     pub(super) sort_side_effects: bool,
-    pub(super) is_descending: bool,
+    pub(super) order: SortOrder,
     pub(super) ignore_case: bool,
     pub(super) newlines_between: bool,
     pub(super) internal_pattern: Vec<Vec<u8>>,
@@ -415,9 +422,9 @@ pub(crate) fn compile(
         partition_by_newline,
         partition_by_comment: boolean(&config, "partitionByComment", false)?,
         sort_side_effects,
-        is_descending: match present("order").map(|value| value.as_str()) {
-            None | Some(Some(b"asc")) => false,
-            Some(Some(b"desc")) => true,
+        order: match present("order").map(|value| value.as_str()) {
+            None | Some(Some(b"asc")) => SortOrder::Ascending,
+            Some(Some(b"desc")) => SortOrder::Descending,
             Some(_) => return Err(invalid("`order` must be \"asc\" or \"desc\"")),
         },
         ignore_case: boolean(&config, "ignoreCase", true)?,

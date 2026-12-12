@@ -21,17 +21,13 @@ enum Suggestion {
 
 fn suggestion(e: Expr) -> Option<Suggestion> {
     let parent = e.parent().as_expr()?;
-    let is_computed = match parent.kind() {
-        ExprKind::Dot { obj, .. } if obj == e && !is_assignee(parent) => false,
-        ExprKind::Index { obj, .. } if obj == e && !is_assignee(parent) => true,
-        ExprKind::Call(call) if call.callee() == e => true,
+    let suggestion = match parent.kind() {
+        ExprKind::Dot { obj, .. } if obj == e && !is_assignee(parent) => Suggestion::MoveBeforeDot,
+        ExprKind::Index { obj, .. } if obj == e && !is_assignee(parent) => Suggestion::ReplaceWithOptional,
+        ExprKind::Call(call) if call.callee() == e => Suggestion::ReplaceWithOptional,
         _ => return None,
     };
-    Some(match (parent.is_optional(), is_computed) {
-        (true, _) => Suggestion::Remove,
-        (false, true) => Suggestion::ReplaceWithOptional,
-        (false, false) => Suggestion::MoveBeforeDot,
-    })
+    Some(if parent.is_optional() { Suggestion::Remove } else { suggestion })
 }
 
 impl Rule for NoNonNullAssertion {
@@ -56,7 +52,7 @@ impl Rule for NoNonNullAssertion {
                 e.parent().as_expr().map(Expr::kind),
                 Some(ExprKind::Dot { .. } | ExprKind::Index { .. })
             );
-        let report = match cx.language().is_oxlint && is_in_member {
+        let report = match cx.language().is_oxlint() && is_in_member {
             true => report.help(
                 "Consider using the optional chain operator `?.` instead. `x!.y` is equivalent to `x.y` at runtime and will throw if `x` is `null` or `undefined`, but `x?.y` will return `undefined`.",
             ),

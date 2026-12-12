@@ -50,7 +50,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut name_text: &'a [u8] = b"";
 
         // The name is optional for "export default function() {}" pseudo-statements
-        if !opts.is_name_optional || p.lexer.token == T::TIdentifier {
+        if !opts.is_name_optional() || p.lexer.token == T::TIdentifier {
             let name_loc = p.lexer.loc();
             name_text = p.lexer.identifier;
             p.lexer.expect(T::TIdentifier)?;
@@ -110,7 +110,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.pop_and_discard_scope();
                 }
 
-                if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export {
+                if opts.is_typescript_declare && opts.scope.is_namespace() && opts.is_export() {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
@@ -141,7 +141,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if has_if_scope {
             func.flags.insert(Flags::Function::HasIfScope);
         }
-        if opts.is_export {
+        if opts.is_export() {
             func.flags.insert(Flags::Function::IsExport);
         }
 

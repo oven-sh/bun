@@ -56,7 +56,7 @@ async function measured(files: Record<string, string>, size: number) {
   using dir = tempDir("aot-cost", files);
   const executable = join(String(dir), "compiled");
   const build = await run(
-    [bunExe(), "build", "--no-install", "--compile", "--aot", "--production", "./entry.cjs", "--outfile", executable],
+    [bunExe(), "build", "--compile", "--aot", "--production", "./entry.cjs", "--outfile", executable],
     String(dir),
     bunEnv,
   );

@@ -77,6 +77,15 @@ const _: () = {
     assert!(long * 2 <= 1 << KNOWN_LONG_BITS);
 };
 
+/// Where the atoms of names are valid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtomScope {
+    /// Interned: the same in every file.
+    Shared,
+    /// Numbered for this file alone.
+    File,
+}
+
 /// One thread's tables.
 pub(crate) struct Names {
     /// As long as the text calls for, so a thread that parses little touches little memory.
@@ -93,7 +102,7 @@ pub(crate) struct Names {
     shared_len: usize,
     /// `Intern::number` of the interner the atoms belong to.
     of: u64,
-    is_own: bool,
+    scope: AtomScope,
     /// For a file with its own atoms: where each atom's text starts and its length, indexed by atom.
     spans: Vec<(u32, u32)>,
     /// `KNOWN_TEXTS`, followed by the texts that don't appear verbatim in the source.
@@ -193,7 +202,7 @@ impl Default for Names {
             most_slots: 0,
             shared_len: 0,
             of: 0,
-            is_own: false,
+            scope: AtomScope::Shared,
             spans: KNOWN_SPANS.0.to_vec(),
             cooked: KNOWN_TEXTS.concat(),
             mentioned: [0; MENTIONED_WORDS],
@@ -322,7 +331,7 @@ impl Names {
             self.short.clear();
             self.long.clear();
             self.of = atoms.number();
-            self.is_own = false;
+            self.scope = AtomScope::Shared;
             self.shared_len = 0;
         }
         self.shared_len = self.shared_len.saturating_add(len);
@@ -351,7 +360,7 @@ impl Names {
         // One slot in `short` for every 8 bytes of text.
         self.grow_to(len / 8);
         self.of = bun_sema::atom::next_interner_number();
-        self.is_own = true;
+        self.scope = AtomScope::File;
         self.spans.clear();
         self.spans.extend_from_slice(&KNOWN_SPANS.0);
         self.cooked.truncate(KNOWN_SPANS.1);
@@ -362,14 +371,14 @@ impl Names {
 
     #[inline(always)]
     pub(crate) fn is_own(&self) -> bool {
-        self.is_own
+        self.scope == AtomScope::File
     }
 
     /// `hir::FileIn::mentioned`
     pub(crate) fn mentioned(&self) -> &[u64] {
-        match self.is_own {
-            true => &self.mentioned,
-            false => &[],
+        match self.scope {
+            AtomScope::File => &self.mentioned,
+            AtomScope::Shared => &[],
         }
     }
 
@@ -383,8 +392,8 @@ impl Names {
         known: Option<u32>,
         atoms: &dyn Intern,
     ) -> Atom {
-        match (self.is_own, known, text.start) {
-            (true, None, Some(start)) => {
+        match (self.scope, known, text.start) {
+            (AtomScope::File, None, Some(start)) => {
                 self.mention(text.text, bit);
                 self.spans.push((start, text.text.len() as u32));
                 Atom(self.spans.len() as u32 - 1)
@@ -401,7 +410,7 @@ impl Names {
         known: Option<u32>,
         atoms: &dyn Intern,
     ) -> Atom {
-        if !self.is_own {
+        if self.scope == AtomScope::Shared {
             return atoms.intern(text.text);
         }
         self.mention(text.text, bit);
@@ -500,7 +509,7 @@ impl Names {
         let bit = short_slot(words);
         let at = bit & self.short_mask;
         // Usually the name is new to the file and its slot is free.
-        if self.is_own
+        if self.scope == AtomScope::File
             && self.short[at].words == [0; 2]
             && let (None, kind) = self.known_short(words)
         {
@@ -537,7 +546,7 @@ impl Names {
         let (known, kind) = self.known_short(words);
         let at = match free {
             Some(at) => at,
-            None if self.is_own => return (self.other(text, atoms), kind),
+            None if self.scope == AtomScope::File => return (self.other(text, atoms), kind),
             None => first,
         };
         // `short_slot` is `hir::mention_bit_of`.
@@ -599,7 +608,7 @@ impl Names {
         }
         let at = match free {
             Some(at) => at,
-            None if self.is_own => return self.other(text, atoms),
+            None if self.scope == AtomScope::File => return self.other(text, atoms),
             None => first,
         };
         let bit = mention_bit_of([words[0], words[1]], text.text.len()) as usize;
@@ -615,7 +624,7 @@ impl Names {
 
     /// Returns the atom of a text that isn't stored in `short` or `long`.
     pub(crate) fn other(&mut self, text: Text<'_>, atoms: &dyn Intern) -> Atom {
-        if !self.is_own {
+        if self.scope == AtomScope::Shared {
             return atoms.intern(text.text);
         }
         let hash = hash_of(text.text);

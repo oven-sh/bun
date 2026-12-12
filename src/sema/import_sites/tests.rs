@@ -7,8 +7,8 @@ use crate::hir::{
     Call, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder, Flags,
     FnBody, FnKind, Func, IdList, Import, ImportEquals, ImportEqualsTarget, ImportId, ImportPhase,
     Jsx, Keyword, ListAt, Module, ModuleName, NameKind, NodeData, Param, ParamId, PatKind, Prop,
-    PropId, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId,
-    TypeNodeKind,
+    PropId, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange,
+    TypeNodeId, TypeNodeKind,
 };
 use crate::module_format::{DeclaredModuleType, ModuleFormat, decide_module_format};
 use crate::session::Session;
@@ -148,8 +148,7 @@ fn add_function(file: &mut FileBuilder, parameter: Atom, body: &[StmtId]) -> Stm
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict: false,
-        is_strict_by_syntax: false,
+        strictness: Strictness::Sloppy,
     };
     let function = file.add_fn(function);
     file.stmt(StmtKind::Fn(function), 0)

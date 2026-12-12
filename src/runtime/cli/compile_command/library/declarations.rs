@@ -7,6 +7,7 @@ use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
 use bun_sema::check::ExportKind;
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::written_by_build;
 use bun_sema::resolve::{
     get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
@@ -14,12 +15,11 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportedDefault, Target, Written, write_imports,
+    Declarations, Described, Import, ImportSyntax, ImportedDefault, Target, Written, write_imports,
 };
 use bun_sema_driver::host::package_around;
 
 use super::package_files::find_own_names;
-use super::typed_files::is_typed_file;
 use crate::cli::check_command::{DeclarationFile, Origin};
 
 const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
@@ -37,10 +37,6 @@ const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 3] = [
     (b".d.mts", b".mjs"),
     (b".d.cts", b".cjs"),
 ];
-
-pub(crate) fn is_declaration_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset && file.loader == Loader::Ts && !is_typed_file(file)
-}
 
 /// Why a declaration file is written. Of two that have the same path, the one with the earlier reason keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -133,10 +129,15 @@ pub(crate) fn add_declaration_files(
         .collect();
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
-        let is_commonjs =
-            path.ends_with(b".d.cts") || format == Some(Format::Cjs) && !path.ends_with(b".d.mts");
+        let module_format = if path.ends_with(b".d.cts")
+            || format == Some(Format::Cjs) && !path.ends_with(b".d.mts")
+        {
+            ModuleFormat::CommonJs
+        } else {
+            ModuleFormat::Esm
+        };
         let write = |it: &Import| written_import(it, path, &paths);
-        let mut text = write_imports(text, imports, is_commonjs, &write);
+        let mut text = write_imports(text, imports, module_format, &write);
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
         if let Some(outdir) = outdir.filter(|_| is_marked) {
@@ -393,7 +394,10 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
         .collect();
     for Placed { file, .. } in placed {
         let Declarations { text, imports, .. } = &mut file.declarations;
-        for import in imports.iter_mut().filter(|it| !it.is_reference) {
+        for import in imports
+            .iter_mut()
+            .filter(|it| it.syntax == ImportSyntax::ModuleSpecifier)
+        {
             let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
                 continue;
@@ -557,9 +561,9 @@ fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) 
         true => relative.as_bytes().to_vec(),
         false => [b"./", relative.as_bytes()].concat(),
     };
-    Written::Specifier(match import.is_reference {
-        true => relative,
-        false => declared_path(relative),
+    Written::Specifier(match import.syntax {
+        ImportSyntax::ReferencePath => relative,
+        ImportSyntax::ModuleSpecifier => declared_path(relative),
     })
 }
 
@@ -608,7 +612,7 @@ fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
     OutputFile {
         loader: Loader::Ts,
         input_loader: Loader::Ts,
-        output_kind: OutputKind::Asset,
+        output_kind: OutputKind::Declaration,
         dest_path: path.into_boxed_slice(),
         size: text.len(),
         size_without_sourcemap: text.len(),

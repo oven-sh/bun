@@ -132,7 +132,7 @@ impl<'e, S: ValueSink> ExprWriter<'e, '_, S> {
                 self.sink.boolean(boolean.value);
             }
             Data::ENumber(number) => self.sink.number(number.value()),
-            Data::EString(text) => match text.get().toml_datetime {
+            Data::EString(text) => match text.get().toml_datetime() {
                 Some(kind) => {
                     let text = text.get().slice8();
                     self.sink.temporal(kind.temporal_class(), text);
@@ -306,7 +306,7 @@ fn join_items(
 }
 
 fn string_text<'t>(string: &'t E::EString, scratch: &'t Arena) -> Result<Cow<'t, [u8]>, NotData> {
-    if string.is_utf16 {
+    if string.is_utf16() {
         return Ok(Cow::Owned(wtf16_to_wtf8(string.slice16())));
     }
     Ok(to_canonical_wtf8(string.flattened(scratch).data.slice()))

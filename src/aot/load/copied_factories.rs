@@ -641,7 +641,7 @@ impl Finder<'_, '_> {
         let own_scope = bound.fns[factory.idx()].scope;
         let is_inside = |pos: u32| (start..end).contains(&pos);
         let is_strict_around = bound.is_strict_scope(call.of_statement);
-        if hir[factory].is_strict != is_strict_around
+        if hir[factory].is_strict() != is_strict_around
             || (hir[factory].kind != FnKind::Arrow && bound.finds_itself(hir, factory))
             || hir.bigint_names.iter().any(|it| is_inside(it.0))
             || hir.decorators.iter().any(|it| is_inside(hir[it.1].pos))

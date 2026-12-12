@@ -73,7 +73,7 @@ impl PreferRestParams {
         }
         // oxlint reports every `arguments` that the file doesn't declare, anywhere in a non-arrow function, including a
         // parameter's default value.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let is_function = |it: Node| matches!(it, Node::Func(func) if !func.is_arrow() && func.kind() != FnKind::StaticBlock);
             let symbol = e.reference().and_then(Reference::symbol);
             if symbol.is_none_or(Symbol::is_implicit_arguments) && Node::Expr(e).ancestors().any(is_function) {

@@ -994,6 +994,47 @@ function g() {}
 `,
     ],
     [
+      "the fences of an example's code line up",
+      `/**
+ * @example
+ *   \`\`\`js
+ *   a();
+ *   \`\`\`
+ * Returns the result.
+ */
+function f() {}
+
+/**
+ * @example
+ * Config:
+ *   ~~~yaml
+ *   a:
+ *     b: 1
+ *   ~~~
+ */
+function g() {}
+`,
+      `/**
+ * @example
+ *   \`\`\`js
+ *   a();
+ *   \`\`\`
+ *   Returns the result.
+ */
+function f() {}
+
+/**
+ * @example
+ *   Config:
+ *   ~~~yaml
+ *   a:
+ *     b: 1
+ *   ~~~
+ */
+function g() {}
+`,
+    ],
+    [
       "nested emphasis",
       `/**
  * Use ___a___ and *b __c__*
@@ -1051,7 +1092,7 @@ function f() {}
     ]);
     expect(first.files["a.js"]).toBe(output);
     expect(second.files["a.js"]).toBe(output);
-    expect(first.exitCode).toBe(0);
+    expect([first.exitCode, second.exitCode]).toEqual([0, 0]);
   });
 
   test("a comment that gets several lines doesn't separate a modifier from its name", async () => {

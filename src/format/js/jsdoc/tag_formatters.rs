@@ -166,6 +166,18 @@ fn has_fence(text: &[u8]) -> bool {
     lines(text).any(|line| starts_with_fence(strings::trim_unicode_whitespace_start(line)))
 }
 
+/// Removes up to `columns` columns of indentation from each line.
+fn unindent_lines(text: &[u8], columns: usize) -> Vec<u8> {
+    let mut result = Vec::with_capacity(text.len());
+    for (index, line) in strings::split(text, b"\n").enumerate() {
+        if index > 0 {
+            result.push(b'\n');
+        }
+        result.extend_from_slice(&line[indentation(line).min(columns)..]);
+    }
+    result
+}
+
 /// Splits `text` before the line at `index`.
 fn split_at_line(text: &[u8], index: usize) -> (&[u8], &[u8]) {
     if index == 0 {
@@ -289,14 +301,21 @@ impl JsdocFormatter<'_> {
 
     fn push_raw_code_lines(&mut self, code: &[u8], indent: &[u8]) {
         let mut tracker = TemplateTracker::default();
+        let mut fence_indent = 0;
         for line in lines(code) {
             // The indentation can be part of another language.
-            let is_in_other_language = tracker.is_in_other_language;
+            let was_in_other_language = tracker.is_in_other_language;
             tracker.is_outside_in_text(line);
+            let is_code = was_in_other_language && tracker.is_in_other_language;
+            if !is_code {
+                fence_indent = indentation(line);
+            }
             let content = if strings::is_all_unicode_whitespace(line) {
                 b""
-            } else if self.options.keep_unparsable_example_indent || is_in_other_language {
+            } else if self.options.keep_unparsable_example_indent {
                 line
+            } else if is_code {
+                &line[indentation(line).min(fence_indent)..]
             } else {
                 strings::trim_unicode_whitespace(line)
             };
@@ -342,19 +361,20 @@ impl JsdocFormatter<'_> {
         if let Some(closing) = closing {
             let js_rest = strings::split_once_char(js, b'\n').map_or(b"".as_slice(), |it| it.1);
             let (inner_code, closing_fence_and_rest) = split_at_line(rest, closing);
+            // The fence that starts the block isn't indented anymore.
+            let fence_indent = indentation(closing_fence_and_rest);
             return self.format_example_fenced_block(
                 first_line,
-                inner_code,
+                &unindent_lines(inner_code, fence_indent),
                 split_at_line(js_rest, closing).0,
-                // A template literal in the code can keep the lines from being dedented.
-                &dedent_lines(closing_fence_and_rest, usize::MAX),
+                &unindent_lines(closing_fence_and_rest, fence_indent),
             );
         }
         let indent = self.code_indent();
         let effective_width = self.wrap_width.saturating_sub(self.code_indent_width());
         // `Config:` is a label, and three backticks are a template literal without text and the start of another.
-        let is_text_with_fence = lines(code)
-            .any(|line| strings::trim_unicode_whitespace_start(line).starts_with(b"```"));
+        let is_text_with_fence =
+            lines(code).any(|line| starts_with_fence(strings::trim_unicode_whitespace_start(line)));
         // Text that isn't code can still parse as code. In that case the output has many more lines than the input.
         match format_embedded_js(js, effective_width, self.format_options)
             .filter(|_| !is_text_with_fence)

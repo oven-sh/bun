@@ -2920,25 +2920,39 @@ describe("bundler", () => {
     run: { stdout: "81,false,c,2,3,4" },
   });
 
+  itBundled("minify/UnusedAssignmentToMacroResult", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        function above() { a = 0; }
+        let a = echo(1), b = echo(2);
+        function below() { b++, [b] = [], { b } = {}; }
+        if (b !== 2) require("./missing");
+        console.log(a, b, echo(echo(a) + a + b));
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    minifySyntax: true,
+    run: { stdout: "1 2 4" },
+  });
+
   for (const bundling of [true, false]) {
-    itBundled(`minify/AssignmentToInlinedMacroResultIsReported${bundling ? "" : "NoBundle"}`, {
-      files: {
-        "/entry.js": /* js */ `
-          import { echo } from "./macro.js" with { type: "macro" };
-          let a = echo(1);
-          a += 1;
-          switch (process.pid) { default: let b = echo(1); globalThis.read = () => b; case 0: b++; }
-          console.log(a, read());
-        `,
-        "/macro.js": `export const echo = a => a;`,
-      },
-      bundling,
-      target: "bun",
-      minifySyntax: true,
-      bundleErrors: {
-        "/entry.js": ["a", "b"].map(name => `Cannot assign to "${name}" because the result of its macro is inlined`),
-      },
-    });
+    for (const [name, code] of Object.entries({
+      "": `let a = echo(1); a += 1; console.log(a);`,
+      InPattern: `let a = echo(1); ({ a = 2 } = {}); console.log(a);`,
+      InLaterCase: `switch (process.pid) { default: let a = echo(1); globalThis.read = () => a; case 0: a++; }`,
+    })) {
+      itBundled(`minify/AssignmentToInlinedMacroResult${name}IsReported${bundling ? "" : "NoBundle"}`, {
+        files: {
+          "/entry.js": `import { echo } from "./macro.js" with { type: "macro" }; ${code}`,
+          "/macro.js": `export const echo = a => a;`,
+        },
+        bundling,
+        target: "bun",
+        minifySyntax: true,
+        bundleErrors: { "/entry.js": [`Cannot assign to "a" because the result of its macro is inlined`] },
+      });
+    }
   }
 
   itBundled("minify/NumberOfDefineWithNonASCIISpace", {

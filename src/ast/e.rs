@@ -214,6 +214,8 @@ pub enum Special {
     /// Prints the resolved specifier string for an import record
     /// (an `ImportRecord` index).
     ResolvedSpecifierString(u32),
+    /// An assignment target whose reads are replaced by the result of a macro. Printing it is an error.
+    InlinedMacroResult,
 }
 
 pub struct Call {

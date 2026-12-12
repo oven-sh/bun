@@ -628,6 +628,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) after_arrow_body_loc: bun_ast::Loc,
 
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
+    /// What `const_values` lacks because the variable is assigned above its declaration.
+    pub(crate) assigned_macro_results: Vec<(Ref, Expr)>,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -2109,15 +2111,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         let ref_ = ident.ref_;
 
-        if self.options.features.inlining && self.may_have_const_value.contains(ref_) {
-            if let Some(replacement) = self.const_values.get(&ref_)
-                && !ident.must_keep_due_to_with_stmt()
+        if self.options.features.inlining
+            && self.may_have_const_value.contains(ref_)
+            && let Some(&replacement) = self.const_values.get(&ref_)
+        {
+            if !ident.must_keep_due_to_with_stmt()
                 && !used_as.is_assigned_or_deleted()
                 && !self.could_be_shadowed_by_direct_eval(ref_)
             {
-                let replacement = *replacement;
                 self.ignore_usage(ref_);
                 return replacement;
+            }
+            if used_as.is_assigned()
+                && let Some(target) = self.assign_to_const_value(ref_, loc)
+            {
+                return target;
             }
         }
 
@@ -8481,6 +8489,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),
+            assigned_macro_results: Vec::new(),
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

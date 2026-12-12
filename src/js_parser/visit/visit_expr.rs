@@ -227,8 +227,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.symbols[result.r#ref.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
             {
                 p.report_assignment_to_constant(loc, result.r#ref, result.declare_loc);
-            } else if p.macro_call_count > 0 && p.const_values.contains_key(&result.r#ref) {
-                p.report_assignment_to_macro_result(loc, name);
             } else if p.exports_ref.eql(e_.ref_) {
                 // Assigning to `exports` in a CommonJS module must be tracked to undo the
                 // `module.exports` -> `exports` optimization.
@@ -305,21 +303,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         *e = p.handle_identifier(expr.loc, e_, used_as);
         out
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn report_assignment_to_macro_result(&self, loc: bun_ast::Loc, name: &[u8]) {
-        if !self.options.features.inlining || self.is_control_flow_dead {
-            return;
-        }
-        let r = js_lexer::range_of_identifier(self.source, loc);
-        let name = BStr::new(name);
-        self.log().add_range_error_fmt(
-            Some(self.source),
-            r,
-            format_args!("Cannot assign to \"{name}\" because the result of its macro is inlined"),
-        );
     }
 
     #[cold]
@@ -1882,11 +1865,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
                 p.react_compiler_in_react_hoc = true;
             }
-            for arg in &mut e_.args.slice_mut()[visited_args..] {
-                p.visit_expr_as(arg, arg_used_as);
-                arg_used_as = UsedAs::Value;
-                p.react_compiler_candidate_name = None;
-                p.react_compiler_in_react_hoc = false;
+            if is_macro_ref && !p.assigned_macro_results.is_empty() {
+                p.visit_macro_args(e_.args.slice_mut());
+            } else {
+                for arg in &mut e_.args.slice_mut()[visited_args..] {
+                    p.visit_expr_as(arg, arg_used_as);
+                    arg_used_as = UsedAs::Value;
+                    p.react_compiler_candidate_name = None;
+                    p.react_compiler_in_react_hoc = false;
+                }
             }
 
             // Restore saved state.

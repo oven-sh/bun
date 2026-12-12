@@ -303,3 +303,18 @@ pub mod renamer {
     // The remaining renamer types are only consumed by the printer and bundler
     // — they live in `bun_js_printer`.
 }
+
+#[cold]
+pub fn log_assignment_to_macro_result(
+    log: &bun_ast::Log,
+    source: &bun_ast::Source,
+    loc: bun_ast::Loc,
+) {
+    let range = lexer::range_of_identifier(source, loc);
+    let name = bstr::BStr::new(source.text_for_range(range));
+    log.add_range_error_fmt(
+        Some(source),
+        range,
+        format_args!("Cannot assign to \"{name}\" because the result of its macro is inlined"),
+    );
+}

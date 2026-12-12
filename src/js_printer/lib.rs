@@ -1675,6 +1675,7 @@ pub(crate) mod __gated_printer {
 
         pub(crate) stack_check: bun_core::StackCheck,
         pub(crate) stack_overflowed: bool,
+        pub(crate) assignment_to_macro_result: Option<bun_ast::Loc>,
         /// For the anonymous function or class that is printed next. See `keep_names.rs`.
         pub(crate) name_to_keep: Option<&'a [u8]>,
         pub(crate) shadows_naming_global: bool,
@@ -3709,6 +3710,9 @@ pub(crate) mod __gated_printer {
                             level,
                             in_flags,
                         );
+                    }
+                    E::Special::InlinedMacroResult => {
+                        self.assignment_to_macro_result.get_or_insert(expr.loc);
                     }
                     E::Special::ResolvedSpecifierString(index) => {
                         debug_assert!(
@@ -7213,6 +7217,7 @@ pub(crate) mod __gated_printer {
                 binary_expression_stack: Vec::new(),
                 stack_check: bun_core::StackCheck::init(),
                 stack_overflowed: false,
+                assignment_to_macro_result: None,
                 name_to_keep: None,
                 shadows_naming_global: false,
                 is_in_function: false,
@@ -8205,6 +8210,9 @@ pub fn print_with_writer<'a, W: WriterTrait>(
 
     if let Err(err) = printer.check_stack_overflow() {
         return PrintResult::Err(err);
+    }
+    if let Some(loc) = printer.assignment_to_macro_result {
+        return PrintResult::Err(crate::Error::AssignmentToMacroResult(loc));
     }
 
     printer.writer.done();

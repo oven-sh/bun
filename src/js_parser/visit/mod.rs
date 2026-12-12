@@ -644,7 +644,43 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value).expect("oom");
             self.may_have_const_value.insert(ref_);
+        } else {
+            self.assigned_macro_results.push((ref_, value));
         }
+    }
+
+    /// A macro runs before any assignment does.
+    #[cold]
+    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
+        let results = core::mem::take(&mut self.assigned_macro_results);
+        for &(ref_, value) in &results {
+            bun_core::handle_oom(self.const_values.put(ref_, value));
+        }
+        for arg in args {
+            self.visit_expr(arg);
+        }
+        for (ref_, _) in &results {
+            self.const_values.fetch_swap_remove(ref_);
+        }
+        self.assigned_macro_results = results;
+    }
+
+    /// For the target of an assignment whose reads are inlined.
+    #[cold]
+    pub(crate) fn assign_to_const_value(&mut self, ref_: Ref, loc: bun_ast::Loc) -> Option<Expr> {
+        if self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant
+            || self.macro_call_count == 0
+            || self.is_control_flow_dead
+        {
+            return None;
+        }
+        // Tree shaking may yet remove the assignment
+        if self.options.bundle && !self.options.features.hot_module_reloading {
+            let data = ExprData::ESpecial(E::Special::InlinedMacroResult);
+            return Some(Expr { data, loc });
+        }
+        crate::log_assignment_to_macro_result(self.log(), self.source, loc);
+        None
     }
 
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {

@@ -204,6 +204,12 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                 b"Maximum call stack size exceeded while generating code for this file"
                                     .as_slice(),
                             ),
+                            &bun_js_printer::Error::AssignmentToMacroResult(loc) => {
+                                let source = c.get_source(compile_result.source_index());
+                                bun_js_parser::log_assignment_to_macro_result(log, source, loc);
+                                had_print_error = true;
+                                continue;
+                            }
                             err => Cow::Owned(
                                 format!("Failed to generate code for this file ({})", err.name())
                                     .into_bytes(),

@@ -3633,9 +3633,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let count_excluding_namespace = stmt.items.len() + usize::from(stmt.default_name.is_some());
 
         item_refs.ensure_unused_capacity(count_excluding_namespace)?;
-        // Even though we allocate ahead of time here
-        // we cannot use putAssumeCapacity because a symbol can have existing links
-        // those may write to this hash table, so this estimate may be innaccurate
         let mut remap_count: u32 = 0;
         // Link the default item to the namespace
         if let Some(name_loc) = &mut stmt.default_name {

@@ -136,8 +136,14 @@ describe("minified syntax", () => {
     expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
   });
 
+  test("branches with long tests do not become one expression", () => {
+    const branch = `if (${Array(100).fill("a()").join("||")}) return 1;`;
+    const code = minify(`function f(a) { ${Array(20).fill(branch).join("")} a() }`);
+    expect(Math.max(...code.split(";").map(run => run.split("||").length))).toBe(200);
+  });
+
   test("deeply nested branches do not become one expression", () => {
-    const code = minify(`function f(a) { ${"if (a()) { a();".repeat(70)} ${"}".repeat(70)} }`);
+    const code = minify(`function f(a) { ${Buffer.alloc(15 * 70, "if (a()) { a();")} ${Buffer.alloc(70, "}")} }`);
     expect(code).toMatch(/\bif ?\(/);
   });
 
@@ -3051,6 +3057,12 @@ describe("bundler", () => {
       "if (!@) {} else log(1)": "1",
       "switch (@ + 0) { case -1: log(1) }": "1",
       "if (@) {} else log(0)": "0",
+      "const a = @; switch (a) { case 0: log(0) }": "0",
+      "const a = @; if (a) { if (log) log(1) } log(0)": "0",
+      "const a = @; if (a) {} else return log(0)": "0",
+      "if (@ ? true : false) { if (log) log(1) }": "1",
+      "if (@ ? true : false) {} else log(0); log(1)": "1",
+      "if (@ ? true : false) log(1)": "1",
       "if (@) { if (log) return log(1) } log(0)": "0",
     };
     itBundled(`minify/Inlined${name}FollowsOperatorsOfTheSource`, {
@@ -3072,6 +3084,22 @@ describe("bundler", () => {
       run: { stdout: Object.values(cases).join("\n") },
     });
   }
+
+  itBundled("minify/InlinedPathBehindNullCheck", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [
+          a => { let path = "./x.js"; return a == null ? 0 : import(path); },
+          a => { let path = "./x.js"; return a === null || a === undefined ? 0 : import(path); },
+        ]) console.log((await f(1)).default);
+      `,
+      "/x.js": `export default "bundled";`,
+    },
+    runtimeFiles: { "/x.js": `export default "run time";` },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "run time\nbundled" },
+  });
 
   itBundled("minify/SingleUseInliningKeepsMeaning", {
     files: {

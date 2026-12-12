@@ -5533,7 +5533,7 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/DuplicatePropertyWarningsAreLimited", {
-    files: { "/entry.js": `x = {${"a: 1,\n".repeat(150)}}` },
+    files: { "/entry.js": `x = {${Buffer.alloc(6 * 150, "a: 1,\n")}}` },
     bundleWarnings: { "/entry.js": Array(100).fill('Duplicate key "a" in object literal') },
   });
   itBundled("default/DuplicatePropertyWarning", {

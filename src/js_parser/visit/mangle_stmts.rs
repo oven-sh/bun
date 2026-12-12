@@ -55,7 +55,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut result = ListManaged::with_capacity_in(stmts.len(), self.arena);
         let mut is_control_flow_dead = false;
-        let mut nestable_tail_len = None;
+        let mut nestable_tail_len = (nesting > 0).then_some(stmts.len());
         let mut merged_tests = 0;
         let mut rest = stmts.iter();
         while let Some(&stmt) = rest.next() {
@@ -134,9 +134,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Measuring it each time would take longer than everything else
                             && (merged_tests % 32 != 0 || !is_nested_too_deep(prev.test))
                         {
+                            // A chain adds a level for each of its operands
+                            let is_chain = operands_of(s.test, OpCode::BinLogicalOr).is_some();
+                            merged_tests = if is_chain { 0 } else { merged_tests + 1 };
                             s.test = join_with_or(prev.test, s.test);
                             result.pop();
-                            merged_tests += 1;
                         } else {
                             merged_tests = 0;
                         }
@@ -156,11 +158,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             && nesting < MAX_NESTING
                             && self.stack_check.is_safe_to_recurse()
                         {
-                            let body = bun_alloc::vec_from_iter_in(
-                                s.no.into_iter().chain(rest.copied()),
-                                self.arena,
-                            );
-                            let body = self.merge_adjacent_stmts(&body, kind, nesting + 1);
+                            let with_else = s.no.map(|no| [&[no], rest.as_slice()].concat());
+                            let body = with_else.as_deref().unwrap_or(rest.as_slice());
+                            let body = self.merge_adjacent_stmts(body, kind, nesting + 1);
                             let body_loc = body.first().map_or(s.yes.loc, |first| first.loc);
                             let test = SideEffects::simplify_boolean(self, s.test.not());
                             let yes =

@@ -17,8 +17,25 @@ const MAX_STEPS: usize = 2048;
 pub(crate) struct OriginalBranch {
     loc: Loc,
     body: Loc,
-    /// `None` for a variable, where it depends on what is inlined.
-    test_is_operator: Option<bool>,
+    test: Test,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Test {
+    Operator,
+    /// Until its value is inlined.
+    Variable(Ref),
+    Other,
+}
+
+impl Test {
+    fn of(expr: Expr) -> Test {
+        match expr.data {
+            ExprData::EIdentifier(id) => Test::Variable(id.ref_),
+            _ if is_operator(expr) => Test::Operator,
+            _ => Test::Other,
+        }
+    }
 }
 
 struct Substitution {
@@ -106,6 +123,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         };
         let status = self.substitute_single_use_symbol_in_expr(expr, &mut substitution);
         *steps = substitution.steps;
+        if status == SUCCESS
+            && let Some(branch) = self.original_branch(original)
+            && branch.test == Test::Variable(ref_)
+        {
+            branch.test = Test::of(replacement);
+        }
 
         // The value would have been inlined under the operator, had the call not moved in front of that
         if status != SUCCESS
@@ -121,12 +144,23 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     #[inline(never)]
-    pub(crate) fn save_original_branch(&mut self, loc: Loc, test: Expr, body: Loc) {
-        let branch = OriginalBranch {
-            loc,
-            body,
-            test_is_operator: (test.data.e_identifier().is_none()).then(|| is_operator(test)),
+    pub(crate) fn save_original_branch(
+        &mut self,
+        loc: Loc,
+        written: Expr,
+        visited: Expr,
+        body: Loc,
+    ) {
+        // Only folding a constant takes an operator away. "a ? true : false" => "a" does not.
+        let test = match written.data {
+            ExprData::EUnary(_) => Test::Operator,
+            ExprData::EIf(e) if SideEffects::to_boolean(self, &e.test.data).is_none() => {
+                Test::Operator
+            }
+            ExprData::EIf(_) | ExprData::EBinary(_) | ExprData::EIdentifier(_) => Test::of(visited),
+            _ => Test::Other,
         };
+        let branch = OriginalBranch { loc, body, test };
         // Those in the test came first
         let branches = &mut self.original_branches;
         let index = match branches.last() {
@@ -136,21 +170,23 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         branches.insert(index, branch);
     }
 
+    fn original_branch(&mut self, stmt: Stmt) -> Option<&mut OriginalBranch> {
+        if !matches!(
+            stmt.data,
+            StmtData::SExpr(_) | StmtData::SIf(_) | StmtData::SSwitch(_)
+        ) {
+            return None;
+        }
+        let branches = &mut self.original_branches;
+        let index = branches.binary_search_by_key(&stmt.loc.start, |it| it.loc.start);
+        branches.get_mut(index.ok()?)
+    }
+
     /// Where the source has an operator, the inlined "x" of "a = import(x)" is bundled, "x.y" can be a define and "x(y)" a "require".
     /// Builds depend on that, and on a variable hiding its value from the bundler everywhere else.
-    fn resolves_inlined_values(&self, stmt: Stmt, expr: Expr) -> (bool, i32) {
-        let branches = &self.original_branches;
-        if matches!(stmt.data, StmtData::SExpr(_) | StmtData::SIf(_))
-            && let Ok(index) = branches.binary_search_by_key(&stmt.loc.start, |it| it.loc.start)
-            && let Some(branch) = branches.get(index)
-        {
-            let test = match (stmt.data, expr.data) {
-                (StmtData::SExpr(_), ExprData::EBinary(e)) => e.left,
-                (StmtData::SExpr(_), ExprData::EIf(e)) => e.test,
-                _ => expr,
-            };
-            let resolves = (branch.test_is_operator).unwrap_or_else(|| is_operator(test));
-            return (resolves, branch.body.start);
+    fn resolves_inlined_values(&mut self, stmt: Stmt, expr: Expr) -> (bool, i32) {
+        if let Some(branch) = self.original_branch(stmt) {
+            return (branch.test == Test::Operator, branch.body.start);
         }
         let resolves =
             is_operator(expr) || (self.should_mangle() && merged_call_arg(stmt, expr).is_some());
@@ -183,8 +219,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let Some(operand) = operand.filter(|_| self.stack_check.is_safe_to_recurse()) else {
             return false;
         };
-        let has_inlined =
-            self.resolve_inlined_operand(operand) || operand.loc.start < expr.loc.start;
+        // An inlined operator was resolved in its own statement
+        let is_inlined = operand.loc.start < expr.loc.start;
+        let has_inlined = (is_inlined && is_operator(*operand))
+            || self.resolve_inlined_operand(operand)
+            || is_inlined;
         if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr) {
             *expr = resolved;
         }
@@ -528,6 +567,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 }
             }
             _ => {}
+        }
+
+        // A path stays hidden behind "a == null", unless that was "a === null || a === undefined"
+        if sub.resolves
+            && let ExprData::EBinary(e) = expr.data
+            && matches!(e.op, OpCode::BinLooseEq | OpCode::BinLooseNe)
+            && matches!(e.left.data, ExprData::EIdentifier(_))
+        {
+            let (left, right) = (e.left.loc.i(), e.right.loc.i());
+            let between = self.source.contents.get(left.min(right)..left.max(right));
+            sub.resolves = matches!(
+                between.map(<[u8]>::trim_ascii_end),
+                Some([.., b'=' | b'!', b'=', b'='])
+            );
         }
 
         if sub.replacement.is_primitive_literal() && self.should_mangle() {

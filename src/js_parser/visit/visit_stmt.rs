@@ -1838,6 +1838,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmt: &mut Stmt,
         data: &mut S::If,
     ) -> Result<(), Error> {
+        let negated = |expr| js_ast::simplify::operand_of(expr, js_ast::OpCode::UnNot);
+        let written = negated(data.test).and_then(negated).unwrap_or(data.test);
+
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut data.test);
@@ -1848,7 +1851,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             data.test = SideEffects::simplify_boolean(p, data.test);
         }
         if p.should_mangle() {
-            p.save_original_branch(stmt.loc, data.test, data.yes.loc);
+            p.save_original_branch(stmt.loc, written, data.test, data.yes.loc);
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
@@ -2238,9 +2241,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmt: &mut Stmt,
         data: &mut S::Switch,
     ) -> Result<(), Error> {
+        let written = data.test;
         p.visit_expr(&mut data.test);
         if p.should_mangle() {
-            p.save_original_branch(stmt.loc, data.test, data.body_loc);
+            p.save_original_branch(stmt.loc, written, data.test, data.body_loc);
         }
         let mut lowered_using = false;
         {

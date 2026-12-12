@@ -219,14 +219,14 @@ test.concurrent("--development chooses the JSX runtime where nothing is inlined"
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("each Bun.build of a script has the .env files of its own mode", async () => {
+test.concurrent("each Bun.build has the .env files of its own mode, and its macros those of the script", async () => {
   using dir = tempDir("bun-build-both-modes", {
     "macro.ts": `export const mode = () => process.env.NODE_ENV + " " + process.env.ONLY_IN_PRODUCTION;`,
     "entry.ts": `import { mode } from "./macro.ts" with { type: "macro" };
-console.log(mode(), process.env.HTTPS_PROXY);`,
+console.log(mode(), process.env.ONLY_IN_PRODUCTION, process.env.HTTPS_PROXY);`,
     "build.ts": `process.env.HTTPS_PROXY = "http://assigned.example";
-for (const development of [true, false, true]) {
-  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "HTTPS_*", development });
+for (const development of [false, true, false]) {
+  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "inline", development });
   new Function(await outputs[0].text())();
 }`,
     ".env": "HTTPS_PROXY=http://from-the-file.example\n",
@@ -240,9 +240,9 @@ for (const development of [true, false, true]) {
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout.split(/\r?\n/).filter(line => line.includes("http:"))).toEqual([
-    "development undefined http://assigned.example",
-    "production set http://assigned.example",
-    "development undefined http://assigned.example",
+    "development undefined set http://assigned.example",
+    "development undefined undefined http://assigned.example",
+    "development undefined set http://assigned.example",
   ]);
   expect(exitCode).toBe(0);
 });

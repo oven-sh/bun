@@ -1088,6 +1088,7 @@ impl JSBundleCompletionTask {
 
         transpiler.configure_from_tsconfig();
         transpiler.options.env.node_env = config.node_env;
+        transpiler.env_mut().keep_for_macros()?;
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.

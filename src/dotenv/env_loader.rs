@@ -150,6 +150,9 @@ pub struct Loader {
     /// What nothing but the default files set. `None` until they have been looked for.
     values_of_default_files: Option<Map>,
 
+    /// See [`Loader::keep_for_macros`].
+    kept_for_macros: Option<Box<Loader>>,
+
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
 
@@ -565,6 +568,7 @@ impl Loader {
             map,
             default_files_loaded: EnumSet::empty(),
             values_of_default_files: None,
+            kept_for_macros: None,
             custom_files_loaded: StringSet::new(),
             quiet: false,
             quiet_loaded_files: false,
@@ -582,6 +586,7 @@ impl Loader {
             values_of_default_files: (self.values_of_default_files.as_ref())
                 .map(Map::clone_with_allocator)
                 .transpose()?,
+            kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: false,
             quiet_loaded_files: false,
@@ -589,6 +594,16 @@ impl Loader {
             reject_unauthorized: Cell::new(None),
             aws_credentials: None,
         })
+    }
+
+    /// One VM runs the macros of every `Bun.build`, so it must not start in the mode of the first.
+    pub fn keep_for_macros(&mut self) -> Result<(), AllocError> {
+        self.kept_for_macros = Some(Box::new(self.clone_loaded()?));
+        Ok(())
+    }
+
+    pub fn clone_for_macros(&self) -> Result<Loader, AllocError> {
+        (self.kept_for_macros.as_deref().unwrap_or(self)).clone_loaded()
     }
 
     /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
@@ -600,6 +615,7 @@ impl Loader {
             values_of_default_files: (self.values_of_default_files.as_ref())
                 .map(Map::clone_with_allocator)
                 .transpose()?,
+            kept_for_macros: None,
             custom_files_loaded: self.custom_files_loaded.clone()?,
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,

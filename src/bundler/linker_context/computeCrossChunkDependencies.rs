@@ -8,6 +8,7 @@ use crate::LinkerContext;
 use crate::js_meta;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
 use crate::linker_graph::is_external_dynamic_import;
+use crate::options::Loader;
 use crate::{
     Chunk, CrossChunkImportItem, CrossChunkImportItemList, Index, IndexInt, Ref, RefImportData,
     ResolvedExports, StableRef, WrapKind, chunk,
@@ -309,8 +310,11 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
 /// loading one runs nothing, and neither does anything its files statically
 /// import (which may live in a chunk the entry would otherwise only have
 /// reached, in order, through this one).
-fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_alloc::AllocError> {
-    let mut chunk_of_file = vec![u32::MAX; c.graph.files.len()];
+fn inert_chunks(
+    c: &LinkerContext,
+    chunks: &[Chunk],
+    chunk_of_file: &[u32],
+) -> Result<AutoBitSet, bun_alloc::AllocError> {
     let mut inert = AutoBitSet::init_empty(chunks.len())?;
     for (chunk_index, chunk) in chunks.iter().enumerate() {
         if !matches!(chunk.content, chunk::Content::Javascript(_)) {
@@ -318,7 +322,6 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
         }
         let mut runs_nothing = !chunk.entry_point.is_entry_point();
         for &source_index in chunk.files_with_parts_in_chunk.keys() {
-            chunk_of_file[source_index as usize] = chunk_index as u32;
             runs_nothing = runs_nothing && c.loading_file_has_no_side_effects(source_index);
         }
         if runs_nothing {
@@ -385,12 +388,247 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
     }
 }
 
+/// Makes a chunk import the chunks that hold what its own files load, also
+/// when it uses no binding from them: a file runs after the files it imports,
+/// and the chunk that loads this one may list the two in either order.
+///
+/// The walk follows the import records among `for_each_file_loaded_by`, the
+/// edges that decided which chunk a file is in, so the imported chunk is
+/// loaded wherever this one is. It stops at a file of another chunk that runs
+/// something when loaded: that chunk is imported, and imports what its own
+/// files load. It looks through a file that runs nothing. When it finds
+/// something behind such a file of another chunk, it imports that chunk in
+/// place of what it found.
+struct LoadedFilesWalk {
+    /// The JavaScript chunk each file is in (`u32::MAX`: none).
+    chunk_of_file: Vec<u32>,
+    /// `chunk_index + 1` of the last walk that got to the file.
+    seen: Vec<u32>,
+    /// Loading the file runs something (`!loading_file_side_effects`), once asked.
+    runs: Vec<Option<bool>>,
+    stack: Vec<LoadedFile>,
+    loaded: Vec<u32>,
+    /// `used_stamp` for each file that a live part of the file in
+    /// `collect_imported_files` depends on. Empty until a record needs it.
+    used: Vec<u32>,
+    used_stamp: u32,
+    found: Vec<u32>,
+    /// Chunks the current walk gave an `evaluation_rank`.
+    ranked: Vec<u32>,
+}
+
+enum LoadedFile {
+    Enter {
+        source_index: u32,
+        /// The chunk to import in place of what the walk finds behind this
+        /// file (`u32::MAX`: none).
+        chunk_index: u32,
+    },
+    /// `found[found_len..]` is what the walk found behind a file of `chunk_index`.
+    Leave { chunk_index: u32, found_len: usize },
+}
+
+impl LoadedFilesWalk {
+    fn new(c: &LinkerContext, chunks: &[Chunk]) -> Self {
+        let files_len = c.graph.files.len();
+        let mut chunk_of_file = vec![u32::MAX; files_len];
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            if matches!(chunk.content, chunk::Content::Javascript(_)) {
+                for &source_index in chunk.files_with_parts_in_chunk.keys() {
+                    chunk_of_file[source_index as usize] = chunk_index as u32;
+                }
+            }
+        }
+        Self {
+            chunk_of_file,
+            seen: vec![0; files_len],
+            runs: vec![None; files_len],
+            stack: Vec::new(),
+            loaded: Vec::new(),
+            used: Vec::new(),
+            used_stamp: 0,
+            found: Vec::new(),
+            ranked: Vec::new(),
+        }
+    }
+
+    /// Adds the imports of chunk `chunk_index` to `imports_from_other_chunks`.
+    /// `keeps_its_imports` are the chunks this walk does not run for.
+    /// `evaluation_rank` is the chunk's own: a chunk imported in place of
+    /// others takes the rank of the last of them, until `reset_ranks`.
+    fn run(
+        &mut self,
+        c: &LinkerContext,
+        chunks: &[Chunk],
+        chunk_index: u32,
+        keeps_its_imports: Option<&AutoBitSet>,
+        imports_from_other_chunks: &mut chunk::ImportsFromOtherChunks,
+        evaluation_rank: &mut [u32],
+    ) -> Result<(), bun_alloc::AllocError> {
+        let keeps_its_imports = |chunk_index: u32| {
+            keeps_its_imports.is_some_and(|chunks| chunks.is_set(chunk_index as usize))
+        };
+        if keeps_its_imports(chunk_index) {
+            return Ok(());
+        }
+        let stamp = chunk_index + 1;
+        self.stack.extend(
+            chunks[chunk_index as usize]
+                .files_with_parts_in_chunk
+                .keys()
+                .iter()
+                .map(|&source_index| LoadedFile::Enter {
+                    source_index,
+                    chunk_index: u32::MAX,
+                }),
+        );
+        while let Some(frame) = self.stack.pop() {
+            let source_index = match frame {
+                LoadedFile::Leave {
+                    chunk_index: other_chunk_index,
+                    found_len,
+                } => {
+                    if let Some(rank) = self.found[found_len..]
+                        .iter()
+                        .map(|&found| evaluation_rank[found as usize])
+                        .max()
+                    {
+                        self.found.truncate(found_len);
+                        self.found.push(other_chunk_index);
+                        if rank != u32::MAX
+                            && evaluation_rank[other_chunk_index as usize] == u32::MAX
+                        {
+                            evaluation_rank[other_chunk_index as usize] = rank;
+                            self.ranked.push(other_chunk_index);
+                        }
+                    }
+                    continue;
+                }
+                LoadedFile::Enter {
+                    source_index,
+                    chunk_index: other_chunk_index,
+                } => {
+                    if other_chunk_index != u32::MAX {
+                        self.stack.push(LoadedFile::Leave {
+                            chunk_index: other_chunk_index,
+                            found_len: self.found.len(),
+                        });
+                    }
+                    source_index
+                }
+            };
+            self.collect_imported_files(c, source_index);
+            for &other in &self.loaded {
+                let mut other_chunk_index = self.chunk_of_file[other as usize];
+                if other_chunk_index == chunk_index
+                    || core::mem::replace(&mut self.seen[other as usize], stamp) == stamp
+                {
+                    continue;
+                }
+                if other_chunk_index != u32::MAX {
+                    // A chunk that keeps its imports does not import what this file loads.
+                    let looks_through = keeps_its_imports(other_chunk_index);
+                    let is_imported = imports_from_other_chunks.contains(&other_chunk_index);
+                    if is_imported && !looks_through {
+                        continue;
+                    }
+                    let runs = *self.runs[other as usize]
+                        .get_or_insert_with(|| !c.loading_file_side_effects(other, None));
+                    if runs && !is_imported {
+                        self.found.push(other_chunk_index);
+                    }
+                    if looks_through {
+                        other_chunk_index = u32::MAX;
+                    } else if runs {
+                        continue;
+                    }
+                }
+                self.stack.push(LoadedFile::Enter {
+                    source_index: other,
+                    chunk_index: other_chunk_index,
+                });
+            }
+        }
+        for other_chunk_index in self.found.drain(..) {
+            imports_from_other_chunks
+                .get_or_put_value(other_chunk_index, CrossChunkImportItemList::default())?;
+        }
+        Ok(())
+    }
+
+    /// Fills `loaded` with the files that the import records of
+    /// `source_index` load. These are the edges of `for_each_file_loaded_by`
+    /// that an import record stands for. A `"sideEffects": false` file counts
+    /// when the importer uses a binding of it. A file that only declares a
+    /// binding the importer uses does not: the chunk imports that binding.
+    fn collect_imported_files(&mut self, c: &LinkerContext, source_index: u32) {
+        self.loaded.clear();
+        let parse_graph = c.parse_graph();
+        if parse_graph.css_asts[source_index as usize].is_some()
+            || parse_graph.input_files.items_loader()[source_index as usize] == Loader::Html
+        {
+            return;
+        }
+        let records = &c.graph.ast.items_import_records()[source_index as usize];
+        if records.len() == 0 {
+            return;
+        }
+        let parts = c.graph.ast.items_parts()[source_index as usize].as_slice();
+        let parts_live = &c.graph.parts_live[source_index as usize];
+        let live_parts = || {
+            parts
+                .iter()
+                .enumerate()
+                .filter(|&(part_index, _)| parts_live.is_set(part_index))
+                .map(|(_, part)| part)
+        };
+        let mut has_used = false;
+        for part in live_parts() {
+            for &record_index in part.import_record_indices.iter() {
+                let record = &records[record_index as usize];
+                let other = match c.file_loaded_by_import(record, source_index) {
+                    Some(other) => other,
+                    None if record.source_index.is_valid()
+                        && !c.is_external_dynamic_import(record, source_index) =>
+                    {
+                        if !has_used {
+                            has_used = true;
+                            self.used.resize(c.graph.files.len(), 0);
+                            self.used_stamp += 1;
+                            for dependency in live_parts().flat_map(|part| part.dependencies.iter())
+                            {
+                                self.used[dependency.source_index.get() as usize] = self.used_stamp;
+                            }
+                        }
+                        let other = record.source_index.get();
+                        if self.used[other as usize] != self.used_stamp {
+                            continue;
+                        }
+                        other
+                    }
+                    None => continue,
+                };
+                if other != source_index {
+                    self.loaded.push(other);
+                }
+            }
+        }
+    }
+
+    fn reset_ranks(&mut self, evaluation_rank: &mut [u32]) {
+        for other_chunk_index in self.ranked.drain(..) {
+            evaluation_rank[other_chunk_index as usize] = u32::MAX;
+        }
+    }
+}
+
 fn compute_cross_chunk_dependencies_with_chunk_metas(
     c: &mut LinkerContext,
     chunks: &mut [Chunk],
     chunk_metas: &mut [ChunkMeta],
 ) -> Result<(), bun_alloc::AllocError> {
     let mut inert: Option<AutoBitSet> = None;
+    let mut loaded_files = LoadedFilesWalk::new(c, chunks);
 
     // Mark imported symbols as exported in the chunk from which they are declared
     // The loop body also indexes chunk_metas[other_chunk_index] /
@@ -478,7 +716,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                 }
                 // Nothing is used from it; skip it if loading it runs nothing.
                 if inert.is_none() {
-                    inert = Some(inert_chunks(c, chunks)?);
+                    inert = Some(inert_chunks(c, chunks, &loaded_files.chunk_of_file)?);
                 }
                 if inert.as_ref().unwrap().is_set(other_chunk_index) {
                     continue;
@@ -595,6 +833,30 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         debug!("Generating cross-chunk imports");
         let mut order: Vec<u32> = Vec::new();
         let mut evaluation_rank: Vec<u32> = vec![u32::MAX; chunks.len()];
+        // A split `require()` runs the chunk of its entry point in the middle
+        // of the chunk that makes the call. A chunk that waits for an import
+        // has not run by then. So the chunks which such an entry point needs
+        // keep to the imports they have.
+        let mut keeps_its_imports: Option<AutoBitSet> = None;
+        if chunk_metas
+            .iter()
+            .any(|chunk_meta| chunk_meta.require_imports.count() > 0)
+        {
+            let mut required = AutoBitSet::init_empty(c.graph.entry_points.len())?;
+            for chunk_meta in chunk_metas.iter() {
+                for &chunk_index in chunk_meta.require_imports.keys() {
+                    required
+                        .set(chunks[chunk_index as usize].entry_point.entry_point_id() as usize);
+                }
+            }
+            let mut needed = AutoBitSet::init_empty(chunks.len())?;
+            for (chunk_index, chunk) in chunks.iter().enumerate() {
+                if chunk.entry_bits.has_intersection(&required) {
+                    needed.set(chunk_index);
+                }
+            }
+            keeps_its_imports = Some(needed);
+        }
         // We move the per-chunk fields we
         // mutate (`imports_from_other_chunks`, `cross_chunk_imports`) out via `take`, drop
         // the `chunk` borrow, hand the whole `chunks` slice to `sort_cross_chunk_imports`
@@ -623,6 +885,14 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             for (rank, &other) in reached.iter().enumerate() {
                 evaluation_rank[other as usize] = rank as u32;
             }
+            loaded_files.run(
+                c,
+                chunks,
+                chunk_index as u32,
+                keeps_its_imports.as_ref(),
+                &mut imports_from_other_chunks,
+                &mut evaluation_rank,
+            )?;
             Chunk::sort_cross_chunk_imports(
                 &mut order,
                 chunks,
@@ -633,6 +903,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             for &other in reached.iter() {
                 evaluation_rank[other as usize] = u32::MAX;
             }
+            loaded_files.reset_ranks(&mut evaluation_rank);
             for &index in &order {
                 match c.options.output_format {
                     OutputFormat::Esm => {

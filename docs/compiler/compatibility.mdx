@@ -128,7 +128,7 @@ if (process.argv[2] === "child") {
 }
 ```
 
-`fork()` runs your entry point too, whichever file you pass. The child finds that path in `process.argv[2]`. Unless your program checks for it, each child forks another. To run a different file, use a [`Worker`](/runtime/workers).
+The build follows the path that you pass to `fork()`, or to `cluster.setupPrimary()` as `exec`, and compiles the file it names. When the path isn't written in your code, add the file as another entry point: `bun build --compile --aot ./app.ts ./child.ts`.
 
 ## Dynamic imports
 

@@ -186,7 +186,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && let Some(value) = &define.data.expr
         {
             *e = p.instantiate_define_expr(e.loc, value, used_as);
+            return;
         }
+        p.note_import_meta(e.loc);
     }
 
     /// Finds the symbol for `name`, and records that it is read or assigned.

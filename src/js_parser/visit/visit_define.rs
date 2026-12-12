@@ -197,6 +197,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             [b"import", b"meta", rest @ ..] => {
                 self.has_import_meta = true;
+                self.note_import_meta(loc);
                 (self.new_expr(E::ImportMeta {}, loc), rest)
             }
             // What Bun makes of a written "module.path" or "module.require" is about the source file

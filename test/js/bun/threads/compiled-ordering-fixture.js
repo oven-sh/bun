@@ -29,6 +29,13 @@ function alone(make, step) {
   }).join();
 }
 
+function thousandOwnLists() {
+  const lists = Array.from({ length: 1000 }, (_, i) => hide([i]));
+  // One that the allocator's slow path has made gets its tag when it is first changed.
+  for (const list of lists) list.push(0);
+  return lists;
+}
+
 const box = hide({ latest: undefined });
 
 class Published {
@@ -60,14 +67,14 @@ const cases = {
   },
 
   listsOfAnotherThread() {
-    const lists = Array.from({ length: 1000 }, (_, i) => hide([i, i]));
+    const lists = thousandOwnLists();
     new Thread(() => {
       for (let i = 0; i < 200_000; i++) i % 2000 < 1000 ? lists[i % 1000].push(i) : lists[i % 1000].pop();
     }).join();
   },
 
   interpreterStoresToListsOfAnotherThread() {
-    const lists = Array.from({ length: 1000 }, (_, i) => hide([i, i]));
+    const lists = thousandOwnLists();
     new Thread(new Function("lists", hide("for (let i = 0; i < 1000; i++) lists[i][0] = -1;")), lists).join();
     for (const list of lists) check(list[0] === -1, list);
   },

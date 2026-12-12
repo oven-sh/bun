@@ -1,7 +1,9 @@
 //! `ExportMap` and `ExportMapBuilder` from eslint-plugin-import 2.32.0: the exports of another file as it is on disk,
 //! evaluated with the settings, resolvers and `esModuleInterop` of the file being linted.
 
-use crate::import_export_record::{self, Dependency, Entry, ExportRecord, Reexport, When};
+use crate::import_export_record::{
+    self, Dependency, Entry, ExportRecord, ParseGoal, Reexport, When,
+};
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::{DocStyle, Settings};
 use bun_lint::language::Parser;
@@ -192,7 +194,7 @@ impl<'a> ExportMap<'a> {
 
     /// `parseGoal === 'ambiguous'`
     pub(crate) fn is_ambiguous(self) -> bool {
-        !self.facts.record.is_module
+        self.facts.record.parse_goal != ParseGoal::Module
     }
 
     fn id(self) -> Id {
@@ -368,7 +370,7 @@ impl<'a> ExportMaps<'a> {
         let facts = modules.facts(&path, language, &READER)?;
         let facts = facts.downcast_ref::<Facts>()?;
         // "ambiguous modules return null"
-        (!facts.record.is_null).then_some(ExportMap { facts, is_relative })
+        (facts.record.parse_goal != ParseGoal::Null).then_some(ExportMap { facts, is_relative })
     }
 
     /// `RemotePath.resolve`, in `map`. `None` is `null` or `undefined`.

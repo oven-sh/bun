@@ -388,11 +388,14 @@ impl<'a> Writer<'a, '_> {
         self.tree.ends.push(self.offsets.to_utf16(span.end));
         self.tree.parents.push(parent);
         let open_before = self.open.len();
-        let without_typescript =
-            self.dialect == Dialect::Espree || (self.shortens_nodes && is_short(node_type));
+        // A short node has espree's fields.
+        let dialect = match self.shortens_nodes && is_short(node_type) {
+            true => Dialect::Espree,
+            false => self.dialect,
+        };
         node_type.emit_fields(
             node,
-            without_typescript,
+            dialect,
             &mut Fields {
                 writer: self,
                 id,

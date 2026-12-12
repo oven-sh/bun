@@ -161,7 +161,7 @@ pub(crate) fn is_expression_void(e: Expr) -> bool {
 
 /// How a function gives its value.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReturnForm {
+pub enum ReturnForm {
     /// `=> value`
     Arrow,
     /// `return value`

@@ -775,10 +775,9 @@ impl<'h> Graph<'h> {
             config,
             b"\0",
             directory_of(from),
-            if module_system == ModuleSystem::Require {
-                b"\0r\0"
-            } else {
-                b"\0i\0"
+            match module_system {
+                ModuleSystem::Require => b"\0r\0",
+                ModuleSystem::Import => b"\0i\0",
             },
             specifier,
         ]
@@ -911,15 +910,7 @@ impl<'h> Graph<'h> {
                 is_only_importing_types: it.is_only_importing_types,
             };
             let resolved = self
-                .resolve_path(
-                    &path,
-                    it.specifier,
-                    if it.kind == RequestKind::Other {
-                        ModuleSystem::Require
-                    } else {
-                        ModuleSystem::Import
-                    },
-                )?
+                .resolve_path(&path, it.specifier, it.module_system())?
                 .0;
             (!(it.may_reexport_itself && *resolved == *path)).then_some((
                 resolved,
@@ -929,17 +920,9 @@ impl<'h> Graph<'h> {
         });
         let link = linted_as.as_deref().map(from_native);
         let found_from = |link: Vec<u8>| {
-            let found = requests.iter().filter_map(|it| {
-                self.resolve_path(
-                    &link,
-                    it.specifier,
-                    if it.kind == RequestKind::Other {
-                        ModuleSystem::Require
-                    } else {
-                        ModuleSystem::Import
-                    },
-                )
-            });
+            let found = requests
+                .iter()
+                .filter_map(|it| self.resolve_path(&link, it.specifier, it.module_system()));
             found.map(|it| it.0.into_owned()).collect()
         };
         Recorded {

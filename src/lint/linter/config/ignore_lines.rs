@@ -46,6 +46,11 @@ impl IgnoreLines {
         }
     }
 
+    /// oxlint's `ignorePatterns` don't apply outside the base path.
+    pub(super) fn applies_inside_only(&self) -> bool {
+        self.tool == Tool::Oxlint
+    }
+
     /// True if `path` is ignored. `path` is relative to the directory that the lines belong to, and ends with a slash
     /// if it's a directory. `is_ignored` is the verdict so far, which is kept if no line matches.
     pub(super) fn is_ignored(&self, path: &[u8], is_ignored: bool) -> bool {

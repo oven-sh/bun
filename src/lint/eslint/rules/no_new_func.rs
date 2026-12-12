@@ -23,16 +23,14 @@ impl Rule for NoNewFunc {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let (call, is_new) = match e.kind() {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
-            _ => return,
+        let (ExprKind::Call(call) | ExprKind::New(call)) = e.kind() else {
+            return;
         };
         let callee = call.callee();
         let function = match callee.kind() {
             ExprKind::Ident(_) => callee,
             ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
-                if !is_new
+                if e.tag() == ExprTag::Call
                     && obj.is_ident("Function")
                     && ast_utils::is_member_access_of_any(callee, &["apply", "bind", "call"]) =>
             {

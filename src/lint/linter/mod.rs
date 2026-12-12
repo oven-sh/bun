@@ -48,7 +48,7 @@ pub use config::{
     is_oxlint_plugin, oxlint_category,
 };
 pub use fixer::{
-    FixReport, Fixed, MAX_AUTOFIX_PASSES, apply_fixes, breaks_syntax, is_parse_error,
+    Ending, FixReport, Fixed, MAX_AUTOFIX_PASSES, apply_fixes, breaks_syntax, is_parse_error,
     is_redeclaration, verify_and_fix,
 };
 pub use globals::{CommentGlobal, GlobalVariable};
@@ -82,15 +82,14 @@ use crate::ast::File;
 use crate::context::{Diagnostic, Severity};
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Tool};
-use crate::linter::directives::CommentKind;
 use crate::options::{Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
 use crate::rule::{Meta, When};
 use crate::rule_set::{RuleBits, RuleSet};
 use crate::runner::{Enabled, Listeners, RuleEntry, each_bit};
 use crate::span::Span;
-use directives::ConfigComment;
 pub(crate) use directives::Label;
+use directives::{CommentKind, ConfigComment};
 use instances::Instances;
 use message::Locator;
 use std::borrow::Cow;
@@ -478,14 +477,14 @@ impl<S: RuleSet> Linter<S> {
     ) -> LintResult {
         let locator = Locator::new(file);
         let mut problems: Vec<LintMessage> = Vec::new();
-        let (mut fatal, is_of_parser) = match file.parsed() {
+        let rejected = match file.parsed() {
             // Its language already parsed it.
-            Some(_) => (Vec::new(), false),
-            None => syntax::parse_errors_and_stage(file),
+            Some(_) => None,
+            None => Some(syntax::parse_errors_and_stage(file)),
         };
-        if !fatal.is_empty() {
+        if let Some((mut fatal, rejecter)) = rejected.filter(|it| !it.0.is_empty()) {
             let is_oxlint = file.language().is_oxlint();
-            if is_oxlint && is_of_parser && syntax::is_flow(file) {
+            if is_oxlint && rejecter == syntax::Rejecter::Parser && syntax::is_flow(file) {
                 return LintResult::default();
             }
             // oxlint doesn't lint a file that oxc rejects. tsgolint parses the file on its own, and oxlint, which
@@ -596,9 +595,12 @@ impl<S: RuleSet> Linter<S> {
         if config.linter.no_inline_config {
             for comment in comments.iter().filter(is_understood) {
                 let comment_text = file.slice(comment.span);
+                let kind = match comment_text.starts_with(b"/*") {
+                    true => CommentKind::Block,
+                    false => CommentKind::Line,
+                };
                 let message = match &config.language.eslint_8 {
-                    Some(eslint_8) => eslint_8
-                        .no_inline_config_message(file.slice(comment.label_span), if comment_text.starts_with(b"/*") { CommentKind::Block } else { CommentKind::Line }),
+                    Some(eslint_8) => eslint_8.no_inline_config_message(file.slice(comment.label_span), kind),
                     None => quoted(&[
                         b"'",
                         comment_text,

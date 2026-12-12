@@ -1,6 +1,5 @@
 use crate::jest::{self, Ctx, Runner};
-use crate::jest_tests::padding_around_blocks;
-use crate::jest_tests::padding_around_blocks::PaddedBlock;
+use crate::jest_tests::padding_around_blocks::{self, PaddedBlock};
 use bun_lint::prelude::*;
 
 /// This rule enforces a line of padding before and after 1 or more `afterAll` statements.

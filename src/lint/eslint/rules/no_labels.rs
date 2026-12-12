@@ -57,14 +57,15 @@ impl NoLabels {
         }
     }
 
-    /// Called in source order: before (`is_entered`) and after the contents of a labeled statement, and at a `break` or
-    /// `continue`.
+    /// Called in source order: before and after the contents of a labeled statement, and at a `break` or `continue`.
     fn visit<'a>(&self, node: Node<'a>, phase: Phase, cx: &mut Cx<'a, Self>) {
         let Node::Stmt(stmt) = node else {
             return;
         };
         match stmt.kind() {
-            StmtKind::Labeled { label, body } if phase == Phase::Enter => cx.state.entry(label).or_default().push(self.allows(body)),
+            StmtKind::Labeled { label, body } if phase == Phase::Enter => {
+                cx.state.entry(label).or_default().push(self.allows(body))
+            }
             StmtKind::Labeled { label, .. } => {
                 cx.state.get_mut(&label).and_then(Vec::pop);
             }

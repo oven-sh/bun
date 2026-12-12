@@ -44,7 +44,7 @@ impl<'a> Iterator for Children<'a> {
                 return Some(child);
             }
             self.list = None;
-            let entry = self.entries.next().filter(|it| it.is_child)?;
+            let entry = self.entries.next().filter(|it| it.is_child())?;
             if !entry.is_in(self.dialect) {
                 continue;
             }
@@ -156,7 +156,7 @@ impl<'s, 'a> Matcher<'s, 'a> {
         let parent = self.parent(node);
         let entries = parent.map_or(&[][..], |it| it.node_type().fields()).iter();
         let entries = entries
-            .take_while(|it| it.is_child)
+            .take_while(|it| it.is_child())
             .filter(move |it| it.is_in(dialect));
         entries.filter_map(move |it| match (it.get)(parent?) {
             Value::Nodes(list) => Some(list),

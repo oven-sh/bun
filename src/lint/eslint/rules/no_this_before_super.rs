@@ -21,18 +21,13 @@ struct SegmentInfo<'a> {
     invalid_nodes: SmallVec<[Expr<'a>; 1]>,
 }
 
-struct FuncInfo<'a> {
-    /// True for the constructor of a class that has a valid `extends`.
-    is_constructor_of_derived_class: bool,
-    code_path: CodePath<'a>,
-}
-
 #[derive(Default)]
 pub struct State<'a> {
     /// The constructor being checked. The constructors of classes nested in it are checked separately.
     constructor: Option<Func<'a>>,
-    /// One for each code path enclosing the current node, innermost last.
-    func_infos: Vec<FuncInfo<'a>>,
+    /// One for each code path enclosing the current node, innermost last. `Some` for the constructor of a class that
+    /// has a valid `extends`.
+    func_infos: Vec<Option<CodePath<'a>>>,
     /// Keyed by `Segment::id`, for the segments of the constructor being checked.
     seg_info_map: FxHashMap<u32, SegmentInfo<'a>>,
     /// The result of `switches_with_early_default`, computed on first use.
@@ -45,8 +40,7 @@ pub struct State<'a> {
 impl<'a> State<'a> {
     /// ESLint's `isInConstructorOfDerivedClass`: returns the innermost code path if it needs checking.
     fn constructor_of_derived_class(&self) -> Option<CodePath<'a>> {
-        let innermost = self.func_infos.last()?;
-        innermost.is_constructor_of_derived_class.then_some(innermost.code_path)
+        *self.func_infos.last()?
     }
 
     fn is_called(&self, segment: Segment<'a>) -> bool {
@@ -174,7 +168,7 @@ impl NoThisBeforeSuper {
             && matches!(node, Node::Expr(_) | Node::Member(_))
             && let Some(code_path) = cx.state.constructor_of_derived_class()
         {
-            cx.state.func_infos.push(FuncInfo { is_constructor_of_derived_class: true, code_path });
+            cx.state.func_infos.push(Some(code_path));
             return;
         }
         let super_class = match node {
@@ -187,17 +181,15 @@ impl NoThisBeforeSuper {
             },
             _ => None,
         };
-        cx.state.func_infos.push(FuncInfo {
-            is_constructor_of_derived_class: super_class.is_some_and(|it| match tool {
-                Tool::Oxlint => it.tag() != ExprTag::Null || it.is_parenthesized(),
-                Tool::Eslint => !ast_utils::is_null_or_undefined(it),
-            }),
-            code_path,
+        let is_constructor_of_derived_class = super_class.is_some_and(|it| match tool {
+            Tool::Oxlint => it.tag() != ExprTag::Null || it.is_parenthesized(),
+            Tool::Eslint => !ast_utils::is_null_or_undefined(it),
         });
+        cx.state.func_infos.push(is_constructor_of_derived_class.then_some(code_path));
     }
 
     fn on_code_path_end<'a>(&self, code_path: CodePath<'a>, node: Node<'a>, cx: &mut Cx<'a, Self>) {
-        if !cx.state.func_infos.pop().is_some_and(|it| it.is_constructor_of_derived_class && it.code_path == code_path) {
+        if cx.state.func_infos.pop().flatten() != Some(code_path) {
             return;
         }
         // ESLint's `onCodePathSegmentLoop` marks a loop's segment as called once `super()` is called in all of its

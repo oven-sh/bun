@@ -107,7 +107,8 @@ impl NoRestrictedGlobals {
             if self.checks_global_object
                 && self.global_objects.iter().any(|it| **it == *name.bytes())
                 // oxlint doesn't require the global object to be defined.
-                && (file.language().is_oxlint() || file.global(name.bytes()).is_some_and(|it| it.accepts(Meaning::Value)))
+                && (file.language().is_oxlint()
+                    || file.global(name.bytes()).is_some_and(|it| it.accepts(Meaning::Value)))
             {
                 self.check_property_of_global_object(reference, cx);
             }

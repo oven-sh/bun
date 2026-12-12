@@ -53,7 +53,7 @@ impl InitDeclarations {
         let config = &self.config;
         if decl.flags().contains(Flags::AMBIENT)
             && (has_declare(found.declaration)
-                || !config.is_never && enclosing_declared_namespace(found.declaration).is_some())
+                || matches!(config, Config::Always) && enclosing_declared_namespace(found.declaration).is_some())
         {
             return;
         }

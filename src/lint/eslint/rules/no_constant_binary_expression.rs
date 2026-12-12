@@ -446,7 +446,10 @@ impl NoConstantBinaryExpression {
                 }
             }
             BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => {
-                let equality = if matches!(op, BinOp::EqEqEq | BinOp::NotEqEq) { Equality::Strict } else { Equality::Loose };
+                let equality = match op {
+                    BinOp::EqEqEq | BinOp::NotEqEq => Equality::Strict,
+                    _ => Equality::Loose,
+                };
                 if is_constant_operand(left, right, equality) {
                     cx.report(right_target, CONSTANT_BINARY_OPERAND)
                         .data("operator", bin_op_text(op))

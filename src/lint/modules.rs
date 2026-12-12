@@ -168,7 +168,7 @@ pub struct Listed {
 pub type ListFiles<'h> =
     Box<dyn Fn(&[&[u8]], &[&[u8]]) -> Result<Vec<Listed>, Vec<u8>> + Send + Sync + 'h>;
 
-/// Takes the importing file's path, the specifier, and whether it's in a `require`. Returns the resolved path.
+/// Takes the importing file's path, the specifier, and how it's loaded. Returns the resolved path.
 pub type Resolve =
     Box<dyn Fn(&dyn Modules, &[u8], &[u8], ModuleSystem) -> Option<Vec<u8>> + Send + Sync>;
 
@@ -193,6 +193,15 @@ pub struct Reader {
 pub enum ModuleSystem {
     Import,
     Require,
+}
+
+impl Request<'_> {
+    pub fn module_system(&self) -> ModuleSystem {
+        match self.kind == RequestKind::Other {
+            true => ModuleSystem::Require,
+            false => ModuleSystem::Import,
+        }
+    }
 }
 
 pub trait Modules: Sync {

@@ -3,10 +3,15 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Mode {
+    Always,
+    Never,
+}
+
 /// Enforce boolean attributes notation in JSX
 pub struct JsxBooleanValue {
-    /// True for `"always"`, false for `"never"`.
-    is_always: bool,
+    mode: Mode,
     /// The `never` list with `"always"`, the `always` list with `"never"`.
     exceptions: Vec<Box<[u8]>>,
     assume_undefined_is_false: bool,
@@ -28,10 +33,14 @@ impl Rule for JsxBooleanValue {
 
     /// `["always", { never: ["a"], assumeUndefinedIsFalse }]`
     fn new(options: &Options) -> Self {
-        let (is_always, options) = (options.str(0) == Some("always"), options.object(1));
-        let exceptions = options.strings(if is_always { "never" } else { "always" });
+        let (mode, exceptions) = match options.str(0) {
+            Some("always") => (Mode::Always, "never"),
+            _ => (Mode::Never, "always"),
+        };
+        let options = options.object(1);
+        let exceptions = options.strings(exceptions);
         JsxBooleanValue {
-            is_always,
+            mode,
             exceptions: exceptions.into_iter().map(|it| it.as_bytes().into()).collect(),
             assume_undefined_is_false: options.bool_or("assumeUndefinedIsFalse", false),
         }
@@ -61,7 +70,7 @@ impl Rule for JsxBooleanValue {
             let is_namespaced = strings::contains_char(name, b':');
             let is_exception = !is_namespaced && self.exceptions.iter().any(|it| **it == *name);
             // True if this attribute has to spell out its value.
-            let is_always = self.is_always != is_exception;
+            let is_always = (self.mode == Mode::Always) != is_exception;
             // oxlint skips `a:b`.
             if is_always != boolean.is_none() || (tool == Tool::Oxlint && is_namespaced) {
                 continue;

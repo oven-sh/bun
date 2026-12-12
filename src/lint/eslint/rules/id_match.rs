@@ -1,6 +1,6 @@
 use super::id_length::key_identifier;
 use bun_lint::linter::GlobalVariable;
-use bun_lint::linter::globals::Meaning;
+use bun_lint::linter::globals::{LibDefinition, Meaning};
 use bun_lint::prelude::*;
 use bun_lint::source::ByName;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -109,7 +109,7 @@ fn is_key_of_import_attribute<'a>(prop: Prop<'a>, name: Name<'a>, object: Expr<'
 /// True if `reference`, which nothing in the file declares, resolves to `global`.
 fn resolves_to(reference: Reference<'_>, global: &GlobalVariable<'_>) -> bool {
     reference.symbol().is_none()
-        && (!global.is_only_in_lib
+        && (global.lib != LibDefinition::Sole
             || (reference.is_value() && global.accepts(Meaning::Value))
             || (reference.is_type() && global.accepts(Meaning::Type)))
 }

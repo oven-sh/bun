@@ -2,8 +2,13 @@ use bun_lint::prelude::*;
 
 /// Require the use of `===` and `!==`.
 pub struct Eqeqeq {
-    is_smart: bool,
-    null: Null,
+    mode: Mode,
+}
+
+#[derive(PartialEq)]
+enum Mode {
+    Always(Null),
+    Smart,
 }
 
 #[derive(PartialEq)]
@@ -73,18 +78,21 @@ impl Eqeqeq {
             literal_type(left).is_some() && literal_type(left) == literal_type(right);
         let expected = match op {
             BinOp::EqEq | BinOp::NotEq => {
-                if self.is_smart && (is_typeof || are_literals_of_same_type || is_null)
-                    || is_null && self.null != Null::Always
-                {
+                let is_allowed = match self.mode {
+                    Mode::Always(Null::Always) => false,
+                    Mode::Always(Null::Never | Null::Ignore) => is_null,
+                    Mode::Smart => is_typeof || are_literals_of_same_type || is_null,
+                };
+                if is_allowed {
                     return;
                 }
                 if op == BinOp::EqEq { "===" } else { "!==" }
             }
-            BinOp::EqEqEq | BinOp::NotEqEq if is_null && self.null == Null::Never => {
+            BinOp::EqEqEq | BinOp::NotEqEq if is_null && self.mode == Mode::Always(Null::Never) => {
                 if op == BinOp::EqEqEq { "==" } else { "!=" }
             }
             // oxlint reports this for every operator, and expects the operator minus its last character.
-            _ if tool == Tool::Oxlint && is_null && self.null == Null::Never => {
+            _ if tool == Tool::Oxlint && is_null && self.mode == Mode::Always(Null::Never) => {
                 let text = bin_op_text(op);
                 text.get(..text.len().saturating_sub(1)).unwrap_or_default()
             }
@@ -159,24 +167,25 @@ impl Rule for Eqeqeq {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        let mode = options.str(0).unwrap_or("always");
         Eqeqeq {
-            is_smart: mode == "smart",
-            null: match options.object(1).str("null") {
-                _ if mode != "always" => Null::Ignore,
-                Some("never") => Null::Never,
-                Some("ignore") => Null::Ignore,
-                _ => Null::Always,
+            mode: match options.str(0).unwrap_or("always") {
+                "smart" => Mode::Smart,
+                "always" => Mode::Always(match options.object(1).str("null") {
+                    Some("never") => Null::Never,
+                    Some("ignore") => Null::Ignore,
+                    _ => Null::Always,
+                }),
+                _ => Mode::Always(Null::Ignore),
             },
         }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().binaries(&[BinOp::EqEq, BinOp::NotEq]);
-        if self.null == Null::Never {
+        if self.mode == Mode::Always(Null::Never) {
             on = on.binaries(&[BinOp::EqEqEq, BinOp::NotEqEq]);
         }
-        if self.null == Null::Never && file.language().is_oxlint() {
+        if self.mode == Mode::Always(Null::Never) && file.language().is_oxlint() {
             on = on.binaries(&OTHERS);
         }
         on

@@ -54,7 +54,9 @@ impl Rule for NoBarrelFile {
                 }
                 // Count the module itself.
                 total += 1;
-                let remote_module = modules.and_then(|it| Some((it, it.resolve(file.path(), specifier.bytes(), ModuleSystem::Import)?.module)));
+                let remote_module = modules.and_then(|it| {
+                    Some((it, it.resolve(file.path(), specifier.bytes(), ModuleSystem::Import)?.module))
+                });
                 if let Some(count) = remote_module.and_then(|(modules, module)| count_loaded_modules(modules, module)) {
                     total += count;
                     counts.extend(statement.module_specifier_span().map(|span| (span, count)));

@@ -102,11 +102,17 @@ pub struct FixReport {
     pub output: Vec<u8>,
     /// The remaining messages, which are about `output`.
     pub result: LintResult,
-    /// The fixes undo each other, so fixing stopped. ESLint warns about it.
-    pub is_circular: bool,
-    /// Rules whose fixes were applied in the pass that [broke the syntax](breaks_syntax). `output` is the text before
-    /// that pass.
-    pub broken_by: Option<Vec<RuleId>>,
+    pub ending: Ending,
+}
+
+/// Why [`verify_and_fix`] stopped.
+pub enum Ending {
+    Finished,
+    /// The fixes undo each other. ESLint warns about it.
+    Circular,
+    /// Rules whose fixes were applied in the pass that [broke the syntax](breaks_syntax). [`FixReport::output`] is the
+    /// text before that pass.
+    BrokenBy(Vec<RuleId>),
 }
 
 fn is_fatal(result: &LintResult) -> bool {
@@ -146,8 +152,7 @@ fn rolled_back_report(
         fixes,
         result: lint(&before, false),
         output: before,
-        is_circular: false,
-        broken_by: Some(rules),
+        ending: Ending::BrokenBy(rules),
     }
 }
 
@@ -161,7 +166,7 @@ pub fn verify_and_fix(
 ) -> FixReport {
     let mut current = text.to_vec();
     let mut previous: Option<Vec<u8>> = None;
-    let (mut is_fixed, mut is_circular, mut fixes) = (false, false, 0);
+    let (mut is_fixed, mut fixes) = (false, 0);
     // About the previous pass: the rules whose fixes it applied, then `is_fixed` and `fixes` as they were before it.
     let mut last_pass: Option<(Vec<RuleId>, bool, usize)> = None;
     // [`LintResult::tolerated_errors`] for `previous`.
@@ -185,8 +190,7 @@ pub fn verify_and_fix(
                 fixes,
                 output: current,
                 result,
-                is_circular,
-                broken_by: None,
+                ending: Ending::Finished,
             };
         }
         last_pass = Some((fixed.applied, is_fixed, fixes));
@@ -194,9 +198,7 @@ pub fn verify_and_fix(
         fixes += fixed.count;
         let second_previous = previous.take();
         previous = Some(std::mem::replace(&mut current, fixed.output));
-        if passes > 1 && second_previous.as_ref() == Some(&current) {
-            is_circular = true;
-        }
+        let is_circular = passes > 1 && second_previous.as_ref() == Some(&current);
         if is_circular || !fixed.is_fixed || passes >= MAX_AUTOFIX_PASSES {
             // The messages are about the text before the last fixes.
             if fixed.is_fixed {
@@ -212,8 +214,10 @@ pub fn verify_and_fix(
                 fixes,
                 output: current,
                 result,
-                is_circular,
-                broken_by: None,
+                ending: match is_circular {
+                    true => Ending::Circular,
+                    false => Ending::Finished,
+                },
             };
         }
     }

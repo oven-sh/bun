@@ -16,8 +16,7 @@ pub struct Order {
     newlines_between_types: Newlines,
     /// `pathGroupsExcludedImportTypes`, with one bit per [`ImportType`].
     excluded: u16,
-    /// `sortTypesGroup`, if `type` is one of the groups.
-    sorts_types_group: bool,
+    type_group: TypeGroup,
     consolidates_islands: bool,
     named: Named,
     alphabetize: Alphabetize,
@@ -25,9 +24,17 @@ pub struct Order {
     warn_on_unassigned_imports: bool,
     /// The rank of every [`ImportType`] except the last.
     groups: [f64; 9],
-    is_type_in_groups: bool,
     path_groups: Vec<PathGroup>,
     max_position: f64,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TypeGroup {
+    /// `type` isn't one of the groups.
+    Omitted,
+    Single,
+    /// `sortTypesGroup`
+    Sorted,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -88,6 +95,8 @@ enum EntryType {
     ImportObject,
     Require,
     Export,
+    /// An `export` with `node.exportKind === "type"`.
+    TypeExport,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -110,8 +119,6 @@ struct Entry<'a> {
     entry_type: EntryType,
     /// `node.importKind`
     import_kind: ImportKind,
-    /// `node.exportKind === "type"`
-    is_type_export: bool,
     rank: f64,
     is_multiline: bool,
 }
@@ -242,7 +249,13 @@ impl Rule for Order {
                 }
             }
         }
-        let is_type_in_groups = !groups[ImportType::Type as usize].is_nan();
+        let type_group = if groups[ImportType::Type as usize].is_nan() {
+            TypeGroup::Omitted
+        } else if options.bool_or("sortTypesGroup", false) {
+            TypeGroup::Sorted
+        } else {
+            TypeGroup::Single
+        };
         for rank in groups.iter_mut().filter(|it| it.is_nan()) {
             *rank = (configured_groups.len() * 2) as f64;
         }
@@ -270,7 +283,7 @@ impl Rule for Order {
             newlines_between_types: newlines_of(options.str("newlines-between-types"))
                 .unwrap_or(newlines_between),
             excluded: excluded.iter().fold(0, |set, it| set | (1 << (*it as u16))),
-            sorts_types_group: is_type_in_groups && options.bool_or("sortTypesGroup", false),
+            type_group,
             consolidates_islands: options.str("consolidateIslands") == Some("inside-groups"),
             named: Named {
                 import: is_named("import"),
@@ -291,7 +304,6 @@ impl Rule for Order {
             distinct_group: options.bool_or("distinctGroup", true),
             warn_on_unassigned_imports: options.bool_or("warnOnUnassignedImports", false),
             groups,
-            is_type_in_groups,
             path_groups,
             max_position,
         }
@@ -468,10 +480,10 @@ fn find_out_of_order(ranks: &[f64]) -> Vec<usize> {
 
 /// `makeImportDescription`
 fn description_of(entry: &Entry) -> &'static str {
-    match (entry.entry_type, entry.is_type_export, entry.import_kind) {
-        (EntryType::Export, true, _) => "type export",
-        (EntryType::Export, false, _) => "export",
-        (_, _, ImportKind::Type) => "type import",
+    match (entry.entry_type, entry.import_kind) {
+        (EntryType::TypeExport, _) => "type export",
+        (EntryType::Export, _) => "export",
+        (_, ImportKind::Type) => "type import",
         _ => "import",
     }
 }
@@ -584,11 +596,12 @@ impl Order {
         types: &ImportTypes,
     ) -> Option<f64> {
         let is_excluded = |it: ImportType| self.excluded & (1 << (it as u16)) != 0;
-        let is_in_type_group = is_type_only && self.is_type_in_groups;
+        let is_in_type_group = is_type_only && self.type_group != TypeGroup::Omitted;
         let import_type = match entry_type {
             EntryType::ImportObject => ImportType::Object,
-            _ if is_in_type_group && !self.sorts_types_group => ImportType::Type,
-            _ => types.of_name(value, if entry_type == EntryType::Require { ModuleSystem::Require } else { ModuleSystem::Import }),
+            _ if is_type_only && self.type_group == TypeGroup::Single => ImportType::Type,
+            EntryType::Require => types.of_name(value, ModuleSystem::Require),
+            _ => types.of_name(value, ModuleSystem::Import),
         };
         let path_group_rank = || {
             let group = self.path_groups.iter().find(|it| it.glob.matches(value))?;
@@ -598,7 +611,7 @@ impl Order {
             !is_excluded(import_type) && !(is_in_type_group && is_excluded(ImportType::Type));
         let path_group_rank = if has_path_rank { path_group_rank() } else { None };
         let mut rank = path_group_rank.or_else(|| self.groups.get(import_type as usize).copied())?;
-        if is_type_only && self.sorts_types_group {
+        if is_type_only && self.type_group == TypeGroup::Sorted {
             rank = self.groups[ImportType::Type as usize] + rank / 10.0;
         }
         if entry_type == EntryType::Require {
@@ -656,7 +669,6 @@ impl Order {
                         alias: None,
                         entry_type,
                         import_kind: kind,
-                        is_type_export: false,
                         rank,
                         is_multiline: is_multiline(whole),
                     });
@@ -739,7 +751,7 @@ impl Order {
     fn check_newlines<'a>(&self, imported: &[Entry<'a>], cx: &Cx<'a, Self>) {
         use Newlines::{Always, AlwaysAndInsideGroups, Ignore, Never};
         let file = cx.file();
-        let sorts_types = self.sorts_types_group;
+        let sorts_types = self.type_group == TypeGroup::Sorted;
         let consolidates = self.consolidates_islands
             && (self.newlines_between == AlwaysAndInsideGroups
                 || self.newlines_between_types == AlwaysAndInsideGroups);
@@ -1128,13 +1140,15 @@ impl Order {
             value: Cow::Owned([name, b":", alias.unwrap_or_default()].concat()),
             display_name: Cow::Borrowed(name),
             alias,
-            entry_type,
+            entry_type: match entry_type {
+                EntryType::Export if is_type => EntryType::TypeExport,
+                entry_type => entry_type,
+            },
             import_kind: if entry_type == EntryType::Import {
                 kind
             } else {
                 ImportKind::Undefined
             },
-            is_type_export: entry_type == EntryType::Export && is_type,
             rank: match self.named.types {
                 NamedTypes::Mixed => 0.0,
                 NamedTypes::First => f64::from(!is_type),
@@ -1245,7 +1259,6 @@ impl Order {
                     alias: None,
                     entry_type: EntryType::Export,
                     import_kind: ImportKind::Undefined,
-                    is_type_export: false,
                     rank: 0.0,
                     is_multiline: false,
                 });

@@ -15,7 +15,7 @@ use super::flat::{ConfigError, LoadLocatedPlugin, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
-use super::{Config, ConfigObject, eslint8, presets};
+use super::{Config, ConfigObject, GlobalIgnores, eslint8, presets};
 use crate::context::Severity;
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Global};
@@ -797,7 +797,6 @@ struct Context<'c> {
     base_path: &'c [u8],
     /// `pluginBasePath`
     plugins_from: &'c [u8],
-    /// `type` is `"implicit-processor"`.
     kind: ElementType,
     /// The criteria of the enclosing overrides. All of them have to match.
     criteria: Vec<Criterion>,
@@ -887,7 +886,6 @@ struct Element<'c> {
     name: Vec<u8>,
     base_path: &'c [u8],
     criteria: Vec<Criterion>,
-    /// `type` is `"config"`.
     kind: ElementType,
     root: Option<bool>,
     env: Option<Json>,
@@ -1567,8 +1565,9 @@ impl<'c> Legacy<'_, '_, 'c> {
         let lines: Vec<&[u8]> = lines.iter().map(|it| &it[..]).collect();
         [&DOT_PATTERNS[..], &lines[..]].map(|lines| ConfigObject {
             base_path: Some(base_path.to_vec()),
-            ignore_lines: Some(IgnoreLines::of_eslint_8(lines)),
-            is_global_ignores: true,
+            global_ignores: Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_eslint_8(lines)),
+            }),
             ..ConfigObject::default()
         })
     }

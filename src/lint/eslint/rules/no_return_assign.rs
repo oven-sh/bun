@@ -1,3 +1,4 @@
+use crate::rules::array_callback_return::ReturnForm;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 
@@ -20,12 +21,15 @@ const ARROW_ASSIGNMENT: &Message =
 impl Rule for NoReturnAssign {
     const META: Meta = Meta::eslint("no-return-assign", Kind::Suggestion);
     const ON: On = On::new().exprs(&[ExprTag::Assign]);
-    /// The `return` statement or arrow function that returns an expression, and true if it's an arrow function.
-    type State<'a> = AncestorMemo<'a, Option<(Span, bool)>>;
+    /// The `return` statement or arrow function that returns an expression.
+    type State<'a> = AncestorMemo<'a, Option<(Span, ReturnForm)>>;
 
     fn new(options: &Options) -> Self {
         NoReturnAssign {
-            mode: if options.str(0).is_some_and(|mode| mode != "except-parens") { Mode::Always } else { Mode::ExceptParens },
+            mode: match options.str(0) {
+                None | Some("except-parens") => Mode::ExceptParens,
+                Some(_) => Mode::Always,
+            },
         }
     }
 
@@ -47,14 +51,16 @@ impl NoReturnAssign {
         // Nothing above a statement, a function or a class can be a `return` or an arrow function
         // without one of ESLint's sentinels in between.
         let found = cx.state.find(Node::Expr(e), |child, parent| match parent {
-            Node::Stmt(statement) if statement.tag() == StmtTag::Return => Some(Some((statement.span(), false))),
+            Node::Stmt(statement) if statement.tag() == StmtTag::Return => {
+                Some(Some((statement.span(), ReturnForm::Statement)))
+            }
             Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if Node::Expr(body) == child) => {
-                Some(Some((func.estree_span(), true)))
+                Some(Some((func.estree_span(), ReturnForm::Arrow)))
             }
             Node::Stmt(_) | Node::Func(_) | Node::Class(_) | Node::File(_) => Some(None),
             _ => None,
         });
-        let Some(Some((at, is_arrow))) = found else {
+        let Some(Some((at, form))) = found else {
             return;
         };
         // ESLint counts the call's parentheses in `f(a = 1)` as parentheses around the assignment. oxlint doesn't.
@@ -69,7 +75,11 @@ impl NoReturnAssign {
         if utils::is_assignment_target(e) {
             return;
         }
-        let report = cx.report(at, if is_arrow { ARROW_ASSIGNMENT } else { RETURN_ASSIGNMENT });
+        let message = match form {
+            ReturnForm::Arrow => ARROW_ASSIGNMENT,
+            ReturnForm::Statement => RETURN_ASSIGNMENT,
+        };
+        let report = cx.report(at, message);
         if cx.language().is_oxlint() {
             report.help(match self.mode {
                 Mode::Always => "Compute the value in a separate statement before returning it.",

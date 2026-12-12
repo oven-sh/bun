@@ -372,7 +372,6 @@ enum Layout {
     Pretty,
 }
 
-/// `is_spaced` puts spaces where `serde_json::to_string_pretty` has line breaks.
 #[optimize(size)]
 fn write_value(out: &mut Vec<u8>, value: &Json, layout: Layout) {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {

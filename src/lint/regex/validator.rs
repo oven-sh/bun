@@ -5,9 +5,8 @@
 //! A [`SyntaxError`] also carries `oxc_regular_expression`'s diagnostic for the pattern, for
 //! oxlint's `no-invalid-regexp`.
 
-use super::ast::{EscapeSet, Flags, INFINITY, ModifierFlags, Reference};
+use super::ast::{EscapeSet, Flags, INFINITY, LookaroundKind, ModifierFlags, Reference};
 use super::{unicode, wtf8};
-use crate::regex::ast::LookaroundKind;
 use bun_core::strings;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;

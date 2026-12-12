@@ -510,6 +510,12 @@ enum Flow<'a> {
     Unknown,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
+}
+
 impl<'a> Flow<'a> {
     fn or(self, other: Flow<'a>) -> Flow<'a> {
         match (self, other) {
@@ -1206,9 +1212,9 @@ impl<'a> Uses<'a> {
 
     /// True if the variable can be read after a `break` or a `continue`.
     fn is_read_after_jump(&mut self, jump: Stmt<'a>) -> bool {
-        let (label, is_break) = match jump.kind() {
-            StmtKind::Break(label) => (label, true),
-            StmtKind::Continue(label) => (label, false),
+        let (label, kind) = match jump.kind() {
+            StmtKind::Break(label) => (label, Jump::Break),
+            StmtKind::Continue(label) => (label, Jump::Continue),
             _ => return false,
         };
         let mut inner = jump;
@@ -1237,7 +1243,7 @@ impl<'a> Uses<'a> {
                     },
                     Some(label),
                 ) if it == label => {
-                    if is_break {
+                    if kind == Jump::Break {
                         return self.is_read_after(target);
                     }
                     while let StmtKind::Labeled { body: inner, .. } = body.kind() {
@@ -1245,8 +1251,8 @@ impl<'a> Uses<'a> {
                     }
                     return self.is_read_after_body(body);
                 }
-                (_, None) if is_loop && !is_break => return self.is_read_after_body(target),
-                (_, None) if is_break && (is_loop || target.tag() == StmtTag::Switch) => {
+                (_, None) if is_loop && kind == Jump::Continue => return self.is_read_after_body(target),
+                (_, None) if kind == Jump::Break && (is_loop || target.tag() == StmtTag::Switch) => {
                     return self.is_read_after(target);
                 }
                 _ => {}

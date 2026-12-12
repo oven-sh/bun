@@ -13,6 +13,14 @@ enum Mode {
     Ignore,
 }
 
+/// Where an expression container is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Place {
+    Attribute,
+    /// `has_adjacent`: `has_adjacent_jsx_expression_containers`.
+    Child { has_adjacent: bool },
+}
+
 /// Disallow unnecessary JSX expressions when literals alone are sufficient or enforce JSX expressions on literals in
 /// JSX children or attributes.
 pub struct JsxCurlyBracePresence {
@@ -85,8 +93,7 @@ impl JsxCurlyBracePresence {
         for value in jsx.attrs().iter().filter_map(get_prop_value) {
             match value {
                 AttributeValue::ExpressionContainer(inner) => {
-                    let (parent_is_attribute, has_adjacent) = (true, false);
-                    self.check_expression_container(inner, parent_is_attribute, has_adjacent, tool, cx);
+                    self.check_expression_container(inner, Place::Attribute, tool, cx);
                 }
                 // oxlint also requires braces around a fragment.
                 AttributeValue::Fragment(_) if tool == Tool::Eslint => {}
@@ -135,8 +142,7 @@ impl JsxCurlyBracePresence {
             follows_container = is_container(&child);
             match child {
                 JsxChild::Expr(inner) if follows_container => {
-                    let parent_is_attribute = false;
-                    self.check_expression_container(inner, parent_is_attribute, has_adjacent, tool, cx)
+                    self.check_expression_container(inner, Place::Child { has_adjacent }, tool, cx)
                 }
                 _ if self.children != Mode::Always => {}
                 JsxChild::Expr(text) if text.tag() == ExprTag::String => {
@@ -149,23 +155,19 @@ impl JsxCurlyBracePresence {
         }
     }
 
-    /// `inner`: the `a` in `{a}`. `has_adjacent`: `has_adjacent_jsx_expression_containers`.
-    fn check_expression_container<'a>(
-        &self,
-        inner: Expr<'a>,
-        parent_is_attribute: bool,
-        has_adjacent: bool,
-        tool: Tool,
-        cx: &Cx<'a, Self>,
-    ) {
+    /// `inner`: the `a` in `{a}`.
+    fn check_expression_container<'a>(&self, inner: Expr<'a>, place: Place, tool: Tool, cx: &Cx<'a, Self>) {
         // oxlint's AST has a node for parentheses.
         let Some(container) = inner.jsx_container_span().filter(|_| tool == Tool::Eslint || !inner.is_parenthesized()) else {
             return;
         };
-        let allowed = if parent_is_attribute { self.props } else { self.children };
+        let (allowed, has_adjacent) = match place {
+            Place::Attribute => (self.props, false),
+            Place::Child { has_adjacent } => (self.children, has_adjacent),
+        };
         // The text that replaces the braces and their content. `None` keeps the content.
         let replacement: Option<&'a [u8]> = match inner.kind() {
-            ExprKind::Jsx(jsx) if parent_is_attribute => {
+            ExprKind::Jsx(jsx) if place == Place::Attribute => {
                 // oxlint keeps the braces around an element that has a closing tag.
                 if self.prop_element_values(tool) != Mode::Never
                     || jsx.is_fragment()
@@ -184,7 +186,7 @@ impl JsxCurlyBracePresence {
             ExprKind::String(value) if allowed == Mode::Never => {
                 let raw_text = cx.slice(inner.span().shrink(1, 1));
                 if has_adjacent
-                    || is_allowed_string_like_in_container(raw_text, StringLike::Literal, parent_is_attribute, cx.file())
+                    || is_allowed_string_like_in_container(raw_text, StringLike::Literal, place, cx.file())
                 {
                     return;
                 }
@@ -197,22 +199,22 @@ impl JsxCurlyBracePresence {
                 // oxlint checks the cooked value.
                 let checked_text = if tool == Tool::Oxlint { string } else { template.raw(0) };
                 if has_adjacent
-                    || is_allowed_string_like_in_container(checked_text, StringLike::Template, parent_is_attribute, cx.file())
+                    || is_allowed_string_like_in_container(checked_text, StringLike::Template, place, cx.file())
                 {
                     return;
                 }
-                Some(if parent_is_attribute { checked_text } else { string })
+                Some(if place == Place::Attribute { checked_text } else { string })
             }
             _ => return,
         };
         // oxlint also looks for comments next to an element that's an attribute value.
-        let may_have_comments = tool == Tool::Eslint && parent_is_attribute && replacement.is_none();
+        let may_have_comments = tool == Tool::Eslint && place == Place::Attribute && replacement.is_none();
         if !may_have_comments && cx.file().comments_in(container).len() > 0 {
             return;
         }
         // oxlint reports what's inside the braces.
         let report = match tool {
-            Tool::Oxlint if replacement.is_none() && !parent_is_attribute => {
+            Tool::Oxlint if replacement.is_none() && place != Place::Attribute => {
                 cx.report(inner, UNNECESSARY).help("remove the curly braces")
             }
             Tool::Oxlint => cx.report(inner, UNNECESSARY),
@@ -220,12 +222,12 @@ impl JsxCurlyBracePresence {
         };
         report.fix(|fixer| match replacement {
             // oxlint keeps the whitespace between the braces and a child.
-            None if parent_is_attribute || tool == Tool::Eslint => vec![fixer.replace(container, inner.text())],
+            None if place == Place::Attribute || tool == Tool::Eslint => vec![fixer.replace(container, inner.text())],
             None => vec![
                 fixer.remove(Span::new(container.start, container.start + 1)),
                 fixer.remove(Span::new(container.end - 1, container.end)),
             ],
-            Some(string) if parent_is_attribute => {
+            Some(string) if place == Place::Attribute => {
                 let quote = if strings::contains_char(string, b'"') { b'\'' } else { b'"' };
                 let mut text = Vec::with_capacity(string.len() + 2);
                 // oxlint prints a JavaScript string.
@@ -270,9 +272,8 @@ fn escaped_in_braces(text: &[u8]) -> Vec<u8> {
 }
 
 /// Doesn't include the `has_adjacent_jsx_expression_containers` check. `s`: without the quotes.
-fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, is_prop: bool, file: &File) -> bool {
+fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, place: Place, file: &File) -> bool {
     let tool = file.language().tool();
-    let is_template = kind == StringLike::Template;
     // oxlint uses Rust's definition of whitespace, ESLint uses JavaScript's.
     let trimmed = if tool == Tool::Oxlint { strings::trim_unicode_whitespace(s) } else { strings::trim_js_whitespace(s) };
     // typescript-estree keeps `\r` in a template's text, and upstream only looks for `\n`.
@@ -281,15 +282,15 @@ fn is_allowed_string_like_in_container(s: &[u8], kind: StringLike, is_prop: bool
     !s.is_empty() && trimmed.is_empty()
         || strings::index_of_any(s, line_breaks).is_some()
         || next_html_entity(s).is_some()
-        || !is_prop && (strings::index_of_any(s, b"<>{}\\").is_some() || trimmed.len() != s.len())
-        || match (tool, is_template) {
+        || place != Place::Attribute && (strings::index_of_any(s, b"<>{}\\").is_some() || trimmed.len() != s.len())
+        || match (tool, kind) {
             (Tool::Oxlint, _) => {
-                has(b'"') && has(b'\'') && is_prop
-                    || (has(b'"') || has(b'\'')) && is_template && !is_prop
+                has(b'"') && has(b'\'') && place == Place::Attribute
+                    || (has(b'"') || has(b'\'')) && kind == StringLike::Template && place != Place::Attribute
                     || [&b"/*"[..], b"*/", b"\\n", b"\\r", b"\\u"].into_iter().any(|it| strings::contains(s, it))
             }
-            (Tool::Eslint, true) => has(b'\\') || has(b'"') || has(b'\'') || trimmed.len() != s.len(),
-            (Tool::Eslint, false) => has(b'\\') || strings::contains(s, b"/*"),
+            (Tool::Eslint, StringLike::Template) => has(b'\\') || has(b'"') || has(b'\'') || trimmed.len() != s.len(),
+            (Tool::Eslint, StringLike::Literal) => has(b'\\') || strings::contains(s, b"/*"),
         }
 }
 

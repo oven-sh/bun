@@ -27,13 +27,7 @@ fn can_be_computed(e: Expr<'_>) -> bool {
 
 /// Reports the `name` of `object.name`, which is a keyword. `member` is the `Dot`, or `None` for a name in a heritage
 /// clause.
-fn report_keyword<'a, R: Rule>(
-    cx: &Cx<'a, R>,
-    name: Ident<'a>,
-    member: Option<Expr<'a>>,
-    is_optional: bool,
-    is_after_let: bool,
-) {
+fn report_keyword<'a, R: Rule>(cx: &Cx<'a, R>, name: Ident<'a>, member: Option<Expr<'a>>, is_after_let: bool) {
     cx.report(name, USE_BRACKETS).data("key", name).fix(|fixer| {
         let file = fixer.file();
         // tsgolint adds the brackets even where they're a syntax error.
@@ -41,6 +35,7 @@ fn report_keyword<'a, R: Rule>(
             return None;
         }
         let dot = file.token_before(name)?;
+        let is_optional = member.is_some_and(Expr::is_optional);
         // A statement that starts with `let[` declares variables. tsgolint ignores comments.
         if (is_after_let && !is_optional) || file.comments_exist_between(dot, name) && !file.language().is_oxlint() {
             return None;
@@ -107,14 +102,14 @@ impl DotNotation {
     pub fn check_member_expression<'a, R: Rule>(&self, e: Expr<'a>, cx: &Cx<'a, R>) {
         match e.kind() {
             ExprKind::Index { .. } => self.check_computed_property(e, cx),
-            ExprKind::Dot { obj, name, chain }
+            ExprKind::Dot { obj, name, .. }
                 if !self.allows_keywords
                     && keywords::is_keyword(name.bytes())
                     // tsgolint listens for every PropertyAccessExpression, including a JSX tag name.
                     && (ast_utils::is_member_expression(e)
                         || (e.is_jsx_tag_name() && e.file().language().is_oxlint())) =>
             {
-                report_keyword(cx, name, Some(e), chain == Chain::Start, obj.is_ident("let"));
+                report_keyword(cx, name, Some(e), obj.is_ident("let"));
             }
             _ => {}
         }
@@ -132,7 +127,7 @@ impl DotNotation {
         for (i, part) in name.parts().enumerate().skip(1) {
             if keywords::is_keyword(part.bytes()) {
                 let is_after_let = i == 1 && name.first().is_some_and(|first| first.name().is("let"));
-                report_keyword(cx, part, None, false, is_after_let);
+                report_keyword(cx, part, None, is_after_let);
             }
         }
     }

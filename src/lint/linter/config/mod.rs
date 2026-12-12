@@ -105,12 +105,7 @@ use std::sync::Arc;
 struct Pattern {
     /// For ESLint, the pattern without its leading `!`s.
     matcher: bun_glob::Pattern,
-    /// The pattern starts with `!`.
-    is_negated: bool,
-    /// The pattern starts with an odd number of `!`, which inverts the result.
-    is_inverted: bool,
-    /// The pattern starts with `#`. minimatch treats it as a comment that matches nothing.
-    is_comment: bool,
+    prefix: Prefix,
     /// Directory paths end with `/`. minimatch lets `a` match `a/`, so ESLint patterns also try the path without the slash.
     matches_without_slash: bool,
     /// `*`, `!..`, `../*`, `../**`: it doesn't make ESLint lint a file that nothing else matches.
@@ -118,14 +113,31 @@ struct Pattern {
     /// Everything it matches ends with `.` and one of these, [packed](packed_extension). Empty if that can't be
     /// determined.
     extensions: SmallVec<[u64; 8]>,
-    /// It's `**/*.` plus `extensions`, so it gives the same answer for all files in a directory with the same
-    /// extension.
-    is_by_extension: bool,
-    /// It ends with `/**`, so it gives the same answer for all files in a directory.
-    matches_whole_directory: bool,
+    depends_on: DependsOn,
     /// For a pattern like `**/*{.,_}{test,spec}.{js,ts}`, which only tests the end of the file name and has more than
     /// one brace group: the parts after `**/*`, last one first, each with its alternatives. Otherwise empty.
     ending: Vec<SmallVec<[Box<[u8]>; 8]>>,
+}
+
+/// What a [`Pattern`] starts with.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Prefix {
+    None,
+    /// `#`. minimatch treats the pattern as a comment that matches nothing.
+    Comment,
+    /// An odd number of `!`, which inverts the result.
+    OddBangs,
+    EvenBangs,
+}
+
+/// What a [`Pattern`]'s answer for the files in one directory depends on.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DependsOn {
+    Name,
+    /// It's `**/*.` plus `extensions`, so files with the same extension get the same answer.
+    Extension,
+    /// It ends with `/**`, so all files get the same answer.
+    Directory,
 }
 
 /// [`Pattern::ending`] for a pattern without a leading `!`.
@@ -211,32 +223,41 @@ impl Pattern {
             raw_pattern => raw_pattern.to_vec(),
         };
         let bangs = normalized.iter().take_while(|it| **it == b'!').count();
-        let is_positive_pattern = bangs == 0 && !normalized.starts_with(b"#");
-        let extensions = match is_positive_pattern {
-            true => extensions_of(&normalized),
-            false => SmallVec::new(),
+        let prefix = match bangs {
+            0 if normalized.starts_with(b"#") => Prefix::Comment,
+            0 => Prefix::None,
+            _ if bangs % 2 == 1 => Prefix::OddBangs,
+            _ => Prefix::EvenBangs,
+        };
+        let extensions = match prefix {
+            Prefix::None => extensions_of(&normalized),
+            Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => SmallVec::new(),
         };
         Pattern {
             matcher: bun_glob::Pattern::with_dots(
                 &crate::glob::from_minimatch(&normalized[bangs..]),
                 bun_glob::Dots::SkipTraversal,
             ),
-            is_negated: bangs > 0,
-            is_inverted: bangs % 2 == 1,
-            is_comment: normalized.starts_with(b"#"),
+            prefix,
             matches_without_slash: true,
             is_universal: normalized == b"*"
                 || normalized.starts_with(b"!")
                 || normalized.ends_with(b"/*")
                 || normalized.ends_with(b"/**"),
-            is_by_extension: !extensions.is_empty()
+            depends_on: if !extensions.is_empty()
                 && normalized.starts_with(b"**/*.")
-                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4),
+                && bun_core::strings::last_index_of_char(&normalized, b'.') == Some(4)
+            {
+                DependsOn::Extension
+            } else if prefix == Prefix::None && normalized.ends_with(b"/**") {
+                DependsOn::Directory
+            } else {
+                DependsOn::Name
+            },
             extensions,
-            matches_whole_directory: is_positive_pattern && normalized.ends_with(b"/**"),
-            ending: match is_positive_pattern {
-                true => ending_of(&normalized),
-                false => Vec::new(),
+            ending: match prefix {
+                Prefix::None => ending_of(&normalized),
+                Prefix::Comment | Prefix::OddBangs | Prefix::EvenBangs => Vec::new(),
             },
         }
     }
@@ -255,14 +276,11 @@ impl Pattern {
     fn for_override(matcher: bun_glob::Pattern) -> Pattern {
         Pattern {
             matcher,
-            is_negated: false,
-            is_inverted: false,
-            is_comment: false,
+            prefix: Prefix::None,
             matches_without_slash: false,
             is_universal: true,
             extensions: SmallVec::new(),
-            is_by_extension: false,
-            matches_whole_directory: false,
+            depends_on: DependsOn::Name,
             ending: Vec::new(),
         }
     }
@@ -298,7 +316,11 @@ impl Pattern {
                 .matches_by_ending(path)
                 .unwrap_or_else(|| self.matcher.matches_candidate(path)),
         };
-        !self.is_comment && hit != (self.is_inverted && !flip_negate)
+        match self.prefix {
+            Prefix::Comment => false,
+            Prefix::OddBangs if !flip_negate => !hit,
+            Prefix::None | Prefix::OddBangs | Prefix::EvenBangs => hit,
+        }
     }
 }
 
@@ -309,12 +331,8 @@ struct ConfigObject {
     /// One of these lists has to match, with all of its patterns.
     files: Option<Vec<Vec<Pattern>>>,
     ignores: Option<Vec<Pattern>>,
-    /// oxlint's or ESLint 8's `ignorePatterns`, used in place of `ignores`.
-    ignore_lines: Option<IgnoreLines>,
-    /// It only has `ignores`, so what it ignores is ignored globally.
-    is_global_ignores: bool,
-    /// oxlint's `ignorePatterns`, which don't apply outside the base path.
-    ignores_inside_only: bool,
+    /// Set if what it ignores is ignored globally.
+    global_ignores: Option<GlobalIgnores>,
     language_options: Json,
     linter_options: Json,
     /// Set if `settings` is an object. Files for which no other object has settings share this `Arc`.
@@ -353,26 +371,31 @@ struct ConfigObject {
     without_rules: Vec<Plugin>,
 }
 
+struct GlobalIgnores {
+    /// oxlint's or ESLint 8's `ignorePatterns`, used in place of `ignores`. `None` if the object only has `ignores`.
+    lines: Option<IgnoreLines>,
+}
+
 impl ConfigObject {
     /// True if only the file's directory determines whether it applies.
     fn depends_only_on_directory(&self) -> bool {
         let mut patterns = self.files.iter().flatten().flatten();
         self.files.is_some()
             && self.ignores.is_none()
-            && patterns.all(|it| it.matches_whole_directory)
+            && patterns.all(|it| it.depends_on == DependsOn::Directory)
     }
 
     /// The [`BeforeName`] of the entries of `directory` (absolute) relative to its own base path, if it has one.
     /// `before_name` is the one for [`Config::relative`].
     fn see(&self, config: &Config, directory: &[u8], before_name: &[u8]) -> BeforeName {
         let base_path = self.base_path.as_ref()?;
-        match self.is_global_ignores {
+        match self.global_ignores {
             // Computed the same way as in `is_ignored_globally_as`.
-            true => paths::relative_to_base_before_name(
+            Some(_) => paths::relative_to_base_before_name(
                 base_path,
                 &paths::resolve(&config.base_path, before_name),
             ),
-            false => paths::relative_to_base_before_name(base_path, directory),
+            None => paths::relative_to_base_before_name(base_path, directory),
         }
     }
 
@@ -399,9 +422,7 @@ impl Default for ConfigObject {
             base_path: None,
             files: None,
             ignores: None,
-            ignore_lines: None,
-            is_global_ignores: false,
-            ignores_inside_only: false,
+            global_ignores: None,
             language_options: Json::Null,
             linter_options: Json::Null,
             settings: None,
@@ -509,7 +530,7 @@ struct ExtensionMatches {
 
 /// The possible starts of a path that all of `patterns` match. One pattern that determines them is enough.
 fn heads_of(patterns: &[Pattern]) -> Option<Vec<&[u8]>> {
-    let is_plain_pattern = |it: &&Pattern| !it.is_inverted && !it.is_comment;
+    let is_plain_pattern = |it: &&Pattern| matches!(it.prefix, Prefix::None | Prefix::EvenBangs);
     patterns
         .iter()
         .filter(is_plain_pattern)
@@ -577,10 +598,9 @@ impl Heads {
         }
         let (mut by_name, mut follows) = (Vec::new(), true);
         for (at, object) in objects.iter().enumerate() {
-            follows &= object.ignores.is_none() || object.is_global_ignores;
+            follows &= object.ignores.is_none() || object.global_ignores.is_some();
             for (element, patterns) in object.files.iter().flatten().enumerate() {
-                let looks_at_name =
-                    |it: &&Pattern| !it.is_by_extension && !it.matches_whole_directory;
+                let looks_at_name = |it: &&Pattern| it.depends_on == DependsOn::Name;
                 for (pattern, _) in patterns
                     .iter()
                     .enumerate()
@@ -734,9 +754,18 @@ pub struct Within<'c> {
     missing_frameworks: Frameworks,
 }
 
-/// For objects that are [about directories](ConfigObject::depends_only_on_directory), by index: whether the object
-/// applies to the directory's files, and whether that makes ESLint lint them.
-type DirectoryVerdicts = std::cell::RefCell<SmallVec<[(u32, bool, bool); 2]>>;
+/// What an object means for a file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Effect {
+    None,
+    Applies,
+    /// It applies, and that makes ESLint lint the file.
+    MakesLinted,
+}
+
+/// For objects that are [about directories](ConfigObject::depends_only_on_directory), by index: what the object means
+/// for the directory's files.
+type DirectoryVerdicts = std::cell::RefCell<SmallVec<[(u32, Effect); 2]>>;
 
 /// Cached [`Config::matching`] results for the directory's files, keyed by [`Heads::name_match_key`].
 type Known = std::cell::RefCell<Vec<(NameMatchKey, Option<Indices>)>>;
@@ -759,10 +788,10 @@ impl Entry<'_> {
         Some([objects.get(at)?.1.as_deref()?, self.name].concat())
     }
 
-    fn directory_verdict(&self, index: usize) -> Option<(bool, bool)> {
+    fn directory_verdict(&self, index: usize) -> Option<Effect> {
         let verdicts = self.directory_verdicts.borrow();
         let found = verdicts.iter().find(|it| it.0 as usize == index)?;
-        Some((found.1, found.2))
+        Some(found.1)
     }
 }
 
@@ -900,9 +929,11 @@ impl Within<'_> {
 /// `shouldIgnorePath` for the `ignores` of one object.
 fn is_ignored_by(ignores: &[Pattern], path: &Candidate, mut is_ignored: bool) -> bool {
     for pattern in ignores {
-        match (is_ignored, pattern.is_negated) {
-            (false, false) => is_ignored = pattern.matches(path, false),
-            (true, true) => is_ignored = !pattern.matches(path, true),
+        match (is_ignored, pattern.prefix) {
+            (false, Prefix::None | Prefix::Comment) => is_ignored = pattern.matches(path, false),
+            (true, Prefix::OddBangs | Prefix::EvenBangs) => {
+                is_ignored = !pattern.matches(path, true)
+            }
             _ => {}
         }
     }
@@ -1069,13 +1100,18 @@ impl Config {
         let is_outside = relative.starts_with(b"/");
         let skipped = self.dot_patterns.filter(|_| dotfiles == Dotfiles::Linted);
         let objects = self.objects.iter().enumerate();
-        for (index, object) in objects.filter(|it| it.1.is_global_ignores) {
-            if is_outside && object.ignores_inside_only || skipped == Some(index) {
+        for (index, object) in objects {
+            let Some(GlobalIgnores { lines }) = &object.global_ignores else {
+                continue;
+            };
+            if is_outside && lines.as_ref().is_some_and(IgnoreLines::applies_inside_only)
+                || skipped == Some(index)
+            {
                 continue;
             }
             let ignores = object.ignores.as_deref().unwrap_or_default();
             let Some(base_path) = &object.base_path else {
-                is_ignored = match &object.ignore_lines {
+                is_ignored = match lines {
                     Some(lines) => lines.is_ignored(relative, is_ignored),
                     None => is_ignored_by(ignores, parts, is_ignored),
                 };
@@ -1092,7 +1128,7 @@ impl Config {
             if relative.ends_with(b"/") {
                 own.push(b'/');
             }
-            is_ignored = match &object.ignore_lines {
+            is_ignored = match lines {
                 Some(lines) => lines.is_ignored(&own, is_ignored),
                 None => is_ignored_by(ignores, &Candidate::new(&own), is_ignored),
             };
@@ -1302,13 +1338,11 @@ impl Config {
             // Already computed for another file in the directory.
             let directory_entry =
                 entry.filter(|_| has_bit(&self.heads.directory_only_objects, index));
-            if let Some((applies, is_linted)) =
-                directory_entry.and_then(|it| it.directory_verdict(index))
-            {
-                if applies {
+            if let Some(effect) = directory_entry.and_then(|it| it.directory_verdict(index)) {
+                if effect != Effect::None {
                     matching.push(index as u32);
                 }
-                is_matched |= is_linted;
+                is_matched |= effect == Effect::MakesLinted;
                 continue;
             }
             let own = object.base_path.as_ref().map(|base_path| {
@@ -1323,11 +1357,13 @@ impl Config {
                 continue;
             }
             let ignores = object.ignores.as_deref();
-            // Returns whether the object applies, and whether that makes ESLint lint the file.
-            let status = |parts: &Candidate| -> (bool, bool) {
+            let status = |parts: &Candidate| -> Effect {
                 let Some(files) = &object.files else {
                     let is_ignored = || ignores.is_some_and(|it| is_ignored_by(it, parts, false));
-                    return (!object.is_global_ignores && !is_ignored(), false);
+                    return match object.global_ignores.is_none() && !is_ignored() {
+                        true => Effect::Applies,
+                        false => Effect::None,
+                    };
                 };
                 let can_match = (files.iter().enumerate())
                     .filter(|it| {
@@ -1337,19 +1373,19 @@ impl Config {
                     })
                     .map(|it| it.1);
                 let is_universal = |all: &&Vec<Pattern>| all.iter().all(|it| it.is_universal);
-                match path_matches(
+                if path_matches(
                     can_match.clone().filter(|it| !is_universal(it)),
                     ignores,
                     parts,
                 ) {
-                    true => (true, true),
-                    false => (
-                        path_matches(can_match.filter(is_universal), ignores, parts),
-                        false,
-                    ),
+                    Effect::MakesLinted
+                } else if path_matches(can_match.filter(is_universal), ignores, parts) {
+                    Effect::Applies
+                } else {
+                    Effect::None
                 }
             };
-            let (applies, is_linted) = match &own {
+            let effect = match &own {
                 Some(own) => status(&Candidate::new(own)),
                 None => status(parts),
             };
@@ -1357,12 +1393,12 @@ impl Config {
                 entry
                     .directory_verdicts
                     .borrow_mut()
-                    .push((index as u32, applies, is_linted));
+                    .push((index as u32, effect));
             }
-            if applies {
+            if effect != Effect::None {
                 matching.push(index as u32);
             }
-            is_matched |= is_linted;
+            is_matched |= effect == Effect::MakesLinted;
         }
         (is_matched || !must_match).then_some(matching)
     }

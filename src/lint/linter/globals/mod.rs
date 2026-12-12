@@ -9,7 +9,7 @@
 //! | `variable.eslintExplicitGlobal` | `!variable.comments.is_empty()` |
 //! | `variable.eslintExplicitGlobalComments` | [`GlobalVariable::comments`] |
 //! | `variable.eslintExported` | [`GlobalVariable::is_exported`] |
-//! | `variable instanceof ImplicitLibVariable` | [`GlobalVariable::is_in_lib`] |
+//! | `variable instanceof ImplicitLibVariable` | [`GlobalVariable::lib`] |
 //! | `variable.isTypeVariable`, `isValueVariable` | [`GlobalVariable::is_type`], [`GlobalVariable::is_value`] |
 //! | the variables with `eslintExplicitGlobal` | [`File::globals_in_comments`] |
 //! | `astUtils.getNameLocationInGlobalDirectiveComment` | [`File::name_in_global_comment`] |
@@ -415,15 +415,20 @@ pub struct GlobalVariable<'f> {
     pub is_type: bool,
     /// typescript-eslint's `variable.isValueVariable`.
     pub is_value: bool,
-    /// A TypeScript library defines it, whether or not anything else does: typescript-eslint's
-    /// `variable instanceof ImplicitLibVariable`.
-    pub is_in_lib: bool,
-    /// Only a TypeScript library defines it.
-    pub is_only_in_lib: bool,
+    pub lib: LibDefinition,
     /// A reference only resolves to it if the reference's kind (type or value) matches the variable's.
     pub(crate) checks_reference_kind: bool,
     /// ESLint's `variable.eslintExported`, which also sets `variable.eslintUsed`: an `/* exported */` comment lists it.
     pub is_exported: bool,
+}
+
+/// Whether a TypeScript library defines a variable: typescript-eslint's `variable instanceof ImplicitLibVariable`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LibDefinition {
+    Absent,
+    /// Something else defines it too.
+    Shared,
+    Sole,
 }
 
 /// What a reference asks a name for.
@@ -434,14 +439,13 @@ pub enum Meaning {
 }
 
 impl GlobalVariable<'_> {
-    /// True if a reference resolves to it. `is_type` tells whether the reference is in a type.
+    /// True if a reference that asks for `meaning` resolves to it.
     #[inline]
     pub fn accepts(&self, meaning: Meaning) -> bool {
         !self.checks_reference_kind
-            || if meaning == Meaning::Type {
-                self.is_type
-            } else {
-                self.is_value
+            || match meaning {
+                Meaning::Value => self.is_value,
+                Meaning::Type => self.is_type,
             }
     }
 }
@@ -510,8 +514,7 @@ impl<'a> File<'a> {
                 comments: &[],
                 is_type: found.is_type,
                 is_value: found.is_value,
-                is_in_lib: false,
-                is_only_in_lib: false,
+                lib: LibDefinition::Absent,
                 checks_reference_kind: true,
                 is_exported,
             });
@@ -525,8 +528,7 @@ impl<'a> File<'a> {
                 is_type: lib & TYPE != 0,
                 // oxlint has no libraries, so `Temporal` isn't defined.
                 is_value: lib & VALUE != 0 && !self.language().is_oxlint(),
-                is_in_lib: true,
-                is_only_in_lib: true,
+                lib: LibDefinition::Sole,
                 // `Promise` and `Symbol` are only types in typescript-eslint's libraries. Before ESLint 10, a reference
                 // that typescript-eslint left unresolved resolves to any global variable with its name.
                 checks_reference_kind: self.language().eslint_major >= 10,
@@ -538,8 +540,10 @@ impl<'a> File<'a> {
                 comments: comment.map_or(&[], |it| &it.comments),
                 is_type: lib == 0 || lib & TYPE != 0,
                 is_value: lib == 0 || lib & VALUE != 0,
-                is_in_lib: lib != 0,
-                is_only_in_lib: false,
+                lib: match lib {
+                    0 => LibDefinition::Absent,
+                    _ => LibDefinition::Shared,
+                },
                 checks_reference_kind: false,
                 is_exported,
             }),

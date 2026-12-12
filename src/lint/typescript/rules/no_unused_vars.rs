@@ -1,5 +1,6 @@
 use bun_core::strings;
 use bun_lint::ast::walk::{Visitor, walk_node};
+use bun_lint::linter::globals::LibDefinition;
 use bun_lint::prelude::*;
 use bun_lint::semantic::DeclarationKinds;
 use bun_lint::types::IdMap;
@@ -2027,7 +2028,7 @@ impl NoUnusedVars {
                 continue;
             };
             // A name that a script also declares has definitions, and is checked through those.
-            if variable.is_in_lib
+            if variable.lib != LibDefinition::Absent
                 || variable.is_exported
                 || file.is_global_marked_used(name)
                 || file.scope().get_bytes(name).is_some()

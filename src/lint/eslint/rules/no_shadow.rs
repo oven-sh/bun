@@ -20,8 +20,8 @@ const NO_ENUM_SHADOW: &Message = &Message::new(
     "Enum members are added to the enum scope, so references to '{{name}}' in enum member initializers resolve to this member instead of the declaration in the upper scope on line {{shadowedLine}} column {{shadowedColumn}}.",
 );
 
-/// Selects ESLint's or typescript-eslint's `no-shadow`. They differ in the default of `hoist` and in how they detect
-/// the exceptions for TypeScript syntax.
+/// Selects ESLint's or typescript-eslint's version of a rule. Their `no-shadow` rules differ in the default of `hoist`
+/// and in how they detect the exceptions for TypeScript syntax.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Dialect {
     Eslint,
@@ -63,6 +63,14 @@ struct Variable<'a> {
     is_value: bool,
     /// ESLint's `isDuplicatedClassNameVariable`: a class declaration's name, in the class's own scope.
     is_duplicated_class_name: bool,
+}
+
+/// What a symbol's name resolves to outside its scope.
+#[derive(Copy, Clone)]
+enum Shadowed<'a> {
+    Symbol(Symbol<'a>),
+    /// With `builtinGlobals`. `is_value` is false if it's only a type from a TypeScript library.
+    Global { is_value: bool },
 }
 
 /// Per-file caches.
@@ -551,22 +559,14 @@ impl Checker {
     }
 
     /// ESLint's `isFunctionTypeParameterNameValueShadow`.
-    fn is_function_type_parameter_name_value_shadow(
-        &self,
-        variable: &Variable,
-        shadowed: Option<&Variable>,
-        is_global_value: bool,
-    ) -> bool {
+    fn is_function_type_parameter_name_value_shadow(&self, variable: &Variable, shadows_value: bool) -> bool {
         if !self.ignore_function_type_parameter_name_value_shadow {
             return false;
         }
         let mut definitions = variable.symbol.declarations();
         match self.dialect {
             Dialect::Eslint => definitions.any(is_defined_by_function_without_body),
-            Dialect::TypeScriptEslint => {
-                shadowed.map_or(is_global_value, |shadowed| shadowed.is_value)
-                    && definitions.all(is_defined_by_function_without_body)
-            }
+            Dialect::TypeScriptEslint => shadows_value && definitions.all(is_defined_by_function_without_body),
         }
     }
 
@@ -617,14 +617,11 @@ impl Checker {
         }
     }
 
-    /// `shadowed` is what `symbol`'s name resolves to outside its scope. `None` means a global variable (with
-    /// `builtinGlobals`), and `is_global_value` is false if that's only a type from a TypeScript library.
     fn check_variable<'a, R: Rule>(
         &self,
         cx: &Cx<'a, R>,
         symbol: Symbol<'a>,
-        shadowed: Option<Symbol<'a>>,
-        is_global_value: bool,
+        shadowed: Shadowed<'a>,
         caches: &mut Caches<'a>,
     ) {
         let name = symbol.name();
@@ -634,24 +631,20 @@ impl Checker {
         let Some(variable) = Variable::new(symbol, caches) else {
             return;
         };
-        let shadowed = match shadowed {
-            Some(shadowed) => match Variable::new(shadowed, caches) {
-                Some(shadowed) => Some(shadowed),
+        let (shadowed, shadows_value) = match shadowed {
+            Shadowed::Symbol(shadowed) => match Variable::new(shadowed, caches) {
+                Some(shadowed) => (Some(shadowed), shadowed.is_value),
                 // `arguments` or a quoted enum member, which hides anything further out.
                 None => return,
             },
-            None => None,
+            Shadowed::Global { is_value } => (None, is_value),
         };
         let file = cx.file();
         if is_global_augmentation(variable.scope, &caches.global_augmentations)
             || variable.is_duplicated_class_name
             || self.is_declare_in_dts_file(file, &variable)
             || self.is_type_value_shadow(&variable, shadowed.as_ref())
-            || self.is_function_type_parameter_name_value_shadow(
-                &variable,
-                shadowed.as_ref(),
-                is_global_value,
-            )
+            || self.is_function_type_parameter_name_value_shadow(&variable, shadows_value)
             || file.language().is_oxlint()
                 && self.ignore_function_type_parameter_name_value_shadow
                 && is_declared_in_function_without_body(
@@ -751,13 +744,15 @@ impl Checker {
                 } else {
                     None
                 };
-                let global = match shadowed {
-                    None if self.builtin_globals => file.global(name.bytes()),
-                    _ => None,
+                let shadowed = match shadowed {
+                    Some(shadowed) => Some(Shadowed::Symbol(shadowed)),
+                    None if self.builtin_globals => {
+                        file.global(name.bytes()).map(|it| Shadowed::Global { is_value: it.is_value })
+                    }
+                    None => None,
                 };
-                if shadowed.is_some() || global.is_some() {
-                    let is_global_value = global.is_none_or(|it| it.is_value);
-                    self.check_variable(cx, symbol, shadowed, is_global_value, &mut caches);
+                if let Some(shadowed) = shadowed {
+                    self.check_variable(cx, symbol, shadowed, &mut caches);
                 }
             }
         }

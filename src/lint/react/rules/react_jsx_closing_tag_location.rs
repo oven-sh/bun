@@ -29,7 +29,9 @@ impl Rule for JsxClosingTagLocation {
 
     fn new(options: &Options) -> Self {
         let location = options.str(0).or_else(|| options.object(0).str("location"));
-        JsxClosingTagLocation { alignment: if location == Some("line-aligned") { Location::LineAligned } else { Location::TagAligned } }
+        JsxClosingTagLocation {
+            alignment: if location == Some("line-aligned") { Location::LineAligned } else { Location::TagAligned },
+        }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {

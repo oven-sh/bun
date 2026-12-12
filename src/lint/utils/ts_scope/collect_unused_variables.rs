@@ -13,6 +13,7 @@ use crate::ast::{
     ModuleName, Name, Node, Param, Pat, PatKind, PatProp, PropKind, Stmt, StmtKind, StmtTag,
     TypeKind, TypeTag, UnOp, VarDecl,
 };
+use crate::linter::globals::LibDefinition;
 use crate::semantic::{
     Declaration, DeclarationKinds, Reference, ReferenceFlags, Scope, ScopeKind, Symbol,
 };
@@ -1171,7 +1172,7 @@ fn collect<'a>(
             && symbol.scope().kind() == ScopeKind::Global
             && file
                 .global(symbol.name().bytes())
-                .is_some_and(|it| it.is_in_lib)
+                .is_some_and(|it| it.lib != LibDefinition::Absent)
         {
             continue;
         }

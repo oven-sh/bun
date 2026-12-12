@@ -34,6 +34,7 @@ use super::wire::{self, push_list};
 use crate::ast::{File, Node};
 use crate::estree::{Dialect, Field, NodeType, VNode, Value};
 use crate::language::{Global, SourceType, Tool};
+use crate::linter::globals::LibDefinition;
 use crate::semantic::{Declaration, DeclarationKind, Reference, ReferenceFlags, Scope, ScopeKind};
 use crate::span::Span;
 use crate::utils::estree_compat::normalize;
@@ -851,7 +852,7 @@ fn group(keys: &[u32], values: &[u32], count: usize, lists: &mut Vec<u32>) -> Ve
 /// A file's scope data while it's being built.
 struct Builder<'t, 'a> {
     tree: Tree<'t, 'a>,
-    /// The scopes follow `eslint-scope`. Otherwise they follow typescript-eslint.
+    /// With espree the scopes follow `eslint-scope`. Otherwise they follow typescript-eslint.
     dialect: Dialect,
     tool: Tool,
     scopes: Vec<ScopeRecord>,
@@ -1053,8 +1054,8 @@ impl<'t, 'a> Builder<'t, 'a> {
                     | (u32::from(global.is_value) * IS_VALUE)
                     | (u32::from(global.is_exported) * (IS_USED | IS_EXPORTED))
                     | (u32::from(global.is_writable) * IS_WRITABLE)
-                    | (u32::from(global.is_in_lib) * IS_IN_LIB)
-                    | (u32::from(!global.is_only_in_lib) * IS_CONFIGURED);
+                    | (u32::from(global.lib != LibDefinition::Absent) * IS_IN_LIB)
+                    | (u32::from(global.lib != LibDefinition::Sole) * IS_CONFIGURED);
                 self.referenced_globals
                     .push((self.references.len() as u32, flags));
             }
@@ -1994,11 +1995,7 @@ pub(super) fn write<'t, 'a>(
     let _scopes = file.with_eslint_scopes();
     let mut builder = Builder {
         tree: Tree::new(numbered),
-        dialect: if Dialect::of(file) == Dialect::Espree {
-            Dialect::Espree
-        } else {
-            Dialect::TypeScript
-        },
+        dialect: Dialect::of(file),
         tool: file.language().tool(),
         scopes: Vec::new(),
         declared: 0,

@@ -31,18 +31,22 @@ use crate::rule::NodeTags;
 /// A field of a node type.
 pub(crate) struct FieldEntry {
     pub(crate) field: Field,
-    /// True if it's one of the visitor keys, so a traversal visits it.
-    pub(crate) is_child: bool,
-    /// True if its value can have the same [`VNode::base`] as the node.
-    pub(crate) is_part: bool,
-    /// Only typescript-estree has it.
-    pub(crate) is_typescript_only: bool,
-    /// Only espree has it.
-    pub(crate) is_espree_only: bool,
-    /// True if it isn't enumerable.
-    pub(crate) is_hidden: bool,
+    pub(crate) role: Role,
+    /// The only parser that has it. `None` if both do.
+    pub(crate) only_in: Option<Dialect>,
     /// Computes its value for a node of that type.
     pub(crate) get: for<'a> fn(VNode<'a>) -> Value<'a>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// One of the visitor keys, so a traversal visits it.
+    Node,
+    /// A visitor key whose value can have the same [`VNode::base`] as the node.
+    Part,
+    Data,
+    /// It isn't enumerable.
+    Hidden,
 }
 
 /// Passes the value that `get` returns to `sink`. `None` means a `?` in `get` bailed out.
@@ -85,11 +89,8 @@ macro_rules! estree_schema {
                     $(NodeType::$name => &[$(
                         FieldEntry {
                             field: Field::$field,
-                            is_child: estree_schema!(@is_child $row),
-                            is_part: estree_schema!(@is_part $row),
-                            is_typescript_only: estree_schema!(@is_typescript_only $row),
-                            is_espree_only: estree_schema!(@is_espree_only $row),
-                            is_hidden: estree_schema!(@is_hidden $row),
+                            role: estree_schema!(@role $row),
+                            only_in: estree_schema!(@only_in $row),
                             get: {
                                 fn get<'a>($v: VNode<'a>) -> Value<'a> {
                                     let _ = $v;
@@ -106,12 +107,12 @@ macro_rules! estree_schema {
             /// the order of [`NodeType::fields`]. Same as calling each field's `get`, but cheaper, because there are no
             /// table lookups.
             #[inline(never)]
-            pub(crate) fn emit_fields<'a>(self, v: VNode<'a>, is_espree: bool, sink: &mut impl Sink<'a>) {
+            pub(crate) fn emit_fields<'a>(self, v: VNode<'a>, dialect: Dialect, sink: &mut impl Sink<'a>) {
                 match self {
                     $(NodeType::$name => {
                         let $v = v;
-                        let _ = ($v, is_espree, &mut *sink);
-                        $(estree_schema!(@emit $row is_espree, emit(|| Some($value), sink));)*
+                        let _ = ($v, dialect, &mut *sink);
+                        $(estree_schema!(@emit $row dialect, emit(|| Some($value), sink));)*
                     })*
                 }
             }
@@ -125,35 +126,28 @@ macro_rules! estree_schema {
             }
         }
     };
-    (@emit ts_hidden $is_espree:ident, $emit:expr) => {};
-    (@emit es_data $is_espree:ident, $emit:expr) => { if $is_espree { $emit } };
-    (@emit ts_node $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit ts_part $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit ts_data $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit $row:ident $is_espree:ident, $emit:expr) => { $emit };
-    (@is_child node) => { true };
-    (@is_child ts_node) => { true };
-    (@is_child part) => { true };
-    (@is_child ts_part) => { true };
-    (@is_part part) => { true };
-    (@is_part ts_part) => { true };
-    (@is_part $row:ident) => { false };
-    (@is_child data) => { false };
-    (@is_child ts_data) => { false };
-    (@is_child es_data) => { false };
-    (@is_child ts_hidden) => { false };
-    (@is_hidden ts_hidden) => { true };
-    (@is_hidden $row:ident) => { false };
-    (@is_typescript_only ts_hidden) => { true };
-    (@is_espree_only es_data) => { true };
-    (@is_espree_only $row:ident) => { false };
-    (@is_typescript_only es_data) => { false };
-    (@is_typescript_only node) => { false };
-    (@is_typescript_only data) => { false };
-    (@is_typescript_only part) => { false };
-    (@is_typescript_only ts_part) => { true };
-    (@is_typescript_only ts_node) => { true };
-    (@is_typescript_only ts_data) => { true };
+    (@emit ts_hidden $dialect:ident, $emit:expr) => {};
+    (@emit es_data $dialect:ident, $emit:expr) => { if $dialect == Dialect::Espree { $emit } };
+    (@emit ts_node $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit ts_part $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit ts_data $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit $row:ident $dialect:ident, $emit:expr) => { $emit };
+    (@role node) => { Role::Node };
+    (@role ts_node) => { Role::Node };
+    (@role part) => { Role::Part };
+    (@role ts_part) => { Role::Part };
+    (@role data) => { Role::Data };
+    (@role ts_data) => { Role::Data };
+    (@role es_data) => { Role::Data };
+    (@role ts_hidden) => { Role::Hidden };
+    (@only_in node) => { None };
+    (@only_in part) => { None };
+    (@only_in data) => { None };
+    (@only_in es_data) => { Some(Dialect::Espree) };
+    (@only_in ts_node) => { Some(Dialect::TypeScript) };
+    (@only_in ts_part) => { Some(Dialect::TypeScript) };
+    (@only_in ts_data) => { Some(Dialect::TypeScript) };
+    (@only_in ts_hidden) => { Some(Dialect::TypeScript) };
 }
 
 /// Evaluates `$value` for the statement, expression or type that `$v` is made from, if its kind matches `$kind`.

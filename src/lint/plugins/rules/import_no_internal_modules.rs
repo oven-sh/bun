@@ -60,8 +60,8 @@ impl Rule for NoInternalModules {
 
     fn new(options: &Options) -> Self {
         let options = options.object(0);
-        let mode = if options.has("forbid") { Mode::Forbid } else { Mode::Allow };
-        let globs = options.array(if mode == Mode::Forbid { "forbid" } else { "allow" }).iter().filter_map(Json::as_str);
+        let (mode, key) = if options.has("forbid") { (Mode::Forbid, "forbid") } else { (Mode::Allow, "allow") };
+        let globs = options.array(key).iter().filter_map(Json::as_str);
         NoInternalModules {
             visitor: Visitor::of(Systems { esmodule: true, commonjs: true, amd: false }),
             regexps: globs.map(Glob::new).collect(),

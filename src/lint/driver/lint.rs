@@ -18,8 +18,8 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion, apply_fixes,
-    is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, Ending, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion,
+    apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -807,11 +807,10 @@ impl Context<'_, '_> {
                     &|message| self.should_fix(message),
                     verify,
                 );
-                if report.is_circular {
-                    on_circular_fixes(path_to_verify);
-                }
-                if let Some(rules) = report.broken_by {
-                    self.note_broken_fixes(path_to_verify, rules);
+                match report.ending {
+                    Ending::Finished => {}
+                    Ending::Circular => on_circular_fixes(path_to_verify),
+                    Ending::BrokenBy(rules) => self.note_broken_fixes(path_to_verify, rules),
                 }
                 (report.result, report.output, report.is_fixed, report.fixes)
             }

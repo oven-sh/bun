@@ -143,10 +143,10 @@ fn reprint_as_two_imports(fixer: Fixer, import: Import) -> Fix {
     let (types, values): (Specifiers, Specifiers) = import.named().iter().partition(|it| it.is_type_only());
     let mut import_source = Vec::new();
     if import.default().is_some() || !values.is_empty() {
-        gen_import_declaration(import, import.default(), &values, false, &mut import_source);
+        gen_import_declaration(import, ImportKind::Value, &values, &mut import_source);
         import_source.push(b'\n');
     }
-    gen_import_declaration(import, None, &types, true, &mut import_source);
+    gen_import_declaration(import, ImportKind::Type, &types, &mut import_source);
     fixer.replace(import.stmt(), import_source)
 }
 
@@ -159,9 +159,21 @@ fn print_module_export_name(name: Ident, out: &mut Vec<u8>) {
     }
 }
 
-/// Prints what `oxc_codegen` prints for an import of `default` and `named` from `import`'s module, with its attributes.
-fn gen_import_declaration(import: Import, default: Option<Ident>, named: &[ImportSpec], is_type: bool, out: &mut Vec<u8>) {
-    out.extend_from_slice(if is_type { "import type " } else { "import " }.as_bytes());
+/// oxc's `ImportOrExportKind`.
+#[derive(Copy, Clone)]
+enum ImportKind {
+    /// It includes the default import.
+    Value,
+    Type,
+}
+
+/// Prints what `oxc_codegen` prints for an import of `named` from `import`'s module, with its attributes.
+fn gen_import_declaration(import: Import, kind: ImportKind, named: &[ImportSpec], out: &mut Vec<u8>) {
+    let (keywords, default) = match kind {
+        ImportKind::Value => ("import ", import.default()),
+        ImportKind::Type => ("import type ", None),
+    };
+    out.extend_from_slice(keywords.as_bytes());
     if let Some(default) = default {
         out.extend_from_slice(default.bytes());
         out.extend_from_slice(if named.is_empty() { " " } else { ", " }.as_bytes());

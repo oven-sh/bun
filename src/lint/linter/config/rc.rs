@@ -13,7 +13,7 @@ mod categories;
 use super::flat::{ConfigError, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
-use super::{Config, ConfigObject, Pattern, oxlint_options, presets, shape};
+use super::{Config, ConfigObject, GlobalIgnores, Pattern, oxlint_options, presets, shape};
 use crate::context::Severity;
 use crate::fix::SuggestionKind;
 use crate::js_plugin;
@@ -669,7 +669,7 @@ impl Rc<'_, '_> {
         Ok(())
     }
 
-    /// Adds the objects for the file `json`, which is in `directory`. `is_extended` means another file extends it.
+    /// Adds the objects for the file `json`, which is in `directory`.
     /// Returns its rules merged with those of the files it extends, as oxlint stores them.
     fn file(
         &mut self,
@@ -781,14 +781,12 @@ impl Rc<'_, '_> {
         self.file_plugins.extend_from_slice(&plugins);
         self.plugins.extend_from_slice(&plugins);
         // All patterns are relative to the extending file.
-        let is_root_file = role == FileRole::Root;
-
         let ignore_patterns = strings_of(json.get(b"ignorePatterns"));
-        if !ignore_patterns.is_empty() && is_root_file {
+        if !ignore_patterns.is_empty() && role == FileRole::Root {
             self.reader.objects.push(ConfigObject {
-                ignore_lines: Some(IgnoreLines::of_oxlint(&ignore_patterns)),
-                is_global_ignores: true,
-                ignores_inside_only: true,
+                global_ignores: Some(GlobalIgnores {
+                    lines: Some(IgnoreLines::of_oxlint(&ignore_patterns)),
+                }),
                 ..ConfigObject::default()
             });
         }
@@ -814,7 +812,7 @@ impl Rc<'_, '_> {
             rules: self.rules(json)?,
             ..ConfigObject::default()
         };
-        if is_root_file {
+        if role == FileRole::Root {
             base.language_options = self.language_options(json);
             // oxlint's default, which an `env` replaces and an override adds to. An extended file's `env` doesn't
             // count.
@@ -1273,7 +1271,7 @@ impl Config {
         ];
         rc.reader.objects.push(ConfigObject {
             ignores: Some(ignored.iter().map(|it| Pattern::new(it)).collect()),
-            is_global_ignores: true,
+            global_ignores: Some(GlobalIgnores { lines: None }),
             ..ConfigObject::default()
         });
         // A placeholder for the categories' rules, which are only known once all files are read.

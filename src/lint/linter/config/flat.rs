@@ -3,7 +3,7 @@
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
-use super::{Config, ConfigObject, Pattern, presets};
+use super::{Config, ConfigObject, GlobalIgnores, Pattern, presets};
 use crate::context::Severity;
 use crate::js_plugin;
 use crate::language::ConfigFlavor;
@@ -638,19 +638,18 @@ impl Reader<'_> {
         }
         if let Some(ignores) = json.get(b"ignores").and_then(Json::as_array) {
             object.ignores = Some(self.patterns(json, "ignores", ignores)?);
-            object.is_global_ignores = entries
-                .iter()
-                .filter(|it| !META_KEYS.contains(&&it.0[..]))
-                .count()
-                == 1;
+            let keys = entries.iter().filter(|it| !META_KEYS.contains(&&it.0[..]));
+            object.global_ignores = (keys.count() == 1).then_some(GlobalIgnores { lines: None });
         }
         if let Some(lines) = json.get(b"$ignorePatterns") {
-            object.ignore_lines = Some(IgnoreLines::of_eslint_8(&strings_of(Some(lines))));
-            object.is_global_ignores = true;
+            object.global_ignores = Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_eslint_8(&strings_of(Some(lines)))),
+            });
         }
         if let Some(lines) = json.get(b"$gitignoreLines") {
-            object.ignore_lines = Some(IgnoreLines::of_bunfig(&strings_of(Some(lines))));
-            object.is_global_ignores = true;
+            object.global_ignores = Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_bunfig(&strings_of(Some(lines)))),
+            });
         }
         if let Some(message) = validate_object(entries).or_else(|| uncloneable_option(json)) {
             object.error = Some([&config_name(json)[..], &message].concat());

@@ -93,13 +93,18 @@ fn property_of(func: Func<'_>) -> Option<Prop<'_>> {
     }
 }
 
+enum Callable {
+    Function,
+    Method,
+}
+
 /// `None` for something that isn't a function in ESLint.
 fn get_kind(func: Func) -> Option<u16> {
-    let is_method = match func.kind() {
+    let callable = match func.kind() {
         // An interface accessor with a body, which is an error.
         _ if matches!(func.owner(), Node::Member(member) if member.is_signature()) => return None,
         FnKind::Arrow => return Some(ARROW_FUNCTIONS),
-        FnKind::Decl => false,
+        FnKind::Decl => Callable::Function,
         FnKind::Expr | FnKind::Method | FnKind::Getter | FnKind::Setter | FnKind::Constructor => {
             match (
                 method_definition_of(func),
@@ -109,22 +114,23 @@ fn get_kind(func: Func) -> Option<u16> {
                 (Some(member), _) => match member.kind() {
                     MemberKind::Getter => return Some(GETTERS),
                     MemberKind::Setter => return Some(SETTERS),
-                    _ => true,
+                    _ => Callable::Method,
                 },
                 (None, Some(PropKind::Getter)) => return Some(GETTERS),
                 (None, Some(PropKind::Setter)) => return Some(SETTERS),
-                (None, kind) => kind == Some(PropKind::Method),
+                (None, Some(PropKind::Method)) => Callable::Method,
+                (None, _) => Callable::Function,
             }
         }
         _ => return None,
     };
-    Some(match (is_method, func.is_generator(), func.is_async()) {
-        (true, true, _) => GENERATOR_METHODS,
-        (true, false, true) => ASYNC_METHODS,
-        (true, false, false) => METHODS,
-        (false, true, _) => GENERATOR_FUNCTIONS,
-        (false, false, true) => ASYNC_FUNCTIONS,
-        (false, false, false) => FUNCTIONS,
+    Some(match (callable, func.is_generator(), func.is_async()) {
+        (Callable::Method, true, _) => GENERATOR_METHODS,
+        (Callable::Method, false, true) => ASYNC_METHODS,
+        (Callable::Method, false, false) => METHODS,
+        (Callable::Function, true, _) => GENERATOR_FUNCTIONS,
+        (Callable::Function, false, true) => ASYNC_FUNCTIONS,
+        (Callable::Function, false, false) => FUNCTIONS,
     })
 }
 

@@ -4,12 +4,12 @@ use bun_lint_oxlint::ast_util::is_reference_to_global_variable;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Always,
+    /// ESLint 10 ignores it.
     AsNeeded,
 }
 
 /// Enforce the use of the radix argument when using `parseInt()`.
 pub struct Radix {
-    /// `"as-needed"`, which ESLint 10 ignores.
     mode: Mode,
 }
 

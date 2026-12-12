@@ -19,13 +19,8 @@ pub(crate) struct Visited<'a> {
     pub(crate) specifier: &'a [u8],
     pub(crate) source: Span,
     pub(crate) importer: Node<'a>,
-    /// `moduleSystem`
     pub(crate) module_system: ModuleSystem,
 }
-
-/// The values of `moduleSystem`, encoded like [`Visited::is_require`].
-const IMPORT: bool = false;
-const REQUIRE: bool = true;
 
 /// The statements that have a `source`.
 const DECLARATIONS: [StmtTag; 3] = [StmtTag::Import, StmtTag::ExportNamed, StmtTag::ExportStar];
@@ -171,16 +166,7 @@ impl<'a> Checks<'a, '_> {
             _ => None,
         };
         let source = specifier.and_then(|it| Some((it.bytes(), node.module_specifier_span()?)));
-        self.check_source_value(
-            node.span(),
-            source,
-            node.into(),
-            if IMPORT {
-                ModuleSystem::Require
-            } else {
-                ModuleSystem::Import
-            },
-        );
+        self.check_source_value(node.span(), source, node.into(), ModuleSystem::Import);
     }
 
     fn check_import_call(&mut self, node: Expr<'a>) {
@@ -194,11 +180,7 @@ impl<'a> Checks<'a, '_> {
             node.span(),
             Some(module_path),
             node.into(),
-            if IMPORT {
-                ModuleSystem::Require
-            } else {
-                ModuleSystem::Import
-            },
+            ModuleSystem::Import,
         );
     }
 
@@ -210,11 +192,7 @@ impl<'a> Checks<'a, '_> {
             node.span(),
             Some(module_path),
             node.into(),
-            if REQUIRE {
-                ModuleSystem::Require
-            } else {
-                ModuleSystem::Import
-            },
+            ModuleSystem::Require,
         );
     }
 
@@ -238,11 +216,7 @@ impl<'a> Checks<'a, '_> {
                 node.span(),
                 Some(source),
                 element.into(),
-                if REQUIRE {
-                    ModuleSystem::Require
-                } else {
-                    ModuleSystem::Import
-                },
+                ModuleSystem::Require,
             );
         }
     }

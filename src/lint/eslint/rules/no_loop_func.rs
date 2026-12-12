@@ -186,15 +186,20 @@ fn heads<'a>(statement: Stmt<'a>) -> impl Iterator<Item = (Span, bool)> {
     })
 }
 
-/// oxlint's `is_unsafe_reference`, which goes by `variable`'s first declaration. `None` means the caller falls back to
-/// ESLint's check, which is given the end of the declaration.
-fn is_unsafe_for_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &mut Known<'a>) -> Option<bool> {
-    let is_safe = Some(false);
+enum Verdict {
+    Safe,
+    Unsafe,
+    /// The caller falls back to ESLint's check, which is given the end of the declaration.
+    Undecided,
+}
+
+/// oxlint's `is_unsafe_reference`, which goes by `variable`'s first declaration.
+fn verdict_of_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &mut Known<'a>) -> Verdict {
     let Some(first) = variable.declarations().next() else {
-        return is_safe;
+        return Verdict::Safe;
     };
     let (Some(declaration_span), whole) = (first.name_span(), loop_node.span()) else {
-        return is_safe;
+        return Verdict::Safe;
     };
     let var_kind = match first.node() {
         Some(Node::VarDecl(it)) => Some(it.var_kind()),
@@ -203,14 +208,20 @@ fn is_unsafe_for_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &m
     let is_in_head = |known: &Known<'a>, changing: bool| {
         known.is_in_loop(declaration_span.start) && heads(loop_node).any(|(head, changes)| head.contains(declaration_span) && (changes || !changing))
     };
-    match (first.kind()?, var_kind) {
+    let Some(kind) = first.kind() else {
+        return Verdict::Undecided;
+    };
+    match (kind, var_kind) {
         (DeclarationKind::CatchClause, _) | (DeclarationKind::Variable, Some(VarKind::Let)) => {
-            (whole.contains(declaration_span) || is_in_head(known, false)).then_some(false)
+            match whole.contains(declaration_span) || is_in_head(known, false) {
+                true => Verdict::Safe,
+                false => Verdict::Undecided,
+            }
         }
         // All iterations share it. Otherwise only assignments inside the loop count, and declarations don't.
         (DeclarationKind::Parameter, _) | (DeclarationKind::Variable, Some(VarKind::Var)) => {
             if whole.contains(declaration_span) || is_in_head(known, true) {
-                return Some(true);
+                return Verdict::Unsafe;
             }
             let assignments = known.assignments.entry(variable.key()).or_insert_with(|| {
                 let assignments = variable.references().filter(|it| it.is_write() && !it.is_init());
@@ -219,9 +230,9 @@ fn is_unsafe_for_oxlint<'a>(loop_node: Stmt<'a>, variable: Symbol<'a>, known: &m
                 starts
             });
             let first_in_loop = assignments.get(assignments.partition_point(|&it| it < whole.start));
-            Some(first_in_loop.is_some_and(|&it| it < whole.end))
+            if first_in_loop.is_some_and(|&it| it < whole.end) { Verdict::Unsafe } else { Verdict::Safe }
         }
-        _ => is_safe,
+        _ => Verdict::Safe,
     }
 }
 
@@ -236,15 +247,20 @@ fn is_unsafe<'a>(loop_node: Stmt<'a>, reference: Reference<'a>, dialect: Dialect
         if is_oxlint {
             return false;
         }
-        if !file.global(name.bytes()).is_some_and(|it| it.accepts(if reference.is_type() { Meaning::Type } else { Meaning::Value })) {
+        let meaning = if reference.is_type() { Meaning::Type } else { Meaning::Value };
+        if !file.global(name.bytes()).is_some_and(|it| it.accepts(meaning)) {
             return false;
         }
         let writes = *(known.writes_to_globals.entry(name))
             .or_insert_with(|| Writes::among(file.unresolved_references_to(name.bytes()), file.scope()));
         return known.has_unsafe_write(writes, loop_node, 0);
     };
-    if is_oxlint && let Some(is_unsafe) = is_unsafe_for_oxlint(loop_node, variable, known) {
-        return is_unsafe;
+    if is_oxlint {
+        match verdict_of_oxlint(loop_node, variable, known) {
+            Verdict::Safe => return false,
+            Verdict::Unsafe => return true,
+            Verdict::Undecided => {}
+        }
     }
     let declaration = match variable.declarations().next().and_then(Declaration::parent) {
         Some(Node::Stmt(statement)) => match statement.kind() {

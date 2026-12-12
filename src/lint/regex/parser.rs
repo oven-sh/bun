@@ -1,8 +1,9 @@
 //! `@eslint-community/regexpp`'s `RegExpParser`: builds the [`Ast`] from the validator's callbacks.
 
-use super::ast::{Ast, Data, EscapeSet, Flags, ModifierFlags, NodeData, NodeId, Reference, Run};
+use super::ast::{
+    Ast, Data, EscapeSet, Flags, LookaroundKind, ModifierFlags, NodeData, NodeId, Reference, Run,
+};
 use super::validator::{self, Handler, Mode, Options, SyntaxError};
-use crate::regex::ast::LookaroundKind;
 use std::cell::OnceCell;
 
 /// `new RegExpParser(options).parseLiteral(source)`, `parseRegExpLiteral(source, options)`

@@ -18,10 +18,14 @@ struct Glob {
     minimatch: Minimatch,
 }
 
+/// The prop's name, or a pattern for it.
+enum Forbidden {
+    Name(Box<[u8]>),
+    Pattern(Glob),
+}
+
 struct ForbidOption {
-    /// The prop's name, or a pattern for it.
-    key: Glob,
-    is_pattern: bool,
+    key: Forbidden,
     allowed_for: Names,
     allowed_for_patterns: Vec<Glob>,
     disallowed_for: Names,
@@ -52,34 +56,36 @@ impl Rule for ForbidComponentProps {
     fn new(options: &Options) -> Self {
         let item = |item: &Json| {
             if let Some(name) = item.as_str() {
-                return Some(ForbidOption::new(name, false));
+                return Some(ForbidOption::new(Forbidden::Name(name.into())));
             }
             let list = |key: &[u8]| {
                 item.get(key).and_then(Json::as_array).unwrap_or_default().iter().filter_map(Json::as_str)
             };
-            let prop_name = item.get(b"propName").and_then(Json::as_str);
-            let key = prop_name.or_else(|| item.get(b"propNamePattern")?.as_str())?;
+            let key = match item.get(b"propName").and_then(Json::as_str) {
+                Some(name) => Forbidden::Name(name.into()),
+                None => Forbidden::Pattern(Glob::new(item.get(b"propNamePattern")?.as_str()?)),
+            };
             Some(ForbidOption {
                 allowed_for: list(b"allowedFor").map(Box::from).collect(),
                 allowed_for_patterns: list(b"allowedForPatterns").map(Glob::new).collect(),
                 disallowed_for: list(b"disallowedFor").map(Box::from).collect(),
                 disallowed_for_patterns: list(b"disallowedForPatterns").map(Glob::new).collect(),
                 message: item.get(b"message").and_then(Json::as_str).map(Box::from),
-                ..ForbidOption::new(key, prop_name.is_none())
+                ..ForbidOption::new(key)
             })
         };
         let configuration = options.object(0);
         let mut forbid: Vec<ForbidOption> = configuration.array("forbid").iter().filter_map(item).collect();
         let is_empty_list = forbid.is_empty() && configuration.has("forbid");
         if forbid.is_empty() {
-            forbid.extend([ForbidOption::new(b"className", false), ForbidOption::new(b"style", false)]);
+            forbid.extend([&b"className"[..], b"style"].map(|it| ForbidOption::new(Forbidden::Name(it.into()))));
         }
         let mut map: Vec<usize> = Vec::new();
         {
             let mut slot_by_key: FxHashMap<&[u8], usize> = FxHashMap::default();
             for (at, it) in forbid.iter().enumerate() {
                 let next = map.len();
-                let slot = *slot_by_key.entry(&it.key.pattern_text).or_insert(next);
+                let slot = *slot_by_key.entry(it.key.text()).or_insert(next);
                 match map.get_mut(slot) {
                     Some(last) => *last = at,
                     None => map.push(at),
@@ -134,12 +140,15 @@ impl Rule for ForbidComponentProps {
 
 impl ForbidComponentProps {
     fn get_prop_options(&self, prop: &[u8], tool: Tool) -> Option<&ForbidOption> {
-        let is_named = |it: &&ForbidOption| *it.key.pattern_text == *prop;
-        let matches = |it: &&ForbidOption| it.is_pattern && it.key.matches(prop, tool);
         // For oxlint the first match wins, whether it's a name or a pattern.
         if tool == Tool::Oxlint {
-            return self.forbid.iter().find(|it| if it.is_pattern { matches(it) } else { is_named(it) });
+            return self.forbid.iter().find(|it| match &it.key {
+                Forbidden::Name(name) => **name == *prop,
+                Forbidden::Pattern(glob) => glob.matches(prop, tool),
+            });
         }
+        let is_named = |it: &&ForbidOption| it.key.text() == prop;
+        let matches = |it: &&ForbidOption| matches!(&it.key, Forbidden::Pattern(glob) if glob.matches(prop, tool));
         let entries = || self.map.iter().filter_map(|at| self.forbid.get(*at));
         entries().find(is_named).or_else(|| entries().find(matches))
     }
@@ -156,11 +165,19 @@ impl Glob {
     }
 }
 
+impl Forbidden {
+    fn text(&self) -> &[u8] {
+        match self {
+            Forbidden::Name(name) => name,
+            Forbidden::Pattern(glob) => &glob.pattern_text,
+        }
+    }
+}
+
 impl ForbidOption {
-    fn new(key: &[u8], is_pattern: bool) -> ForbidOption {
+    fn new(key: Forbidden) -> ForbidOption {
         ForbidOption {
-            key: Glob::new(key),
-            is_pattern,
+            key,
             allowed_for: Vec::new(),
             allowed_for_patterns: Vec::new(),
             disallowed_for: Vec::new(),

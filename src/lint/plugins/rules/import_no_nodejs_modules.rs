@@ -64,9 +64,11 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            let is_import_equals = stmt.tag() == StmtTag::ImportEquals;
-            let node = if is_import_equals { stmt.span_without_export() } else { stmt.span() };
-            self.check(module_name, node, if is_import_equals { ModuleSystem::Require } else { ModuleSystem::Import }, cx);
+            let (node, module_system) = match stmt.tag() {
+                StmtTag::ImportEquals => (stmt.span_without_export(), ModuleSystem::Require),
+                _ => (stmt.span(), ModuleSystem::Import),
+            };
+            self.check(module_name, node, module_system, cx);
         }
     }
 
@@ -86,7 +88,8 @@ impl Rule for NoNodejsModules {
             _ => None,
         };
         if let Some(module_name) = module_name {
-            self.check(module_name, e.span(), if e.tag() == ExprTag::Call { ModuleSystem::Require } else { ModuleSystem::Import }, cx);
+            let module_system = if e.tag() == ExprTag::Call { ModuleSystem::Require } else { ModuleSystem::Import };
+            self.check(module_name, e.span(), module_system, cx);
         }
     }
 }

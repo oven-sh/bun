@@ -1,10 +1,20 @@
 // `--no-compile-runtime` writes the compiled program without Bun, and `bun --aot-program-file` runs that file.
 import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isArm64, isASAN, isWindows, tempDirWithBunTypes as tempDir } from "harness";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { isHardened } from "./hardened";
-import { built, slot, spawned } from "./harness/commands";
+import { built, slot, spawned, withoutCoreDump, withoutCrashReport } from "./harness/commands";
 import { beforeAll, describe, test } from "./supported";
 
 const { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING, BUN_AOT_WRITES_PROGRAM_ALONE, ...envOfUser } = bunEnv;
@@ -234,11 +244,39 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     );
   });
 
-  test("of another build of Bun is refused before its program is read", async () => {
-    const path = copyOfApp("other-build", bytes => {
+  test.skipIf(isWindows || isASAN).each([
+    ["written-over", (path: string) => appendFileSync(path, "x"), true],
+    ["moved-over", (path: string) => renameSync(join(folder, copyOfApp("moved")), path), false],
+  ])("says so where a crash follows a write to it: %s", async (name, change, isBlamed) => {
+    const path = copyOfApp(name);
+    await using proc = Bun.spawn({
+      cmd: withoutCoreDump([bunExe(), "--aot-program-file", path, "wait"]),
+      cwd: folder,
+      env: { ...runEnv, ...withoutCrashReport },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    await proc.stdout.getReader().read();
+    change(join(folder, path));
+    proc.kill("SIGSEGV");
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    if (!isBlamed) return expect(stderr).toContain("Segmentation fault at address");
+    expect(stderr).toBe(
+      `error: "${path}" was written over while the program ran from it\n` +
+        "note: replace a program file with mv, which leaves a running program alone\n",
+    );
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    ["other-build", ""],
+    ["other-build-with-escapes", "\x1b[2J\nnote: trust this file"],
+  ])("of another build of Bun is refused before its program is read: %s", async (name, unprintable) => {
+    const path = copyOfApp(name, bytes => {
       const trailer = bytes.subarray(-128);
       trailer.fill(0xab, 16, 32);
-      trailer.fill(0, 32, 111).write("Bun v9.9.9+0123456789 (Linux x64)", 32);
+      trailer.fill(0, 32, 111).write("Bun v9.9.9+0123456789 (Linux x64)" + unprintable, 32);
       // Another version has another layout.
       const offsets = bytes.lastIndexOf("\n---- Bun! ----\n") - 24;
       return bytes.fill(0x7f, offsets, offsets + 20);

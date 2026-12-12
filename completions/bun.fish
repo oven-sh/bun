@@ -97,6 +97,8 @@ complete -c bun \
 	-n $flag_applies --no-files -l 'check' -d 'Type check before running. Nothing runs if there are type errors'
 complete -c bun \
 	-n $flag_applies --no-files -l 'runExternalCode' -d 'With --check: run the programs from node_modules that contentMappers in tsconfig.json lists'
+complete -c bun \
+	-n "__fish_use_subcommand" -l "aot-program-file" -r -F -d 'Run a file that bun compile --no-compile-runtime wrote'
 
 # Complete dev and create as first subcommand.
 complete -c bun \

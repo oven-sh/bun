@@ -196,7 +196,7 @@ hello world
 - **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`.
 - **`process.execPath` is `bun`**, not your program. Start a copy of your program with `fork(process.argv[1])`. Pass the paths of files on disk in an argument or an environment variable.
 - **Flags for Bun**, like `--smol`, go in `--compile-exec-argv` or `BUN_OPTIONS`.
-- **Replace the file with `mv` while a program runs from it.** Writing over it, as `cp` and `scp` do, crashes the program. On Windows, stop the program first.
+- **Replace the file with `mv` while a program runs from it.** `cp` and `scp` write over the code that is running, which breaks the program. On Windows, stop the program first.
 - **There is no executable**, so `--trim`, `--compile-executable-path` and the `--windows-*` flags are errors.
 
 ## Read next

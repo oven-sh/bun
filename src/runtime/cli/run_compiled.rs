@@ -1185,6 +1185,8 @@ pub(crate) fn load_program_file() -> Option<&'static Graph> {
     });
     let real_path = real_path.to_zbox();
     let is_bun = env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    #[cfg(unix)]
+    bun_crash_handler::watch_program_file(file.fd(), path);
     let graph = match start {
         // As an executable is Bun there.
         ProgramFileStart::ByLauncher if is_bun => None,

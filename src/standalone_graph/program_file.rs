@@ -49,8 +49,10 @@ impl Trailer {
         Ok(trailer.filter(|trailer| trailer.magic == MAGIC))
     }
 
+    /// Only what is safe to print: any file can end with `MAGIC`.
     pub fn name_of_bun(&self) -> &[u8] {
-        bun_core::slice_to_nul(&self.name_of_bun)
+        let is_printable = |byte: &&u8| matches!(byte, b' '..=b'~');
+        &self.name_of_bun[..self.name_of_bun.iter().take_while(is_printable).count()]
     }
 
     pub fn start(&self) -> Option<ProgramFileStart> {

@@ -290,6 +290,10 @@ const users = new Thread(() => {
 }).join();
 ```
 
+With a shared cache (`cache=shared`), SQLite keeps other connections out while it runs a user function, a hook or an authorizer. On a `Thread`, such a callback can't wait: `join()`, `Atomics.wait()`, `condition.wait()` and `Bun.sleepSync()` throw a `TypeError`, and a wait in WebAssembly traps. `lock.hold()` can throw when another thread has the lock, so prefer `Atomics`. `require()` and `error.stack` wait up to ten seconds for another thread that is loading the same module or reading the same stack, and then throw. An ES module that fails this way stays failed for every thread, so load modules before the query. Other threads may not run until the query returns, so don't spin or do I/O there that depends on them.
+
+A thread that waits for a shared cache can't be paused. Garbage collection can stall for seconds meanwhile, and a callback hangs if it has to pause the other threads, for example to transfer or shrink an `ArrayBuffer`. Prefer WAL mode to a shared cache.
+
 Only the main thread can load or call a native addon, call `process.chdir()`, or use `Bun.WebView`. Any thread can add a listener for a signal to `process`. The listener runs on the main thread.
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores.
@@ -325,4 +329,5 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 ## Limits
 
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`.
+- **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

@@ -239,22 +239,20 @@ impl Loader {
     /// script's mode, so they are chosen again.
     pub fn set_production(&mut self) -> crate::Result<()> {
         let keys = core::mem::replace(&mut self.keys_of_default_files, Map::init());
-        let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
-        let dir = (!self.default_files_loaded.is_empty())
-            .then(|| bun_sys::Dir::open(started_in).ok())
-            .flatten();
-        if dir.is_some() {
-            keys.map.keys().iter().for_each(|key| self.map.remove(key));
-            self.default_files_loaded = EnumSet::empty();
-        }
+        keys.map.keys().iter().for_each(|key| self.map.remove(key));
         for key in NODE_ENV_KEYS {
             self.map.put(key, b"production")?;
         }
-        match dir {
-            Some(dir) => {
+        // A `Worker` has the keys of files that only its parent loaded.
+        if core::mem::take(&mut self.default_files_loaded).is_empty() && keys.map.count() == 0 {
+            return Ok(());
+        }
+        let started_in = bun_paths::fs::FileSystem::instance().initial_top_level_dir();
+        match bun_sys::Dir::open(started_in) {
+            Ok(dir) => {
                 self.load_default_files(DotEnvFileSuffix::Production, &dir, dir.fd, &mut Vec::new())
             }
-            None => Ok(()),
+            Err(_) => Ok(()),
         }
     }
 

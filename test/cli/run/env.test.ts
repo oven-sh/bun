@@ -1250,6 +1250,42 @@ test.concurrent("NODE_ENV=test loads .env.test even when .env.production exists"
   expect(stdout).toBe("test");
 });
 
+test.concurrent.each([
+  [["run"], "test", "test undefined"],
+  [["run"], "production", "production local"],
+  [["build", "--env=inline"], "test", `("test", process.env.LOCAL)`],
+  [["build", "--env=inline"], "production", `("production", "local")`],
+])("bun %j: an empty BUN_ENV leaves the choice of files to NODE_ENV=%s", async (args, NODE_ENV, printed) => {
+  using dir = tempDir("dotenv", {
+    "index.ts": "console.log(process.env.AWESOME, process.env.LOCAL);",
+    ".env.development": "AWESOME=development",
+    ".env.production": "AWESOME=production",
+    ".env.test": "AWESOME=test",
+    ".env.local": "LOCAL=local",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args, "index.ts"],
+    env: { ...bunEnv, BUN_ENV: "", NODE_ENV },
+    cwd: String(dir),
+  });
+  expect(await proc.stdout.text()).toContain(printed);
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent.each([
+  ["production", "development", "jsxDEV"],
+  ["development", "production", "jsx"],
+])("BUN_ENV=%s in .env comes after NODE_ENV=%s of the process", async (inFile, NODE_ENV, runtime) => {
+  using dir = tempDir("dotenv", {
+    "index.jsx": "console.log(<a />);\nif (Bun.isMainThread) new Worker(import.meta.url);",
+    ".env": `BUN_ENV=${inFile}`,
+    "node_modules/react/jsx-runtime.js": `export const jsx = () => "jsx";`,
+    "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
+  });
+  const { stdout } = await bunRun(`${dir}/index.jsx`, { NODE_ENV });
+  expect(stdout.split(/\r?\n/)).toEqual([runtime, runtime]);
+});
+
 describe.concurrent("env loader buffer handling", () => {
   test("handles large quoted values with escape sequences", async () => {
     // This test ensures the env loader properly handles large values that exceed the initial buffer size

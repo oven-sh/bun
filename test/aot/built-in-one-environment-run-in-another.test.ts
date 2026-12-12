@@ -110,6 +110,13 @@ console.log({ a: { b: { c: 1 } } });
     "build/names-it.env": "NODE_ENV=staging\n",
     "build/api.ts": `process.chdir("node_modules");
 await Bun.build({ entrypoints: ["../main.jsx"], ...JSON.parse(process.argv[2]) });`,
+    "build/in-a-worker.ts": `if (Bun.isMainThread) {
+  process.chdir("node_modules");
+  new Worker(import.meta.url, { argv: process.argv.slice(2) });
+} else await Bun.build({ entrypoints: ["../main.jsx"], ...JSON.parse(process.argv[2]) });`,
+    "build/from-a-folder-that-moved.ts": `process.chdir("..");
+require("node:fs").renameSync("build", "moved");
+await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]) });`,
     "run/.env": "FROM_FILE=.env\n",
     "run/named.env": "FROM_FILE=named.env\n",
     "run/bunfig.toml": "[console]\ndepth = 1\n",
@@ -165,6 +172,19 @@ await Bun.build({ entrypoints: ["../main.jsx"], ...JSON.parse(process.argv[2]) }
     slot(async () => {
       const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];
       expect(await printed(env, command)).toEqual({ stdout, exitCode: 0 });
+    }),
+  );
+
+  test.each([
+    ["in-a-worker.ts", inlines],
+    ["from-a-folder-that-moved.ts", shipped],
+  ])("Bun.build in %s has no value of .env.development", (script, stdout) =>
+    slot(async () => {
+      const command = (outfile: string) => [
+        script,
+        JSON.stringify({ env: "PUBLIC_*", compile: { aot: true, outfile } }),
+      ];
+      expect(await printed({}, command)).toEqual({ stdout, exitCode: 0 });
     }),
   );
 

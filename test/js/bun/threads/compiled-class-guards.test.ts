@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { locksEnvironment } from "../../../aot/hardened";
 
 // The guards of a class end only once, so each attempt at a race needs a class of its own.
 const times = (count: number, source: (i: number) => string) =>
@@ -41,19 +42,67 @@ const overrideDuringScan = /* js */ `
   attempt(${i}, C${i}.prototype, instance${i}, () => instance${i}.m());`,
   )}`;
 
+// The scan has to get to the last object just when the other thread has locked it.
+const relinkDuringScan = /* js */ `
+  function attempt(i, prototype, instance, call) {
+    const [last, other] = [Object.setPrototypeOf(JSON.parse('{"q":1}'), prototype), { m: () => "other" }];
+    let first = last;
+    for (let depth = 0; depth < 10; depth++) {
+      first = Object.create(first);
+      for (let key = 0; key < 20; key++) first["k" + key] = key;
+    }
+    Object.create(first), Object.create(other);
+    race(() => Object.setPrototypeOf(instance, first), () => (spin(0.001 * 1.05 ** i), Object.setPrototypeOf(last, other)));
+    if (call() !== "other") wrong.push(i);
+  }
+  ${times(
+    96,
+    i => `class C${i} { m() { return "own"; } }
+  const instance${i} = new C${i}();
+  attempt(${i}, C${i}.prototype, instance${i}, () => instance${i}.m());`,
+  )}`;
+
+const readOnlyDuringWalk = /* js */ `
+  class Link { constructor() { this.field = 1; } }
+  function attempt(i, make) {
+    const [top, key] = [new Link(), process.argv[9] ?? "x"];
+    top[key] = 0;
+    let parent = top;
+    for (let depth = 0; depth < 200; depth++) parent = Object.create(parent);
+    Object.create(parent);
+    const stores = () => { try { return Object.hasOwn(make(parent), "x"); } catch { return false; } };
+    race(stores, () => (spin(0.002 * 1.25 ** i), Object.defineProperty(top, key, { writable: false })));
+    if (stores()) wrong.push(i);
+  }
+  ${times(32, i => `attempt(${i}, parent => { const made = Object.create(parent); made.x = 1; made.y${i} = 2; return made; });`)}`;
+
 async function run(cmd: string[], cwd: string) {
-  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, BUN_JSC_validateCellLocks: "1" }, stderr: "pipe" });
+  await using proc = Bun.spawn({
+    cmd,
+    cwd,
+    env: { ...bunEnv, ...(!locksEnvironment && { BUN_JSC_validateCellLocks: "1" }) },
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
 }
 
-test("a prototype gets an override while the first instance is laid below it", async () => {
-  using dir = tempDir("threads-class-guards", {
-    "main.mjs": `${prelude}${overrideDuringScan}\nconsole.log("wrong:" + wrong);`,
-  });
-  const executable = join(String(dir), isWindows ? "program.exe" : "program");
-  expect(await run([bunExe(), "compile", "main.mjs", "--outfile", executable], String(dir))).toMatchObject({
-    exitCode: 0,
-  });
-  expect(await run([executable], String(dir))).toEqual({ stdout: "wrong:\n", stderr: "", exitCode: 0 });
-}, 120_000);
+// One at a time: a race needs two cores.
+test.each([
+  ["a prototype gets an override while the first instance is laid below it", overrideDuringScan],
+  ["a prototype is relinked while the first instance is laid below it", relinkDuringScan],
+  ["a property becomes read-only while the first object is created below it", readOnlyDuringWalk],
+])(
+  "%s",
+  async (_, program) => {
+    using dir = tempDir("threads-class-guards", {
+      "main.mjs": `${prelude}${program}\nconsole.log("wrong:" + wrong);`,
+    });
+    const executable = join(String(dir), isWindows ? "program.exe" : "program");
+    expect(await run([bunExe(), "compile", "main.mjs", "--outfile", executable], String(dir))).toMatchObject({
+      exitCode: 0,
+    });
+    expect(await run([executable], String(dir))).toEqual({ stdout: "wrong:\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);

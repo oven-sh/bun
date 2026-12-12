@@ -495,7 +495,7 @@ fn get_manual_memoization_replacement(
         InstructionValue::CallExpression {
             callee: fn_place.clone(),
             args: hir_vec![],
-            bun_kind: bun_ast::E::CallKind::Plain,
+            bun: crate::hir::BunCall::Callee(bun_ast::E::CallKind::Plain),
             loc,
         }
     } else {
@@ -787,6 +787,8 @@ fn get_hook_detection_name(binding: &NonLocalBinding) -> Option<&[u8]> {
                 None
             }
         }
-        NonLocalKind::ModuleLocal { .. } | NonLocalKind::BunOpaque(_) => None,
+        NonLocalKind::ModuleLocal { .. }
+        | NonLocalKind::BunOpaque(_)
+        | NonLocalKind::BunCallee(_) => None,
     }
 }

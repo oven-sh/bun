@@ -2241,6 +2241,62 @@ describe.concurrent("--react-compiler", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("a compiled function runs the module that it requires", async () => {
+    const result = await compiled(
+      {
+        "src/side.ts": `globalThis.sideRan = true;`,
+        "src/Lazy.tsx": `
+          export function Lazy({ items }) {
+            require("./side");
+            const doubled = items.map(item => item * 2);
+            return <ul>{doubled.map(item => <li key={item}>{item}</li>)}</ul>;
+          }
+        `,
+        "compiled.test.tsx": `
+          import { expect, test } from "bun:test";
+          import { Lazy } from "./src/Lazy";
+          test("which are compiled", () => {
+            const all = { Lazy };
+            ${printCompiled}
+            expect(globalThis.sideRan).toBeUndefined();
+            Lazy({ items: [1] });
+            expect(globalThis.sideRan).toBe(true);
+          });
+        `,
+      },
+      ["--react-compiler"],
+    );
+    expect(result.compiled).toBe("Lazy");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("a compiled function passes the options of import() on", async () => {
+    const result = await compiled(
+      {
+        "src/data.json": `{ "a": 1 }`,
+        "src/Loads.tsx": `
+          export function Loads({ items }) {
+            const doubled = items.map(item => item * 2);
+            const text = import("./data.json", { with: { type: "text" } });
+            return <ul title={text}>{doubled.map(item => <li key={item}>{item}</li>)}</ul>;
+          }
+        `,
+        "compiled.test.tsx": `
+          import { expect, test } from "bun:test";
+          import { Loads } from "./src/Loads";
+          test("which are compiled", async () => {
+            const all = { Loads };
+            ${printCompiled}
+            expect((await Loads({ items: [1] }).props.title).default).toBe('{ "a": 1 }');
+          });
+        `,
+      },
+      ["--react-compiler"],
+    );
+    expect(result.compiled).toBe("Loads");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("a data: URL that is longer than a path can be is not compiled", async () => {
     const result = await compiled(
       {

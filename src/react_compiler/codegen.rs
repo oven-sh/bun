@@ -37,7 +37,7 @@ use crate::hir::reactive::{
     ReactiveValue,
 };
 use crate::hir::{
-    ArrayElement, ArrayPattern, BlockId, DeclarationId, FunctionExpressionType, HirVec,
+    ArrayElement, ArrayPattern, BlockId, BunCall, DeclarationId, FunctionExpressionType, HirVec,
     IdentifierId, IdentifierName, InstructionKind, InstructionValue, JsxAttribute, JsxTag,
     LogicalOperator, NonLocalKind, ObjectPattern, ObjectPropertyKey, ObjectPropertyOrSpread,
     ObjectPropertyType, ParamPattern, Pattern, Place, PlaceOrSpread, PrimitiveValue,
@@ -1471,6 +1471,21 @@ fn codegen_instruction_nullable(
                     .insert(lvalue.identifier, (value.clone(), *loc));
                 return Ok(None);
             }
+            InstructionValue::LoadGlobal { binding, loc } => {
+                if let NonLocalKind::BunCallee(_) = binding.kind {
+                    let is_named = instr.lvalue.as_ref().is_some_and(|lvalue| {
+                        cx.env.identifiers[lvalue.identifier.0 as usize]
+                            .name
+                            .is_some()
+                    });
+                    invariant(
+                        !is_named,
+                        "Expected the callee of a Bun call node to be an unnamed temporary",
+                        *loc,
+                    )?;
+                    return Ok(None);
+                }
+            }
             _ => {}
         }
     }
@@ -1907,44 +1922,52 @@ fn codegen_base_instruction_value(
         InstructionValue::LoadLocal { place, .. } | InstructionValue::LoadContext { place, .. } => {
             codegen_place_to_expression(cx, place)
         }
-        InstructionValue::LoadGlobal { binding, .. } => {
-            if let NonLocalKind::BunOpaque(e) = binding.kind {
-                return Ok(e);
+        InstructionValue::LoadGlobal {
+            binding,
+            loc: binding_loc,
+        } => match &binding.kind {
+            NonLocalKind::BunOpaque(value) => Ok(value.node()),
+            NonLocalKind::BunCallee(_) => Err(invariant_err(
+                "Expected the callee of a Bun call node not to be printed",
+                *binding_loc,
+            )),
+            NonLocalKind::ModuleLocal { name }
+                if binding.ref_().is_none() && name.slice() == b"$rc_early" =>
+            {
+                Ok(cx.cg.sentinel_expr(WellKnown::EarlyReturnSentinel, loc))
             }
-            if let NonLocalKind::ModuleLocal { name } = &binding.kind {
-                if binding.ref_().is_none() && name.slice() == b"$rc_early" {
-                    return Ok(cx.cg.sentinel_expr(WellKnown::EarlyReturnSentinel, loc));
-                }
-            }
-            match binding.ref_() {
+            _ => match binding.ref_() {
                 Some(r) => Ok(cx.cg.ident_expr_for_ref(r, loc)),
                 None => Ok(cx.cg.ident_expr(StoreStr::new(binding.name()), loc)),
-            }
-        }
+            },
+        },
         InstructionValue::CallExpression {
-            callee,
-            args,
-            bun_kind,
-            ..
+            callee, args, bun, ..
         } => {
+            let kind = match bun {
+                BunCall::Callee(kind) => *kind,
+                BunCall::Node(node) => {
+                    let ExprData::EImport(import) = node.data else {
+                        return Ok(*node);
+                    };
+                    let mut arguments = codegen_arguments(cx, args)?.into_iter();
+                    return Ok(Expr::init(
+                        E::Import {
+                            expr: arguments.next().unwrap_or(import.expr),
+                            options: arguments.next().unwrap_or(Expr::EMPTY),
+                            import_record_index: import.import_record_index,
+                            namespace_ref: import.namespace_ref,
+                        },
+                        loc,
+                    ));
+                }
+            };
             let callee_expr = codegen_place_to_expression(cx, callee)?;
             let arguments = codegen_arguments(cx, args)?;
-            if let ExprData::EImport(orig) = callee_expr.data {
-                let mut it = arguments.into_iter();
-                return Ok(Expr::init(
-                    E::Import {
-                        expr: it.next().unwrap_or(orig.expr),
-                        options: it.next().unwrap_or(Expr::EMPTY),
-                        import_record_index: orig.import_record_index,
-                        namespace_ref: orig.namespace_ref,
-                    },
-                    loc,
-                ));
-            }
             note_call_target(cx, callee_expr);
             let call_expr = Expr::init(
                 E::Call {
-                    kind: *bun_kind,
+                    kind,
                     target: callee_expr,
                     args: arguments,
                     ..Default::default()

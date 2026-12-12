@@ -137,10 +137,38 @@ makes a `bun_ast` tree of the linter's own syntax tree, without a visit pass. In
 an index into a table of ranges, so that what is reported has an end, and
 `Host::is_module_level` says what is bound outside of the function.
 
+### Nodes that only Bun's parser makes
+
+The visit pass runs before the compiler and makes one node of some expressions: `require("x")` is an
+`E::RequireString`, `import(x)` an `E::Import`. Lowering puts such a node in one of two places. Codegen
+prints the node back from either, so the bundler keeps the import record or `Ref` it holds.
+
+| node                                                                                        | in the HIR                                                  |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| a call: `import()`, `require("x")`, `require.resolve("x")`                                  | `CallExpression { bun: BunCall::Node(node) }`               |
+| a value: `require`, `require.resolve`, `require.main`, `import.meta.main`, `module.exports` | `LoadGlobal { binding: NonLocalKind::BunOpaque(BunValue) }` |
+
+A pass may drop a `LoadGlobal`, move it or repeat it, so a call is never one: `BunValue::new` is the only
+way to build a `BunOpaque`, and it refuses every node that is not on its list. A `require("x")` that
+`unwrap_commonjs_to_esm` turned into an import prints the namespace, and is a value.
+
+The callee of a node call is a `NonLocalKind::BunCallee` load in front of the call. It is never printed.
+It gives the call a type. The result of `require("x")` is a global with the type of a module
+(`BUN_MODULE_ID`), as an import is:
+
+- A function that writes to it while it renders is left as written. A closure that captures it sees a
+  global too, so a write in a handler or an effect compiles, and a write in a callback that the render
+  calls does not. A write through a value that may also be a new object (`require("./m") || {}`)
+  compiles, as it does for an import.
+- A hook that is read off it is a hook.
+- A call that takes it does not mutate it, so it does not join the memo block of that call. A used
+  `require("x")` that merges with no neighbour has a memo slot of its own and is read once per mounted
+  component. Upstream, which sees a call of an unknown global, reads it again with the call.
+
 ### Bail-out semantics
 
-Any `bun_ast` node the port cannot lower (bundler-only synthetics: `ESpecial`,
-`EInlinedEnum`, `ERequireMain`, …) returns a `CompilerError` from `lower()`
+Any `bun_ast` node the port cannot lower (bundler-only synthetics: the `import.meta.hot` forms of
+`ESpecial`, `ECommonjsExportIdentifier`, `ENameOfSymbol`) returns a `CompilerError` from `lower()`
 with category `Unsupported`. `program.rs` catches that per-function, leaves the
 original `G::Fn` untouched, and logs a `CompileSkip` event — exactly what
 upstream does for its own unsupported cases.

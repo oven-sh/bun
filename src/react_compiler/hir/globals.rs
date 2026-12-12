@@ -1577,6 +1577,35 @@ fn build_hook_shapes(shapes: &mut ShapeRegistry) {
 fn build_misc_shapes(shapes: &mut ShapeRegistry) {
     // ReanimatedSharedValue: empty properties (matching TS)
     add_object(shapes, Some(REANIMATED_SHARED_VALUE_ID), Vec::new());
+    // Not in upstream: what a literal `require("x")` returns. The type keeps it a global in a closure that captures it.
+    add_object(shapes, Some(BUN_MODULE_ID), Vec::new());
+    // Not in upstream: the callee of a literal `require("x")`. A module is shared, so a write to it in render is an error.
+    add_function(
+        shapes,
+        Vec::new(),
+        FunctionSignatureBuilder {
+            return_type: Type::Object {
+                shape_id: Some(BUN_MODULE_ID),
+            },
+            return_value_kind: ValueKind::Global,
+            return_value_reason: Some(ValueReason::Global),
+            ..Default::default()
+        },
+        Some(BUN_REQUIRE_ID),
+        false,
+    );
+    // Not in upstream: the callee of a literal `require.resolve("x")`, which returns a path.
+    add_function(
+        shapes,
+        Vec::new(),
+        FunctionSignatureBuilder {
+            return_type: Type::Primitive,
+            return_value_kind: ValueKind::Primitive,
+            ..Default::default()
+        },
+        Some(BUN_REQUIRE_RESOLVE_ID),
+        false,
+    );
 }
 
 /// Build the reanimated module type. Ported from TS `getReanimatedModuleType`.

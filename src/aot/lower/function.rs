@@ -18,7 +18,9 @@ pub(in crate::lower) use self::header::{
 pub(in crate::lower) use self::original_asked_for::{
     ConstsOfPrefixes, StatementsThatNest, ValuesThatConstsWereFollowedTo,
 };
-pub(in crate::lower) use self::text::{print_number, print_string};
+pub(in crate::lower) use self::text::{
+    else_of_dead_branch, inside_of_dead_branch, print_number, print_string,
+};
 use crate::ir::ValueId;
 
 #[derive(Copy, Clone, Default)]

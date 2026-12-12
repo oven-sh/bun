@@ -7,7 +7,7 @@ use bun_sema::erasure::{
 };
 use bun_sema::fold::{Constant, Decision};
 use bun_sema::hir::{
-    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, StmtId, StmtKind, end_of_expr,
+    BinOp, ExprId, ExprKind, File, FnBody, FnId, PropKind, Stmt, StmtId, StmtKind, end_of_expr,
     find_transpiled_mark, start_of,
 };
 use bun_sema::module_format::list_this_of_file;
@@ -170,8 +170,11 @@ impl FileLowering<'_, '_, '_, '_> {
                 not_evaluated.extend(operands);
                 continue;
             }
-            left_out.push((statement.start, statement.loc.end));
-            not_evaluated.push((statement.start, statement.loc.end));
+            let Some(SourceRange { start, end }) = text_range_of_statement(hir, id) else {
+                continue;
+            };
+            left_out.push((start, end));
+            not_evaluated.push((start, end));
             let in_front = match self.bound.parent_of_stmt(id) {
                 Parent::FnBody(function) => match hir[function].body {
                     FnBody::Block(statements) => hir
@@ -184,13 +187,12 @@ impl FileLowering<'_, '_, '_, '_> {
                 _ => None,
             };
             let ends_directive = in_front.is_some_and(|it| {
-                let last = (hir[it].loc.end as usize).wrapping_sub(1);
                 matches!(hir[it].kind, StmtKind::Directive { .. })
-                    && hir.text.get(last) != Some(&b';')
+                    && last_byte_of_statement(hir, it) != Some(b';')
             });
             replaced.push(ReplacedText {
-                start: statement.start,
-                end: statement.loc.end,
+                start,
+                end,
                 // The first `;` only ends a directive that has none.
                 text: match ends_directive {
                     true => Box::new(*b";;"),
@@ -492,6 +494,50 @@ pub(super) fn follows_keyword(hir: &File<'_>, start: u32) -> bool {
     in_front.is_some_and(u8::is_ascii_lowercase)
 }
 
+/// A statement without text has an empty range: what the parser or a loader added. Not told apart: output of the React Compiler that has the range of an expression.
+fn text_range_of_statement(hir: &File<'_>, statement: StmtId) -> Option<SourceRange> {
+    let Stmt { start, loc, .. } = hir[statement];
+    (start < loc.end).then_some(SourceRange {
+        start,
+        end: loc.end,
+    })
+}
+
+pub(super) fn last_byte_of_statement(hir: &File<'_>, statement: StmtId) -> Option<u8> {
+    let text = text_range_of_statement(hir, statement)?;
+    hir.text.get(text.end as usize - 1).copied()
+}
+
+/// What is left out of a branch that never runs: the inside of a block, or another statement up to its `;`. The printer of whole functions finds the branch by this range.
+pub(in crate::lower) fn inside_of_dead_branch(
+    hir: &File<'_>,
+    branch: StmtId,
+) -> Option<SourceRange> {
+    let SourceRange { start, end } = text_range_of_statement(hir, branch)?;
+    let (start, end) = match hir[branch].kind {
+        StmtKind::Block(_) => (start + 1, end - 1),
+        _ if last_byte_of_statement(hir, branch) == Some(b';') => (start, end - 1),
+        _ => return None,
+    };
+    Some(SourceRange { start, end })
+}
+
+/// What is left out where the `else` of an `if` never runs and goes: from the end of the other branch to its own end.
+pub(in crate::lower) fn else_of_dead_branch(
+    hir: &File<'_>,
+    yes: StmtId,
+    no: StmtId,
+) -> Option<SourceRange> {
+    let (yes, no) = (
+        text_range_of_statement(hir, yes)?,
+        text_range_of_statement(hir, no)?,
+    );
+    (yes.end <= no.start).then_some(SourceRange {
+        start: yes.end,
+        end: no.end,
+    })
+}
+
 pub(in crate::lower) fn print_number(number: f64, is_followed_by_dot: bool) -> Vec<u8> {
     if number.is_nan() {
         return b"(0/0)".to_vec();
@@ -519,4 +565,49 @@ pub(in crate::lower) fn print_string(text: &[u8]) -> Vec<u8> {
     }
     printed.push(b'"');
     printed
+}
+
+#[cfg(test)]
+mod tests {
+    use bun_sema::hir::{FileBuilder, IdList, TextRange};
+    use bun_sema::session::Session;
+
+    use super::*;
+
+    #[test]
+    fn statement_without_text_is_asked_nothing() {
+        let text = b";{a;}b";
+        let session = Session::new();
+        let mut file = FileBuilder::default();
+        file.text = text.to_vec().into();
+        let (block, other) = (StmtKind::Block(IdList::EMPTY), StmtKind::Debugger);
+        let at = |pos: u32, end: u32| TextRange { pos, end };
+        let mut add = |kind: StmtKind, start: u32, loc: TextRange| {
+            file.add_stmt_node(Stmt { kind, start, loc })
+        };
+        let written = [
+            add(block, 1, at(1, 5)),
+            add(other, 2, at(2, 4)),
+            add(other, 5, at(5, 6)),
+        ];
+        // Without text: at the start of the file, right behind a `;`, and as `FileBuilder::stmt` leaves a statement.
+        let made = [(0, at(0, 0)), (1, at(1, 1)), (5, TextRange::default())];
+        let made = made.map(|(start, loc)| [add(block, start, loc), add(other, start, loc)]);
+        let (hir, _) = file.into_arena(session.arena(), &session);
+        let pair = |range: Option<SourceRange>| range.map(|range| (range.start, range.end));
+        let ask = |statement: StmtId| {
+            let last = last_byte_of_statement(&hir, statement);
+            (last, pair(inside_of_dead_branch(&hir, statement)))
+        };
+        let ask_else = |yes: StmtId, no: StmtId| pair(else_of_dead_branch(&hir, yes, no));
+        assert_eq!(ask(written[0]), (Some(b'}'), Some((2, 4))));
+        assert_eq!(ask(written[1]), (Some(b';'), Some((2, 3))));
+        assert_eq!(ask(written[2]), (Some(b'b'), None));
+        assert_eq!(ask_else(written[1], written[2]), Some((4, 6)));
+        for &statement in made.as_flattened() {
+            assert_eq!(ask(statement), (None, None));
+            assert_eq!(ask_else(written[1], statement), None);
+            assert_eq!(ask_else(statement, written[2]), None);
+        }
+    }
 }

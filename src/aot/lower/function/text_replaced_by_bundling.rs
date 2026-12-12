@@ -11,7 +11,9 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::text::follows_keyword;
+use super::text::{
+    else_of_dead_branch, follows_keyword, inside_of_dead_branch, last_byte_of_statement,
+};
 
 pub(super) fn find_text_replaced_by_bundling<'s>(
     hir: &File<'s>,
@@ -110,29 +112,29 @@ impl Finder<'_, '_> {
                 continue;
             }
             let names = declared.get(&branch);
-            if branch == no && names.is_none() && self.can_lose_else(statement, yes) {
-                self.leave_out(hir[yes].loc.end, hir[no].loc.end);
+            if branch == no
+                && names.is_none()
+                && self.can_lose_else(statement, yes)
+                && let Some(gone) = else_of_dead_branch(hir, yes, no)
+            {
+                self.leave_out(gone.start, gone.end);
                 continue;
             }
             let declaration = names.map_or(Vec::new(), |names| {
                 let names: Vec<&[u8]> = names.iter().map(|&name| self.atoms.bytes(name)).collect();
                 [b"var ", &names.join(&b", "[..])[..]].concat()
             });
-            let (start, end) = (hir[branch].start, hir[branch].loc.end);
-            match hir[branch].kind {
-                StmtKind::Block(_) => {
-                    if !declaration.is_empty() {
-                        let declaration = [b" ", &declaration[..], b"; "].concat();
-                        self.replace(start + 1, start + 1, declaration.into_boxed_slice());
-                    }
-                    self.leave_out(start + 1, end - 1);
+            let Some(inside) = inside_of_dead_branch(hir, branch) else {
+                continue;
+            };
+            let declaration = match hir[branch].kind {
+                StmtKind::Block(_) if !declaration.is_empty() => {
+                    [b" ", &declaration[..], b"; "].concat()
                 }
-                _ if self.byte_at(end - 1) == Some(b';') => {
-                    self.replace(start, start, declaration.into_boxed_slice());
-                    self.leave_out(start, end - 1);
-                }
-                _ => {}
-            }
+                _ => declaration,
+            };
+            self.replace(inside.start, inside.start, declaration.into_boxed_slice());
+            self.leave_out(inside.start, inside.end);
         }
     }
 
@@ -219,8 +221,10 @@ impl Finder<'_, '_> {
                 | StmtKind::Fn(_)
                 | StmtKind::Class(_)
                 | StmtKind::Switch { .. }
-                | StmtKind::Try { .. } => return true,
-                _ => return self.byte_at(hir[statement].loc.end - 1) == Some(b';'),
+                | StmtKind::Try { .. } => {
+                    return last_byte_of_statement(hir, statement) == Some(b'}');
+                }
+                _ => return last_byte_of_statement(hir, statement) == Some(b';'),
             };
         }
     }

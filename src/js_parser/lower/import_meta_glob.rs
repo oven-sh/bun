@@ -1074,6 +1074,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         if !is_import_meta_glob(call.target) {
             return;
         }
+        if let ExprData::EDot(glob) = call.target.data {
+            self.forget_import_meta(glob.target.loc);
+        }
         let loc = e.loc;
         let is_bundling = self.options.bundle;
         let mut finder = Arguments {

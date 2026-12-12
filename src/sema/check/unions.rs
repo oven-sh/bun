@@ -2946,17 +2946,6 @@ impl<'p, 's> Checker<'p, 's> {
         orders.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Where the check is now: between two places that `note_signatures_resolved` notes. A task that visits no file runs
-    /// before the first file is checked, and a checker that is no task after the last one.
-    fn place_in_check(&self) -> PlaceInCheck {
-        let rank = |file: FileId| self.files().rank_of_file(file);
-        match (self.task.commits(), self.task.file) {
-            (true, Some(file)) => (rank(file), 2 * self.signatures_resolved_by_walk),
-            (true, None) => (0, 0),
-            (false, _) => (u32::MAX, u32::MAX),
-        }
-    }
-
     /// True for a function type inside an instantiated type: its signatures have clones of their type parameters.
     fn is_function_type_of_instantiation(&self, ty: TypeId) -> bool {
         matches!(*self.data(ty), TypeData::Fns { mapper, .. } if mapper != MapperId::IDENTITY)
@@ -2986,9 +2975,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return;
         }
-        let (rank, between) = self.place_in_check();
-        let place = (rank, between + 1);
         self.signatures_resolved_by_walk += 1;
+        let place = self.signatures_resolved_by_walk;
         for &function_type in self.parts(ty) {
             if !self.is_function_type_of_instantiation(function_type)
                 || !self.function_types_resolved_by_walk.insert(function_type)
@@ -3002,61 +2990,47 @@ impl<'p, 's> Checker<'p, 's> {
                         if !is_clone {
                             continue;
                         }
-                        let created = self.clones_created.get_mut();
-                        let known = created.entry(type_parameter).or_insert((place, false));
-                        if !known.1 {
-                            known.0 = place.min(known.0);
-                        }
+                        self.clones_created.entry(type_parameter).or_insert(place);
                     }
                 }
             }
         }
     }
 
-    /// Where tsgo is taken to have created the cloned type parameter `clone`: where `note_signatures_resolved` first got
-    /// to its function type, and at the latest here, where the check first compares it with another clone.
-    ///
-    /// Not for a task that isn't first. For any other checker the places that the checks of all earlier files have noted
-    /// are known, and what a check notes from here on is later. So a place that is returned once never changes.
-    fn place_created(&self, clone: TypeId) -> PlaceInCheck {
-        let mut created = self.clones_created.borrow_mut();
-        let known = created.get(&clone).copied();
-        if let Some((place, true)) = known {
-            return place;
-        }
-        let now = self.place_in_check();
-        let mut place = known.map_or(now, |known| now.min(known.0));
-        if !clone.is_local()
-            && let Some(&noted) = self.p.clones_created.lock().get(&clone)
-        {
-            place = place.min(noted);
-        }
-        created.insert(clone, (place, true));
-        place
-    }
-
-    /// tsgo orders two clones of a type parameter by id, so the one it created first comes first. Here that's the order
-    /// of `place_created`, and clones of one place are ordered by what their mappers map to. Without
-    /// `orders_clones_as_created` all of them are.
-    ///
-    /// What the checks of earlier files create is only known once they're done, so a task that isn't first is discarded.
+    /// tsgo orders a type parameter and its clones by id: first the declared one, then the clones in the order in which
+    /// the same checker met them, which is only known once all earlier files are checked. So unions are sorted by what
+    /// the clones' mappers map to, and `members_as_met` puts them in the order in which the visited file met them.
     fn compare_clones_of_type_parameter(
         &self,
         (a, x): (TypeId, MapperId),
         (b, y): (TypeId, MapperId),
     ) -> std::cmp::Ordering {
         let by_targets = self.compare_targets_of_type_mappers(x, y);
-        if x == MapperId::IDENTITY || y == MapperId::IDENTITY || !self.orders_clones_as_created() {
+        if !self.sorts_clones_as_met.get() || x == MapperId::IDENTITY || y == MapperId::IDENTITY {
             return by_targets;
         }
-        cold_path();
-        if self.task.commits() {
-            self.task.discard_unless_first(|| false);
-            if self.task.was_discarded() {
-                return by_targets;
-            }
+        let met = |clone: TypeId| self.clones_created.get(&clone).copied().unwrap_or(u32::MAX);
+        met(a).cmp(&met(b)).then(by_targets)
+    }
+
+    /// True if a message that is made here names the members of unions in the order in which the walk of the visited file
+    /// has met clones of type parameters. Not in the check of anything that another file's check may report too, because
+    /// the message would then depend on which of them does.
+    #[inline]
+    pub(super) fn names_members_as_met(&self) -> bool {
+        !self.clones_created.is_empty() && self.stack.is_empty() && self.task.commits()
+    }
+
+    /// The members of a union in the order in which a message names them, if `names_members_as_met` changes it.
+    pub(super) fn members_as_met(&self, members: &[TypeId]) -> Option<Vec<TypeId>> {
+        if !self.names_members_as_met() {
+            return None;
         }
-        (self.place_created(a).cmp(&self.place_created(b))).then(by_targets)
+        let mut sorted = members.to_vec();
+        self.sorts_clones_as_met.set(true);
+        self.sort_types(&mut sorted);
+        self.sorts_clones_as_met.set(false);
+        (sorted != members).then_some(sorted)
     }
 
     /// `compareTypeMappers` for a `SimpleTypeMapper` or an `ArrayTypeMapper` of instantiations of the same declaration,
@@ -3405,7 +3379,6 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 },
             ) => self.compare_type_mappers_of_conditional_types((*x, *m), (*y, *n)),
-            // tsgo orders a type parameter and its clones by id. The declared one comes first.
             (TypeData::TypeParam(_, _, x), TypeData::TypeParam(_, _, y)) => {
                 self.compare_clones_of_type_parameter((a, *x), (b, *y))
             }

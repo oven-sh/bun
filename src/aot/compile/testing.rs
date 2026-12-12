@@ -225,6 +225,28 @@ pub fn link_program_with_react_compiler(
     link_project(&TestProject::new(files, settings).with_react_compiler(mode))
 }
 
+/// What `name` is lowered to in a project whose components and hooks the React Compiler has rewritten.
+pub(crate) fn lower_file_with_react_compiler(
+    files: &[(&str, &str)],
+    name: &str,
+    mode: ReactCompilerMode,
+    options: LoweringOptions,
+) -> LoweredFile {
+    let project = TestProject::new(files, &default_settings()).with_react_compiler(mode);
+    run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
+        with_bound_build(build, |build, loaded, bound| {
+            let application = loaded.project(ProjectId::Application).loaded.files();
+            let asked = application.by_path.get(&in_memory_path(name));
+            let files = application.compiled_files();
+            let lowered =
+                lower_project_files(build, loaded, bound, ProjectId::Application, files, options);
+            let mut lowered = lowered.into_iter();
+            let found = lowered.find(|&(file, _)| Some(file) == asked);
+            found.expect("the file is lowered").1
+        })
+    })
+}
+
 pub fn with_bind_input<R>(
     files: &[(&str, &str)],
     settings: &TranspileSettings,

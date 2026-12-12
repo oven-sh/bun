@@ -16,6 +16,7 @@ use super::{Around, Level, Printer, append_printed_name, is_truthy};
 use crate::ir::generated::SourceRange;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::lower::FileLowering;
+use crate::lower::function::{else_of_dead_branch, inside_of_dead_branch};
 
 struct PrintedFunction {
     start_in_file: u32,
@@ -140,12 +141,7 @@ impl Printer<'_, '_, '_, '_, '_> {
 impl<'f> Printer<'f, '_, '_, '_, '_> {
     /// Finds what Bun leaves of a branch that never runs: the declaration of its variables.
     fn find_rest_of_dead_branch(&mut self, branch: StmtId) -> Option<&'f [u8]> {
-        let hir = self.file.hir;
-        let end = hir[branch].loc.end - 1;
-        let start = match hir[branch].kind {
-            StmtKind::Block(_) => hir[branch].start + 1,
-            _ => hir[branch].start,
-        };
+        let (start, end) = inside_of_dead_branch(self.file.hir, branch)?;
         if !self.is_left_out(start, end) {
             return None;
         }
@@ -632,8 +628,9 @@ impl Printer<'_, '_, '_, '_, '_> {
             StmtKind::Empty => true,
             _ => false,
         };
-        let is_printed = !is_empty && !self.is_left_out(hir[yes].loc.end, hir[no].loc.end);
-        is_printed.then_some(no)
+        let is_left_out = else_of_dead_branch(hir, yes, no)
+            .is_some_and(|(start, end)| self.is_left_out(start, end));
+        (!is_empty && !is_left_out).then_some(no)
     }
 
     fn needs_braces_before_else(&self, statement: StmtId) -> bool {
@@ -663,8 +660,10 @@ impl Printer<'_, '_, '_, '_, '_> {
         };
         self.head(b"if", test);
         let otherwise = self.find_else(statement);
-        if let (None, Some(left_out)) = (otherwise, no.some()) {
-            self.skip_replaced_texts(hir[yes].loc.end, hir[left_out].loc.end);
+        if let (None, Some(left_out)) = (otherwise, no.some())
+            && let Some((start, end)) = else_of_dead_branch(hir, yes, left_out)
+        {
+            self.skip_replaced_texts(start, end);
         }
         let rest = self.find_rest_of_dead_branch(yes);
         match hir[yes].kind {

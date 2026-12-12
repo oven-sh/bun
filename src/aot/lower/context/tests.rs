@@ -1,10 +1,11 @@
+use bun_ast::runtime::ReactCompilerMode;
 use bun_core::strings::index_of;
 use bun_sema::program::FileId;
 
 use super::SourceKind;
 use crate::builtins::SourceDialect;
 use crate::builtins::id::{BuiltinId, RuntimeModule};
-use crate::compile::testing::lower_program;
+use crate::compile::testing::{lower_file_with_react_compiler, lower_program};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::Diagnostic;
 use crate::ir::generated::{
@@ -698,24 +699,138 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
     }
 }
 
+#[track_caller]
+fn text_kept(lowered: LoweredFile, text: &str) -> String {
+    let types = lowered.fragment.module.erased_type_ranges;
+    let types = types.expect("the functions keep their text");
+    let mut kept = vec![0; types.kept_len(text.len())];
+    types.remove_from(text.as_bytes(), &mut kept);
+    String::from_utf8(kept).unwrap()
+}
+
+#[track_caller]
+fn text_kept_of(name: &str, text: &str, minifies_whitespace: bool) -> String {
+    let options = LoweringOptions {
+        minifies_whitespace,
+        ..lowering_options(true)
+    };
+    text_kept(
+        take_only_file(lower_program(&[(name, text)], options)),
+        text,
+    )
+}
+
 #[test]
 fn file_keeps_the_text_of_its_functions_once() {
-    let text_kept = |text: &str| {
-        let mut options = lowering_options(true);
-        options.minifies_whitespace = true;
-        let lowered = lower_program(&[("a.ts", text)], options);
-        let types = take_only_file(lowered).fragment.module.erased_type_ranges;
-        let types = types.expect("the functions keep their text");
-        let mut kept = vec![0; types.kept_len(text.len())];
-        types.remove_from(text.as_bytes(), &mut kept);
-        String::from_utf8(kept).unwrap()
-    };
     let plain = "export function shown() { return 1; }\n";
-    assert_eq!(text_kept(plain), "function shown(){return 1}");
+    assert_eq!(
+        text_kept_of("a.ts", plain, true),
+        "function shown(){return 1}"
+    );
     let decorated = format!(
         "{plain}export function marked(of: unknown) {{ @log class Held {{}} return [of, Held]; }}\n\
         function log(it: unknown) {{}}\nconsole.log(shown, marked);\n"
     );
-    let kept = text_kept(&decorated);
+    let kept = text_kept_of("a.ts", &decorated, true);
     assert_eq!(kept.matches("return 1").count(), 1, "{kept}");
+}
+
+#[test]
+fn branch_that_runs_is_not_printed_as_one_that_never_runs() {
+    // What the build leaves of the branch is one byte long, and no semicolon ends it.
+    let text = "export function kept(c) {\n  if (c) false || x\n  return c;\n}\n";
+    let printed = "function kept(c){if(c)x;return c}";
+    assert_eq!(text_kept_of("a.js", text, true), printed);
+}
+
+#[test]
+fn statement_that_a_loader_wrote_is_not_asked_how_it_ends() {
+    // The literal becomes the prototype of a function, in a statement of its own in front of the operator.
+    let text = "const greeter = { greet() { return 1; } };\n\
+        false || (globalThis.head = 1);\n\
+        export const made = Object.create(greeter);\n";
+    let kept = text_kept_of("a.js", text, false);
+    assert_eq!(kept, text.replace("false || (", ";("));
+}
+
+const COMPILER_RUNTIME: [(&str, &str); 2] = [
+    (
+        "node_modules/react/package.json",
+        r#"{"name":"react","version":"19.0.0","type":"module"}"#,
+    ),
+    (
+        "node_modules/react/compiler-runtime.js",
+        "export function c(size) {\n  return new Array(size);\n}\n",
+    ),
+];
+
+#[track_caller]
+fn text_kept_of_compiled_hook(text: &str, minifies_whitespace: bool) -> String {
+    let files = [&[("main.jsx", text)][..], &COMPILER_RUNTIME[..]].concat();
+    let options = LoweringOptions {
+        minifies_whitespace,
+        ..lowering_options(true)
+    };
+    let mode = ReactCompilerMode::Client;
+    let lowered = lower_file_with_react_compiler(&files, "main.jsx", mode, options);
+    text_kept(lowered, text)
+}
+
+#[test]
+fn statement_that_the_react_compiler_made_is_not_asked_how_it_ends() {
+    // The directive of the compiler's output has no text: what stands in front of the hook does not decide what is laid behind it.
+    let hook = "function useLength(a) {\n  \"use memo\";\n  \"x\".concat(a);\n  return a.length;\n}\n\
+        export const length = useLength(\"ab\");\n";
+    let kept = ["", "\n", "var before;"].map(|in_front| {
+        let text = [in_front, hook].concat();
+        text_kept_of_compiled_hook(&text, false)[in_front.len()..].to_owned()
+    });
+    assert!(kept[0].contains("\"x\".concat(a);"), "{}", kept[0]);
+    assert_eq!([&kept[1], &kept[2]], [&kept[0], &kept[0]]);
+    // The test of the cache lies at position 0. The text of a hook that asks for a cache stays as written.
+    let hook = "function useFirst(a) {\n  \"use memo\";\n  return [a, \"first\"];\n}\n\
+        export const first = useFirst(1);\n";
+    assert_eq!(text_kept_of_compiled_hook(hook, true), hook);
+    // The test of the cache never runs, and has no text to leave out.
+    let hook = "function useCalled(a) {\n  \"use memo\";\n  let on = 1;\n  let x;\n  \
+        if (on || a) a.b();\n  else {\n    x = [];\n    x.push(a);\n  }\n  return x;\n}\n\
+        export const called = useCalled;\n";
+    let kept = text_kept_of_compiled_hook(hook, false);
+    let branch = "else {\n    x = [];\n    x.push(a);\n  }";
+    assert!(kept.contains(branch), "{kept}");
+}
+
+#[test]
+fn else_behind_a_block_that_the_react_compiler_made_stays_in_the_text() {
+    // The block lies where its `if` does, and has no text.
+    let hook = "export function useCalled(a) {\n  \"use memo\";\n  let on = 1;\n  let x = [];\n  \
+        if (on || a) {\n    x.push(1);\n    x.push(2);\n  } else x.push(a);\n  return x;\n}\n";
+    let kept = text_kept_of_compiled_hook(hook, false);
+    let branches = "{\n    x.push(1);\n    x.push(2);\n  } else x.push(a);";
+    assert!(kept.contains(branches), "{kept}");
+}
+
+#[test]
+fn function_that_the_react_compiler_laid_in_front_ends_no_statement() {
+    // The function that the hook hands to `map` is laid behind the hook, where no semicolon ends the statement.
+    let text = "export function makeHook() {\n  const useIds = function useIds(items) {\n    \
+        \"use memo\";\n    return items.map(item => item.id);\n  }\n  \
+        false || (globalThis.head = 1);\n  return useIds;\n}\n";
+    let kept = text_kept_of_compiled_hook(text, false);
+    assert!(kept.contains("}\n  ;(globalThis.head = 1);"), "{kept}");
+}
+
+#[test]
+fn statement_that_the_parser_made_of_a_stray_decorator_has_no_text_to_leave_out() {
+    let text = "const dec = () => {};\nexport function f(@dec this: unknown) {}\n";
+    let kept = text_kept_of("a.ts", text, false);
+    assert_eq!(kept, "const dec = () => {};\nexport function f() {}\n");
+}
+
+#[test]
+fn hook_without_a_cache_is_printed_as_the_react_compiler_made_it() {
+    let hook = "function useThing(a) {\n  \"use memo\";\n  if (a) { a.b(); } else { a.c(); }\n  return a;\n}\n\
+        export const thing = useThing;\n";
+    let printed = "function useThing(a){\"use memo\";if(a)a.b();else a.c();return a}";
+    assert_eq!(text_kept_of_compiled_hook(hook, true), printed);
 }

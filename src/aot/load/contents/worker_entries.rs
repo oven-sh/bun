@@ -60,6 +60,7 @@ pub(crate) struct WorkerStart {
 pub(crate) enum PlaceOfName {
     Constructor,
     Preload,
+    ForkedProcess,
     Elsewhere,
 }
 
@@ -70,6 +71,8 @@ struct WorkerBuiltins {
     own_url: Option<BuiltinId>,
     name_of_own_url: Option<BuiltinName>,
     threads: Option<RuntimeModule>,
+    child_processes: Option<RuntimeModule>,
+    cluster: Option<RuntimeModule>,
     encoders: [(Option<BuiltinId>, Encoder); 2],
     blob_constructor: Option<BuiltinId>,
     object_url_maker: Option<BuiltinId>,
@@ -101,6 +104,8 @@ fn worker_builtins() -> &'static WorkerBuiltins {
             own_url: own_url.map(table::canonical_id),
             name_of_own_url,
             threads: table::module_by_specifier(b"node:worker_threads"),
+            child_processes: table::module_by_specifier(b"node:child_process"),
+            cluster: table::module_by_specifier(b"node:cluster"),
             encoders: ENCODERS.map(|(name, encode)| (find_global(name), encode)),
             blob_constructor: find_global(b"Blob"),
             object_url_maker: object_url_maker.map(table::canonical_id),
@@ -271,6 +276,103 @@ impl ContentsScan<'_, '_> {
             }
             Some(Constructor::Url) | None => {}
         }
+    }
+
+    pub(super) fn look_at_fork(&mut self, expression: ExprId, call: CallId) {
+        let &FinishedFile {
+            hir, bound, atoms, ..
+        } = self.request;
+        let Some(argument) = hir.ids(hir[call].args).next() else {
+            return;
+        };
+        if bound.parent_of_expr(expression) == Parent::None {
+            return;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        let is_export = |module: Option<RuntimeModule>, names: &[&[u8]]| {
+            let export = module.and_then(|module| self.find_export_named(callee, module));
+            export.is_some_and(|export| names.contains(&atoms.bytes(export)))
+        };
+        let builtins = worker_builtins();
+        if is_export(builtins.child_processes, &[b"fork"]) {
+            let mut others = hir.ids(hir[call].args).skip(1);
+            let directory = others.find_map(|it| self.find_setting(it, b"cwd"));
+            self.add_file_forked(expression, argument, directory);
+        } else if is_export(builtins.cluster, &[b"setupPrimary", b"setupMaster"])
+            && let Some(file) = self.find_setting(argument, b"exec")
+        {
+            let directory = self.find_setting(argument, b"cwd");
+            self.add_file_forked(expression, file, directory);
+        }
+    }
+
+    fn find_setting(&self, settings: ExprId, name: &[u8]) -> Option<ExprId> {
+        let &FinishedFile { hir, atoms, .. } = self.request;
+        let ExprKind::Object(settings) = hir[self.find_value_under_name(settings)].kind else {
+            return None;
+        };
+        let mut settings = settings.iter().map(|setting| hir[setting]);
+        let found = settings.rfind(|setting| {
+            matches!(setting.key, PropKey::Name(key) if atoms.bytes(key) == name)
+                && matches!(setting.kind, PropKind::Init | PropKind::Shorthand)
+        });
+        found.map(|setting| setting.value)
+    }
+
+    /// Where a child that starts in `directory` finds the file that it names `name`.
+    fn find_file_below(&self, directory: ExprId, name: Atom) -> Option<(Atom, WorkerNameForm)> {
+        let atoms = self.request.atoms;
+        let (directory, form) =
+            self.find_file_named_by_value(self.find_value_under_name(directory))?;
+        let (directory, name) = (atoms.bytes(directory), atoms.bytes(name));
+        let is_rooted = |path: &[u8]| path.starts_with(b"/") || begins_with_scheme(path);
+        if !matches!(
+            form,
+            WorkerNameForm::AsWritten | WorkerNameForm::FromOwnFolder
+        ) || directory.is_empty()
+            || is_rooted(name)
+        {
+            return None;
+        }
+        let start: &[u8] = match is_relative_path(directory) || is_rooted(directory) {
+            true => b"",
+            false => b"./",
+        };
+        Some((atoms.intern(&[start, directory, b"/", name].concat()), form))
+    }
+
+    fn add_file_forked(&mut self, fork: ExprId, argument: ExprId, directory: Option<ExprId>) {
+        let hir = self.request.hir;
+        let mut name_node = argument;
+        let mut found = self.find_name_given_to_worker(argument);
+        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+            && let ExprKind::Call(call) = hir[self.find_value_under_name(argument)].kind
+            && self.spells_same_file(call)
+            && let Some(url) = hir.ids(hir[call].args).next()
+        {
+            name_node = url;
+            found = self.find_name_given_to_worker(self.find_value_under_name(url));
+        }
+        if found == (ImportSpecifier::Unknown, WorkerNameForm::AsWritten)
+            && let Some((path, form)) =
+                self.find_file_named_by_value(self.find_value_under_name(argument))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        if let (ImportSpecifier::Constant(name), WorkerNameForm::AsWritten) = found
+            && let Some((path, form)) = directory.and_then(|it| self.find_file_below(it, name))
+        {
+            found = (ImportSpecifier::Constant(path), form);
+        }
+        let (name, form) = found;
+        self.found.worker_starts.push(WorkerStart {
+            at: fork,
+            name_node,
+            name,
+            form,
+            place: PlaceOfName::ForkedProcess,
+            is_on_trust: false,
+        });
     }
 
     fn add_name_written_elsewhere(
@@ -899,7 +1001,7 @@ impl ContentsScan<'_, '_> {
                     values.push(held);
                 }
             }
-            if let Some((name, form)) = self.find_file_preloaded(value) {
+            if let Some((name, form)) = self.find_file_named_by_value(value) {
                 self.found.worker_starts.push(WorkerStart {
                     at: construction,
                     name_node: value,
@@ -912,7 +1014,7 @@ impl ContentsScan<'_, '_> {
         }
     }
 
-    fn find_file_preloaded(&self, written: ExprId) -> Option<(Atom, WorkerNameForm)> {
+    fn find_file_named_by_value(&self, written: ExprId) -> Option<(Atom, WorkerNameForm)> {
         let &FinishedFile {
             hir,
             analysis,
@@ -926,18 +1028,6 @@ impl ContentsScan<'_, '_> {
         if let Some(&(_, path)) = paths.find(|it| it.0 == written) {
             return Some((path, WorkerNameForm::FromOwnFolder));
         }
-        if let Some(load) = self.find_load_at(written) {
-            let site = &analysis.import_sites[load];
-            return match (site.kind, site.specifier) {
-                (ImportSiteKind::RequireResolve(_), ImportSpecifier::Constant(name)) => {
-                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Path)))
-                }
-                (ImportSiteKind::ImportMetaResolve(_), ImportSpecifier::Constant(name)) => {
-                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Url)))
-                }
-                _ => None,
-            };
-        }
         let url = match (hir[written].kind, hir.member_key(written)) {
             (ExprKind::Call(call), _) if self.spells_same_file(call) => {
                 hir.ids(hir[call].args).next()?
@@ -949,7 +1039,20 @@ impl ContentsScan<'_, '_> {
             }
             _ => written,
         };
-        match hir[self.find_value_under_name(url)].kind {
+        let url = self.find_value_under_name(url);
+        if let Some(load) = self.find_load_at(url) {
+            let site = &analysis.import_sites[load];
+            return match (site.kind, site.specifier) {
+                (ImportSiteKind::RequireResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Path)))
+                }
+                (ImportSiteKind::ImportMetaResolve(_), ImportSpecifier::Constant(name)) => {
+                    Some((name, WorkerNameForm::Resolved(ResolvedForm::Url)))
+                }
+                _ => None,
+            };
+        }
+        match hir[url].kind {
             ExprKind::New(call) if self.find_constructor_called(call) == Some(Constructor::Url) => {
                 let (_, name) = self.find_file_by_url(call)?;
                 Some((name, WorkerNameForm::FromOwnFolder))

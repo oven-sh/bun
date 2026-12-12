@@ -133,6 +133,7 @@ impl ContentsScan<'_, '_> {
                 self.look_at_folded_text(expression);
                 self.look_at_folded_data(expression);
                 self.look_at_call(expression, call);
+                self.look_at_fork(expression, call);
                 if matches!(hir[hir[call].callee].kind, ExprKind::Super) {
                     self.look_at_construction(expression);
                 }

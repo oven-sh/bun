@@ -28,11 +28,17 @@ pub struct RemovableOptions {
     pub jsx_has_side_effects: bool,
     pub has_no_bundle: bool,
     pub is_told_to_minify_syntax: bool,
+    pub keeps_names: bool,
 }
 
 impl RemovableOptions {
     pub fn minifies_syntax(self) -> bool {
         self.has_no_bundle || self.is_told_to_minify_syntax
+    }
+
+    /// Whether a bundle of the program leaves out the name of a function or class expression that nothing reads.
+    pub fn leaves_out_unread_names(self) -> bool {
+        self.is_told_to_minify_syntax && !self.has_no_bundle && !self.keeps_names
     }
 }
 

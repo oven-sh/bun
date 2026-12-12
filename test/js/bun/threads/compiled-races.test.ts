@@ -439,6 +439,67 @@ test.concurrent(
   120_000,
 );
 
+test.concurrent.each(["Map", "Set"])(
+  "the size of a striped %s that is only read, while another reader settles it",
+  async kind => {
+    const text = `
+    import { heapStats } from "bun:jsc";
+    new Thread(() => {}).join();
+    const tables = [], step = new Int32Array(32);
+    for (let i = 0; i < 200; i++) {
+      const table = new ${kind}();
+      // BigInt keys take each write to the runtime, which stripes the table.
+      for (let key = 0n; key <= 40n; key++) table.${kind === "Map" ? "set(key, 0)" : "add(key)"};
+      table.delete(40n);
+      tables.push(table);
+    }
+    function isWrong(table) { globalThis.unknown?.(); return table.size !== 40; }
+    function read() {
+      let wrong = 0;
+      // Code for a shared table would settle them by asking so often.
+      for (const table of tables) for (let n = 0; n < 100; n++) wrong += isWrong(table);
+      for (let i = 0; i < tables.length; i++) {
+        Atomics.store(step, 0, i + 1);
+        while (Atomics.load(step, 16) <= i) wrong += isWrong(tables[i]);
+      }
+      return wrong;
+    }
+    const reader = new Thread(() => { try { return read(); } finally { Atomics.store(step, 0, tables.length); } });
+    while (!Atomics.load(step, 0));
+    Bun.gc(true);
+    console.log(heapStats().objectTypeCounts.StripedTable >= tables.length);
+    for (let i = 0; i < tables.length; i++) {
+      while (Atomics.load(step, 0) <= i);
+      for (const key of tables[i].keys()) break;
+      Atomics.store(step, 16, i + 1);
+    }
+    console.log(reader.join());
+  `;
+    const env = { BUN_JSC_contendedWritesToStripeMap: "1", BUN_JSC_pauseFactorAfterSettlingMap: "0" };
+    expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "true\n0\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "the check of sharing lets pass what a locked built-in refuses",
+  async () => {
+    const text = `${onFourThreads}
+    console.log(onFourThreads(() => {
+      let refused = 0;
+      try { Object.getPrototypeOf(Uint8Array).of = null; } catch (error) { refused += error instanceof TypeError; }
+      try { delete Object.getPrototypeOf([].values()).next; } catch (error) { refused += error instanceof TypeError; }
+      try { delete Object.getPrototypeOf(new Map()).size; } catch (error) { refused += error instanceof TypeError; }
+      try { Object.getPrototypeOf(Math).extra = 1; } catch (error) { refused += error instanceof TypeError; }
+      return refused;
+    }).join());
+  `;
+    const result = await compileAndRun(text, [], ["--aot-testing=CheckSharingAtRunTime"]);
+    expect(result).toEqual({ stdout: "4,4,4,4\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 test.concurrent(
   "a sum takes the integer that the test of its slot has loaded",
   async () => {

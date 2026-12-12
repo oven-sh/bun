@@ -955,8 +955,19 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                     let callee = hir.skip_type_assertions(hir[call].callee);
                     if let Some(function) = self.find_function_of_promise(callee) {
                         // It gives a promise back that it is given.
-                        if function == BuiltinId::PromiseResolve
-                            && let Some(given) = hir.ids::<ExprId>(hir[call].args).next()
+                        let given = match (function, hir.ids::<ExprId>(hir[call].args).next()) {
+                            (BuiltinId::PromiseResolve, given) => given,
+                            (BuiltinId::PromiseTry, Some(callback)) => {
+                                let callback = hir.skip_type_assertions(callback);
+                                let callback = self.find_called_function(callback)?;
+                                match hir[callback].flags.contains(Flags::ASYNC) {
+                                    true => None,
+                                    false => Some(self.find_only_result(callback)?),
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(given) = given
                             && !matches!(self.fold(given), FoldedValue::Constant(_))
                         {
                             pending.push(given);

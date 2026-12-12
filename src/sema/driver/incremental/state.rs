@@ -137,6 +137,8 @@ pub(super) struct State<'a> {
     pub(super) config_path: &'a [u8],
     /// Hash of the root files, those of the referenced projects, and the text of the configuration file.
     pub(super) roots: u64,
+    /// `Files::hash_of_disputed_synthetic_defaults`
+    pub(super) disputed: u64,
     pub(super) has_bun_types_installed: bool,
     pub(super) queries: Vec<Query<'a>>,
     /// In program order.
@@ -162,6 +164,7 @@ impl<'a> State<'a> {
         let block = out.start_block();
         out.list(self.config_path);
         out.value(&self.roots);
+        out.value(&self.disputed);
         out.number(usize::from(self.has_bun_types_installed));
         out.number(self.queries.len());
         for query in &self.queries {
@@ -193,7 +196,8 @@ impl<'a> State<'a> {
         let mut from = blocks.block(&mut checksum)?;
         let has_room = blocks.0.len() < from.0.len() / 2;
         let config_path = from.bytes()?;
-        let (roots, has_bun_types_installed) = (from.value()?, from.number()? != 0);
+        let (roots, disputed) = (from.value()?, from.value()?);
+        let has_bun_types_installed = from.number()? != 0;
         let queries = from.many(|from| {
             Some(Query {
                 path: from.bytes()?.into(),
@@ -217,6 +221,7 @@ impl<'a> State<'a> {
         files.iter().all(is_in_range).then(|| State {
             config_path,
             roots,
+            disputed,
             has_bun_types_installed,
             queries,
             files,

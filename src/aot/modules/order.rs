@@ -4,6 +4,7 @@ mod tests;
 use super::exports::{ExportTables, Resolution};
 use super::interop::{ImportPhase, ModuleKind, RequireResult};
 use super::module_set::ModuleSet;
+use super::quiet_files::runs_its_own_code_alone;
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::spelled_files::{
     TextThatSpellsFile, find_texts_that_spell_files, is_every_file_found_by_name,
@@ -749,6 +750,34 @@ fn find_reached(edges: &[Vec<u32>], mut pending: Vec<u32>) -> Vec<bool> {
     is_reached
 }
 
+/// The files in whose evaluation code of others may run, which may find them half-done.
+fn find_files_that_let_others_run(
+    input: &BindInput<'_, '_>,
+    scans: &Scans,
+    modules: &ModuleSet,
+    edges: &[Vec<u32>],
+    is_exposed: &[bool],
+) -> Vec<bool> {
+    let mut lets_others_run = vec![true; edges.len()];
+    if input.runs_tests || !is_exposed.contains(&true) {
+        return lets_others_run;
+    }
+    for &file in &modules.compiled_files {
+        if is_exposed[file.idx()] {
+            lets_others_run[file.idx()] = !runs_its_own_code_alone(input, scans.of(file), file);
+        }
+    }
+    let mut importers = vec![Vec::new(); edges.len()];
+    for (importer, targets) in (0u32..).zip(edges) {
+        for &target in targets {
+            importers[target as usize].push(importer);
+        }
+    }
+    let seeds = (0u32..).zip(&lets_others_run);
+    let seeds = seeds.filter(|&(_, &lets_others_run)| lets_others_run);
+    find_reached(&importers, seeds.map(|(module, _)| module).collect())
+}
+
 struct FilesStartedByTestRunner {
     started_behind_first: Vec<u32>,
     reached_by_several: Vec<u32>,
@@ -1214,9 +1243,12 @@ pub(super) fn compute_order(
     let late_targets = late_targets.chain(required_late.filter_map(number_of));
     let is_exposed = started_by_runner.find_reached(&edges, late_targets.collect());
     let (is_on_cycle, component_of) = find_modules_on_cycles(&edges);
-    let is_half = is_on_cycle.iter().zip(&is_exposed);
+    let lets_others_run =
+        find_files_that_let_others_run(input, scans, modules, &edges, &is_exposed);
+    let is_found_half_done = is_exposed.iter().zip(&lets_others_run);
+    let is_half = is_on_cycle.iter().zip(is_found_half_done);
     let mut is_half: Vec<bool> = is_half
-        .map(|(&on_cycle, &exposed)| on_cycle || exposed)
+        .map(|(&on_cycle, (&exposed, &lets_others_run))| on_cycle || (exposed && lets_others_run))
         .collect();
     let waits = needs_loader.contains(&true);
     let mut is_half_at_link: Vec<bool> = importers

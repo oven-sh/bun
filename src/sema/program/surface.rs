@@ -109,7 +109,7 @@ pub struct Surface {
     pub declares_globals: bool,
     /// Hash of what every part depends on.
     pub frame: u64,
-    /// Hash of what the load resolves for the file.
+    /// Hash of what the load resolves for the file, and of what says whether a module has a synthetic default.
     pub specifiers: u64,
     /// Hash of the top-level names, which the error about a missing export looks at.
     pub names: u64,
@@ -176,7 +176,21 @@ impl Surface {
         let referenced = (hir.references.iter()).map(|it| (it.1, !(it.0 as u8), it.3 as u8));
         let resolved = (bound.specifiers.iter()).chain(bound.module_augmentations.iter());
         let resolved = resolved.map(|&it| (it, 0, u8::MAX));
-        let mut specifiers: Vec<u64> = (imported.chain(referenced).chain(resolved))
+        // For `Files::hash_of_disputed_synthetic_defaults`.
+        let namespaces = hir.imports.iter().filter(|it| it.namespace.is_some());
+        let namespaces = namespaces.map(|it| (it.spec, 0x80, it.mode as u8));
+        let exported = hir.ids(hir.body).filter_map(|statement: StmtId| {
+            let StmtKind::ExportAssign(value) = hir[statement].kind else {
+                return None;
+            };
+            let name = match hir[value].kind {
+                ExprKind::Ident(name) => name,
+                _ => Atom::NONE,
+            };
+            Some((name, 0x81, 0))
+        });
+        let named = imported.chain(namespaces).chain(exported);
+        let mut specifiers: Vec<u64> = (named.chain(referenced).chain(resolved))
             .map(|(specifier, kind, mode)| hash_of(&(text_of(specifier), kind, mode)))
             .collect();
         specifiers.shared_sort_unstable();

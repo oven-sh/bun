@@ -49,7 +49,11 @@ fn or_crash(block: *mut c_void) -> *mut c_void {
 
 #[inline(never)]
 fn new_slowly(size: usize) -> *mut c_void {
-    or_crash(bun_malloc::inlined::malloc(size))
+    #[cfg(windows)]
+    let block = bun_malloc::patient::mi_malloc(size);
+    #[cfg(not(windows))]
+    let block = bun_malloc::inlined::malloc(size);
+    or_crash(block)
 }
 
 #[unsafe(no_mangle)]
@@ -65,7 +69,7 @@ pub extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn mi_new_aligned(size: usize, align: usize) -> *mut c_void {
-    or_crash(bun_malloc::mi_malloc_aligned(size, align))
+    or_crash(bun_malloc::patient::mi_malloc_aligned(size, align))
 }
 
 #[unsafe(no_mangle)]

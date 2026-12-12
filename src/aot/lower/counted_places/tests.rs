@@ -12,6 +12,7 @@ fn lower(source: &str) -> Fragment {
         minifies_identifiers: false,
         minifies_whitespace: false,
         obfuscates: false,
+        lists_names_in_map: false,
         counts_executions: true,
         runs_tests: false,
         divides_small_files: false,

@@ -442,11 +442,14 @@ impl Check<'_> {
         let moved: OnceLock<Vec<File>> = OnceLock::new();
         let selected = OnceLock::new();
         let mut select = |loaded: &Files<'_>, to_check: &[FileId]| {
-            let old: &[File] = match old.files.is_empty() || old.config_path == config_path {
-                true => &old.files,
-                false => moved.get_or_init(|| {
-                    moved_files(host, loaded, &old.files, old.config_path, config_path)
-                        .unwrap_or_default()
+            let has_moved = !old.files.is_empty() && old.config_path != config_path;
+            let disputed = loaded.hash_of_disputed_synthetic_defaults(&|_| None);
+            // `moved_files` compares them by their former paths.
+            let has_same_disputes = has_moved || disputed == old.disputed;
+            let old: &[File] = match has_moved {
+                false => &old.files,
+                true => moved.get_or_init(|| {
+                    moved_files(host, loaded, old, config_path).unwrap_or_default()
                 }),
             };
             let mut order = loaded.order.to_vec();
@@ -477,10 +480,12 @@ impl Check<'_> {
                 files.iter_mut().for_each(|it| it.set(flag, false));
                 (ids.iter()).for_each(|it| files[index_of[it.idx()] as usize].set(flag, true));
             }
-            let is_affected = affected_files(old, &files, &in_old, has_other_inputs)
+            let is_affected = has_same_disputes
+                .then(|| affected_files(old, &files, &in_old, has_other_inputs))
+                .flatten()
                 .unwrap_or_else(|| vec![true; files.len()]);
-            let (_, is_affected, index_of) =
-                selected.get_or_init(|| (files, is_affected, index_of));
+            let (_, is_affected, index_of, _) =
+                selected.get_or_init(|| (files, is_affected, index_of, disputed));
             Some(
                 index_of
                     .iter()
@@ -491,10 +496,10 @@ impl Check<'_> {
         let queries = Queries::default();
         let (view, project) = (View::Whole(&queries), self.project.clone());
         let (mut report, found) = self.pass(view, project, &mut select, &|loaded, is_too_late| {
-            let (files, is_affected, index_of) = selected.get()?;
+            let (files, is_affected, index_of, _) = selected.get()?;
             declarations_to_infer(loaded, files, is_affected, index_of, is_too_late)
         });
-        let (files, is_affected, index_of) = selected.into_inner().unwrap_or_default();
+        let (files, is_affected, index_of, disputed) = selected.into_inner().unwrap_or_default();
         let Some(found) = found else {
             // No state with such an error is saved, so the other files have none. The old one stays for the run after the fix.
             report.files_not_checked = files.iter().filter(|it| it.has(IS_CHECKED)).count();
@@ -513,6 +518,7 @@ impl Check<'_> {
         let state = State {
             config_path,
             roots: self.roots,
+            disputed,
             has_bun_types_installed: report.has_bun_types_installed,
             queries,
             files,

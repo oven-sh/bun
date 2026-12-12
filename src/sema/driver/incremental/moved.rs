@@ -2,7 +2,7 @@
 //!
 //! An import can name the checkout's directory or find a package above it, so the whole program is resolved again.
 
-use super::state::File;
+use super::state::{File, State};
 use super::{index_by_path, map_in_parallel};
 use crate::host::is_bundled;
 use bun_core::strings;
@@ -24,15 +24,15 @@ fn without_common_end<'p>(mut from: &'p [u8], mut to: &'p [u8]) -> (&'p [u8], &'
     (from, to)
 }
 
-/// `old` as if it had been saved where the program is now. A file that's no longer in the program has no path.
-/// `saved_for`, `config_path`: the configuration file then and now. `None`: nothing can be reused.
+/// The files of `state` as if it had been saved where the program is now. A file that's no longer in the program has no path.
+/// `None`: nothing can be reused.
 pub(super) fn moved_files<'a>(
     host: &dyn Host,
     loaded: &Files<'_>,
-    old: &'a [File],
-    saved_for: &[u8],
+    state: &'a State,
     config_path: &[u8],
 ) -> Option<Vec<File<'a>>> {
+    let (old, saved_for) = (&state.files[..], state.config_path);
     if is_in_package(saved_for) != is_in_package(config_path) {
         return None;
     }
@@ -46,6 +46,9 @@ pub(super) fn moved_files<'a>(
         let has_stayed = !by_path.contains_key(&former[..]) && by_path.contains_key(path);
         (!has_stayed).then_some(former)
     };
+    if loaded.hash_of_disputed_synthetic_defaults(&former_path) != state.disputed {
+        return None;
+    }
     let matches = map_in_parallel(host, loaded.modules.len(), &|at| {
         let id = FileId(at as u32);
         let path = loaded.module(id).file_name();

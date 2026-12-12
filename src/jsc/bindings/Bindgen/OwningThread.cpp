@@ -21,6 +21,7 @@
 namespace Bun::Bindgen {
 
 extern "C" uint64_t Bun__JSThreads__ownerOfSeat();
+extern "C" JSC::JSThread* Bun__JSThreads__threadOfOwner(void* bunVM, uint64_t id);
 
 uint64_t becomeOwnerThatMayMove(JSC::VM& vm)
 {
@@ -202,23 +203,43 @@ JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* answer = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     answer->markAsHandled();
-    // The frame that compiled code makes for a method has no callee.
-    auto* callee = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), method, JSC::ImplementationVisibility::Private);
-    callOnThreadOf(cell, globalObject, callee, cell, JSC::ArgList(), answer);
-    RETURN_IF_EXCEPTION(scope, {});
-
     auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     auto ticket = vm.deferredWorkTimer->addPendingWork(JSC::DeferredWorkTimer::WorkType::ImminentlyScheduled, vm, result, { answer });
-    auto* didAnswer = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [&vm, ticket, answer, result](JSC::JSGlobalObject*, JSC::CallFrame*) {
-        vm.deferredWorkTimer->scheduleWorkSoonIfActive(ticket, [&vm, answer, result](auto&) {
+    // Once given up, the call can still be made. Its answer then counts for nothing, and the body may have been used.
+    auto settle = [&vm, ticket, answer, result, name = cell->classInfo()->className](bool isGivenUp) {
+        vm.deferredWorkTimer->scheduleWorkSoonIfActive(ticket, [&vm, answer, result, name, isGivenUp](auto&) {
+            if (isGivenUp)
+                return result->reject(vm, JSC::createError(result->realm(), makeString("Deadlock: the thread that has this "_s, name, " is waiting for this thread to end. Use asyncJoin() instead of join()"_s)));
             if (answer->status() == JSC::JSPromise::Status::Fulfilled)
-                result->fulfill(vm, answer->result());
-            else
-                result->reject(vm, answer->result());
+                return result->fulfill(vm, answer->result());
+            result->reject(vm, answer->result());
         });
+    };
+    Owner owner = ownerOf(cell);
+    Ref awaited = JSC::AwaitedAnswer::add(vm, owner.vm, [owner] { return Bun__JSThreads__threadOfOwner(WebCore::clientData(owner.vm)->bunVM, owner.id); }, [settle] { settle(true); });
+    auto giveUpAfterException = [&] {
+        // The ticket would keep the thread alive, and nobody gets the promise.
+        result->markAsHandled();
+        if (awaited->tryEnd())
+            settle(true);
+        return JSC::EncodedJSValue {};
+    };
+    auto* didAnswer = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [awaited, settle](JSC::JSGlobalObject*, JSC::CallFrame*) {
+        if (awaited->tryEnd())
+            settle(false);
         return JSC::encodedJSUndefined();
     });
     answer->performPromiseThenWithContext(vm, globalObject, didAnswer, didAnswer, JSC::jsUndefined(), JSC::jsUndefined());
+    if (scope.exception()) [[unlikely]]
+        return giveUpAfterException();
+
+    // The owner skips a call that has been given up, unless it has begun the read.
+    auto* callee = JSC::JSNativeStdFunction::create(vm, globalObject, 0, String(), [awaited, method](JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame) {
+        return awaited->isOver() ? JSC::encodedJSUndefined() : method(globalObject, callFrame);
+    });
+    callOnThreadOf(cell, globalObject, callee, cell, JSC::ArgList(), answer);
+    if (scope.exception()) [[unlikely]]
+        return giveUpAfterException();
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
 }
 

@@ -543,6 +543,28 @@ function staysUnstriped(threads, make, use) {
 }
 
 const casesWithDefaults = {
+  contentionOutlastsEdenCollections() {
+    const map = new Map([[1n, 0]]);
+    const state = { turn: 0, wasStriped: false };
+    const before = numberOfStripedTables();
+    onThreads(2, index => {
+      for (let turn = index; turn < 16; turn += 2) {
+        while (Atomics.load(state, "turn") !== turn);
+        for (let write = 0; write < 8; write++) {
+          // A copy shares the lock every time, which a lookup does not.
+          for (let i = 0; i < 300; i++) same(new Map(map).size, 1);
+          map.set(1n, write);
+        }
+        // A copy settles the table too, so its stripes may not outlive this collection.
+        state.wasStriped ||= heapStats().objectTypeCounts.StripedTable > before;
+        edenGC();
+        Atomics.add(state, "turn", 1);
+      }
+    });
+    same(state.wasStriped, true);
+    same(map.get(1n), 7);
+  },
+
   deadTablesLeaveNoContention() {
     const use = table => {
       for (let key = 0n; key < 40n; key++) {

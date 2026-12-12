@@ -102,9 +102,12 @@ describe.each([
       expect(await run([executable(), "contentionStripes"])).toEqual(printing("contentionStripes\n"));
     });
 
-    test.each(["deadTablesLeaveNoContention", "deadTablesLeaveNoSoughtStrings"])("%s", async name => {
-      expect(await run([executable(), name])).toEqual(printing(name + "\n"));
-    });
+    test.each(["contentionOutlastsEdenCollections", "deadTablesLeaveNoContention", "deadTablesLeaveNoSoughtStrings"])(
+      "%s",
+      async name => {
+        expect(await run([executable(), name])).toEqual(printing(name + "\n"));
+      },
+    );
 
     test("come of many lookups of short strings, at the next write", async () => {
       const name = "soughtStringsStripeAtNextWrite";

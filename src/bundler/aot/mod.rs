@@ -4,7 +4,7 @@ mod assets;
 mod components;
 mod css_modules;
 mod data_loaders;
-mod data_values;
+pub(crate) mod data_values;
 mod database_log;
 mod defines;
 mod metafile;

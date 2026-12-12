@@ -1240,6 +1240,31 @@ impl<'a, 'log> Parser<'a, 'log> {
         // `perf::Ctx` ends the span in its `Drop` impl — bind it for the rest of `_parse`.
         let _postvisit_tracer = bun_core::perf::trace("JSParser::postvisit");
 
+        if p.import_meta_ref.is_valid() {
+            p.warn_about_import_metas();
+            let (ref_, loc) = (p.import_meta_ref, bun_ast::Loc::EMPTY);
+            let decls = G::DeclList::init_one(G::Decl {
+                binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                value: None,
+            });
+            let local = S::Local {
+                decls,
+                ..Default::default()
+            };
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: p.arena.alloc_slice_copy(&[p.s(local, loc)]).into(),
+                declared_symbols,
+                can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
+
         let mut uses_dirname =
             p.symbols.as_slice()[p.dirname_ref.inner_index() as usize].use_count_estimate > 0;
         let mut uses_filename =

@@ -1742,6 +1742,7 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             input_module_type: ast.module_type,
             module_type: self.options.output_format,
+            import_meta_ref: ast.import_meta_ref,
             import_meta_is_empty: self.options.is_library
                 && self.options.output_format == Format::Cjs,
             print_dce_annotations: self.options.emit_dce_annotations,

@@ -269,6 +269,11 @@ function makeWideLoops() {
         "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
       ),
     ),
+    columns(
+      "a = x.square, d = y.square, b = x.rowsOfSquare",
+      "a[zero][k] * 65536 + x.busy[k] + d[0][k] + b[k][j]",
+      "{ y.square[i & zero] = wideRows[i]; y.busy = busy; }",
+    ),
     // Here the test of the leaf is the last, so `y` is read behind the real store.
     writeLoop(
       ".wide",

@@ -41,21 +41,21 @@ struct TemplateTracker {
 impl TemplateTracker {
     /// True if the next line, `line`, doesn't start in a template literal.
     fn is_outside(&mut self, line: &[u8]) -> bool {
-        let text = strings::trim_unicode_whitespace(line);
-        // In a template literal it's text.
-        if self.depth == 0
-            && let Some(language) = text.strip_prefix(b"```")
-        {
-            self.is_in_fence = !self.is_in_fence;
-            self.is_in_other_language = self.is_in_fence && !is_js_ts_lang(language);
-            return true;
-        }
-        if self.is_in_other_language {
-            return true;
-        }
         let is_outside = self.depth == 0;
         self.depth = update_template_depth(line, self.depth);
         is_outside
+    }
+
+    /// Same, for text that can have fenced blocks of code in it.
+    fn is_outside_in_text(&mut self, line: &[u8]) -> bool {
+        let text = strings::trim_unicode_whitespace(line);
+        // In a template literal it's text.
+        if self.depth == 0 && starts_with_fence(text) {
+            self.is_in_fence = !self.is_in_fence;
+            self.is_in_other_language = self.is_in_fence && !is_js_ts_lang(fence_language(text));
+            return true;
+        }
+        self.is_in_other_language || self.is_outside(line)
     }
 }
 
@@ -88,7 +88,8 @@ fn dedent_code(code: &[u8]) -> Vec<u8> {
     let mut tracker = TemplateTracker::default();
     let lines_with_indent: Vec<(&[u8], Option<usize>)> = lines(code)
         .map(|line| {
-            let counts = tracker.is_outside(line) && !strings::is_all_unicode_whitespace(line);
+            let counts =
+                tracker.is_outside_in_text(line) && !strings::is_all_unicode_whitespace(line);
             (line, counts.then(|| indentation(line)))
         })
         .collect();
@@ -128,7 +129,11 @@ pub(super) fn dedent_description(raw: &[u8]) -> Vec<u8> {
         .next()
         .is_some_and(strings::is_all_unicode_whitespace);
     let indent = match shared {
-        Some(shared) if shared >= 4 && is_next_paragraph && !has_fence(rest) => shared - 4,
+        Some(shared)
+            if shared >= 4 && is_next_paragraph && !has_fence(rest) && !starts_with_list(rest) =>
+        {
+            shared - 4
+        }
         _ => usize::MAX,
     };
     [first, b"\n", &dedent_lines(rest, indent)].concat()
@@ -150,11 +155,23 @@ fn description_with_blocks(raw: &[u8]) -> Option<Vec<u8>> {
     has_blocks.then_some(description)
 }
 
+/// True if the first line of `text` that isn't empty is in a list.
+fn starts_with_list(text: &[u8]) -> bool {
+    lines(text)
+        .find(|line| !strings::is_all_unicode_whitespace(line))
+        .is_some_and(|line| list_marker(line).is_some())
+}
+
 fn has_fence(text: &[u8]) -> bool {
     lines(text).any(|line| starts_with_fence(strings::trim_unicode_whitespace_start(line)))
 }
 
-fn starts_with_fence(text: &[u8]) -> bool {
+/// The text after the fence that `line` starts with.
+fn fence_language(line: &[u8]) -> &[u8] {
+    strings::trim_unicode_whitespace(trim_start_matches(line, |c| c == '`' || c == '~'))
+}
+
+pub(super) fn starts_with_fence(text: &[u8]) -> bool {
     text.starts_with(b"```") || text.starts_with(b"~~~")
 }
 
@@ -282,20 +299,23 @@ impl JsdocFormatter<'_> {
         }
         // Three backticks also parse as JavaScript, so check for fences first.
         if let Some((first_line, rest)) = strings::split_once_char(code, b'\n')
-            && first_line.starts_with(b"```")
+            && starts_with_fence(first_line)
         {
-            if let Some(closing) = strings::last_index_of(rest, b"\n```") {
-                return self.format_example_fenced_block(
-                    first_line,
-                    &rest[..closing],
-                    strings::trim_unicode_whitespace(&rest[closing + 1..]),
-                );
+            // The last line that starts with such a fence.
+            let mut closing = None;
+            let mut start = 0;
+            for line in strings::split(rest, b"\n") {
+                if strings::trim_unicode_whitespace_start(line).starts_with(&first_line[..3]) {
+                    closing = Some(start);
+                }
+                start += line.len() + 1;
             }
-            if strings::trim_unicode_whitespace(rest) == b"```" {
+            if let Some(closing) = closing {
+                let inner_code = &rest[..closing];
                 return self.format_example_fenced_block(
                     first_line,
-                    b"",
-                    strings::trim_unicode_whitespace(rest),
+                    inner_code.strip_suffix(b"\n").unwrap_or(inner_code),
+                    strings::trim_unicode_whitespace(&rest[closing..]),
                 );
             }
         }
@@ -314,21 +334,15 @@ impl JsdocFormatter<'_> {
         &mut self,
         lang_line: &[u8],
         inner_code: &[u8],
-        closing_fence: &[u8],
+        closing_fence_and_rest: &[u8],
     ) {
         let indent = self.code_indent();
         let effective_width = self.wrap_width.saturating_sub(self.code_indent_width());
         self.content_lines.push([indent, lang_line].concat());
         if !inner_code.is_empty() {
-            if !is_js_ts_lang(strings::trim_unicode_whitespace(&lang_line[3..])) {
+            if !is_js_ts_lang(fence_language(lang_line)) {
                 // The indentation can be part of the language.
-                for line in lines(inner_code) {
-                    let out = self.content_lines.begin_line();
-                    if !line.is_empty() {
-                        out.extend_from_slice(indent);
-                    }
-                    out.extend_from_slice(line);
-                }
+                self.push_lines_with_indent(inner_code, indent);
             } else {
                 match format_embedded_js(inner_code, effective_width, self.format_options) {
                     Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
@@ -336,7 +350,17 @@ impl JsdocFormatter<'_> {
                 }
             }
         }
-        self.content_lines.push([indent, closing_fence].concat());
+        self.push_lines_with_indent(closing_fence_and_rest, indent);
+    }
+
+    fn push_lines_with_indent(&mut self, text: &[u8], indent: &[u8]) {
+        for line in lines(text) {
+            let out = self.content_lines.begin_line();
+            if !strings::is_all_unicode_whitespace(line) {
+                out.extend_from_slice(indent);
+                out.extend_from_slice(line);
+            }
+        }
     }
 
     /// Appends ` {type}` to `tag_line`.
@@ -508,10 +532,11 @@ impl JsdocFormatter<'_> {
 
         let desc_with_whitespace = comment_part.parsed_preserving_whitespace();
         let desc = strings::trim_unicode_whitespace(&desc_with_whitespace);
-        let desc: Bytes<'_> = match starts_with_fence(desc) {
-            true => Cow::Owned(dedent_description(&desc_with_whitespace)),
-            false => Cow::Borrowed(desc),
-        };
+        let desc: Bytes<'_> =
+            match starts_with_fence(desc) || starts_with_blank_line(&desc_with_whitespace) {
+                true => Cow::Owned(dedent_description(&desc_with_whitespace)),
+                false => Cow::Borrowed(desc),
+            };
         let desc_normalized = normalize_markdown_emphasis(&desc);
         let desc_raw = strings::trim_unicode_whitespace(&desc_normalized);
 
@@ -572,7 +597,10 @@ impl JsdocFormatter<'_> {
         let remaining_desc = match rest_of_desc {
             Some(rest) => dedent_lines(
                 rest,
-                if first_text_line.is_empty() || has_fence(rest) {
+                if first_text_line.is_empty()
+                    || has_fence(rest)
+                    || (rest.starts_with(b"\n") && starts_with_list(rest))
+                {
                     usize::MAX
                 } else {
                     0

@@ -83,26 +83,29 @@ impl JsdocFormatter<'_> {
                 true => b"@description ",
                 false => b"",
             };
-            // At the start of the comment, code without a language would lose its fence, and with that what makes it code.
-            let code_end = match self.options.description_tag {
-                true => 0,
-                false => end_of_fence_without_language(&merged_description).unwrap_or(0),
-            };
+            // At the start, code without a language would lose its fence, and with that what makes it code.
+            let code_end = end_of_fence_without_language(&merged_description).unwrap_or(0);
             let (code, description) = merged_description.split_at(code_end);
             let description = strings::trim_unicode_whitespace_start(description);
             let description = format_description(
                 description,
                 self.wrap_width,
-                prefix.len(),
+                if code.is_empty() { prefix.len() } else { 0 },
                 self.options.capitalize_descriptions,
                 self.format_options,
                 self.stack,
             );
             let out = self.content_lines.begin_line();
             out.extend_from_slice(prefix);
-            out.extend_from_slice(code);
-            if !code.is_empty() && !description.is_empty() {
-                out.extend_from_slice(b"\n\n");
+            if !code.is_empty() {
+                if self.options.description_tag {
+                    out.pop();
+                    out.push(b'\n');
+                }
+                out.extend_from_slice(code);
+                if !description.is_empty() {
+                    out.extend_from_slice(b"\n\n");
+                }
             }
             out.extend_from_slice(&description);
         }

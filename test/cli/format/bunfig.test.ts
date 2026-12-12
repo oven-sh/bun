@@ -883,6 +883,74 @@ function f(a) {}
 `,
     ],
     [
+      "text after the block of code in an example is indented like the code",
+      `/**
+ * @example
+ * \`\`\` js
+ * const a=\`
+ *     b\`;
+ * \`\`\`
+ * Some text.
+ */
+function f() {}
+
+/**
+ * @example
+ *   ~~~yaml
+ *   a:
+ *     b: 1
+ *   ~~~
+ */
+function g() {}
+`,
+      `/**
+ * @example
+ *   \`\`\` js
+ *   const a = \`
+ *     b\`;
+ *   \`\`\`
+ *   Some text.
+ */
+function f() {}
+
+/**
+ * @example
+ *   ~~~yaml
+ *   a:
+ *     b: 1
+ *   ~~~
+ */
+function g() {}
+`,
+    ],
+    [
+      "a list that's indented by four columns in another paragraph stays a list",
+      `/**
+ * @param {string} a Options:
+ *
+ *     - foo
+ *     - bar
+ * @returns {string} Options:
+ *
+ *     - foo
+ *     - bar
+ */
+function f(a) {}
+`,
+      `/**
+ * @param {string} a Options:
+ *
+ *   - foo
+ *   - bar
+ * @returns {string} Options:
+ *
+ *   - foo
+ *   - bar
+ */
+function f(a) {}
+`,
+    ],
+    [
       "a backtick in another language isn't the start of a template literal",
       `/**
  * @example

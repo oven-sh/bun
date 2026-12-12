@@ -170,7 +170,9 @@ describe.concurrent("--compile-executable-path", () => {
     using dir = tempDir("aot-executable-path-builtin-modules", files);
     const other = Buffer.from(thisBun);
     const offsetOfPortableStamp = 44;
-    other[other.indexOf(Buffer.from("BUNBLTNS\x02\0\0\0", "latin1")) + offsetOfPortableStamp] ^= 0xff;
+    const header = other.indexOf(Buffer.from("BUNBLTNS\x02\0\0\0", "latin1"));
+    expect(header).toBeGreaterThan(0);
+    other[header + offsetOfPortableStamp] ^= 0xff;
     writeOther(String(dir), "modules", other);
     const { stderr, exitCode } = await build(String(dir), "./modules");
     expect(stderr).toContain(

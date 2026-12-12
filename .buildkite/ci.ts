@@ -1031,7 +1031,8 @@ function getCrossCompileSteps(
         ...hostsToCompareWith.flatMap(host => buildsFor.map(target => downloadBuilt("programs", host, target))),
         ...otherHosts.flatMap(host => ["project", "obfuscated", "suite"].map(what => downloadBuilt(what, host, key))),
         ...(isWindows
-          ? [runTest, "set status=%errorlevel%", `cd ${folder}`, `${upload} || exit /b 1`, "exit /b %status%"]
+          ? // The agent ends a batch script behind the first line that fails.
+            [`${runTest} || (cd ${folder} & ${upload} & exit /b 1)`, `cd ${folder}`, `${upload} || exit /b 1`]
           : ["status=0", `${runTest} || status=$$?`, `cd ${folder}`, upload, "exit $$status"]),
       ],
     };

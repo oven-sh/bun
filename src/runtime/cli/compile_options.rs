@@ -359,6 +359,9 @@ impl OptionError<'_> {
                 out.extend_from_slice(
                     b" can't cross-compile in this build of Bun. It only builds for the platform it runs on",
                 );
+                if origin == RequestOrigin::CompileCommand {
+                    out.extend_from_slice(b"\nnote: run this on the target platform, or pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile");
+                }
             }
             OptionError::OtherVersion => {
                 out.extend_from_slice(origin.subject().as_bytes());

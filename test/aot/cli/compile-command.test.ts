@@ -109,7 +109,7 @@ const rejected: [string[], string][] = [
   [
     ["compile", "--compile-in-place", `--target=${otherPaths}`],
     isHardened
-      ? "bun compile can't cross-compile in this build of Bun. It only builds for the platform it runs on"
+      ? "bun compile can't cross-compile in this build of Bun. It only builds for the platform it runs on\nnote: run this on the target platform, or pass --no-aot to bundle your code with the Bun runtime instead, like bun build --compile"
       : "--compile-in-place keeps the paths of this machine, so it can't build for Windows on another operating system, or the other way around",
   ],
   [

@@ -427,7 +427,7 @@ impl Outline {
             }
         }
 
-        let (handovers, relays, fields_of_literals) = match links.is_in_program {
+        let (handovers, relays) = match links.is_in_program {
             true => tracer.find_handovers(links),
             false => Default::default(),
         };
@@ -435,7 +435,6 @@ impl Outline {
         sort_entries(&mut entries);
         entries.shrink_to_fit();
         (self.handovers, self.relays) = (handovers, relays);
-        self.fields_of_literals = fields_of_literals;
         readings.shrink_to_fit();
         self.readings_by_offset = sort_by_offset(&mut readings, |it| it.reported_at);
         self.changed_fields = find_changed_fields(tree, self);

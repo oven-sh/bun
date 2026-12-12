@@ -62,6 +62,24 @@ impl<'a> Names<'a> {
         self.texts.layout_origin(layout)
     }
 
+    /// The layout that an operation expects tells classes of one name apart. Without it, the name has to.
+    pub(super) fn class_layout(&self, name: &[u8], expected: Option<LayoutId>) -> Option<LayoutId> {
+        let expected = expected.filter(|&layout| self.layout_name(layout) == name);
+        expected.or_else(|| self.texts.class_layout(name))
+    }
+
+    /// The layouts of the objects that the text at `place` stands for: the name of a class or of a type, an object
+    /// literal, what `new` calls, or an expression whose member is read.
+    pub(super) fn layouts_at(&self, place: Position) -> impl Iterator<Item = LayoutId> + 'a {
+        let found = self.texts.layouts_at(place);
+        found.filter(|it| !it.1).map(|it| it.0)
+    }
+
+    /// With those of the objects in a list or the like that the text stands for.
+    pub(super) fn layouts_given_at(&self, place: Position) -> impl Iterator<Item = LayoutId> + 'a {
+        self.texts.layouts_at(place).map(|it| it.0)
+    }
+
     pub(super) fn is_field_name(&self, name: &[u8]) -> bool {
         self.texts.is_field_name(name)
     }

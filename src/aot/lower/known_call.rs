@@ -2014,6 +2014,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
             counts_executions: false,
             runs_tests: false,
             divides_small_files: false,
+            lists_layouts_at_places: false,
         };
         let lowered = lower_program(files, options);
         let fragments = lowered.iter().map(|(_, lowered)| &lowered.fragment);

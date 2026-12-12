@@ -444,6 +444,7 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         ("const a = JSON.parse(b) as ^c.^A", Cast),
         ("function g(): ^Promise<^A> { return b.json() }", Cast),
         ("const a = new ^A(), b = f(); b(^a)", Call),
+        ("const a = new A(), b = f(); b(^a.^c)", Call),
         ("const a = [new ^A()], b = f(); b(^a[0])", Call),
         ("const a = new ^A(), b = f(); b({ c: ^a })", Call),
         ("const a = new ^A(), b = f(); b({ ...^a })", Call),
@@ -486,9 +487,8 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         let (text, places) = text_and_places(marked);
         let found = outline_of(text, &[]).handovers.into_iter().any(|it| {
             let subject = match it.subject {
-                Subject::TypeNamedAt(at) => at,
+                Subject::TypeNamedAt(at) | Subject::MemberEndingAt(at) => at,
                 Subject::ObjectLiteralAt(at) | Subject::ArrayLiteralAt(at) => at,
-                Subject::Field(_) => return false,
             };
             it.to.kind == kind && places == [it.at.min(subject), it.at.max(subject)]
         });
@@ -506,11 +506,12 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         "function b() {} const a = b() as A",
         "const a = JSON.parse(b) as any",
     ];
+    // A member that is handed over doesn't hand over the object that it is read from.
     for text in without {
-        assert!(outline_of(text, &[]).handovers.is_empty(), "{text}");
+        let handovers = outline_of(text, &[]).handovers.into_iter();
+        let of_objects = handovers.filter(|it| !matches!(it.subject, Subject::MemberEndingAt(_)));
+        assert_eq!(of_objects.count(), 0, "{text}");
     }
-    let text = "class A { b: B; c; d(e) { e(this.b); e(this.c) } }";
-    assert_eq!(outline_of(text, &[]).handovers.len(), 1);
 }
 
 #[test]

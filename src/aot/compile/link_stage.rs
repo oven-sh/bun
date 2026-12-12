@@ -3,12 +3,13 @@ use super::summary::{collect_entry_point_paths, collect_folder_paths, collect_so
 use super::{BoundBuild, Build, FrontEndOutput, LoadedBuild};
 use crate::builtins::{BuiltinId, table};
 use crate::emit::FunctionsWithoutCode;
+use crate::engine::Position;
 use crate::ir::generated::{
-    BuiltinUsedAtStart, ModuleFlags, ModuleKind, NameClass, OpenedName, ReplaceableBuiltin,
-    SourceStamp, WebAssemblyModule,
+    BuiltinUsedAtStart, LayoutKind, ModuleFlags, ModuleKind, NameClass, OpenedName,
+    ReplaceableBuiltin, SourceStamp, WebAssemblyModule,
 };
 use crate::ir::parallel::map_each;
-use crate::ir::{Id, ModuleId, StringId};
+use crate::ir::{Id, LayoutId, ModuleId, StringId};
 use crate::link::{
     self, LinkInput, LinkProject, LinkUnit, Linked, LinkedFunctions, ProgramModule,
     run_steps_beside,
@@ -74,6 +75,7 @@ impl Build<'_> {
             mut program,
             functions,
             modules,
+            layouts_at_places,
             leftovers,
             ..
         } = match link::link(input) {
@@ -321,13 +323,29 @@ impl Build<'_> {
                 _ => None,
             });
             texts.set_outlines(outlines.collect(), &self.parallel_runner());
-            for layout in &program.layouts {
+            for (index, layout) in program.layouts.iter().enumerate() {
                 let name = layout.name.map(|name| program.strings.get(name));
                 let keys = layout.fields.iter().filter_map(|field| field.key);
                 let fields = keys.filter_map(|key| program.property_keys.get(key).text);
                 let fields = fields.map(|name| program.strings.get(name));
                 texts.add_layout(name.unwrap_or_default(), layout.module, fields);
+                if layout.kind == LayoutKind::Instance {
+                    texts.add_class(name.unwrap_or_default(), LayoutId::new(index));
+                }
             }
+            let files = modules.iter().enumerate().filter_map(|it| match *it.1 {
+                ProgramModule::File(file) => Some((file, ModuleId::new(it.0))),
+                _ => None,
+            });
+            let modules_of_files: FxHashMap<ProgramFile, ModuleId> = files.collect();
+            texts.add_layouts_at_places(layouts_at_places.iter().filter_map(|it| {
+                let module = *modules_of_files.get(&it.file)?;
+                let place = Position {
+                    module,
+                    offset: it.at,
+                };
+                Some((place, it.is_of_contents, it.layout))
+            }));
         }
         let (entry_points, folders, listed_modules) = added;
         let (functions, functions_without_code) = functions;

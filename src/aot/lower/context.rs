@@ -135,6 +135,8 @@ pub struct LoweringOptions {
     pub counts_executions: bool,
     pub runs_tests: bool,
     pub divides_small_files: bool,
+    /// The report tells the objects of a type apart by their layout.
+    pub lists_layouts_at_places: bool,
 }
 
 pub struct LoweringInputs<'a> {

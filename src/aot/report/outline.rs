@@ -15,7 +15,7 @@ use bun_sema::util::SharedSort;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::calls::{Callee, Calls, Run, UseOfExport};
-use self::handovers::{ForeignCall, NamesInType, Relay};
+use self::handovers::{ForeignCall, Relay};
 pub(super) use self::handovers::{Handover, HandoverKind, Subject};
 pub(super) use self::readings::{Pace, Reading, Share, SourceKind};
 use self::tree::Tree;
@@ -156,9 +156,6 @@ pub struct Outline {
     relays: Vec<Relay>,
     /// The start of a class, and where its name is.
     names_of_classes: Vec<(u32, u32)>,
-    fields_of_types: Vec<(u32, u32)>,
-    types_of_fields: Vec<(Atom, NamesInType)>,
-    fields_of_literals: Vec<(u32, u32)>,
     changed_fields: Vec<Atom>,
     fields_relied_on: Vec<(u32, Atom)>,
     names_of_functions: Vec<Atom>,
@@ -244,7 +241,6 @@ impl Outline {
         outline.add_declarations(tree);
         outline.add_foreign_calls(tree, links);
         if links.is_in_program {
-            outline.add_types(tree);
             outline.add_names_of_calls(tree);
         }
         outline.sort();
@@ -260,14 +256,11 @@ impl Outline {
         let relays = handovers::collect_relays(outlines);
         let (mut by_program, mut by_any) = (FxHashSet::default(), FxHashSet::default());
         let (mut own_names, mut own_files) = (FxHashSet::default(), FxHashSet::default());
-        let mut typed_fields = FxHashSet::default();
         for outline in outlines.iter_mut().flatten() {
             if outline.is_in_program {
                 by_program.extend(&outline.changed_fields);
                 own_names.extend(take(&mut outline.names_of_functions));
                 own_files.extend(outline.file);
-                let fields = outline.types_of_fields.iter();
-                typed_fields.extend(fields.filter(|it| !it.1.is_empty()).map(|it| it.0));
             }
             by_any.extend(take(&mut outline.changed_fields));
         }
@@ -276,7 +269,6 @@ impl Outline {
                 return;
             };
             outline.find_own_calls(&own_names);
-            outline.forget_fields_but(&typed_fields);
             outline.follow_relays(&relays);
             outline.forget_own_calls(&own_files, &own_names);
             outline.distrust_fields(match outline.is_in_program {

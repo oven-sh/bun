@@ -15,6 +15,7 @@ import { depSourceDir } from "../source.ts";
 import { lsxpackDefines } from "./lsqpack.ts";
 
 const LSQUIC_COMMIT = "f52c00172e04f9b889ab9e28d21e5d1805133cfb";
+const LSQUIC_SHA256 = "de0e594c9310646ee778b57d5ec9c887de547621fef7dbe1ff9f8fe448dd6611";
 
 // gQUIC (Google QUIC, pre-IETF) sources are excluded — Bun only negotiates
 // IETF QUIC. The unconditional engine/global references to gQUIC vtables are
@@ -97,6 +98,7 @@ export const lsquic: Dependency = {
     kind: "github-archive",
     repo: "litespeedtech/lsquic",
     commit: LSQUIC_COMMIT,
+    sha256: LSQUIC_SHA256,
   }),
 
   patches: [

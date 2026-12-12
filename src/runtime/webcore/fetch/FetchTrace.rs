@@ -12,10 +12,10 @@ use bun_jsc::{
 };
 use bun_ptr::RefPtr;
 
-/// Keep in sync with DiagnosticsHook.h
+/// Keep in sync with internal/undici_channels.ts
 #[repr(i32)]
 #[derive(Clone, Copy)]
-enum RequestEvent {
+pub(crate) enum RequestEvent {
     WantedChunks,
     Create,
     Connecting,
@@ -36,8 +36,11 @@ pub(crate) struct FetchTrace {
     stores: Weak<()>,
     /// `stores`, or a `WeakMap` whose keys keep them alive.
     root_of_stores: JsCell<StrongOptional>,
+    failure: Option<TracedFailure>,
+}
+
+struct TracedFailure {
     error: StrongOptional,
-    has_failed: bool,
     is_abort: bool,
 }
 
@@ -69,9 +72,7 @@ impl FetchTrace {
             publish: Strong::create(publish, global),
             stores: Weak::default(),
             root_of_stores: JsCell::new(StrongOptional::empty()),
-            error: StrongOptional::empty(),
-            has_failed: false,
-            is_abort: false,
+            failure: None,
         }))
     }
 
@@ -112,18 +113,19 @@ impl FetchTrace {
         error: JSValue,
         is_abort: bool,
     ) {
-        if !core::mem::replace(&mut self.has_failed, true) {
-            self.error.set(global, error);
-            self.is_abort = is_abort;
-        }
+        self.failure.get_or_insert_with(|| TracedFailure {
+            error: StrongOptional::create(error, global),
+            is_abort,
+        });
     }
 
     pub(crate) fn has_failed(&self) -> bool {
-        self.has_failed
+        self.failure.is_some()
     }
 
     pub(crate) fn take_error(&mut self) -> Option<(JSValue, bool)> {
-        Some((self.error.try_swap()?, self.is_abort))
+        let failure = self.failure.as_mut()?;
+        Some((failure.error.try_swap()?, failure.is_abort))
     }
 }
 

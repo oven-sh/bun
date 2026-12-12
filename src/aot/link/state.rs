@@ -11,6 +11,7 @@ pub(super) struct DefinitionSite {
     pub unit: u32,
     pub index: u32,
 }
+bun_sort::number_key! { DefinitionSite: (u32, u32), |it| (it.unit, it.index); }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum ExportWriter {

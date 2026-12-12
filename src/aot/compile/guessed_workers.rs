@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use std::collections::BTreeMap;
 
 use bun_sema::hir::{ExprId, NodeData};
@@ -58,7 +59,7 @@ pub(super) fn find_guessed_files(
     let (of_guesses, of_program) = (reached_from(guessed), reached_from(sure));
     let mut alone: Vec<FileId> = files.compiled_files().to_vec();
     alone.retain(|file| of_guesses[file.idx()] && !of_program[file.idx()]);
-    alone.sort_unstable();
+    alone.sort_numbers();
     alone
 }
 
@@ -151,7 +152,7 @@ pub(super) fn find_guessed_names(
         let mut places: Vec<(FileId, ExprId)> = (found.starts.iter().copied().chain(first))
             .map(|(file, at)| (file, ExprId(at)))
             .collect();
-        places.sort_unstable_by_key(|&(file, at)| (file, at.0));
+        places.sort_by_number(|&(file, at)| (file, at.0));
         places.dedup();
         if !places.is_empty() {
             names.insert(file, places);
@@ -219,7 +220,7 @@ pub(super) fn describe_guessed_files(
             [&display_path(file)[..], b" (named at ", &place, b")"].concat()
         })
         .collect();
-    listed.sort_unstable();
+    listed.shared_sort();
     match listed.is_empty() {
         true => Vec::new(),
         false => {

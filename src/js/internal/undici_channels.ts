@@ -35,7 +35,7 @@ const onSocketError = builtinChannel("undici:websocket:socket_error");
 const onPing = builtinChannel("undici:websocket:ping");
 const onPong = builtinChannel("undici:websocket:pong");
 
-// Keep in sync with DiagnosticsHook.h
+// Keep in sync with src/runtime/webcore/fetch/FetchTrace.rs
 const enum RequestEvent {
   WantedChunks,
   Create,
@@ -50,6 +50,7 @@ const enum RequestEvent {
   Abort,
 }
 
+// Keep in sync with src/runtime/webcore/websocket/diagnostics.rs
 const enum WebSocketEvent {
   Open,
   Close,

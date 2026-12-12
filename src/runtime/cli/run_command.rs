@@ -14,7 +14,9 @@ use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_jsc::virtual_machine::{InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine};
+use bun_jsc::virtual_machine::{
+    ErrorOrigin, InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine, VmThread,
+};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
@@ -988,7 +990,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             smol: ctx.runtime_options.smol,
             mini_mode: ctx.runtime_options.smol,
             eval_mode: ctx.runtime_options.eval.eval_and_print,
-            is_main_thread: true,
+            thread: VmThread::Main,
             graph: crate::cli::run_compiled::graph(),
             ..Default::default()
         };
@@ -1172,7 +1174,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
-            is_main_thread: true,
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1465,7 +1466,9 @@ impl Run<'_> {
         let has_type_errors = match unchecked {
             None => false,
             Some(Unchecked::Main(loader)) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 let main = (vm.main()).expect("a file entry point has a path");
                 let has_type_errors = !RunCommand::check_main(ctx, main, loader, vm.argv, watching);
                 if has_type_errors {
@@ -1475,7 +1478,9 @@ impl Run<'_> {
                 has_type_errors
             }
             Some(Unchecked::Project) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
@@ -1488,8 +1493,12 @@ impl Run<'_> {
                     // A CJS entry runs synchronously in Node, so its top-level
                     // throw is an uncaughtException; only an ESM entry
                     // rejection reports origin "unhandledRejection".
-                    let is_rejection = !vm.entry_point_is_commonjs();
-                    let handled = vm.uncaught_exception(global, result, is_rejection);
+                    let origin = if vm.entry_point_is_commonjs() {
+                        ErrorOrigin::UncaughtException
+                    } else {
+                        ErrorOrigin::UnhandledRejection
+                    };
+                    let handled = vm.uncaught_exception(global, result, origin);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -2183,7 +2192,10 @@ impl RunCommand {
                                     // so for these script names, print the
                                     // entire exe name.
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(executable), code),
                                     );
                                     bun_core::note!(
@@ -2195,7 +2207,10 @@ impl RunCommand {
                                 // by SIGINT, which is caused by CTRL + C
                                 else if code > 0 && code != 130 {
                                     Output::err_generic(
-                                        "\"<b>{}<r>\" exited with code {}",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "\"<b>{}<r>\" exited with code {}"
+                                        ),
                                         (bstr::BStr::new(Self::basename_or_bun(executable)), code),
                                     );
                                 } else {
@@ -2600,8 +2615,16 @@ impl RunCommand {
                     None => false,
                 };
             let (check, no_clear_screen) = (take_flag(b"--check"), take_flag(b"--no-clear-screen"));
+            let runs_external_code = take_flag(b"--runExternalCode");
             if check {
                 ctx.runtime_options.check = true;
+            }
+            if runs_external_code {
+                ctx.runs_external_code = crate::cli::check_command::is_allowed_to_run_code(
+                    bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+                    0,
+                );
+                crate::cli::check_command::set_command_runs_external_code(ctx.runs_external_code);
             }
             if no_clear_screen {
                 ctx.debug.no_clear_screen = true;
@@ -2916,7 +2939,7 @@ impl RunCommand {
 
         Output::err(
             err,
-            "Failed to run script \"<b>{}<r>\"",
+            bun_core::pretty_str!(stderr, "Failed to run script \"<b>{}<r>\""),
             (bstr::BStr::new(basename),),
         );
         Global::exit(1);
@@ -3535,7 +3558,7 @@ impl BunXFastPath {
             let _ = ctx.log.print(Output::error_writer());
             Output::err(
                 err,
-                "Failed to run bin \"<b>{}<r>\"",
+                bun_core::pretty_str!(stderr, "Failed to run bin \"<b>{}<r>\""),
                 (bun_core::fmt::utf16(paths::basename(wpath)),),
             );
             Global::exit(1);

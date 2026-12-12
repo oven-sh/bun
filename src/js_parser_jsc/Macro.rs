@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
-    InitOptions as VirtualMachineInitOptions, VirtualMachine, runtime_hooks,
+    ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, VmThread, runtime_hooks,
 };
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
@@ -38,6 +38,7 @@ fn is_macro_path(str: &[u8]) -> bool {
     strings::has_prefix(str, NAMESPACE_WITH_COLON)
 }
 
+#[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
     ctx: MacroContext<'_>,
     bump: &bun_alloc::Arena,
@@ -192,7 +193,18 @@ fn __bun_macro_context_call(
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
-    call_macro(
+    bun_removable_features::call_removable_or!(
+        Macros,
+        ReturnDefault,
+        {
+            log.add_range_error(
+                Some(source),
+                import_range,
+                b"Macros cannot be used in this executable: --trim removed them",
+            );
+            Err(crate::Error::MacroFailed)
+        },
+        call_macro,
         ctx,
         bump,
         import_record_path,
@@ -292,7 +304,7 @@ fn init_vm(
     let options = VirtualMachineInitOptions {
         transform_options,
         env_loader: Some(NonNull::from(env)),
-        is_main_thread: false,
+        thread: VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options)?;
@@ -435,7 +447,7 @@ impl Invocation {
         }
         if let Some(bytes) = self.last_argument {
             let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
-                JSValue::deserialize(bytes, global)
+                JSValue::deserialize(bytes, global, bun_jsc::SerializeFor::Storage)
             })?;
             args.push(Strong::create(value, global));
         }
@@ -550,7 +562,7 @@ impl Conversion {
 
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
-                let _ = vm.uncaught_exception(global, value, false);
+                let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                 return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
@@ -576,7 +588,7 @@ impl Conversion {
                         content_type: blob.content_type_slice().to_vec(),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                    let _ = vm.uncaught_exception(global, value, false);
+                    let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                     return Err(Error::MacroFailed.into());
                 } else {
                     Node::String(Vec::new())

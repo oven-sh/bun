@@ -53,7 +53,7 @@ beforeAll(() => {
   n.pool("dep", 4);
   n.pool("compile", 2);
   n.rule("dep_fetch", {
-    command: "fetch $name $repo $commit $dest $cache $patches",
+    command: "fetch $name $repo $commit $sha256 $dest $cache $patches",
     description: "fetch $name",
     pool: "dep",
   });
@@ -65,7 +65,7 @@ beforeAll(() => {
     outputs: [ref],
     rule: "dep_fetch",
     inputs: [],
-    vars: { name: "dep", repo: "o/dep", commit: "abc", dest: "vendor/dep", cache: "cache", patches: "" },
+    vars: { name: "dep", repo: "o/dep", commit: "abc", sha256: "def", dest: "vendor/dep", cache: "cache", patches: "" },
   });
   const crate = (name: string, implicitInputs: string[], what = "") =>
     n.build({

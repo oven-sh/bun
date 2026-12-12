@@ -1160,7 +1160,7 @@ impl<'a> PackageInstaller<'a> {
             && !may_fold(alias)
             // Another install is running in this project. Two installs that both link in batches
             // would keep replacing each other's packages.
-            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy)
+            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy())
             // Placing a trusted package and listing its scripts is one step, because a failed
             // install removes the listed packages.
             && !(self.trusted_dependencies_from_update_requests).contains(&package_id)
@@ -1241,7 +1241,7 @@ impl<'a> PackageInstaller<'a> {
             .staging_lock
             .as_ref()
             .expect("taken for the first job")
-            .mode;
+            .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
             staging,
@@ -1522,7 +1522,10 @@ impl<'a> PackageInstaller<'a> {
                 Err(err) => {
                     if log_level != Options::LogLevel::Silent {
                         Output::err_generic(
-                            "failed to fill lifecycle scripts for <b>{}<r>: {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "failed to fill lifecycle scripts for <b>{}<r>: {}"
+                            ),
                             (bstr::BStr::new(alias), err.name()),
                         );
                     }
@@ -1769,7 +1772,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             "ENAMETOOLONG",
-                            "folder path for package <b>{}<r> is too long",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "folder path for package <b>{}<r> is too long"
+                            ),
                             (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                         );
                     }
@@ -1849,7 +1855,10 @@ impl<'a> PackageInstaller<'a> {
                         if log_level != Options::LogLevel::Silent {
                             Output::err(
                                 "ENAMETOOLONG",
-                                "link path for package <b>{}<r> is too long",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "link path for package <b>{}<r> is too long"
+                                ),
                                 (bstr::BStr::new(pkg_name.slice(string_buf!())),),
                             );
                         }
@@ -2011,7 +2020,10 @@ impl<'a> PackageInstaller<'a> {
                     if log_level != Options::LogLevel::Silent {
                         Output::err(
                             err,
-                            "Failed to open node_modules folder for <r><red>{}<r> in {}",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to open node_modules folder for <r><red>{}<r> in {}"
+                            ),
                             (
                                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                                 bun_core::fmt::fmt_path(
@@ -2034,7 +2046,7 @@ impl<'a> PackageInstaller<'a> {
                     let staging = self
                         .staging_lock
                         .get_or_insert_with(package_install::StagingLock::acquire)
-                        .mode;
+                        .mode();
 
                     if resolution.tag == resolution::Tag::Root
                         || (resolution.tag == resolution::Tag::Folder
@@ -2413,7 +2425,10 @@ impl<'a> PackageInstaller<'a> {
                                 Err(_) => {
                                     Output::err(
                                         "EACCES",
-                                        "Permission denied while installing <b>{}<r>",
+                                        bun_core::pretty_str!(
+                                            stderr,
+                                            "Permission denied while installing <b>{}<r>"
+                                        ),
                                         (name,),
                                     );
                                     Global::exit(1);
@@ -2445,13 +2460,16 @@ impl<'a> PackageInstaller<'a> {
 
                     Output::err(
                         "EACCES",
-                        "Permission denied while installing <b>{}<r>",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "Permission denied while installing <b>{}<r>"
+                        ),
                         (name,),
                     );
                 } else {
                     Output::err(
                         cause.err,
-                        "failed {} for package <b>{}<r>",
+                        bun_core::pretty_str!(stderr, "failed {} for package <b>{}<r>"),
                         (bstr::BStr::new(cause.step.name()), name),
                     );
                 }

@@ -793,7 +793,7 @@ pub fn CopyFileW(source: &WStr, dest: &WStr, fail_if_exists: bool) -> Result<(),
 
 /// `bun.windows.translateNTStatusToErrno` — thin wrapper over the canonical
 /// table in `bun_errno::windows::translate_ntstatus_to_errno`. This crate only
-/// adds the debug-build `Output::debug_warn` diagnostics (which `bun_errno`
+/// adds the debug-build `debug_warn!` diagnostics (which `bun_errno`
 /// cannot emit without an upward dep).
 pub fn translate_nt_status_to_errno(err: NTSTATUS) -> E {
     // Both `NTSTATUS` newtypes are `#[repr(transparent)] (pub u32)`; round-trip

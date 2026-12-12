@@ -1,4 +1,4 @@
-//! `checkGrammarModifiers` (TypeScript 7.0.2, grammarchecks.go), on `node.Modifiers()` as stored in the HIR.
+//! `checkGrammarModifiers` (TypeScript 7.1, grammarchecks.go), on `node.Modifiers()` as stored in the HIR.
 
 use super::*;
 use crate::bind::{Decl, MemberOwner, Parent};
@@ -208,36 +208,6 @@ impl Checker<'_, '_> {
         });
     }
 
-    /// `checkGrammarClassDeclarationHeritageClauses` returns at its first error. The front end reports a class's
-    /// `@augments` tags (8023) separately from its clauses, so this removes the errors that tsgo never gets to. No
-    /// query may be in progress.
-    pub(super) fn check_grammar_augments_tags(&mut self, file: FileId) {
-        let hir = self.hir(file);
-        for &(class, tag) in hir.unmatched_augments_tags.iter() {
-            let node = hir.node(class);
-            let body = match hir[class].members.iter().next() {
-                Some(first) => hir[first].loc.pos,
-                None => self.end_of_node(file, node),
-            };
-            let (clauses, extends) = (hir.start(node)..body, hir[hir[class].extends].pos);
-            // tsgo reads the tags once the first `extends` clause has passed 1172, 1173 and 1174.
-            let returns_before = self.reported.iter().any(|d| {
-                d.file == file
-                    && clauses.contains(&d.start)
-                    && (matches!(d.code, 1173 | 1174) || d.code == 1175 && d.start < extends)
-            });
-            if returns_before || self.grammar_error_in_modifiers(file, class).is_some() {
-                self.reported
-                    .retain(|d| d.file != file || d.code != 8023 || d.start != tag);
-                continue;
-            }
-            self.remove_heritage_clause_grammar_errors(file, node);
-            // `.. || c.checkGrammarTypeParameterList(..)`
-            self.reported
-                .retain(|d| d.file != file || d.code != 1098 || !clauses.contains(&d.start));
-        }
-    }
-
     /// `checkGrammarTypeParameterList`: `<>` after the name of a class, or after `class`.
     fn check_grammar_type_parameter_list_of_class(&mut self, file: FileId, class: ClassId) -> bool {
         let hir = self.hir(file);
@@ -370,7 +340,7 @@ impl Checker<'_, '_> {
                 MemberOwner::None => hir.kind(location),
                 owner => kind_of_member(hir[m].kind, || matches!(owner, MemberOwner::Class(_))),
             },
-            _ => hir.kind(location),
+            _ => hir.kind_uncached(location),
         };
         // The binder reports the modifiers of `export as namespace N`. `parseTypeMember` doesn't parse any before a
         // signature without a name.
@@ -703,6 +673,8 @@ impl Checker<'_, '_> {
             } else if modifier == Flags::AMBIENT {
                 if seen.contains(Flags::AMBIENT) {
                     return error(1030, [text, ""]);
+                } else if let Some(later) = follows(&[Flags::ABSTRACT]) {
+                    return must_precede(later);
                 } else if seen.contains(Flags::ASYNC) {
                     return error(1040, ["async", ""]);
                 } else if seen.contains(Flags::OVERRIDE) {

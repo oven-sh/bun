@@ -987,9 +987,27 @@ pub(crate) fn scan_imports_and_exports(
                 id
             );
 
+            // Several of them are awaited together. A file with a wrapper has the use in its part.
+            let is_call_of_wrapper = |record: &ImportRecord, is_async: bool| {
+                let other = record.source_index;
+                record.kind == ImportKind::Stmt && other.is_valid() && {
+                    let other_flags = meta.flags[other.get() as usize];
+                    other_flags.wrap == WrapKind::Esm
+                        && other_flags.is_async_or_has_async_dependency == is_async
+                }
+            };
+            let records = ast.import_records[id].as_slice();
+            let mut async_dependencies = records.iter().filter(|it| is_call_of_wrapper(it, true));
+            let mut stars = ast.export_star_import_records[id].iter();
+            let waits_for_several = wrap == WrapKind::None
+                && async_dependencies.next().is_some()
+                && (async_dependencies.next().is_some()
+                    || stars.any(|&star| is_call_of_wrapper(&records[star as usize], false)));
+
             let parts_len = uses.parts[id].len() as usize;
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
+                let mut promise_all_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
                 let mut preload_uses: u32 = 0;
@@ -1124,6 +1142,14 @@ pub(crate) fn scan_imports_and_exports(
                     let other_export_kind = ast.exports_kind[other_id];
                     let other_source_index = other_id as u32;
 
+                    if waits_for_several
+                        && kind == ImportKind::Stmt
+                        && other_flags.wrap == WrapKind::Esm
+                        && other_flags.is_async_or_has_async_dependency
+                    {
+                        promise_all_uses += 1;
+                    }
+
                     if other_flags.wrap != WrapKind::None {
                         // Depend on the automatically-generated require wrapper symbol
                         let wrapper_ref = ast.wrapper_ref[other_id];
@@ -1182,10 +1208,17 @@ pub(crate) fn scan_imports_and_exports(
                             // and subtle set of transpiler interop issues. See for example
                             // https://github.com/evanw/esbuild/issues/1591.
                             if kind == ImportKind::Require {
+                                let returns_module_exports =
+                                    meta.resolved_exports[other_id].contains(b"module.exports");
+                                let flag = if returns_module_exports {
+                                    ImportRecordFlags::RETURNS_MODULE_EXPORTS
+                                } else {
+                                    to_common_js_uses += 1;
+                                    ImportRecordFlags::WRAP_WITH_TO_COMMONJS
+                                };
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
-                                    .insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
-                                to_common_js_uses += 1;
+                                    .insert(flag);
                             }
                         }
                     } else if kind == ImportKind::Stmt
@@ -1283,9 +1316,16 @@ pub(crate) fn scan_imports_and_exports(
                             Index::source(source_index),
                         )?;
                         uses.ast_flags[id].insert(AstFlags::USES_EXPORTS_REF);
-                        ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                            .flags
-                            .insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        let record_flags = &mut ast.import_records[id].as_mut_slice()
+                            [import_record_index as usize]
+                            .flags;
+                        record_flags.insert(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN);
+                        // "import * as ns from 'path'; __reExport(exports, ns)"
+                        if rec_source_index.is_invalid()
+                            && output_format.keep_es6_import_export_syntax()
+                        {
+                            record_flags.insert(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                        }
                         re_export_uses += 1;
                     }
                 }
@@ -1330,6 +1370,13 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__preload",
                         preload_uses,
+                    )?;
+
+                    uses.generate_runtime_symbol_import_and_use(
+                        source_index,
+                        Index::part(part_index as u32),
+                        b"__promiseAll",
+                        promise_all_uses,
                     )?;
                 }
             }

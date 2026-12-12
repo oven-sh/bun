@@ -25,7 +25,7 @@ function escapeRegex(str: string) {
 
 function createStopRegex(allow_comma: boolean) {
   return new RegExp(
-    "((?:[(,=;:{]|return|\\=\\>)\\s*)\\/[^\\/\\*]|\\/\\*|\\/\\/|['\"}`\\)" +
+    "[/'\"}`\\)" +
       (allow_comma ? "," : "") +
       "]|(?<!\\$)\\brequire\\(|(" +
       function_replacements.map(x => escapeRegex(x) + "\\(").join("|") +
@@ -35,6 +35,13 @@ function createStopRegex(allow_comma: boolean) {
 
 const stop_regex_comma = createStopRegex(true);
 const stop_regex_no_comma = createStopRegex(false);
+
+/** A `/` behind a value divides it: `a / b`, `a! / b`, `a++ / b`, `a as B<C> / d`. Any other starts a regular expression. */
+const ends_in_value = /(?:(?:[\w$)\]}'"`/\x80-\uffff]|\d\.|(?<!=)>)!*|\+\+|--)$/;
+const ends_in_keyword = /(?<![\w$.#])(?:await|case|delete|do|else|in|instanceof|new|return|throw|typeof|void|yield)!*$/;
+/** `if (a) /b/.test(c)` and `(a) / b`. */
+const ends_in_either = /(?:[)}]|(?<![\w$.#])of)$/;
+const regular_expression = /^\/(?:[^/\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\//;
 
 /**
  * Slices a string until it hits a }, but keeping in mind JS comments,
@@ -53,40 +60,51 @@ export function sliceSourceCode(
   let bracketCount = 0;
   let i = 0;
   let result = "";
+  /** The end of `result`, less comments and white space. */
+  let code = "";
+  const add = (text: string) => {
+    result += text;
+    code = (code + text.trimEnd().slice(-16)).slice(-16);
+  };
   while (contents.length) {
     const match = contents.match(endOnComma && bracketCount <= 1 ? stop_regex_comma : stop_regex_no_comma);
     i = match?.index ?? contents.length;
-    if (match?.[2]) {
-      i += match[2].length - 1;
+    if (match?.[1]) {
+      i += match[1].length - 1;
     }
     bracketCount += [...contents.slice(0, i).matchAll(/[({]/g)].length;
     const chunk = replace ? applyReplacements(contents, i, replace) : [contents.slice(0, i), contents.slice(i)];
-    result += chunk[0];
+    add(chunk[0] as string);
     contents = chunk[1] as string;
     if (chunk[2]) {
       continue;
     }
-    if (match?.[1]) {
-      if (match[1].startsWith("(") || match[1].startsWith(",")) {
-        bracketCount++;
-      }
-      const { result: result2, rest } = sliceRegularExpressionSourceCode(contents.slice(match?.[1].length + 1));
-      result += contents.slice(0, match?.[1].length + 1) + result2;
-      contents = rest;
+    if (!contents.length) break;
+    const comment = contents.match(/^\/(?:\/.*|\*[^]*?\*\/)/);
+    if (comment) {
+      result += comment[0];
+      contents = contents.slice(comment[0].length);
       continue;
     }
-    if (!contents.length) break;
-    if (contents.startsWith("/*")) {
-      i = contents.slice(2).indexOf("*/") + 2;
-    } else if (contents.startsWith("//")) {
-      i = contents.slice(2).indexOf("\n") + 2;
+    if (contents.startsWith("/")) {
+      if (!ends_in_value.test(code) || ends_in_keyword.test(code)) {
+        const literal = contents.match(regular_expression);
+        if (!literal) throw new Error(`Regular expression did not end: ${contents.slice(0, 40)}`);
+        i = literal[0].length;
+      } else if (ends_in_either.test(code) && !/^\/=?\s/.test(contents)) {
+        throw new Error(
+          `Cannot tell a regular expression from a division. Put the one in parentheses, and a space after the other: ${contents.slice(0, 40)}`,
+        );
+      } else {
+        i = 1;
+      }
     } else if (contents.startsWith("'")) {
       i = getEndOfBasicString(contents.slice(1), "'") + 2;
     } else if (contents.startsWith('"')) {
       i = getEndOfBasicString(contents.slice(1), '"') + 2;
     } else if (contents.startsWith("`")) {
       const { result: result2, rest } = sliceTemplateLiteralSourceCode(contents.slice(1), replace);
-      result += "`" + result2;
+      add("`" + result2);
       contents = rest;
       i = 0;
       continue;
@@ -125,7 +143,7 @@ export function sliceSourceCode(
         const staticSpecifier = contents.match(/\brequire\(["']([^"']+)["']\)/);
         if (staticSpecifier) {
           const specifier = staticSpecifier[1];
-          result += replaceRequire(specifier);
+          add(replaceRequire(specifier));
           contents = contents.slice(staticSpecifier[0].length);
           continue;
         } else {
@@ -138,7 +156,7 @@ export function sliceSourceCode(
       console.error(contents.slice(0, 100));
       throw new Error("TODO");
     }
-    result += contents.slice(0, i);
+    add(contents.slice(0, i));
     contents = contents.slice(i);
   }
 
@@ -149,57 +167,22 @@ function sliceTemplateLiteralSourceCode(contents: string, replace?: MacroOptions
   let i = 0;
   let result = "";
   while (contents.length) {
-    i = contents.match(/`|\${/)!.index!;
+    i = contents.search(/`|\${|\\/);
+    if (i === -1) break;
     result += contents.slice(0, i);
     contents = contents.slice(i);
-    if (!contents.length) break;
     if (contents.startsWith("`")) {
-      result += "`";
-      contents = contents.slice(1);
-      break;
+      return { result: result + "`", rest: contents.slice(1) };
     } else if (contents.startsWith("$")) {
       const { result: result2, rest } = sliceSourceCode(contents.slice(1), replace);
       result += "$" + result2;
       contents = rest;
-      continue;
     } else {
-      throw new Error("TODO");
+      result += contents.slice(0, 2);
+      contents = contents.slice(2);
     }
   }
-
-  return { result, rest: contents };
-}
-
-function sliceRegularExpressionSourceCode(contents: string) {
-  let i = 0;
-  let result = "";
-  while (contents.length) {
-    i = contents.match(/\/(?!\/|\*)|\\|\[/)!.index!;
-    result += contents.slice(0, i);
-    contents = contents.slice(i);
-    if (!contents.length) break;
-    if (contents.startsWith("/")) {
-      result += "/";
-      contents = contents.slice(1);
-      break;
-    } else if (contents.startsWith("\\")) {
-      result += "\\";
-      contents = contents.slice(1);
-      if (!contents.length) break;
-      result += contents[0];
-      contents = contents.slice(1);
-      continue;
-    } else if (contents.startsWith("[")) {
-      let end = contents.match(/(?<!\\)]/)!.index!;
-      result += contents.slice(0, end + 1);
-      contents = contents.slice(end + 1);
-      continue;
-    } else {
-      throw new Error("TODO");
-    }
-  }
-
-  return { result, rest: contents };
+  throw new Error("Template did not end");
 }
 
 function getEndOfBasicString(str: string, quote: "'" | '"') {
@@ -221,7 +204,7 @@ const anyReplacement = new RegExp(replacements.map(replacement => replacement.fr
 function applyReplacements(src: string, length: number, options: MacroOptions) {
   let slice = src.slice(0, length);
   let rest = src.slice(length);
-  slice = slice.replace(/([^a-zA-Z0-9_\$])\$([a-zA-Z0-9_]+\b)/gm, `$1__intrinsic__$2`);
+  slice = slice.replace(/(?<![\w$])\$(?=\w)/g, "__intrinsic__");
   if (anyReplacement.test(slice)) {
     for (const replacement of replacements) {
       slice = slice.replace(

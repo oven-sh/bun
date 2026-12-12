@@ -269,7 +269,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         // This is mimicking how it calls ImportScanner
         //
         // `ImportScanner` is currently monomorphized
-        // over the concrete `P<'_, TS, J, SCAN>` parser only (see
+        // over the concrete `P<'_, TS>` parser only (see
         // ImportScanner.rs:30), so the equivalent transform is open-coded here
         // for the stmt shapes `AstBuilder` callers actually emit (`S.Import`,
         // `S.Local{is_export}`, `S.ExportDefault(expr)`). Without this, the
@@ -496,6 +496,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             symbols: bun_alloc::vec_from_iter_in(core::mem::take(&mut self.symbols), self.bump),
             exports_ref: Ref::NONE,
             wrapper_ref: Ref::NONE,
+            import_meta_ref: Ref::NONE,
             module_ref: self.module_ref,
             import_records: bun_alloc::vec_from_iter_in(
                 core::mem::take(&mut self.import_records),

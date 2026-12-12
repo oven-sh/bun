@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -1770,7 +1771,7 @@ fn bin_owners(
         (bin.tag != Tag::None && package_id != excluded).then_some((order, package_id, alias))
     })
     .collect();
-    packages.sort_by_key(|&(order, ..)| order);
+    packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
             let entry = bun_core::handle_oom(owners.get_or_put(name));

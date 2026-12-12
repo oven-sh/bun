@@ -5,8 +5,11 @@
 //! Apart from that, in an executable built with an order file every VM counts the function bodies it decodes by the
 //! region of the payload they are in (`bytecodeOrderStats()` of `bun:jsc`).
 
-use bun_bundler::bytecode_order::{self, CodeNames, RecordedFunction, RecordedSource, Recording};
+use bun_bundler::bytecode_order::{
+    self, CodeNames, Goal, RecordedFunction, RecordedSource, Recording,
+};
 use bun_core::ffi::FfiSlice;
+use bun_sort::SharedSort;
 
 use crate::generated_bindgen::bytecode_order_recorder::{
     BytecodeOrderNames, BytecodeOrderTextKind,
@@ -79,7 +82,7 @@ fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Grap
                 vm.jsc_vm.get(),
                 &module.source,
                 &origin_path,
-                module.is_esm,
+                module.goal == Goal::Module,
                 module.bytecode.cast::<u8>(),
                 module.bytecode.len(),
                 module.bytecode_entry_offset,
@@ -114,11 +117,11 @@ fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Grap
             format!("internal:{id} - -\n")
         });
     });
-    lines.sort();
+    lines.shared_sort();
     if let Err(err) = write_replacing(path, lines.concat().as_bytes()) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode digests to <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode digests to <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }
@@ -193,28 +196,28 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     // Everything the executable has bytecode for: where that is, what it is called, and its text.
     let mut bytecode: Vec<RecordedSource> = Vec::new();
     let mut module_names: Vec<&[u8]> = Vec::new();
-    let mut chunks: Vec<(bun_core::String, bool)> = Vec::new();
+    let mut chunks: Vec<(bun_core::String, Goal)> = Vec::new();
     graph.for_each_bytecode_module(&mut |module| {
         bytecode.push(RecordedSource {
             payload: module.bytecode.cast::<u8>().cast_const(),
             entry_offset: module.bytecode_entry_offset,
         });
         module_names.push(module.origin_path);
-        chunks.push((module.source, module.is_esm));
+        chunks.push((module.source, module.goal));
     });
     // (Borrowed where the text is ASCII, which is when the executable has it as it was built.)
     let texts: Vec<_> = chunks.iter().map(|(source, _)| source.to_utf8()).collect();
     // A text imports a chunk by its path in the executable.
     let mut chunk_paths: Vec<&[u8]> = Vec::new();
     graph.for_each_path(&mut |path| chunk_paths.push(path));
-    chunk_paths.sort_unstable();
+    chunk_paths.shared_sort();
     chunk_paths.dedup();
     let mut named: Vec<bytecode_order::Named<'_>> = texts
         .iter()
         .zip(&chunks)
-        .map(|(text, &(_, is_esm))| bytecode_order::Named::Chunk {
+        .map(|(text, &(_, goal))| bytecode_order::Named::Chunk {
             text: text.slice(),
-            is_esm,
+            goal,
             chunk_paths: &chunk_paths,
         })
         .collect();
@@ -240,7 +243,11 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
             bytecode_order::write_names_of(&mut out, name, names.as_ref());
         }
         if let Err(err) = write_replacing(path, &out) {
-            bun_core::Output::err(err, "failed to write <b>{}<r>", (bstr::BStr::new(path),));
+            bun_core::Output::err(
+                err,
+                bun_core::pretty_str!(stderr, "failed to write <b>{}<r>"),
+                (bstr::BStr::new(path),),
+            );
         }
     }
     for (name, names) in module_names.iter().zip(&names) {
@@ -332,7 +339,7 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     if let Err(err) = write_replacing(path, &context.text) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode order file <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode order file <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }
@@ -388,15 +395,15 @@ pub(crate) fn names_for_testing(
     let mut chunk_paths: Vec<&[u8]> = bun_core::strings::split(chunk_paths.unwrap_or(b""), b"\n")
         .filter(|path| !path.is_empty())
         .collect();
-    chunk_paths.sort_unstable();
-    let chunk = |is_esm| bytecode_order::Named::Chunk {
+    chunk_paths.shared_sort();
+    let chunk = |goal| bytecode_order::Named::Chunk {
         text,
-        is_esm,
+        goal,
         chunk_paths: &chunk_paths,
     };
     let names = match kind {
-        BytecodeOrderTextKind::Module => chunk(true).names(),
-        BytecodeOrderTextKind::Script => chunk(false).names(),
+        BytecodeOrderTextKind::Module => chunk(Goal::Module).names(),
+        BytecodeOrderTextKind::Script => chunk(Goal::Script).names(),
         BytecodeOrderTextKind::Builtin => bytecode_order::Named::InternalModule(text).names(),
         // `text` is the specifier of one of this executable's internal modules, which are all ASCII.
         BytecodeOrderTextKind::Internal => {

@@ -138,6 +138,45 @@ ${forms.map(form => `console.log(${call[form]});\n`).join("")}`,
     120_000,
   );
 
+  test.each([
+    [[], ["listed.txt", "longer.txt", "passed.txt", "returned.txt", "shorter.txt"], "ENOENT\n".repeat(4)],
+    [
+      ["listed", "longer", "passed", "returned", "shorter"].flatMap(it => ["--asset", `./${it}.txt`]),
+      [],
+      "longer\nlisted\npassed\nreturned\n",
+    ],
+  ])(
+    "a warning names a file whose path goes a longer way to the function that reads it: %j",
+    async (flags, missing, stdout) => {
+      const names = ["listed", "longer", "passed", "returned", "shorter"];
+      using dir = tempDir("aot-paths-that-go-a-longer-way", {
+        ...Object.fromEntries(names.map(it => [`app/${it}.txt`, it])),
+        "app/read.mjs": `import { readFileSync } from "node:fs";
+export const read = path => { try { return readFileSync(path, "utf8"); } catch (error) { return error.code; } };
+`,
+        "app/main.mjs": `import { join } from "node:path";
+import { read } from "./read.mjs";
+const shorter = join(import.meta.dirname, "shorter.txt");
+const longer = join(import.meta.dirname, "longer.txt");
+console.log(read(process.argv.length > 9 ? shorter : longer));
+for (const path of [join(import.meta.dirname, "listed.txt")]) console.log(read(path));
+const passed = join(import.meta.dirname, "passed.txt");
+const pass = path => read(path);
+console.log(pass(passed));
+const find = () => ({ file: join(import.meta.dirname, "returned.txt") });
+console.log(read(find().file));
+const missed = join(import.meta.dirname, "missed.txt");
+if (process.argv.length > 9) console.log(read(missed));
+`,
+      });
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+      expect(plain).toEqual({ stdout: "longer\nlisted\npassed\nreturned\n", stderr: "", exitCode: 0 });
+      expect(warnings(built)).toEqual(missing.map(it => `warn TS100172 ${it}`));
+      expect(compiled).toEqual({ stdout, stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
   test("a package removes by __dirname what its ES module reads", async () => {
     using dir = tempDir("aot-module-reads-removed-file", {
       "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.mjs" }`,

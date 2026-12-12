@@ -1,5 +1,5 @@
-// What a misplaced `export =` exports is still resolved. For that, a path that fails past its first name is checked,
-// and so is a class expression, without its members unless an import gets there first.
+// To resolve what a misplaced `export =` exports, TypeScript checks a path that fails past its first name, and a class expression,
+// without its members unless an import gets there first. `bun check` always checks what it exports, except a name that's found.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -15,7 +15,7 @@ const compilerOptions = {
 };
 
 type Case = { name: string; files: Record<string, string>; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The other errors are those of TypeScript 7.0.2.
 const cases: Case[] = [
   {
     name: "a missing property of an object",
@@ -75,6 +75,7 @@ const cases: Case[] = [
     files: { "a.ts": "export {};\nconst c = { a: 1 };\nfunction f() { export = c.z; }\n" },
     errors: [
       "a.ts(3,16): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,27): error TS2339: Property 'z' does not exist on type '{ a: number; }'.",
     ],
   },
   {
@@ -104,7 +105,10 @@ const cases: Case[] = [
   {
     name: "the members of a class",
     files: { "a.ts": 'export {};\n{ export = class { x: number = "a"; }; }\n' },
-    errors: ["a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,20): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
   },
   {
     name: "the members of a class in a file that imports itself",
@@ -120,7 +124,10 @@ const cases: Case[] = [
       "a.ts": 'export {};\n{ export = class { x: number = "a"; }; }\n',
       "0.ts": 'import * as a from "./a";\na;\n',
     },
-    errors: ["a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,20): error TS2322: Type 'string' is not assignable to type 'number'.",
+    ],
   },
   {
     name: "a missing property in a file that another one imports",
@@ -143,6 +150,7 @@ const cases: Case[] = [
       "a.ts(2,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(2,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,26): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -153,6 +161,7 @@ const cases: Case[] = [
     },
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,26): error TS2304: Cannot find name 'y'.",
       "a.ts(3,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(3,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
     ],
@@ -174,24 +183,39 @@ const cases: Case[] = [
   {
     name: "a decorator of a field",
     files: { "a.ts": "export {};\nfunction d() {}\n{ export = class { @d x = 1 }; }\n" },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+    ],
   },
   {
     name: "decorators of methods",
     files: { "a.ts": "export {};\nconst d = 1;\n{ export = class { @d m() {} @d() static n() {} }; }\n" },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,21): error TS1241: Unable to resolve signature of method decorator when called as an expression.",
+      "a.ts(3,31): error TS2349: This expression is not callable.",
+    ],
   },
   {
     name: "decorators of accessors",
     files: { "a.ts": "export {};\nconst d = 1;\n{ export = class { @d get g() { return 1; } @d accessor a = 1 }; }\n" },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,21): error TS1241: Unable to resolve signature of method decorator when called as an expression.",
+      "a.ts(3,46): error TS1240: Unable to resolve signature of property decorator when called as an expression.",
+    ],
   },
   {
     name: "a decorator in front of modifiers",
     files: {
       "a.ts": "export {};\nconst d = 1;\n{ export = class extends Array { @d private static x = missing }; }\n",
     },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,35): error TS1240: Unable to resolve signature of property decorator when called as an expression.",
+      "a.ts(3,56): error TS2304: Cannot find name 'missing'.",
+    ],
   },
   {
     name: "a decorator of a member and of the class",
@@ -199,6 +223,7 @@ const cases: Case[] = [
     errors: [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,13): error TS1238: Unable to resolve signature of class decorator when called as an expression.",
+      "a.ts(3,24): error TS1240: Unable to resolve signature of property decorator when called as an expression.",
     ],
   },
   {
@@ -206,6 +231,7 @@ const cases: Case[] = [
     files: { "a.ts": "export {};\nfunction d() {}\n{ export = class { @d [missing]() {} }; }\n" },
     errors: [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
       "a.ts(3,24): error TS2304: Cannot find name 'missing'.",
     ],
   },
@@ -227,7 +253,11 @@ const cases: Case[] = [
       "a.ts": "import x from './b';\nx;\n",
       "b.ts": "import './a';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
     },
-    errors: ["b.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "b.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "b.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
   },
   {
     name: "a class in a cycle of imports without names",
@@ -235,7 +265,11 @@ const cases: Case[] = [
       "a.ts": "import './b';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
       "b.ts": "import './a';\nimport {} from './a';\nexport {};\n",
     },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
   },
   {
     name: "a class whose type a file checked earlier imports",
@@ -291,7 +325,33 @@ const cases: Case[] = [
     files: {
       "a.ts": "import './a';\nfunction d() {}\n{ export = class { @d x = 1; y = missing }; }\n",
     },
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,20): error TS1329: 'd' accepts too few arguments to be used as a decorator here. Did you mean to call it first and write '@d()'?",
+      "a.ts(3,34): error TS2304: Cannot find name 'missing'.",
+    ],
+  },
+  {
+    // Following every import from both of the others would take 2 ** 32 steps.
+    name: "a class beside files that import a name from each other twice",
+    files: {
+      "a.ts": "import './b';\n{ export = class { m() {} }; }\n",
+      "b.ts": "import { x } from './c';\nimport { x } from './c';\nimport './a';\nexport const b = 1;\n",
+      "c.ts": "import { x } from './b';\nimport { x } from './b';\nexport const c = 1;\n",
+    },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(1,10): error TS2300: Duplicate identifier 'x'.",
+      "b.ts(1,10): error TS2303: Circular definition of import alias 'x'.",
+      "b.ts(1,10): error TS2459: Module '\"./c\"' declares 'x' locally, but it is not exported.",
+      "b.ts(2,10): error TS2300: Duplicate identifier 'x'.",
+      "b.ts(2,10): error TS2459: Module '\"./c\"' declares 'x' locally, but it is not exported.",
+      "c.ts(1,10): error TS2300: Duplicate identifier 'x'.",
+      "c.ts(1,10): error TS2303: Circular definition of import alias 'x'.",
+      "c.ts(1,10): error TS2459: Module '\"./b\"' declares 'x' locally, but it is not exported.",
+      "c.ts(2,10): error TS2300: Duplicate identifier 'x'.",
+      "c.ts(2,10): error TS2459: Module '\"./b\"' declares 'x' locally, but it is not exported.",
+    ],
   },
 ];
 

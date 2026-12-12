@@ -639,7 +639,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             range: Box::from(index.range(i)),
         })
         .collect();
-    index_sort::sort_vec_by(&mut unmatched, |a, b| {
+    index_sort::sort_slice_by(&mut unmatched, |a, b| {
         order_name_from(&a.name, &a.range, &b.name, &b.range)
     });
     unmatched.dedup_by(|a, b| a.name == b.name && a.range == b.range);
@@ -684,13 +684,11 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
     advisory_still_present.toggle_all();
 
     for inst in instances {
-        let mut expired = false;
         let scope = manager.options.scope_for_package_name(&inst.name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
+        let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
             cache_ctx,
             scope,
             &inst.name,
-            Some(&mut expired),
             min_age.is_some(),
         ) else {
             for &a in &inst.advisories {
@@ -757,7 +755,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
                 .iter()
                 .map(|&a| advisories[a].ignore_token.clone())
                 .collect();
-            index_sort::sort_vec_unstable_by(&mut ignore_tokens, |a, b| a.cmp(b));
+            index_sort::sort_slice_unstable_by(&mut ignore_tokens, |a, b| a.cmp(b));
             ignore_tokens.dedup();
             unfixable.push(UnfixableFix {
                 name: inst.name,
@@ -968,17 +966,17 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         });
     }
 
-    index_sort::sort_vec_by(&mut fixes, |a, b| {
+    index_sort::sort_slice_by(&mut fixes, |a, b| {
         order_name_from(&a.name, &a.from, &b.name, &b.from)
             .then_with(|| a.to_version.order(b.to_version, b"", b""))
     });
-    index_sort::sort_vec_by(&mut blocked, |a, b| {
+    index_sort::sort_slice_by(&mut blocked, |a, b| {
         order_name_from(&a.name, &a.from, &b.name, &b.from)
     });
-    index_sort::sort_vec_by(&mut unfixable, |a, b| {
+    index_sort::sort_slice_by(&mut unfixable, |a, b| {
         order_name_from(&a.name, &a.from, &b.name, &b.from)
     });
-    index_sort::sort_vec_by(&mut manifest_unavailable, |a, b| {
+    index_sort::sort_slice_by(&mut manifest_unavailable, |a, b| {
         order_name_from(&a.name, &a.from, &b.name, &b.from)
     });
     print_manifest_unavailable(manager, &manifest_unavailable);
@@ -1267,7 +1265,7 @@ impl FixPlan {
             if advisories.is_empty() {
                 continue;
             }
-            index_sort::sort_vec_unstable_by(&mut advisories, |a, b| a.cmp(b));
+            index_sort::sort_slice_unstable_by(&mut advisories, |a, b| a.cmp(b));
             advisories.dedup();
             let ver = fmt_version(version, buf);
             let planned_gone = self
@@ -1285,7 +1283,7 @@ impl FixPlan {
                 });
             }
         }
-        index_sort::sort_vec_by(&mut still_vulnerable, |a, b| {
+        index_sort::sort_slice_by(&mut still_vulnerable, |a, b| {
             order_name_from(&a.name, &a.version, &b.name, &b.version)
         });
         still_vulnerable.dedup_by(|a, b| a.name == b.name && a.version == b.version);

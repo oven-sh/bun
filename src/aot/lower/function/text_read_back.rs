@@ -1,20 +1,25 @@
-use bun_core::strings::index_of_char_usize;
+use bun_core::strings::{self, index_of_char_usize};
 use bun_sema::atom::Interner;
 use bun_sema::erasure::{ReplacedText, TypeRanges};
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{
-    Branches, Expr, ExprId, ExprKind, File, FileKind, Flags, MemberId, StmtId, StmtKind, UnOp,
-    end_of_expr, start_of,
+    Branches, Expr, ExprId, ExprKind, File, FileKind, Flags, FnId, MemberId, PatKind, StmtId,
+    StmtKind, UnOp, end_of_expr, parameter_properties, start_of,
 };
 use bun_sema::node::{Node, NodeData};
 use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sort::SortByNumber;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::text::EndsOfTexts;
+use crate::ir::generated::SourceRange;
 use crate::load::objects_created_below::is_created_below;
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
+use crate::lower::quoted_source::PrintedFunctions;
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 enum What {
     Directive,
     Call,
@@ -68,6 +73,7 @@ pub(super) struct ChangesOfText {
     left_out: Vec<(u32, u32)>,
     dead: Vec<(u32, u32)>,
     decided: Vec<(u32, u32)>,
+    renames_private_names: bool,
 }
 
 impl ChangesOfText {
@@ -116,6 +122,7 @@ impl ChangesOfText {
     fn of_replaced(replaced: &[ReplacedText]) -> ChangesOfText {
         let mut changes = ChangesOfText::default();
         for part in replaced {
+            changes.renames_private_names |= part.text.starts_with(b"#");
             match &*part.text {
                 b"" | b"(" | b")" | b"0, " | b";" | b" " => {
                     changes.left_out.push((part.start, part.end));
@@ -139,7 +146,7 @@ struct Stretches(Vec<(u32, u32)>);
 impl Stretches {
     fn new(mut all: Vec<(u32, u32)>) -> Stretches {
         all.retain(|stretch| stretch.0 < stretch.1);
-        all.sort_unstable();
+        all.sort_numbers();
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
         for (start, end) in all {
             match merged.last_mut() {
@@ -337,7 +344,7 @@ fn find_parts<'t>(file: &File<'_>, atoms: &'t Interner<'_>, texts: &Stretches) -
         });
         open[first..].reverse();
     }
-    parts.sort_by_key(|part| part.start);
+    parts.sort_by_number(|part| part.start);
     parts
 }
 
@@ -398,6 +405,248 @@ impl<'s> Reader<'_, 's> {
     }
 }
 
+fn forget_private_names(parts: &mut [Part<'_>]) {
+    for part in parts {
+        if part.name.starts_with(b"#") {
+            part.name = b"";
+        }
+    }
+}
+
+fn find_parts_of_tree<'t>(
+    hir: &'t File<'_>,
+    atoms: &'t Interner<'_>,
+    texts: &Stretches,
+) -> Vec<Part<'t>> {
+    let mut of_tree = find_parts(hir, atoms, texts);
+    of_tree.retain(|part| part.what != What::Type);
+    for part in &mut of_tree {
+        part.name = written_name_of_local(part.name);
+        let is_name =
+            |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
+        if part.what == What::Name
+            && part.name.first() == Some(&b'%')
+            && let Some(written) = hir.text.get(part.start as usize..part.end as usize)
+            && written.iter().all(is_name)
+        {
+            part.name = written;
+        }
+    }
+    of_tree
+}
+
+struct Readers<'r, 's> {
+    of_file: Reader<'r, 's>,
+    of_kept_text: Reader<'r, 's>,
+}
+
+fn make_readers<'r, 's>(
+    hir: &File<'_>,
+    path: &'r [u8],
+    session: &'s Session,
+    atoms: &'r Interner<'s>,
+) -> Readers<'r, 's> {
+    let read_as = |script_kind| Reader {
+        session,
+        atoms,
+        options: CompileParseOptions {
+            path,
+            script_kind: Some(script_kind),
+            experimental_decorators: hir.legacy_decorators,
+            every_file_is_a_module: hir.is_forced_module,
+            reads_jsdoc: false,
+            accepts_legacy_octal: true,
+            ignores_pure_comments: false,
+        },
+    };
+    let kind_of_file = match (hir.is_js, hir.kind) {
+        (true, FileKind::Tsx) => ScriptKind::Jsx,
+        (true, _) => ScriptKind::Js,
+        (false, FileKind::Tsx) => ScriptKind::Tsx,
+        (false, _) => ScriptKind::Ts,
+    };
+    Readers {
+        of_file: read_as(kind_of_file),
+        of_kept_text: read_as(ScriptKind::Js),
+    }
+}
+
+/// The functions of a file that are printed, beside what the file says of them.
+#[derive(Default)]
+pub(super) struct FunctionsToReadBack {
+    pub(super) printed: Option<PrintedFunctions>,
+    /// Where each function is written and printed.
+    pub(super) functions: Vec<(SourceRange, SourceRange)>,
+    pub(super) jsx: Vec<(u32, u32)>,
+    pub(super) text_replaced: Vec<u8>,
+}
+
+/// Finds a part that has no counterpart, in whatever order they stand: the printer moves and joins code. A name counts once.
+fn find_unmatched_part<'a, 't: 'a>(
+    wanted: impl Iterator<Item = &'a Part<'t>>,
+    among: impl Iterator<Item = &'a Part<'t>>,
+) -> Option<&'a Part<'t>> {
+    let mut counts: FxHashMap<(What, &[u8], Option<usize>), usize> = FxHashMap::default();
+    let mut names: FxHashSet<&[u8]> = FxHashSet::default();
+    for part in among {
+        match part.what {
+            What::Name => {
+                names.insert(part.name);
+            }
+            _ => {
+                *counts
+                    .entry((part.what, part.name, part.depth))
+                    .or_default() += 1
+            }
+        }
+    }
+    let mut left = Vec::new();
+    for part in wanted {
+        if part.what == What::Name {
+            if !names.contains(part.name) {
+                return Some(part);
+            }
+            continue;
+        }
+        match counts.get_mut(&(part.what, part.name, part.depth)) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => left.push(part),
+        }
+    }
+    counts.retain(|_, count| *count > 0);
+    left.into_iter().find(|part| {
+        let counterpart = counts.iter_mut().find(|((what, name, depth), count)| {
+            let is_named_alike = part.name.is_empty() || name.is_empty() || part.name == *name;
+            let is_as_deep = part.depth.is_none() || depth.is_none() || part.depth == *depth;
+            **count > 0 && *what == part.what && is_named_alike && is_as_deep
+        });
+        match counterpart {
+            Some((_, count)) => {
+                *count -= 1;
+                false
+            }
+            None => true,
+        }
+    })
+}
+
+pub(super) fn find_difference_in_printed_functions(
+    hir: &File<'_>,
+    atoms: &Interner<'_>,
+    ranges: &TypeRanges,
+    beside: &FunctionsToReadBack,
+    changes: ChangesOfText,
+    path: &[u8],
+    count_read_back: &mut u64,
+) -> Option<Difference> {
+    let printed = beside.printed.as_ref()?;
+    let session = Session::new();
+    let atoms_of_text = Interner::new_in(&session);
+    let Readers {
+        of_file: reader_of_file,
+        of_kept_text: reader,
+    } = make_readers(hir, path, &session, &atoms_of_text);
+    let mut dead = changes.dead;
+    dead.extend(&printed.left_out);
+    let dead = Stretches::new(dead);
+    let written_anew = Stretches::new(changes.written_anew);
+    let left_out = Stretches::new(changes.left_out);
+    let decided = Stretches::new(changes.decided);
+    let put_in_braces = Stretches::new(printed.put_in_braces.clone());
+    let jsx = Stretches::new(beside.jsx.clone());
+    let mut written_behind = changes.written_behind;
+    written_behind.sort_numbers();
+    let has_other_name = |part: &Part<'_>| {
+        part.what == What::Name
+            && (written_anew.hold(part.start)
+                || decided.hold(part.start)
+                || written_behind.binary_search(&part.end).is_ok()
+                || matches!(part.name, b"undefined" | b"NaN" | b"Infinity" | b""))
+    };
+    let is_wanted = |part: &Part<'_>| {
+        let is_kept = !ranges.removes(part.start) || left_out.hold(part.start);
+        is_kept && !dead.hold(part.start) && !has_other_name(part)
+    };
+    let functions = (0..hir.fns.len() as u32).map(FnId);
+    let stored_as_properties: FxHashSet<&[u8]> = functions
+        .flat_map(|function| parameter_properties(hir, function))
+        .filter_map(|parameter| match hir[hir[parameter].pat].kind {
+            PatKind::Ident(name) => Some(atoms.bytes(name)),
+            _ => None,
+        })
+        .collect();
+    let written = beside.functions.iter().map(|it| (it.0.start, it.0.end));
+    let texts = Stretches::new(written.collect());
+    let mut of_tree = find_parts_of_tree(hir, atoms, &texts);
+    for part in &mut of_tree {
+        if put_in_braces.hold(part.start) || jsx.hold(part.start) {
+            part.depth = None;
+        }
+    }
+    if changes.renames_private_names {
+        forget_private_names(&mut of_tree);
+    }
+    let printed_at: FxHashMap<u32, SourceRange> = (beside.functions.iter())
+        .map(|it| (it.0.start, it.1))
+        .collect();
+    texts.0.iter().find_map(|&(start, end)| {
+        let differs = |message: Vec<u8>| {
+            Some(Difference {
+                start,
+                end,
+                message,
+            })
+        };
+        let at = printed_at.get(&start)?;
+        let text = &printed.text[at.start as usize..at.end as usize];
+        let original = &hir.text[start as usize..end as usize];
+        let Some((read_back, wrapper)) = reader.read(text) else {
+            let (_, wrapper) = reader_of_file.read(original)?;
+            let at = reader.read_in(text, wrapper).err()?;
+            let shown = &text[at.saturating_sub(24)..text.len().min(at + 8)];
+            return differs([b"it does not parse: ", shown].concat());
+        };
+        *count_read_back += 1;
+        let whole = Stretches(vec![(wrapper.0.len() as u32, u32::MAX)]);
+        let mut of_text = find_parts(&read_back, &atoms_of_text, &whole);
+        if changes.renames_private_names {
+            forget_private_names(&mut of_text);
+        }
+        let first = of_tree.partition_point(|part| part.start < start);
+        let of_tree =
+            &of_tree[first..][..of_tree[first..].partition_point(|part| part.start < end)];
+        // A call of a function expression starts where the function does.
+        let of_tree: Vec<&Part<'_>> = of_tree.iter().filter(|part| part.end <= end).collect();
+        let names_await = of_tree.iter().any(|part| part.name == b"await");
+        let alive =
+            (of_tree.iter().copied()).filter(|part| is_wanted(part) && part.name != b"await");
+        if let Some(lost) = find_unmatched_part(alive, of_text.iter()) {
+            return Some(Difference {
+                start: lost.start,
+                end: lost.end,
+                message: say(lost, " is not in the printed text"),
+            });
+        }
+        let has_jsx = jsx.0.iter().any(|it| start <= it.0 && it.1 <= end);
+        let is_expected = |part: &&Part<'_>| match part.what {
+            What::Type => false,
+            What::Name => {
+                strings::contains(original, part.name)
+                    || strings::contains(&beside.text_replaced, part.name)
+                    || matches!(part.name, b"undefined" | b"NaN" | b"Infinity")
+                    || has_jsx
+            }
+            What::Await => names_await,
+            What::Call => has_jsx,
+            What::Assignment | What::Member => stored_as_properties.contains(part.name),
+            _ => false,
+        };
+        let made = of_text.iter().filter(|part| !is_expected(part));
+        let made = find_unmatched_part(made, of_tree.iter().copied())?;
+        differs(say(made, " stands in the printed text and not in the tree"))
+    })
+}
+
 pub(super) fn find_difference_in_kept_texts(
     hir: &File<'_>,
     atoms: &Interner<'_>,
@@ -412,32 +661,17 @@ pub(super) fn find_difference_in_kept_texts(
     packed.remove_from(&hir.text, &mut kept);
     let session = Session::new();
     let atoms_of_kept = Interner::new_in(&session);
-    let read_as = |script_kind| Reader {
-        session: &session,
-        atoms: &atoms_of_kept,
-        options: CompileParseOptions {
-            path,
-            script_kind: Some(script_kind),
-            experimental_decorators: hir.legacy_decorators,
-            every_file_is_a_module: hir.is_forced_module,
-            reads_jsdoc: false,
-            accepts_legacy_octal: true,
-            ignores_pure_comments: false,
-        },
-    };
-    let (reader_of_file, reader) = match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => (read_as(ScriptKind::Jsx), read_as(ScriptKind::Js)),
-        (true, _) => (read_as(ScriptKind::Js), read_as(ScriptKind::Js)),
-        (false, FileKind::Tsx) => (read_as(ScriptKind::Tsx), read_as(ScriptKind::Js)),
-        (false, _) => (read_as(ScriptKind::Ts), read_as(ScriptKind::Js)),
-    };
+    let Readers {
+        of_file: reader_of_file,
+        of_kept_text: reader,
+    } = make_readers(hir, path, &session, &atoms_of_kept);
     let dead = Stretches::new(changes.dead);
     let written = Stretches::new(ranges.texts_written_over().collect());
     let written_anew = Stretches::new(changes.written_anew);
     let left_out = Stretches::new(changes.left_out);
     let decided = Stretches::new(changes.decided);
     let mut written_behind = changes.written_behind;
-    written_behind.sort_unstable();
+    written_behind.sort_numbers();
     let is_wanted = |part: &Part<'_>| {
         let is_kept = !ranges.removes(part.start);
         let is_name_that_may_go = part.what == What::Name
@@ -447,24 +681,16 @@ pub(super) fn find_difference_in_kept_texts(
         !dead.hold(part.start) && !is_name_that_may_go && (is_kept || left_out.hold(part.start))
     };
     let texts = Stretches::new(texts);
+    let ends = EndsOfTexts::new(hir);
     let rewritten = hir
         .fns
         .iter()
         .filter(|it| it.flags.contains(Flags::REPLACED_BODY));
     let rewritten: Vec<u32> = rewritten.map(|function| function.anchor).collect();
-    let mut of_tree = find_parts(hir, atoms, &texts);
-    of_tree.retain(|part| part.what != What::Type);
-    for part in &mut of_tree {
-        part.name = written_name_of_local(part.name);
-        let is_name =
-            |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
-        if part.what == What::Name
-            && part.name.first() == Some(&b'%')
-            && let Some(written) = hir.text.get(part.start as usize..part.end as usize)
-            && written.iter().all(is_name)
-        {
-            part.name = written;
-        }
+    let mut of_tree = find_parts_of_tree(hir, atoms, &texts);
+    let renames_private_names = changes.renames_private_names;
+    if renames_private_names {
+        forget_private_names(&mut of_tree);
     }
     for part in of_tree
         .iter_mut()
@@ -483,7 +709,7 @@ pub(super) fn find_difference_in_kept_texts(
         };
         let original = &hir.text[start as usize..end as usize];
         let kept_start = ranges.map_start(start);
-        let text = &kept[kept_start as usize..ranges.map_end(end) as usize];
+        let text = &kept[kept_start as usize..ends.map(ranges, start, end) as usize];
         if rewritten.iter().any(|&at| start <= at && at < end) {
             return None;
         }
@@ -496,7 +722,10 @@ pub(super) fn find_difference_in_kept_texts(
         *count_read_back += 1;
         let shift = wrapper.0.len() as u32;
         let whole = Stretches(vec![(shift, u32::MAX)]);
-        let of_text = find_parts(&read_back, &atoms_of_kept, &whole);
+        let mut of_text = find_parts(&read_back, &atoms_of_kept, &whole);
+        if renames_private_names {
+            forget_private_names(&mut of_text);
+        }
         let first = of_tree.partition_point(|part| part.start < start);
         let of_tree =
             &of_tree[first..][..of_tree[first..].partition_point(|part| part.start < end)];
@@ -576,6 +805,60 @@ mod tests {
         let path = path.as_bytes();
         find_difference_in_kept_texts(&hir, &atoms, &ranges, texts, changes, path, &mut 0)
             .map(|difference| String::from_utf8(difference.message).unwrap())
+    }
+
+    fn read_back_printed(written: &str, printed: &str) -> Option<String> {
+        let session = Session::new();
+        let atoms = Interner::new_in(&session);
+        let options = CompileParseOptions {
+            path: b"a.js",
+            script_kind: None,
+            experimental_decorators: false,
+            every_file_is_a_module: false,
+            reads_jsdoc: false,
+            accepts_legacy_octal: false,
+            ignores_pure_comments: false,
+        };
+        let mut hir = parse_for_compile(session.arena(), &options, written.as_bytes(), &atoms);
+        hir.text = written.as_bytes().into();
+        let ranges = find_type_ranges_beside(&hir, Vec::new());
+        let range_of = |text: &str| SourceRange {
+            start: 0,
+            end: text.len() as u32,
+        };
+        let mut functions = PrintedFunctions::default();
+        functions.text = printed.as_bytes().to_vec();
+        let beside = FunctionsToReadBack {
+            printed: Some(functions),
+            functions: vec![(range_of(written), range_of(printed))],
+            ..FunctionsToReadBack::default()
+        };
+        let changes = ChangesOfText::default();
+        find_difference_in_printed_functions(
+            &hir, &atoms, &ranges, &beside, changes, b"a.js", &mut 0,
+        )
+        .map(|difference| String::from_utf8(difference.message).unwrap())
+    }
+
+    #[test]
+    fn printed_function_is_held_against_its_tree() {
+        let written = "function f(c) { if (c) d(); run(); }";
+        assert_eq!(
+            read_back_printed(written, "function f(c){if(c)d();run()}"),
+            None
+        );
+        let found = read_back_printed(written, "function f(c){if(c)d(),run()}");
+        assert_eq!(
+            found.as_deref(),
+            Some("a call of run is not in the printed text")
+        );
+        let expected = "a call of run stands in the printed text and not in the tree";
+        assert_eq!(
+            read_back_printed(written, "function f(c){if(c)d();run();run()}").as_deref(),
+            Some(expected)
+        );
+        let found = read_back_printed(written, "function f(c){let x=1,run()}");
+        assert!(found.is_some_and(|it| it.starts_with("it does not parse: ")));
     }
 
     #[test]

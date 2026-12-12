@@ -18,7 +18,7 @@ use bun_options_types::Format;
 use bun_options_types::aot_options::AotOptions;
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
-    PathForFileSystemAlone, encode_files_for_file_system_alone, folders_up_to,
+    PathForFileSystemAlone, PathKind, encode_files_for_file_system_alone, folders_up_to,
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
@@ -258,7 +258,7 @@ fn write_product(
             folder: &alias.folder,
             key: &alias.key,
             target: &alias.target,
-            is_base_url: alias.is_base_url,
+            kind: alias.kind,
         })
         .collect();
     let knows_places = options.loads_code_from_disk && !options.runs_in_place;
@@ -761,13 +761,14 @@ fn emit_not_embedded_warnings(
     log: &bun_ast::Log,
 ) {
     let root = to_portable(trim_trailing_separators(root_directory));
-    let fs_only_paths = fs_only_paths.iter().filter(|it| !it.is_folder);
+    let fs_only_paths = fs_only_paths.iter().filter(|it| it.kind == PathKind::File);
     let fs_only_paths = fs_only_paths.map(|it| &it.path_below_root[..]);
     let is_file = |file: &&OutputFile| file.output_kind.is_file_in_standalone_mode();
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let found: std::collections::BTreeSet<&[u8]> = fs_only_paths.chain(with_text).collect();
+    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
+    found.extend(fs_only_paths.chain(with_text));
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
         if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
@@ -970,7 +971,7 @@ fn add_data_files_under_root(
         fs_only_paths.push(PathForFileSystemAlone {
             path_below_root: under_root.clone(),
             modified_at: modified_at(&spelled).unwrap_or(0),
-            is_folder: false,
+            kind: PathKind::File,
             is_asset: false,
         });
         file.dest_path = under_root.into_boxed_slice();
@@ -991,7 +992,7 @@ fn add_data_files_under_root(
     fs_only_paths.extend(folders.into_iter().map(|folder| PathForFileSystemAlone {
         path_below_root: folder,
         modified_at: 0,
-        is_folder: true,
+        kind: PathKind::Folder,
         is_asset: false,
     }));
     fs_only_paths
@@ -1005,15 +1006,13 @@ fn has_no_text(file: &OutputFile) -> bool {
 type ModulesWithoutText = std::collections::BTreeMap<Box<[u8]>, usize>;
 
 fn modules_without_text(output_files: &[OutputFile]) -> ModulesWithoutText {
-    output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| has_no_text(file))
-        .map(|(index, file)| {
-            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
-            (path.into(), index)
-        })
-        .collect()
+    let mut modules = ModulesWithoutText::new();
+    let files = output_files.iter().enumerate();
+    for (index, file) in files.filter(|(_, file)| has_no_text(file)) {
+        let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+        modules.insert(path.into(), index);
+    }
+    modules
 }
 
 /// An asset at the path of a compiled module gives the module's file its bytes, which `node:fs` and `Bun.file()` read, and its loader: the bytes are stored as they are, not as text that the executable runs.
@@ -1061,24 +1060,19 @@ fn add_assets_under_root(
     let mut paths_of_files_given: Vec<Box<[u8]>> = Vec::new();
     let mut outside_folders: Vec<Box<[u8]>> = Vec::new();
     let mut paths: Vec<PathForFileSystemAlone> = Vec::new();
-    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| !has_no_text(file) && file.output_kind.is_file_in_standalone_mode())
-        .map(|(index, file)| {
-            (
-                bun_paths::without_leading_dot_slash(&file.dest_path).into(),
-                Some(index),
-            )
-        })
-        .collect();
+    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = Default::default();
+    for (index, file) in output_files.iter().enumerate() {
+        if !has_no_text(file) && file.output_kind.is_file_in_standalone_mode() {
+            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+            taken.insert(path.into(), Some(index));
+        }
+    }
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
     for (asset, origin) in explicit.chain(implicit) {
-        let is_explicit = origin == AssetOrigin::Explicit;
         let mut files = Vec::new();
         match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
-            Err(_) if !is_explicit => continue,
+            Err(_) if origin == AssetOrigin::Implicit => continue,
             collected => collected.map_err(AssetError::NotCollected)?,
         }
 
@@ -1090,7 +1084,7 @@ fn add_assets_under_root(
             .unwrap_or(embedded_path.len());
         let is_at_entry_point =
             &embedded_path[..first_name_length] == bun_paths::basename(entry_name);
-        if is_at_entry_point && !is_explicit {
+        if is_at_entry_point && origin == AssetOrigin::Implicit {
             continue;
         }
         if is_at_entry_point {
@@ -1123,10 +1117,10 @@ fn add_assets_under_root(
                     .expect("collect_compile_assets names files under the asset's name");
                 file.dest_path = graph_path(from_root, path_in_asset).into_boxed_slice();
             }
-            if !is_explicit && taken.contains_key(&file.dest_path) {
+            if origin == AssetOrigin::Implicit && taken.contains_key(&file.dest_path) {
                 continue;
             }
-            if !is_explicit && file.size > LARGE_FILE_SIZE {
+            if origin == AssetOrigin::Implicit && file.size > LARGE_FILE_SIZE {
                 log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
@@ -1137,10 +1131,10 @@ fn add_assets_under_root(
                     ),
                 );
             }
-            if is_file_given && is_explicit {
+            if is_file_given && origin == AssetOrigin::Explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
-            push_asset_paths(&file.dest_path, &path_on_disk, is_explicit, &mut paths);
+            push_asset_paths(&file.dest_path, &path_on_disk, origin, &mut paths);
             let Some(earlier) = taken.insert(file.dest_path.clone(), None) else {
                 add_asset(file, &mut modules_without_text, output_files);
                 continue;
@@ -1165,7 +1159,7 @@ fn add_assets_under_root(
 fn push_asset_paths(
     path_below_root: &[u8],
     path_on_disk: &[u8],
-    is_explicit: bool,
+    origin: AssetOrigin,
     paths: &mut Vec<PathForFileSystemAlone>,
 ) {
     let path_below_root = bun_paths::without_leading_dot_slash(path_below_root);
@@ -1176,9 +1170,9 @@ fn push_asset_paths(
             .then(|| modified_at(path_on_disk))
             .flatten()
             .unwrap_or(0),
-        is_folder: false,
+        kind: PathKind::File,
         // `Bun.embeddedFiles` lists only explicit assets.
-        is_asset: is_explicit,
+        is_asset: origin == AssetOrigin::Explicit,
     });
     if is_above_root {
         return;
@@ -1187,7 +1181,7 @@ fn push_asset_paths(
         folders_up_to(path_below_root, 1).map(|folder| PathForFileSystemAlone {
             path_below_root: folder.to_vec(),
             modified_at: 0,
-            is_folder: true,
+            kind: PathKind::Folder,
             is_asset: true,
         }),
     );
@@ -1196,13 +1190,13 @@ fn push_asset_paths(
 /// The time that the disk has for a folder also moves with files that are no part of the program.
 fn set_times_of_folders(paths: &mut [PathForFileSystemAlone]) {
     let mut newest: std::collections::BTreeMap<Vec<u8>, i64> = Default::default();
-    for file in paths.iter().filter(|it| !it.is_folder) {
+    for file in paths.iter().filter(|it| it.kind == PathKind::File) {
         for folder in folders_up_to(&file.path_below_root, 1) {
             let time = newest.entry(folder.to_vec()).or_insert(file.modified_at);
             *time = file.modified_at.max(*time);
         }
     }
-    for folder in paths.iter_mut().filter(|it| it.is_folder) {
+    for folder in paths.iter_mut().filter(|it| it.kind == PathKind::Folder) {
         folder.modified_at = newest.get(&folder.path_below_root).copied().unwrap_or(0);
     }
 }
@@ -1286,11 +1280,9 @@ fn add_assets_in_place(
         bun_sys::getcwd_alloc().map_err(AssetError::WorkingDirectoryUnreadable)?;
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
     // What a module has embedded stands at the path of its source already.
-    let embedded: std::collections::BTreeSet<Box<[u8]>> = output_files
-        .iter()
-        .filter(|file| file.size > 0)
-        .map(|file| file.dest_path.clone())
-        .collect();
+    let mut embedded: std::collections::BTreeSet<Box<[u8]>> = Default::default();
+    let with_bytes = output_files.iter().filter(|file| file.size > 0);
+    embedded.extend(with_bytes.map(|file| file.dest_path.clone()));
     let mut modules_without_text = modules_without_text(output_files);
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {
@@ -1443,7 +1435,8 @@ pub(super) fn pair_embedded_copies<'b>(
         if !is_first || !is_held || !is_copy {
             continue;
         }
-        let is_source = |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, cfg!(windows));
+        let is_source =
+            |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, bun_core::env::OS);
         let Some(position) = entry_points.iter().position(is_source) else {
             continue;
         };

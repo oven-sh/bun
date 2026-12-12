@@ -1,5 +1,6 @@
 //! Markdown in JavaScript templates: Prettier's `language-js/embed/markdown.js`.
 
+use super::Parser;
 use crate::css::doc::{self, Alignment, Doc, Line};
 use crate::ir::element::{
     Align, Condition, DedentMode, Group, GroupMode, LineMode, PrintMode, TextWidth,
@@ -260,7 +261,7 @@ pub(crate) fn write_template<'a>(
     let mut tree = super::ast::Tree::default();
     let mode = super::Mode {
         is_in_template: true,
-        is_mdx: false,
+        parser: Parser::Markdown,
     };
     let is_written = super::with_document(&text, &options, &mut tree, mode, None, |document| {
         let Ok(document) = doc::text_to_doc(document) else {

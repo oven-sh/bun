@@ -10,6 +10,7 @@ import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import type { TrimTable } from "../../../scripts/build/trim/table.ts";
 import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
+import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, type PeSection } from "./pe-file.ts";
 import {
   baseSources,
   cleanExit,
@@ -166,59 +167,10 @@ const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
 const maxSectionCount = 96;
 const cutSectionName = ".trimmed";
-const x64Trap = 0xf4;
-const arm64Trap = [0x00, 0x00, 0x00, 0x00];
 export const stateBytes = 536;
 export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
 const coffRelocationBytes = 10;
 export const pointerRelocationType = { x64: 1, arm64: 14 };
-
-interface PeSection {
-  name: string;
-  virtualSize: number;
-  address: number;
-  rawSize: number;
-  rawPointer: number;
-  characteristics: number;
-}
-
-export function readPe(path: string) {
-  const file = readFileSync(path);
-  const peHeader = file.readUInt32LE(0x3c);
-  const optionalHeader = peHeader + 24;
-  const sectionTable = optionalHeader + file.readUInt16LE(peHeader + 20);
-  const sections: PeSection[] = Array.from({ length: file.readUInt16LE(peHeader + 6) }, (_, index) => {
-    const at = sectionTable + 40 * index;
-    return {
-      name: file.toString("latin1", at, at + 8).replace(/\0+$/, ""),
-      virtualSize: file.readUInt32LE(at + 8),
-      address: file.readUInt32LE(at + 12),
-      rawSize: file.readUInt32LE(at + 16),
-      rawPointer: file.readUInt32LE(at + 20),
-      characteristics: file.readUInt32LE(at + 36),
-    };
-  });
-  return {
-    file,
-    sections,
-    entryPoint: file.readUInt32LE(optionalHeader + 16),
-    sectionAlignment: file.readUInt32LE(optionalHeader + 32),
-    fileAlignment: file.readUInt32LE(optionalHeader + 36),
-    sizeOfImage: file.readUInt32LE(optionalHeader + 56),
-    sizeOfHeaders: file.readUInt32LE(optionalHeader + 60),
-    directoryBytes(index: number) {
-      const address = file.readUInt32LE(optionalHeader + 112 + 8 * index);
-      const size = file.readUInt32LE(optionalHeader + 116 + 8 * index);
-      if (size === 0) return Buffer.alloc(0);
-      const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
-      if (section === undefined) throw new Error(`data directory ${index} of ${path} has no bytes in the file`);
-      const offset = section.rawPointer + address - section.address;
-      return file.subarray(offset, offset + size);
-    },
-  };
-}
-
-type PeFile = ReturnType<typeof readPe>;
 
 const alignUp = (value: number, alignment: number) => Math.ceil(value / alignment) * alignment;
 const virtualExtentOf = (section: PeSection) => Math.max(section.virtualSize || section.rawSize, 1);
@@ -313,13 +265,16 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   const trimmedImage = peImage(join(folder, trimmedName));
   const expectUnchanged = (start: number, length: number) => expect(trimmedImage.bytes(start, length)).toEqual(originalImage.bytes(start, length));
   const removedIndexes = new Set(removed.map(indexOf));
+  const isRemoved = (range: TrimTable["ranges"][number]) => table.sets[range.set]!.every(feature => removedIndexes.has(feature));
   let filledBytes = 0;
   for (const range of table.ranges) {
-    if (table.sets[range.set]!.every(feature => removedIndexes.has(feature))) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
+    if (isRemoved(range)) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
     else expectUnchanged(range.start, range.end - range.start);
   }
   for (const address of retainedAddresses) expectUnchanged(address, 16);
-  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes };
+  const removedRanges = table.ranges.filter(isRemoved);
+  const functionEntries = expectFunctionTableWithout(trimmed, original, address => removedRanges.some(({ start, end }) => start <= address && address < end));
+  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes, functionEntries };
 }
 
 const featureNames = new Map(model.features.map(feature => [feature.index, feature.name]));

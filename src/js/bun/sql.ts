@@ -1,3 +1,4 @@
+import type { DefinedOptions } from "internal/sql/options";
 import type { PooledConnection as ServerConnection } from "internal/sql/pool";
 import type { BaseQueryHandle } from "internal/sql/query";
 import type { DatabaseAdapter, TransactionCommands } from "internal/sql/shared";
@@ -43,7 +44,7 @@ const arraySlice = Array.prototype.slice;
 
 function noop() {}
 
-function adapterFromOptions(options: Bun.SQL.__internal.DefinedOptions): Pool {
+function adapterFromOptions(options: DefinedOptions): Pool {
   switch (options.adapter) {
     case "postgres":
       return new PostgresAdapter(options);
@@ -67,7 +68,7 @@ interface Target {
 class Client implements Target {
   client: Client = this;
   pool: Pool;
-  options: Bun.SQL.__internal.DefinedOptions;
+  options: DefinedOptions;
   flags: number;
   handler: QueryHandler = dispatchToPool.bind(this);
   reserve = reserve.bind(this);
@@ -75,7 +76,7 @@ class Client implements Target {
   array = array.bind(this);
   json = json.bind(this);
 
-  constructor(pool: Pool, options: Bun.SQL.__internal.DefinedOptions & { bigint?: boolean }) {
+  constructor(pool: Pool, options: DefinedOptions & { bigint?: boolean }) {
     this.pool = pool;
     this.options = options;
     this.flags = options.bigint ? SQLQueryFlags.bigint : SQLQueryFlags.none;

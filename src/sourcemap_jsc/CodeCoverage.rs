@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use std::borrow::Cow;
@@ -7,6 +8,7 @@ use bun_collections::bit_set::DynamicBitSet;
 use bun_core::ffi::FfiSlice;
 use bun_core::{self, Utf8Bytes};
 use bun_jsc::{JSGlobalObject, JSValue, VM, bun_string_jsc};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sourcemap::{InternalSourceMap, Ordinal, ParsedSourceMap};
 
 type LinesHits = Vec<u32>;
@@ -289,7 +291,7 @@ impl MergedReport {
     fn dedupe(
         mut all: Vec<(ByteRange, bool)>,
     ) -> Result<(Vec<ByteRange>, Bitset), bun_alloc::AllocError> {
-        all.sort_unstable_by_key(|e| e.0);
+        all.sort_by_number(|e| e.0);
         all.dedup_by(|next, kept| {
             next.0 == kept.0 && {
                 kept.1 |= next.1;
@@ -325,11 +327,6 @@ impl MergedReport {
 
 pub mod text {
     use super::*;
-    // The `pretty_fmt!` macro only accepts literal `true`/`false` today,
-    // so call the runtime rewriter for the `ENABLE_COLORS` const-generic sites.
-    // PERF: runtime `pretty_fmt` allocates a small Vec per call — if hot,
-    // hoist into `const` once the proc-macro lands.
-    use bun_core::output::pretty_fmt;
 
     pub fn write_format_with_values<const ENABLE_COLORS: bool>(
         filename: &[u8],
@@ -342,9 +339,9 @@ pub mod text {
     ) -> bun_io::Result<()> {
         if ENABLE_COLORS {
             if failed {
-                writer.write_all(&pretty_fmt::<true>("<r><b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<r><b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<r><b><green>", true).as_bytes())?;
             }
         }
 
@@ -357,13 +354,13 @@ pub mod text {
             b' ',
             max_filename_length - filename.len() + usize::from(!indent_name),
         )?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.functions < failing.functions {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -377,13 +374,13 @@ pub mod text {
         //     // }
         // }
         // write!(writer, "{:>8.2}", vals.stmts * 100.0)?;
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         if ENABLE_COLORS {
             if vals.lines < failing.lines {
-                writer.write_all(&pretty_fmt::<true>("<b><red>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><red>", true).as_bytes())?;
             } else {
-                writer.write_all(&pretty_fmt::<true>("<b><green>"))?;
+                writer.write_all(bun_core::pretty_fmt!("<b><green>", true).as_bytes())?;
             }
         }
 
@@ -418,7 +415,7 @@ pub mod text {
             true,
         )?;
 
-        writer.write_all(&pretty_fmt::<ENABLE_COLORS>("<r><d> | <r>"))?;
+        writer.write_all(bun_core::pretty_str!(ENABLE_COLORS, "<r><d> | <r>").as_bytes())?;
 
         let mut executable_lines_that_havent_been_executed = report
             .lines_which_have_executed
@@ -431,19 +428,16 @@ pub mod text {
 
         let mut iter = executable_lines_that_havent_been_executed.iterator::<true, true>();
 
-        // `concat!(pretty_fmt!(..), "{}")` requires a literal; split into a
-        // prefix `write_all` + plain `write!` so the const-generic `ENABLE_COLORS` can
-        // route through the runtime rewriter.
-        let red = pretty_fmt::<ENABLE_COLORS>("<red>");
-        let comma = pretty_fmt::<ENABLE_COLORS>("<r><d>,<r>");
+        let red = bun_core::pretty_str!(ENABLE_COLORS, "<red>");
+        let comma = bun_core::pretty_str!(ENABLE_COLORS, "<r><d>,<r>");
 
         let mut is_first = true;
         let mut emit =
             |writer: &mut dyn bun_io::Write, start: usize, end: usize| -> bun_io::Result<()> {
                 if !core::mem::take(&mut is_first) {
-                    writer.write_all(&comma)?;
+                    writer.write_all(comma.as_bytes())?;
                 }
-                writer.write_all(&red)?;
+                writer.write_all(red.as_bytes())?;
                 if start == end {
                     write!(writer, "{}", start + 1)
                 } else {
@@ -578,7 +572,7 @@ impl Generator {
 
 /// One range per `[start, end)`, executed if it executed under any SourceID.
 fn fold(ranges: &mut Vec<BasicBlockRange>) {
-    ranges.sort_unstable_by_key(|r| (r.start_offset, r.end_offset));
+    ranges.sort_by_number(|r| (r.start_offset, r.end_offset));
     ranges.dedup_by(|next, kept| {
         (next.start_offset, next.end_offset) == (kept.start_offset, kept.end_offset) && {
             kept.has_executed |= next.has_executed;
@@ -753,10 +747,10 @@ impl CompiledCounts {
                 blocks.push(range);
             }
         }
-        blocks.sort_unstable_by_key(|block| (block.range, core::cmp::Reverse(block.count)));
-        functions.sort_unstable_by_key(|function| function.range);
-        all_functions.sort_unstable_by_key(|function| function.range.range);
-        reads_of_constants.sort_unstable();
+        blocks.sort_by_number(|block| (block.range, core::cmp::Reverse(block.count)));
+        functions.sort_by_number(|function| function.range);
+        all_functions.sort_by_number(|function| function.range.range);
+        reads_of_constants.sort_numbers();
         Some(CompiledCounts {
             blocks,
             functions,
@@ -859,7 +853,7 @@ impl ByteRangeMapping {
 
         let mut blocks: Vec<CountedRange> =
             blocks.iter().filter_map(CountedRange::from_jsc).collect();
-        blocks.sort_unstable_by_key(|block| block.range);
+        blocks.sort_by_number(|block| block.range);
 
         let source_len = u32::try_from(self.executable_units.bit_length()).expect("int cast");
         let mut functions: Vec<CountedRange> = Vec::with_capacity(function_blocks.len());
@@ -878,7 +872,7 @@ impl ByteRangeMapping {
             }
             functions.push(function);
         }
-        functions.sort_unstable_by_key(|function| function.range);
+        functions.sort_by_number(|function| function.range);
 
         let counts = ExecutionCounts::new(&blocks, &functions);
         let mut lines = LineCounts::default();
@@ -1158,8 +1152,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             .collect(),
     );
     let chunk = core::cell::Cell::new(None);
-    // ASCII_ONLY = true: the chunk is an `InternalSourceMap`, not VLQ text.
-    bun_js_printer::print_ast::<true, true>(
+    // `is_bun_platform`: the chunk is an `InternalSourceMap`, not VLQ text.
+    bun_js_printer::print_ast(
         &mut bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init()),
         &arena,
         &ast,
@@ -1170,6 +1164,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             source_map_handler: Some(&chunk),
             ..Default::default()
         },
+        /* is_bun_platform */ true,
+        /* generate_source_map */ true,
     )
     .ok()?;
     Some(chunk.into_inner()?.buffer)
@@ -1237,8 +1233,8 @@ impl ExecutionCounts {
         let ranges: Vec<CountedRange> = blocks.iter().chain(functions).copied().collect();
         let mut by_start: Vec<usize> = (0..ranges.len()).collect();
         let mut by_end = by_start.clone();
-        by_start.sort_unstable_by_key(|&i| ranges[i].range.start);
-        by_end.sort_unstable_by_key(|&i| ranges[i].range.end);
+        by_start.sort_by_number(|&i| ranges[i].range.start);
+        by_end.sort_by_number(|&i| ranges[i].range.end);
 
         let key = |i: usize| (ranges[i].range.end - ranges[i].range.start, i);
         let mut open = std::collections::BTreeSet::new();
@@ -1308,15 +1304,17 @@ extern "C" fn ByteRangeMapping__generate(
     source_id: i32,
     already_bundled: bool,
 ) {
-    MAP.with_borrow_mut(|map| {
-        find_or_insert(
-            map,
-            str_,
-            source_contents_str,
-            Some(source_id),
-            already_bundled,
-        );
-    });
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            find_or_insert(
+                map,
+                str_,
+                source_contents_str,
+                Some(source_id),
+                already_bundled,
+            );
+        });
+    })
 }
 
 /// The entry of the file with that text, which JSC knows under `source_id` too.
@@ -1363,13 +1361,19 @@ extern "C" fn ByteRangeMapping__addSourceID(
     source_contents: &bun_core::String,
     source_id: i32,
 ) {
-    MAP.with_borrow_mut(|map| {
-        if let Some(this) = find(map, source_url)
-            && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
-        {
-            this.source_ids.push(source_id);
-        }
-    });
+    // `node:inspector` turns the profiler on too.
+    if is_removed(Feature::CodeCoverage) {
+        return;
+    }
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            if let Some(this) = find(map, source_url)
+                && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+            {
+                this.source_ids.push(source_id);
+            }
+        });
+    })
 }
 
 fn find<'a>(
@@ -1429,3 +1433,4 @@ pub struct ByteRange {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { ByteRange: (u32, u32), |it| (it.start, it.end); }

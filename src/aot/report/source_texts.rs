@@ -121,7 +121,10 @@ impl ModuleSource {
     }
 
     fn copy_function_source_to(&self, destination: &mut [u8]) {
-        if self.erased_type_ranges.is_some()
+        let types = self.erased_type_ranges.as_ref();
+        if let Some(text) = types.and_then(PackedTypeRanges::replacement_text) {
+            destination.copy_from_slice(text);
+        } else if types.is_some()
             && let Some(text) = self.text()
         {
             self.remove_types_from(text, destination);

@@ -10,12 +10,19 @@ pub struct NoAccumulatingSpread;
 const REDUCE_SPREAD: &Message = &Message::new("reduceSpread", "Do not spread accumulators in Array.prototype.reduce()");
 const LOOP_SPREAD: &Message = &Message::new("loopSpread", "Do not spread accumulators in loops");
 
+/// The literal that contains the spread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteralKind {
+    Object,
+    Array,
+}
+
 /// A spread of an accumulator in a loop.
 struct InLoop<'a> {
     spread: Span,
     accumulator: Pat<'a>,
     keyword: Span,
-    is_in_array: bool,
+    literal: LiteralKind,
 }
 
 #[derive(Default)]
@@ -81,9 +88,9 @@ impl Rule for NoAccumulatingSpread {
                 .label(it.spread, "From this spread")
                 .label(it.keyword, "For this loop");
             // The loop is oxlint's primary label.
-            report.comments_apply_at(it.keyword).help(match it.is_in_array {
-                true => "Consider using `Array.prototype.push()` to mutate the accumulator instead.",
-                false => "Consider using `Object.assign()` to mutate the accumulator instead.",
+            report.comments_apply_at(it.keyword).help(match it.literal {
+                LiteralKind::Array => "Consider using `Array.prototype.push()` to mutate the accumulator instead.",
+                LiteralKind::Object => "Consider using `Object.assign()` to mutate the accumulator instead.",
             });
         }
     }
@@ -208,7 +215,7 @@ fn check_loop_usage<'a>(spread: Node<'a>, pat: Pat<'a>, symbol: Symbol<'a>, cx: 
             spread: spread.span(),
             accumulator: pat,
             keyword: Span::new(start, start + keyword),
-            is_in_array: value.tag() == ExprTag::Array,
+            literal: if value.tag() == ExprTag::Array { LiteralKind::Array } else { LiteralKind::Object },
         });
     }
 }

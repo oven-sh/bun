@@ -72,11 +72,13 @@ impl PendingConnect {
     /// us_internal_dns_callback_threadsafe: push onto a mutex-protected list and
     /// wake the loop. `drain_resolved` runs from `HTTPThread.drainEvents` on the
     /// next loop iteration after the wakeup.
+    #[inline(never)]
     pub fn on_dns_resolved_threadsafe(self) {
         RESOLVED.lock().push(self);
         crate::HTTPThread::wakeup();
     }
 
+    #[inline(never)]
     pub(crate) fn drain_resolved() {
         let batch = core::mem::take(&mut *RESOLVED.lock());
         for pc in batch {

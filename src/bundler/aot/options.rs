@@ -73,10 +73,12 @@ pub(crate) fn options_from_bundler<'r>(
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
                 && !input.bundle_options.is_library,
+            keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers
             && !input.bundle_options.keep_names,
+        minifies_whitespace: input.bundle_options.minify_whitespace,
     })
 }
 
@@ -335,14 +337,12 @@ pub(crate) fn in_memory_files_by_path<'f>(
     let working_directory = from_native(working_directory);
     let mut files: Vec<_> = file_map.map.iter().collect();
     files.shared_sort_unstable_by(|a, b| a.0[..].cmp(&b.0[..]));
-    (files.into_iter())
-        .map(|(key, contents)| {
-            (
-                in_memory_path(&working_directory, key),
-                (&key[..], &contents[..]),
-            )
-        })
-        .collect()
+    let mut by_path = BTreeMap::new();
+    for (key, contents) in files {
+        let path = in_memory_path(&working_directory, key);
+        by_path.insert(path, (&key[..], &contents[..]));
+    }
+    by_path
 }
 
 // Unlike elsewhere in this file, `working_directory` is in the checker's format.

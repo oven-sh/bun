@@ -15,30 +15,30 @@ use crate::parser::UsedAs;
 #[derive(Clone, Copy)]
 pub(crate) struct ReactCompilerCandidate {
     pub(crate) prev_may_replace_body: bool,
-    /// The function is handed to the compiler once its body has been visited.
-    pub(crate) is_taken: bool,
+    /// `Some` if the function is handed to the compiler once its body has been visited.
+    pub(crate) taken: Option<Taken>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Taken {
     /// The binding that names it: its own declaration, or the `A` in `const A = () => {}`.
     pub(crate) binding: Option<js_ast::Ref>,
     pub(crate) in_react_hoc: bool,
     pub(crate) is_top_level: bool,
 }
 
-pub struct ReactCompilerHost<'p, 'a, 'log, const TS: bool, const SCAN_ONLY: bool> {
-    p: &'p mut P<'a, 'log, TS, SCAN_ONLY>,
+pub struct ReactCompilerHost<'p, 'a, 'log, const TS: bool> {
+    p: &'p mut P<'a, 'log, TS>,
 }
 
-impl<'p, 'a, 'log, const TS: bool, const SCAN_ONLY: bool>
-    ReactCompilerHost<'p, 'a, 'log, TS, SCAN_ONLY>
-{
+impl<'p, 'a, 'log, const TS: bool> ReactCompilerHost<'p, 'a, 'log, TS> {
     #[inline]
-    pub(crate) fn new(p: &'p mut P<'a, 'log, TS, SCAN_ONLY>) -> Self {
+    pub(crate) fn new(p: &'p mut P<'a, 'log, TS>) -> Self {
         Self { p }
     }
 }
 
-impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
-    for ReactCompilerHost<'_, 'a, '_, TS, SCAN_ONLY>
-{
+impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, '_, TS> {
     fn symbols(&self) -> &[js_ast::Symbol<'_>] {
         self.p.symbols.as_slice()
     }
@@ -208,7 +208,7 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> bun_react_compiler::Host
     }
 }
 
-impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, '_, TS, SCAN_ONLY> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Drops the replaced body's symbols, or the renamer prints a new local `count` as `count2`.
     pub(crate) fn drop_symbols_of_replaced_function(&mut self, name: Option<js_ast::Ref>) {
         let body = &mut *self.current_scope;
@@ -248,14 +248,14 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, '_, TS, SCAN_ONLY> {
         let prev_may_replace_body = self.react_compiler_may_replace_body;
         let binding = (self.react_compiler_candidate_name.take()).filter(|r| r.is_valid());
         let in_react_hoc = core::mem::take(&mut self.react_compiler_in_react_hoc);
-        let mut is_taken = false;
+        let mut taken = None;
         if !is_method
             && !prev_may_replace_body
             && self.enclosing_class_keyword.len == 0
             && let Some(rc) = self.react_compiler.take()
         {
             let name = binding.map(|r| self.load_name_from_ref(r));
-            is_taken = rc.may_compile(
+            let may_compile = rc.may_compile(
                 &ReactCompilerHost::new(self),
                 name,
                 in_react_hoc,
@@ -265,15 +265,17 @@ impl<'a, const TS: bool, const SCAN_ONLY: bool> P<'a, '_, TS, SCAN_ONLY> {
                 has_rest_arg,
                 body,
             );
-            self.react_compiler_may_replace_body = is_taken;
+            self.react_compiler_may_replace_body = may_compile;
             self.react_compiler = Some(rc);
+            taken = may_compile.then_some(Taken {
+                binding,
+                in_react_hoc,
+                is_top_level,
+            });
         }
         ReactCompilerCandidate {
             prev_may_replace_body,
-            is_taken,
-            binding,
-            in_react_hoc,
-            is_top_level,
+            taken,
         }
     }
 

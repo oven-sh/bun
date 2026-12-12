@@ -17,6 +17,7 @@ use bun_lint_oxlint::ast_util::{
 };
 use bun_lint_oxlint::module_record::debug;
 use bun_lint_oxlint::regex_flags::rust_regex;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -817,11 +818,17 @@ pub(crate) mod no_identical_title {
         "Test title is used multiple times in the same describe block.",
     );
 
+    #[derive(Copy, Clone, PartialEq)]
+    enum Block {
+        Describe,
+        Test,
+    }
+
     struct Titled<'a> {
         possible_jest_node: PossibleJestNode<'a>,
         /// The title argument.
         argument: Expr<'a>,
-        is_describe: bool,
+        block: Block,
         /// A number identifying the enclosing block. Blocks that oxc visits later get larger numbers.
         parent: u32,
     }
@@ -859,9 +866,9 @@ pub(crate) mod no_identical_title {
             let Some(result) = parse_general_jest_fn_call(ctx.file, possible_jest_node) else {
                 continue;
             };
-            let is_describe = match result.kind {
-                JestFnKind::General(JestGeneralFnKind::Describe) => true,
-                JestFnKind::General(JestGeneralFnKind::Test) => false,
+            let block = match result.kind {
+                JestFnKind::General(JestGeneralFnKind::Describe) => Block::Describe,
+                JestFnKind::General(JestGeneralFnKind::Test) => Block::Test,
                 _ => continue,
             };
             // In Bun, `test.if(a)("b", ..)` and `test.if(!a)("b", ..)` are one test.
@@ -887,7 +894,7 @@ pub(crate) mod no_identical_title {
             let titled = Titled {
                 possible_jest_node,
                 argument,
-                is_describe,
+                block,
                 parent: parent.unwrap_or(0),
             };
             title_to_calls.entry(title).or_default().push(titled);
@@ -903,21 +910,20 @@ pub(crate) mod no_identical_title {
         for calls in utils::sort::collect_sorted_by_key(several, first) {
             let order = order.get_or_insert_with(|| OxlintOrder::new(ctx.file));
             utils::sort::sort_by_cached_key(calls, |it| order.key(it.possible_jest_node));
-            let mut kind_and_spans: Vec<(Span, bool, u32)> = calls
+            let mut kind_and_spans: Vec<(Span, Block, u32)> = calls
                 .iter()
-                .map(|it| (it.argument.span(), it.is_describe, it.parent))
+                .map(|it| (it.argument.span(), it.block, it.parent))
                 .collect();
-            kind_and_spans.sort_unstable_by_key(|it| it.2);
-            for (previous, (span, is_describe, parent)) in
+            kind_and_spans.sort_by_number(|it| it.2);
+            for (previous, (span, block, parent)) in
                 kind_and_spans.iter().zip(kind_and_spans.iter().skip(1))
             {
-                if *is_describe == previous.1 && *parent == previous.2 {
+                if *block == previous.1 && *parent == previous.2 {
                     ctx.report(
                         *span,
-                        if *is_describe {
-                            DESCRIBE_REPEAT
-                        } else {
-                            TEST_REPEAT
+                        match block {
+                            Block::Describe => DESCRIBE_REPEAT,
+                            Block::Test => TEST_REPEAT,
                         },
                     );
                 }
@@ -1445,8 +1451,16 @@ pub(crate) mod padding_around_blocks {
     const PADDING_AROUND_JEST_BLOCK: &Message =
         &Message::new("", "Missing padding before {{name}} block");
 
-    /// `is_for_tests` checks `it` and `test`. Otherwise `afterAll` is checked.
-    pub(crate) fn run<'a>(ctx: &Ctx<'a, '_>, is_for_tests: bool) {
+    /// The calls that need a blank line before them.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PaddedBlock {
+        /// `afterAll`
+        AfterAll,
+        /// `it`, `test`
+        Test,
+    }
+
+    pub(crate) fn run<'a>(ctx: &Ctx<'a, '_>, padded: PaddedBlock) {
         for (possible_jest_node, scope) in
             iter_possible_jest_call_node_with_scope(ctx.file, ctx.runner)
         {
@@ -1455,9 +1469,9 @@ pub(crate) mod padding_around_blocks {
             else {
                 continue;
             };
-            let is_wanted = match is_for_tests {
-                true => kind == JestFnKind::General(JestGeneralFnKind::Test),
-                false => {
+            let is_wanted = match padded {
+                PaddedBlock::Test => kind == JestFnKind::General(JestGeneralFnKind::Test),
+                PaddedBlock::AfterAll => {
                     kind == JestFnKind::General(JestGeneralFnKind::Hook) && name == b"afterAll"
                 }
             };

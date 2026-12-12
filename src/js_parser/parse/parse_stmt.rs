@@ -13,8 +13,8 @@ use js_lexer::T;
 
 use crate::parser::fs;
 use crate::parser::{
-    AwaitOrYield, DeferredTsDecorators, LexicalDecl, ParseStatementOptions, ParsedPath, Ref,
-    StatementScope, StmtList,
+    AwaitOrYield, DeferredTsDecorators, Export, LexicalDecl, ParseStatementOptions, ParsedPath,
+    Ref, StatementScope, StmtList,
 };
 use crate::typescript;
 use bun_ast::{ImportKind, ImportRecordFlags, ImportRecordTag};
@@ -37,7 +37,7 @@ fn export_star_name<'a>(arena: &'a bun_alloc::Arena, path: &[u8]) -> &'a [u8] {
     arena.alloc_slice_copy(&buf)
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // Note on `#[inline]` / `#[inline(never)]` / `#[cold]` annotations across the `t_*` arms:
     // `parse_stmt` is invoked once per leading statement token; profiling showed its
     // stack-adjust prologue/epilogue dominating because LLVM was hoisting the larger
@@ -46,9 +46,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     // trivial forwarders in so the `parse_stmts_up_to → parse_stmt → t_* → parse_*` chain
     // loses a hop on the hot statements (`;`, `function`, `var`, `const`, `return`, …).
     //
-    // `P` is monomorphized over `(TYPESCRIPT, SCAN_ONLY)` (JSX is a runtime field, not a
+    // `P` is monomorphized over `TYPESCRIPT` (JSX is a runtime field, not a
     // type parameter — see `parser.rs`), so every `#[inline(never)]`
-    // `t_*` becomes 2-3 sibling symbols that the linker would otherwise interleave with the
+    // `t_*` becomes 2 sibling symbols that the linker would otherwise interleave with the
     // hot ones. Anything that can't fire on a plain `bun run` of a `.js`/`.ts` script — the
     // TS-only keyword forms (`enum`, `@decorator`, `type`/`namespace`/`module`/`declare`),
     // `with` (illegal in strict/module code), `do … while`, `debugger`, and `label:` — is
@@ -119,7 +119,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             // "@decorator export default abstract class Foo {}"
             // (but reject "export @decorator export class Foo {}")
             if p.lexer.token != T::TClass
-                && !(p.lexer.token == T::TExport && !opts.is_export)
+                && !(p.lexer.token == T::TExport && !opts.is_export())
                 && !(Self::IS_TYPESCRIPT_ENABLED && p.lexer.is_contextual_keyword(b"abstract"))
                 && !(Self::IS_TYPESCRIPT_ENABLED && p.lexer.is_contextual_keyword(b"declare"))
             {
@@ -160,7 +160,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             S::Local {
                 kind: js_ast::s::Kind::KVar,
                 decls,
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
                 ..Default::default()
             },
             loc,
@@ -195,7 +195,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             S::Local {
                 kind: js_ast::s::Kind::KConst,
                 decls,
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
                 ..Default::default()
             },
             loc,
@@ -867,14 +867,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         match p.lexer.token {
             T::TClass | T::TConst | T::TFunction | T::TVar | T::TAt => {
-                opts.is_export = true;
+                opts.export = Export::Named;
                 p.parse_stmt(opts)
             }
 
             T::TImport => {
                 // "export import foo = bar"
                 if Self::IS_TYPESCRIPT_ENABLED && opts.scope != StatementScope::Nested {
-                    opts.is_export = true;
+                    opts.export = Export::Named;
                     return p.parse_stmt(opts);
                 }
 
@@ -888,13 +888,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     return Err(crate::Error::SyntaxError);
                 }
 
-                opts.is_export = true;
+                opts.export = Export::Named;
                 p.parse_stmt(opts)
             }
 
             T::TIdentifier => {
                 if p.lexer.is_contextual_keyword(b"let") {
-                    opts.is_export = true;
+                    opts.export = Export::Named;
                     return p.parse_stmt(opts);
                 }
 
@@ -922,7 +922,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     }
 
                     p.lexer.expect(T::TFunction)?;
-                    opts.is_export = true;
+                    opts.export = Export::Named;
                     return p.parse_fn_stmt(async_range.loc, opts, Some(async_range));
                 }
 
@@ -948,7 +948,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 }
                                 let mut skipper = ParseStatementOptions {
                                     scope: opts.scope,
-                                    is_export: true,
+                                    export: Export::Named,
                                     ..Default::default()
                                 };
                                 p.skip_type_script_type_stmt(&mut skipper)?;
@@ -962,12 +962,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 // "export abstract class Foo {}"
                                 // "export module Foo {}"
                                 // "export interface Foo {}"
-                                opts.is_export = true;
+                                opts.export = Export::Named;
                                 return p.parse_stmt(opts);
                             }
                             StmtIdentifier::SDeclare => {
                                 // "export declare class Foo {}"
-                                opts.is_export = true;
+                                opts.export = Export::Named;
                                 opts.lexical_decl = LexicalDecl::AllowAll;
                                 return p.parse_stmt(opts);
                             }
@@ -1004,7 +1004,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     if p.lexer.token == T::TFunction && !p.lexer.has_newline_before {
                         p.lexer.next()?;
                         let mut stmt_opts = ParseStatementOptions {
-                            is_name_optional: true,
+                            export: Export::Default,
                             lexical_decl: LexicalDecl::AllowAll,
                             ..Default::default()
                         };
@@ -1060,7 +1060,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 {
                     let mut _opts = ParseStatementOptions {
                         ts_decorators: opts.ts_decorators.take(),
-                        is_name_optional: true,
+                        export: Export::Default,
                         lexical_decl: LexicalDecl::AllowAll,
                         ..Default::default()
                     };
@@ -1137,7 +1137,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 {
                     let mut stmt_opts = ParseStatementOptions {
                         ts_decorators: opts.ts_decorators.take(),
-                        is_name_optional: true,
+                        export: Export::Default,
                         ..Default::default()
                     };
                     let stmt: Stmt = p.parse_class_stmt(p.lexer.loc(), &mut stmt_opts)?;
@@ -1270,7 +1270,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     );
                 }
 
-                if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
+                if p.parse_pass_symbol_uses.is_some() {
                     // In the scan pass, we need _some_ way of knowing *not* to mark as unused
                     p.import_records.items_mut()[import_record_index as usize]
                         .flags
@@ -1340,7 +1340,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         p.store_name_in_ref(p.arena.alloc_slice_copy(&buf))
                     };
 
-                    if Self::TRACK_SYMBOL_USAGE_DURING_PARSE_PASS {
+                    if p.parse_pass_symbol_uses.is_some() {
                         // In the scan pass, we need _some_ way of knowing *not* to mark as unused
                         p.import_records.items_mut()[import_record_index as usize]
                             .flags
@@ -1419,7 +1419,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         let mut was_originally_bare_import = false;
 
         // "export import foo = bar"
-        if (opts.is_export || (opts.scope.is_namespace() && !opts.is_typescript_declare))
+        if (opts.is_export() || (opts.scope.is_namespace() && !opts.is_typescript_declare))
             && p.lexer.token != T::TIdentifier
         {
             p.lexer.expected(T::TIdentifier)?;
@@ -1525,11 +1525,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 // binding named `defer`. Compare the raw token so
                 // `def\u0065r` is not treated as the phase keyword.
                 //
-                // `opts.is_export` rules out `export import defer * as ...`
+                // `opts.is_export()` rules out `export import defer * as ...`
                 // (only reachable via the TypeScript `export import foo = bar`
                 // re-entry) so it falls through to the import-equals handler
                 // and errors there.
-                if default_name_raw == b"defer" && p.lexer.token == T::TAsterisk && !opts.is_export
+                if default_name_raw == b"defer"
+                    && p.lexer.token == T::TAsterisk
+                    && !opts.is_export()
                 {
                     // Same scope restriction as `import * as ns from 'path'`:
                     // ESM import declarations are only valid at module scope
@@ -1564,7 +1566,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 // "import type from 'bar';" (a value import named "type"), or
                                 // when only "import foo = bar" is valid here and the guard
                                 // below has to reject everything but "import type from = bar".
-                                let import_equals_only = opts.is_export
+                                let import_equals_only = opts.is_export()
                                     || (opts.scope.is_namespace() && !opts.is_typescript_declare);
                                 let leave_from = p.lexer.identifier == b"from"
                                     && p.next_token_matches(|p| {
@@ -1623,7 +1625,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
                     // Parse TypeScript import assignment statements
                     if p.lexer.token == T::TEquals
-                        || opts.is_export
+                        || opts.is_export()
                         || (opts.scope.is_namespace() && !opts.is_typescript_declare)
                     {
                         p.esm_import_keyword = previous_import_keyword; // This wasn't an ESM import statement after all;
@@ -1821,7 +1823,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 // "interface Foo {}"
                 // "export default interface Foo {}"
                 // "export default interface \n Foo {}"
-                if !p.lexer.has_newline_before || opts.is_name_optional {
+                if !p.lexer.has_newline_before || opts.is_name_optional() {
                     let mut stmt_opts = ParseStatementOptions {
                         scope: opts.scope,
                         ..Default::default()
@@ -1832,7 +1834,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 }
                 // "interface \n Foo {}"
                 // "export interface \n Foo {}"
-                if opts.is_export {
+                if opts.is_export() {
                     let r = js_lexer::range_of_identifier(p.source, loc);
                     p.log()
                         .add_range_error(Some(p.source), r, b"Unexpected \"interface\"");
@@ -1953,7 +1955,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 // inside a namespace with an "export var" statement containing all
                 // of the declared bindings. That "export var" statement will later
                 // cause identifiers to be transformed into property accesses.
-                if opts.scope.is_namespace() && opts.is_export {
+                if opts.scope.is_namespace() && opts.is_export() {
                     let mut decls: G::DeclList = bun_alloc::AstAlloc::vec();
                     match &stmt.data {
                         js_ast::StmtData::SLocal(local) => {

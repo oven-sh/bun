@@ -225,7 +225,10 @@ pub(crate) fn install_hoisted_packages(
             if err.errno != sys::E::EEXIST as _ {
                 Output::err(
                     err,
-                    "could not create the <b>\"node_modules\"<r> directory",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "could not create the <b>\"node_modules\"<r> directory"
+                    ),
                     (),
                 );
                 Global::crash();
@@ -236,7 +239,10 @@ pub(crate) fn install_hoisted_packages(
             Err(err) => {
                 Output::err(
                     err,
-                    "could not open the <b>\"node_modules\"<r> directory",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "could not open the <b>\"node_modules\"<r> directory"
+                    ),
                     (),
                 );
                 Global::crash();

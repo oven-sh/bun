@@ -15,20 +15,32 @@
 
 namespace Bun::Bindgen {
 
-// A cell whose type is JSDOMWrapperType is a JSDestructibleObject, so its ClassInfo is in the cell: no Structure load.
-template<typename To>
+// For a `type` that only a JSDestructibleObject has, whose ClassInfo is in the cell: no Structure load.
+template<typename To, uint8_t type>
 struct InheritsTraits {
     static constexpr std::optional<JSC::JSTypeRange> typeRange { std::nullopt };
     template<typename From>
     static inline bool inherits(From* from)
     {
-        if (from->type() != static_cast<JSC::JSType>(WebCore::JSDOMWrapperType)) {
+        if (from->type() != static_cast<JSC::JSType>(type)) {
             ASSERT(!from->JSCell::inheritsSlow(To::info()));
             return false;
         }
         const JSC::ClassInfo* classInfo = uncheckedDowncast<const JSC::JSDestructibleObject>(from)->classInfo();
         ASSERT(classInfo == from->JSCell::classInfo());
         return classInfo == To::info();
+    }
+};
+
+// For a class whose instances have a type that no other cell has.
+template<typename To, uint8_t type>
+struct InheritsByTypeTraits {
+    static constexpr std::optional<JSC::JSTypeRange> typeRange { { static_cast<JSC::JSType>(type), static_cast<JSC::JSType>(type) } };
+
+    template<typename From>
+    static inline bool inherits(From* from)
+    {
+        return JSC::JSCastingHelpers::inheritsJSTypeImpl<To>(from, *typeRange);
     }
 };
 
@@ -51,6 +63,18 @@ inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classI
 
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
+// And what it holds, which it does not report itself.
+void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSCellButterfly* field, WTF::ASCIILiteral name);
+
+// Whether object[Symbol.iterator] is that function. False if it takes JavaScript to find out.
+bool isIteratedBy(JSC::JSObject*, JSC::NativeFunction);
+
+// What the JIT takes for SpecDoubleReal: a double even if it is an integer, and not NaN.
+inline JSC::EncodedJSValue encodeRealNumber(double number)
+{
+    RELEASE_ASSERT(number == number);
+    return JSC::JSValue::encode(JSC::jsDoubleNumber(number));
+}
 
 // The constructor object of every generated class that has one.
 class JSClassConstructor final : public JSC::InternalFunction {

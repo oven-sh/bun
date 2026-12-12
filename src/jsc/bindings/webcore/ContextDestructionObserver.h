@@ -3,7 +3,7 @@
 #pragma once
 
 #include "root.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
 
 namespace WebCore {
@@ -11,17 +11,17 @@ namespace WebCore {
 class ContextDestructionObserver : public AbstractRefCountedAndCanMakeWeakPtr<ContextDestructionObserver> {
 
 public:
-    WEBCORE_EXPORT virtual void contextDestroyed();
-
+    // Null once it is destroyed.
     ScriptExecutionContext* scriptExecutionContext() const { return m_context.get(); }
 
 protected:
-    WEBCORE_EXPORT explicit ContextDestructionObserver(ScriptExecutionContext*);
-    WEBCORE_EXPORT virtual ~ContextDestructionObserver();
-    void observeContext(ScriptExecutionContext*);
+    explicit ContextDestructionObserver(ScriptExecutionContext* context)
+        : m_context(*context)
+    {
+    }
 
 private:
-    WeakPtr<ScriptExecutionContext> m_context;
+    ScriptExecutionContext::Weak m_context;
 };
 
 }

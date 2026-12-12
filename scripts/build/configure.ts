@@ -205,15 +205,13 @@ function tracer(): (label: string) => void {
 
 /**
  * configure() for `mode: "codegen"`: a graph of the code generators alone, whose default target is `codegen`.
- * Looks for bun, the root install's esbuild and perl, and for no compiler, linker, cmake or cargo; writes no
+ * Looks for bun and the root install's esbuild, and for no compiler, linker, cmake or cargo; writes no
  * `.cargo/config.toml` and fetches no SDK or sysroot. It has a build directory of its own (`build/debug-codegen`);
  * the type declarations go to `cfg.typesDir`, which every build directory shares. The steps that read the engine's
  * files (aot.ts: the IR schema, the table of built-ins, the archive of Bun's own sources) are not in this graph.
  */
 export function configureCodegen(cfg: CodegenConfig): Graph {
   const mark = tracer();
-  requirePerl();
-
   const sources = globAllSources();
   mark("globAllSources");
 
@@ -223,15 +221,6 @@ export function configureCodegen(cfg: CodegenConfig): Graph {
   mark("emitCodegen");
   n.default(["codegen"]);
   return n;
-}
-
-/** LUT codegen (create-hash-table.ts) shells out to a perl script; without perl it fails cryptically. */
-function requirePerl(): void {
-  if (findSystemTool("perl") === undefined) {
-    throw new BuildError("perl not found in PATH", {
-      hint: "LUT codegen (create-hash-table.ts) needs perl. Install it: apt install perl / brew install perl",
-    });
-  }
 }
 
 /** Put in place what the toolchain reads and no edge writes. Returns the configuration to build with. */
@@ -273,11 +262,9 @@ export function configure(cfg: Config, toolchain: Toolchain): ConfigureResult {
   const identities = toolIdentities(cfg);
   mark("toolIdentities");
 
-  // Perl check: LUT codegen (create-hash-table.ts) shells out to the
-  // perl script from JSC. If perl is missing, codegen fails cryptically.
-  // Check here so the error is at configure time with a clear hint.
-  requirePerl();
-  mark("validate+perl");
+  if (cfg.webkit === "local" && findSystemTool("perl") === undefined) {
+    throw new BuildError("perl not found in PATH", { hint: "JavaScriptCore's code generators need it" });
+  }
 
   // Glob all source lists — one pass, consistent filesystem snapshot.
   const sources = globAllSources();

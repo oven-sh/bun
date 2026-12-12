@@ -121,13 +121,19 @@ use crate::api::native_promise_context::DeferredDerefTask as NativePromiseContex
 
 use crate::napi::{FinishedAsyncWork, NapiFinalizerTask, ThreadSafeFunction, TsfnRefRequest};
 
+use crate::webcore::websocket::WebSocketTask;
 use bun_js_parser_jsc::Macro::Invocation as MacroInvocation;
 use bun_jsc::PosixSignalTask;
 use bun_jsc::RuntimeTranspilerStore;
+use bun_jsc::WorkerRoomTimer;
 use bun_jsc::cpp_task::CppTask;
 use bun_jsc::hot_reloader;
 use bun_jsc::job::FinishedJob;
 use bun_jsc::jsc_scheduler::JSCDeferredWorkTask;
+use bun_jsc::webcore::{
+    AbortStepsTask, BroadcastTask, CloseEventTask, DomContextTask, PerformanceTask, PipeTask,
+    ToParentTask, ToWorkerTask,
+};
 
 use crate::bake::dev_server::DevServer;
 use crate::bake::dev_server::PendingReloadEvent as BakePendingReloadEvent;
@@ -138,11 +144,9 @@ use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;
-use crate::server::{
-    DebugHTTPSServer, DebugHTTPServer, FileResponseStream, HTTPSServer, HTTPServer,
-    ServerAllConnectionsClosedTask,
-};
+use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
 
+use crate::cli::content_mapper_process::Child as ContentMapperChild;
 use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
 use crate::cli::{filter_run, multi_run};
 use bun_install::git_runner::GitSubprocess;
@@ -168,9 +172,8 @@ use bun_sql_jsc::shared::connection_timers::TimedConnection as _;
 
 use crate::test_runner::bun_test::{BunTest, clone_active_strong};
 use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
-use bun_jsc::abort_signal::Timeout as AbortSignalTimeout;
+use bun_jsc::AbortSignalTimeout;
 use bun_jsc::garbage_collection_controller::GarbageCollectionController;
-use bun_jsc::web_worker::WebWorker;
 
 // ════════════════════════════════════════════════════════════════════════════
 // Task dispatch
@@ -381,6 +384,8 @@ pub(crate) fn run_task(
             GraphContextStopAgain::run(vm, payload!(task, GraphContextStopAgain));
         }
         task_tag::DeadContextStopAgain => DeadContextStopAgain::run(vm),
+        task_tag::DomContext => payload!(task, DomContextTask).run(global)?,
+        task_tag::AbortSteps => payload!(task, AbortStepsTask).run(global)?,
         task_tag::GraphContextStopAndFree => {
             let context = payload!(task, GraphContextStopAndFree);
             // SAFETY: no borrow of a released context outlasts a tick.
@@ -393,14 +398,6 @@ pub(crate) fn run_task(
         task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
             drop(server);
         }),
-        task_tag::DebugHTTPServerDeinit => task_arm!(task, [Serve], |server: DebugHTTPServer| {
-            drop(server);
-        }),
-        task_tag::DebugHTTPSServerDeinit => {
-            task_arm!(task, [TlsSockets], |server: DebugHTTPSServer| {
-                drop(server);
-            })
-        }
         #[cfg(windows)]
         task_tag::ChromePipeEvent => task_arm!(
             task,
@@ -410,6 +407,39 @@ pub(crate) fn run_task(
             }
         )?,
         task_tag::CppTask => payload!(task, CppTask).run(global)?,
+        task_tag::WebSocket => task_arm!(task, [WebSocket], |it: WebSocketTask| -> JsResult<()> {
+            it.run(VirtualMachine::get().global())
+        })?,
+        task_tag::BroadcastMessage => task_arm!(
+            task,
+            [MessageChannel],
+            |it: BroadcastTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::MessagePipe => {
+            task_arm!(task, [MessageChannel], |it: PipeTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
+        task_tag::MessagePortCloseEvent => task_arm!(
+            task,
+            [MessageChannel],
+            |it: CloseEventTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::PerformanceObservers => task_arm!(
+            task,
+            [PerformanceTimeline],
+            |it: PerformanceTask| -> JsResult<()> { it.run(VirtualMachine::get().global()) }
+        )?,
+        task_tag::ParentToWorker => {
+            task_arm!(task, [Worker], |it: ToWorkerTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
+        task_tag::WorkerToParent => {
+            task_arm!(task, [Worker], |it: ToParentTask| -> JsResult<()> {
+                it.run(VirtualMachine::get().global())
+            })?
+        }
 
         // ── shell interpreter (cold — hoisted to `run_task_cold`) ────────
         task_tag::ShellAsync
@@ -533,11 +563,9 @@ pub(crate) fn run_task(
                 vm.transpiler_store.run_from_js_thread(el, global, vm);
             }
         ),
-        task_tag::MacroInvocation => task_arm!(
-            task,
-            [RuntimeTranspiler, Bundler],
-            |invocation: MacroInvocation| { invocation.run(VirtualMachine::get()) }
-        ),
+        task_tag::MacroInvocation => task_arm!(task, [Macros], |invocation: MacroInvocation| {
+            invocation.run(VirtualMachine::get())
+        }),
 
         // ── hot-reload (early-returns from the drain loop) ───────────────
         task_tag::HotReloadTask => {
@@ -678,7 +706,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 78,
+    task_tag::COUNT == 85,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -934,6 +962,18 @@ unsafe fn __bun_run_io(owner: Owner, event: IoEvent) {
             SecurityScanSubprocess<'_>,
             |this, _, event| this.on_writer_io(event)
         ),
+        PollTag::ContentMapperReader => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_io(event)
+        ),
+        PollTag::ContentMapperWriter => io_arm!(
+            [Check],
+            <*mut _>::as_ref_unchecked,
+            ContentMapperChild,
+            |this, _, event| this.on_writer_io(event)
+        ),
         PollTag::SubprocessStdinWriter => io_arm!(
             [Spawn],
             <*mut _>::as_ref_unchecked,
@@ -1108,9 +1148,12 @@ pub(crate) unsafe fn fire_timer(
             )
         }
         EventLoopTimerTag::WorkerWaitsForRoom => {
-            feature_timer_arm!([WorkerConstructor], WebWorker, room_timer, |c, _now, vm| {
-                (*c).on_room_timer(vm)
-            })
+            feature_timer_arm!(
+                [WorkerConstructor],
+                WorkerRoomTimer,
+                timer,
+                |c, _now, vm| WorkerRoomTimer::run(c, vm)
+            )
         }
         EventLoopTimerTag::GcRepeating => {
             timer_arm!(
@@ -1119,7 +1162,11 @@ pub(crate) unsafe fn fire_timer(
                 |c, _now, vm| (*c).on_gc_repeating_timer(vm)
             )
         }
-        EventLoopTimerTag::FakeTimersTick => crate::timer::FakeTimers::on_tick_timer(vm.global()),
+        EventLoopTimerTag::FakeTimersTick => {
+            in_features!([Test], (vm: &VirtualMachine = vm) -> JsResult<()> {
+                crate::timer::FakeTimers::on_tick_timer(vm.global())
+            })
+        }
         EventLoopTimerTag::DateHeaderTimer => {
             timer_arm!(DateHeaderTimer, event_loop_timer, |c, _now, vm| (*c)
                 .run(vm))
@@ -1383,6 +1430,13 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         }
         task_tag::ShellYesTask => release_in!([Shell], ShellYesTask),
         task_tag::CppTask => release!(CppTask),
+        task_tag::WebSocket => release_in!([WebSocket], WebSocketTask),
+        task_tag::BroadcastMessage => release_in!([MessageChannel], BroadcastTask),
+        task_tag::MessagePipe => release_in!([MessageChannel], PipeTask),
+        task_tag::MessagePortCloseEvent => release_in!([MessageChannel], CloseEventTask),
+        task_tag::PerformanceObservers => release_in!([PerformanceTimeline], PerformanceTask),
+        task_tag::ParentToWorker => release_in!([Worker], ToWorkerTask),
+        task_tag::WorkerToParent => release_in!([Worker], ToParentTask),
         task_tag::UpgradedDuplex => release_in!([Sockets], UpgradedDuplex),
         task_tag::UpgradedDuplexFree => release_in!([Sockets], UpgradedDuplexFree),
         task_tag::FdPipe => release_in!([Sockets], FdPipe),
@@ -1401,7 +1455,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
         task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
         task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
-        task_tag::MacroInvocation => release_in!([RuntimeTranspiler, Bundler], MacroInvocation),
+        task_tag::MacroInvocation => release_in!([Macros], MacroInvocation),
         task_tag::BundleV2PluginResolveAnswered => {
             release_in!(
                 [Bundler],
@@ -1441,11 +1495,11 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::HandledPromise => release!(bun_jsc::virtual_machine_exports::HandledPromiseTask),
         task_tag::GraphContextStopAgain => release!(GraphContextStopAgain),
         task_tag::DeadContextStopAgain => release!(DeadContextStopAgain),
+        task_tag::DomContext => release!(DomContextTask),
+        task_tag::AbortSteps => release!(AbortStepsTask),
         task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
         task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),
         task_tag::HTTPSServerDeinit => release_in!([TlsSockets], HTTPSServer),
-        task_tag::DebugHTTPServerDeinit => release_in!([Serve], DebugHTTPServer),
-        task_tag::DebugHTTPSServerDeinit => release_in!([TlsSockets], DebugHTTPSServer),
         task_tag::NapiAsyncWork => release_in!([NativeAddons], FinishedAsyncWork),
         task_tag::NapiFinalizerTask => release_in!([NativeAddons], NapiFinalizerTask),
         task_tag::NativePromiseContextDeferredDerefTask => {

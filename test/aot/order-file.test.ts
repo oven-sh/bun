@@ -468,6 +468,34 @@ test.skipIf(!isSupported)(
 );
 
 test.skipIf(!isSupported)(
+  "what the plain build recorded places the private methods of a build with --obfuscate",
+  async () => {
+    using dir = tempDir("aot-order-file-private", {
+      "program.ts": `import { Database } from "bun:sqlite";
+class First {
+  // A method of bun:sqlite has this name too, and keeps it.
+  #get = new Database(":memory:").query("select 1").get();
+  #alike(text: string) { return text.padEnd(9, "a").toUpperCase(); }
+  #unique(text: string) { return text.split("").reverse().join(); }
+  run() { return [this.#alike, this.#unique].map(step => step(process.argv[0] + this.#get)); }
+}
+class Second {
+  #alike(text: string) { return text.padStart(9, "b").toLowerCase(); }
+  run() { return [this.#alike].map(step => step(process.argv[0])); }
+}
+console.log(new First().run(), new Second().run());
+`,
+    });
+    await record(String(dir), "plain");
+    await record(String(dir), "obfuscated", ["--obfuscate"]);
+    const start = async (order: string) =>
+      codeOfStart((await build(String(dir), "program", order, ["--obfuscate"])).executable).size;
+    expect(await start("plain")).toBe(await start("obfuscated"));
+  },
+  limitOfManyBuilds,
+);
+
+test.skipIf(!isSupported)(
   "compile.aotRecordOrder of Bun.build builds an executable that records, as --aot-record-order",
   async () => {
     using dir = tempDir("aot-order-file-record-api", {

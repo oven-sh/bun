@@ -420,7 +420,16 @@ declare global {
       /** The HTTP side of the connection, while the native listener parses it. */
       [kHandle]?: NodeHTTPServerSocket;
       [kCloseCallback]?: (this: HttpSocket) => void;
+      [kUpgradeStream]?: HttpUpgradeStream;
       $resumeUnlessFlowing?(asksWhetherReadable: boolean): void;
+    }
+
+    // The members that symbols of this module name are declared here and not in node/_http_server.ts. Every program reads both
+    // declarations, but not every one loads this module: there, a symbol that another file takes from it is `any`.
+    interface Socket {
+      [kHandle]: NodeHTTPServerSocket | undefined;
+      [kCloseCallback]: ((this: HttpSocket) => void) | undefined;
+      [kUpgradeStream]?: HttpUpgradeStream;
     }
 
     /** A stream that a program passes to a response in place of a connection. It may not be a `Duplex`. */

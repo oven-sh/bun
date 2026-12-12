@@ -1,0 +1,83 @@
+warning: `Outcome` is b$DIRlt in 2 places and none sets more than one of `ok`, `err` to `Some`. The fields are alternatives, but the struct allows both at once
+  --> $DIR/options_as_enum.rs:4:1
+   |
+LL | struct Outcome {
+   | ^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/options_as_enum.rs:10:5
+   |
+LL | /     Outcome {
+LL | |         ok: Some(1),
+LL | |         err: None,
+LL | |     }
+   | |_____^
+   = help: replace `ok`, `err` with one enum field, one variant per case
+   = note: `#[warn(options_as_enum)]` on by default
+
+warning: `Spelled` is b$DIRlt in 2 places and none sets more than one of `left`, `right` to `Some`. The fields are alternatives, but the struct allows both at once
+  --> $DIR/options_as_enum.rs:136:1
+   |
+LL | struct Spelled {
+   | ^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/options_as_enum.rs:142:5
+   |
+LL | /     Spelled {
+LL | |         left: Slot::Some(1),
+LL | |         right: <Option<u32>>::None,
+LL | |     }
+   | |_____^
+   = help: replace `left`, `right` with one enum field, one variant per case
+
+warning: `DerivedOutcome` is b$DIRlt in 2 places and none sets more than one of `ok`, `err` to `Some`. The fields are alternatives, but the struct allows both at once
+  --> $DIR/options_as_enum.rs:157:1
+   |
+LL | struct DerivedOutcome {
+   | ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/options_as_enum.rs:163:5
+   |
+LL | /     DerivedOutcome {
+LL | |         ok: Some(1),
+LL | |         err: None,
+LL | |     }
+   | |_____^
+   = help: replace `ok`, `err` with one enum field, one variant per case
+
+warning: `OutcomeTwin` is b$DIRlt in 2 places and none sets more than one of `ok`, `err` to `Some`. The fields are alternatives, but the struct allows both at once
+  --> $DIR/options_as_enum.rs:200:1
+   |
+LL | struct OutcomeTwin {
+   | ^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/options_as_enum.rs:206:5
+   |
+LL | /     OutcomeTwin {
+LL | |         ok: Some(1),
+LL | |         err: None,
+LL | |     }
+   | |_____^
+   = help: replace `ok`, `err` with one enum field, one variant per case
+
+warning: `Filled` is b$DIRlt in 2 places and none sets more than one of `ok`, `err` to `Some`. The fields are alternatives, but the struct allows both at once
+  --> $DIR/options_as_enum.rs:263:1
+   |
+LL | struct Filled {
+   | ^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/options_as_enum.rs:269:5
+   |
+LL | /     Filled {
+LL | |         ok: Some(1),
+LL | |         ..Default::default()
+LL | |     }
+   | |_____^
+   = help: replace `ok`, `err` with one enum field, one variant per case
+
+warning: 5 warnings emitted
+

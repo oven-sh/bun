@@ -377,6 +377,7 @@ test.concurrent("bun bake --help", async () => {
   await using proc = spawnBake(String(dir), ["bake", "--help"]);
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
+  expect(stdout.trimStart()).toStartWith(`Bun v${Bun.version} (bake)`);
   expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
     "Bun v<bun-version>
 
@@ -402,6 +403,7 @@ test.concurrent("bun bake --help", async () => {
       --console # print console logs from browser
       --no-console # don't print console logs from browser
       --check # type check the project first, and again after each change. With errors, do not serve it
+      --runExternalCode # with --check: run the programs from node_modules that contentMappers in tsconfig.json lists
       --no-clear-screen # do not clear the terminal on a reload"
   `);
   expect(exitCode).toBe(0);

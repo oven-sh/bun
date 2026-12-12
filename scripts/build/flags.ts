@@ -13,7 +13,7 @@
 
 import { join } from "node:path";
 import { bunExeName, linksWithLld, type Config } from "./config.ts";
-import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./deps/mimalloc.ts";
+import { overridesDarwinAllocator, replacedOperatorNewSymbols } from "./darwin-allocator.ts";
 import { quote, slash } from "./shell.ts";
 import { loadFeatures } from "./trim/features.ts";
 import { ucrtServicingLibDir } from "./winsysroot.ts";
@@ -295,7 +295,7 @@ export const globalFlags: Flag[] = [
   {
     // cmake's Release/RelWithDebInfo build types append this to
     // CMAKE_<LANG>_FLAGS_<TYPE> automatically. Deps only see globalFlags, so
-    // it must be here — otherwise every assert() in boringssl/mimalloc/etc.
+    // it must be here — otherwise every assert() in boringssl/lsquic/etc.
     // stays live in release. (bun's own NDEBUG in `defines` below is
     // redundant after this, but harmless.)
     flag: "-DNDEBUG",
@@ -467,6 +467,16 @@ export const globalFlags: Flag[] = [
     flag: "-fno-stack-protector",
     when: c => c.unix && !c.darwin && !c.hardened,
     desc: "No stack protector (pin the toolchain-independent default)",
+  },
+  {
+    flag: ["-mbranch-protection=pac-ret", "-DENABLE_RETURN_ADDRESS_SIGNING=1"],
+    when: c => c.hardened && c.hardenedMalloc && c.arm64,
+    desc: "Sign return addresses, as the WebKit prebuilt does (SIGNED_RETURN_ADDRESSES in its lanes.mjs)",
+  },
+  {
+    flag: "-DBUN_HARDENED_MALLOC=1",
+    when: c => c.hardenedMalloc,
+    desc: "Kinds of memory have addresses of their own",
   },
   {
     flag: "-DENABLE_AOT_GUARDED_PAGES=1",
@@ -648,7 +658,7 @@ export const globalFlags: Flag[] = [
     // EnableSplitLTOUnit flag or lld dies with "inconsistent LTO Unit
     // splitting". -fwhole-program-vtables (above) defaults the split ON for
     // C++ on ELF targets but it's a cxx-only flag, so the C modules
-    // (lsquic, mimalloc, boringssl's .c files, ...) would disagree. Force it
+    // (lsquic, boringssl's .c files, ...) would disagree. Force it
     // OFF everywhere instead of on: split LTO units shunt every module's
     // vtables + type metadata into a merged regular-LTO half — a serial
     // merged module, which is exactly what ThinLTO is supposed to avoid.
@@ -1925,6 +1935,7 @@ export function bunIncludes(cfg: Config): string[] {
     join(cwd, "src/jsc/bindings/v8"),
     join(cwd, "src/jsc/modules"),
     join(cwd, "src/js/builtins"),
+    join(cwd, "src/malloc/include"),
     join(cwd, "src/runtime/napi"),
     join(cwd, "src/uws_sys"),
     // The uv_* ABI that native addons are compiled against.
@@ -1965,12 +1976,6 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: keepTrimmedFunctions,
     when: c => c.trimmable && c.lto,
     desc: "Defines the C functions that trimming cuts to remove TLS",
-  },
-  {
-    file: "packages/bun-usockets/src/quic.cpp",
-    extraFlags: keepTrimmedFunctions,
-    when: c => c.trimmable && c.lto,
-    desc: "Defines the C functions that trimming cuts to remove HTTP/3",
   },
   {
     file: "src/jsc/bindings/highway_brotli.cpp",

@@ -9,6 +9,7 @@ use crate::oxlint_help::{Help, Part};
 use crate::rule::{Meta, Plugin};
 use crate::span::Span;
 use bun_core::printer::json_stringify;
+use bun_sort::SharedSort;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -226,7 +227,7 @@ impl LintMessage {
         if with_types.is_empty() {
             return false;
         }
-        with_types.sort_unstable();
+        with_types.shared_sort();
         let mut is_hidden = vec![false; messages.len()];
         for from in 0..messages.len() {
             let Some(claim) = messages[from].claim.filter(|it| !it.with_types) else {

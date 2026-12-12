@@ -1,5 +1,6 @@
-// A misplaced `export =` beside an exported type is a namespace too, for that type. If a value is exported as well, nothing
-// resolves the `export =`, so its missing name is only reported where something else in the program does.
+// A misplaced `export =` beside an exported type is a namespace too, for that type. If a value is exported as well, TypeScript
+// doesn't resolve the `export =`, and only reports its missing name where something else in the program does. `bun check`
+// always reports it.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -16,7 +17,7 @@ const compilerOptions = {
 };
 
 type Case = { name: string; a: string; b?: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The other errors are those of TypeScript 7.0.2.
 const cases: Case[] = [
   {
     name: "a class",
@@ -28,6 +29,7 @@ const cases: Case[] = [
     errors: [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -42,6 +44,7 @@ export enum E {
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(2,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -56,6 +59,7 @@ export enum E {
     errors: [
       "a.ts(5,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(5,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(5,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -83,6 +87,7 @@ export interface I {}
     errors: [
       "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(4,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(4,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -138,7 +143,9 @@ export { C };
     errors: [
       "a.ts(5,5): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(5,5): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(5,14): error TS2304: Cannot find name 'y'.",
       "a.ts(6,5): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
+      "a.ts(6,16): error TS2503: Cannot find namespace 'z'.",
     ],
   },
   {
@@ -198,6 +205,7 @@ const o = { a: 1 };
     errors: [
       "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(4,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(4,14): error TS2339: Property 'b' does not exist on type '{ a: number; }'.",
     ],
   },
   {
@@ -210,6 +218,7 @@ const o = { a: 1 };
     errors: [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(3,26): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -287,6 +296,7 @@ new C();
     errors: [
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(3,3): error TS2309: An export assignment cannot be used in a module with other exported elements.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {

@@ -315,7 +315,10 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut is_production = env_loader.is_production();
+        let mut mode = match env_loader.is_production() {
+            true => options::ForceNodeEnv::Production,
+            false => options::ForceNodeEnv::Unspecified,
+        };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
@@ -347,29 +350,32 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        let mut is_development = false;
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
                 if !node_env.is_empty() {
                     if let Some(s) = node_env[0].data.value.e_string() {
                         if s.eql_comptime(b"production") {
-                            is_production = true;
+                            mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
-                            is_development = true;
+                            mode = options::ForceNodeEnv::Development;
                         }
                     }
                 }
             }
         }
 
-        if is_development {
-            self.options.set_production(false);
-            self.resolver.opts.set_production(false);
-            self.options.force_node_env = options::ForceNodeEnv::Development;
-            self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
-        } else if is_production {
-            self.options.set_production(true);
-            self.resolver.opts.set_production(true);
+        match mode {
+            options::ForceNodeEnv::Development => {
+                self.options.set_production(false);
+                self.resolver.opts.set_production(false);
+                self.options.force_node_env = options::ForceNodeEnv::Development;
+                self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
+            }
+            options::ForceNodeEnv::Production => {
+                self.options.set_production(true);
+                self.resolver.opts.set_production(true);
+            }
+            options::ForceNodeEnv::Unspecified => {}
         }
         Ok(())
     }
@@ -659,8 +665,7 @@ pub struct ParseOptions<'a, 'b> {
     /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
     pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
-    pub inject_jest_globals: bool,
-    pub is_test_entry_point: bool,
+    pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
     pub experimental_decorators: bool,
@@ -1188,9 +1193,8 @@ impl<'a> Transpiler<'a> {
                 opts.features.lower_using = !target.is_bun();
                 opts.features.ascii_only = target.is_bun();
 
-                opts.features.inject_jest_globals = this_parse.inject_jest_globals;
-                opts.features.is_test_entry_point = this_parse.is_test_entry_point;
-                if !this_parse.is_test_entry_point
+                opts.features.test_role = this_parse.test_role;
+                if this_parse.test_role != bun_ast::runtime::TestRunRole::EntryPoint
                     && !source.path.is_node_module()
                     && self
                         .options
@@ -1560,7 +1564,7 @@ fn parse_data_loader<'a>(
                         ..Default::default()
                     };
 
-                    let ref_ = bun_ast::Ref::init(count as u32, 0, false);
+                    let ref_ = bun_ast::Ref::new(count as u32, 0, bun_ast::RefTag::AllocatedName);
                     decls[count] = bun_ast::G::Decl {
                         binding: bun_ast::Binding::alloc(
                             arena,
@@ -1791,10 +1795,7 @@ fn parse_unsupported_loader(loader: options::Loader, path: &bun_paths::fs::Path<
 //
 // `format` is a runtime arg rather than a const generic —
 // `bun_js_printer::Format` doesn't derive `ConstParamTy` (and can't be added
-// from this crate). All callers pass a literal anyway; the inner
-// `print_ast::<ASCII_ONLY, ENABLE_SOURCE_MAP>` keeps both const-generic
-// bools, so codegen monomorphizes the printer body identically.
-// PERF: outer `match format` is one extra branch — profile if hot.
+// from this crate).
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_js_printer as js_printer;
@@ -1828,7 +1829,7 @@ pub use js_printer::Format as PrintFormat;
 // JSTranspiler.rs, and the in-crate `transform()` path) passes the same concrete
 // `&mut BufferPrinter`. Leaving the public entry points generic forced each
 // downstream crate (bun_runtime / bun_jsc / bun_install / bun_bundler) to stamp
-// out its own copy of the 109-fn `Printer<W,A,B,C,D>` recursion tree —
+// out its own copy of the 109-fn `Printer<W>` recursion tree —
 // `llvm-nm --print-size` showed `bun_js_printer` .text at 1,367 KB,
 // with both the `_11bun_runtime` and `_7bun_jsc` copies of
 // `print_expr<…>` live in `perf` and thrashing icache against each other
@@ -1836,8 +1837,9 @@ pub use js_printer::Format as PrintFormat;
 // to the one concrete type and marking the public entry points
 // `#[inline(never)]` makes LTO emit exactly one copy in `bun_bundler`.
 impl<'a> Transpiler<'a> {
-    fn print_with_source_map_maybe<const ENABLE_SOURCE_MAP: bool>(
+    fn print_with_source_map_maybe(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         mut ast: bun_ast::Ast,
         source: &bun_ast::Source,
@@ -1849,7 +1851,7 @@ impl<'a> Transpiler<'a> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
         // `bun_perf::PerfEvent` has no JSPrinter variants yet.
-        let _trace = bun_core::perf::trace(if ENABLE_SOURCE_MAP {
+        let _trace = bun_core::perf::trace(if enable_source_map {
             "JSPrinter.printWithSourceMap"
         } else {
             "JSPrinter.print"
@@ -1876,15 +1878,6 @@ impl<'a> Transpiler<'a> {
 
         let exports_kind = ast.exports_kind;
 
-        // PERF: each `js_printer::print_*::<W, …>` call below stamps out a full
-        // `__gated_printer::Printer<W,A,B,C,D>` instantiation tree (~35 kB of
-        // .text per leaf method, 109 fns total). For `bun run` only the
-        // `EsmAscii + is_bun=true` arm executes, but rustc lays the Esm /
-        // `is_bun=false` trees out adjacent in .text, so the live variant
-        // shares 64 kB faultaround windows with dead code. Hoist the cold arms
-        // behind `#[cold] #[inline(never)]` thunks so their instantiation trees
-        // land in `.text.unlikely` instead.
-        //
         // `print_arena` is the same per-call arena that built `ast` (the one
         // passed in `ParseOptions.arena`). Do NOT use `self.arena` here: on the
         // runtime per-import path that is the VM's handle on the main heap
@@ -1892,7 +1885,8 @@ impl<'a> Transpiler<'a> {
         // printer's rope/template-string flattening (`Str::resolve_rope_if_needed`)
         // would strand its bytes in `mi_heap_main` on every print.
         match format {
-            js_printer::Format::Esm => self.print_esm_cold::<ENABLE_SOURCE_MAP>(
+            js_printer::Format::Esm => self.print_esm_cold(
+                enable_source_map,
                 print_arena,
                 writer,
                 &ast,
@@ -1901,45 +1895,26 @@ impl<'a> Transpiler<'a> {
                 source_map_context,
             ),
 
-            js_printer::Format::EsmAscii => {
-                // Runtime `target.is_bun()` bool → const-generic dispatch,
-                // hoisted into the `print_ast_esm_ascii` helper so the
-                // const-generic IS_BUN can also drive `module_type`.
-                if self.options.target.is_bun() {
-                    self.print_ast_esm_ascii::<ENABLE_SOURCE_MAP, true>(
-                        print_arena,
-                        writer,
-                        &ast,
-                        symbols,
-                        source,
-                        source_map_context,
-                        exports_kind,
-                        module_info,
-                    )
-                } else {
-                    self.print_ast_esm_ascii_not_bun_cold::<ENABLE_SOURCE_MAP>(
-                        print_arena,
-                        writer,
-                        &ast,
-                        symbols,
-                        source,
-                        source_map_context,
-                        exports_kind,
-                        module_info,
-                    )
-                }
-            }
+            js_printer::Format::EsmAscii => self.print_ast_esm_ascii(
+                enable_source_map,
+                print_arena,
+                writer,
+                &ast,
+                symbols,
+                source,
+                source_map_context,
+                exports_kind,
+                module_info,
+            ),
         }
     }
 
-    // PERF: cold thunk — see `print_with_source_map_maybe` comment. Body is
-    // verbatim from the former `Format::Esm` match arm; `#[cold]` moves the
-    // `print_ast::<false,SM>` Printer<…> tree to `.text.unlikely`.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn print_esm_cold<const ENABLE_SOURCE_MAP: bool>(
+    fn print_esm_cold(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
@@ -1960,26 +1935,23 @@ impl<'a> Transpiler<'a> {
             mangled_props: None,
             ..Default::default()
         };
-        js_printer::print_ast::<false, ENABLE_SOURCE_MAP>(
+        js_printer::print_ast(
             writer,
             print_arena,
             ast,
             symbols,
             source,
             opts,
+            false,
+            enable_source_map,
         )
         .map_err(Into::into)
     }
 
-    // PERF: cold thunk — see `print_with_source_map_maybe` comment. Wraps the
-    // `IS_BUN=false` instantiation so its Printer<…> tree (which `bun run`
-    // never executes) is laid out in `.text.unlikely` instead of interleaved
-    // with the hot `IS_BUN=true` tree.
-    #[cold]
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn print_ast_esm_ascii_not_bun_cold<const ENABLE_SOURCE_MAP: bool>(
+    fn print_ast_esm_ascii(
         &self,
+        enable_source_map: bool,
         print_arena: &Arena,
         writer: &mut js_printer::BufferPrinter,
         ast: &bun_ast::Ast,
@@ -1989,32 +1961,7 @@ impl<'a> Transpiler<'a> {
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<usize> {
-        self.print_ast_esm_ascii::<ENABLE_SOURCE_MAP, false>(
-            print_arena,
-            writer,
-            ast,
-            symbols,
-            source,
-            source_map_context,
-            exports_kind,
-            module_info,
-        )
-    }
-
-    // hoisted out of print_with_source_map_maybe to express the
-    // is-bun bool dispatch as a const generic.
-    #[allow(clippy::too_many_arguments)]
-    fn print_ast_esm_ascii<const ENABLE_SOURCE_MAP: bool, const IS_BUN: bool>(
-        &self,
-        print_arena: &Arena,
-        writer: &mut js_printer::BufferPrinter,
-        ast: &bun_ast::Ast,
-        symbols: bun_ast::symbol::Map,
-        source: &bun_ast::Source,
-        source_map_context: Option<js_printer::SourceMapHandler<'_>>,
-        exports_kind: bun_ast::ExportsKind,
-        module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-    ) -> crate::Result<usize> {
+        let is_bun = self.options.target.is_bun();
         let opts = js_printer::Options {
             bundling: false,
             require_ref: Some(ast.require_ref),
@@ -2023,7 +1970,7 @@ impl<'a> Transpiler<'a> {
             minify_syntax: self.options.minify_syntax,
             minify_identifiers: self.options.minify_identifiers,
             code_coverage: self.options.code_coverage,
-            module_type: if IS_BUN && self.options.transform_only {
+            module_type: if is_bun && self.options.transform_only {
                 // this is for when using `bun build --no-bundle`
                 // it should copy what was passed for the cli
                 self.options.output_format
@@ -2045,13 +1992,15 @@ impl<'a> Transpiler<'a> {
             target: to_bundle_enums_target(self.options.target),
             ..Default::default()
         };
-        js_printer::print_ast::<IS_BUN, ENABLE_SOURCE_MAP>(
+        js_printer::print_ast(
             writer,
             print_arena,
             ast,
             symbols,
             source,
             opts,
+            is_bun,
+            enable_source_map,
         )
         .map_err(Into::into)
     }
@@ -2073,7 +2022,8 @@ impl<'a> Transpiler<'a> {
         writer: &mut js_printer::BufferPrinter,
         format: js_printer::Format,
     ) -> crate::Result<usize> {
-        self.print_with_source_map_maybe::<false>(
+        self.print_with_source_map_maybe(
+            false,
             print_arena,
             result.ast,
             &result.source,
@@ -2105,7 +2055,8 @@ impl<'a> Transpiler<'a> {
             .get()
             .unwrap_or(false)
         {
-            return self.print_with_source_map_maybe::<false>(
+            return self.print_with_source_map_maybe(
+                false,
                 print_arena,
                 result.ast,
                 &result.source,
@@ -2115,7 +2066,8 @@ impl<'a> Transpiler<'a> {
                 module_info,
             );
         }
-        self.print_with_source_map_maybe::<true>(
+        self.print_with_source_map_maybe(
+            true,
             print_arena,
             result.ast,
             &result.source,
@@ -2425,8 +2377,7 @@ impl<'a> Transpiler<'a> {
                     virtual_source: None,
                     data_url_body: Some(&mut data_url_body),
                     replace_exports: Default::default(),
-                    inject_jest_globals: false,
-                    is_test_entry_point: false,
+                    test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
                     dont_bundle_twice: false,

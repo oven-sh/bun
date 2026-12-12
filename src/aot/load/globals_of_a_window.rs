@@ -1,4 +1,5 @@
 use crate::builtins::table;
+use bun_sort::SortByNumber;
 
 #[rustfmt::skip]
 const NAMES: &[&str] = &[
@@ -46,7 +47,7 @@ pub(crate) fn globals_that_a_window_replaces() -> Vec<u32> {
         .filter_map(|name| table::global(table::find_name(name.as_bytes())?))
         .map(|id| id as u32)
         .collect();
-    globals.sort_unstable();
+    globals.sort_numbers();
     globals.dedup();
     globals
 }

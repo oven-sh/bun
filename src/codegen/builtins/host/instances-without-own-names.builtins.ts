@@ -19,8 +19,6 @@ export default b.declarations(
     "CronJob",
     "Crypto",
     "CryptoHasher",
-    "DebugHTTPSServer",
-    "DebugHTTPServer",
     "DecompressionStream",
     "EventEmitter",
     "EventTarget",

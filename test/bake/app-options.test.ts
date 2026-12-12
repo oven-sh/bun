@@ -453,7 +453,7 @@ test.concurrent.each([
     // The message is indented to the column of the offending character.
     const label = `${root}/blog/[oops.ts`;
     const indent = Buffer.alloc(`error: "`.length + label.indexOf("["), " ").toString();
-    expect(stderr).toContain(`error: "${label}" is not a valid route\n`);
+    expect(stderr).toContain(`error: "${label}" is not a valid route\n${indent}|-------\n`);
     expect(stderr).toContain(`\n${indent}Missing "]" to match this route parameter\n`);
   }
   expect(exitCode).toBe(0);

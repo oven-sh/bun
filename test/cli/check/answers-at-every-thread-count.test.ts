@@ -1,4 +1,5 @@
-// What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's.
+// What `bun check` reports must not depend on how many threads check the program. The errors below are TypeScript's, but a name that isn't declared is always
+// reported. TypeScript 7.0 can lose that error inside two messages.
 // With several threads, the check of a file can begin before the check of an earlier one ends. It's then discarded if what it found depends on that, and
 // the file is checked again. Whatever the discarded check has published stays, and must not keep the next check from finding an error.
 import { expect, test } from "bun:test";
@@ -107,6 +108,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "b.mts(11,25): error TS18033: Type '() => () => any' is not assignable to type 'number' as required for computed enum member values.",
       "b.mts(11,9): error TS2304: Cannot find name 'y'.",
+      "b.mts(3,20): error TS1156: 'class' declarations can only be declared inside a block.",
       "b.mts(3,26): error TS2314: Generic type 'Parameters' requires 1 type argument(s).",
       "b.mts(6,20): error TS1232: An import declaration can only be used at the top level of a namespace or module.",
       "b.mts(6,31): error TS2503: Cannot find namespace 'a'.",
@@ -214,6 +216,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "m1.ts(1,17): error TS7006: Parameter 'async' implicitly has an 'any' type.",
       "m1.ts(1,41): error TS2507: Type '() => Generator<any, void, unknown>' is not a constructor function type.",
+      "m1.ts(1,62): error TS2304: Cannot find name 'v24'.",
       "m1.ts(1,9): error TS2339: Property 'v0' does not exist on type '(async: any) => typeof (Anonymous class)'.",
     ],
   },
@@ -335,7 +338,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "a1.js(2,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
       "a1.js(2,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
-      "b.js(5,1): error TS2578: Unused '@ts-expect-error' directive.",
+      "b.js(3,19): error TS2304: Cannot find name 'x'.",
       "b.js(8,19): error TS2304: Cannot find name 'z'.",
     ],
   },
@@ -548,6 +551,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "a1.js(102,35): error TS2507: Type '() => Generator<any[], void, unknown>' is not a constructor function type.",
       "a1.js(102,9): error TS2339: Property 'v' does not exist on type '() => typeof (Anonymous class)'.",
+      "b.js(5,20): error TS2304: Cannot find name 'y'.",
       "b.js(7,13): error TS2304: Cannot find name 'Z'.",
     ],
   },
@@ -683,10 +687,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts":
         'import { C } from "./a";\ndeclare module "./a" { interface C { [v]: any; [E.k]: number } }\nconst v = new C().p;\n',
     },
-    errors: [
-      "b.ts(3,19): error TS2339: Property 'p' does not exist on type 'C'.",
-      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    ],
+    errors: ["b.ts(3,19): error TS2339: Property 'p' does not exist on type 'C'."],
   },
   "a property of another type behind a computed name whose type leads back to the members": {
     files: {
@@ -694,10 +695,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts":
         'import { C } from "./a";\ndeclare module "./a" { interface C { [v]: number; [Symbol.hasInstance]: number } }\nconst v = (null! as C).p;\n',
     },
-    errors: [
-      "b.ts(3,24): error TS2339: Property 'p' does not exist on type 'C'.",
-      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    ],
+    errors: ["b.ts(3,24): error TS2339: Property 'p' does not exist on type 'C'."],
   },
   "two properties behind a computed name whose type leads back to the members": {
     files: {
@@ -708,7 +706,6 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     },
     errors: [
       "b.ts(3,24): error TS2339: Property 'p' does not exist on type 'C'.",
-      "b.ts(3,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
       "c.ts(2,38): error TS2717: Subsequent property declarations must have the same type.  Property '[Symbol.iterator]' must be of type 'number', but here has type 'any'.",
     ],
   },
@@ -802,7 +799,6 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     errors: [
       "a.ts(3,11): error TS2741: Property '[s]' is missing in type 'D' but required in type 'C'.",
       "a.ts(5,13): error TS2339: Property 'p' does not exist on type 'D'.",
-      "a.ts(5,7): error TS7022: 'v' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   },
   "a missing property of a function that leads back to where it's read": {
@@ -810,11 +806,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "a.ts": 'import { count } from "./b";\nexport function load() { let item; item = count.total; return item; }\n',
       "b.ts": 'import { load } from "./a";\nexport function count() { return [load()]; }\n',
     },
-    errors: [
-      "a.ts(2,17): error TS7023: 'load' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
-      "a.ts(2,49): error TS2339: Property 'total' does not exist on type '() => any'.",
-      "b.ts(2,17): error TS7023: 'count' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
-    ],
+    errors: ["a.ts(2,49): error TS2339: Property 'total' does not exist on type '() => any[]'."],
   },
   "a missing property of a function that leads back to the variable it's read for": {
     files: {
@@ -823,12 +815,7 @@ const programs: Record<string, { files: Record<string, string>; options?: object
         'import { total } from "./c";\nexport function count() { let n; if (Math.random()) { n = total!; } return { first: n }; }\n',
       "c.ts": 'import { first } from "./a";\nexport const total = first().total;\n',
     },
-    errors: [
-      "a.ts(2,14): error TS7022: 'first' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-      "a.ts(2,28): error TS2339: Property 'first' does not exist on type '() => any'.",
-      "b.ts(2,17): error TS7023: 'count' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
-      "c.ts(2,14): error TS7022: 'total' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    ],
+    errors: ["a.ts(2,28): error TS2339: Property 'first' does not exist on type '() => { first: any; }'."],
   },
   "an error as far into its file as a decorator that isn't allowed in another file": {
     files: {

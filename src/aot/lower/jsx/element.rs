@@ -59,6 +59,14 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxBuild {
+    /// `jsx`, `jsxs`
+    Production,
+    /// `jsxDEV`
+    Development,
+}
+
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_element_parts_for_effect(&mut self, expression: ExprId) {
         let hir = self.file.hir;
@@ -90,7 +98,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             expression,
             jsx,
             position: hir[expression].pos,
-            key: find_key_attribute(hir, jsx).key,
+            key: find_key_attribute(hir, jsx).key(),
         };
         let target = jsx_callee(hir, self.file.compiled.jsx_mode, jsx);
         debug_assert!(
@@ -111,10 +119,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.lower_create_element_arguments(element, tag)
             }
             JsxCallee::Import(JsxImport::Jsx | JsxImport::Jsxs | JsxImport::Fragment) => {
-                self.lower_jsx_runtime_arguments(element, tag, false)
+                self.lower_jsx_runtime_arguments(element, tag, JsxBuild::Production)
             }
             JsxCallee::Import(JsxImport::JsxDev) => {
-                self.lower_jsx_runtime_arguments(element, tag, true)
+                self.lower_jsx_runtime_arguments(element, tag, JsxBuild::Development)
             }
         };
         self.set_position(element.position);
@@ -212,13 +220,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         element: Element,
         tag: ValueId,
-        is_development: bool,
+        build: JsxBuild,
     ) -> Arguments {
         let props = self.lower_runtime_props(element);
         let key = element.key.map(|key| self.lower_attribute_value(key));
         self.set_position(element.position);
         let mut arguments: SmallVec<[ValueId; 4]> = smallvec![tag, props];
-        if is_development {
+        if build == JsxBuild::Development {
             let is_static = has_static_children(self.file.hir, element.jsx);
             arguments.push(key.unwrap_or_else(|| self.builder.undefined()));
             arguments.push(self.builder.boolean(is_static));

@@ -1,10 +1,11 @@
+use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use std::collections::BTreeSet;
 
 use bun_aot::ir::generated::{AdmittedCode, ImageVerdict};
-use bun_core::ffi::FfiSlice;
 #[cfg(bun_locked_environment)]
-use bun_core::{CStrRef, ZBox};
+use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
 use bun_exe_format::identity::{HostDescription, IdentityError, find_process_identity};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_resolver::StandaloneModuleGraph;
@@ -111,8 +112,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// ZigGlobalObject.cpp
     safe fn Bun__isOptionThatCompiledCodeDoesNotTake(entry: CStrRef<'_>) -> bool;
-    /// mimalloc, compiled with MI_GETENV_ALLOWED (scripts/build/deps/mimalloc.ts)
-    safe fn mi_is_read_from_environment(name_in_lower_case: CStrRef<'_>) -> bool;
 }
 
 /// The program that this thread runs.
@@ -742,10 +741,35 @@ mod write_execute {
     /// A started program inherits the filter. Without address randomization its loader runs where this process's own does.
     #[cfg(bun_hardened)]
     fn has_fixed_addresses() -> bool {
-        const ASKS_FOR_THE_PERSONALITY: libc::c_ulong = 0xffff_ffff;
-        // SAFETY: the request takes and returns integers only.
-        let personality = unsafe { libc::personality(ASKS_FOR_THE_PERSONALITY) };
-        personality != -1 && personality & libc::ADDR_NO_RANDOMIZE != 0
+        // Some seccomp filters kill a process that calls personality().
+        let Ok(text) = bun_sys::File::read_from(bun_sys::Fd::cwd(), b"/proc/self/personality")
+        else {
+            return stack_ends_where_user_space_ends();
+        };
+        core::str::from_utf8(&text)
+            .ok()
+            .and_then(|text| u32::from_str_radix(text.trim(), 16).ok())
+            .is_some_and(|personality| personality & libc::ADDR_NO_RANDOMIZE as u32 != 0)
+    }
+
+    /// Without address randomization the stack ends where user space does. Its last word is empty, and the path of the
+    /// executable lies in front of that.
+    #[cfg(bun_hardened)]
+    fn stack_ends_where_user_space_ends() -> bool {
+        // SAFETY: the call takes and returns integers only.
+        let path = unsafe { libc::getauxval(libc::AT_EXECFN) } as *const core::ffi::c_char;
+        if path.is_null() {
+            return false;
+        }
+        // SAFETY: the kernel puts a string that ends with a NUL there, and it lives as long as the process.
+        let path = unsafe { core::ffi::CStr::from_ptr(path) };
+        let end =
+            path.as_ptr() as usize + path.to_bytes_with_nul().len() + core::mem::size_of::<usize>();
+        if cfg!(target_arch = "x86_64") {
+            end == (1 << 47) - 4096
+        } else {
+            end.is_power_of_two()
+        }
     }
 
     /// What is loaded at its first use, which the filter would refuse.
@@ -883,8 +907,7 @@ fn is_never_read(entry: CStrRef<'_>, name: &[u8]) -> bool {
         .get(..9)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"mimalloc_"))
     {
-        let name = ZBox::from_vec(name.to_ascii_lowercase());
-        return !mi_is_read_from_environment(name.as_zstr().into());
+        return !bun_alloc::mimalloc::mi_is_read_from_environment(name);
     }
     bun_core::is_never_read(name) || Bun__isOptionThatCompiledCodeDoesNotTake(entry)
 }
@@ -1020,9 +1043,66 @@ pub extern "C" fn Bun__AOT__allowsCodeFromDisk() -> bool {
     program_of_executable().is_some_and(|program| program.allows_code_from_disk)
 }
 
+unsafe extern "C" {
+    /// False: there is no room. `pages` may stay null.
+    safe fn Bun__AOT__tryReservePagesForNewThread(
+        pages: &mut *mut c_void,
+        threads_are_ending: bool,
+    ) -> bool;
+    fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
+    fn Bun__AOT__adoptPagesForNewThread(pages: *mut c_void);
+    safe fn Bun__AOT__releaseUnusedPagesOfThread();
+    safe fn Bun__AOT__didStartThread();
+}
+
+/// The address space for the tables of a thread that has not started. Null if it needs none.
+pub(crate) struct ReservedPages(*mut c_void);
+
+// SAFETY: it is address space that nothing uses before a thread adopts it.
+unsafe impl Send for ReservedPages {}
+
+impl ReservedPages {
+    pub(crate) fn try_new(threads_are_ending: bool) -> Option<Self> {
+        let mut pages = core::ptr::null_mut();
+        Bun__AOT__tryReservePagesForNewThread(&mut pages, threads_are_ending).then(|| Self(pages))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+
+    pub(crate) fn adopt(self) -> PagesOfThread {
+        // SAFETY: what was reserved, which `self` gives up.
+        unsafe { Bun__AOT__adoptPagesForNewThread(core::mem::ManuallyDrop::new(self).0) };
+        PagesOfThread(core::marker::PhantomData)
+    }
+}
+
+impl Drop for ReservedPages {
+    fn drop(&mut self) {
+        // SAFETY: as in `adopt`.
+        unsafe { Bun__AOT__releasePagesForNewThread(self.0) };
+    }
+}
+
+/// What the current thread has not used of the pages that it adopted.
+#[must_use]
+pub(crate) struct PagesOfThread(core::marker::PhantomData<*const ()>);
+
+impl Drop for PagesOfThread {
+    fn drop(&mut self) {
+        Bun__AOT__releaseUnusedPagesOfThread();
+        did_start_thread();
+    }
+}
+
+pub(crate) fn did_start_thread() {
+    Bun__AOT__didStartThread();
+}
+
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.
 pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
-    // SAFETY: the only caller, `WebWorker::start_vm`, calls this before the thread has a VM.
+    // SAFETY: the only caller, `WebWorker::run`, calls this before the thread has a VM.
     if unsafe { Bun__AOT__useNoImageOnThisThread(FfiSlice::new(specifier)) } {
         bun_core::run_no_compiled_program_on_this_thread();
     }

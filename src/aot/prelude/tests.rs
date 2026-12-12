@@ -11,10 +11,12 @@ fn compiler_functions() -> impl Iterator<Item = (&'static str, &'static RuntimeF
     functions.filter_map(|data| Some((data.file.strip_prefix(TABLE_FOLDER)?, data)))
 }
 
+fn files() -> impl Iterator<Item = (&'static str, &'static str)> {
+    (FILES.iter()).map(|&(name, text)| (name, std::str::from_utf8(text()).unwrap()))
+}
+
 fn file_text(stem: &str) -> &'static str {
-    let file = FILES
-        .iter()
-        .find(|file| file.0.strip_suffix(EXTENSION) == Some(stem));
+    let file = files().find(|file| file.0.strip_suffix(EXTENSION) == Some(stem));
     file.unwrap_or_else(|| panic!("{stem}{EXTENSION} is not in FILES"))
         .1
 }
@@ -50,7 +52,7 @@ fn files_are_listed_once() {
         "written-lists.ts",
     ];
     assert_eq!(names, expected);
-    for (name, text) in FILES {
+    for (name, text) in files() {
         assert!(!text.is_empty(), "{name} is empty");
     }
 }
@@ -86,7 +88,7 @@ fn every_compiler_function_is_exported() {
 
 #[test]
 fn every_export_is_a_compiler_function() {
-    for (file, text) in FILES {
+    for (file, text) in files() {
         let stem = file.strip_suffix(EXTENSION);
         assert!(
             exported_functions(text).next().is_some(),

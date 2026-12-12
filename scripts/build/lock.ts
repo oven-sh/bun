@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { BuildError } from "./error.ts";
+import { isRunning } from "./fs.ts";
 
 /**
  * In milliseconds. The pid that a killed build left can be another process's by now (a reboot, a new container), so
@@ -20,15 +21,6 @@ import { BuildError } from "./error.ts";
 const TIMES = { poll: 100, touch: 1000, abandoned: 30_000 };
 
 const OVER = "over";
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 /** As ps(1) has it: `T` is suspended by ^Z and going to go on, `Z` has exited and nobody has asked how. */
 function stateOf(pid: number): string | undefined {

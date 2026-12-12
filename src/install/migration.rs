@@ -118,7 +118,7 @@ pub(crate) fn take_appended_dependencies(this: &mut Lockfile, pkg: &mut Package,
     let buffers = &mut this.buffers;
     let bytes = buffers.string_bytes.as_slice();
     let mut appended = buffers.dependencies.split_off(off);
-    index_sort::sort_vec_by(&mut appended, |a, b| Dependency::cmp(bytes, a, b));
+    index_sort::sort_slice_by(&mut appended, |a, b| Dependency::cmp(bytes, a, b));
     let (off, len) = (off as u32, appended.len() as u32);
     buffers.dependencies.append(&mut appended);
     pkg.dependencies = ExternalSlice::new(off, len);

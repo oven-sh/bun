@@ -13,7 +13,6 @@ use bun_bundler::BundleV2;
 use bun_bundler::options;
 use bun_collections::{StringMap, StringSet};
 use bun_core::MutableString;
-use bun_core::Output;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
@@ -145,8 +144,10 @@ pub(crate) mod js_bundler {
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
         pub(crate) fold_chunks: bool,
         pub(crate) module_preload: bool,
-        /// `check`: see `BundleOptions::type_check`.
-        pub(crate) check: bool,
+        /// `check`: `BundleOptions::type_check`.
+        pub(crate) check: Option<options::TypeCheck>,
+        /// `check: { runExternalCode: true }`
+        pub(crate) runs_external_code: bool,
         pub(crate) dts: bool,
         pub(crate) drop: StringSet,
         pub(crate) features: StringSet,
@@ -216,7 +217,8 @@ pub(crate) mod js_bundler {
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
-                check: false,
+                check: None,
+                runs_external_code: false,
                 dts: false,
                 drop: StringSet::default(),
                 features: StringSet::default(),
@@ -354,7 +356,11 @@ pub(crate) mod js_bundler {
         ensure_included(global_this, jit, "compile", "the JIT compilers", "jit")
     }
 
-    fn check_compile_keys(global_this: &JSGlobalObject, compile: JSValue) -> JsResult<()> {
+    fn check_compile_keys(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        is_aot: bool,
+    ) -> JsResult<()> {
         let Some(compile_object) = compile.get_object() else {
             return Ok(());
         };
@@ -369,7 +375,9 @@ pub(crate) mod js_bundler {
         )?;
         while let Some((key, _)) = keys.next()? {
             let key = key.to_utf8();
-            if let Some(error) = compile_options::misplaced_key(key.slice(), true) {
+            if let Some(error) = compile_options::unknown_compile_key(key.slice(), is_aot)
+                && compile.get_own_truthy(global_this, key.slice())?.is_some()
+            {
                 return Err(throw_option_error(global_this, error));
             }
         }
@@ -430,6 +438,19 @@ pub(crate) mod js_bundler {
             .map_err(|error| throw_option_error(global_this, error))?;
         *exec_argv = OwnedString { list };
         Ok(())
+    }
+
+    /// The member `key` of `compile`, or else the one with the name that canary builds gave it.
+    fn get_renamed(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        key: &str,
+        earlier_key: &str,
+    ) -> JsResult<Option<JSValue>> {
+        match compile.get(global_this, key)? {
+            Some(value) => Ok(Some(value)),
+            None => compile.get(global_this, earlier_key),
+        }
     }
 
     /// A member of `compile` that holds a string or an array of strings.
@@ -506,22 +527,27 @@ pub(crate) mod js_bundler {
                 aot: compile
                     .get_boolean_loose(global_this, "aot")?
                     .unwrap_or(false),
-                omits_function_source: compile.get_boolean_loose(global_this, "functionSource")?
-                    == Some(false),
+                omits_function_source: (compile.get(global_this, "functionSource")?)
+                    .is_some_and(|value| !value.is_null() && !value.to_boolean()),
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
                 admits_inspector: compile
                     .get_boolean_loose(global_this, "inspector")?
                     .unwrap_or(false),
-                allows_code_from_disk: compile
-                    .get_boolean_loose(global_this, "allowCodeFromDisk")?
-                    .unwrap_or(false),
+                allows_code_from_disk: get_renamed(
+                    global_this,
+                    compile,
+                    "aotAllowCodeFromDisk",
+                    "allowCodeFromDisk",
+                )?
+                .is_some_and(JSValue::to_boolean),
                 ..Default::default()
             };
 
-            if let Some(explain) = compile.get(global_this, "aotExplain")?
+            if let Some(explain) = get_renamed(global_this, compile, "explain", "aotExplain")?
                 && !explain.is_undefined_or_null()
+                && explain != JSValue::FALSE
             {
                 if explain.is_array() {
                     let mut iter = explain.array_iterator(global_this)?;
@@ -667,7 +693,7 @@ pub(crate) mod js_bundler {
                 }
             };
 
-            check_compile_keys(global_this, object)?;
+            check_compile_keys(global_this, object, asks_for_aot(global_this, config)?)?;
 
             if let Some(target) = object.get_own(global_this, &BunString::static_("target"))? {
                 this.compile_target = compile_target_from_js(global_this, target)?;
@@ -1227,11 +1253,22 @@ pub(crate) mod js_bundler {
             if let Some(module_preload) = config.get_boolean_loose(global_this, "modulePreload")? {
                 this.module_preload = module_preload;
             }
-            if let Some(check) = config.get_boolean_loose(global_this, "check")? {
-                if check {
+            if let Some(check) = config.get(global_this, "check")? {
+                use crate::api::js_bundle_completion_task::{
+                    check_types, check_types_with_external_code,
+                };
+                let runs_external_code = check.is_object()
+                    && check.get_boolean_strict(global_this, "runExternalCode")? == Some(true);
+                this.runs_external_code = runs_external_code;
+                this.check = match runs_external_code {
+                    true => Some(check_types_with_external_code),
+                    false => check
+                        .to_boolean()
+                        .then_some(check_types as options::TypeCheck),
+                };
+                if this.check.is_some() {
                     ensure_type_checker(global_this, "check")?;
                 }
-                this.check = check;
             }
             if let Some(dts) = config.get_boolean_loose(global_this, "dts")? {
                 if dts {
@@ -1643,10 +1680,11 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            for key in compile_options::COMPILE_AOT_KEYS {
-                if config.get(global_this, key)?.is_some()
-                    && let Some(error) = compile_options::misplaced_key(key.as_bytes(), false)
-                {
+            let is_aot = asks_for_aot(global_this, config)?;
+            for key in compile_options::keys_refused_beside_compile(is_aot) {
+                if config.get(global_this, key)?.is_some() {
+                    let key = key.as_bytes();
+                    let error = OptionError::KeyBelongsInCompile { key };
                     return Err(throw_option_error(global_this, error));
                 }
             }
@@ -1657,7 +1695,7 @@ pub(crate) mod js_bundler {
                 this.compile.as_ref().map(|c| c.compile_target),
             )? {
                 let compile = this.compile.insert(compile);
-                let flags = raw.compile_flags(compile, this.source_map, this.check);
+                let flags = raw.compile_flags(compile, this.source_map, this.check.is_some());
                 let settings = compile_options::resolve(&flags)
                     .map_err(|error| throw_option_error(global_this, error))?;
                 compile.aot = settings.aot;
@@ -2672,11 +2710,7 @@ impl BuildArtifact {
         F: bun_jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        write!(
-            writer,
-            "{}",
-            Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>BuildArtifact "),
-        )?;
+        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>BuildArtifact ")?;
 
         bun_core::write_pretty!(
             writer,
@@ -2754,11 +2788,7 @@ impl BuildArtifact {
                     .expect("unreachable");
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
-                write!(
-                    writer,
-                    "{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>sourcemap<r>: "),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>sourcemap<r>: ")?;
 
                 let sourcemap_value = js::sourcemap_get_cached(this_value);
                 if let Some(sm_value) = sourcemap_value
@@ -2766,11 +2796,7 @@ impl BuildArtifact {
                 {
                     sm.write_format::<F, W, ENABLE_ANSI_COLORS>(sm_value, formatter, writer)?;
                 } else {
-                    write!(
-                        writer,
-                        "{}",
-                        Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<yellow>null<r>"),
-                    )?;
+                    bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<yellow>null<r>")?;
                 }
             }
         }

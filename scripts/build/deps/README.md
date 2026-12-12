@@ -7,7 +7,7 @@ libraries/headers it provides.
 ## Adding a dependency
 
 1. Copy `brotli.ts` (the simplest direct dep) to `<name>.ts`
-2. Fill in `name`, `repo`, `commit`, `sources`, `includes`, `provides.includes`
+2. Fill in `name`, `repo`, `commit`, `sha256`, `sources`, `includes`, `provides.includes`
 3. Add `import { <name> } from "./<name>.ts"` + entry in `allDeps` array in `index.ts`
 4. Add the name to `DepName` in `../source.ts`
 5. `bun run scripts/build/phase3-test.ts` to verify it builds
@@ -33,17 +33,19 @@ Case-sensitive filesystems enforce this.
 
 ## Updating a commit
 
-Change the `commit` field. That's it. The build system computes a source
+Change the `commit` field and run `bun bd --target=clone-<name>`. It fails,
+because the files of the new commit do not hash to `sha256`, and prints what
+they do hash to: that is the new `sha256`. The build system computes a source
 identity hash from `sha256(commit + patch_contents)` — changing the commit
 invalidates `.ref`, triggers re-fetch, and everything downstream rebuilds.
 
-WebKit takes a second step: after changing `WEBKIT_VERSION`, run
+WebKit has a script for it: after changing `WEBKIT_VERSION`, run
 `bun run pin-webkit` to write the sha256 of the release's tarballs to
 `webkit.sha256`. A tarball that is not in there is not fetched.
 
 The `.github/workflows/update-<name>.yml` jobs do this automatically by
-sed'ing the `const <NAME>_COMMIT = "..."` line. If you rename that
-constant, update the workflow too.
+sed'ing the `const <NAME>_COMMIT = "..."` and `<NAME>_SHA256` lines. If you
+rename those constants, update the workflow too.
 
 **For `direct` deps:** the source list is hardcoded, so a bump that adds
 or removes a `.c`/`.cpp` upstream needs a matching list edit here. CI
@@ -53,13 +55,13 @@ which is the cue to diff the upstream `CMakeLists.txt`.
 
 ## Iterating on a dep from a local checkout
 
-To hack on a vendored dep (e.g. chase a bug in the mimalloc fork)
+To hack on a vendored dep (e.g. chase a bug in the tinycc fork)
 without cutting a commit and bumping the pin each round, point the build at
 a git clone:
 
 ```sh
-git clone https://github.com/oven-sh/mimalloc ~/code/mimalloc
-bun bd --local-deps=mimalloc=~/code/mimalloc test foo.test.ts
+git clone https://github.com/oven-sh/tinycc ~/code/tinycc
+bun bd --local-deps=tinycc=~/code/tinycc test foo.test.ts
 ```
 
 Any `github-archive` dep the graph compiles or includes can be redirected
@@ -94,7 +96,12 @@ export const mydep: Dependency = {
   // Other kinds: `prebuilt` (download pre-compiled .a, e.g. WebKit default),
   // `local` (user-managed checkout: what a github-archive dep becomes via
   // `--local-deps`, see above), `in-tree` (source in src/).
-  source: () => ({ kind: "github-archive", repo: "owner/repo", commit: "..." }),
+  source: () => ({
+    kind: "github-archive",
+    repo: "owner/repo",
+    commit: "...",
+    sha256: "...",
+  }),
 
   // Optional: macro name for bun_dependency_versions.h (process.versions).
   // Omit if this dep shouldn't appear there.
@@ -145,9 +152,8 @@ export const mydep: Dependency = {
 ## Worked examples
 
 - **brotli.ts** — simplest direct dep
-- **mimalloc.ts** — direct build, single unity TU compiled as C++
 - **tinycc.ts** — direct build with a build-time codegen tool; `enabled` for a dep that only some targets build
-- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at mimalloc from calling libc's allocator behind its back
+- **boringssl.ts** — direct build with NASM assembly (win-x64) and a large gen/ manifest; `forbidUndefined` keeps a dep that bun points at its own allocator from calling libc's allocator behind its back
 - **sqlite.ts** — direct build, in-tree source (lives in `src/`, not `vendor/`)
 - **webkit.ts** — `prebuilt`, and for a local checkout a direct build with
   source `groups` (bmalloc, WTF, JavaScriptCore), generator and executable
@@ -157,7 +163,7 @@ export const mydep: Dependency = {
 ## How a dep builds
 
 1. **fetch** → `vendor/<name>/.ref` stamp
-   - Downloads tarball, extracts, applies patches
+   - Downloads tarball, extracts, checks `sha256`, applies patches
    - `.ref` contains `sha256(commit + patches)[:16]`
    - if identity unchanged, no write, nothing downstream reruns
 2. **compile** → one `cc`/`cxx`/`nasm` edge per source, after the fetch

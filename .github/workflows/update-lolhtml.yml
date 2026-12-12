@@ -97,6 +97,12 @@ jobs:
           set -euo pipefail
           sed -i -E 's/^(const LOLHTML_COMMIT = ")[0-9a-f]{40}(";)$/\1'"$LATEST"'\2/' scripts/build/deps/lolhtml.ts
 
+          # sha256OfTree() of scripts/build/download.ts
+          mkdir "$RUNNER_TEMP/files"
+          curl -fsSL "https://github.com/oven-sh/lol-html/archive/$LATEST.tar.gz" | tar -xz -C "$RUNNER_TEMP/files" --strip-components=1
+          SHA256=$(cd "$RUNNER_TEMP/files" && find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum -- | sha256sum | cut -d' ' -f1)
+          sed -i -E 's/^(const LOLHTML_SHA256 = ")[0-9a-f]{64}(";)$/\1'"$SHA256"'\2/' scripts/build/deps/lolhtml.ts
+
       - name: Create Pull Request
         if: success() && steps.check-version.outputs.current != steps.check-version.outputs.latest
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1

@@ -6218,7 +6218,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       const script = `
         const timeout = Number(process.env.BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS);
         const occupy = path => (createPipe(PIPE_ACCESS_DUPLEX, 0, path), require("fs").openSync(path, "r+"));
-        const report = async (label, failed, start = performance.now()) => {
+        const report = async (label, start, failed) => {
           await failed;
           console.log(label, performance.now() - start >= timeout);
         };
@@ -6227,12 +6227,13 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         // The start times are the input, so each step has to let time pass.
         const earlyFailed = once(net.connect(name), "error");
         await Bun.sleep(timeout / 5);
-        const early = report("early, since an instance was free", earlyFailed);
+        const early = report("early, since an instance was free", performance.now(), earlyFailed);
         occupy(name);
         await Bun.sleep(timeout / 5);
-        const late = report("late", once(net.connect(name), "error"));
+        const late = report("late", performance.now(), once(net.connect(name), "error"));
         await Bun.sleep(timeout / 5);
-        await Promise.all([early, late, report("other pipe", once(net.connect(name + "-other"), "error"))]);
+        const other = report("other pipe", performance.now(), once(net.connect(name + "-other"), "error"));
+        await Promise.all([early, late, other]);
       `;
       const env = { ...bunEnv, BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: "1000" };
       expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(

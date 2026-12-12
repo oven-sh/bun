@@ -77,10 +77,13 @@ fn to_js_module_record<'a>(
             return Ok(identifier);
         }
         match res.string(id.0) {
-            // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
-            Some(ModuleInfoString::Chars { chars, is_8bit }) => Some(unsafe {
-                JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
-            }),
+            Some(string @ (ModuleInfoString::Latin1(chars) | ModuleInfoString::Utf16(chars))) => {
+                let is_8bit = matches!(string, ModuleInfoString::Latin1(_));
+                // SAFETY: 16-bit `chars` start at an even offset of a heap block, so they are aligned.
+                Some(unsafe {
+                    JSC__Identifier__setFromChars(target, vm, chars.as_ptr(), chars.len(), is_8bit)
+                })
+            }
             Some(ModuleInfoString::Slot(slot)) => JSC__Identifier__setFromSlot(target, vm, slot),
             None => None,
         }

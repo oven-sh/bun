@@ -116,6 +116,8 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
                 (BStr::new(&root_path), err.name()),
             );
         }
+        // An optimized build keeps no pointer to these past here, and LeakSanitizer would report them.
+        drop((root_path, root_name));
         Global::crash();
     }
 
@@ -351,7 +353,7 @@ fn spell_relative_to(
         local_path_too_long(request);
     }
     let mut positional = Vec::with_capacity(request.name.len() + prefix.len() + rel.len() + 4);
-    if request.is_aliased {
+    if request.is_aliased() {
         positional.extend_from_slice(request.name);
         positional.push(b'@');
     }
@@ -628,10 +630,12 @@ pub(super) fn update_filtered_workspaces_and_install(
     let update_targets: Option<Box<[UpdateTargetWorkspace]>> = is_update.then(|| {
         targets
             .iter()
-            .map(|t| UpdateTargetWorkspace {
-                is_root: t.name_hash.is_none(),
-                name_hash: t.name_hash.unwrap_or(0),
-                name: t.name.clone(),
+            .map(|t| match t.name_hash {
+                None => UpdateTargetWorkspace::Root,
+                Some(name_hash) => UpdateTargetWorkspace::Member {
+                    name_hash,
+                    name: t.name.clone(),
+                },
             })
             .collect()
     });

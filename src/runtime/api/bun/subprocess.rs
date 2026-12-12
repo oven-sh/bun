@@ -649,10 +649,12 @@ impl Subprocess<'_> {
                 // borrowed from a JS wrapper kept live by) this subprocess and
                 // outlives this scope; single JS thread.
                 let term = bun_ptr::BackRef::from(terminal);
-                #[cfg(unix)]
-                term.drain_and_close_slave_fd();
-                #[cfg(windows)]
-                term.unref_after_inline_child_exit();
+                bun_removable_features::removable_body_behind_value!(Terminal, {
+                    #[cfg(unix)]
+                    term.drain_and_close_slave_fd();
+                    #[cfg(windows)]
+                    term.unref_after_inline_child_exit();
+                });
             }
         }
 

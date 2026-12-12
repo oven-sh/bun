@@ -753,9 +753,9 @@ impl StrictBooleanExpressions {
             return;
         }
         let types = union_constituents(ty);
-        let report_type = match cx.language().is_oxlint {
-            true => self.check_condition(types.iter()),
-            false => self.determine_report_type(inspect_variant_types(&mut types.iter())),
+        let report_type = match cx.language().tool() {
+            Tool::Oxlint => self.check_condition(types.iter()),
+            Tool::Eslint => self.determine_report_type(inspect_variant_types(&mut types.iter())),
         };
         if let Some(report_type) = report_type {
             let report = cx
@@ -794,7 +794,7 @@ impl StrictBooleanExpressions {
 
     /// Reports an array method predicate that doesn't return a boolean.
     fn check_array_method_call_predicate<'a>(&self, predicate_node: Expr<'a>, cx: &Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let function = predicate_node.as_fn();
         if function.is_some_and(Func::is_async) {
             cx.report(predicate_node, PREDICATE_CANNOT_BE_ASYNC);
@@ -810,7 +810,7 @@ impl StrictBooleanExpressions {
         for signature in predicate_type.get_call_signatures() {
             let ty = signature.get_return_type();
             let ty = match is_type_parameter(ty) {
-                true if is_oxlint => get_constraint_of_type_parameter(ty).unwrap_or(ty),
+                true if tool == Tool::Oxlint => get_constraint_of_type_parameter(ty).unwrap_or(ty),
                 true => ty.get_base_constraint_of_type().unwrap_or(ty),
                 false => ty,
             };
@@ -823,9 +823,9 @@ impl StrictBooleanExpressions {
                 }
             }
         }
-        let report_type = match is_oxlint {
-            true => self.check_condition(flatten_types.iter().copied()),
-            false => self
+        let report_type = match tool {
+            Tool::Oxlint => self.check_condition(flatten_types.iter().copied()),
+            Tool::Eslint => self
                 .determine_report_type(inspect_variant_types(&mut flatten_types.iter().copied())),
         };
         let Some(report_type) = report_type else {
@@ -834,7 +834,7 @@ impl StrictBooleanExpressions {
 
         // oxlint reports the call.
         let report_span = match predicate_node.parent() {
-            Node::Expr(call) if cx.language().is_oxlint => call.span(),
+            Node::Expr(call) if cx.language().is_oxlint() => call.span(),
             _ => predicate_node.span(),
         };
         let mut report = cx

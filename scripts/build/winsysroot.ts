@@ -30,7 +30,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, s
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pins } from "./ci-images/spec.ts";
 import type { Arch, Config } from "./config.ts";
-import { checkSha256, downloadWithRetry, extractTarGz, extractZip } from "./download.ts";
+import { checkSha256, downloadRetry, downloadWithRetry, extractTarGz, extractZip } from "./download.ts";
 import { BuildError } from "./error.ts";
 
 /** Pinned xwin release — https://github.com/Jake-Shadle/xwin/releases. The CI build image's sysroot is made with the same one. */
@@ -61,6 +61,11 @@ export const MSVC_CRT_VERSION = pins.windowsSysroot.crt;
  * newer.
  */
 export const UCRT_SERVICING_VERSION = "10.0.26100.8249";
+/** Of the .nupkg files. */
+export const UCRT_SERVICING_SHA256: Record<Arch, string> = {
+  x64: "dba411916afdd47c99fecdf7d5558df7679d291dc338746590ae9adf5fd0511b",
+  aarch64: "bae2af84725fb943385712a8a3e160d25be4ef0fdf7e5cccbd56c1daed7e36bf",
+};
 
 /**
  * Resolve a directory entry whose on-disk casing varies. A real Visual
@@ -191,7 +196,8 @@ export async function ensureWindowsSysroot(cfg: Config): Promise<void> {
  */
 export function ucrtServicingLibDir(cfg: Config): string | undefined {
   if (!cfg.windows || cfg.host.os === "windows") return undefined;
-  return join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}`, msArchName(cfg.arch));
+  const pin = UCRT_SERVICING_SHA256[cfg.arch].slice(0, 16);
+  return join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}-${pin}`, msArchName(cfg.arch));
 }
 
 /** Fetch the serviced UCRT libs from the Microsoft.Windows.SDK.CPP NuGet. */
@@ -207,13 +213,13 @@ async function ensureUcrtServicingOverlay(cfg: Config): Promise<void> {
   const arch = msArchName(cfg.arch);
   const pkg = `microsoft.windows.sdk.cpp.${arch}`;
   const url = `https://api.nuget.org/v3-flatcontainer/${pkg}/${UCRT_SERVICING_VERSION}/${pkg}.${UCRT_SERVICING_VERSION}.nupkg`;
-  const stagingDir = join(cfg.cacheDir, `ucrt-servicing-${UCRT_SERVICING_VERSION}`, `${arch}-staging`);
+  const stagingDir = `${libDir}-staging`;
   const nupkg = join(stagingDir, `${pkg}.nupkg`);
 
   console.log(`fetching serviced UCRT libs (${pkg} ${UCRT_SERVICING_VERSION})`);
   rmSync(stagingDir, { recursive: true, force: true });
   mkdirSync(stagingDir, { recursive: true });
-  await downloadWithRetry(url, nupkg);
+  await downloadWithRetry(url, nupkg, downloadRetry, UCRT_SERVICING_SHA256[cfg.arch]);
   await extractZip(nupkg, stagingDir);
 
   const extractedUcrt = join(stagingDir, "c", "ucrt", arch);

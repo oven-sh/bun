@@ -67,8 +67,17 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
 }
 
 impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn begin(
+        file: &'f mut FileLowering<'a, 'c, 'p, 's>,
+        function: FunctionId,
+    ) -> FunctionLowering<'f, 'a, 'c, 'p, 's> {
+        FunctionLowering::begin_in_place(file, function)
+    }
+
+    /// `begin`, for the functions of the source. Only one function calls this, because it's large.
+    #[inline(always)]
+    pub(crate) fn begin_in_place(
         file: &'f mut FileLowering<'a, 'c, 'p, 's>,
         function: FunctionId,
     ) -> FunctionLowering<'f, 'a, 'c, 'p, 's> {
@@ -116,8 +125,14 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
         lowering
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn finish(self) {
+        self.finish_in_place();
+    }
+
+    /// See `begin_in_place`.
+    #[inline(always)]
+    pub(crate) fn finish_in_place(self) {
         debug_assert!(self.handler.is_none(), "every handler was left");
         debug_assert_eq!(self.nesting_depth, 0, "every nesting level was left");
         let FunctionLowering {

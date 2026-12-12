@@ -8,6 +8,8 @@
 //! the table of recorded times. Not on the machine, and not on a flag that may be written otherwise from one to the next, as
 //! `--parallel` is. Whole numbers, and where two are equal the file that comes first.
 
+use bun_sort::{SharedSort, SortByNumber};
+
 /// What the test files of all shards reach.
 pub(crate) struct Reach<'a> {
     /// The test files are the first of the files, in the order of their paths.
@@ -53,7 +55,7 @@ fn end_of_heavy_files(files: &[HeavyFile]) -> u64 {
     let megabytes = files.iter().map(|file| u64::from(file.1));
     let room = megabytes.max().unwrap_or(0);
     let mut waiting = files.to_vec();
-    waiting.sort_unstable_by(|a, b| b.cmp(a));
+    waiting.sort_by_number(|&it| core::cmp::Reverse(it));
     // When each ends, and its megabytes.
     let mut running: Vec<HeavyFile> = Vec::new();
     let (mut now, mut taken, mut last) = (0u64, 0u64, 0u64);
@@ -306,7 +308,7 @@ impl Dealer<'_> {
         let mut light: Vec<usize> = (0..tests)
             .filter(|&test| shard_of[test] == NO_SHARD)
             .collect();
-        light.sort_by_key(|&test| {
+        light.shared_sort_by_key(|&test| {
             let (bytes, run) = (tails.bytes_of_test[test], self.costs.of_run[test]);
             (u64::MAX - bytes, u64::MAX - run, test)
         });

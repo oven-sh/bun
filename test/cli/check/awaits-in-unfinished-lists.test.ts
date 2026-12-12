@@ -7,7 +7,8 @@ const tsconfig = JSON.stringify({
   compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "esnext", lib: ["esnext"], types: [] },
 });
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1. TypeScript 7.0.2 prints the same, except for an exported class in a block or
+// in a namespace: 7.0.2 enters the await context for the members of such a class, and 7.1 doesn't.
 test.concurrent.each<[string, string, string[]]>([
   [
     "a statement in a class",
@@ -330,7 +331,7 @@ if (f) {
   export default class { [(await (typeof f))] = 1; }
 }
 `,
-    ["(3,3) TS1184", "(3,26) TS1166"],
+    ["(3,3) TS1184", "(3,26) TS1166", "(3,28) TS2311"],
   ],
   [
     "in the name of a property of a class that isn't exported",
@@ -427,7 +428,7 @@ export {};
     `export {};
 namespace A { export class B { [await] = 1 } }
 `,
-    ["(2,38) TS1109"],
+    ["(2,33) TS2304"],
   ],
   [
     "an import alias behind a reparsed statement",
@@ -504,6 +505,11 @@ a;
 declare module 'm' { import q = await.b; }
 `,
     ["(4,33) TS1003", "(4,38) TS1109"],
+  ],
+  [
+    "a decorator without a declaration, in statements that are parsed again",
+    "`${//\nawait[}`b``await(import{/\n@await",
+    ["(2,7) TS1137", "(2,18) TS1135", "(2,25) TS1003", "(3,2) TS1109", "(3,7) TS1146", "(3,7) TS1160"],
   ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });

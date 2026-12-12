@@ -76,6 +76,12 @@ export const t: never = o.s();
       "a.ts(4,14): error TS2322: Type 'any' is not assignable to type 'never'.",
     ],
   },
+  // The setter's parameter has the type that the getter returns.
+  "a getter and a setter of a class in JavaScript": {
+    files: { "a.js": "class C {\n  get a() { return this.b; }\n  set a(x) { this.b = x; }\n}\n" },
+    options: { allowJs: true, checkJs: true },
+    errors: [`a.js(2,7): ${returned("a")}`, `a.js(3,14): ${variable("b")}`],
+  },
   "a getter with a type": {
     files: {
       "a.ts": `export const list = [f].map(x => x);

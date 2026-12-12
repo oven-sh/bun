@@ -511,6 +511,13 @@ impl Deref for Conn {
     }
 }
 
+/// The space the error code of a CONNECTION_CLOSE frame is from (RFC 9000 §19.19).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ErrorKind {
+    Transport,
+    Application,
+}
+
 impl Conn {
     pub fn close(&self) {
         // SAFETY: unchecked invariant: the caller is not in a callback that the import's comment forbids.
@@ -524,9 +531,10 @@ impl Conn {
         // SAFETY: as in `close`.
         unsafe { lsquic_conn_abort_silent(self) }
     }
-    pub fn abort_error(&self, is_app: bool, code: c_uint, reason: &CStr) {
+    pub fn abort_error(&self, kind: ErrorKind, code: c_uint, reason: &CStr) {
+        let is_app = (kind == ErrorKind::Application) as c_int;
         // SAFETY: as above.
-        unsafe { lsquic_conn_abort_error(self, is_app as c_int, code, Some(reason.into())) }
+        unsafe { lsquic_conn_abort_error(self, is_app, code, Some(reason.into())) }
     }
     /// SETTINGS_H3_DATAGRAM state (RFC 9297).
     pub fn peer_h3_datagram(&self) -> Option<bool> {

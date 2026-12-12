@@ -1,5 +1,5 @@
 // `export =` is only allowed at the top level of a file or a module declaration. One that is misplaced in a block is still
-// what the file exports, so its name is looked up.
+// what the file exports, so TypeScript looks its name up. `bun check` always does.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -16,7 +16,8 @@ const compilerOptions = {
 };
 
 type Case = { name: string; text: string; errors: string[] };
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1, which checks what every `export =` exports. TypeScript 7.0.2 doesn't look
+// some of the missing names up, and it reports the type `I` in `export = I.z` as used as a value (TS2693).
 const cases: Case[] = [
   {
     name: "a missing name in a block",
@@ -66,10 +67,7 @@ label: {
   export = I.z;
 }
 `,
-    errors: [
-      "a.ts(6,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
-      "a.ts(6,12): error TS2693: 'I' only refers to a type, but is being used as a value here.",
-    ],
+    errors: ["a.ts(6,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
   },
   {
     name: "the first of two",
@@ -85,6 +83,7 @@ label: {
       "a.ts(3,12): error TS2304: Cannot find name 'y'.",
       "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
       "a.ts(4,12): error TS2300: Duplicate identifier 'export='.",
+      "a.ts(4,12): error TS2304: Cannot find name 'w'.",
     ],
   },
   {
@@ -101,13 +100,16 @@ throw 1;
     ],
   },
   {
-    name: "a function's isn't resolved",
+    name: "a function's",
     text: `export {};
 function f() {
   export = y;
 }
 `,
-    errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
+    ],
   },
   {
     name: "an import that isn't found",
@@ -122,12 +124,15 @@ function f() {
     ],
   },
   {
-    name: "a script's is resolved by nothing",
+    name: "a script's",
     text: `{
   export = y;
 }
 `,
-    errors: ["a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
+    ],
   },
   {
     name: "a name that is declared",

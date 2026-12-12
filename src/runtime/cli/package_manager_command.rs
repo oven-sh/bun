@@ -309,7 +309,10 @@ impl PackageManagerCommand {
                         Npm::WhoamiError::OutOfMemory => bun_core::out_of_memory(),
                         Npm::WhoamiError::NeedAuth => {
                             Output::err_generic(
-                                "missing authentication (run <cyan>`bunx npm login`<r>)",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                                ),
                                 (),
                             );
                         }

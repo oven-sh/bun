@@ -2,14 +2,18 @@
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
 import { join } from "node:path";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { test } from "./supported";
+
+// With --hardened-malloc=on, bytes that use up their domain leave room for strings.
+const fillsStrings = hasHardenedMalloc ? `try { for (;;) held.push("x".repeat(16 << 20)); } catch {} ` : "";
 
 // Compiled code decodes and encodes by functions of its own. Where memory does not suffice for the text, plain's function runs and throws, in the sizes round the one that is decoded on the stack too.
 const program = `const which = process.argv[2], size = 40 * 1024 * 1024;
 const decoder = new TextDecoder(), fatal = new TextDecoder("utf-8", { fatal: true }), encoder = new TextEncoder();
 function bytes(changes) { const made = new Uint8Array(size).fill(97); for (const [at, byte] of changes) made[(at + size) % size] = byte; return made; }
 const held = [];
-function full(value) { for (const step of [64, 16]) try { for (;;) held.push(new Uint8Array(step << 20)); } catch {} return value; }
+function full(value) { for (const step of [64, 16]) try { for (;;) held.push(new Uint8Array(step << 20)); } catch {} ${fillsStrings}return value; }
 const flat = text => { text.charCodeAt(3); return text; };
 function decoded(b) { let n = 0; for (let i = 0; i < 1 + (b.length & 0); i++) n += decoder.decode(b).length; return n; }
 function decodedStrictly(b) { let n = 0; for (let i = 0; i < 1 + (b.length & 0); i++) n += fatal.decode(b).length; return n; }
@@ -31,7 +35,9 @@ try { result = forms[which](); } catch (e) { result = "caught " + e.name + " " +
 console.log(which, result);
 `;
 
-const withLittleMemory = ["/bin/sh", "-c", `ulimit -d 1500000; exec "$@"`, "--"];
+// Plain Bun reserves most of the smaller limit for the JIT and for Structures. With --hardened-malloc=on the rest does not hold the input.
+const limitInKB = hasHardenedMalloc ? 2_900_000 : 1_500_000;
+const withLittleMemory = ["/bin/sh", "-c", `ulimit -d ${limitInKB}; exec "$@"`, "--"];
 
 describe.skipIf(!isLinux || isASAN || isDebug)("decoded texts that do not fit", () => {
   test("a compiled program catches what plain Bun catches", async () => {

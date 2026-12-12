@@ -113,7 +113,7 @@ describe.skipIf(isWindows)("a test run compiles what the executable compiles", (
   });
 
   // `failing`: it turns red the day the two agree. Then the two cases are one again.
-  test.failing(`${title}: 4 of the executable's 8 rows differ, none may`, async () => {
+  test.failing(`${title}: 4 of the executable's 9 rows differ, none may`, async () => {
     const { executable, testRun } = await (both ??= buildBoth());
     expect(testRun).toEqual(executable);
   });

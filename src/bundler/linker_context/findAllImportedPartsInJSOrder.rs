@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
@@ -393,7 +394,7 @@ fn find_safe_walks<'a>(
     let Some((reads, _)) = &reads else {
         return Vec::new();
     };
-    trials.sort_unstable();
+    trials.sort_numbers();
 
     let next_trial = AtomicUsize::new(0);
     let threads = c.worker_pool().allowed_threads().min(trials.len());
@@ -1516,7 +1517,7 @@ fn reached_chunks_in_order(
 
     // Start where the load enters this chunk.
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
-    roots.sort_unstable_by_key(|&source_index| order.entered[source_index as usize]);
+    roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
 
     let mut reached: Vec<u32> = Vec::new();
     let mut reached_set = AutoBitSet::init_empty(chunks_len)?;

@@ -1,5 +1,6 @@
 // Nothing visits a JSDoc type on an assignment or a property. Its names are looked up where TypeScript's checker needs them: in a
 // conditional type all of them, until one is the type parameter around it, and in a function's type only what's asked for.
+// The same goes for the type of a `@param` tag that no parameter has, if the function reads `arguments`.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -185,6 +186,58 @@ exports.C = 1;
     errors: [
       "a.js(1,65): error TS2304: Cannot find name 'Nope'.",
       "a.js(2,1): error TS2322: Type 'number' is not assignable to type '{ [x: string]: [typeof globalThis, Nope]; }'.",
+    ],
+  },
+  {
+    name: "the last @param tag of a function that reads `arguments`",
+    text: `/** @param {Array} args */
+function generic() {
+  return arguments;
+}
+/** @param {Nope} args */
+function unknown() {
+  return arguments;
+}
+/** @typedef {number[]} Numbers */
+/** @param {Numbers} args */
+function alias() {
+  return arguments;
+}
+/** @param {readonly number[]} args */
+function list() {
+  return arguments;
+}
+/** @param {Nope} args */
+function none() {}
+`,
+    errors: [
+      "a.js(1,13): error TS2314: Generic type 'Array<T>' requires 1 type argument(s).",
+      "a.js(5,13): error TS2304: Cannot find name 'Nope'.",
+      "a.js(5,19): error TS8029: JSDoc '@param' tag has name 'args', but there is no parameter with that name. It would match 'arguments' if it had an array type.",
+      "a.js(18,19): error TS8024: JSDoc '@param' tag has name 'args', but there is no parameter with that name.",
+    ],
+  },
+  {
+    name: "@see tags",
+    text: `/** @see {module:a.b} */
+exports.a = 1;
+/** @see a. */
+exports.b = 1;
+/** @see {@link module:a.b} */
+exports.c = 1;
+/** @see https://example.com/a.b */
+exports.d = 1;
+/**
+ * @see {a b}
+ * @type {string}
+ */
+exports.e = 1;
+`,
+    errors: [
+      "a.js(1,17): error TS1005: '}' expected.",
+      "a.js(3,12): error TS1003: Identifier expected.",
+      "a.js(10,12): error TS1005: '}' expected.",
+      "a.js(13,1): error TS2322: Type 'number' is not assignable to type 'string'.",
     ],
   },
 ];

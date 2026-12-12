@@ -1,26 +1,40 @@
 #pragma once
 
 #include "root.h"
+#include "StructureProperties.h"
 
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/Structure.h>
 #include <optional>
+#include <wtf/HashMap.h>
 #include <wtf/Vector.h>
 
 namespace Bun {
 
 struct OwnEnumerableProperties {
-    WTF::Vector<WTF::UniquedStringImpl*, 16> names;
+    static constexpr size_t numberOfNamesSearched = 16;
+    WTF::Vector<WTF::UniquedStringImpl*, numberOfNamesSearched> names;
     JSC::MarkedArgumentBuffer values;
 
-    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected) const
+    size_t indexOf(WTF::UniquedStringImpl* name, size_t expected)
     {
         if (expected < names.size() && names[expected] == name)
             return expected;
-        return names.find(name);
+        if (names.size() <= numberOfNamesSearched)
+            return names.find(name);
+        if (m_indices.isEmpty()) {
+            m_indices.reserveInitialCapacity(static_cast<unsigned>(names.size()));
+            for (size_t i = 0; i < names.size(); i++)
+                m_indices.add(names[i], i);
+        }
+        auto found = m_indices.find(name);
+        return found == m_indices.end() ? notFound : found->value;
     }
+
+private:
+    WTF::HashMap<WTF::UniquedStringImpl*, size_t> m_indices;
 };
 
 inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, OwnEnumerableProperties& properties)
@@ -40,7 +54,7 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
     JSC::Structure* structure = object->structure();
-    if (structure->hasNonReifiedStaticProperties() || !structure->canPerformFastPropertyEnumeration())
+    if (!listsOwnProperties(structure))
         return false;
     structure->forEachProperty(vm, [&](const JSC::PropertyTableEntry& entry) -> bool {
         if (entry.attributes() & JSC::PropertyAttribute::DontEnum || JSC::PropertyName(entry.key()).isPrivateName())

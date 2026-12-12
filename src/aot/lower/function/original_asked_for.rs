@@ -10,6 +10,7 @@ use bun_sema::import_sites::{
     WORDS_THAT_MOCK_LOOKS_FOR_IN_FACTORY as WORDS, may_spell_word_that_mock_looks_for,
     names_word_that_mock_looks_for as names_word,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ir::StringId;
@@ -29,7 +30,7 @@ pub(in crate::lower) struct StatementsThatNest {
 
 impl StatementsThatNest {
     fn new(mut ranges: Vec<(u32, u32)>) -> StatementsThatNest {
-        ranges.sort_unstable_by_key(|it| (it.0, std::cmp::Reverse(it.1)));
+        ranges.sort_by_number(|it| (it.0, std::cmp::Reverse(it.1)));
         let mut parents = Vec::with_capacity(ranges.len());
         let mut open: Vec<u32> = Vec::new();
         for (index, range) in ranges.iter().enumerate() {
@@ -71,7 +72,7 @@ fn find_whether_true(decided: Constant) -> Option<bool> {
 fn merge_ranges(lists: &[&[(u32, u32)]]) -> Vec<(u32, u32)> {
     let all = lists.iter().flat_map(|it| it.iter());
     let mut sorted: Vec<(u32, u32)> = all.filter(|it| it.0 < it.1).copied().collect();
-    sorted.sort_unstable();
+    sorted.sort_numbers();
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
     for range in sorted {
         match merged.last_mut() {

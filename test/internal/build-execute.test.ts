@@ -127,7 +127,14 @@ function project(files: Record<string, string> = {}, rule: Partial<Rule> = {}) {
     writeFileSync(at(name), content);
     utimesSync(at(name), time, time);
   };
-  return { dir: String(dir), at, graph, run, read, edit, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  /** What a Docker layer does to the files in it. */
+  const truncateTimes = (...names: string[]) => {
+    for (const name of names) {
+      const time = Math.floor(statSync(at(name)).mtimeMs / 1000);
+      utimesSync(at(name), time, time);
+    }
+  };
+  return { dir: String(dir), at, graph, run, read, edit, truncateTimes, [Symbol.dispose]: () => dir[Symbol.dispose]() };
 }
 
 describe.concurrent("what runs", () => {
@@ -293,6 +300,72 @@ describe.concurrent("what runs", () => {
       "explain: make a.o: something else wrote its output\n[1/1] make a.o\n",
     );
     expect((await p.run(n, ["all"])).ran).toEqual([]);
+  });
+
+  test("nothing once the mtimes have lost their fractions of a second, as in a Docker layer", async () => {
+    using p = project({ "a.c": "1", "a.h": "12", "b.c": "1", "dir/x": "" });
+    for (const name of ["a.c", "a.h", "b.c"]) utimesSync(p.at(name), 1000.75, 1000.75);
+    const n = p.graph((step, n) => {
+      step(["copy=a.c=a.o", "depfile=a.d=a.c,a.h,dir"], { outputs: ["a.o"], inputs: ["a.c"], depfile: "a.d" });
+      step(["copy=b.c=b.o"], { outputs: ["b.o"], inputs: ["b.c"], depfile: "b.d" });
+      n.phony("inner", ["a.o"]);
+      n.phony("objects", ["inner", "b.o"]);
+      step(["write=exe=x"], { outputs: ["exe"], implicitInputs: ["objects"] });
+    });
+    const ship = () => p.truncateTimes("a.c", "a.h", "b.c", "a.o", "b.o", "exe");
+    const ran = async () => (await p.run(n, ["exe"], { jobs: 1 })).ran;
+    expect(await ran()).toEqual(["a.o", "b.o", "exe"]);
+    ship();
+    expect(await ran()).toEqual([]);
+
+    // From here on, some files have a fraction and some have none.
+    writeFileSync(p.at("b.c"), "2");
+    expect(await ran()).toEqual(["b.o", "exe"]);
+    expect(await ran()).toEqual([]);
+    ship();
+    expect(await ran()).toEqual([]);
+  });
+
+  test("without the fractions, still what read a file that was written afterwards or meanwhile", async () => {
+    using p = project({ a: "1", b: "1", c: "1" });
+    const n = p.graph((step, n) => {
+      n.phony("group", ["a"]);
+      step(["write=before=x"], { outputs: ["before"], implicitInputs: ["group"] });
+      step(["write=a=22", "write=writer=x"], { outputs: ["writer"], orderOnlyInputs: ["before"] });
+      step(["write=after=x"], { outputs: ["after"], implicitInputs: ["group"], orderOnlyInputs: ["writer"] });
+      step(["write=b=22", "write=during=x"], { outputs: ["during"], inputs: ["b"], orderOnlyInputs: ["after"] });
+      step(["write=raced=x", "write-later-than=c=raced", "depfile=d=c"], {
+        outputs: ["raced"],
+        orderOnlyInputs: ["during"],
+        depfile: "d",
+      });
+    });
+    const all = ["before", "writer", "after", "during", "raced"];
+    expect((await p.run(n, ["raced"])).ran).toEqual(all);
+    p.truncateTimes("a", "b", "c", ...all);
+    expect((await p.run(n, ["raced"])).ran).toEqual(["before", "during", "raced"]);
+  });
+
+  test.each([
+    ["a later time in that second", "2", 1000.75],
+    ["an earlier time in that second", "2", 1000.25],
+    ["the next whole second", "2", 1001],
+    ["the whole second before", "2", 999],
+    ["that whole second and another size", "22", 1000],
+  ])("a file dated 1000.5 has changed when it has %s", async (_, content, time) => {
+    using p = project({ "a.c": "1", "a.h": "1" });
+    const n = p.graph(step =>
+      step(["write=a.o=1", "depfile=a.d=a.c,a.h"], { outputs: ["a.o"], inputs: ["a.c"], depfile: "a.d" }),
+    );
+    for (const name of ["a.c", "a.h"]) {
+      writeFileSync(p.at(name), "1");
+      utimesSync(p.at(name), 1000.5, 1000.5);
+      utimesSync(p.at(name === "a.c" ? "a.h" : "a.c"), 5, 5);
+      await p.run(n, ["a.o"]);
+      writeFileSync(p.at(name), content);
+      utimesSync(p.at(name), time, time);
+      expect((await p.run(n, ["a.o"])).ran).toEqual(["a.o"]);
+    }
   });
 
   test("an implicit output is waited for, and -n leaves the directory as it is", async () => {

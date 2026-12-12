@@ -722,6 +722,58 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     us_internal_loop_post(loop);
 }
 
+/* Registers a connected fd on a listener as an accepted socket: same group,
+ * kind, ext size and TLS context, then the open callback. With
+ * `read_now`, reads at once because the first bytes are known to be waiting
+ * (the POLL_TYPE_SOCKET handler tolerates EWOULDBLOCK). Returns -1 if the fd
+ * could not be registered; it is closed then, so the peer sees a RST instead
+ * of a connection that silently never answers. Used by the accept loop and by
+ * us_listen_socket_adopt_fd. `*out` is the socket after on_open, possibly NULL. */
+static int us_internal_listen_socket_take_fd(struct us_listen_socket_t *listen_socket, LIBUS_SOCKET_DESCRIPTOR client_fd, struct bsd_addr_t *addr, int read_now, struct us_socket_t **out) {
+    struct us_socket_group_t *accept_group = listen_socket->accept_group;
+    struct us_loop_t *loop = accept_group->loop;
+    struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
+    us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
+    if (us_poll_start_rc(accepted_p, loop, listen_socket->accept_paused ? 0 : LIBUS_SOCKET_READABLE) != 0) {
+        /* EPOLL_CTL_ADD failed (e.g. ENOSPC). */
+        bsd_close_socket(client_fd);
+        us_poll_free(accepted_p, loop);
+        return -1;
+    }
+
+    struct us_socket_t *s = (struct us_socket_t *) accepted_p;
+
+    us_internal_socket_init(s, accept_group, listen_socket->accept_kind, listen_socket->s.flags.allow_half_open);
+    s->flags.is_paused = listen_socket->accept_paused;
+
+    /* We always use nodelay */
+    bsd_socket_nodelay(client_fd, 1);
+
+    us_internal_socket_group_link_socket(accept_group, s);
+
+    char *ip = addr ? bsd_addr_get_ip(addr) : NULL;
+    int ip_length = addr ? bsd_addr_get_ip_length(addr) : 0;
+    int handshake_budget_spent = 0;
+    if (listen_socket->ssl_ctx) {
+        us_internal_ssl_attach(s, listen_socket->ssl_ctx, /*is_client*/ 0, NULL, listen_socket);
+        us_internal_ssl_on_open(s, 0, ip, ip_length);
+        handshake_budget_spent = loop->data.low_prio_budget <= 0;
+    } else {
+        us_dispatch_open(s, 0, ip, ip_length);
+    }
+    /* After socket adoption, track the new socket; the old one becomes invalid */
+    s = us_internal_socket_follow_adopted(s);
+
+    /* Once the handshake budget is spent the readable dispatch parks the socket,
+     * and only a socket with input may be parked, so check for input first. */
+    if (read_now && s && !us_socket_is_closed(s) && !s->flags.is_paused &&
+        (!handshake_budget_spent || us_socket_queued_input(s) == LIBUS_QUEUED_INPUT_DATA)) {
+        us_internal_dispatch_ready_poll((struct us_poll_t *) s, 0, 0, LIBUS_SOCKET_READABLE);
+    }
+    *out = s;
+    return 0;
+}
+
 /* The peer's FIN is the end of a socket whose TLS spill still goes out: from here on it only writes, and its writable event closes it. */
 static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) {
     if (!s || us_socket_is_closed(s) || !s->ssl || !us_internal_ssl_defer_end(s)) {
@@ -791,48 +843,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     const uint64_t deadline = start + (budget < MAX_ACCEPT_BATCH_NS ? budget : MAX_ACCEPT_BATCH_NS);
                     listen_socket->last_batch_ns += budget;
                     do {
-                        struct us_poll_t *accepted_p = us_create_poll(loop, sizeof(struct us_socket_t) - sizeof(struct us_poll_t) + listen_socket->socket_ext_size);
-                        us_poll_init(accepted_p, client_fd, POLL_TYPE_SOCKET);
-                        if (us_poll_start_rc(accepted_p, loop, listen_socket->accept_paused ? 0 : LIBUS_SOCKET_READABLE) != 0) {
-                            /* EPOLL_CTL_ADD failed (e.g. ENOSPC). Close the fd so the
-                             * peer sees a RST instead of a connection that silently
-                             * never answers. */
-                            bsd_close_socket(client_fd);
-                            us_poll_free(accepted_p, loop);
-                            continue;
-                        }
-
-                        struct us_socket_t *s = (struct us_socket_t *) accepted_p;
-
-                        us_internal_socket_init(s, accept_group, listen_socket->accept_kind, listen_socket->s.flags.allow_half_open);
-                        s->flags.is_paused = listen_socket->accept_paused;
-
-                        /* We always use nodelay */
-                        bsd_socket_nodelay(client_fd, 1);
-
-                        us_internal_socket_group_link_socket(accept_group, s);
-
-                        int handshake_budget_spent = 0;
-                        if (listen_socket->ssl_ctx) {
-                            us_internal_ssl_attach(s, listen_socket->ssl_ctx, /*is_client*/ 0, NULL, listen_socket);
-                            us_internal_ssl_on_open(s, 0, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-                            handshake_budget_spent = loop->data.low_prio_budget <= 0;
-                        } else {
-                            us_dispatch_open(s, 0, bsd_addr_get_ip(&addr), bsd_addr_get_ip_length(&addr));
-                        }
-                        /* After socket adoption, track the new socket; the old one becomes invalid */
-                        s = us_internal_socket_follow_adopted(s);
-
                         /* When the kernel deferred the accept until data arrived (TCP_DEFER_ACCEPT
                          * on Linux, SO_ACCEPTFILTER on FreeBSD), the request/ClientHello is already
-                         * in the buffer. Dispatch readable now instead of returning to epoll just to
-                         * learn what we already know. The POLL_TYPE_SOCKET handler tolerates
-                         * EWOULDBLOCK for the rare case where the defer timed out with no data.
-                         * Once the handshake budget is spent that dispatch parks the socket, and only
-                         * a socket with input may be parked, so check for input first. */
-                        if (listen_socket->deferred_accept && s && !us_socket_is_closed(s) && !s->flags.is_paused &&
-                            (!handshake_budget_spent || us_socket_queued_input(s) == LIBUS_QUEUED_INPUT_DATA)) {
-                            us_internal_dispatch_ready_poll((struct us_poll_t *) s, 0, 0, LIBUS_SOCKET_READABLE);
+                         * in the buffer, so read it right away instead of returning to epoll. */
+                        struct us_socket_t *s;
+                        if (us_internal_listen_socket_take_fd(listen_socket, client_fd, &addr, listen_socket->deferred_accept, &s) != 0) {
+                            continue;
                         }
 
                         /* Exit accept loop if listen socket was closed in on_open or the request handler */
@@ -1442,4 +1458,20 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
 
 __attribute__((always_inline)) void *us_loop_ext(struct us_loop_t *loop) {
     return loop + 1;
+}
+
+/* Adopt an already-accepted, connected fd (for example one received over
+ * SCM_RIGHTS from a router that peeked at the ClientHello) into a listener,
+ * exactly as if the listener had accepted it. Bytes the peer already sent stay
+ * in the kernel buffer and are read at once. Returns 0, or -1 if the fd could
+ * not be registered (it is closed then). */
+int us_listen_socket_adopt_fd(struct us_listen_socket_t *listen_socket, LIBUS_SOCKET_DESCRIPTOR client_fd) {
+    struct bsd_addr_t addr;
+    int have_addr = bsd_remote_addr(client_fd, &addr) == 0;
+    bsd_set_nonblocking(client_fd);
+#ifndef _WIN32
+    fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+#endif
+    struct us_socket_t *s;
+    return us_internal_listen_socket_take_fd(listen_socket, client_fd, have_addr ? &addr : NULL, 1, &s);
 }

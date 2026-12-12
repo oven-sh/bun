@@ -2,7 +2,7 @@ use core::ffi::c_int;
 
 use bun_core::{CStrRef, Fd, ZStr};
 
-use crate::{SslCtx, us_socket_t};
+use crate::{LIBUS_SOCKET_DESCRIPTOR, SslCtx, us_socket_t};
 
 /// A uSockets listen socket, which starts with a `us_socket_t` and is freed like one.
 #[repr(C)]
@@ -29,6 +29,12 @@ impl ListenSocket {
         self.0.remote_address(buf).ok()
     }
 
+    /// Adopt an already-connected fd as if this listener had accepted it.
+    /// Returns false if it could not be registered (the fd is then closed).
+    pub fn adopt_fd(&self, fd: LIBUS_SOCKET_DESCRIPTOR) -> bool {
+        us_listen_socket_adopt_fd(self, fd) == 0
+    }
+
     /// Call before another process gets a duplicate of this socket (see `bsd_accept_socket`).
     pub fn set_shared(&self) {
         us_listen_socket_set_shared(self)
@@ -49,6 +55,7 @@ impl ListenSocket {
 
 unsafe extern "C" {
     fn us_listen_socket_close(ls: *mut ListenSocket);
+    safe fn us_listen_socket_adopt_fd(ls: &ListenSocket, fd: LIBUS_SOCKET_DESCRIPTOR) -> c_int;
     safe fn us_listen_socket_set_shared(ls: &ListenSocket);
     safe fn us_listen_socket_add_server_name(
         ls: &ListenSocket,

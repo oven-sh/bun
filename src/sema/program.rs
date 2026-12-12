@@ -884,6 +884,10 @@ pub struct Files<'s> {
     is_merged: bool,
     /// Some alias has a `combined_symbol`.
     has_symbols_to_combine: AtomicBool,
+    /// Some file may have an `import * as ns` of a module with `export =`.
+    may_import_namespace_of_export_equals: AtomicBool,
+    /// See `has_disputed_synthetic_default`. Sorted. Filled by `link`.
+    disputed_synthetic_defaults: &'s [Sym],
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
     /// then can `T[][0]` be anything but `T`.
     pub arrays_have_numeric_members: bool,
@@ -7408,6 +7412,8 @@ impl<'s> Files<'s> {
             no_module_links: ModuleSymbolLinks::empty_in(arena),
             is_merged: false,
             has_symbols_to_combine: AtomicBool::new(false),
+            may_import_namespace_of_export_equals: AtomicBool::new(false),
+            disputed_synthetic_defaults: &[],
             memo,
             order: &[],
             ranks: &[],
@@ -9287,6 +9293,10 @@ impl<'s> Files<'s> {
                 || self.canonical(alias) != alias
                 || (self.trees(file).transient_symbols.iter()).any(|created| created.alias == id)
             {
+                if symbol.flags.contains(SymFlags::ALIAS) {
+                    self.may_import_namespace_of_export_equals
+                        .store(true, Ordering::Relaxed);
+                }
                 continue;
             }
             let Some(import) = self.namespace_import_of(alias) else {
@@ -9317,6 +9327,8 @@ impl<'s> Files<'s> {
                 continue;
             };
             if self.export(module, known::export_equals).is_some() {
+                self.may_import_namespace_of_export_equals
+                    .store(true, Ordering::Relaxed);
                 found.push(TransientCandidate::Unresolved(id));
                 continue;
             }
@@ -11040,6 +11052,80 @@ impl<'s> Files<'s> {
             .extend(parts.map(|part| part.file));
         let aliases = self.find_aliases_from_nested_export_collisions();
         self.aliases_from_nested_export_collisions = slice_in(&aliases, self.arena);
+        let disputed = self.find_disputed_synthetic_defaults();
+        self.disputed_synthetic_defaults = slice_in(&disputed, self.arena);
+    }
+
+    /// `module_value`, or the symbol it's a clone of.
+    fn module_value_before_cloning(&self, module: Sym) -> Sym {
+        let value = self.module_value(module);
+        self.target_of_module_clone(value).unwrap_or(value)
+    }
+
+    /// True if the namespace imports and `import()` calls of the program don't agree on whether the value of `module`
+    /// has a synthetic default. The type of the value caches the answer for the one that's checked first.
+    pub fn has_disputed_synthetic_default(&self, module: Sym) -> bool {
+        !self.disputed_synthetic_defaults.is_empty()
+            && (self.disputed_synthetic_defaults)
+                .binary_search(&self.module_value_before_cloning(module))
+                .is_ok()
+    }
+
+    fn find_disputed_synthetic_defaults(&self) -> Vec<Sym> {
+        let mut answers: FxHashMap<Sym, bool> = FxHashMap::default();
+        let mut disputed = Vec::new();
+        // Most programs have nothing to dispute, so skip the walk over their imports.
+        let calls_import_of_export_equals = |file: FileId| {
+            let calls = self.hir(file).specifier_uses.iter();
+            calls
+                .filter(|it| it.kind == SpecifierKind::ImportCall)
+                .any(|it| {
+                    self.module_of_specifier_as(file, it.spec, self.mode_of_import_call(file))
+                        .is_some_and(|m| self.export(m, known::export_equals).is_some())
+                })
+        };
+        if !self.options.module.is_node()
+            && !(self.may_import_namespace_of_export_equals).load(Ordering::Relaxed)
+            && !(self.order.iter()).any(|&file| calls_import_of_export_equals(file))
+        {
+            return disputed;
+        }
+        for has_export_equals in [true, false] {
+            // Without an `export =` a module is its own value, and only in Node's formats does the answer depend on the importer.
+            if !has_export_equals && answers.is_empty() && !self.options.module.is_node() {
+                break;
+            }
+            for &file in self.order.iter() {
+                let hir = self.hir(file);
+                let imports = hir.imports.iter().filter(|it| it.namespace.is_some());
+                let imports = imports.map(|it| {
+                    let mode = self.mode_of_import(file, it.mode);
+                    (it.spec, mode, self.emit_syntax_of_import(file))
+                });
+                let uses = hir.specifier_uses.iter();
+                let calls = uses.filter(|it| it.kind == SpecifierKind::ImportCall);
+                let calls = calls.map(|it| {
+                    let mode = self.mode_of_import_call(file);
+                    (it.spec, mode, self.emit_syntax_of_import_call(file))
+                });
+                for (spec, mode, usage) in imports.chain(calls) {
+                    let module = self.module_of_specifier_as(file, spec, mode);
+                    let Some(module) = module.filter(|&module| {
+                        self.export(module, known::export_equals).is_some() == has_export_equals
+                    }) else {
+                        continue;
+                    };
+                    let value = self.module_value_before_cloning(module);
+                    let answer = self.synthetic_default((file, usage), module).is_some();
+                    if *answers.entry(value).or_insert(answer) != answer {
+                        disputed.push(value);
+                    }
+                }
+            }
+        }
+        disputed.shared_sort_unstable();
+        disputed.dedup();
+        disputed
     }
 
     fn find_aliases_from_nested_export_collisions(&self) -> Vec<(Sym, FileId)> {

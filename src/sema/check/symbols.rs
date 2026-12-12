@@ -1662,6 +1662,9 @@ impl<'p, 's> Checker<'p, 's> {
         usage: impl crate::program::Usage,
         module: Sym,
     ) -> bool {
+        if self.files().has_disputed_synthetic_default(module) {
+            return self.has_disputed_synthetic_default_import_type(ty, usage, module);
+        }
         if let Some(&known) = self.synthetic_default_import_types.get(&ty) {
             return known;
         }
@@ -1672,6 +1675,27 @@ impl<'p, 's> Checker<'p, 's> {
                 .insert(ty, has_synthetic_default);
         }
         has_synthetic_default
+    }
+
+    /// The first use in program order decides.
+    fn has_disputed_synthetic_default_import_type(
+        &mut self,
+        ty: TypeId,
+        usage: impl crate::program::Usage,
+        module: Sym,
+    ) -> bool {
+        if let Some(known) = self.p.disputed_synthetic_defaults.get(&self.task, &ty) {
+            return known;
+        }
+        let scope = self.begin_scope();
+        let answer = self.can_have_synthetic_default(usage, module);
+        self.task.discard_unless_first(|| false);
+        match self.end_scope_by_counters(scope) {
+            Ok(stored) => {
+                (self.p.disputed_synthetic_defaults).insert(&self.task, ty, answer, stored)
+            }
+            Err(_) => answer,
+        }
     }
 
     /// `canHaveSyntheticDefault`. `resolveExportByName` of a module with `export =` looks up a

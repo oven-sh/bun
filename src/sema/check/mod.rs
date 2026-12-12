@@ -181,7 +181,7 @@ macro_rules! buffered_fields {
             identity_mappers identity_mappers_with_adopted base_types context_checked relations variances
             awaited_types mapped_prop_types reverse_mapped_cache optional_properties intersected_props
             union_properties union_objects intersection_objects keys_of_properties never_intersections mapped_targets inferred_constraints constraints plain_global_refs
-            equivalent_base_types type_param_constraints enum_values type_param_defaults
+            equivalent_base_types disputed_synthetic_defaults type_param_constraints enum_values type_param_defaults
             circular_type_param_defaults conditionals
             mapped_param_constraints
             expr_types flows_too_deep calls call_return_types call_diagnostics diagnostics_of_re_resolved_calls
@@ -616,6 +616,9 @@ pub struct Program<'s> {
     /// `CachedTypeKindEquivalentBaseType`
     equivalent_base_types:
         ById<TypeId, Option<TypeId>, buffered!(equivalent_base_types), &'s Session>,
+    /// `synthetic_default_import_types` of the modules with `Files::has_disputed_synthetic_default`.
+    disputed_synthetic_defaults:
+        ById<TypeId, bool, buffered!(disputed_synthetic_defaults), &'s Session>,
     /// `constraint_of_type_param` of a type parameter, once it is final.
     type_param_constraints:
         ById<TypeId, Option<TypeId>, buffered!(type_param_constraints), &'s Session>,
@@ -884,6 +887,7 @@ impl<'s> Program<'s> {
             constraints: ById::new_in(session),
             plain_global_refs: ById::new_in(session),
             equivalent_base_types: ById::new_in(session),
+            disputed_synthetic_defaults: ById::new_in(session),
             type_param_constraints: ById::new_in(session),
             enum_values: ByNodeIndirect::new_in(&enum_members, session),
             type_param_defaults: ById::new_in(session),

@@ -8340,6 +8340,10 @@
     "default": 800,
     "asan": 3500
   },
+  "cli/check/namespace-imports-that-disagree-about-a-default.test.ts": {
+    "default": 8000,
+    "asan": 30000
+  },
   "cli/check/names-in-merged-namespaces.test.ts": {
     "default": 2000,
     "asan": 9000

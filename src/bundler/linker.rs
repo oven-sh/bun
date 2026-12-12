@@ -64,7 +64,7 @@ mod hardcoded_module {
         .map(|a| Alias {
             path: a.path.as_bytes(),
             tag: a.tag,
-            node_builtin: a.node_builtin,
+            node_builtin: a.is_node_builtin(),
         })
     }
 }

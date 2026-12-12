@@ -406,8 +406,12 @@ pub(crate) struct Message {
 }
 
 impl Message {
-    /// `None` if `bytes` are no reply to `question`. `is_final`: a truncated reply is all there is.
-    pub(crate) fn receive(bytes: &[u8], question: &Question, is_final: bool) -> Option<Received> {
+    /// `None` if `bytes` are no reply to `question`. Over TCP a truncated reply is all there is.
+    pub(crate) fn receive(
+        bytes: &[u8],
+        question: &Question,
+        transport: Transport,
+    ) -> Option<Received> {
         let mut reader = Reader::new(bytes, 0);
         let [_, _, a, b, c, d, e, f, g, h, _, _] = reader.array::<HEADER_LEN>()?;
         let [flags, questions, answers, authorities] =
@@ -422,7 +426,7 @@ impl Message {
         if questions != 1 {
             return Some(Received::Malformed);
         }
-        if flags & FLAG_TRUNCATED != 0 && !is_final {
+        if flags & FLAG_TRUNCATED != 0 && transport == Transport::Udp {
             return Some(Received::Truncated);
         }
         let message = Self::parse(reader, question.kind, flags, answers, authorities);

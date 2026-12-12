@@ -1,0 +1,70 @@
+warning: `limit` always has the same value for a given `ceiling`, in all 3 places `Exceeded` is b$DIRlt. It is a stored copy of something `ceiling` decides
+  --> $DIR/derived_field.rs:15:1
+   |
+LL | pub struct Exceeded {
+   | ^^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/derived_field.rs:22:5
+   |
+LL | /     Exceeded {
+LL | |         ceiling: Ceiling::Words,
+LL | |         limit: MAX_WORDS,
+LL | |         wanted,
+LL | |     }
+   | |_____^
+   = help: add `fn limit(&self)` to `Ceiling` and delete the `limit` field
+   = note: `#[warn(derived_field)]` on by default
+
+warning: `remaining` always has the same value for a given `header`, in all 2 places `Entries` is b$DIRlt. It is a stored copy of something `header` decides
+  --> $DIR/derived_field.rs:56:1
+   |
+LL | pub struct Entries<'a> {
+   | ^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/derived_field.rs:63:5
+   |
+LL | /     Entries {
+LL | |         buf,
+LL | |         header: Header::Narrow,
+LL | |         remaining: None,
+LL | |     }
+   | |_____^
+   = help: add `fn remaining(&self)` to `Header` and delete the `remaining` field
+
+warning: `scale` always has the same value for a given `unit`, in all 2 places `Measure` is b$DIRlt. It is a stored copy of something `unit` decides
+  --> $DIR/derived_field.rs:262:1
+   |
+LL | pub struct Measure {
+   | ^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/derived_field.rs:268:5
+   |
+LL | /     Measure {
+LL | |         unit: Unit::Bytes,
+LL | |         scale: 1,
+LL | |     }
+   | |_____^
+   = help: add `fn scale(&self)` to `Unit` and delete the `scale` field
+
+warning: `remaining` always has the same value for a given `header`, in all 3 places `EntriesTwin` is b$DIRlt. It is a stored copy of something `header` decides
+  --> $DIR/derived_field.rs:339:1
+   |
+LL | pub struct EntriesTwin<'a> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: one of the constructions
+  --> $DIR/derived_field.rs:346:5
+   |
+LL | /     EntriesTwin {
+LL | |         buf,
+LL | |         header: HeaderTwin::Narrow,
+LL | |         remaining: None,
+LL | |     }
+   | |_____^
+   = help: add `fn remaining(&self)` to `HeaderTwin` and delete the `remaining` field
+
+warning: 4 warnings emitted
+

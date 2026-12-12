@@ -5,7 +5,7 @@ use crate::import_resolve::Resolvers;
 use crate::import_settings::Settings;
 use bun_core::strings;
 use bun_lint::language::Parser;
-use bun_lint::modules::Modules;
+use bun_lint::modules::{ModuleSystem, Modules};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
@@ -65,12 +65,15 @@ struct Context {
 /// The state upstream keeps across files. Upstream updates it with every file it lints, for editors. This doesn't.
 struct Prepared {
     context: Context,
-    /// If false, upstream throws, so nothing is reported.
-    is_listed: bool,
-    ignored_files: FxHashSet<Box<[u8]>>,
-    export_list: FxHashMap<Box<[u8]>, Arc<Exports>>,
+    /// If `None`, upstream throws, so nothing is reported.
+    listing: Option<Listing>,
     /// The same state for a different context.
     next: OnceLock<Box<Prepared>>,
+}
+
+struct Listing {
+    ignored_files: FxHashSet<Box<[u8]>>,
+    export_list: FxHashMap<Box<[u8]>, Arc<Exports>>,
 }
 
 /// One entry in a value of `importList`.
@@ -207,7 +210,7 @@ fn imports_from_itself<'a>(file: &'a File<'a>, path: &[u8], is_prepared: bool) -
     let (mut has_default, mut new_imports) = (false, FxHashMap::<&'a [u8], bool>::default());
     for stmt in file.body() {
         let StmtKind::Import(import) = stmt.kind() else { continue };
-        let resolved = resolvers.resolve(file, import.spec().bytes(), false);
+        let resolved = resolvers.resolve(file, import.spec().bytes(), ModuleSystem::Import);
         let Some(resolved_path) = resolved.file().filter(|it| !is_node_module(it)) else { continue };
         let is_itself = resolved_path == path;
         has_default |= is_itself && import.default().is_some();
@@ -250,9 +253,7 @@ impl NoUnusedModules {
     fn prepare<'a>(&self, file: &'a File<'a>) -> Prepared {
         let mut prepared = Prepared {
             context: Context::from_language(file.configured_language()),
-            is_listed: false,
-            ignored_files: FxHashSet::default(),
-            export_list: FxHashMap::default(),
+            listing: None,
             next: OnceLock::new(),
         };
         let (Some(modules), Some(maps)) = (file.modules(), ExportMaps::of(file)) else { return prepared };
@@ -269,8 +270,8 @@ impl NoUnusedModules {
         else {
             return prepared;
         };
-        prepared.is_listed = true;
-        prepared.ignored_files = ignored_files_list.into_iter().map(|it| it.path.into_boxed_slice()).collect();
+        let ignored_files: FxHashSet<Box<[u8]>> =
+            ignored_files_list.into_iter().map(|it| it.path.into_boxed_slice()).collect();
         let mut export_list: FxHashMap<Box<[u8]>, Exports> = FxHashMap::default();
         let mut import_list: Vec<Used<'a>> = Vec::new();
         for listed in src_file_list.into_iter().filter(|it| !is_node_module(&it.path)) {
@@ -302,7 +303,7 @@ impl NoUnusedModules {
                     import_list.push(Used { path: Cow::Owned(path), names: names.collect() });
                 }
                 // "build up export list only, if file is not ignored"
-                if prepared.ignored_files.contains(&listed.path[..]) {
+                if ignored_files.contains(&listed.path[..]) {
                     continue;
                 }
                 for key in maps.namespace_names(current_exports) {
@@ -322,7 +323,8 @@ impl NoUnusedModules {
                 }
             }
         }
-        prepared.export_list = export_list.into_iter().map(|(path, exports)| (path, Arc::new(exports))).collect();
+        let export_list = export_list.into_iter().map(|(path, exports)| (path, Arc::new(exports))).collect();
+        prepared.listing = Some(Listing { ignored_files, export_list });
         prepared
     }
 
@@ -345,10 +347,10 @@ impl NoUnusedModules {
     fn exports_of<'a>(&self, file: &'a File<'a>) -> Option<Arc<Exports>> {
         let modules = file.modules()?;
         let path = paths::portable(file.path(), file.path());
-        let prepared = self.prepared(file);
+        let listing = self.prepared(file).listing.as_ref()?;
         // A file outside `src` isn't in the list.
-        let exports = prepared.export_list.get(&path[..])?;
-        let is_exempt = prepared.ignored_files.contains(&path[..]) || file_is_in_pkg(modules, &path);
+        let exports = listing.export_list.get(&path[..])?;
+        let is_exempt = listing.ignored_files.contains(&path[..]) || file_is_in_pkg(modules, &path);
         (!is_exempt).then(|| Arc::clone(exports))
     }
 
@@ -431,9 +433,9 @@ impl Rule for NoUnusedModules {
         }
         if self.unused_exports {
             let (prepared, path) = (self.prepared(file), paths::portable(file.path(), file.path()));
-            if !prepared.is_listed
-                || prepared.ignored_files.contains(&path[..])
-                || imports_from_itself(file, &path, prepared.export_list.contains_key(&path[..]))
+            let Some(listing) = &prepared.listing else { return };
+            if listing.ignored_files.contains(&path[..])
+                || imports_from_itself(file, &path, listing.export_list.contains_key(&path[..]))
             {
                 return;
             }
@@ -444,6 +446,6 @@ impl Rule for NoUnusedModules {
             // espree's `Program` spans the whole text if there are no tokens.
             None => file.span(),
         };
-        cx.report(node, NO_EXPORTS).on_exit(true);
+        cx.report(node, NO_EXPORTS).when(When::Leaving);
     }
 }

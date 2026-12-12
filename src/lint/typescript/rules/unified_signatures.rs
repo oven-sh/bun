@@ -455,7 +455,7 @@ fn failure_string_start(file: &File<'_>, other: Option<Span>) -> String {
     match other {
         None => "These overloads can be combined into one signature".to_owned(),
         // oxlint doesn't say which one it is.
-        Some(_) if file.language().is_oxlint => {
+        Some(_) if file.language().is_oxlint() => {
             "This overload can be combined with another overload into one signature".to_owned()
         }
         Some(other) => format!(

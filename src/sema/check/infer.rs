@@ -7,6 +7,8 @@
 
 use super::*;
 use crate::bind::{Decl, ScopeKind};
+use crate::check::relate::RelationSide;
+use crate::check::services::SignatureKind;
 use crate::util::SharedSort;
 use smallvec::{SmallVec, smallvec};
 
@@ -820,10 +822,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if push != 0 {
             let stacks: [&[_]; 2] = [&n.source_stack, &n.target_stack];
-            if self.is_deeply_nested_type(source, stacks, true, 2, by_request) {
+            if self.is_deeply_nested_type(source, stacks, RelationSide::Source, 2, by_request) {
                 n.expanding |= 1;
             }
-            if self.is_deeply_nested_type(target, stacks, false, 2, by_request) {
+            if self.is_deeply_nested_type(target, stacks, RelationSide::Target, 2, by_request) {
                 cold_path();
                 n.expanding |= 2;
             }
@@ -1533,8 +1535,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.infer_from_properties(n, source, target);
-        self.infer_from_signatures(n, source, target, false);
-        self.infer_from_signatures(n, source, target, true);
+        self.infer_from_signatures(n, source, target, SignatureKind::Call);
+        self.infer_from_signatures(n, source, target, SignatureKind::Construct);
         self.infer_from_index_types(n, source, target);
     }
 
@@ -1929,7 +1931,7 @@ impl<'p, 's> Checker<'p, 's> {
         n: &mut Inference,
         source: TypeId,
         target: TypeId,
-        construct: bool,
+        kind: SignatureKind,
     ) {
         // FOR SPEED: few object types have signatures, and `signatures` stores a list for every
         // type it's called with. It doesn't resolve the members of a mapped type or of a reverse mapped type.
@@ -1937,11 +1939,11 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_mapped_or_reverse_mapped_type(source)
             && self
                 .members(source)
-                .is_some_and(|members| !members.has_signatures_of_kind(construct))
+                .is_some_and(|members| !members.has_signatures_of_kind(kind))
         {
             return;
         }
-        let source_signatures = self.signatures(source, construct);
+        let source_signatures = self.signatures(source, kind);
         let source_len = source_signatures.len();
         if source_len == 0 {
             return;
@@ -1950,7 +1952,7 @@ impl<'p, 's> Checker<'p, 's> {
         let return_only = matches!(self.data(source), TypeData::Synth(shape) if shape.literal == Literalness::Partial);
         // From the last signature to the first. If the source has fewer, its first signature is
         // paired with the remaining target signatures.
-        let target_signatures = self.signatures(target, construct);
+        let target_signatures = self.signatures(target, kind);
         for (i, &t) in target_signatures.iter().enumerate() {
             let source_index = (source_len + i).saturating_sub(target_signatures.len());
             self.infer_from_signature(n, source_signatures[source_index], t, return_only);
@@ -1963,7 +1965,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn instantiate_only_sig(
         &mut self,
         ty: TypeId,
-        construct: bool,
+        kind: SignatureKind,
         sig: SigId,
         mapper: MapperId,
     ) -> SigId {
@@ -1975,7 +1977,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => self.is_object_type(ty),
         };
         if has_cached_signatures {
-            let cached_signatures = self.signatures(ty, construct);
+            let cached_signatures = self.signatures(ty, kind);
             if let [only] = cached_signatures[..] {
                 return only;
             }
@@ -2075,7 +2077,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTypeAtPosition(source, i)`, and `getRestTypeAtPosition(source, ..)` for all remaining
         // positions.
         let requested = match tp.last() {
-            Some(last) if last.rest => usize::MAX,
+            Some(last) if last.is_rest() => usize::MAX,
             _ => tp.len(),
         };
         // `getParameterCount(source)`, then `getThisTypeOfSignature`, then `getTypeAtPosition`.
@@ -2467,7 +2469,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let adds_optional = self.mapped_optional_modifier(target) == MappedModifier::Add;
         let adds_readonly = self.mapped_origin(target).is_some_and(|(file, node, _)| {
-            self.mapped_decl(file, node).readonly == MappedModifier::Add
+            self.mapped_decl(file, node).readonly() == MappedModifier::Add
         });
         if let Some(info) = self
             .structured(members)
@@ -2615,10 +2617,10 @@ impl<'p, 's> Checker<'p, 's> {
             std::mem::take(&mut self.reverse_mapped_source_stack),
             std::mem::take(&mut self.reverse_mapped_target_stack),
         );
-        if self.is_deeply_nested_type(source, [&sources, &targets], true, 2, None) {
+        if self.is_deeply_nested_type(source, [&sources, &targets], RelationSide::Source, 2, None) {
             self.reverse_expanding |= 1;
         }
-        if self.is_deeply_nested_type(target, [&sources, &targets], false, 2, None) {
+        if self.is_deeply_nested_type(target, [&sources, &targets], RelationSide::Target, 2, None) {
             self.reverse_expanding |= 2;
         }
         (
@@ -2720,11 +2722,11 @@ impl<'p, 's> Checker<'p, 's> {
             },
             _ => LabeledDeclaration::NONE,
         };
-        let param_count = params.len() - usize::from(last.rest);
+        let param_count = params.len() - usize::from(last.is_rest());
         if pos < param_count {
             return label(&params[pos]);
         }
-        if !last.rest {
+        if !last.is_rest() {
             return LabeledDeclaration::NONE;
         }
         match self.data(last.ty) {

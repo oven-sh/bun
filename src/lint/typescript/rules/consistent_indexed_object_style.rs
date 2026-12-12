@@ -25,7 +25,7 @@ const PREFER_RECORD_SUGGESTION: &Message = &Message::new(
 ///
 /// oxlint doesn't check for comments.
 fn has_unpreserved_comments<'a>(file: &'a File<'a>, node: Span, preserved: [Option<TypeNode<'a>>; 2]) -> bool {
-    !file.language().is_oxlint
+    !file.language().is_oxlint()
         && file
             .comments_in(node)
             .any(|comment| preserved.iter().flatten().all(|target| !target.span().contains(comment.span())))
@@ -148,7 +148,7 @@ fn check_members<'a>(
         return;
     };
     // oxlint's `contains_convertible_index_signature`: of two nested ones it reports the inner one.
-    if cx.language().is_oxlint
+    if cx.language().is_oxlint()
         && !value.is_parenthesized()
         && let TypeKind::Object(inner) = value.kind()
         && inner.len() == 1
@@ -171,7 +171,7 @@ fn check_members<'a>(
         FixOrSuggest::Fix
     };
     // oxlint points at the index signature.
-    let report_span = if cx.language().is_oxlint { member.span() } else { at };
+    let report_span = if cx.language().is_oxlint() { member.span() } else { at };
     let fix = |fixer: Fixer<'a>| {
         if interface.is_some_and(is_declared_again) {
             return None;
@@ -226,7 +226,7 @@ impl ConsistentIndexedObjectStyle {
         let should_fix = matches!(key.kind(), TypeKind::Keyword(Keyword::String | Keyword::Number | Keyword::Symbol));
         let fix_or_suggest = match should_fix && !has_unpreserved_comments(cx.file(), ty.span(), [Some(key), Some(value)]) {
             true => FixOrSuggest::Fix,
-            false if cx.language().is_oxlint => FixOrSuggest::None,
+            false if cx.language().is_oxlint() => FixOrSuggest::None,
             false => FixOrSuggest::Suggest,
         };
         get_fix_or_suggest(
@@ -255,7 +255,7 @@ impl ConsistentIndexedObjectStyle {
         // oxlint only looks for a cycle if the mapped type is the alias's whole type.
         let is_whole_alias = matches!(ty.parent(), Node::Stmt(_)) && !ty.is_parenthesized();
         if let Some(alias) = find_parent_declaration(ty)
-            && (is_whole_alias || !cx.language().is_oxlint)
+            && (is_whole_alias || !cx.language().is_oxlint())
             && let Some(super_var) = Node::Type(ty).scope().resolve_name(alias.name().name())
         {
             let is_circular = match ty.parent() {

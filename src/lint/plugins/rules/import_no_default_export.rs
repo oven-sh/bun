@@ -24,14 +24,14 @@ impl Rule for NoDefaultExport {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // oxlint uses its module record, which keeps a single default export.
-        if file.language().is_oxlint { On::new().finish() } else { On::new().stmts(&EXPORTS) }
+        if file.language().is_oxlint() { On::new().finish() } else { On::new().stmts(&EXPORTS) }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let language = file.language();
         // oxlint ignores the configured source type.
         let source_type = language.parser_source_type.unwrap_or(language.source_type);
-        (language.is_oxlint || source_type == SourceType::Module).then_some(())
+        (language.is_oxlint() || source_type == SourceType::Module).then_some(())
     }
 
     fn stmt<'a>(&self, stmt: Stmt<'a>, cx: &mut Cx<'a, Self>) {

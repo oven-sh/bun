@@ -246,15 +246,15 @@ fn report<'a>(
 
     // The `|` or `&` and the parentheses around the constituent are removed with it. tsgolint's constituent is the
     // parenthesized type, which is removed whole, including comments and line breaks inside its parentheses.
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     let mut removed: SmallVec<[Span; 8]> = SmallVec::new();
-    removed.push(match is_oxlint {
-        true => constituent_node.outer_span(),
-        false => constituent_node.span(),
+    removed.push(match tool {
+        Tool::Oxlint => constituent_node.outer_span(),
+        Tool::Eslint => constituent_node.span(),
     });
     // tsgolint removes the `|` or `&` after the constituent if its scanner sees none before it.
     let outer = constituent_node.outer_span();
-    let is_before_unseen = is_oxlint
+    let is_before_unseen = tool == Tool::Oxlint
         && is_separator_before_unseen(file, Span::new(parent.start, outer.start))
         && file.token_after(outer).is_some_and(|token| is_union_or_intersection_token(&token));
     let before_union_or_intersection_token = match is_before_unseen {
@@ -286,7 +286,7 @@ fn report<'a>(
         }
     };
     let mut end = constituent_node.span().end;
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         removed.extend(bracket_before_tokens.map(|token| token.span()));
         for token in bracket_after_tokens {
             end = token.end();
@@ -295,19 +295,19 @@ fn report<'a>(
     }
 
     // oxlint points at the first of the two. tsgolint's constituent is the parenthesized type.
-    let report_span = match (is_oxlint, previous) {
-        (true, Some((_, previous))) => previous.outer_span(),
-        (true, None) => constituent_node.outer_span(),
-        (false, _) => Span::new(constituent_node.span().start, end),
+    let report_span = match (tool, previous) {
+        (Tool::Oxlint, Some((_, previous))) => previous.outer_span(),
+        (Tool::Oxlint, None) => constituent_node.outer_span(),
+        (Tool::Eslint, _) => Span::new(constituent_node.span().start, end),
     };
     let mut report = cx.report(report_span, message).comments_apply_at(constituent_node.outer_span());
     if let Some((union_or_intersection, previous)) = previous {
         // tsgolint 7.0 prints it with its parentheses and everything before it, starting at the end of the previous
         // token.
         let (file, outer) = (previous.file(), previous.outer_span());
-        let text = match file.language().is_oxlint {
-            true => file.slice(Span::new(file.end_of_token_before(outer.start), outer.end)),
-            false => previous.text(),
+        let text = match file.language().tool() {
+            Tool::Oxlint => file.slice(Span::new(file.end_of_token_before(outer.start), outer.end)),
+            Tool::Eslint => previous.text(),
         };
         report = report.data("type", union_or_intersection).data("previous", text).labels_with(|labels| {
             labels.first(format!("Type '{}' is first declared here.", bstr::BStr::new(file.slice(outer))));
@@ -342,7 +342,7 @@ impl<'a> Constituents<'a> {
 
         // Compare the syntax first, which is cheaper than getting the type. tsgolint 7.0 only compares the types, and
         // `{ a: 1 } | { a: 1 }` are two types.
-        if !cx.language().is_oxlint
+        if !cx.language().is_oxlint()
             && let Some(&previous) = self.unique_constituents.iter().find(|it| is_repeated_by(**it, constituent_node))
         {
             report_duplicate(previous);
@@ -389,12 +389,12 @@ impl NoDuplicateTypeConstituents {
         // tsgolint only checks for the question token, and only a constructor has parameter properties.
         let is_optional_parameter_type = tag == TypeTag::Union
             && matches!(parent, Node::Param(param) if param.is_optional()
-                && match cx.language().is_oxlint {
-                    true => {
+                && match cx.language().tool() {
+                    Tool::Oxlint => {
                         !(param.is_parameter_property()
                             && param.func().is_some_and(|func| func.kind() == FnKind::Constructor))
                     }
-                    false => {
+                    Tool::Eslint => {
                         param.pat().tag() == PatTag::Ident
                             && !param.is_rest()
                             && !param.is_parameter_property()

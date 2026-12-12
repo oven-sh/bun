@@ -8,6 +8,7 @@ use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The source span of a decorator.
 #[derive(Copy, Clone)]
@@ -72,8 +73,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: self.atoms().intern(name),
             ty,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         });
         self.types().intern_synth_sig(SynthSig {
@@ -82,7 +82,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -94,7 +94,7 @@ impl<'p, 's> Checker<'p, 's> {
         ret: TypeId,
     ) -> TypeId {
         let signature = self.synthetic_signature(this, params, ret);
-        self.type_of_signature(signature, false)
+        self.type_of_signature(signature, SignatureKind::Call)
     }
 
     /// `tryCreateTypeReference` for the global type `name`, whose resolver has `reportErrors`.
@@ -770,8 +770,8 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) {
             return any_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }
@@ -803,7 +803,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => self.sig_params_with_first(sig, 0),
                 };
                 Self::min_args(&params) == 0
-                    && !params.last().is_some_and(|p| p.rest)
+                    && !params.last().is_some_and(|p| p.is_rest())
                     && params.len() < self.decorator_argument_count(file, owner, &params)
             })
         {
@@ -820,7 +820,7 @@ impl<'p, 's> Checker<'p, 's> {
                 2349,
                 e,
                 apparent,
-                (false, false),
+                (SignatureKind::Call, false),
                 Some(head),
             );
             return any_signature;

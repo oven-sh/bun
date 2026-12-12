@@ -16,7 +16,7 @@ use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{Host, displayed_path, parent_directory, typescript_path};
+use bun_sema::resolve::{CaseSensitivity, Host, displayed_path, parent_directory, typescript_path};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
@@ -153,7 +153,11 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let built = executable.and_then(|it| Some(bun_sys::stat(it.ok()?).ok()?.st_mtime));
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
-            (request.cwd, request.threads, host.is_case_sensitive()),
+            (
+                request.cwd,
+                request.threads,
+                host.case_sensitivity() == CaseSensitivity::Sensitive,
+            ),
             (
                 options.is_build,
                 options.is_only_checked,
@@ -471,6 +475,10 @@ impl Check<'_> {
         found: &Found,
         index_of: &[u32],
     ) -> Option<Report> {
+        enum DiagnosticList {
+            Semantic,
+            Declaration,
+        }
         let files = &mut state.files;
         let reported_once: Vec<u64> = files.iter().map(|it| it.facts.reported_once).collect();
         let is_repeated = files.iter().any(|it| it.has(IS_PENDING));
@@ -502,7 +510,10 @@ impl Check<'_> {
             let facts = &mut files.get_mut(index_of[id.idx()] as usize)?.facts;
             facts.reported_once = hash_of(&(facts.reported_once, REPORTS_ONCE));
         }
-        for (lists, is_semantic) in [(&found.semantic, true), (&found.declaration, false)] {
+        for (lists, kind) in [
+            (&found.semantic, DiagnosticList::Semantic),
+            (&found.declaration, DiagnosticList::Declaration),
+        ] {
             let encode = |at: usize| state::encode_diagnostics(&lists[at]);
             for (list, bytes) in
                 lists
@@ -523,9 +534,9 @@ impl Check<'_> {
                     .extend(related.map(|it| hash_of_bytes(&it.path)));
                 results.related.shared_sort_unstable();
                 results.related.dedup();
-                match is_semantic {
-                    true => results.semantic.to_mut().extend(bytes),
-                    false => results.declaration.to_mut().extend(bytes),
+                match kind {
+                    DiagnosticList::Semantic => results.semantic.to_mut().extend(bytes),
+                    DiagnosticList::Declaration => results.declaration.to_mut().extend(bytes),
                 }
             }
         }

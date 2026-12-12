@@ -965,8 +965,9 @@ const _: () = assert!(size_of::<StoredShape<'static>>() == 64);
 ///   is cached for the type of one inference, for its reverse mapped types and for what is instantiated with them, is
 ///   not what another inference for the same type parameters finds.
 ///
-/// The rank is in the low bits, so a type of round 0 hashes and sorts by its rank alone.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+/// The rank is in the low bits, so a type of round 0 hashes and sorts by its rank alone. The order is that in which
+/// tsgo creates the types of one literal in one `resolveCall`: every type of a round before those of the next.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct Occurrence(u32);
 
 impl Occurrence {

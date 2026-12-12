@@ -96,6 +96,13 @@ const cases: Record<string, [text: string, errors: string[]]> = {
     `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { kk: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\nconst r = new C({ w: { kk: [1, 2] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,
     ["(9,7): error TS2322: Type '{ kk: number[]; } | { kk: [number, number]; }' is not assignable to type 'number'."],
   ],
+  // A spread of a union creates two types in each inference. Both types of one inference come before those of the next.
+  "spreads-in-a-union.ts": [
+    `declare class C<S, U> {\n  constructor(o: { w: S } & { w: { kk: [unknown, unknown] } }, cb: (s: S) => U, n: number);\n  constructor(o: { w: S }, cb: (s: S) => number, n: unknown);\n  s: S;\n  u: U;\n}\ndeclare function either<A, B>(a: A, b: B): A | B;\ndeclare const ab: { a: 1 } | { b: 2 };\nconst r = new C({ w: { ...ab, kk: [1, 2] } }, s => s, 0 as any);\nconst e: number = either(r.s, r.u);`,
+    [
+      "(10,7): error TS2322: Type '{ a: 1; kk: number[]; } | { b: 2; kk: number[]; } | { a: 1; kk: [number, number]; } | { b: 2; kk: [number, number]; }' is not assignable to type 'number'.",
+    ],
+  ],
   // Nothing is checked twice here, and tsc reports this one.
   "without-a-mapped-type.ts": [
     `declare function f(x: string): void;\ndeclare function f<S extends { x: unknown }>(o: { x: { q: S["x"]; r: () => S["x"] extends number ? number : never } }): S;\nf({ x: { q: 1, r: () => 1 } });`,

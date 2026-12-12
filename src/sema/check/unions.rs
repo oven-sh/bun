@@ -3137,7 +3137,7 @@ impl<'p, 's> Checker<'p, 's> {
                         Some(self.position_in_program_order(file, pos))
                     };
                     some_first(node(x), node(y))
-                        .then_with(|| x.occurrence.rank().cmp(&y.occurrence.rank()))
+                        .then_with(|| x.occurrence.cmp(&y.occurrence))
                         .then_with(|| types(l, m))
                         .then_with(|| types(r, s))
                 }

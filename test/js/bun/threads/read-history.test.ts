@@ -143,3 +143,67 @@ test("bun:sqlite binds every element of an array that is being sealed", async ()
       console.log(wrong);`;
   expect(await run(bunExe(), "--useJSThreads", "-e", text)).toEqual(nothingWrong);
 });
+
+describe("for-in", () => {
+  // In each round three threads test `isWrong` of a fresh `object` until the main one has done `change`, and then `isWrongAfter`.
+  const race = ({ make, change, isWrong, isWrongAfter = "false", readsBefore = 0, objectsBefore = 0 }) => `
+      const state = new Int32Array(96), isOver = 0, begun = 16, ready = 32, changed = 48, done = 64;
+      function keysOf(object) { let keys = ""; for (const key in object) keys += key; return keys; }
+      const names = Array.from({ length: 200 }, (_, i) => "n" + i);
+      const fresh = round => { ${make}; return object; }, box = { latest: fresh(0) };
+      for (let i = 0; i < ${objectsBefore}; i++) box.latest = fresh(-i);
+      const threads = [0, 1, 2].map(me => new Thread(() => {
+        for (let round = 1, wrong = 0; ; round++) {
+          while (Atomics.load(state, begun) !== round) if (Atomics.load(state, isOver)) return wrong;
+          const object = box.latest, count = test => { try { wrong += test(); } catch (error) { wrong = String(error); } };
+          for (let i = 0; i < ${readsBefore}; i++) count(() => ${isWrong});
+          Atomics.add(state, ready, 1);
+          do count(() => ${isWrong}); while (Atomics.load(state, changed) !== round);
+          count(() => ${isWrongAfter});
+          Atomics.add(state, done, 1);
+        }
+      }));
+      for (let round = 1, end = Date.now() + 500; round < 14 || Date.now() < end; round++) {
+        const object = box.latest = fresh(round);
+        Atomics.store(state, begun, round);
+        while (Atomics.load(state, ready) !== 3 * round);
+        for (let delay = round * 97 % 4999; delay--; ) Atomics.load(state, isOver);
+        ${change};
+        Atomics.store(state, changed, round);
+        while (Atomics.load(state, done) !== 3 * round);
+      }
+      Atomics.store(state, isOver, 1);
+      console.log(threads.reduce((sum, thread) => sum + thread.join(), 0));`;
+
+  const eachField = (text: (index: number) => string) => Array.from({ length: 23 }, (_, i) => text(i)).join(" ");
+  const cases = {
+    // An object gets a key order of its own once its layout has no numbered ones left. Readers share a lock once they have contended for it.
+    "leaves the key order alone while other threads list the keys": {
+      make: `const object = {};
+        for (let i = 0, seed = round; i < 40; i++) {
+          switch ((seed = Math.imul(seed, 1103515245) + 12345 >>> 0) % 23) { ${eachField(i => `case ${i}: object.f${i} = 1; break;`)} }
+        }
+        ${eachField(i => `delete object.f${i};`)}
+        object.last = 1`,
+      objectsBefore: 1000,
+      readsBefore: 100,
+      change: `if (keysOf(object) !== "last") console.log("wrong keys")`,
+      isWrong: `me ? Object.keys(object).join() !== "last" : Object.values(object).join() !== "1"`,
+    },
+    "finds a key that a dictionary among the prototypes got during an earlier loop": {
+      make: `const prototype = structuredClone({}), object = { __proto__: prototype, a: 1 };
+        object[names[0] + "extra"] = 1;
+        for (const name of names) prototype[name] = 1;
+        delete prototype[names[0]]`,
+      change: "Object.getPrototypeOf(object).field = 1",
+      isWrong: `!keysOf(object).startsWith("an0extran1")`,
+      isWrongAfter: `keysOf(object) !== "an0extra" + names.slice(1).join("") + "field"`,
+    },
+  };
+
+  test.each(Object.keys(cases))(
+    "%s",
+    async name => expect(await compileAndRun(race(cases[name]))).toEqual(nothingWrong),
+    120_000,
+  );
+});

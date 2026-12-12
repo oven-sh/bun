@@ -533,7 +533,11 @@ new One().get(), new Two().get();
   "alias.cjs": `var owner = require("./owner.cjs");
 Object.defineProperty(exports, "read", { enumerable: true, get: function () { return owner.read; } });
 `,
-  "reads.js": `export { read } from "./alias.cjs";\nexport { limit } from "./held.cjs";\n`,
+  "unlisted.cjs": `const own = 1;\nObject.defineProperty(exports, "read", { get() { return own; } });\n`,
+  "reads.js": `export { read } from "./alias.cjs";
+export { limit } from "./held.cjs";
+export const unlisted = require("./unlisted.cjs").read;
+`,
   "minified.cjs": `var a, call = (a = require("./call.cjs")) && a.__esModule ? a : { default: a };
 (0, call.default)();
 `,
@@ -745,11 +749,6 @@ test("the text of a function that is counted does what the function does", async
   expect(compiled.exitCode).toBe(0);
 });
 
-test("an import finds a getter that is not enumerable, as it does without --coverage", async () => {
-  const project = { ...shortcuts, "alias.cjs": shortcuts["alias.cjs"].replace("enumerable: true, ", "") };
-  expect((await report(["--aot"], "", project)).exitCode).toBe(0);
-});
-
 async function compile(dir: String, said: RegExp, ...flags: string[]) {
   await using proc = spawn({
     cmd: [bunExe(), "test", "--aot", ...flags],
@@ -888,22 +887,31 @@ test("the build holds what a field or a default loads", async () => {
   const replaced = ["abs", "ceil", "floor", "max", "min"];
   using dir = tempDir("aot-coverage-held", {
     ...Object.fromEntries(replaced.map(it => [`${it}.cjs`, `Math.${it} = () => "${it}";`])),
-    "held.cjs": `function named(name) { require(name); }
-    class Held { itself = require; written = name => require(name); mentioned = named; }
-    function declared(load = require) { load("./max.cjs"); }
-    String(require);
+    "declared.json": "1",
+    "called.json": "2",
+    ...Object.fromEntries(["a", "b", "c"].map(it => [`${it}.cjs`, ""])),
+    "taken.cjs": `let owner; [owner = module] = []; owner.require("./min.cjs");`,
+    "returned.cjs": `const owner = () => module; owner().require("./a.cjs");`,
+    "defaults.cjs": `function declared(load = require) { load("./b.cjs"); }
+    String(require), declared(), ((load = require) => load("./c.cjs"))();`,
+    "held.cjs": `const { createRequire } = require("node:module");
+    function named(name) { require(name); }
+    class Held { itself = require; written = name => require(name); mentioned = named; owner = module; }
+    function declared(from = __filename) { createRequire(from)("./declared.json"); }
     new Held().itself("./abs.cjs");
     new Held().written("./ceil.cjs");
     new Held().mentioned("./floor.cjs");
+    new Held().owner.require("./max.cjs");
     declared();
-    ((load = require) => load("./min.cjs"))();
+    ((from = __filename) => createRequire(from)("./called.json"))();
     console.error("said", ${replaced.map(it => `Math.${it}(1)`)});`,
-    "held.test.js": `require("./held.cjs");`,
+    "held.test.js": ["taken", "returned", "defaults", "held"].map(it => `require("./${it}.cjs");`).join(""),
   });
-  expect(await compile(dir, /^said .*|Cannot assign to \S+/gm, "--coverage")).toEqual({
-    said: ["said abs ceil floor max min"],
-    exitCode: 0,
-  });
+  const said = /scan of \d+ files|^said .*|Cannot assign to \S+/gm;
+  const [uncounted, counted] = await Promise.all([compile(dir, said), compile(dir, said, "--coverage")]);
+  expect(uncounted.said?.at(-1)).toBe("said abs ceil floor max min");
+  expect(counted).toEqual(uncounted);
+  expect(counted.exitCode).toBe(0);
 });
 
 test("a file that a default writes is loaded as it was written", async () => {

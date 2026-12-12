@@ -60,6 +60,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/mocked-file-that-imports-a-missing-file.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/names-of-classes-in-called-factories.test.ts": {
     "default": 2500,
     "asan": 10000

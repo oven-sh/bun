@@ -6807,12 +6807,12 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     // What a preload loaded and its mock has patched is put aside unpatched. The end of the test file patches it again.
     if (keepsLoadedModule && remainsOriginal && isInNodeModules(specifier) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload)
         JSC::AOT::noteRequirersBehindMock(globalObject, *loaded.compiledModule);
-    if (keepsLoadedModule && (!remainsOriginal || mock->spy || isInNodeModules(specifier)) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && (JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload || (previous->exportsOfPatch && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::EarlierTestFile))) {
+    if (keepsLoadedModule && (!remainsOriginal || mock->spy) && previous && previous->state == JSModuleMock::State::Settled && loaded.compiledModule && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && JSC::AOT::wasPatchedAfterEvaluation(globalObject, *loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && (JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::Preload || (previous->exportsOfPatch && !isInNodeModules(specifier) && JSC::AOT::evaluatedBy(globalObject, *loaded.compiledModule) == JSC::AOT::LoadedBy::EarlierTestFile))) {
         JSC::AOT::tellIfImportersKeepPatch(globalObject, *loaded.compiledModule);
         JSC::AOT::didRemoveMock(globalObject, *loaded.compiledModule, JSC::AOT::RetainedOriginalPolicy::Keep, false, false);
         RETURN_IF_EXCEPTION(scope, {});
         // In `bun test` what imported the file before goes on reading the patch, and require() gets the file's own exports.
-        if (auto* patch = previous->exportsOfPatch.get()) {
+        if (auto* patch = isInNodeModules(specifier) ? nullptr : previous->exportsOfPatch.get()) {
             JSObject* exports = esmExportsOfCommonJSExports(globalObject, JSC::AOT::moduleExports(globalObject, *loaded.compiledModule));
             RETURN_IF_EXCEPTION(scope, {});
             globalObject->onLoadPlugins.exportsOfFilesPatchedForImporters.set(specifier, JSC::Strong<JSC::JSObject> { vm, exports });
@@ -7916,6 +7916,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
     Bun::willResetModules(globalObject, callFactoriesAgain ? "jest.resetModules()"_s : "vi.resetModules()"_s, evict.exceptPackages);
     RETURN_IF_EXCEPTION(scope, {});
     globalObject->onLoadPlugins.compiledImportersLinkedBeforeMocks.removeAllMatching([&](const auto& linked) { return !evict.exceptPackages || !isInNodeModules(linked.importer); });
+    globalObject->onLoadPlugins.exportsOfFilesPatchedForImporters.removeIf([&](const auto& kept) { return !evict.exceptPackages || !isInNodeModules(kept.key); });
     forEachPreloadMock(globalObject, [&](JSModuleMock* mock) {
         if (mock->isUnderActualKey && !(evict.exceptPackages && isInNodeModules(mock->specifier->tryGetValue().data)))
             mock->wasRemovedByReset = std::exchange(mock->isUnderActualKey, false);

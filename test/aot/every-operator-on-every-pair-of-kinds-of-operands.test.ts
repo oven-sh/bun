@@ -10,6 +10,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { built, spawned, told } from "./harness/commands";
+import { removedAtTheEnd } from "./harness/run";
 import { afterAll } from "./harness/default-timeout";
 import { describe, test } from "./supported";
 
@@ -115,6 +116,7 @@ describe.concurrent("an operator gives what it gives under plain Bun, whatever k
   for (const name of Object.keys(programs)) {
     test(name, async () => {
       const executable = join(folder, isWindows ? `${name}.exe` : name);
+      await using _ = removedAtTheEnd(executable);
       built(
         await spawned(
           [bunExe(), "build", "--compile", "--aot", `./${name}.js`, "--outfile", executable],

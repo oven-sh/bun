@@ -51878,6 +51878,14 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-field-given-values-of-another-type-is-read-as-plain-bun-reads-it.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/the-length-of-a-subclass-of-a-typed-array-is-what-plain-bun-says.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-helper-mocks-what-is-loaded-beside-it.test.ts": {
     "default": 5000,
     "asan": 14000

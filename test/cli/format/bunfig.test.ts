@@ -757,6 +757,38 @@ function f() {}
 `,
     ],
     [
+      "a list that's indented by four columns right below the first line stays a list",
+      `/**
+ * @description Supported options:
+ *     - foo
+ *     - bar
+ */
+function f() {}
+
+/**
+ * @returns {string} Options:
+ *       - foo
+ *       - bar
+ */
+function g() {}
+`,
+      `/**
+ * Supported options:
+ *
+ * - Foo
+ * - Bar
+ */
+function f() {}
+
+/**
+ * @returns {string} Options:
+ * - foo
+ * - bar
+ */
+function g() {}
+`,
+    ],
+    [
       "a backtick in another language isn't the start of a template literal",
       `/**
  * @example

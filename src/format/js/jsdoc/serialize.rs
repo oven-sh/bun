@@ -59,7 +59,7 @@ impl JsdocFormatter<'_> {
                 effective_tags.push((tag, normalized_kind));
                 continue;
             }
-            let parsed = dedent_description(&tag.comment().parsed_preserving_whitespace(), 0);
+            let parsed = dedent_description(&tag.comment().parsed_preserving_whitespace());
             let parsed = strings::trim_unicode_whitespace(&parsed);
             if !parsed.is_empty() {
                 if !merged_description.is_empty() {

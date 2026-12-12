@@ -102,9 +102,8 @@ fn dedent_code(code: &[u8]) -> Vec<u8> {
     result
 }
 
-/// Returns the description `raw` of a tag, without the indentation that its lines share. Each line after the first is
-/// indented by `continuation` columns once it's formatted.
-pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
+/// Returns the description `raw` of a tag, without the indentation that its lines share.
+pub(super) fn dedent_description(raw: &[u8]) -> Vec<u8> {
     let raw = strings::trim_unicode_whitespace_end(raw);
     // The description starts on the line after the tag's.
     let first_line = (strings::split(raw, b"\n").skip(1))
@@ -122,15 +121,12 @@ pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
         .filter(|line| !strings::is_all_unicode_whitespace(line))
         .map(indentation)
         .min();
-    // Four more columns make a block of code, which is in another paragraph unless it was already formatted. Otherwise
-    // the lines line up with the first.
+    // Four more columns make a block of code, but only in another paragraph. Otherwise the lines line up with the first.
     let is_next_paragraph = lines(rest)
         .next()
         .is_some_and(strings::is_all_unicode_whitespace);
     let indent = match shared {
-        Some(shared) if shared == continuation + 4 || (shared >= 4 && is_next_paragraph) => {
-            shared - 4
-        }
+        Some(shared) if shared >= 4 && is_next_paragraph => shared - 4,
         _ => usize::MAX,
     };
     [first, b"\n", &dedent_lines(rest, indent)].concat()
@@ -139,7 +135,7 @@ pub(super) fn dedent_description(raw: &[u8], continuation: usize) -> Vec<u8> {
 /// Returns the description `raw` with its empty lines and indentation if those mean something in Markdown: there are
 /// several paragraphs, code or a nested list. prettier-plugin-jsdoc drops them after most tags.
 fn description_with_blocks(raw: &[u8]) -> Option<Vec<u8>> {
-    let description = dedent_description(raw, JsdocFormatter::CONTINUATION_INDENT.len());
+    let description = dedent_description(raw);
     if !strings::contains_char(&description, b'\n') {
         return None;
     }

@@ -1582,7 +1582,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // We cannot unwrap a require wrapped in a try/catch because
                     // import statements cannot be wrapped in a try/catch and
                     // require cannot return a promise.
-                    && !handles_import_errors;
+                    && !handles_import_errors
+                    // require() of a JSON file returns its value, not a module namespace.
+                    && !(self.options.features.target_has_require
+                        && strings::has_suffix_comptime(pathname, b".json"));
 
                 if should_unwrap_require {
                     let import_record_index = self.add_import_record_by_range_and_path(

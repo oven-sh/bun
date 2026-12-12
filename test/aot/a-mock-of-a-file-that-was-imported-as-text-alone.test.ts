@@ -5,8 +5,15 @@ import { test } from "./supported";
 
 async function linesOf(project: Record<string, string>, ...flags: string[]) {
   using dir = tempDir("aot-a-mock-of-a-file-imported-as-text", project);
-  const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags], String(dir), { ...bunEnv, NO_COLOR: "1" });
-  return { lines: stdout.split("\n").filter(line => line.startsWith("SAID")), exitCode, stderr: exitCode === 0 ? "" : stderr };
+  const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags], String(dir), {
+    ...bunEnv,
+    NO_COLOR: "1",
+  });
+  return {
+    lines: stdout.split("\n").filter(line => line.startsWith("SAID")),
+    exitCode,
+    stderr: exitCode === 0 ? "" : stderr,
+  };
 }
 
 const asks: [what: string, text: string][] = [

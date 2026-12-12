@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 import { canTrim } from "../bundler/compile-trim-features";
 import { unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
@@ -24,14 +25,14 @@ const programs: Record<string, [text: string, printed: string]> = {
   for (const [what, [text, printed]] of Object.entries(programs)) {
     test(what, async () => {
       using dir = tempDir("aot-trim-static", { "main.mjs": `${text}\n` });
-      const executable = process.platform === "win32" ? "x.exe" : "x";
+      const executable = isWindows ? "x.exe" : "x";
       const built = await run(
         [bunExe(), "build", "--compile", "--aot", "--trim", "main.mjs", "--outfile", executable],
         String(dir),
         bunEnv,
       );
       expect(built.exitCode).toBe(0);
-      const ran = await run([`${dir}/${executable}`], String(dir), bunEnv);
+      const ran = await run([join(String(dir), executable)], String(dir), bunEnv);
       expect(ran.stdout).toBe(printed + "\n");
       expect(ran.exitCode).toBe(0);
     });

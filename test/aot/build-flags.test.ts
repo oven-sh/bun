@@ -222,6 +222,18 @@ export declare const jsx: (tag: string, props: object) => string; export declare
     files: { "main.ts": namesOfExpressions },
     prints: '["","","g","D","",""] k m held ""\n',
   },
+  "--minify-syntax, names of expressions that are exported as default": {
+    flags: ["--minify-syntax"],
+    files: {
+      "main.ts": `import * as one from "./one"; import * as two from "./two"; import * as three from "./three";
+const nameOf = (x: any) => x.default.name;
+console.log(nameOf(one), nameOf(two), nameOf(three));`,
+      "one.ts": `export default (function f() {});`,
+      "two.ts": `export default (class C {});`,
+      "three.ts": `export default (async function g() {} as any);`,
+    },
+    prints: "f C g\n",
+  },
   "--minify-syntax, --keep-names": {
     flags: ["--minify-syntax", "--keep-names"],
     files: { "main.ts": namesOfExpressions },

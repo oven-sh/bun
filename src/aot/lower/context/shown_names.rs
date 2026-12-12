@@ -8,7 +8,7 @@ use bun_sema::bind::{
     Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
 };
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind, StmtKind};
 use bun_sema::program::FileId;
 use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
@@ -239,6 +239,7 @@ impl FileLowering<'_, '_, '_, '_> {
             && (!options.lists_names_in_map || self.is_value_of_key(value))
             && own_name.is_some()
             && self.bound.has_runtime_value(own_name)
+            && !self.is_exported_as_default(value)
             && !self.stands_around_eval(own_name)
             && !self.is_declared_in_known_evaluation(own_name)
             && !self.reads_own_name(value, own_name)
@@ -256,6 +257,20 @@ impl FileLowering<'_, '_, '_, '_> {
             .map(|own| self.bound.runtime_parent_scope(self.hir, own));
         let mut scopes = [Some(own), outer].into_iter().flatten();
         scopes.any(|scope| scope.is_none() || around_evals.binary_search(&scope).is_ok())
+    }
+
+    /// `export default (function f() {})`: the bundler calls the variable that holds the function `f`.
+    fn is_exported_as_default(&self, mut value: ExprId) -> bool {
+        let hir = self.hir;
+        loop {
+            match self.bound.parent_of_expr(value) {
+                Parent::Expr(above) if hir.skip_type_assertions(above) != above => value = above,
+                Parent::Stmt(statement) => {
+                    return matches!(hir[statement].kind, StmtKind::ExportDefault(_));
+                }
+                _ => return false,
+            }
+        }
     }
 
     fn is_value_of_key(&self, value: ExprId) -> bool {

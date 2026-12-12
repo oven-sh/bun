@@ -349,3 +349,77 @@ export {};
 if (import.meta.main) {
   console.log((process.argv[4] ? generateLoops : generate)(Number(process.argv[2]), Number(process.argv[3])));
 }
+
+// The back end gives a read another form by what its one user is. No thread writes while these run, so the interpreter gives the answers.
+export function generateUses(seed: number, count: number) {
+  const random = randomFrom(seed);
+  const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
+  const uses = [
+    "t += view[$]",
+    "box.any = $",
+    "t += $ | 0",
+    "t += $ * 2",
+    "t += $ >>> 1",
+    "if ($) t++",
+    "if ($ < i) t++",
+    "if ($ === undefined) t++",
+    "t += $ ?? 7",
+    "view[8 + (i & 7)] = $",
+    "reals[i & 7] = $",
+    "t += Math.floor($)",
+    "t += steps[$]",
+    "kept = $",
+    "out[i] = $ + steps[i]",
+  ];
+  const lists = ["wholes", "halves", "holey", "short"];
+  const holders: [type: string, reads: string[], values: string[]][] = [
+    ["number[]", ["$[0]", "$[0]", "$[zero]", "$[1]", "$[i]"], lists],
+    ["number[]", ["$[0]", "$[1]"], lists],
+    ["number[][]", ["$[0][0]", "$[zero][1]", "$[0][i]", "$[i][0]"], ["rows", "mixedRows"]],
+    ["Item", ["$.whole", "$.whole", "$.real", "$.maybe", "$.list[0]"], ["items[0]", "items[1]"]],
+    ["Item[]", ["$[0].whole", "$[zero].whole", "$[i & 1].whole"], ["items"]],
+  ];
+  const pairs =
+    seed === 1
+      ? uses.flatMap(one => uses.map(other => `${one.replace("$", "x[0]")}; ${other.replace("$", "y[0]")}`))
+      : [];
+  const cases = Array.from({ length: count }, (_, index) => {
+    const [type, reads, values] = pairs[index] ? holders[0] : pick(holders);
+    const turn =
+      pairs[index] ??
+      Array.from(pick(["xy", "xy", "xyx", "xx"]), name => pick(uses).replace("$", pick(reads).replace("$", name))).join(
+        "; ",
+      );
+    const [one, other] = pairs[index] ? values : [pick(values), pick(values)];
+    const calls = [
+      [one, one],
+      [one, other],
+      [other, one],
+    ].map(([x, y]) => `show(run${index}(${x}, word[0] ? ${x} : ${y}, 24 + word[0], word[0] & 1))`);
+    return `function run${index}(x: ${type}, y: ${type}, n: number, zero: number) { let t = 0, kept = 0; for (let i = 0; i < n; i++) { ${turn}; } return [t, kept]; }
+cases.push(() => console.log(${JSON.stringify(turn)}, ${calls.join(", ")}));`;
+  });
+  return `// @ts-nocheck
+const word = new Int32Array(new SharedArrayBuffer(8)), view = new Int32Array(16), reals = new Float64Array(8);
+for (let i = 0; i < 16; i++) view[i] = i * 3;
+class Box { any: unknown = "text"; }
+const box = new Box(), cases: (() => void)[] = [];
+function count(first: number) { const list = [first]; while (list.length < 24) list.push(first + list.length); return list; }
+const wholes = count(word[0] + 1), halves = count(1.5), holey: number[] = new Array(24), short = [2], steps = count(0.5), out = count(0.5);
+const rows = wholes.map(i => count(i + 0.5)), mixedRows = wholes.map(i => (i & 1 ? wholes : halves));
+class Item { whole = 1; real = 2.5; maybe: number | undefined = undefined; list = wholes; }
+const items = [new Item(), new Item()];
+const show = (result: number[]) => result[0] + " " + result[1] + " " + box.any + " " + view[8] + " " + reals[0] + " " + out[1];
+${cases.join("\n")}
+const writer = new Thread(() => {
+  for (const list of [wholes, halves, holey, rows[0], steps, out]) list[1] = 3;
+  short[0] = 2; rows[1] = rows[0]; mixedRows[2] = wholes; items[1] = new Item();
+  items[1].whole = 2; items[1].real = 3.5; items[1].maybe = 4; items[1].list = halves;
+  Atomics.store(word, 1, 1);
+});
+while (!Atomics.load(word, 1));
+for (const run of cases) run();
+writer.join();
+export {};
+`;
+}

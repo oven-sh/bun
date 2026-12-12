@@ -52,7 +52,7 @@ enum Library {
 /// - `{a}` keeps its braces.
 /// - `\n` is the letter `n`. Bun reads `\n`, `\t`, `\r` and `\b` as control characters.
 ///
-/// With `is_minimatch`:
+/// With [`Library::Minimatch`]:
 /// - A `*` that is a whole path segment needs at least one character, so `a/*` doesn't match `a/`.
 /// - `a//b` is `a/b`.
 fn common(pattern: &[u8], library: Library, out: &mut Vec<u8>) {
@@ -136,9 +136,8 @@ pub struct MinimatchOptions {
 pub struct Minimatch {
     /// The pattern without its leading `!`s. `None` for a `#` comment, which matches nothing.
     pattern: Option<Pattern>,
-    is_negated: bool,
-    /// For a negated pattern `a/b/c`: `a`, `a/b` and `a/b/c`. See [`Minimatch::may_match_inside`].
-    prefixes: Vec<Pattern>,
+    /// `Some` for a negated pattern. For `a/b/c`: `a`, `a/b` and `a/b/c`. See [`Minimatch::may_match_inside`].
+    negated_prefixes: Option<Vec<Pattern>>,
     /// `matchBase` is set and the pattern has no `/`, so it only looks at the file name.
     matches_file_name: bool,
     /// `nocase` is set. The pattern is already lower case.
@@ -189,11 +188,10 @@ impl Minimatch {
             false => Pattern::with_dots(text, Dots::Hide),
         };
         let is_negated = bangs % 2 == 1 && !options.flip_negate;
-        let ends = segment_ends(&text).into_iter().filter(|_| is_negated);
+        let prefixes = || (segment_ends(&text).iter().map(|&end| parse(&text[..end]))).collect();
         Minimatch {
             pattern: (options.nocomment || !source.starts_with(b"#")).then(|| parse(&text)),
-            is_negated,
-            prefixes: ends.map(|end| parse(&text[..end])).collect(),
+            negated_prefixes: is_negated.then(prefixes),
             matches_file_name: options.match_base && !strings::contains_char(&source, b'/'),
             folds_case: options.nocase,
         }
@@ -226,7 +224,7 @@ impl Minimatch {
             true => pattern.matches(paths::file_name(&path)),
             false => pattern.matches(&path) || without_slash.is_some_and(|it| pattern.matches(it)),
         };
-        hit != self.is_negated
+        hit != self.negated_prefixes.is_some()
     }
 
     /// `match(directory, true)`, minimatch's partial match. ESLint only enters a directory if this returns true.
@@ -235,9 +233,9 @@ impl Minimatch {
         // yes too often, which is fine unless the answer is negated.
         self.pattern
             .as_ref()
-            .is_some_and(|it| match self.is_negated {
-                true => !self.prefixes.iter().any(|prefix| prefix.matches(directory)),
-                false => it.matches(directory) || it.may_match_inside(directory),
+            .is_some_and(|it| match &self.negated_prefixes {
+                Some(prefixes) => !prefixes.iter().any(|prefix| prefix.matches(directory)),
+                None => it.matches(directory) || it.may_match_inside(directory),
             })
     }
 }
@@ -383,8 +381,14 @@ pub fn from_globset_class(
         }
         at += 1;
     }
-    let (mut is_first, mut is_in_range) = (true, false);
-    let mut last: &[u8] = b"";
+    #[derive(Clone, Copy)]
+    enum Place<'p> {
+        Start,
+        /// With the character that a `-` would start a range from.
+        After(&'p [u8]),
+        InRange(&'p [u8]),
+    }
+    let mut place = Place::Start;
     loop {
         let Some(&byte) = globset_pattern.get(at) else {
             return Ok(None);
@@ -393,25 +397,24 @@ pub fn from_globset_class(
             usize::from(strings::wtf8_byte_sequence_length(byte)).min(globset_pattern.len() - at);
         let c = &globset_pattern[at..at + len];
         at += len;
-        match c {
-            b"]" if !is_first => break,
-            b"-" if !is_first && !is_in_range => is_in_range = true,
-            _ if is_in_range => {
+        place = match (c, place) {
+            (b"]", Place::After(_) | Place::InRange(_)) => break,
+            (b"-", Place::After(last)) => Place::InRange(last),
+            (_, Place::InRange(last)) => {
                 if c < last {
                     return Err(());
                 }
                 class.push(b'-');
                 push_class_member(&mut class, c);
-                is_in_range = false;
+                Place::After(last)
             }
-            _ => {
+            (_, Place::Start | Place::After(_)) => {
                 push_class_member(&mut class, c);
-                last = c;
+                Place::After(c)
             }
-        }
-        is_first = false;
+        };
     }
-    if is_in_range {
+    if let Place::InRange(_) = place {
         class.extend_from_slice(b"\\-");
     }
     class.push(b']');

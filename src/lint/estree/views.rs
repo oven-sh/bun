@@ -548,8 +548,7 @@ pub(super) fn jsx_text_value<'a>(e: Expr<'a>) -> Option<&'a [u8]> {
 
 /// The same for whitespace-only text, which [`crate::ast`] has no node for.
 pub(super) fn jsx_whitespace_value<'a>(v: VNode<'a>) -> &'a [u8] {
-    let is_espree = v.file().language().parser == crate::language::Parser::Espree;
-    match crate::ast::jsx_text_value_of(v.file().slice(v.span()), is_espree) {
+    match crate::ast::jsx_text_value_of(v.file().slice(v.span()), v.file().language().parser) {
         std::borrow::Cow::Borrowed(text) => text,
         std::borrow::Cow::Owned(text) => v.file().intern(&text).bytes(),
     }

@@ -119,6 +119,16 @@ enum Which<'h> {
     WithHelp(&'h RuleFilter<'h>),
 }
 
+/// A script inside a file.
+#[derive(Copy, Clone)]
+pub(crate) struct EmbeddedScript<'h> {
+    pub(crate) kind: ScriptKind,
+    /// Which rules run.
+    pub(crate) filter: &'h RuleFilter<'h>,
+    /// [`File::is_later_script`]
+    pub(crate) is_later: bool,
+}
+
 /// Overrides for linting a text differently from a plain file.
 #[derive(Copy, Clone, Default)]
 struct How<'h> {
@@ -127,10 +137,7 @@ struct How<'h> {
     fixes: Fixes,
     /// See [`LintOptions::physical_path_len`].
     physical_path_len: Option<usize>,
-    /// Set if it's a script inside a file: its language, and which rules run.
-    script: Option<(ScriptKind, &'h RuleFilter<'h>)>,
-    /// [`File::is_later_script`]
-    is_later_script: bool,
+    script: Option<EmbeddedScript<'h>>,
     /// Set if the file isn't JavaScript: the arguments of [`File::in_language`].
     in_language: Option<(&'h [u8], &'h Parsed, LineBreaks)>,
     rules: Which<'h>,
@@ -465,19 +472,16 @@ impl Context<'_, '_> {
         result
     }
 
-    /// Like [`Self::verify`], for a script in the file at `path`, in the language `kind`. Only the rules that `filter`
-    /// accepts run.
+    /// Like [`Self::verify`], for a script in the file at `path`.
     pub(crate) fn verify_script(
         &self,
         path: &[u8],
         text: &[u8],
         config: &ResolvedConfig,
-        (kind, is_later_script): (ScriptKind, bool),
-        filter: &RuleFilter,
+        script: EmbeddedScript,
     ) -> LintResult {
         let how = How {
-            script: Some((kind, filter)),
-            is_later_script,
+            script: Some(script),
             ..How::default()
         };
         self.verify_as(path, text, config, &how)
@@ -562,7 +566,7 @@ impl Context<'_, '_> {
         let how = config.language.parse_options(path);
         let (script_kind, text) = match as_what.in_language {
             Some(_) => (Some(ScriptKind::Js), &b""[..]),
-            None => (as_what.script.map(|it| it.0).or(how.script_kind), text),
+            None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
         };
         bun_sema_parser::with_summary(
             how.dialect,
@@ -602,7 +606,7 @@ impl Context<'_, '_> {
                 if let Some(inferred) = self.inferred {
                     file.set_inferred_globals(inferred);
                 }
-                file.set_later_script(as_what.is_later_script);
+                file.set_later_script(as_what.script.is_some_and(|it| it.is_later));
                 then(Some(&file));
             },
         );
@@ -697,7 +701,7 @@ impl Context<'_, '_> {
             can_lint_with_types: as_what.can_lint_with_types,
             rule_filter: match (as_what.rules, as_what.script) {
                 (Which::None, _) => Some(&no_rule),
-                (_, Some(script)) => Some(script.1),
+                (_, Some(script)) => Some(script.filter),
                 (Which::WithHelp(only), None) => Some(only),
                 (Which::All, None) => options.rule_filter,
             },

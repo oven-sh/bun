@@ -17,7 +17,7 @@ use crate::linter::message::{RuleId, write_json};
 use crate::options::Json;
 use crate::rule::Meta;
 use bun_core::strings;
-pub use plain::OptionMistake;
+pub use plain::{EntryPart, OptionMistake};
 pub use validate::Step;
 pub(super) use validate::is_equal;
 use validate::{SchemaError, Validator};

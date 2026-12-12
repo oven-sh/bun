@@ -3564,13 +3564,8 @@ impl UpgradeOptions {
             return Err(global.throw(format_args!("Expected options object")));
         }
         let role = match opts.get_truthy(global, "isServer")? {
-            Some(value) => {
-                if value.to_boolean() {
-                    TlsRole::Server
-                } else {
-                    TlsRole::Client
-                }
-            }
+            Some(value) if value.to_boolean() => TlsRole::Server,
+            Some(_) => TlsRole::Client,
             None => default_role,
         };
         let socket_obj = opts
@@ -3740,6 +3735,13 @@ impl SocketMode {
     /// Returns true for any mode that acts as a TLS server (ALPN, handshake direction).
     pub(crate) fn is_server(self) -> bool {
         self == SocketMode::Server
+    }
+
+    pub(crate) fn tls_role(self) -> TlsRole {
+        match self {
+            SocketMode::Client => TlsRole::Client,
+            SocketMode::Server => TlsRole::Server,
+        }
     }
 }
 

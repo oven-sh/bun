@@ -706,11 +706,20 @@ pub struct VisitDeclOpts {
     pub(crate) could_be_macro: bool,
 }
 
+/// What takes the value of an `import()` or `require()` call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Await,
+    /// A `.then()` / `.catch()` chain that has a handler for errors.
+    CatchChain,
+    /// `const a = require("a")`
+    Declaration,
+    Other,
+}
+
 #[derive(Clone, Copy)]
 pub struct TransposeState {
-    pub(crate) is_await_target: bool,
-    pub(crate) is_then_catch_target: bool,
-    pub(crate) is_require_immediately_assigned_to_decl: bool,
+    pub(crate) consumer: Consumer,
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
@@ -719,9 +728,7 @@ pub struct TransposeState {
 impl Default for TransposeState {
     fn default() -> Self {
         Self {
-            is_await_target: false,
-            is_then_catch_target: false,
-            is_require_immediately_assigned_to_decl: false,
+            consumer: Consumer::Other,
             loc: bun_ast::Loc::EMPTY,
             import_loader: None,
             import_options: Expr::EMPTY,
@@ -1270,14 +1277,33 @@ pub(crate) struct ImportClause<'a> {
     pub(crate) had_type_only_imports: bool,
 }
 
+/// Where a list of type arguments is, which decides how its `>` is read.
+#[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
+pub(crate) enum TypeArgumentsIn {
+    Type,
+    JsxElement,
+    /// TypeScript's `parseTypeArgumentsInExpression`.
+    Expression,
+}
+
+/// What a property belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// An object literal.
+    Object,
+    /// The instances of a class.
+    Instance,
+    /// A class itself.
+    Static,
+}
+
 pub struct PropertyOpts {
     pub(crate) declare_range: bun_ast::Range,
     pub(crate) is_async: bool,
     pub(crate) is_generator: bool,
+    pub(crate) placement: Placement,
 
     // Class-related options
-    pub(crate) is_static: bool,
-    pub(crate) is_class: bool,
     pub(crate) class_has_extends: bool,
     pub(crate) allow_ts_decorators: bool,
     pub(crate) is_ts_abstract: bool,
@@ -1292,8 +1318,7 @@ impl Default for PropertyOpts {
             declare_range: bun_ast::Range::NONE,
             is_async: false,
             is_generator: false,
-            is_static: false,
-            is_class: false,
+            placement: Placement::Object,
             class_has_extends: false,
             allow_ts_decorators: false,
             is_ts_abstract: false,
@@ -1301,6 +1326,18 @@ impl Default for PropertyOpts {
             has_argument_decorators: false,
             has_class_decorators: false,
         }
+    }
+}
+
+impl PropertyOpts {
+    #[inline]
+    pub(crate) fn is_class(&self) -> bool {
+        self.placement != Placement::Object
+    }
+
+    #[inline]
+    pub(crate) fn is_static(&self) -> bool {
+        self.placement == Placement::Static
     }
 }
 
@@ -1346,10 +1383,9 @@ impl<'a> ScanPassResult<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct FindLabelSymbolResult {
+pub struct FoundLabel {
     pub(crate) r#ref: Ref,
     pub(crate) is_loop: bool,
-    pub(crate) found: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1416,15 +1452,24 @@ impl StatementScope {
     }
 }
 
+/// What comes before a statement.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Export {
+    #[default]
+    None,
+    /// `export`
+    Named,
+    /// `export default`
+    Default,
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct ParseStatementOptions<'a> {
     pub(crate) ts_decorators: Option<DeferredTsDecorators<'a>>,
     pub(crate) lexical_decl: LexicalDecl,
     pub(crate) scope: StatementScope,
-    pub(crate) is_export: bool,
+    pub(crate) export: Export,
     pub(crate) is_using_statement: bool,
-    /// For "export default" pseudo-statements,
-    pub(crate) is_name_optional: bool,
     pub(crate) is_typescript_declare: bool,
     pub(crate) is_for_loop_init: bool,
     /// The statement list is a module, function or namespace body, so it can start with a
@@ -1440,6 +1485,17 @@ impl<'a> ParseStatementOptions<'a> {
             return false;
         };
         !decs.values.is_empty()
+    }
+
+    /// The statement exports the names it declares.
+    #[inline]
+    pub(crate) fn is_export(&self) -> bool {
+        self.export == Export::Named
+    }
+
+    #[inline]
+    pub(crate) fn is_name_optional(&self) -> bool {
+        self.export == Export::Default
     }
 
     #[inline]

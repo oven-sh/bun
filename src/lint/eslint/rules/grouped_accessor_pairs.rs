@@ -1,7 +1,6 @@
-use super::accessor_pairs;
+use super::accessor_pairs::{self, AccessorKind};
 use bun_lint::prelude::*;
 use smallvec::SmallVec;
-use crate::rules::accessor_pairs::AccessorKind;
 
 /// Require grouped accessor pairs in object literals and classes.
 pub struct GroupedAccessorPairs {

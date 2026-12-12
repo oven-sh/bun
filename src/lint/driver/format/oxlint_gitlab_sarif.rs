@@ -2,10 +2,9 @@
 //! newline.
 
 use super::Meta;
-use super::info::{Info, Source};
+use super::info::{Info, Level, Source};
 use super::oxlint::{docs_page, is_error, number, plugin};
 use super::oxlint_fixes::FIXES;
-use crate::format::info::Level;
 use crate::paths;
 use crate::print_config::{object, text, write_indented};
 use crate::results::FileResult;

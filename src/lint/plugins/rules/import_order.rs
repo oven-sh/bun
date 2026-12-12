@@ -1032,7 +1032,7 @@ impl Order {
             .data("first", first.display_name.clone());
         if category == Category::Named {
             // Upstream checks the names when it enters the declaration.
-            let report = report.on_exit(false);
+            let report = report.when(When::Entering);
             // `findSpecifierStart`, `findSpecifierEnd`
             let specifier_bounds = |it: &Entry| {
                 Some((

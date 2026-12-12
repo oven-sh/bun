@@ -196,7 +196,7 @@ impl FuncNames {
         let report = cx
             .report(Span::new(start, head.end), message)
             .called_with(func)
-            .on_exit(func.kind() == FnKind::Expr)
+            .when(if func.kind() == FnKind::Expr { When::Leaving } else { When::Entering })
             .data("name", name);
         if cx.language().is_oxlint() {
             match func.name() {

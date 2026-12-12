@@ -112,8 +112,8 @@ impl Store {
 /// A file's imports, before the files are assigned IDs.
 struct Recorded<'h> {
     path: Vec<u8>,
-    /// The path that each request resolves to, with its declaration and kind.
-    requests: Vec<(Cow<'h, [u8]>, Declaration, RequestKind)>,
+    /// The path that each request resolves to, with its declaration.
+    requests: Vec<(Cow<'h, [u8]>, Declaration)>,
     is_always_checked: bool,
     /// The path it's linted under, if it's one of the linted files.
     linted_as: Option<Vec<u8>>,
@@ -906,17 +906,12 @@ impl<'h> Graph<'h> {
             let declaration = Declaration {
                 specifier: it.specifier.into(),
                 line: it.line,
-                is_dynamic: it.kind == RequestKind::Dynamic,
-                is_only_importing_types: it.is_only_importing_types,
+                kind: it.kind,
             };
             let resolved = self
                 .resolve_path(&path, it.specifier, it.module_system())?
                 .0;
-            (!(it.may_reexport_itself && *resolved == *path)).then_some((
-                resolved,
-                declaration,
-                it.kind,
-            ))
+            (!(it.may_reexport_itself && *resolved == *path)).then_some((resolved, declaration))
         });
         let link = linted_as.as_deref().map(from_native);
         let found_from = |link: Vec<u8>| {
@@ -1058,7 +1053,9 @@ impl<'h> Graph<'h> {
             // Several rules may have recorded the same file. One of them may count type imports.
             let type_import_count = |imports: &[Import]| {
                 let declarations = imports.iter().flat_map(|it| &it.declarations);
-                declarations.filter(|it| it.is_only_importing_types).count()
+                declarations
+                    .filter(|it| it.kind == RequestKind::StaticTypes)
+                    .count()
             };
             let recorded_imports = &all.imports[at];
             let is_the_same = recorded_imports.len() == imports.len()
@@ -1077,8 +1074,11 @@ impl<'h> Graph<'h> {
             .for_each(|&it| sizes[it as usize] += 1);
         let counts_self_imports = self.flavor().counts_self_imports();
         let imports_itself = |at: usize| {
-            let is_value =
-                |it: &Import| !it.declarations.iter().all(|it| it.is_only_importing_types);
+            let is_value = |it: &Import| {
+                !it.declarations
+                    .iter()
+                    .all(|it| it.kind == RequestKind::StaticTypes)
+            };
             counts_self_imports
                 && all.imports[at]
                     .iter()
@@ -1198,7 +1198,7 @@ impl Ids {
         let mut imports: Vec<Import> = Vec::new();
         // Maps a module to its index in `imports`. Only filled once there are more than a few.
         let mut positions: FxHashMap<ModuleId, usize> = FxHashMap::default();
-        for (target, declaration, kind) in record.requests {
+        for (target, declaration) in record.requests {
             let target = self.intern(&target, added);
             if imports.len() > 16 && positions.len() < imports.len() {
                 positions.extend(
@@ -1213,13 +1213,15 @@ impl Ids {
                 true => imports.iter_mut().find(|it| it.module == target),
                 false => positions.get(&target).and_then(|at| imports.get_mut(*at)),
             };
-            match (kind, existing) {
+            match (declaration.kind, existing) {
                 (RequestKind::Other, _) => {}
                 // Like eslint-plugin-import: the last dynamic import replaces the others.
                 (RequestKind::Dynamic, Some(existing)) => {
                     existing.declarations = SmallVec::from_iter([declaration])
                 }
-                (RequestKind::Static, Some(existing)) => existing.declarations.push(declaration),
+                (RequestKind::Static | RequestKind::StaticTypes, Some(existing)) => {
+                    existing.declarations.push(declaration)
+                }
                 (_, None) => imports.push(Import {
                     module: target,
                     declarations: SmallVec::from_iter([declaration]),
@@ -1268,7 +1270,7 @@ impl Complete {
                     if import
                         .declarations
                         .iter()
-                        .all(|it| it.is_only_importing_types)
+                        .all(|it| it.kind == RequestKind::StaticTypes)
                     {
                         continue;
                     }

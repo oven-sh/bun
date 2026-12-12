@@ -18,11 +18,19 @@ use bun_clap::Values;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
-use bun_lint::linter::Step;
 use bun_lint::linter::config::glob_error;
-use bun_lint::linter::write_json;
+use bun_lint::linter::{EntryPart, Step, write_json};
 use bun_lint::options::Json;
 use bun_lint::utils::text::number_to_string;
+
+/// How a bunfig was found.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum BunfigOrigin {
+    /// In the working directory or above it.
+    Lookup,
+    /// `bun --config=<path>`
+    Flag,
+}
 
 /// An error in a section, and its location in the file.
 pub struct BunfigError {
@@ -870,9 +878,9 @@ impl ValueOffsets {
         tree
     }
 
-    /// Returns the offset of the value at `path`, or of the deepest value that exists along it. With `is_about_key`,
-    /// returns the offset of the last key instead.
-    pub(crate) fn find(&self, path: &[Step], is_about_key: bool) -> usize {
+    /// Returns the offset of the value at `path`, or of the deepest value that exists along it. With
+    /// [`EntryPart::Key`], returns the offset of the last key instead.
+    pub(crate) fn find(&self, path: &[Step], part: EntryPart) -> usize {
         let (mut current, mut at) = (self, self.at);
         for (depth, step) in path.iter().enumerate() {
             let next = match step {
@@ -888,7 +896,7 @@ impl ValueOffsets {
             let is_last = depth + 1 == path.len();
             (current, at) = (
                 next,
-                if is_last && is_about_key {
+                if is_last && part == EntryPart::Key {
                     key_at
                 } else {
                     next.at

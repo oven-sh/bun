@@ -56,6 +56,15 @@ pub enum ModuleSystem {
     CommonJs,
 }
 
+impl From<ModuleSystem> for bun_options_types::Format {
+    fn from(system: ModuleSystem) -> Self {
+        match system {
+            ModuleSystem::Esm => Self::Esm,
+            ModuleSystem::CommonJs => Self::Cjs,
+        }
+    }
+}
+
 /// The AST fields a `ResolvedSource` needs, copied out before the printer consumes the AST.
 #[derive(Clone, Copy)]
 pub struct PrintedAst {

@@ -6,6 +6,7 @@
 use super::wire;
 use crate::ast::{File, jsx_text_value_of};
 use crate::estree::Dialect;
+use crate::language::Parser;
 use crate::tokens::{TokenKind, Tokens};
 use bun_core::strings::{self, Utf16OffsetTable};
 use std::borrow::Cow;
@@ -42,7 +43,7 @@ fn write_decoded_values<'a>(file: &'a File<'a>, out: &mut Vec<u8>) {
         let value = match token.kind() {
             // An attribute's string keeps its source text. With oxlint, all JSX text does.
             TokenKind::JsxText if is_attribute || file.language().is_oxlint() => continue,
-            TokenKind::JsxText => jsx_text_value_of(token.text(), true),
+            TokenKind::JsxText => jsx_text_value_of(token.text(), Parser::Espree),
             _ => token.decoded_value(),
         };
         let Cow::Owned(value) = value else {

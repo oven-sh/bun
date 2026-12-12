@@ -24,6 +24,15 @@ pub(super) enum Level {
     Error,
 }
 
+impl Level {
+    pub(super) fn of(message: &LintMessage) -> Level {
+        match is_error(message) {
+            true => Level::Error,
+            false => Level::Warning,
+        }
+    }
+}
+
 /// A problem without a location has positions of 0. oxlint also drops its message and calls it a warning. Here it keeps
 /// its message and severity.
 pub(super) struct Info<'s> {
@@ -171,11 +180,7 @@ impl<'r> Source<'r> {
             end,
             filename: &self.name,
             message: &message.message,
-            level: if is_error(message) {
-                Level::Error
-            } else {
-                Level::Warning
-            },
+            level: Level::of(message),
             code: code(message),
         }
     }

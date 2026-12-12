@@ -1,8 +1,7 @@
 //! `checkstyle` and `junit`.
 
 use super::Meta;
-use super::info::Source;
-use crate::format::info::Level;
+use super::info::{Level, Source};
 use crate::results::FileResult;
 use bun_core::strings::xml_escape_entity;
 use bun_lint::language::Tool;

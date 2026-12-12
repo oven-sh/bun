@@ -11,7 +11,7 @@ use crate::lower::hoist_test_mocks::drop_namespace_of_lowered_callee;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
+    Consumer, FnOrArrowDataVisit, Form, PrependTempRefsOpts, ReactRefresh, Ref, StrictModeFeature,
     ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, float_to_int32, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
@@ -1822,16 +1822,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // TODO: make this more like esbuild by emitting warnings that explain
         // why this import was not analyzed. (see esbuild 'unsupported-dynamic-import')
         if p.expr_can_be_removed_if_unused(&e_.options) {
+            let consumer = match (p.then_catch_chain.next_target, p.await_target) {
+                (Data::EImport(nt), _)
+                    if p.then_catch_chain.has_catch
+                        && core::ptr::eq(&raw const *e_, &raw const *nt) =>
+                {
+                    Consumer::CatchChain
+                }
+                (_, Some(Data::EImport(at))) if core::ptr::eq(&raw const *e_, &raw const *at) => {
+                    Consumer::Await
+                }
+                _ => Consumer::Other,
+            };
             let state = TransposeState {
-                is_await_target: matches!(
-                    p.await_target,
-                    Some(Data::EImport(at)) if core::ptr::eq(&raw const *e_, &raw const *at)
-                ),
-                is_then_catch_target: p.then_catch_chain.has_catch
-                    && matches!(
-                        p.then_catch_chain.next_target,
-                        Data::EImport(nt) if core::ptr::eq(&raw const *e_, &raw const *nt)
-                    ),
+                consumer,
                 import_options: e_.options,
                 loc: e.loc,
                 import_loader: e_.import_record_loader(),
@@ -2169,8 +2173,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if e_.args.len_u32() == 1 {
                 let first = e_.args.slice()[0];
                 let state = TransposeState {
-                    is_require_immediately_assigned_to_decl: used_as.is_initializer()
-                        && matches!(first.data, Data::EString(..)),
+                    consumer: match first.data {
+                        Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
+                        _ => Consumer::Other,
+                    },
                     loc: expr.loc,
                     ..Default::default()
                 };
@@ -2594,7 +2600,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             kind: crate::parser::StmtsKind::FnBody,
             ..Default::default()
         };
-        if rc_candidate.is_taken {
+        if let Some(taken) = rc_candidate.taken {
             let mut flags = bun_ast::flags::FUNCTION_NONE;
             if e_.is_async {
                 flags |= bun_ast::flags::Function::IsAsync;
@@ -2610,10 +2616,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 flags,
                 body_loc: e_.body.loc,
                 args_loc: e_.body.loc,
-                binding: rc_candidate.binding,
+                binding: taken.binding,
                 own_name: None,
-                in_react_hoc: rc_candidate.in_react_hoc,
-                is_top_level: rc_candidate.is_top_level,
+                in_react_hoc: taken.in_react_hoc,
+                is_top_level: taken.is_top_level,
             });
         }
         p.visit_stmts_and_prepend_temp_refs(&mut stmts_list, &mut temp_opts)
@@ -2624,7 +2630,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             e_.is_async = result.flags.contains(bun_ast::flags::Function::IsAsync);
             e_.has_rest_arg = result.flags.contains(bun_ast::flags::Function::HasRestArg);
             e_.prefer_expr = false;
-            if let Some(b) = rc_candidate.binding {
+            if let Some(b) = rc_candidate.taken.and_then(|it| it.binding) {
                 p.record_usage(b);
             }
         }

@@ -2,10 +2,8 @@
 //! `default` format.
 
 use super::Meta;
-use super::info::Source;
-use super::oxlint::is_error;
+use super::info::{Level, Source};
 use super::stylish::plural;
-use crate::format::info::Level;
 use crate::results::FileResult;
 use std::io::Write;
 
@@ -16,8 +14,8 @@ enum Part {
     Property,
 }
 
-/// `escape_data`, or `escape_property` with `is_property`. Unlike `bun_core::fmt::github_action`, it doesn't strip
-/// terminal escape sequences.
+/// `escape_data` or `escape_property`. Unlike `bun_core::fmt::github_action`, it doesn't strip terminal escape
+/// sequences.
 fn write_escaped(out: &mut Vec<u8>, text: &[u8], part: Part) {
     for byte in text {
         match byte {
@@ -86,11 +84,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
             let info = source.info(message);
             let title = info.code.as_deref().unwrap_or(b"oxlint");
             if info.filename.is_empty() {
-                out.extend_from_slice(severity(if is_error(message) {
-                    Level::Error
-                } else {
-                    Level::Warning
-                }));
+                out.extend_from_slice(severity(Level::of(message)));
                 out.extend_from_slice(b" title=");
                 write_escaped(out, title, Part::Property);
                 out.extend_from_slice(b"::");

@@ -1288,8 +1288,8 @@ impl<'l> Loader<'l> {
         native::split_pairs(self.linter.registry(), objects, types)
     }
 
-    /// ESLint's `calculateConfigArray`. `file_config` is what the config file exports. `is_eslint_config` is false if
-    /// that's Bun's built-in config instead. `named` comes from [`Loader::named_plugins`].
+    /// ESLint's `calculateConfigArray`. `file_config` is what the config file exports, or Bun's built-in config.
+    /// `named` comes from [`Loader::named_plugins`].
     fn flat(
         &self,
         base_path: &[u8],

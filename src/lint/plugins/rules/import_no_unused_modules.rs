@@ -446,6 +446,6 @@ impl Rule for NoUnusedModules {
             // espree's `Program` spans the whole text if there are no tokens.
             None => file.span(),
         };
-        cx.report(node, NO_EXPORTS).on_exit(true);
+        cx.report(node, NO_EXPORTS).when(When::Leaving);
     }
 }

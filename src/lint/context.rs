@@ -531,14 +531,10 @@ impl<'a> Report<'a> {
         self
     }
 
-    /// Like [`Meta::reports_on_exit`](crate::rule::Meta::reports_on_exit), for a rule where only some listeners run on
-    /// leaving a node.
-    pub fn on_exit(mut self, is_on_exit: bool) -> Self {
+    /// For a rule whose listeners don't all run at the same time, so that its [`Meta`] can't say when it reports.
+    pub fn when(mut self, when: When) -> Self {
         if let Some(diagnostic) = &mut self.diagnostic {
-            diagnostic.when = match is_on_exit {
-                true => When::Leaving,
-                false => When::Entering,
-            };
+            diagnostic.when = when;
         }
         self
     }

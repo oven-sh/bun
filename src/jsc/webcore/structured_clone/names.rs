@@ -3,7 +3,7 @@ use core::ops::Range;
 use bun_core::{WTFString, WTFStringImplStruct};
 use bun_sort::SortByNumber as _;
 
-use super::format::{Aligned, Text, pack};
+use super::format::{Aligned, Text, encoding_of, pack};
 use super::{Failure, Result};
 use crate::bindgen::{DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements};
 use crate::js_final_object::{OtherProperties, OwnProperty};
@@ -93,11 +93,7 @@ impl Adder<'_> {
             self.entries.push(Name {
                 place: place.to_le_bytes(),
                 byte_length,
-                encoding: if name.is_8bit() {
-                    TextEncoding::Latin1
-                } else {
-                    TextEncoding::Utf16
-                },
+                encoding: encoding_of(name),
                 hash: name.hash(),
                 slot,
                 note: u32::MAX,

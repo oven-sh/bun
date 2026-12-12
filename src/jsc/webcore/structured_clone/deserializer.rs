@@ -143,14 +143,7 @@ impl CopiedNames {
     #[inline]
     fn text(&self, Pooled { start, header }: Pooled) -> Text<'_> {
         let bytes = &self.bytes[start..][..format::byte_length(header)];
-        Text::new(
-            bytes,
-            if header & format::IS_8BIT != 0 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
-        )
+        Text::new(bytes, format::encoding_in_header(header))
     }
 }
 
@@ -699,11 +692,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
             tag::ARRAY => self.array(payload as u32),
             tag::OBJECT_REFERENCE => self.reference(payload as u32),
-            tag::MAP | tag::SET => self.collection(if tag == tag::MAP {
-                Collection::Map
-            } else {
-                Collection::Set
-            }),
+            tag::MAP => self.collection(Collection::Map),
+            tag::SET => self.collection(Collection::Set),
             tag::DATE => self.date(f64::from_bits(payload)),
             tag::VIEW => self.view(),
             tag::UNDEFINED..=tag::DOUBLE => self.immediate(tag, payload),
@@ -1567,11 +1557,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input.skip(2)?;
         let text = RacyText {
             bytes: self.input.take(length.into())?,
-            encoding: if tag == tag::LATIN1 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
+            encoding: format::encoding_of_tag(tag),
         };
         let string = self.memory_of_strings.copy(self.heap, text)?;
         self.texts.push(string);

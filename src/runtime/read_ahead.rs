@@ -21,7 +21,6 @@ use bun_jsc::resolved_source::{Bytecode, ModuleSystem, PrintedAst, Tag};
 use bun_jsc::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use bun_jsc::virtual_machine::{SharedResolution, VirtualMachine};
 use bun_jsc::{JSGlobalObject, ResolvedSource};
-use bun_options_types::Format;
 use bun_paths::fs::Path;
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_threading::{Condition, Guarded};
@@ -367,10 +366,7 @@ impl Module {
 
     fn compile(&self, path: &[u8]) {
         let (code, depth) = (self.code.byte_slice(), self.announce_bytecode());
-        let format = match self.printed.system {
-            ModuleSystem::CommonJs => Format::Cjs,
-            ModuleSystem::Esm => Format::Esm,
-        };
+        let format = self.printed.system.into();
         let url = String::clone_utf8(path);
         let bytecode = bun_jsc::cached_bytecode::generate(format, code, &url, depth);
         let _ = self.bytecode.set(Box::leak(bytecode.unwrap_or_default()));

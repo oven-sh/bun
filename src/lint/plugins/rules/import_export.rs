@@ -338,7 +338,7 @@ impl<'a> Exports<'a, '_> {
                 cx.report(source.1, PARSE_ERRORS)
                     .data("source", source.0)
                     .data("errors", errors)
-                    .on_exit(false);
+                    .when(When::Entering);
                 return;
             }
             maps.for_each(remote_exports, &mut |_, name| {
@@ -357,7 +357,7 @@ impl<'a> Exports<'a, '_> {
             };
             cx.report(source.1, message)
                 .data("module_name", source.0)
-                .on_exit(false);
+                .when(When::Entering);
         }
     }
 

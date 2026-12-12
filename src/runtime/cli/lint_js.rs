@@ -257,7 +257,7 @@ fn start_vm(
     let options = jsc::VirtualMachineInitOptions {
         cli_args: cli_args.cloned(),
         argv: &ARGV,
-        is_main_thread: false,
+        thread: jsc::virtual_machine::VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options).map_err(|error| failed(error.name()))?;

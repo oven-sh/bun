@@ -254,14 +254,7 @@ impl Pooled {
     fn text(self, writer: &Writer) -> Option<Text<'_>> {
         let rest = writer.written().get(self.start as usize..)?;
         let bytes = rest.get(..format::byte_length(self.header))?;
-        Some(Text::new(
-            bytes,
-            if self.header & format::IS_8BIT != 0 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
-        ))
+        Some(Text::new(bytes, format::encoding_in_header(self.header)))
     }
 
     #[inline(never)]

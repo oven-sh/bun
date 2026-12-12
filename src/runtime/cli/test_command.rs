@@ -2738,7 +2738,7 @@ impl TestCommand {
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
             smol: ctx.runtime_options.smol,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             graph: run_compiled::graph(),
             ..Default::default()
         };
@@ -2888,7 +2888,7 @@ impl TestCommand {
                                 );
                             }
                             vm.exit_handler.exit_code.set(1);
-                            vm.is_shutting_down.set(true);
+                            vm.begin_shutdown();
                             vm.run_with_api_lock(|| vm.global_exit());
                         }
                     }
@@ -2939,7 +2939,7 @@ impl TestCommand {
                         );
                     }
                     vm.exit_handler.exit_code.set(1);
-                    vm.is_shutting_down.set(true);
+                    vm.begin_shutdown();
                     vm.run_with_api_lock(|| vm.global_exit());
                 }
             }

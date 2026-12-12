@@ -1357,11 +1357,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            if res.found {
-                label.ref_ = res.r#ref;
-            } else {
-                data.label = None;
+            match p.find_label_symbol(label.loc, name) {
+                Some(found) => label.ref_ = found.r#ref,
+                None => data.label = None,
             }
         } else if !p.fn_or_arrow_data_visit.is_inside_loop
             && !p.fn_or_arrow_data_visit.is_inside_switch
@@ -1383,9 +1381,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         if let Some(label) = &mut data.label {
             let name = p.load_name_from_ref(label.ref_);
-            let res = p.find_label_symbol(label.loc, name);
-            label.ref_ = res.r#ref;
-            if res.found && !res.is_loop {
+            let found = p.find_label_symbol(label.loc, name);
+            label.ref_ = found.map_or(Ref::NONE, |it| it.r#ref);
+            if found.is_some_and(|it| !it.is_loop) {
                 let r = js_lexer::range_of_identifier(p.source, stmt.loc);
                 p.log().add_range_error_fmt(
                     Some(p.source),

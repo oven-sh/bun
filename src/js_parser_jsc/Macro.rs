@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
-    ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, runtime_hooks,
+    ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, VmThread, runtime_hooks,
 };
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
@@ -304,7 +304,7 @@ fn init_vm(
     let options = VirtualMachineInitOptions {
         transform_options,
         env_loader: Some(NonNull::from(env)),
-        is_main_thread: false,
+        thread: VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options)?;

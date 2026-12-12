@@ -1,13 +1,11 @@
 //! ESLint's `stylish` formatter, byte for byte, and oxlint's `stylish`.
 
-use super::info::Source;
+use super::info::{Level, Source};
 use super::oxlint::is_error;
 use super::{Meta, link, linked};
-use crate::format::info::Level;
 use crate::results::{Counts, FileResult};
 use crate::{fs, paths};
 use bun_core::strings;
-use bun_lint::context::Severity;
 use bun_lint::linter::LintMessage;
 use bun_lint::regex::Regex;
 use std::io::Write;
@@ -166,11 +164,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
                 Row {
                     line: number(message.line),
                     column: number(message.column),
-                    level: if message.is_fatal || message.severity == Severity::Error {
-                        Level::Error
-                    } else {
-                        Level::Warning
-                    },
+                    level: Level::of(message),
                     message: text.to_vec(),
                     message_len: visible_len(text),
                     link: link(&rule, message, meta),

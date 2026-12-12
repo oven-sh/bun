@@ -329,16 +329,8 @@ impl Debugger {
             let init = DebuggerThreadInit {
                 debuggee: this.handle(),
                 ctx_id: dbg.script_execution_context_id.get(),
-                mode: if dbg.mode == Mode::Connect {
-                    Mode::Connect
-                } else {
-                    Mode::Listen
-                },
-                protocol: if dbg.protocol == Protocol::NodeInspector {
-                    Protocol::NodeInspector
-                } else {
-                    Protocol::Jsc
-                },
+                mode: dbg.mode,
+                protocol: dbg.protocol,
                 from_env: dbg.from_environment_variable,
                 path_or_port: dbg.path_or_port,
             };
@@ -390,7 +382,7 @@ impl Debugger {
         let options = crate::virtual_machine::InitOptions {
             cli_args: Some(cli_args),
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
-            is_main_thread: false,
+            thread: crate::virtual_machine::VmThread::Auxiliary,
             ..Default::default()
         };
         let vm = VirtualMachine::init(log, options)

@@ -174,7 +174,7 @@ fn report<'a>(node: Expr<'a>, recommendation: &[u8], remedy: Remedy, cx: &Cx<'a,
     // `"BinaryExpression:exit"`
     let mut report = cx
         .report(node, IMPLICIT_COERCION)
-        .on_exit(node.tag() == ExprTag::Binary)
+        .when(if node.tag() == ExprTag::Binary { When::Leaving } else { When::Entering })
         .data("recommendation", recommendation.to_vec());
     if cx.language().is_oxlint() {
         let kind = type_of_coercion(node);

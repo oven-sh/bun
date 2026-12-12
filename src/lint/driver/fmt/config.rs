@@ -74,6 +74,15 @@ pub(crate) enum Flavor {
     Oxfmt,
 }
 
+/// Whose wording, exit codes and ignore files a run goes by.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Conventions {
+    /// No Prettier or oxfmt config applies to the working directory, and no flag asks for one.
+    Native,
+    Prettier,
+    Oxfmt,
+}
+
 /// The formatter's options.
 const OPTIONS: [&[u8]; 28] = [
     b"cursorOffset",
@@ -182,7 +191,7 @@ pub(crate) struct Config {
     pub(crate) path: Vec<u8>,
     settings: Settings,
     overrides: Vec<Override>,
-    /// True if it's oxfmt's, whose default print width is 100.
+    /// The tool it's written for. oxfmt's default print width is 100.
     flavor: Flavor,
     /// For files where no override has its own list.
     plugins: Plugins,
@@ -545,8 +554,8 @@ enum Origin {
     Flag,
 }
 
-/// Prettier's error message for a `printWidth` or `tabWidth` that isn't an integer. `is_flag` means it's from the
-/// command line, where `value` is text that Prettier converts to a number.
+/// Prettier's error message for a `printWidth` or `tabWidth` that isn't an integer. With [`Origin::Flag`], `value`
+/// is text that Prettier converts to a number.
 fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> {
     let flag: &[u8] = match name {
         b"printWidth" => b"--print-width",
@@ -816,16 +825,24 @@ fn prettier_config_name(directory: &[u8], at: usize) -> Option<Vec<u8>> {
     has_config.then(|| [b"prettier in ", name].concat())
 }
 
-/// Returns `Some(true)` if the nearest config file, walking up from `directory`, is an oxfmt config, and `None` if
-/// there's no config file. Only file names and the contents of `package.json` are checked. Nothing is loaded, so a
-/// config that is a program doesn't run.
-fn is_nearest_config_oxfmt(directory: &[u8]) -> Option<bool> {
+/// The tool that reads the config file `NAMES[at]`.
+fn flavor_of_name(at: usize) -> Flavor {
+    match at < OXFMT_NAME_COUNT {
+        true => Flavor::Oxfmt,
+        false => Flavor::Prettier,
+    }
+}
+
+/// Returns the tool that the nearest config file, walking up from `directory`, is for, and `None` if there's no config
+/// file. Only file names and the contents of `package.json` are checked. Nothing is loaded, so a config that is a
+/// program doesn't run.
+fn nearest_config_flavor(directory: &[u8]) -> Option<Flavor> {
     paths::ancestors(directory).find_map(|directory| {
         let at = (0..NAMES.len()).find(|&at| {
             fs::is_file(&paths::join(directory, NAMES[at]))
                 && (at < OXFMT_NAME_COUNT || prettier_config_name(directory, at).is_some())
         })?;
-        Some(at < OXFMT_NAME_COUNT)
+        Some(flavor_of_name(at))
     })
 }
 
@@ -1085,7 +1102,7 @@ impl<'c> Configs<'c> {
 
     /// The path of the bunfig whose `[fmt]` was read, relative to the working directory.
     pub(crate) fn bunfig(&self) -> Option<&[u8]> {
-        (self.options.has_bunfig_section).then_some(&self.options.bunfig[..])
+        (self.options.bunfig_section.is_some()).then_some(&self.options.bunfig[..])
     }
 
     /// Like [`Configs::new`], for a lint rule, taking ownership of the options. The linter decides whose configuration
@@ -1099,10 +1116,10 @@ impl<'c> Configs<'c> {
         environment: &'c Environment<'c>,
         applies_everywhere: bool,
     ) -> Configs<'c> {
-        let (is_like_oxfmt, reads_editorconfig) = (options.is_like_oxfmt, options.editorconfig);
+        let (from_flag, reads_editorconfig) = (options.flavor, options.editorconfig);
         let named = options.config.clone();
-        // Patterns in bunfig.toml are Bun's globs. `is_oxfmt` below makes `excludeFiles` match against the path, like
-        // `files`.
+        // Patterns in bunfig.toml are Bun's globs. `Flavor::Oxfmt` below makes `excludeFiles` match against the path,
+        // like `files`.
         let pattern = |text: &Vec<u8>| Pattern {
             glob: bun_glob::Pattern::of_bunfig(text),
             text: text[..].into(),
@@ -1144,18 +1161,14 @@ impl<'c> Configs<'c> {
         };
         let mut formatters = Formatters::default();
         // With `--config`, the project's config files aren't loaded.
-        let project_is_oxfmt = match &named {
-            Some(_) => Ok(is_like_oxfmt.or_else(|| is_nearest_config_oxfmt(&environment.cwd))),
-            None => (configs.for_directory(&environment.cwd)).map(|scope| {
-                scope
-                    .config
-                    .as_ref()
-                    .map(|config| config.flavor == Flavor::Oxfmt)
-            }),
+        let of_project = match &named {
+            Some(_) => Ok(from_flag.or_else(|| nearest_config_flavor(&environment.cwd))),
+            None => (configs.for_directory(&environment.cwd))
+                .map(|scope| scope.config.as_ref().map(|config| config.flavor)),
         };
-        let mut chosen = match project_is_oxfmt {
-            Ok(Some(is_oxfmt)) => if is_oxfmt { Flavor::Oxfmt } else { Flavor::Prettier },
-            Ok(None) => if is_like_oxfmt.unwrap_or_else(|| {
+        let mut chosen = match of_project {
+            Ok(Some(flavor)) => flavor,
+            Ok(None) => from_flag.unwrap_or_else(|| {
                 formatters = Formatters::depended_on(&environment.cwd);
                 let has_oxfmt = formatters.oxfmt || formatters.vite_plus;
                 let has_prettier = formatters.prettier;
@@ -1165,10 +1178,13 @@ impl<'c> Configs<'c> {
                         b"No config file found, and package.json depends on both oxfmt and prettier\n  Formatting like oxfmt. Add a config file to change that.".to_vec()
                     });
                 }
-                has_oxfmt
-            }) { Flavor::Oxfmt } else { Flavor::Prettier },
+                match has_oxfmt {
+                    true => Flavor::Oxfmt,
+                    false => Flavor::Prettier,
+                }
+            }),
             // The config failed to load, so go by its file name.
-            Err(_) => if is_nearest_config_oxfmt(&environment.cwd).unwrap_or(false) { Flavor::Oxfmt } else { Flavor::Prettier },
+            Err(_) => nearest_config_flavor(&environment.cwd).unwrap_or(Flavor::Prettier),
         };
         if let Some(path) = &named {
             let path = paths::resolve(&environment.cwd, &paths::from_native(path));
@@ -1456,12 +1472,11 @@ impl<'c> Configs<'c> {
         Ok(Some(Arc::new(config)))
     }
 
-    /// The scope for `directory`, whose parent's scope is `above`. `entries` has each entry's name and whether it's a
-    /// directory.
-    fn scope<'n>(
+    /// The scope for `directory`, whose parent's scope is `above`.
+    fn scope(
         &self,
         directory: &[u8],
-        entries: impl Iterator<Item = (&'n [u8], bool)>,
+        entries: &[fs::Entry],
         above: Option<&Scope>,
         await_turn: AwaitTurn<'_>,
     ) -> Found {
@@ -1478,9 +1493,10 @@ impl<'c> Configs<'c> {
                     && bun_sys::exists(&paths::join(directory, wanted)))
         };
         let mut listed = Listed::default();
-        for (name, is_directory) in
-            entries.filter(|it| matches!(it.0.first(), Some(b'.' | b'p' | b'o' | b'P' | b'O')))
+        for entry in (entries.iter())
+            .filter(|it| matches!(it.name.first(), Some(b'.' | b'p' | b'o' | b'P' | b'O')))
         {
+            let (name, is_directory) = (&entry.name[..], entry.is_directory());
             // In a worktree `.git` is a file.
             if is_called(name, b".git") || (is_directory && is_called(name, b".hg")) {
                 listed.is_project_root = true;
@@ -1535,15 +1551,7 @@ impl<'c> Configs<'c> {
             let mut candidates = candidates.into_iter();
             for at in candidates.by_ref() {
                 let path = paths::join(directory, NAMES[at]);
-                if let Some(found) = self.load_in_turn(
-                    &path,
-                    if at < OXFMT_NAME_COUNT {
-                        Flavor::Oxfmt
-                    } else {
-                        Flavor::Prettier
-                    },
-                    await_turn,
-                )? {
+                if let Some(found) = self.load_in_turn(&path, flavor_of_name(at), await_turn)? {
                     if at < OXFMT_NAME_COUNT
                         && let Some(other) =
                             candidates.find_map(|it| prettier_config_name(directory, it))
@@ -1604,13 +1612,18 @@ impl<'c> Configs<'c> {
         *self.lacks_file.get_or_init(has_none)
     }
 
-    /// True if the run isn't imitating another tool: no Prettier or oxfmt config applies to the working directory, and
-    /// no flag asks for one.
-    pub(crate) fn is_native(&self) -> bool {
-        self.flavor == Flavor::Prettier
-            && self.options.is_like_oxfmt.is_none()
-            && self.named.is_none()
-            && (!self.options.config_lookup || self.lacks_file())
+    pub(crate) fn conventions(&self) -> Conventions {
+        match self.flavor {
+            Flavor::Oxfmt => Conventions::Oxfmt,
+            Flavor::Prettier
+                if self.options.flavor.is_none()
+                    && self.named.is_none()
+                    && (!self.options.config_lookup || self.lacks_file()) =>
+            {
+                Conventions::Native
+            }
+            Flavor::Prettier => Conventions::Prettier,
+        }
     }
 
     /// Records that `directory`, or a file in it, was passed as an argument.
@@ -1654,13 +1667,12 @@ impl<'c> Configs<'c> {
         }
         for directory in missing.into_iter().rev() {
             let entries = fs::list(directory).map_or_else(Vec::new, |it| it.entries);
-            let entries = entries.iter().map(|it| (&it.name[..], it.is_directory));
             let found = match &above {
-                Some(Ok(above)) => self.scope(directory, entries, Some(above), &|| true),
-                None => self.scope(directory, entries, None, &|| true),
+                Some(Ok(above)) => self.scope(directory, &entries, Some(above), &|| true),
+                None => self.scope(directory, &entries, None, &|| true),
                 // A broken configuration file doesn't matter if there's a nearer one.
                 Some(Err(error)) => {
-                    self.scope(directory, entries, None, &|| true)
+                    self.scope(directory, &entries, None, &|| true)
                         .and_then(|scope| match scope.config {
                             Some(_) => Ok(scope),
                             None => Err(error.clone()),
@@ -1675,12 +1687,11 @@ impl<'c> Configs<'c> {
         above.unwrap_or_else(|| Err(Fatal(b"The path of a directory is empty.".to_vec())))
     }
 
-    /// [`Configs::for_directory`] for a directory whose parent's scope is `above`. `entries` has each entry's name and
-    /// whether it's a directory.
-    pub(crate) fn for_listed_directory<'n>(
+    /// [`Configs::for_directory`] for a directory whose parent's scope is `above`.
+    pub(crate) fn for_listed_directory(
         &self,
         directory: &[u8],
-        entries: impl Iterator<Item = (&'n [u8], bool)>,
+        entries: &[fs::Entry],
         above: &Arc<Scope>,
         await_turn: AwaitTurn<'_>,
     ) -> Found {
@@ -1948,7 +1959,8 @@ impl<'c> Configs<'c> {
     /// Returns true if Bun's own choices apply in `scope`: the run is in native mode and the directory has no Prettier
     /// config. That's where TOML and Svelte get formatted and generated files get skipped.
     pub(crate) fn is_native_in(&self, scope: &Scope) -> bool {
-        self.is_native() && self.config_of(scope).is_ok_and(|it| it.is_none())
+        self.conventions() == Conventions::Native
+            && self.config_of(scope).is_ok_and(|it| it.is_none())
     }
 
     /// The `parser` option for the file at `path` in `scope`, if it's set.
@@ -2083,12 +2095,11 @@ impl<'c> Configs<'c> {
             let _ = resolved.options.set(b"sortPackageJson", b"true");
         }
         let mut sort_imports: Option<Vec<u8>> = None;
-        let mut sort_tailwindcss: Option<Vec<u8>> = None;
+        // With the origin of the last value read.
+        let mut sort_tailwindcss: Option<(Vec<u8>, Origin)> = None;
         let mut sets_package_json_sorting = false;
-        // True if the last value read came from a flag or `[fmt]`.
-        let mut is_tailwindcss_from_bun = false;
-        let tailwindcss_set_by = |is_from_bun: bool| match config {
-            Some(config) if config.flavor == Flavor::Oxfmt && !is_from_bun => {
+        let tailwindcss_set_by = |origin: Origin| match config {
+            Some(config) if config.flavor == Flavor::Oxfmt && origin == Origin::ConfigFile => {
                 SetBy::Oxfmt(paths::dirname(&config.path))
             }
             _ => SetBy::Bun(&self.bunfig_base_directory),
@@ -2179,16 +2190,19 @@ impl<'c> Configs<'c> {
                 }
                 // An override only changes the keys it sets.
                 name if name == BUN_SORT_TAILWINDCSS || is_tailwind(name) && is_known(name) => {
-                    let was_from_bun = is_tailwindcss_from_bun;
-                    is_tailwindcss_from_bun = name == BUN_SORT_TAILWINDCSS;
-                    sort_tailwindcss = Some(match &sort_tailwindcss {
-                        Some(before) if was_from_bun != is_tailwindcss_from_bun => {
-                            let set_by = tailwindcss_set_by(was_from_bun);
+                    let origin = match name {
+                        BUN_SORT_TAILWINDCSS => Origin::Flag,
+                        _ => Origin::ConfigFile,
+                    };
+                    let merged = match &sort_tailwindcss {
+                        Some((before, origin_before)) if *origin_before != origin => {
+                            let set_by = tailwindcss_set_by(*origin_before);
                             merged_objects(&tailwind::with_absolute_paths(before, set_by), value)
                         }
-                        Some(before) => merged_objects(before, value),
+                        Some((before, _)) => merged_objects(before, value),
                         None => value.to_vec(),
-                    });
+                    };
+                    sort_tailwindcss = Some((merged, origin));
                 }
                 name if is_tailwind(name) && value != b"false" => {
                     before_warning()?;
@@ -2271,7 +2285,7 @@ impl<'c> Configs<'c> {
         }
         // A flag or `[fmt]` overrides the plugin.
         let (value, set_by) = match (sort_tailwindcss, plugin_entries) {
-            (Some(value), _) => (value, tailwindcss_set_by(is_tailwindcss_from_bun)),
+            (Some((value, origin)), _) => (value, tailwindcss_set_by(origin)),
             (None, Some(entries)) => {
                 if let Some(warning) = tailwind::plugin_warning(&entries) {
                     before_warning()?;

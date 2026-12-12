@@ -211,7 +211,6 @@ pub struct Blob {
     pub content_type_was_set: Cell<bool>,
     /// Cached encoding probe of `shared_view()`.
     pub charset: Cell<AsciiStatus>,
-    /// Was it created via the `File` constructor?
     pub interface: Cell<BlobInterface>,
     /// Set while these are, or were, the bytes of a Request or Response body.
     pub body_facts: Cell<BodyFacts>,

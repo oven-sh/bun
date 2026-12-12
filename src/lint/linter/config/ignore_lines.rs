@@ -54,36 +54,24 @@ impl IgnoreLines {
     /// True if `path` is ignored. `path` is relative to the directory that the lines belong to, and ends with a slash
     /// if it's a directory. `is_ignored` is the verdict so far, which is kept if no line matches.
     pub(super) fn is_ignored(&self, path: &[u8], is_ignored: bool) -> bool {
-        let (path, is_directory) = match path.strip_suffix(b"/") {
-            Some(directory) => (directory, true),
-            None => (path, false),
+        let (path, kind) = match path.strip_suffix(b"/") {
+            Some(directory) => (directory, PathKind::Directory),
+            None => (path, PathKind::File),
         };
         let verdict = match self.tool == Tool::Oxlint && self.rules.has_exceptions() {
             // This lets a `!` line un-ignore a file inside an ignored directory, which isn't possible in a
             // `.gitignore`.
-            true => self.rules.verdict_with_parents(
-                path,
-                if is_directory {
-                    PathKind::Directory
-                } else {
-                    PathKind::File
-                },
-            ),
+            true => self.rules.verdict_with_parents(path, kind),
             // The caller has already checked the parent directories, outermost first. Without a `!` line they can't
             // change the verdict.
-            false => self.rules.verdict(
-                path,
-                if is_directory {
-                    PathKind::Directory
-                } else {
-                    PathKind::File
-                },
-            ),
+            false => self.rules.verdict(path, kind),
         };
         match verdict {
             // A directory in which a `!` line could match still has to be read.
             Verdict::Ignored => {
-                !(self.tool == Tool::Oxlint && is_directory && self.rules.may_keep_inside(path))
+                !(self.tool == Tool::Oxlint
+                    && kind == PathKind::Directory
+                    && self.rules.may_keep_inside(path))
             }
             Verdict::Unignored => false,
             Verdict::Unmentioned => is_ignored,

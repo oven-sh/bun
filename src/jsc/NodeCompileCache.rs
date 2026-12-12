@@ -871,10 +871,9 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 
 /// One unit of persist work, snapshotted out of `STATE` so bytecode generation runs with the lock
 /// dropped. `code` is moved out (concurrent `fetch` sees `code: None` and skips). Keys hash
-/// `(is_cjs, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
+/// `(system, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
-    format: Format,
     code: Box<[u8]>,
     filename: Box<[u8]>,
     system: ModuleSystem,
@@ -913,10 +912,6 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
         };
         jobs.push(PersistJob {
             key,
-            format: match entry.system {
-                ModuleSystem::CommonJs => Format::Cjs,
-                ModuleSystem::Esm => Format::Esm,
-            },
             code,
             filename: entry.filename.clone(),
             system: entry.system,
@@ -1038,7 +1033,7 @@ fn persist_pass() {
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let blob = generate_bytecode(job.format, &job.code, &job.filename);
+        let blob = generate_bytecode(job.system.into(), &job.code, &job.filename);
         if blob.is_none() {
             cclog!(
                 "[compile cache] generating cache for {} {} failed, skipping\n",

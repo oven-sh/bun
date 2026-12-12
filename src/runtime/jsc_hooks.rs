@@ -24,7 +24,7 @@ use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
     AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
-    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
+    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine, VmThread,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
@@ -339,9 +339,8 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
-    // workers.
-    if opts.worker_kind.is_none() {
+    // debugger, so keep `vm.debugger == None` for workers.
+    if !matches!(opts.thread, VmThread::Worker { .. }) {
         configure_debugger(vm, &opts.debugger);
     }
 

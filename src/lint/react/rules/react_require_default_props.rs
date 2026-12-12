@@ -142,7 +142,7 @@ impl RequireDefaultProps {
             let report = cx.report(at, NO_DEFAULT_PROPS_WITH_FUNCTION);
             // For `props => ..` both reports start at the same position, and this one comes first.
             if identifier.is_some_and(|it| it.binding_span().start == at.start) {
-                report.on_exit(true);
+                report.when(When::Leaving);
             }
         }
         if let Some(identifier) = identifier {

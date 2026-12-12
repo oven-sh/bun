@@ -6463,8 +6463,7 @@ impl NodeFS {
                                 Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
                                     bun_jsc::MarkedArrayBuffer {
                                         buffer,
-                                        owns_buffer: false,
-                                        is_private_copy: false,
+                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
                                     },
                                 )),
                                 // This case shouldn't really happen.

@@ -141,7 +141,10 @@ impl AccessorPairs {
         if accessors.iter().any(is_paired) || uses_last_only && accessors.iter().skip(i + 1).any(is_same) {
             return;
         }
-        let message = if accessor.kind == AccessorKind::Getter { missing_setter } else { missing_getter };
+        let message = match accessor.kind {
+            AccessorKind::Getter => missing_setter,
+            AccessorKind::Setter => missing_getter,
+        };
         // oxlint reports at the key.
         let report_span = match tool {
             Tool::Oxlint => utils::oxlint::property_key_span(accessor.key, cx.file()),

@@ -55,10 +55,21 @@ pub struct ModuleId(pub u32);
 pub enum RequestKind {
     /// `import .. from "m"`, `export .. from "m"`
     Static,
+    /// `import type`, `import { type A, type B }`, `export type * from`. What else counts depends on the [`Flavor`].
+    StaticTypes,
     /// `import("m")`
     Dynamic,
     /// Anything else that a rule needs resolved and read, like `require("m")`. The module doesn't count as imported.
     Other,
+}
+
+impl RequestKind {
+    fn of_static(is_only_importing_types: bool) -> RequestKind {
+        match is_only_importing_types {
+            true => RequestKind::StaticTypes,
+            false => RequestKind::Static,
+        }
+    }
 }
 
 /// One module specifier in a file.
@@ -70,8 +81,6 @@ pub struct Request<'a> {
     /// The 1-based line the specifier starts on. Not set with [`Flavor::Oxlint`].
     pub line: u32,
     pub kind: RequestKind,
-    /// `import type`, `import { type A, type B }`, `export type * from`. What else counts depends on the [`Flavor`].
-    pub is_only_importing_types: bool,
     /// With [`Flavor::Oxlint`]: true if a statement with this specifier re-exports names, as in `export { a } from
     /// "m"`, `export * as a from "m"`, or `import { a } from "m"` together with `export { a }`. If `"m"` is the module
     /// itself, that doesn't count as a self-import.
@@ -83,8 +92,7 @@ pub struct Request<'a> {
 pub struct Declaration {
     pub specifier: Box<[u8]>,
     pub line: u32,
-    pub is_dynamic: bool,
-    pub is_only_importing_types: bool,
+    pub kind: RequestKind,
 }
 
 /// All of a module's imports of one other module.
@@ -337,7 +345,6 @@ pub fn requests_of<'a>(file: &'a File<'a>, flavor: Flavor) -> Vec<Request<'a>> {
                 span: source.span(),
                 line: source.span().start,
                 kind: RequestKind::Dynamic,
-                is_only_importing_types: false,
                 may_reexport_itself: false,
             });
         }
@@ -389,8 +396,7 @@ fn add_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request<'a>>) 
                 specifier: specifier.bytes(),
                 span,
                 line: span.start,
-                kind: RequestKind::Static,
-                is_only_importing_types,
+                kind: RequestKind::of_static(is_only_importing_types),
                 may_reexport_itself: false,
             });
         }
@@ -478,7 +484,6 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
                 span,
                 line: span.start,
                 kind: RequestKind::Static,
-                is_only_importing_types: false,
                 may_reexport_itself: false,
             });
         }
@@ -486,8 +491,8 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
     if !names.spilled() {
         for (request, &(specifier, ..)) in requests[first..].iter_mut().zip(&names) {
             let mut same = names.iter().filter(|it| it.0 == specifier);
-            request.is_only_importing_types =
-                same.clone().any(|it| it.1) && !same.clone().any(|it| it.2);
+            request.kind =
+                RequestKind::of_static(same.clone().any(|it| it.1) && !same.clone().any(|it| it.2));
             request.may_reexport_itself = same.any(|it| it.3);
         }
         return;
@@ -501,7 +506,7 @@ fn add_oxlint_static_requests<'a>(file: &'a File<'a>, requests: &mut Vec<Request
     for (request, (specifier, ..)) in requests[first..].iter_mut().zip(&names) {
         let (has_names, has_values, exports_names) =
             by_specifier.get(specifier).copied().unwrap_or_default();
-        request.is_only_importing_types = has_names && !has_values;
+        request.kind = RequestKind::of_static(has_names && !has_values);
         request.may_reexport_itself = exports_names;
     }
 }

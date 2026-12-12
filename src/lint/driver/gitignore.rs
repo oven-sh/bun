@@ -28,7 +28,6 @@ pub(crate) struct Ignores {
     /// The lines are relative to this directory.
     directory: Vec<u8>,
     rules: IgnoreRules,
-    /// Parsed and matched the way Prettier does it.
     syntax: IgnoreSyntax,
     /// From `info/exclude`, which doesn't apply to anything outside the working tree.
     is_info_exclude: bool,
@@ -77,7 +76,7 @@ fn with_rules(
     Some(Arc::new(Ignores {
         directory: directory.to_vec(),
         rules,
-        syntax: syntax,
+        syntax,
         is_info_exclude,
         above: chain,
     }))
@@ -93,8 +92,7 @@ fn rules_of(text: &[u8], syntax: IgnoreSyntax) -> IgnoreRules {
     )
 }
 
-/// Returns `chain` plus the lines of `text`, an ignore file's contents. They're relative to `directory`. With
-/// `is_for_oxc` they're parsed like oxlint and oxfmt do, otherwise like Prettier does.
+/// Returns `chain` plus the lines of `text`, an ignore file's contents. They're relative to `directory`.
 pub(crate) fn with_text(
     chain: Chain,
     directory: &[u8],
@@ -112,12 +110,11 @@ pub(crate) fn with_lines<'l>(
     directory: &[u8],
     lines: impl IntoIterator<Item = &'l [u8]>,
 ) -> Chain {
-    let syntax = IgnoreSyntax::Oxc;
     with_rules(
         chain,
         directory,
         IgnoreRules::from_lines(lines, OXC_OPTIONS),
-        syntax,
+        IgnoreSyntax::Oxc,
         false,
     )
 }
@@ -154,7 +151,7 @@ pub(crate) enum Like {
 
 /// Returns the directory that holds `info/exclude` for the repository with the `.git` at `dot_git`. In a submodule, and
 /// in a working tree made by `git worktree add`, `.git` is a file. A submodule's points to a directory without
-/// `commondir`, which holds `info/exclude` itself. With `is_for_oxc`, this copies the `ignore` crate: without
+/// `commondir`, which holds `info/exclude` itself. With [`Like::Oxc`], this copies the `ignore` crate: without
 /// `commondir` nothing is read, and a relative path is resolved from the process's working directory, not from the
 /// repository.
 fn common_directory(dot_git: Vec<u8>, kind: fs::Kind, like: Like) -> Option<Vec<u8>> {
@@ -246,9 +243,8 @@ pub(crate) fn are_all_in_repositories<'p>(
         known.extend(paths::ancestors(directory).take_while(|it| it.len() >= shortest));
         root.is_some()
     };
-    let like = Like::Oxc;
     let is_skipped =
-        |it: &[u8]| GitIgnores::above_and_in(it, true, like).is_directory_ignored_anywhere(it);
+        |it: &[u8]| GitIgnores::above_and_in(it, true, Like::Oxc).is_directory_ignored_anywhere(it);
     searched.all(|it| is_in_one(it) || is_skipped(it)) && argument_directories.all(is_in_one)
 }
 
@@ -260,9 +256,7 @@ pub(crate) struct GitIgnores {
     excludes: Chain,
     /// Ignore files above a repository's root don't apply inside it.
     stops_at_roots: bool,
-    /// Find `info/exclude` the way the crate does. See [`common_directory`].
     like: Like,
-    /// Parse the lines the way Prettier does. See [`PRETTIER_OPTIONS`].
     syntax: IgnoreSyntax,
 }
 
@@ -327,8 +321,7 @@ impl GitIgnores {
     /// Adds the files in `directory`, which the search has just entered. `has` returns whether the directory may have
     /// an entry with that name.
     pub(crate) fn and_in(mut self, directory: &[u8], has: impl Fn(&[u8]) -> bool) -> Self {
-        let syntax = self.syntax;
-        let own = |chain, file: &[u8]| with_file(chain, directory, file, syntax);
+        let own = |chain, file: &[u8]| with_file(chain, directory, file, self.syntax);
         let dot_git = has(b".git").then(|| paths::join(directory, b".git"));
         let kind = match &dot_git {
             Some(dot_git) if self.stops_at_roots || self.like == Like::Git => fs::kind(dot_git),

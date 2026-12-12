@@ -123,8 +123,7 @@ struct Wanted {
     pattern: Vec<u8>,
     /// As written.
     raw: Vec<u8>,
-    /// True if it's a pattern. ESLint 8 lints everything a pattern matches, but in a directory only what it has `files`
-    /// for.
+    /// ESLint 8 lints everything a pattern matches, but in a directory only what it has `files` for.
     kind: WantedKind,
 }
 
@@ -247,7 +246,7 @@ fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
             } else {
                 paths::join(&relative, &entry.name)
             };
-            if entry.is_directory {
+            if entry.is_directory() {
                 if matcher.matches_partially(&relative) {
                     pending.push((paths::join(&path, &entry.name), relative));
                 }
@@ -317,7 +316,7 @@ fn search(
             // TypeScript reads one even if an ignore file excludes it. The consumer knows whether file names are
             // case-sensitive here.
             let names = [&b"tsconfig.json"[..], b"jsconfig.json"];
-            let files = entries.iter().filter(|it| !it.is_directory);
+            let files = entries.iter().filter(|it| !it.is_directory());
             for file in
                 files.filter(|it| names.iter().any(|name| it.name.eq_ignore_ascii_case(name)))
             {
@@ -330,7 +329,7 @@ fn search(
             false => {
                 let files = entries
                     .iter()
-                    .filter(|it| !it.is_directory)
+                    .filter(|it| !it.is_directory())
                     .map(|it| &it.name[..]);
                 let inherited = &directory.inherited;
                 loader.for_listed_directory(&directory.path, files, inherited, await_turn)?
@@ -338,7 +337,7 @@ fn search(
         };
         // ESLint looks up the configuration for anything that isn't a directory, whatever its name.
         let lacks_file = loader.lacks_eslint_config_file(&own);
-        if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory) {
+        if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory()) {
             let path = paths::join(&directory.path, &file.name);
             return Err(config_file_missing(&path));
         }
@@ -379,7 +378,7 @@ fn search(
             // ESLint treats a link as a file, and finds out what it is when it reads it. ESLint 8 and oxlint
             // resolve the link and follow it. As in the `ignore` crate, which oxlint walks with, a loop is a link
             // to one of the directories on the path from the search's starting directory.
-            if entry.is_link && own.flavor != Flavor::Eslint {
+            if entry.kind == fs::LinkKind::Link && own.flavor != Flavor::Eslint {
                 match fs::link_target_kind(&path) {
                     Ok(Some(fs::Kind::Directory)) => {
                         let Some(end) = fs::real_path(&path) else {
@@ -389,7 +388,7 @@ fn search(
                         if is_loop && own.flavor != Flavor::EslintRc {
                             continue;
                         }
-                        (real, entry.is_directory) = (Some(end), true);
+                        (real, entry.kind) = (Some(end), fs::LinkKind::Directory);
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -404,27 +403,18 @@ fn search(
                     }
                 }
             }
-            if reads_ignore_files
-                && ignores.is_ignored(
-                    &path,
-                    if entry.is_directory {
-                        PathKind::Directory
-                    } else {
-                        PathKind::File
-                    },
-                )
-            {
+            if reads_ignore_files && ignores.is_ignored(&path, entry.path_kind()) {
                 continue;
             }
             if exclusions.matches(&loader.environment().cwd, &path) {
                 continue;
             }
             let relative = match directory.relative.is_empty() {
-                _ if !entry.is_directory && matches_everything => Vec::new(),
+                _ if !entry.is_directory() && matches_everything => Vec::new(),
                 true => entry.name.clone(),
                 false => paths::join(&directory.relative, &entry.name),
             };
-            if entry.is_directory {
+            if entry.is_directory() {
                 if !matchers.iter().any(|it| it.matches_partially(&relative)) {
                     continue;
                 }

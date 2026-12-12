@@ -49,7 +49,6 @@ pub struct PerformanceObserver {
     observed: Cell<EntryTypes>,
     /// What [`Performance::register`] returned.
     registration: Cell<Option<u64>>,
-    /// It was given `type`, not `entryTypes`.
     observer_type: Cell<ObserverType>,
 }
 

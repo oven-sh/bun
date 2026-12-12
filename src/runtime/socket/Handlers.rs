@@ -11,7 +11,6 @@ use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
 use bun_uws as uws;
-use bun_uws::TlsRole;
 
 use super::Listener as SocketListener;
 use super::SSLConfig;
@@ -556,25 +555,11 @@ impl SocketConfig {
         let mut result: SocketConfig = 'blk: {
             let ssl: Option<SSLConfig> = match &generated.tls {
                 SocketOptionsTLS::None | SocketOptionsTLS::Boolean(false) => None,
-                SocketOptionsTLS::Boolean(true) => Some(vm.tls_config(
-                    Default::default(),
-                    if mode.is_server() {
-                        TlsRole::Server
-                    } else {
-                        TlsRole::Client
-                    },
-                )),
+                SocketOptionsTLS::Boolean(true) => {
+                    Some(vm.tls_config(Default::default(), mode.tls_role()))
+                }
                 SocketOptionsTLS::Object(ssl) => {
-                    let parsed = ParsedTls::from_generated(
-                        vm,
-                        global,
-                        ssl,
-                        if mode.is_server() {
-                            TlsRole::Server
-                        } else {
-                            TlsRole::Client
-                        },
-                    )?;
+                    let parsed = ParsedTls::from_generated(vm, global, ssl, mode.tls_role())?;
                     // `Bun.listen({ tls: {} })` is plaintext. A client that passed an object asked for TLS.
                     if mode.is_server() {
                         parsed.or_none()

@@ -12,6 +12,7 @@
 //! are checked again, with their new text instead of what's on disk, until nothing changes. Files that import them
 //! aren't linted again.
 
+use crate::fs::LinkKind;
 use crate::lint::Context;
 use crate::results::{Counts, FileResult};
 use crate::run::Environment;
@@ -292,14 +293,16 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
                 true => entry.name,
                 false => [&directory[..], b"/", &entry.name].concat(),
             };
-            if entry.is_directory {
+            if entry.kind == LinkKind::Directory {
                 let inside = [&relative[..], b"/"].concat();
                 if pattern.may_match_inside(&relative) && !is_ignored(&inside) {
                     pending.push(relative);
                 }
             } else if pattern.matches(&relative) && !is_ignored(&relative) {
                 let path = crate::paths::resolve(root, &relative);
-                if !entry.is_link || crate::fs::is_file(&crate::paths::to_native(path.clone())) {
+                if entry.kind != LinkKind::Link
+                    || crate::fs::is_file(&crate::paths::to_native(path.clone()))
+                {
                     found.push(path);
                 }
             }

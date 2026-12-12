@@ -211,6 +211,30 @@ pub(super) struct Text<'t> {
 
 pub(super) type Aligned = SmallVec<[u16; 64]>;
 
+#[inline]
+pub(super) fn encoding_of(string: &WTFStringImplStruct) -> TextEncoding {
+    match string.is_8bit() {
+        true => TextEncoding::Latin1,
+        false => TextEncoding::Utf16,
+    }
+}
+
+#[inline]
+pub(super) fn encoding_in_header(header: u32) -> TextEncoding {
+    match header & IS_8BIT {
+        0 => TextEncoding::Utf16,
+        _ => TextEncoding::Latin1,
+    }
+}
+
+#[inline]
+pub(super) fn encoding_of_tag(tag: u8) -> TextEncoding {
+    match tag {
+        tag::LATIN1 => TextEncoding::Latin1,
+        _ => TextEncoding::Utf16,
+    }
+}
+
 impl<'t> Text<'t> {
     #[inline]
     pub(super) fn new(bytes: &'t [u8], encoding: TextEncoding) -> Self {
@@ -219,14 +243,7 @@ impl<'t> Text<'t> {
 
     #[inline]
     pub(super) fn of(string: &'t WTFStringImplStruct) -> Self {
-        Self::new(
-            string.byte_slice(),
-            if string.is_8bit() {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
-        )
+        Self::new(string.byte_slice(), encoding_of(string))
     }
 
     #[inline]
@@ -721,17 +738,7 @@ pub(super) fn split_text(bytes: &[u8]) -> Option<(Text<'_>, &[u8])> {
     let (&header, rest) = bytes.split_first_chunk()?;
     let header = u32::from_le_bytes(header);
     let (text, rest) = rest.split_at_checked(byte_length(header))?;
-    Some((
-        Text::new(
-            text,
-            if header & IS_8BIT != 0 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
-        ),
-        rest,
-    ))
+    Some((Text::new(text, encoding_in_header(header)), rest))
 }
 
 impl Writer {
@@ -904,11 +911,7 @@ impl<'i> Reader<'i> {
     pub(super) fn text(&mut self, header: u32) -> Result<RacyText<'i>> {
         Ok(RacyText {
             bytes: self.take(byte_length(header) as u64)?,
-            encoding: if header & IS_8BIT != 0 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
+            encoding: encoding_in_header(header),
         })
     }
 
@@ -918,11 +921,7 @@ impl<'i> Reader<'i> {
         let byte_length = self.u8()?;
         Ok(RacyText {
             bytes: self.take(byte_length.into())?,
-            encoding: if tag == tag::LATIN1 {
-                TextEncoding::Latin1
-            } else {
-                TextEncoding::Utf16
-            },
+            encoding: encoding_of_tag(tag),
         })
     }
 

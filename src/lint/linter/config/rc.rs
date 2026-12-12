@@ -27,6 +27,7 @@ use crate::options::Json;
 use crate::paths;
 use crate::rule::{Meta, Plugin};
 use bun_core::strings;
+use bun_sema::resolve::ScriptKind;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::borrow::Cow;
 use std::hash::BuildHasher;
@@ -89,12 +90,11 @@ pub fn is_missing_in_oxlint(meta: &Meta) -> bool {
     oxlint_category(meta.plugin, meta.name).is_none()
 }
 
-/// True if oxlint runs the rule on TypeScript code (`is_typescript`) or on other code. This is the part of its
-/// `should_run` that depends on the language.
-pub fn oxlint_runs_on(meta: &Meta, is_typescript: bool) -> bool {
-    let lists = match is_typescript {
-        true => categories::NOT_TYPESCRIPT,
-        false => categories::TYPESCRIPT_ONLY,
+/// True if oxlint runs the rule on code of this kind. This is the part of its `should_run` that depends on the language.
+pub fn oxlint_runs_on(meta: &Meta, kind: ScriptKind) -> bool {
+    let lists = match kind {
+        ScriptKind::Ts | ScriptKind::Tsx => categories::NOT_TYPESCRIPT,
+        ScriptKind::Js | ScriptKind::Jsx => categories::TYPESCRIPT_ONLY,
     };
     // oxlint lists most of the rules that typescript-eslint extends under their ESLint names.
     let is_of = |plugin: Plugin| {

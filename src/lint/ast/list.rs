@@ -20,7 +20,6 @@ pub struct List<'a, T> {
     file: &'a File<'a>,
     start: u32,
     len: u32,
-    /// True if the elements are `Hir::ids[start..]` rather than the ids `start..` themselves.
     storage: Storage,
     of: PhantomData<T>,
 }

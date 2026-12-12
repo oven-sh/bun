@@ -23,14 +23,14 @@ use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
 use crate::renamer;
 use crate::{
-    ARGUMENTS_STR as arguments_str, DeferredArrowArgErrors, DeferredErrors,
+    ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
-    FindLabelSymbolResult, FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit,
-    ImportItemForNamespaceMap, InvalidLoc, JSXImport, JSXTransformType, Jest,
-    LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, ParseStatementOptions, ParsedPath,
-    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, StrictModeFeature,
-    StringBoolMap, Substitution, TempRef, ThenCatchChain, TransposeState, UsedAs, WrapMode, fs,
-    is_eval_or_arguments, options, statement_cares_about_scope,
+    FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, ImportItemForNamespaceMap,
+    InvalidLoc, JSXImport, JSXTransformType, Jest, LOC_MODULE_SCOPE as loc_module_scope, LocList,
+    MacroState, ParseStatementOptions, ParsedPath, PrependTempRefsOpts, ReactRefresh, Ref, RefMap,
+    RefRefMap, RuntimeImports, StrictModeFeature, StringBoolMap, Substitution, TempRef,
+    ThenCatchChain, TransposeState, UsedAs, WrapMode, fs, is_eval_or_arguments, options,
+    statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -1392,8 +1392,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .flags
                 .set(
                     bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                    (state.is_await_target && self.fn_or_arrow_data_visit.try_body_count != 0)
-                        || state.is_then_catch_target,
+                    match state.consumer {
+                        Consumer::Await => self.fn_or_arrow_data_visit.try_body_count != 0,
+                        Consumer::CatchChain => true,
+                        Consumer::Declaration | Consumer::Other => false,
+                    },
                 );
             self.import_records_for_current_part
                 .push(import_record_index);
@@ -1628,7 +1631,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         .insert(namespace_ref, ImportItemForNamespaceMap::default());
                     self.record_usage(namespace_ref);
 
-                    if !state.is_require_immediately_assigned_to_decl {
+                    if state.consumer != Consumer::Declaration {
                         return self.new_expr(
                             E::Identifier {
                                 ref_: namespace_ref,
@@ -4902,7 +4905,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(bind) => {
-                if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export) {
+                if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
                     bind.r#ref = self.declare_symbol(
                         kind,
                         binding.loc,
@@ -7801,13 +7804,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         loc: bun_ast::Loc,
         name: &[u8],
-    ) -> FindLabelSymbolResult {
-        let mut res = FindLabelSymbolResult {
-            r#ref: Ref::NONE,
-            is_loop: false,
-            found: false,
-        };
-
+    ) -> Option<FoundLabel> {
         for scope in self.open_scopes() {
             if scope.kind_stops_hoisting() {
                 break;
@@ -7819,12 +7816,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.symbols[label_ref.inner_index() as usize].original_name,
                     )
                 {
-                    res.is_loop = scope.label_stmt_is_loop;
+                    let is_loop = scope.label_stmt_is_loop;
                     // Track how many times we've referenced this symbol
                     self.record_usage(label_ref);
-                    res.r#ref = label_ref;
-                    res.found = true;
-                    return res;
+                    return Some(FoundLabel {
+                        r#ref: label_ref,
+                        is_loop,
+                    });
                 }
             }
         }
@@ -7848,7 +7846,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Track how many times we've referenced this symbol
         self.record_usage(r#ref);
 
-        res
+        None
     }
 
     pub(crate) fn extract_decls_for_binding(

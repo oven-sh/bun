@@ -35,10 +35,25 @@ const NOT_SUPPORTED_YET: &Message = &Message::new(
     "'{{featureName}}' is not supported in Node.js. The configured version range is '{{version}}'.",
 );
 
+/// ESLint's `loc` of a report.
+#[derive(Copy, Clone)]
+enum Loc {
+    Range(Span),
+    Position(u32),
+}
+
+impl Loc {
+    fn span(self) -> Span {
+        match self {
+            Loc::Range(span) => span,
+            Loc::Position(at) => Span::empty(at),
+        }
+    }
+}
+
 /// A pending report. All of them are emitted at the end.
 struct Found {
-    at: Span,
-    is_position: bool,
+    loc: Loc,
     feature: usize,
     supported: &'static str,
     /// The sort key among reports that start at the same offset.
@@ -638,25 +653,33 @@ impl Rule for EsSyntax {
         // at the end of the program, in feature order.
         let mut found = cx.state.found.take();
         utils::sort::sort_by_key(&mut found, |it| {
-            let depth = it.rank >> 40;
+            let (at, depth) = (it.loc.span(), it.rank >> 40);
             let end = match depth {
-                NODE_EXIT => it.at.end,
+                NODE_EXIT => at.end,
                 PROGRAM_EXIT => 0,
-                _ => u32::MAX - it.at.end,
+                _ => u32::MAX - at.end,
             };
-            (it.at.start, depth.max(INNER), end, it.rank)
+            (at.start, depth.max(INNER), end, it.rank)
         });
-        // The linter sorts the longer span first, then the `on_exit` reports with the shorter span first.
-        let (mut before, mut is_on_exit) = (Span::empty(u32::MAX), false);
+        // The linter sorts the longer span first, then the `When::Leaving` reports with the shorter span first.
+        let (mut before, mut when) = (Span::empty(u32::MAX), When::Entering);
         for it in found {
             let Some(data) = FEATURES.get(it.feature) else {
                 continue;
             };
-            is_on_exit = before.start == it.at.start && (is_on_exit || before.end < it.at.end);
-            before = it.at;
+            let at = it.loc.span();
+            if before.start != at.start {
+                when = When::Entering;
+            } else if before.end < at.end {
+                when = When::Leaving;
+            }
+            before = at;
             let message = if data.supported().is_none() { NOT_SUPPORTED_YET } else { NOT_SUPPORTED_TILL };
-            let report = if it.is_position { cx.report_at(it.at.start, message) } else { cx.report(it.at, message) };
-            let report = report.on_exit(is_on_exit).data("featureName", data.name()).data("supported", it.supported);
+            let report = match it.loc {
+                Loc::Range(span) => cx.report(span, message),
+                Loc::Position(at) => cx.report_at(at, message),
+            };
+            let report = report.when(when).data("featureName", data.name()).data("supported", it.supported);
             report.data("version", active.version.raw.clone());
         }
     }
@@ -725,20 +748,20 @@ impl EsSyntax {
     }
 
     fn report<'a>(&self, cx: &Context<'a>, feature: usize, at: Span) {
-        self.report_with(cx, feature, at, None, false, listener_of(feature));
+        self.report_with(cx, feature, Loc::Range(at), None, listener_of(feature));
     }
 
     /// For a feature that has several listeners.
     fn report_from_listener<'a>(&self, cx: &Context<'a>, feature: usize, at: Span, listener_rank: u64) {
-        self.report_with(cx, feature, at, None, false, listener_rank);
+        self.report_with(cx, feature, Loc::Range(at), None, listener_rank);
     }
 
     /// For a feature that was supported in strict mode first. `node`: the reported node.
     fn report_with_strict_mode<'a>(&self, cx: &Context<'a>, feature: usize, at: Span, node: Node<'a>) {
-        self.report_with(cx, feature, at, Some(node), false, listener_of(feature));
+        self.report_with(cx, feature, Loc::Range(at), Some(node), listener_of(feature));
     }
 
-    fn report_with<'a>(&self, cx: &Context<'a>, feature: usize, at: Span, node: Option<Node<'a>>, is_position: bool, listener_rank: u64) {
+    fn report_with<'a>(&self, cx: &Context<'a>, feature: usize, loc: Loc, node: Option<Node<'a>>, listener_rank: u64) {
         let Some(active) = self.active(&cx.state).filter(|it| it.has(feature)) else {
             return;
         };
@@ -760,8 +783,7 @@ impl EsSyntax {
         }
         let listener_rank = if cx.state.is_in_program_exit.get() { listener(PROGRAM_EXIT, 0, 1) } else { listener_rank };
         cx.state.found.borrow_mut().push(Found {
-            at,
-            is_position,
+            loc,
             feature,
             supported,
             rank: (listener_rank << 32) | ((active.listens_for(feature) as u64) << 16) | feature as u64,
@@ -1062,7 +1084,7 @@ impl EsSyntax {
             let backslashes = raw[..at].iter().rev().take_while(|it| **it == b'\\').count();
             if matches!(raw.get(at + 2), Some(0xA8 | 0xA9)) && backslashes % 2 == 0 {
                 let offset = literal.span().start + at as u32;
-                self.report_with(cx, JSON_SUPERSET, Span::empty(offset), None, true, listener_of(JSON_SUPERSET));
+                self.report_with(cx, JSON_SUPERSET, Loc::Position(offset), None, listener_of(JSON_SUPERSET));
             }
         }
     }

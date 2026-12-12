@@ -1421,17 +1421,20 @@ it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
           tls: transport === "tls" ? { ca: cert } : undefined,
           socket: { data: (_socket, chunk) => void writer.write(chunk), close: () => void writer.close() },
         }).catch(error => {
-          if (error.code !== "ECONNREFUSED") throw error;
+          if (error.code !== "ECONNREFUSED" && error.code !== "ECONNRESET") throw error;
+          return error.code as "ECONNREFUSED" | "ECONNRESET";
         });
         // A TLS listener binds again on every run, so nothing listens for an instant. That run reports itself next.
-        if (!socket) {
+        if (socket === "ECONNREFUSED") {
           await nextRun();
           continue;
         }
+        // Binding again also drops a connection the old listening socket hasn't accepted yet: it is reset before
+        // connect() settles, or it ends without a greeting.
+        if (socket === "ECONNRESET") continue;
         const replies = lines(stream.readable);
         const nextReply = async () => (await replies.next()).value;
         const greeting = await nextReply();
-        // Binding again also drops a connection the old listening socket hasn't accepted yet.
         if (greeting !== undefined) return { socket, greeting, nextReply };
       }
     }

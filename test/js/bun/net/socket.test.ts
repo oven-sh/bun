@@ -41,25 +41,36 @@ const errorShape = (error: unknown): ErrorShape => {
 };
 const refusedShape: ErrorShape = { name: "Error", code: "ECONNREFUSED", message: "Failed to connect" };
 
-// Returns a port that refuses connections. An established connection owns it as its local port,
-// so a concurrent `port: 0` listener can't be assigned the same port. `localAddress` makes the
-// holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
+// Returns a port that refuses connections to "localhost": to 127.0.0.1, and to ::1 where the machine
+// has it. An established connection owns the port as its local port on each address, so a concurrent
+// `port: 0` listener can't be assigned it on either. The kernel hands out the ports of the two
+// addresses apart, and a `hostname: "localhost"` listener can be on ::1 alone. `localAddress` makes
+// the holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
 // connect(), and a connect to its own port succeeds.
 async function refusedPort() {
-  const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const holder = await Bun.connect({
-    hostname: "127.0.0.1",
-    port: sink.port,
-    localAddress: "127.0.0.1",
-    socket: { data() {} },
-  } as any);
-  return {
-    port: holder.localPort,
-    [Symbol.dispose]() {
-      holder.terminate();
-      sink.stop(true);
-    },
-  };
+  const socket = { data() {} };
+  for (let attempt = 1; ; attempt++) {
+    using held = new DisposableStack();
+    // A connection to a listener of its own, from `localPort` if that is given.
+    const hold = async (hostname: string, localPort?: number) => {
+      const sink = held.adopt(Bun.listen({ hostname, port: 0, socket }), listener => listener.stop(true));
+      const options = { hostname, port: sink.port, localAddress: hostname, localPort, socket };
+      return held.adopt(await Bun.connect(options as any), connection => connection.terminate()).localPort;
+    };
+    const port = await hold("127.0.0.1");
+    try {
+      await hold("::1", port);
+    } catch (error) {
+      // EADDRINUSE: something has this number on ::1 already, so another one is tried. After any other failure the
+      // port is held on 127.0.0.1 alone: the machine has no ::1, or none that takes a connection.
+      if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
+        if (attempt < 10) continue;
+        throw new Error("refusedPort(): each of 10 ports that 127.0.0.1 gave is taken on ::1", { cause: error });
+      }
+    }
+    const owned = held.move();
+    return { port, [Symbol.dispose]: () => owned.dispose() };
+  }
 }
 
 describe.concurrent("socket", () => {
@@ -7368,7 +7379,7 @@ describe.concurrent("a socket closed by data() while its peer's reset is being d
         }
       }
 
-      // Same as refusedPort() in the test file.
+      // As refusedPort() in the test file, for 127.0.0.1 alone, which is all that this dials.
       const sink = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
       const holder = await Bun.connect({
         hostname: "127.0.0.1",

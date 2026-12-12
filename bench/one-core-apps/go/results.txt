@@ -1,0 +1,21 @@
+PGO, GOAMD64=v3, GOMAXPROCS=1, CPU 28, best of 3. Load average 71.
+ms: wall, timed region. cpu: user+system ms, timed region (best of the same 3).
+MB (VmHWM) and Minstr (instructions:u / 1e6): whole process, from the run with the best ms.
+
+                                  GOGC=100                      GOGC=400
+name               ms    cpu    MB  Minstr       ms    cpu    MB  Minstr  sum
+btree             468    467    17    2309      524    523    20    2213  match 203160576998
+grid              389    389    25    3077      379    379    40    2878  match 16749
+interp            628    627     7    9562      759    758    58    9053  match 832049
+join              398    398   131    3022      325    325   157    1792  match 1097707.20
+json              448    448    34    5610      370    370    61    4327  match 27720600
+kmeans            203    203     8    3031      206    206    19    2974  match 9563.274
+logs              561    561    48    5313      562    562   102    4838  match 4750551.0
+lzw               395    395    12    3606      374    374    27    3089  match 177255390
+matrix            296    296    23    3932      304    303    34    3893  match 31628.039
+orders            716    715    58    3895      593    593    76    3285  match 72634302018
+raytrace          407    407     2    7185      408    407     2    7185  match 103865208
+sim               484    483     7    4573      413    413    19    3448  match 6915370.1
+trie              687    687    45    5686      590    590    89    4263  match 986558
+grid-struct       252    252     9    1547      252    252    20    1504  match 16749
+trie-array        516    516    65    4763      456    455   110    3422  match 986558

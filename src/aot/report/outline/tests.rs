@@ -488,6 +488,7 @@ fn handover_has_a_place_a_kind_and_a_subject() {
         let found = outline_of(text, &[]).handovers.into_iter().any(|it| {
             let subject = match it.subject {
                 Subject::TypeNamedAt(at) | Subject::MemberEndingAt(at) => at,
+                Subject::ClassBehindImport { named_at, .. } => named_at,
                 Subject::ObjectLiteralAt(at) | Subject::ArrayLiteralAt(at) => at,
             };
             it.to.kind == kind && places == [it.at.min(subject), it.at.max(subject)]

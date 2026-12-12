@@ -10,7 +10,7 @@ impl FileLowering<'_, '_, '_, '_> {
     /// Lists what the check and the lowering of the file have left, and asks neither for more: code that isn't lowered
     /// has no type here, and a type that the file has no layout for names none.
     pub(super) fn note_layouts_at_places(&mut self) {
-        if self.source != SourceKind::Program || self.is_in_dependency() {
+        if self.source != SourceKind::Program {
             return;
         }
         let (file, hir) = (self.file, self.hir);
@@ -21,6 +21,14 @@ impl FileLowering<'_, '_, '_, '_> {
             {
                 found.push(LayoutAtPlace::new(hir[class.class].name_pos, layout));
             }
+        }
+        // The program can hand over an object of a class of a package. What the package does with its own objects
+        // is not the program's to fix.
+        if self.is_in_dependency() {
+            found
+                .into_iter()
+                .for_each(|place| self.fragment.note_layout_at_place(place));
+            return;
         }
         let literals = self.layouts.literals.iter();
         found.extend(

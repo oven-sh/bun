@@ -156,6 +156,8 @@ pub struct Outline {
     relays: Vec<Relay>,
     /// The start of a class, and where its name is.
     names_of_classes: Vec<(u32, u32)>,
+    /// What a class is bound to, and where its name is.
+    classes_by_symbol: Vec<(SymbolId, u32)>,
     changed_fields: Vec<Atom>,
     fields_relied_on: Vec<(u32, Atom)>,
     names_of_functions: Vec<Atom>,
@@ -471,8 +473,10 @@ impl Outline {
             let range = statement.start..statement.loc.end;
             match statement.kind {
                 StmtKind::Class(class) => {
-                    self.names_of_classes
-                        .push((range.start, hir[class].name_pos));
+                    let name = hir[class].name_pos;
+                    self.names_of_classes.push((range.start, name));
+                    let symbol = tree.bound.declared_symbol(Decl::Class(class));
+                    self.classes_by_symbol.push((symbol, name));
                     self.add_region(RegionKind::Class, range);
                 }
                 StmtKind::While { .. } | StmtKind::DoWhile { .. } => {
@@ -560,6 +564,8 @@ impl Outline {
         sort_by_offset(&mut self.methods, |&it| it);
         sort_by_offset(&mut self.accessors_of_literals, |&it| it);
         sort_by_offset(&mut self.names_of_classes, |it| it.0);
+        self.classes_by_symbol
+            .shared_sort_unstable_by_key(|it| it.0);
         sort_by_offset(&mut self.seen_by_eval, |&it| it);
         sort_by_offset(&mut self.computed_uses, |it| it.0);
         sort_by_offset(&mut self.loads, |it| it.0.start);
@@ -658,6 +664,17 @@ impl Outline {
             .names_of_classes
             .binary_search_by_key(&start, |it| it.0);
         Some(self.names_of_classes[found.ok()?].1)
+    }
+
+    pub(super) fn file(&self) -> Option<FileId> {
+        self.file
+    }
+
+    /// Where the class that another file imports as `export` is named.
+    pub(super) fn name_of_class_bound_to(&self, export: SymbolId) -> Option<u32> {
+        let classes = &self.classes_by_symbol;
+        let found = classes.binary_search_by_key(&export, |it| it.0);
+        Some(classes[found.ok()?].1)
     }
 
     pub(super) fn is_in_scope(&self, offset: u32, scope: Scope) -> bool {

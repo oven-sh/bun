@@ -1576,6 +1576,40 @@ console.log(total);
       ["total = saved.age", "total = Number(saved.age)"],
     ],
   },
+  "an object of a class of a package without types is printed, and another package has a class of that name": {
+    files: {
+      "node_modules/has-parser/package.json": JSON.stringify({
+        name: "has-parser",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "node_modules/has-parser/index.js": `export class Parser {\n  stack = [];\n}\n`,
+      "node_modules/counts-depth/package.json": JSON.stringify({
+        name: "counts-depth",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "node_modules/counts-depth/index.js": `class Parser {
+  constructor() {
+    this.depth = 0;
+  }
+}
+export function depth() {
+  return new Parser().depth;
+}
+`,
+      "main.ts": `import { Parser } from "has-parser";
+import { depth } from "counts-depth";
+${words}const parser = new Parser();
+for (const word of words) parser.stack.push(word.length);
+console.log(parser, depth());
+`,
+    },
+    entry: "main.ts:6 exposed-object",
+    fix: [["console.log(parser, depth())", "console.log(parser.stack.length, depth())"]],
+  },
   "a class in another file whose object is printed": {
     files: {
       "parser.ts": `export class Parser {

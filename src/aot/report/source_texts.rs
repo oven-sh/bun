@@ -272,10 +272,13 @@ impl SourceTexts {
         self.outlines.get(module.index())?.as_ref()
     }
 
-    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+    pub(super) fn outlines(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
         let outlines = self.outlines.iter().enumerate();
-        let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
-        outlines.filter(|it| self.origin(it.0) == ModuleOrigin::Program)
+        outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)))
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+        (self.outlines()).filter(|it| self.origin(it.0) == ModuleOrigin::Program)
     }
 
     /// The layouts come in the order of their ids.

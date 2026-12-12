@@ -1223,6 +1223,28 @@ fn class_at_the_place_tells_two_classes_of_one_name_apart() {
 }
 
 #[test]
+fn type_of_the_object_tells_two_classes_of_one_name_apart() {
+    let text = "class Order {} for (;;) ^b.c; console.log(^new Order()); { class Order {} }";
+    let mut program = Marked::new(text);
+    let [read, argument] = program.places[..] else {
+        panic!("two places");
+    };
+    let exposed = origin_at(TypeOriginReason::ExposedObject, NO_LOCATION);
+    let (records, origins) = (
+        [in_loop(with_origin(CHECK(read), 0))],
+        [named(exposed, b"Order")],
+    );
+    let place = |program: &Marked| program.causes(b"Order", &records, &origins)[0].position;
+    assert_eq!(place(&program), at(PROGRAM, read));
+    let read_at = at(PROGRAM, read).expect("a position");
+    let typed_as = |layout| [(read_at, false, LayoutId::from_word(layout))].into_iter();
+    (program.texts).add_layouts_at_places(typed_as(LAYOUT_WITHOUT_NAME));
+    assert_eq!(place(&program), at(PROGRAM, read));
+    program.texts.add_layouts_at_places(typed_as(ORDER));
+    assert_eq!(place(&program), at(PROGRAM, argument));
+}
+
+#[test]
 fn name_of_a_class_can_have_any_letter() {
     let name = "Größe".as_bytes();
     let text = "class ^A {} for (;;) ^b.c; d.json() as ^Größe; class Größe {}";

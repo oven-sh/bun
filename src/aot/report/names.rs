@@ -6,6 +6,7 @@ use super::outline::Outline;
 use super::source_texts::{ModuleOrigin, SourceTexts};
 use crate::engine::{EngineResult, FunctionNameRecord, Position, TextRange};
 use crate::ir::ids::{FunctionId, LayoutId, ModuleId};
+use bun_sema::program::Sym;
 
 #[derive(Copy, Clone)]
 pub(super) struct Names<'a> {
@@ -62,10 +63,9 @@ impl<'a> Names<'a> {
         self.texts.layout_origin(layout)
     }
 
-    /// The layout that an operation expects tells classes of one name apart. Without it, the name has to.
-    pub(super) fn class_layout(&self, name: &[u8], expected: Option<LayoutId>) -> Option<LayoutId> {
-        let expected = expected.filter(|&layout| self.layout_name(layout) == name);
-        expected.or_else(|| self.texts.class_layout(name))
+    /// The one class of that name in the program and its packages.
+    pub(super) fn only_class_named(&self, name: &[u8]) -> Option<LayoutId> {
+        self.texts.class_layout(name)
     }
 
     /// The layouts of the objects that the text at `place` stands for: the name of a class or of a type, an object
@@ -97,6 +97,14 @@ impl<'a> Names<'a> {
 
     pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &'a Outline)> {
         self.texts.outlines_of_program()
+    }
+
+    /// Where the class that a file imports as `export` is named, in the file that declares it.
+    pub(super) fn class_behind_import(&self, export: Sym) -> Option<Position> {
+        let mut outlines = self.texts.outlines();
+        let (module, outline) = outlines.find(|it| it.1.file() == Some(export.file))?;
+        let offset = outline.name_of_class_bound_to(export.id)?;
+        Some(Position { module, offset })
     }
 
     pub(super) fn text(&self, range: TextRange) -> &'a [u8] {

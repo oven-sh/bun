@@ -5,6 +5,7 @@ use bun_options_types::aot_options::ExplainSet;
 use bun_sema::util::{SharedSort, fx_hash};
 use bun_sema_driver::{ThreadCaches, for_each_parallel_in_runs};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use super::blocks::sort_by_id;
 use super::entry::EntryLevel;
@@ -744,14 +745,26 @@ impl Handovers {
                 let add_for = |layout: LayoutId| {
                     by_layout.entry(layout).or_default().push(departure);
                 };
+                // The check leaves no type for a class that comes from code without types. Then what the name is
+                // bound to says which class it is, and only without a binding the name itself has to.
+                let layouts_named = |name: Position, declared: Option<Position>| {
+                    let mut layouts: SmallVec<[LayoutId; 2]> = names.layouts_at(name).collect();
+                    if layouts.is_empty() {
+                        layouts.extend(declared.into_iter().flat_map(|it| names.layouts_at(it)));
+                    }
+                    if layouts.is_empty() {
+                        layouts.extend(names.only_class_named(names.word_at(name)));
+                    }
+                    layouts
+                };
                 match handover.subject {
                     Subject::TypeNamedAt(name) => {
-                        let name = at(name);
-                        let mut layouts = names.layouts_at(name).peekable();
-                        // The check leaves no type for a class that comes from code without types.
-                        let class = || names.class_layout(names.word_at(name), None);
-                        let only_by_name = layouts.peek().is_none().then(class).flatten();
-                        layouts.chain(only_by_name).for_each(add_for);
+                        layouts_named(at(name), None).into_iter().for_each(add_for);
+                    }
+                    Subject::ClassBehindImport { export, named_at } => {
+                        let declared = names.class_behind_import(export);
+                        let layouts = layouts_named(at(named_at), declared);
+                        layouts.into_iter().for_each(add_for);
                     }
                     Subject::MemberEndingAt(end) => {
                         names.layouts_given_at(at(end)).for_each(add_for);
@@ -788,28 +801,28 @@ impl Handovers {
         operation: &SlowRecord<'_>,
         names: Names<'_>,
     ) -> Option<&[Departure]> {
-        let expected = operation.record.layout_id();
-        if !class.is_empty() {
-            let named = names.class_layout(class, expected);
-            // Two classes have the name, and the place is in one of them.
-            let declared = || {
-                let place = place?;
-                let offset = names
-                    .outline(place.module)?
-                    .name_of_class_at(place.offset)?;
-                let name = Position { offset, ..place };
-                let mut layouts = names.layouts_at(name);
-                (names.word_at(name) == class).then(|| layouts.next())?
-            };
-            return self.of_layout(named.or_else(declared)?);
+        let is_named = |layout: &LayoutId| class.is_empty() || names.layout_name(*layout) == class;
+        if let Some(layout) = operation.record.layout_id().filter(is_named) {
+            return self.of_layout(layout);
         }
-        if let Some(layout) = expected {
+        // Two classes can have the name. The place may be in one of them.
+        let around_place = || {
+            let place = place?;
+            let offset = names
+                .outline(place.module)?
+                .name_of_class_at(place.offset)?;
+            let name = Position { offset, ..place };
+            let mut layouts = names.layouts_at(name);
+            (names.word_at(name) == class).then(|| layouts.next())?
+        };
+        let only_of_name = || names.only_class_named(class);
+        if let Some(layout) = around_place().or_else(only_of_name) {
             return self.of_layout(layout);
         }
         // The engine leaves the layout out of some records. The type that the program gives the object stands for it.
         let access = operation.position()?;
         let is_in_program = names.module_origin(access.module) == ModuleOrigin::Program;
-        let mut layouts = names.layouts_at(access).filter(|_| is_in_program);
+        let mut layouts = (names.layouts_at(access)).filter(|it| is_in_program && is_named(it));
         layouts.find_map(|it| self.of_layout(it))
     }
 

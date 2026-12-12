@@ -7,7 +7,7 @@ use bun_sema::bind::{BindingKind, Decl, FnOwner, Parent, PatParent, SymbolId};
 use bun_sema::hir::{
     CallId, ExprId, ExprKind, File, Flags, FnId, ParamId, StmtKind, TypeNodeId, TypeNodeKind,
 };
-use bun_sema::program::FileId;
+use bun_sema::program::{FileId, Sym};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -57,6 +57,11 @@ pub(in crate::report) enum HandoverKind {
 pub(in crate::report) enum Subject {
     /// The name of a class where it is declared, or of a type where it is used.
     TypeNamedAt(u32),
+    /// What `new` makes of a name that is imported. Only the file of `export` knows whether it is a class.
+    ClassBehindImport {
+        export: Sym,
+        named_at: u32,
+    },
     /// `a.b`, which ends there. Only its type says what it holds.
     MemberEndingAt(u32),
     ObjectLiteralAt(u32),
@@ -150,15 +155,28 @@ impl Tree<'_, '_> {
         (self.symbol_of(name)).is_some_and(|it| self.bound.binding_kind(it) == BindingKind::Class)
     }
 
-    /// Where the class that `new` makes is named: at its declaration in this file, or else at the call.
-    fn name_of_class_made(&self, site: CallId) -> u32 {
+    /// What a name is bound to says which class `new` makes. Two classes can have one name.
+    fn class_made(&self, site: CallId, links: &Links<'_>) -> Subject {
         let callee = self.callee(site);
-        let declarations = self.symbol_of(callee).map(|it| self.bound.symbol(it).decls);
+        let symbol = self.symbol_of(callee);
+        let declarations = symbol.map(|it| self.bound.symbol(it).decls);
         let declared = declarations.into_iter().flatten().find_map(|it| match *it {
             Decl::Class(class) => Some(self.hir[class].name_pos),
             _ => None,
         });
-        declared.unwrap_or_else(|| last_token(self.hir, callee))
+        if let Some(name) = declared {
+            return Subject::TypeNamedAt(name);
+        }
+        let is_import = |&it: &SymbolId| self.bound.binding_kind(it) == BindingKind::Import;
+        let export = match symbol.filter(is_import) {
+            Some(import) => (links.export_behind_import)(import),
+            None => (links.export_behind_member)(callee),
+        };
+        let named_at = last_token(self.hir, callee);
+        match export {
+            Some(export) => Subject::ClassBehindImport { export, named_at },
+            None => Subject::TypeNamedAt(named_at),
+        }
     }
 
     fn recipient_of_arguments(&self, site: CallId, links: &Links<'_>) -> Option<Recipient> {
@@ -469,9 +487,7 @@ impl Tracer<'_, '_, '_> {
             for &object in objects_given.filter_map(|it| objects.get(&it)) {
                 let start = hir[object].pos;
                 match tree.kind(object) {
-                    ExprKind::New(site) => {
-                        subjects.push(Subject::TypeNamedAt(tree.name_of_class_made(site)));
-                    }
+                    ExprKind::New(site) => subjects.push(tree.class_made(site, links)),
                     ExprKind::Object(_) => subjects.push(Subject::ObjectLiteralAt(start)),
                     _ => subjects.push(Subject::ArrayLiteralAt(start)),
                 }

@@ -181,6 +181,14 @@ const GUESS_BEYOND_DOUBLING_MAX: usize = 32 * 1024 * 1024;
 
 use http::signals::BodyReceiveMode;
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Waiting {
+    /// There is a `Response`, and more of its body is to come.
+    Body,
+    /// The certificate was refused, and the HTTP thread has yet to let go.
+    Abort,
+}
+
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct FetchTasklet {
     /// The JS controller holds a detachable back-pointer into it.
@@ -241,8 +249,7 @@ pub struct FetchTasklet {
     /// True for upgraded connections, HTTP/2 (DATA frames) and `Content-Length` framing.
     skip_chunked_framing: Cell<bool>,
     pub(crate) unix_socket_path: Box<[u8]>,
-    is_waiting_body: Cell<bool>,
-    is_waiting_abort: Cell<bool>,
+    waiting: Cell<Option<Waiting>>,
     is_waiting_request_stream_start: Cell<bool>,
 
     pub(crate) tracker: AsyncTaskTracker,
@@ -717,12 +724,13 @@ impl FetchTasklet {
     ) -> Option<http::Error> {
         let fail = progress.result.fail?;
         // Without a Response yet, the failure has to build it so every consumer sees the error.
-        if progress.scheduled_response_buffer.list.is_empty() || !self.is_waiting_body.get() {
+        if progress.scheduled_response_buffer.list.is_empty()
+            || self.waiting.get() != Some(Waiting::Body)
+        {
             return None;
         }
         // An abort ends the body right away.
-        if self.is_waiting_abort.get()
-            || self.has_abort_reason()
+        if self.has_abort_reason()
             || progress.result.abort_reason().is_some()
             || self.signal_store.aborted.load(Ordering::Relaxed)
         {
@@ -875,7 +883,9 @@ impl FetchTasklet {
         }
 
         if self.is_waiting_request_stream_start.get() && progress.result.can_stream {
-            if progress.result.is_http2 || self.declared_request_body_len.is_some() {
+            if progress.result.protocol != http::Protocol::Http1_1
+                || self.declared_request_body_len.is_some()
+            {
                 self.skip_chunked_framing.set(true);
             }
             // Fails only if the VM is being stopped.
@@ -900,13 +910,13 @@ impl FetchTasklet {
             // The JSC-only drain is `&self`, runs just promise reactions (sufficient
             // for the queued `endSink(err)` to land in `write_end_request` →
             // `abort_reason`), and leaves the Bun event loop untouched.
-            if progress.metadata.is_some() && !self.is_waiting_body.get() {
+            if progress.metadata.is_some() && self.waiting.get() != Some(Waiting::Body) {
                 vm.jsc_vm().drain_microtasks();
             }
         }
 
         let mut unread_bytes = 0;
-        let has_response = self.is_waiting_body.get();
+        let has_response = self.waiting.get() == Some(Waiting::Body);
         let result = self.deliver_progress(progress, vm, &mut unread_bytes);
         if !is_done && self.realm.get().is_none() && !self.promise.borrow().has_value() {
             let global = self.global_this;
@@ -947,7 +957,7 @@ impl FetchTasklet {
     ) -> JsResult<()> {
         let global_this = self.global_this;
         // if we already respond the metadata and still need to process the body
-        if self.is_waiting_body.get() {
+        if self.waiting.get() == Some(Waiting::Body) {
             // `scheduled_response_buffer` has two readers that both drain-and-reset:
             // this path (onBodyReceived) and `onStartStreamingHTTPResponseBodyCallback`,
             // which runs once when JS first touches `res.body` and hands any already-
@@ -982,7 +992,7 @@ impl FetchTasklet {
         }
         // Run the user-supplied `checkServerIdentity` callback as soon as the
         // certificate arrives. The HTTP thread parks the connection after the
-        // TLS handshake (`is_waiting_for_cert_check`) and does not transmit
+        // TLS handshake (`WaitingFor::CertCheck`) and does not transmit
         // the request until this check passes, so this block must run BEFORE
         // the metadata-less early return below — the parked connection's
         // first progress update carries only the certificate (no metadata, no
@@ -1041,7 +1051,7 @@ impl FetchTasklet {
         // if we abort because of cert error
         // we wait the Http Client because we already have the response
         // we just need to deinit
-        if self.is_waiting_abort.get() {
+        if self.waiting.get() == Some(Waiting::Abort) {
             return Ok(());
         }
         let strong_promise = self.promise.take();
@@ -1118,7 +1128,7 @@ impl FetchTasklet {
             context: self.context,
         });
         vm.event_loop().enqueue_task(Task::from_boxed(holder));
-        if self.is_waiting_body.get() {
+        if self.waiting.get() == Some(Waiting::Body) {
             vm.event_loop()
                 .enqueue_task(Task::new::<FetchTaskletDelivered>(self.clone()));
         }
@@ -1198,7 +1208,8 @@ impl FetchTasklet {
             self.set_abort_reason(reason);
         }
         // mark to wait until deinit
-        self.is_waiting_abort.set(progress.result.has_more);
+        self.waiting
+            .set(progress.result.has_more.then_some(Waiting::Abort));
         self.abort_task();
         progress.result.fail = Some(http::Error::ERR_TLS_CERT_ALTNAME_INVALID);
         false
@@ -1816,7 +1827,7 @@ impl FetchTasklet {
             return BodyValue::Error(self.on_reject(progress));
         }
         let facts = BodyFacts::decoded_from(progress.result.decoded_from);
-        if self.is_waiting_body.get() {
+        if self.waiting.get() == Some(Waiting::Body) {
             let mut pending = body::PendingValue::new(&self.global_this);
             pending.facts = facts;
             pending.size_hint = progress.size_hint();
@@ -1848,7 +1859,7 @@ impl FetchTasklet {
     }
 
     /// Content the server frames anyway (a 205 with content) is dropped and the connection
-    /// closed. `is_waiting_body` stays false: nothing may reach this body.
+    /// closed. `waiting` stays `None`: nothing may reach this body.
     fn null_body_value(&self, progress: &mut Progress) -> BodyValue {
         progress.scheduled_response_buffer = MutableString::default();
         if progress.result.has_more {
@@ -1885,7 +1896,8 @@ impl FetchTasklet {
         let body = if self.response_body_is_null(status_code) {
             self.null_body_value(progress)
         } else {
-            self.is_waiting_body.set(progress.result.has_more);
+            self.waiting
+                .set(progress.result.has_more.then_some(Waiting::Body));
             self.to_body_value(progress)
         };
         Response::init(
@@ -1925,7 +1937,7 @@ impl FetchTasklet {
         // transport should not by itself keep the event loop alive. The body
         // consumer hooks (`on_start_streaming_http_response_body_callback`,
         // `on_start_buffering_callback`) re-ref if the caller reads the body.
-        if self.is_waiting_body.get() {
+        if self.waiting.get() == Some(Waiting::Body) {
             self.poll_ref.unref(bun_io::js_vm_ctx());
         }
         let global_this = self.global_this;
@@ -1938,7 +1950,7 @@ impl FetchTasklet {
             jsc::WeakRefType::FetchResponse,
             self,
         ));
-        if self.is_waiting_body.get()
+        if self.waiting.get() == Some(Waiting::Body)
             && let Some(trace) = self.trace.get()
         {
             trace.tie_stores_to(&global_this, response_js);
@@ -1990,8 +2002,7 @@ impl FetchTasklet {
             reject_unauthorized: fetch_options.reject_unauthorized,
             skip_chunked_framing: fetch_options.upgraded_connection.into(),
             unix_socket_path: fetch_options.unix_socket_path,
-            is_waiting_body: Default::default(),
-            is_waiting_abort: Default::default(),
+            waiting: Cell::new(None),
             is_waiting_request_stream_start: Default::default(),
             tracker: AsyncTaskTracker::init(cx.vm()),
             trace: Default::default(),

@@ -65,6 +65,7 @@ bun_dispatch::link_interface! {
         Cron,
         ChromeProcess,
         HostProcess,
+        ContentMapper,
     ] {
         fn on_process_exit(status: Status, rusage: &Rusage);
     }

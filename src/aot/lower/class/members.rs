@@ -37,15 +37,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     pub(super) fn define_members(&mut self, head: ClassHead, plan: &ClassPlan) -> MemberValues {
         let hir = self.file.hir;
-        let is_standard = plan.transform == ClassTransform::Standard;
         let mut values = MemberValues::default();
         let mut next_method_index = 0;
         for member in runtime_members(hir, head.class) {
-            self.define_private_method(head, is_standard, member);
+            self.define_private_method(head, plan.transform, member);
         }
         for member in runtime_members(hir, head.class) {
             let modifiers = hir[member].modifiers;
-            if is_standard && has_decorators(hir, modifiers) {
+            if plan.transform == ClassTransform::Standard && has_decorators(hir, modifiers) {
                 let decorators = self.emit_decorator_array(modifiers);
                 values.decorators.push((member, decorators));
             }
@@ -56,7 +55,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         values
     }
 
-    fn define_private_method(&mut self, head: ClassHead, is_standard: bool, member: MemberId) {
+    fn define_private_method(
+        &mut self,
+        head: ClassHead,
+        transform: ClassTransform,
+        member: MemberId,
+    ) {
         let hir = self.file.hir;
         let node = hir[member];
         let PropKey::Private(_) = hir.runtime_member_key(member) else {
@@ -66,7 +70,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             hir.runtime_member_kind(member),
             MemberKind::Method | MemberKind::Getter | MemberKind::Setter
         );
-        if !is_method || (is_standard && has_decorators(hir, node.modifiers)) {
+        if !is_method
+            || (transform == ClassTransform::Standard && has_decorators(hir, node.modifiers))
+        {
             return;
         }
         let Some(name) = self.file.bound.private_name_of_member(member) else {

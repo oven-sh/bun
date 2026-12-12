@@ -12,6 +12,7 @@
 //! are checked again, with their new text instead of what's on disk, until nothing changes. Files that import them
 //! aren't linted again.
 
+use crate::fs::LinkKind;
 use crate::lint::Context;
 use crate::results::{Counts, FileResult};
 use crate::run::Environment;
@@ -19,6 +20,7 @@ use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::context::Severity;
 use bun_lint::glob::Picomatch;
+use bun_lint::language::{LanguageOptions, Tool};
 use bun_lint::linter::config::strings_of;
 use bun_lint::linter::globals::{InferredGlobal, InferredGlobals, ProgramGlobals};
 use bun_lint::linter::{
@@ -27,10 +29,12 @@ use bun_lint::linter::{
 };
 use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
-use bun_sema::resolve::{inside, is_same_path, to_file_name_lower_case};
+use bun_sema::resolve::{CaseSensitivity, inside, is_same_path, to_file_name_lower_case};
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
-use bun_sema_driver::{Category, Diagnostic, Libs, RejectedProgram, WithoutInclude};
+use bun_sema_driver::{
+    Category, Diagnostic, IncompleteBecause, Libs, RejectedProgram, WithoutInclude,
+};
 use bun_threading::Guarded;
 use std::sync::{Arc, OnceLock};
 
@@ -57,7 +61,7 @@ fn check_and_lint(
 ) -> Vec<Option<Linted>> {
     // tsgolint picks each file's project itself. oxlint doesn't pass it `--tsconfig`.
     let (like_oxlint, others): (Vec<usize>, Vec<usize>) =
-        (0..indices.len()).partition(|&at| files[indices[at]].config.language.is_oxlint);
+        (0..indices.len()).partition(|&at| files[indices[at]].config.language.is_oxlint());
     if like_oxlint.is_empty() {
         return check_and_lint_in(
             context,
@@ -155,11 +159,11 @@ struct ByPath {
 
 impl ByPath {
     /// `name` is a program's name for a file.
-    fn get(&self, name: &[u8], is_case_sensitive: bool) -> Option<usize> {
+    fn get(&self, name: &[u8], case_sensitivity: CaseSensitivity) -> Option<usize> {
         if let Some(&at) = self.exact.get(name) {
             return Some(at);
         }
-        if is_case_sensitive {
+        if case_sensitivity == CaseSensitivity::Sensitive {
             return None;
         }
         let folded = self.folded.get_or_init(|| {
@@ -184,8 +188,8 @@ struct Listed<'t> {
 }
 
 impl bun_sema_driver::ListedProjects for Listed<'_> {
-    fn of(&self, path: &[u8], is_case_sensitive: bool) -> &[Vec<u8>] {
-        let at = self.by_path.get(path, is_case_sensitive);
+    fn of(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> &[Vec<u8>] {
+        let at = self.by_path.get(path, case_sensitivity);
         at.map_or(&[], |at| &self.lists[self.list_indices[at]])
     }
 }
@@ -289,14 +293,16 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
                 true => entry.name,
                 false => [&directory[..], b"/", &entry.name].concat(),
             };
-            if entry.is_directory {
+            if entry.kind == LinkKind::Directory {
                 let inside = [&relative[..], b"/"].concat();
                 if pattern.may_match_inside(&relative) && !is_ignored(&inside) {
                     pending.push(relative);
                 }
             } else if pattern.matches(&relative) && !is_ignored(&relative) {
                 let path = crate::paths::resolve(root, &relative);
-                if !entry.is_link || crate::fs::is_file(&crate::paths::to_native(path.clone())) {
+                if entry.kind != LinkKind::Link
+                    || crate::fs::is_file(&crate::paths::to_native(path.clone()))
+                {
                     found.push(path);
                 }
             }
@@ -304,6 +310,13 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
     }
     bun_lint::utils::sort::sort(&mut found);
     found
+}
+
+/// [`LanguageOptions::with_libs_of_program`] of a config, for the program of a config file.
+struct LanguageInProgram<'c> {
+    config: &'c ResolvedConfig,
+    project: Vec<u8>,
+    language: Option<Arc<LanguageOptions>>,
 }
 
 /// The globals of a program that's loaded anyway.
@@ -389,11 +402,12 @@ fn check_and_lint_in(
     // Keyed by config file.
     let program_globals: Guarded<Vec<(Vec<u8>, Arc<LoadedProgramGlobals>)>> =
         Guarded::new(Vec::new());
+    let languages: Guarded<Vec<LanguageInProgram>> = Guarded::new(Vec::new());
     let mut program_kinds = Guarded::new(vec![ProgramKind::InAProject; indices.len()]);
     let after_file = |checker: &mut bun_sema::check::Checker<'_, '_>, file: FileId| {
         let program = checker.p.files;
         let name = program.module(file).file_name();
-        let Some(at) = by_path.get(name, program.is_case_sensitive) else {
+        let Some(at) = by_path.get(name, program.case_sensitivity) else {
             return;
         };
         let (path, config) = (files[indices[at]].path, files[indices[at]].config);
@@ -401,7 +415,7 @@ fn check_and_lint_in(
         let is_in_a_project = match project {
             Project::This(_) => false,
             Project::Including(rest)
-                if is_same_path(project_of_file, rest, program.is_case_sensitive) =>
+                if is_same_path(project_of_file, rest, program.case_sensitivity) =>
             {
                 program_kinds.lock()[at] = ProgramKind::InNoProject;
                 false
@@ -428,12 +442,30 @@ fn check_and_lint_in(
                 checks_javascript: it.checks_javascript,
             })
         }));
+        let language = (!infers).then(|| {
+            let mut known = languages.lock();
+            let is_this = |it: &&LanguageInProgram| {
+                std::ptr::eq(it.config, &raw const **config) && it.project == *project_of_file
+            };
+            if let Some(found) = known.iter().find(is_this) {
+                return found.language.as_ref().map(Arc::clone);
+            }
+            let made = config.language.with_libs_of_program(&program.options.libs);
+            let made = made.map(Arc::new);
+            known.push(LanguageInProgram {
+                config,
+                project: project_of_file.clone(),
+                language: made.as_ref().map(Arc::clone),
+            });
+            made
+        });
+        let language = language.flatten();
         let started = context.timing.now();
         let linted = bun_lint::types::with_file_and_modules(
             checker,
             file,
             Some(path),
-            &config.language,
+            language.as_deref().unwrap_or(&config.language),
             Some(&read_library),
             Some(context.modules),
             Some(context.formatter),
@@ -451,7 +483,7 @@ fn check_and_lint_in(
                 if file.is_too_large_for_flow_analysis() {
                     result.messages.insert(0, too_large_for_flow_analysis());
                 }
-                if config.language.is_oxlint {
+                if config.language.is_oxlint() {
                     crate::lint::unused_directives_as_oxlint(&mut result, false);
                 }
                 context.promote_suggestions(&mut result);
@@ -467,6 +499,7 @@ fn check_and_lint_in(
             },
         );
         context.timing.add(&context.timing.rules, started);
+        context.timing.count(&context.timing.with_types);
         // A checker task can run more than once. The last run wins.
         match linted {
             Some(linted) => results.lock()[at] = Some(linted),
@@ -517,6 +550,7 @@ fn check_and_lint_in(
             rejects_broken_configurations: matches!(project, Project::Including(_)),
             // typescript-eslint uses the project's own compiler. tsgolint bundles its own library files.
             prefers_project_typescript_libs: matches!(project, Project::Nearest),
+            parses_as_before_typescript_7_1: true,
             ..Default::default()
         },
         // A syntax error in one file doesn't stop the others from being linted.
@@ -529,23 +563,17 @@ fn check_and_lint_in(
         keeps_byte_order_marks: true,
         ..Default::default()
     };
-    let (
-        is_case_sensitive,
-        unreadable,
-        diagnostics,
-        incomplete,
-        rejected_projects,
-        without_include,
-    ) = bun_sema_driver::check_provided_then(&request, provided, |report| {
-        (
-            report.is_case_sensitive,
-            report.unreadable,
-            report.diagnostics,
-            report.incomplete,
-            report.rejected_programs,
-            report.without_include,
-        )
-    });
+    let (case_sensitivity, unreadable, diagnostics, incomplete, rejected_projects, without_include) =
+        bun_sema_driver::check_provided_then(&request, provided, |report| {
+            (
+                report.case_sensitivity,
+                report.unreadable,
+                report.diagnostics,
+                report.incomplete,
+                report.rejected_programs,
+                report.without_include,
+            )
+        });
     // The later passes of `--fix` lint some of the same files again.
     if is_first_pass {
         let mut noted = context.without_include.lock();
@@ -560,7 +588,7 @@ fn check_and_lint_in(
                 None => noted.push(WithoutInclude {
                     config_path,
                     // Spelled the way the caller passed it.
-                    example: match by_path.get(&program.example, is_case_sensitive) {
+                    example: match by_path.get(&program.example, case_sensitivity) {
                         Some(at) => files[indices[at]].path.to_vec(),
                         None => to_native(&program.example).to_vec(),
                     },
@@ -574,17 +602,17 @@ fn check_and_lint_in(
     let mut program_kinds = std::mem::take(program_kinds.get_mut());
     for rejected in &rejected_projects {
         for path in &rejected.files {
-            if let Some(at) = by_path.get(path, is_case_sensitive) {
+            if let Some(at) = by_path.get(path, case_sensitivity) {
                 program_kinds[at] = ProgramKind::ProjectRejected;
             }
         }
         note_invalid_tsconfig(context, rejected);
     }
     for it in incomplete {
-        if let Some(at) = by_path.get(&it.path, is_case_sensitive) {
-            let why = match it.is_nested_too_deeply {
-                true => NotTypeCheckedBecause::NestedTooDeeply,
-                false => NotTypeCheckedBecause::OutOfStack,
+        if let Some(at) = by_path.get(&it.path, case_sensitivity) {
+            let why = match it.because {
+                IncompleteBecause::NestedTooDeeply { .. } => NotTypeCheckedBecause::NestedTooDeeply,
+                IncompleteBecause::OutOfStack { .. } => NotTypeCheckedBecause::OutOfStack,
             };
             note_not_type_checked(context, files[indices[at]].path, why);
         }
@@ -592,7 +620,7 @@ fn check_and_lint_in(
     let mut results = std::mem::take(results.get_mut());
     // Each of these was checked and linted as an empty file. Linting it without types reports why it can't be read.
     for path in &unreadable {
-        let at = by_path.get(path, is_case_sensitive);
+        let at = by_path.get(path, case_sensitivity);
         if let Some(result) = at.and_then(|at| results.get_mut(at)) {
             *result = None;
         }
@@ -602,7 +630,7 @@ fn check_and_lint_in(
             .iter()
             .filter(|it| it.category == Category::Error)
         {
-            let at = by_path.get(&diagnostic.path, is_case_sensitive);
+            let at = by_path.get(&diagnostic.path, case_sensitivity);
             if let Some((result, _)) = at.and_then(|at| results.get_mut(at)?.as_mut()) {
                 result.messages.push(type_error(diagnostic));
             }
@@ -650,18 +678,22 @@ fn note_invalid_tsconfig(context: &Context, rejected: &RejectedProgram) {
         }
         // The `stylish`, `unix` and `json` formats don't show help text, so outside oxlint mode the message includes
         // it.
-        let is_oxlint = context.oxlint_config.is_some();
+        let tool = if context.oxlint_config.is_some() {
+            Tool::Oxlint
+        } else {
+            Tool::Eslint
+        };
         let message = LintMessage {
             rule_id: Some(RuleId::Unknown(b"typescript/tsconfig-error"[..].into())),
             severity: Severity::Error,
-            message: match is_oxlint {
-                true => b"Invalid tsconfig".to_vec(),
-                false => [&b"Invalid tsconfig: "[..], text].concat(),
+            message: match tool {
+                Tool::Oxlint => b"Invalid tsconfig".to_vec(),
+                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat(),
             },
             line: diagnostic.line,
             column: diagnostic.column,
             end: has_location.then_some((diagnostic.end_line, diagnostic.end_column)),
-            details: is_oxlint.then(|| {
+            details: (tool == Tool::Oxlint).then(|| {
                 Box::new(Details {
                     help: help.into(),
                     ..Details::default()
@@ -986,7 +1018,7 @@ pub(crate) fn lint(
                 continue;
             };
             state.passes += 1;
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 crate::lint::order_fixes_as_oxlint(&mut result.messages);
             }
             let was_rejected = result.messages.iter().any(|it| it.is_fatal);
@@ -994,7 +1026,7 @@ pub(crate) fn lint(
                 context.should_fix(message)
             });
             result.messages = fixed.remaining;
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 // They're sorted by location now, so put them back in reported order.
                 bun_lint::utils::sort::sort_by_key(&mut result.messages, |it| it.reported);
             }
@@ -1004,7 +1036,7 @@ pub(crate) fn lint(
                 continue;
             }
             // oxlint only runs one fix pass.
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 // If oxc already rejected the file, tsgolint's fixes are kept anyway.
                 if !was_rejected
                     && !context.parses(file.path, &fixed.output, file.config)

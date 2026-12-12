@@ -191,7 +191,7 @@ fn direct_eval_skips_redeclared_commonjs_variable() {
         let commonjs_slots = slots.iter().filter(|slot| is_commonjs_slot(slot.1));
         assert_eq!(commonjs_slots.count(), WRAPPER_PARAMETERS.len() - 1);
         let redeclared = symbol_named(hir, bound, "exports");
-        let names_of_file = bound.runtime.eval_scopes()[0].1.file_symbols;
+        let names_of_file = bound.runtime.eval_scopes()[0].1.names_of_file();
         assert!(bound.ids(names_of_file).any(|symbol| symbol == redeclared));
         let mut under_names_of_file = walk.evals_under_names_of_file.iter();
         assert!(under_names_of_file.any(|eval| eval.0 == function));

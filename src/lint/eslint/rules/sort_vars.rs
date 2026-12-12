@@ -111,7 +111,7 @@ impl Rule for SortVars {
         if all.len() < 2 {
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_as_oxlint(&all.iter().collect::<Vec<_>>(), cx);
         }
         let identifiers = || all.iter().filter(|it| it.pat().tag() == PatTag::Ident);

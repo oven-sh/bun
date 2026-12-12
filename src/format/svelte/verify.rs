@@ -23,7 +23,8 @@
 
 use super::Parsers;
 use super::ast::{
-    ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind, Pattern, Span, Tree, Value,
+    ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind, Pattern, ScriptContext, Span,
+    Tree, Value,
 };
 use super::pattern::{BEFORE_PATTERN, path_of, repeated_keys};
 use super::print::is_block_element_name;
@@ -119,8 +120,8 @@ impl Check<'_, '_> {
         let program = [prefix, span.of(self.text), suffix].concat();
         let (reader, comments) = (&mut self.reader, &mut self.comments);
         let mut is_read = false;
-        let path = path_of(self.tree.uses_typescript);
-        self.parse.call(path, &program, false, &mut |file| {
+        let path = path_of(self.tree.language);
+        self.parse.module(path, &program, &mut |file| {
             let is_jsx =
                 |it: Token<'_>| matches!(it.kind(), TokenKind::JsxText | TokenKind::JsxIdentifier);
             if file.has_parse_errors() || file.tokens().any(is_jsx) {
@@ -152,7 +153,7 @@ impl Check<'_, '_> {
             // `{ a: a }` is the same as `{ a }`.
             let pattern_text = pattern.span.of(self.text);
             let mut keys = match strings::contains_char(pattern_text, b':') {
-                true => repeated_keys(self.parse, pattern_text, self.tree.uses_typescript),
+                true => repeated_keys(self.parse, pattern_text, self.tree.language),
                 false => Vec::new(),
             };
             crate::sort::sort_by_key(&mut keys, |it| it.0);
@@ -459,11 +460,12 @@ impl Check<'_, '_> {
                 };
             }
             Kind::Script {
-                is_module,
+                script_context,
                 attributes,
                 content,
             } => {
-                self.reader.mark(40 + u8::from(*is_module));
+                self.reader
+                    .mark(40 + u8::from(*script_context == ScriptContext::Module));
                 self.attributes(attributes);
                 self.span(*content);
             }

@@ -2,11 +2,12 @@ use crate::{Document, Member, NodeKind};
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::sort::SortOrder;
 use std::cmp::Ordering;
 
 /// Require JSON object keys to be sorted
 pub struct SortKeys {
-    is_descending: bool,
+    direction: SortOrder,
     is_insensitive: bool,
     is_natural: bool,
     min_keys: usize,
@@ -51,9 +52,9 @@ fn has_adjacent_comment(document: Document, member: &Member) -> bool {
 impl SortKeys {
     /// `isValidOrder(a, b)`
     fn is_valid_order(&self, a: &[u8], b: &[u8]) -> bool {
-        let (a, b) = match self.is_descending {
-            true => (b, a),
-            false => (a, b),
+        let (a, b) = match self.direction {
+            SortOrder::Descending => (b, a),
+            SortOrder::Ascending => (a, b),
         };
         let compare = match self.is_natural {
             true => text::natural_compare,
@@ -77,7 +78,7 @@ impl Rule for SortKeys {
     fn new(options: &Options) -> Self {
         let object = options.object(1);
         SortKeys {
-            is_descending: options.str(0) == Some("desc"),
+            direction: if options.str(0) == Some("desc") { SortOrder::Descending } else { SortOrder::Ascending },
             is_insensitive: !object.bool_or("caseSensitive", true),
             is_natural: object.bool_or("natural", false),
             min_keys: object.usize("minKeys").unwrap_or(2),
@@ -110,7 +111,7 @@ impl Rule for SortKeys {
                 cx.report(member.name, SORT_KEYS)
                     .data("thisName", member.raw_key())
                     .data("prevName", before.raw_key())
-                    .data("direction", if self.is_descending { "descending" } else { "ascending" })
+                    .data("direction", if self.direction == SortOrder::Descending { "descending" } else { "ascending" })
                     .data("sensitivity", if self.is_insensitive { "insensitive" } else { "sensitive" })
                     .data("sortName", if self.is_natural { "natural" } else { "alphanumeric" })
                     .listened_on(object)

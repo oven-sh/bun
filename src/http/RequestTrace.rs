@@ -11,7 +11,7 @@ use bun_ptr::{RefPtr, Unique};
 use bun_threading::Guarded;
 
 use crate::http_context::HTTPSocket;
-use crate::internal_state::RequestStage;
+use crate::internal_state::{RequestStage, WaitingFor};
 use crate::{
     AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers, InFlightRequest, Method,
     Protocol, Request, RequestOwner, headers, signals,
@@ -148,13 +148,13 @@ impl InFlightRequest {
         }
         self.flags.disable_keepalive = tracing.own_disable_keepalive;
         self.carrier = Carrier::None;
-        self.state.flags.is_waiting_for_headers = true;
+        self.state.flags.waiting_for = Some(WaitingFor::NextHopHeaders);
         self.trace(|this| Event::Redirect(this.hop(&this.state.original_request_body)));
         self.hold();
     }
 
     pub(crate) fn resume_redirect(mut self) {
-        self.state.flags.is_waiting_for_headers = false;
+        self.state.flags.waiting_for = None;
         let headers = (self.tracing.as_ref())
             .and_then(|tracing| tracing.trace.state.lock().headers_of_next_hop.take());
         self.set_headers_of_hop(headers);

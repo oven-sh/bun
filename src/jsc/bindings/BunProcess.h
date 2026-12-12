@@ -16,6 +16,18 @@ class GlobalObject;
 }
 
 namespace Bun {
+struct HeldChannelValue {
+    JSC::WriteBarrier<JSC::Unknown> value;
+};
+}
+
+namespace WTF {
+template<> struct AllocatorOfElements<Bun::HeldChannelValue> {
+    using Type = ValuesMalloc;
+};
+}
+
+namespace Bun {
 using namespace JSC;
 
 // Bytes. phys_footprint (Activity Monitor's number) on macOS, the resident set size elsewhere.
@@ -61,7 +73,7 @@ class Process : public WebCore::JSEventEmitter {
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
     // Pairs: a message, and the descriptor that came with it or undefined.
-    WTF::Deque<WriteBarrier<Unknown>> m_heldChannelMessages;
+    WTF::Deque<HeldChannelValue> m_heldChannelMessages;
     bool m_holdsChannelEvents = false;
     bool m_heldDisconnect = false;
 

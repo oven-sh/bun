@@ -1,6 +1,6 @@
 //! Publishes a `fetch()` to the `undici:*` channels of `node:diagnostics_channel`. See `internal/undici_channels.ts`.
 
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use core::net::SocketAddr;
 use std::borrow::Cow;
 
@@ -37,9 +37,12 @@ pub(crate) struct FetchTrace {
     stores: Weak<()>,
     /// `stores`, or a `WeakMap` whose keys keep them alive.
     root_of_stores: JsCell<StrongOptional>,
+    failure: OnceCell<TracedFailure>,
+}
+
+struct TracedFailure {
     error: Cell<StrongOptional>,
-    has_failed: Cell<bool>,
-    is_abort: Cell<bool>,
+    is_abort: bool,
 }
 
 /// What a [`FetchTrace`] is made from, while the channels have subscribers.
@@ -65,9 +68,7 @@ impl FetchTrace {
             publish: Strong::create(publish, global),
             stores: Weak::default(),
             root_of_stores: JsCell::new(StrongOptional::empty()),
-            error: Cell::default(),
-            has_failed: Cell::default(),
-            is_abort: Cell::default(),
+            failure: OnceCell::new(),
         }))
     }
 
@@ -103,18 +104,19 @@ impl FetchTrace {
 
     /// The first one counts.
     pub(crate) fn remember_error(&self, global: &JSGlobalObject, error: JSValue, is_abort: bool) {
-        if !self.has_failed.replace(true) {
-            self.error.set(StrongOptional::create(error, global));
-            self.is_abort.set(is_abort);
-        }
+        self.failure.get_or_init(|| TracedFailure {
+            error: Cell::new(StrongOptional::create(error, global)),
+            is_abort,
+        });
     }
 
     pub(crate) fn has_failed(&self) -> bool {
-        self.has_failed.get()
+        self.failure.get().is_some()
     }
 
     pub(crate) fn take_error(&self) -> Option<(JSValue, bool)> {
-        Some((self.error.take().get()?, self.is_abort.get()))
+        let failure = self.failure.get()?;
+        Some((failure.error.take().get()?, failure.is_abort))
     }
 }
 

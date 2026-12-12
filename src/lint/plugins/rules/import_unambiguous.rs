@@ -19,18 +19,18 @@ impl Rule for Unambiguous {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let is_unambiguous = match file.language().is_oxlint {
+        let is_unambiguous = match file.language().tool() {
             // oxlint also checks scripts. For its parser `import.meta` and `await` make a file a module too.
-            true => has_module_syntax(file),
+            Tool::Oxlint => has_module_syntax(file),
             // Don't use `File::language` here. A file that's CommonJS only because it has no `import` is exactly what
             // this rule reports.
-            false => file.configured_language().scope_source_type() != SourceType::Module || is_module(file),
+            Tool::Eslint => file.configured_language().scope_source_type() != SourceType::Module || is_module(file),
         };
         (!is_unambiguous).then_some(())
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             // oxlint reports the start of the file.
             cx.report(Span::default(), OXLINT);
         } else if cx.uses_typescript_parser() {

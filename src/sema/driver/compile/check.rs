@@ -6,7 +6,7 @@ use bun_sema::check::aot::{FileOrigin, LeftOutBodies};
 use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Requested};
 use bun_sema::hir::FileKind;
-use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::program::{FileId, FileRole, Files, TreeReaders};
 use bun_sema::resolve::Host;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -122,7 +122,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let read_by_every_task: Vec<FileId> = to_check
         .iter()
         .copied()
-        .filter(|&file| files.module(file).is_read_by_every_task)
+        .filter(|&file| files.module(file).tree_readers == TreeReaders::EveryTask)
         .collect();
     let passes_left = AtomicUsize::new(usize::MAX);
     let work = FileWork {

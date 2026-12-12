@@ -85,7 +85,8 @@ impl Framework {
         let roots: Vec<Box<[u8]>> = (self.file_system_router_types.iter())
             .map(|router| Box::from(&*router.root))
             .collect();
-        out.options.keep_function_text = bun_bundler::options::may_read_function_text(&roots);
+        out.options.keep_function_text =
+            bun_bundler::options::may_read_function_text(&out.options, &roots);
         out.options.css_chunking = true;
         out.options.framework = Some(Arc::clone(bundler_view));
         out.options.inline_entrypoint_import_meta_main = true;

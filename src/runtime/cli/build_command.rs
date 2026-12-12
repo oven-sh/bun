@@ -338,8 +338,10 @@ impl BuildCommand {
         this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
         this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
         this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
-        this_transpiler.options.keep_function_text =
-            bun_bundler::options::may_read_function_text(&this_transpiler.options.entry_points);
+        this_transpiler.options.keep_function_text = bun_bundler::options::may_read_function_text(
+            &this_transpiler.options,
+            &this_transpiler.options.entry_points,
+        );
         this_transpiler.options.tree_shaking_override = ctx.bundler_options.tree_shaking;
         this_transpiler.options.emit_dce_annotations = ctx.bundler_options.emit_dce_annotations;
         this_transpiler.options.deprecated_namespace_object_setters =

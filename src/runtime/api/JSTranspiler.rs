@@ -948,8 +948,10 @@ impl JSTranspiler {
         if config.minify_syntax {
             transpiler.options.minify_syntax = true;
             transpiler.options.mangle_syntax = true;
-            transpiler.options.keep_function_text =
-                bun_bundler::options::may_read_function_text(&[Box::from(*b".")]);
+            transpiler.options.keep_function_text = bun_bundler::options::may_read_function_text(
+                &transpiler.options,
+                &[Box::from(*b".")],
+            );
         }
 
         if config.minify_identifiers {

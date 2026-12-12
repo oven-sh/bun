@@ -16,6 +16,18 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/collection-pacing.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
+  "aot/names-imported-from-the-library-stay-known.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/solo-marking.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
     "default": 5000,
     "asan": 14000

@@ -242,7 +242,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function callCopyForThreads (^|\s)JSC::callCopyForThreads<
   cxx-function ForThreads (^|\s)JSC::arrayProtoFunc(Concat|Fill|Includes|IndexOf|Join|Push|Shift|Slice|Splice|UnShift)ForThreads\(
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getOwnNonIndexPropertySlot|willPutToPrototype)WithThreads[<(]
-  cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|remove)WithThreads[<(]
+  cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|findOrAdd|remove)WithThreads[<(]
   cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap|AOT::RuntimeHooks::willReplaceMemberOfPrototype)|Bun::requireCommonJS)WithThreads\(
   cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
@@ -252,6 +252,12 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|visitAggregate)\(
+  cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::ThreadScheduler\(
+  cxx-function ThreadCarrier (^|\s)JSC::ThreadCarrier::(preempt|ringEventLoop|scanOtherStacks|waitFor(Events|Unpark)|will(Block|Wait)|didWait|yield(InNativeCode)?)\(
+  cxx-function ThreadCarrierPool (^|\s)JSC::ThreadCarrierPool::(shutDown|terminateThreads)\(
+  cxx-function ThreadParker (^|\s)JSC::ThreadParker::(park|unpark|consumeUnpark)\(
+  cxx-function StripedTable (^|\s)JSC::AOT::StripedTable::settle\(
+  cxx-function BlockChunks (^|\s)JSC::BlockChunks::try(Allocate|Free)\(
   cxx-function Shared (^|\s)(JSC::AOT::((tryMap|unmap)InstanceWithSharedRegions|putToSharedObject)|Bun::writeToSharedStandardOutput)\(
   cxx-function ThreadLocksInternal (^|\s)JSC::ThreadLocksInternal::acquireFrom\(
   cxx-function ChainReliance (^|\s)JSC::AOT::ChainReliance::(add|didRead|takePostedChanges|~ChainReliance)\(
@@ -259,3 +265,6 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
   cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$
+  cxx-function on_unhandled_error ^bun_jsc::js_threads::runner::on_unhandled_error$
+  cxx-function switch_to ^<bun_jsc::js_threads::seats::Seats>::switch_to$
+  cxx-function swap_seat ^bun_runtime::jsc_hooks::swap_seat$

@@ -165,7 +165,7 @@ pub enum RefTag {
 /// User bits are *not* part of the ref's identity: `eq`/`hash`/`eql`/`as_u64`
 /// all mask them off, so `id.ref_` (which may carry flags) compares/hashes
 /// identically to the symbol-table key it indexes. `pack()` always writes 0
-/// into the user-bit lane, so for every `Ref` constructed via `new`/`init`
+/// into the user-bit lane, so for every `Ref` constructed via `new`
 /// the masking is a no-op and hashing is bit-identical to the pre-shrink
 /// layout — preserving output sha-identity.
 ///
@@ -207,9 +207,6 @@ impl Ref {
         self.0
     }
 
-    /// General constructor exposing all three packed fields. Prefer `init` for
-    /// the common source-contents/allocated-name case; this exists for callers
-    /// that need to set `tag` explicitly (e.g. `RefTag::Symbol`).
     #[inline]
     pub const fn new(inner_index: RefInt, source_index: RefInt, tag: RefTag) -> Ref {
         Self::pack(inner_index, tag, source_index)
@@ -269,17 +266,8 @@ impl Ref {
         i == Self::INNER_MASK as u32 // maxInt(u31)
     }
 
-    pub fn init(inner_index: u32, source_index: u32, is_source_contents_slice: bool) -> Ref {
-        let tag = if is_source_contents_slice {
-            RefTag::SourceContentsSlice
-        } else {
-            RefTag::AllocatedName
-        };
-        Self::pack(inner_index, tag, source_index)
-    }
-
     /// Identity bits (user/flag lane masked off). For all refs constructed via
-    /// `new`/`init`/`pack` this equals the raw `self.0` (user bits are 0 there),
+    /// `new`/`pack` this equals the raw `self.0` (user bits are 0 there),
     /// so wyhash output is unchanged vs the pre-shrink layout.
     #[inline]
     pub(crate) const fn as_u64(self) -> u64 {

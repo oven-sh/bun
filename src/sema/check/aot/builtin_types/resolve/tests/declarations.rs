@@ -2,8 +2,8 @@ use crate::atom::{Atom, Interner};
 use crate::hir::{
     Alias, AliasId, Chain, Class, ClassId, ExprId, ExprKind, File, FileBuilder, FileKind, Flags,
     FnBody, FnId, FnKind, Func, IdList, Interface, InterfaceId, Keyword, Member, MemberKind,
-    Module, ModuleId, ModuleName, ParamId, PatKind, PropKey, Span, StmtId, StmtKind, TextRange,
-    TypeNodeId, TypeNodeKind, VarDecl, VarDeclId, VarKind,
+    Module, ModuleId, ModuleName, ParamId, PatKind, PropKey, Span, StmtId, StmtKind, Strictness,
+    TextRange, TypeNodeId, TypeNodeKind, VarDecl, VarDeclId, VarKind,
 };
 use crate::json::Json;
 use crate::resolve::{
@@ -286,8 +286,7 @@ impl TreeBuilder<'_, '_> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         })
     }
 
@@ -439,6 +438,7 @@ impl TreeBuilder<'_, '_> {
             name,
             name_pos,
             flags,
+            attributes: TypeNodeId::NONE,
             body,
             has_body: true,
             specifies_module: false,

@@ -14,7 +14,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_core::strings;
 use bun_ptr::RefPtr;
 
-use super::bun_test::{self};
+use super::bun_test::{self, Flavor};
 use super::diff_format::DiffFormatter;
 use super::execution::ExpectAssertions;
 use super::jest::Jest;
@@ -778,8 +778,8 @@ impl Expect {
         let update = runner.with_snapshots(|snapshots| snapshots.update_snapshots);
 
         // An inline snapshot has no file header naming its format, so go by the module the test was registered through.
-        let is_vitest = this.is_vitest();
-        let format = if is_vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
+        let flavor = if this.is_vitest() { Flavor::Vitest } else { Flavor::Jest };
+        let format = if flavor == Flavor::Vitest { SnapshotFormat::Vitest } else { SnapshotFormat::Bun };
         let mut pretty_value: Vec<u8> = Vec::new();
         let value = Self::value_to_snapshot(global_this, received, format)?;
         let (shown, same_as_older_bun) = Self::match_and_fmt_snapshot(m, value, property_matchers, &mut pretty_value, format)?;
@@ -808,10 +808,12 @@ impl Expect {
                 end_indent = trim_res.end_indent.map(Box::<[u8]>::from);
             } else if Self::was_written_by_another(
                 // Jest and Vitest print a plain value identically, so trying one covers both.
-                match (received, is_vitest) {
-                    (Received::Value(_), true) => &[],
-                    (Received::Value(_), false) | (Received::Thrown(_), true) => &[SnapshotFormat::Jest],
-                    (Received::Thrown(_), false) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
+                match (received, flavor) {
+                    (Received::Value(_), Flavor::Vitest) => &[],
+                    (Received::Value(_), Flavor::Jest) | (Received::Thrown(_), Flavor::Vitest) => {
+                        &[SnapshotFormat::Jest]
+                    }
+                    (Received::Thrown(_), Flavor::Jest) => &[SnapshotFormat::Jest, SnapshotFormat::Vitest],
                 },
                 !same_as_older_bun || property_matchers.is_some(),
                 global_this,
@@ -860,7 +862,7 @@ impl Expect {
             kind: m.name.as_bytes(),
             start_indent,
             end_indent,
-            is_in_vitest_test: is_vitest,
+            flavor,
         };
         runner.with_snapshots(|snapshots| snapshots.add_inline_snapshot_to_write(buntest.file, to_write))?;
         m.pass()

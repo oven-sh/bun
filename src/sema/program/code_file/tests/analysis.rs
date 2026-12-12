@@ -4,7 +4,7 @@ use crate::fold::{Constant, Decision};
 use crate::hir_from_data::DataValue;
 use crate::module_format::ModuleFormat;
 use crate::program::code_test_host::TEXT_LOADER;
-use crate::resolve::{EnclosingPackage, ExternalKind};
+use crate::resolve::{CaseSensitivity, EnclosingPackage, ExternalKind};
 
 const LARGE_STACK_BYTES: usize = 64 << 20;
 const NESTING_DEPTH: usize = 200_000;
@@ -353,7 +353,7 @@ fn entry_point_imported_with_a_type_attribute_is_asked_at_run_time() {
 fn entry_point_spelling_follows_case_rule_of_host() {
     let sensitive = host_of(&[]);
     let insensitive = StatementsHost {
-        is_case_sensitive: false,
+        case_sensitivity: CaseSensitivity::Insensitive,
         ..host_of(&[])
     };
     let loader = HostLoader::default();

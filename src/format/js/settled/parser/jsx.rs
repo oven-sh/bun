@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxNameKind {
+    Attribute,
+    Tag,
+}
+
 impl Parser<'_> {
     pub(super) fn jsx_expression(&mut self) -> P {
         self.lx.markup_depth += 1;
@@ -22,7 +28,7 @@ impl Parser<'_> {
             self.expect(T::Slash)?;
             let name = self.node(opening).a;
             if name != NONE {
-                closing = self.jsx_name(true)?;
+                closing = self.jsx_name(JsxNameKind::Tag)?;
                 require(self.text(closing) == self.text(name))?;
             }
             require(self.token() == T::Gt)?;
@@ -46,7 +52,7 @@ impl Parser<'_> {
         self.pass_prefix();
         let (mut name, mut type_args, mut flags) = (NONE, NONE, 0);
         if self.token() != T::Gt {
-            name = self.jsx_name(true)?;
+            name = self.jsx_name(JsxNameKind::Tag)?;
             if self.token() == T::Lt {
                 type_args = self.type_arguments()?;
             }
@@ -72,13 +78,13 @@ impl Parser<'_> {
     }
 
     /// `a`, `a-b`, and in a tag `a.b.c`, as one node.
-    fn jsx_name(&mut self, is_tag: bool) -> P {
+    fn jsx_name(&mut self, kind: JsxNameKind) -> P {
         let (start, first) = (self.start(), self.token());
-        require(first.is_word() && !(is_tag && first == T::Const))?;
+        require(first.is_word() && !(kind == JsxNameKind::Tag && first == T::Const))?;
         let plain_end = self.lx.at.end;
         self.lx.rescan_jsx_name();
         let has_hyphen = self.lx.at.end != plain_end;
-        if !is_tag {
+        if kind == JsxNameKind::Attribute {
             return Some(self.leaf_without_next(K::JsxName));
         }
         self.next();
@@ -101,7 +107,7 @@ impl Parser<'_> {
             require(self.eat_suffix(T::CloseBrace))?;
             return Some(self.add1(K::JsxSpreadAttr, start, argument));
         }
-        let name = self.jsx_name(false)?;
+        let name = self.jsx_name(JsxNameKind::Attribute)?;
         self.pass(Gap::Space, Gap::Open);
         let mut value = NONE;
         if self.token() == T::Eq {

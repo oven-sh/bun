@@ -417,7 +417,7 @@ impl Declarations<'_, '_> {
                 // The rest of the file is printed anew, without its directives.
                 Decl::Fn(f)
                     if self.hir.is_in_known_evaluation(self.hir[f].start)
-                        && self.hir[f].is_strict =>
+                        && self.hir[f].is_strict() =>
                 {
                     Conflict::Always
                 }

@@ -11,6 +11,7 @@ use bun_http::Method as HttpMethod;
 use bun_http1::request::{Field, parse_trailers};
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, JsWrapper, StringOrJsBytes};
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_ptr::{AsCtxPtr, OptionCellExt as _, RefPtr};
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
@@ -1819,7 +1820,11 @@ pub(crate) fn on_reject(
         this.on_request_complete();
     }
 
-    let _ = VirtualMachine::get().uncaught_exception(global_object, err.to_js(), true);
+    let _ = VirtualMachine::get().uncaught_exception(
+        global_object,
+        err.to_js(),
+        ErrorOrigin::UnhandledRejection,
+    );
 }
 
 /// The chunk of a `write()` or an `end()`, once its encoding is known to be valid.
@@ -1942,7 +1947,11 @@ impl NodeHTTPResponse {
             Ok(b) => b,
             Err(err) => {
                 let exc = global_this.take_exception(err);
-                let _ = VirtualMachine::get().uncaught_exception(global_this, exc, false);
+                let _ = VirtualMachine::get().uncaught_exception(
+                    global_this,
+                    exc,
+                    ErrorOrigin::UncaughtException,
+                );
                 JSValue::UNDEFINED
             }
         }

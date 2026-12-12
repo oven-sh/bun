@@ -4,6 +4,7 @@
 //! a few things (a `\`, `[!a]`, a path with an empty segment). Those fall back to the package's algorithm, which turns
 //! the line into a regex.
 
+use crate::paths::PathKind;
 use crate::regex::Regex;
 use bun_collections::StringHashMap;
 use bun_core::strings;
@@ -579,14 +580,14 @@ impl IgnoreRules {
         (found, is_known): (Option<&[u32]>, bool),
         best: Option<u32>,
         (path, text): (&Candidate<'_>, &[u8]),
-        is_directory: bool,
+        kind: PathKind,
     ) -> Option<u32> {
         // Rules before the best match so far can't win.
         let later = found.unwrap_or_default().iter().rev();
         let mut later = later.take_while(|at| Some(**at) > best);
         let matches = |at: &&u32| {
             let rule = self.rules.get(**at as usize);
-            rule.filter(|it| is_directory || !it.is_for_directories)
+            rule.filter(|it| kind == PathKind::Directory || !it.is_for_directories)
                 .is_some_and(|rule| {
                     let is_match = || match rule.needs_package_regex {
                         true => self.package_matches(rule, text),
@@ -602,14 +603,14 @@ impl IgnoreRules {
     }
 
     /// Returns the last matching rule.
-    fn last_match(&self, path: &[u8], is_directory: bool) -> Option<&Rule> {
+    fn last_match(&self, path: &[u8], kind: PathKind) -> Option<&Rule> {
         // The text the package's regex is tested against.
         let has_empty_segment = !self.options.has_braces
             && (matches!(path, [] | [b'/', ..] | [.., b'/']) || strings::contains(path, b"//"));
         let mut text: SmallVec<[u8; 256]> = SmallVec::new();
         if has_empty_segment || self.has_package_only_rules {
             text.extend_from_slice(path);
-            if is_directory {
+            if kind == PathKind::Directory {
                 text.push(b'/');
             }
         }
@@ -617,8 +618,9 @@ impl IgnoreRules {
             return (self.rules.iter().rev()).find(|it| self.package_matches(it, &text));
         }
         if path.is_empty() {
-            let applies =
-                |it: &&Rule| it.matches_empty_path && (is_directory || !it.is_for_directories);
+            let applies = |it: &&Rule| {
+                it.matches_empty_path && (kind == PathKind::Directory || !it.is_for_directories)
+            };
             return self.rules.iter().rev().find(applies);
         }
         let path = &match self.options.has_braces {
@@ -663,14 +665,14 @@ impl IgnoreRules {
             ),
             (Some(&self.others[..]), false),
         ] {
-            best = self.last_match_in(found, best, (&candidate, &text), is_directory);
+            best = self.last_match_in(found, best, (&candidate, &text), kind);
         }
         self.rules.get(best? as usize)
     }
 
     /// `path` is relative to the ignore file's directory, without a leading or trailing `/`. Parent directories aren't checked.
-    pub fn verdict(&self, path: &[u8], is_directory: bool) -> Verdict {
-        match self.last_match(path, is_directory) {
+    pub fn verdict(&self, path: &[u8], kind: PathKind) -> Verdict {
+        match self.last_match(path, kind) {
             None => Verdict::Unmentioned,
             Some(rule) if rule.is_negated => Verdict::Unignored,
             Some(_) => Verdict::Ignored,
@@ -678,26 +680,25 @@ impl IgnoreRules {
     }
 
     /// `Gitignore::matched_path_or_any_parents`. Checks `path`, then each parent directory until a line matches.
-    pub fn verdict_with_parents(&self, mut path: &[u8], is_directory: bool) -> Verdict {
+    pub fn verdict_with_parents(&self, mut path: &[u8], kind: PathKind) -> Verdict {
         if self.rules.is_empty() {
             return Verdict::Unmentioned;
         }
-        let mut found = self.verdict(path, is_directory);
+        let mut found = self.verdict(path, kind);
         // Like `Path::parent`, this ends with the empty path.
         while found == Verdict::Unmentioned && !path.is_empty() {
             path = &path[..strings::last_index_of_char(path, b'/').unwrap_or(0)];
             while let [rest @ .., b'/'] = path {
                 path = rest;
             }
-            found = self.verdict(path, true);
+            found = self.verdict(path, PathKind::Directory);
         }
         found
     }
 
     /// `ignore().add(lines).ignores(path)`. Checks every parent directory, then `path`. A trailing `/` marks a directory.
     pub fn ignores(&self, path: &[u8]) -> bool {
-        let is_ignored =
-            |text: &[u8], is_directory: bool| self.verdict(text, is_directory) == Verdict::Ignored;
+        let is_ignored = |text: &[u8], kind: PathKind| self.verdict(text, kind) == Verdict::Ignored;
         // Every `/` except a trailing one ends a parent directory.
         let mut from = 0;
         while let Some(slash) = path
@@ -706,14 +707,14 @@ impl IgnoreRules {
             .map(|it| from + it)
             .filter(|it| it + 1 < path.len())
         {
-            if is_ignored(&path[..slash], true) {
+            if is_ignored(&path[..slash], PathKind::Directory) {
                 return true;
             }
             from = slash + 1;
         }
         match path.strip_suffix(b"/") {
-            Some(directory) => is_ignored(directory, true),
-            None => is_ignored(path, false),
+            Some(directory) => is_ignored(directory, PathKind::Directory),
+            None => is_ignored(path, PathKind::File),
         }
     }
 

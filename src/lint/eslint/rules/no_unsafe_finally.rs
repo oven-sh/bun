@@ -66,7 +66,7 @@ impl Rule for NoUnsafeFinally {
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let (label, stops_at_loops, stops_at_switch, exited) = match statement.kind() {
             StmtKind::Break(None) => (None, true, true, &mut cx.state.exited_by_break),
             // For oxlint a `continue` stops at the nearest loop, whatever its label is.

@@ -531,10 +531,6 @@ impl FileSink {
             return sys::Result::Ok(());
         }
 
-        let mut is_tty_out = false;
-        let mut pollable_out = false;
-        let mut is_socket_out = false;
-        let mut nonblocking_out = false;
         // `OpenForWritingInput` is impl'd for
         // `bun_io::PathOrFileDescriptor`, not `webcore::PathOrFileDescriptor`;
         // bridge by-value here. The borrowed slice is valid for the duration of
@@ -543,26 +539,13 @@ impl FileSink {
             PathOrFileDescriptor::Fd(fd) => bun_io::PathOrFileDescriptor::Fd(*fd),
             PathOrFileDescriptor::Path(slice) => bun_io::PathOrFileDescriptor::Path(slice.slice()),
         };
-        let open = |pollable_out: &mut bool,
-                    is_socket_out: &mut bool,
-                    nonblocking_out: &mut bool,
-                    is_tty_out: &mut bool| {
+        let open = || {
             bun_io::open_for_writing(
                 Fd::cwd(),
                 &io_path,
                 options.flags(),
                 options.mode,
-                pollable_out,
-                is_socket_out,
                 self.force_sync.get(),
-                nonblocking_out,
-                is_tty_out,
-                |_tty: &mut bool| {
-                    #[cfg(unix)]
-                    {
-                        *_tty = true;
-                    }
-                },
                 is_pollable,
             )
         };
@@ -572,30 +555,21 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open(
-            &mut pollable_out,
-            &mut is_socket_out,
-            &mut nonblocking_out,
-            &mut is_tty_out,
-        );
+        let mut result = open();
         if options.mkdirp {
             if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
                 (&result, &io_path)
             {
                 if err.get_errno() == sys::E::ENOENT {
                     result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(
-                            &mut pollable_out,
-                            &mut is_socket_out,
-                            &mut nonblocking_out,
-                            &mut is_tty_out,
-                        ),
+                        Ok(()) => open(),
                         Err(err) => Err(err),
                     };
                 }
             }
         }
-        let file = result?;
+
+        let opened = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
             let is_whole = options.flags() & sys::O::TRUNC != 0;
@@ -614,13 +588,16 @@ impl FileSink {
         {
             self.settle_inflight_file_write();
             if self.force_sync.get() {
-                self.writer.start_sync(self, file.into())?;
+                self.writer.start_sync(self, opened.file.into())?;
                 self.writer.update_ref(false);
                 return sys::Result::Ok(());
             }
         }
 
-        match self.writer.start(self, event_loop, file, pollable_out) {
+        match self
+            .writer
+            .start(self, event_loop, opened.file, opened.target.is_pollable())
+        {
             sys::Result::Err(err) => return sys::Result::Err(err),
             sys::Result::Ok(()) => {
                 // Only keep the event loop ref'd while there's a pending write in progress.
@@ -628,20 +605,22 @@ impl FileSink {
                 self.writer.update_ref(false);
                 #[cfg(unix)]
                 {
+                    use bun_io::WriteTarget;
                     // TTY writes are synchronous, as in Node.
-                    let force_sync = self.force_sync.get() || is_tty_out;
+                    let force_sync = self.force_sync.get() || opened.target == WriteTarget::Tty;
                     self.writer.set_force_sync(force_sync);
 
-                    if nonblocking_out {
+                    if opened.nonblocking {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
                     }
 
-                    if is_socket_out {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Socket);
-                    } else if is_tty_out {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Tty);
-                    } else if pollable_out {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo);
+                    match opened.target {
+                        WriteTarget::Socket => {
+                            self.writer.set_poll_flag(bun_io::FilePollFlag::Socket)
+                        }
+                        WriteTarget::Tty => self.writer.set_poll_flag(bun_io::FilePollFlag::Tty),
+                        WriteTarget::Pipe => self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo),
+                        WriteTarget::File => {}
                     }
                 }
             }

@@ -1150,7 +1150,7 @@ fn describe_imports(files: &[(&str, &str)]) -> Vec<String> {
         let mut lines = Vec::new();
         for &file in graph.record_files() {
             let imports = graph.requests(file).iter();
-            let imports = imports.filter(|it| it.kind == ModuleRequestKind::Import);
+            let imports = imports.filter(|it| it.kind() == ModuleRequestKind::Import);
             let names: Vec<String> = imports
                 .filter_map(|it| match it.target {
                     ModuleRef::File(target) => Some(name_of(target)),

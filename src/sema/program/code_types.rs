@@ -172,7 +172,7 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
     pub(super) fn answer_types_from_code(
         &mut self,
         role: FileRole,
-        names: &[(Atom, ResolutionMode, bool)],
+        names: &[(Atom, ResolutionMode, NameUse)],
     ) -> bool {
         if role != FileRole::Inferred || self.is_in_types_program {
             return false;
@@ -276,7 +276,7 @@ fn is_same_file(host: &dyn Host, found: &[u8], target: &CodeTarget<'_>) -> bool 
         || is_same_path(
             &host.realpath(found),
             &host.realpath(code_file),
-            host.is_case_sensitive(),
+            host.case_sensitivity(),
         )
 }
 

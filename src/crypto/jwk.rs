@@ -3,6 +3,7 @@
 use core::ffi::c_int;
 
 use bun_alloc::AllocError;
+use bun_base64::Alphabet;
 use bun_boringssl_sys::*;
 use bun_core::vec::BorrowedCursor;
 use bun_core::{EncodedSlice, SensitiveBytes};
@@ -211,7 +212,7 @@ pub fn import_raw(algorithm: Algorithm, public: &[u8], private: Option<&[u8]>) -
 }
 
 pub fn decode(text: EncodedSlice<'_>) -> Result<SensitiveBytes, AllocError> {
-    crate::decode_base64(text, true)
+    crate::decode_base64(text, Alphabet::UrlSafe)
 }
 
 pub fn encoded_len(bytes: &[u8]) -> usize {
@@ -219,5 +220,5 @@ pub fn encoded_len(bytes: &[u8]) -> usize {
 }
 
 pub fn encode(bytes: &[u8], to: BorrowedCursor<'_, u8>) {
-    bun_simdutf_sys::simdutf::base64::encode(bytes, to, true);
+    bun_simdutf_sys::simdutf::base64::encode(bytes, to, Alphabet::UrlSafe);
 }

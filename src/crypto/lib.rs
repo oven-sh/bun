@@ -18,13 +18,14 @@ pub mod web;
 pub mod x509;
 
 use bun_alloc::AllocError;
+use bun_base64::Alphabet;
 use bun_core::vec::try_zeroed;
 use bun_core::{CStrRef, EncodedSlice, RacyBytes, SensitiveBytes};
 
 /// As `Buffer.from()` does. It takes both alphabets, and is faster at the one it expects.
 pub fn decode_base64(
     text: EncodedSlice<'_>,
-    is_url_safe: bool,
+    alphabet: Alphabet,
 ) -> Result<SensitiveBytes, AllocError> {
     let mut low_bytes;
     let text = if text.is_16bit() {
@@ -36,7 +37,7 @@ pub fn decode_base64(
     };
     let room = bun_base64::decode_lenient_len(text.len());
     let mut bytes = SensitiveBytes::from(try_zeroed(room)?);
-    let len = bun_base64::decode_lenient(&mut bytes, text, is_url_safe);
+    let len = bun_base64::decode_lenient(&mut bytes, text, alphabet);
     bytes.truncate(len);
     Ok(bytes)
 }

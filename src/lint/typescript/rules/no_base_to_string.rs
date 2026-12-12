@@ -526,15 +526,15 @@ impl NoBaseToString {
             Usefulness::Sometimes => "may",
         };
         // oxlint's span and name include the parentheses around it.
-        let (report_span, name) = match cx.language().is_oxlint {
-            true => (node.outer_span(), cx.file().slice(node.outer_span())),
-            false => (node.span(), node.text()),
+        let (report_span, name) = match cx.language().tool() {
+            Tool::Oxlint => (node.outer_span(), cx.file().slice(node.outer_span())),
+            Tool::Eslint => (node.span(), node.text()),
         };
         cx.report(report_span, message).data("name", name).data("certainty", certainty);
     }
 
     fn check_expression<'a>(&self, node: Expr<'a>, ty: Option<Type<'a>>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // tsgolint's `IsLiteralExpression` is false for a literal in parentheses.
         if ast_utils::is_literal(node) && !(is_oxlint && node.is_parenthesized()) {
             return;
@@ -572,9 +572,9 @@ impl NoBaseToString {
             return;
         };
         let callee = call.callee();
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // For tsgolint a parenthesized callee is a `ParenthesizedExpression`, which it doesn't look into.
-        if is_oxlint && callee.is_parenthesized() {
+        if tool == Tool::Oxlint && callee.is_parenthesized() {
             return;
         }
         let (object, property) = match callee.kind() {
@@ -584,9 +584,9 @@ impl NoBaseToString {
                     && let Some(argument) = call.args().first()
                     && argument.tag() != ExprTag::Spread
                 {
-                    let is_built_in = match is_oxlint {
-                        true => has_type_of_string_constructor(callee),
-                        false => {
+                    let is_built_in = match tool {
+                        Tool::Oxlint => has_type_of_string_constructor(callee),
+                        Tool::Eslint => {
                             !ast_utils::is_literal(argument)
                                 && callee.symbol().is_none()
                                 && Node::Expr(node).scope().resolve_name(name).is_none()
@@ -601,7 +601,7 @@ impl NoBaseToString {
             ExprKind::Dot { obj, name, .. } => (obj, name.name()),
             ExprKind::Index { obj, index, .. } => match index.as_ident() {
                 // tsgolint only looks at a `PropertyAccessExpression`.
-                Some(name) if !is_oxlint => (obj, name),
+                Some(name) if tool == Tool::Eslint => (obj, name),
                 _ => return,
             },
             _ => return,
@@ -617,9 +617,9 @@ impl NoBaseToString {
         }
         if is_join {
             let ty = get_constrained_type_at_location(object);
-            let certainty = match is_oxlint {
-                true => self.tsgolint_collect_join_certainty(ty, &mut cx.state),
-                false => {
+            let certainty = match tool {
+                Tool::Oxlint => self.tsgolint_collect_join_certainty(ty, &mut cx.state),
+                Tool::Eslint => {
                     *cx.state.known[1].get_or_insert_with(ty, || self.collect_join_certainty(ty, &mut Walk::default()))
                 }
             };
@@ -637,7 +637,7 @@ impl NoBaseToString {
         // tsgolint checks the parent, which is the `ParenthesizedExpression` if the template is a parenthesized tag.
         if expressions.is_empty()
             || matches!(node.parent(), Node::Expr(parent) if parent.tag() == ExprTag::TaggedTemplate)
-                && !(cx.language().is_oxlint && node.is_parenthesized())
+                && !(cx.language().is_oxlint() && node.is_parenthesized())
         {
             return;
         }
@@ -670,9 +670,9 @@ impl Rule for NoBaseToString {
 
     // tsgolint caches each type's result while it walks the file, so its results depend on the visiting order.
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        match file.language().is_oxlint {
-            true => On::new().enter(NodeTags::new().exprs(&KINDS)),
-            false => On::new().exprs(&KINDS),
+        match file.language().tool() {
+            Tool::Oxlint => On::new().enter(NodeTags::new().exprs(&KINDS)),
+            Tool::Eslint => On::new().exprs(&KINDS),
         }
     }
 

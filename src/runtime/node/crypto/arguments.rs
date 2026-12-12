@@ -7,6 +7,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bun_alloc::AllocError;
+use bun_base64::Alphabet;
 use bun_boringssl_sys::{EVP_MAX_MD_SIZE, EVP_MD, error_string};
 use bun_core::vec::BorrowedBuf;
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, strings};
@@ -328,10 +329,13 @@ pub(super) fn encode<'a>(
             heap.create_latin1_string(&hex[..2 * bytes.len()])
         }
         Encoding::Base64 | Encoding::Base64url if bytes.len() <= SHORT => {
-            let is_url_safe = encoding == Encoding::Base64url;
-            let len = simdutf::base64::encode_len(bytes.len(), is_url_safe);
+            let alphabet = match encoding {
+                Encoding::Base64url => Alphabet::UrlSafe,
+                _ => Alphabet::Standard,
+            };
+            let len = simdutf::base64::encode_len(bytes.len(), alphabet);
             heap.try_create_latin1_string_with(len, |to| {
-                simdutf::base64::encode(bytes, to, is_url_safe);
+                simdutf::base64::encode(bytes, to, alphabet);
             })?
         }
         Encoding::Latin1 if bytes.len() <= SHORT => heap.create_latin1_string(bytes),
@@ -626,9 +630,8 @@ fn decode(
     let mut bytes;
     match encoding {
         Encoding::Utf8 => return utf8_of(text),
-        Encoding::Base64 | Encoding::Base64url => {
-            return decode_base64(text, encoding == Encoding::Base64url);
-        }
+        Encoding::Base64 => return decode_base64(text, Alphabet::Standard),
+        Encoding::Base64url => return decode_base64(text, Alphabet::UrlSafe),
         Encoding::Hex => {
             bytes = zeroed(text.len / 2)?;
             let len = match text.is_16bit() {

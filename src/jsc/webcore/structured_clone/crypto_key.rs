@@ -7,6 +7,7 @@ use bun_crypto::web::{self, Algorithm, Cloned, CryptoKey, Curve, Family, Hash, U
 
 use super::format::{self, Reader, Text, Writer, tag};
 use super::{Failure, Result};
+use crate::js_string::TextEncoding;
 
 const KEY_FORMAT_VERSION: u32 = 2;
 
@@ -127,7 +128,7 @@ fn write_material(writer: &mut Writer, key: &CryptoKey) -> Option<()> {
         return Some(());
     }
     if let Some(curve) = key.curve() {
-        writer.text(Text::new(curve.name().as_bytes(), true));
+        writer.text(Text::new(curve.name().as_bytes(), TextEncoding::Latin1));
     }
     match algorithm {
         Algorithm::X25519 => writer.slice(&[CURVE_X25519, is_private.into()]),
@@ -185,9 +186,9 @@ fn counted(input: &mut Reader<'_>) -> Result<SensitiveBytes> {
 
 fn curve(input: &mut Reader<'_>) -> Result<Curve> {
     let text = input.inline_text()?;
-    let name: Vec<u16> = match text.is_8bit {
-        true => text.bytes.chunks::<u8>().take(6).map(u16::from).collect(),
-        false => text.bytes.chunks().take(6).collect(),
+    let name: Vec<u16> = match text.encoding {
+        TextEncoding::Latin1 => text.bytes.chunks::<u8>().take(6).map(u16::from).collect(),
+        TextEncoding::Utf16 => text.bytes.chunks().take(6).collect(),
     };
     Curve::by_name(EncodedSlice::utf16(&name)).ok_or(Failure::Invalid)
 }

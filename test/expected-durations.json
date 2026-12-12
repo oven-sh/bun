@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-of-a-required-module-beside-the-async-factory-of-its-mock.test.ts": {
+    "default": 2300,
+    "asan": 9200
+  },
+  "aot/a-file-whose-export-is-read-before-it-ran-runs-all-the-same.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-commonjs-module-that-ran-before-it-was-mocked.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -29,6 +37,10 @@
     "asan": 14000
   },
   "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-mock-of-a-file-that-was-imported-as-text-alone.test.ts": {
     "default": 5000,
     "asan": 14000
   },
@@ -128,6 +140,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/for-in-reads-what-lies-under-its-key.test.ts": {
+    "default": 1600,
+    "asan": 6400
+  },
   "aot/function-text-that-parses.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -144,6 +160,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/importactual-of-a-package-that-an-earlier-test-file-mocked.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/methods-written-over-node-module-read-createrequire.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -156,6 +176,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/require-while-the-factory-of-the-next-mock-runs.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/sort-of-frozen-lists.test.ts": {
     "default": 2500,
     "asan": 10000
@@ -163,6 +187,10 @@
   "aot/cells-lie-apart-by-kind.test.ts": {
     "default": 2000,
     "asan": 8000
+  },
+  "aot/statics-of-a-class-handed-on-in-a-trimmed-executable.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/the-end-of-a-mock-over-a-preloads-mock-that-throws.test.ts": {
     "default": 5000,
@@ -52152,6 +52180,10 @@
     "asan": 4000
   },
   "aot/object-assign-copies-a-property-that-a-setter-makes-enumerable.test.ts": {
+    "default": 1400,
+    "asan": 5600
+  },
+  "aot/object-assign-stores-the-values-of-a-literal-behind-a-copied-source.test.ts": {
     "default": 1400,
     "asan": 5600
   },

@@ -13,7 +13,7 @@ use bun_sema::check::aot::{
     BuiltinTypeSymbols, DiagnosticClass, Effect, NamedValue, NamedValues, QueryInputs,
 };
 use bun_sema::hir::ExprId;
-use bun_sema::program::{FileId, FileRole};
+use bun_sema::program::{FileId, FileRole, TreeReaders};
 use bun_sema::util::SharedSort;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -413,8 +413,8 @@ fn is_first_entry_point_held(text: &str) -> (bool, bool) {
             program.file("main.ts"),
             program.file("other.ts"),
         );
-        assert!(files.module(main).is_leaf != files.module(main).is_read_by_every_task);
-        assert!(files.module(other).is_leaf);
+        assert!(files.module(main).tree_readers != TreeReaders::Referrers);
+        assert!(files.module(other).is_leaf());
         let has_tree = || !files.hir(main).stmts.is_empty();
         let had_tree = AtomicBool::new(false);
         let build = check(program, &|_, file| {

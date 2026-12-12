@@ -1005,7 +1005,7 @@ impl NoUnusedVars {
     pub fn unused_message_data(&self, kind: VariableType, file: &File) -> String {
         match self.description(kind) {
             (_, Some(pattern))
-                if file.language().has_no_foreign_config && pattern.source() == "^_" =>
+                if file.language().has_no_foreign_config() && pattern.source() == "^_" =>
             {
                 String::new()
             }
@@ -1178,7 +1178,7 @@ impl NoUnusedVars {
             .data("additional", self.unused_message_data(kind, cx.file()))
             .hint(self.hint(def, kind))
             .suggest_with(REMOVE_VAR, &[("varName", name.bytes())], |fixer| {
-                if !cx.language().has_no_foreign_config {
+                if !cx.language().has_no_foreign_config() {
                     return handle_fixes(fixer, variable, def, at);
                 }
                 let fix = handle_fixes(fixer, variable, def, at)

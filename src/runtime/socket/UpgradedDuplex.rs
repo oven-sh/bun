@@ -17,12 +17,12 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport, us_bun_verify_error_t,
+    SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
 };
 
 use super::TLSSocket;
@@ -47,7 +47,7 @@ pub(crate) struct UpgradedDuplex {
     /// Taken by `start_tls`.
     ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
     is_open: Cell<bool>,
-    is_client: bool,
+    role: TlsRole,
     server_verify: ServerVerify,
     /// The peer's close_notify ends the read side only.
     half_open: bool,
@@ -406,7 +406,7 @@ impl UpgradedDuplex {
         }
         // The socket has closed: uncaught, like what a transport method throws in node.
         let vm = self.vm;
-        let _ = vm.uncaught_exception(vm.global(), err_value, false);
+        let _ = vm.uncaught_exception(vm.global(), err_value, ErrorOrigin::UncaughtException);
     }
 
     /// Reports ECONNREFUSED to a socket that never opened. The still-queued `start_tls` then finds no socket to open.
@@ -444,7 +444,7 @@ impl UpgradedDuplex {
         let ctx = self.ctx.take().expect("start_tls ran twice");
         let w = self
             .wrapper
-            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.is_client));
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.role));
         w.set_server_verify(
             self.server_verify.request_cert,
             self.server_verify.reject_unauthorized,
@@ -461,7 +461,7 @@ impl UpgradedDuplex {
         tls: RefPtr<TLSSocket>,
         js_wrapper: JSValue,
         ctx: bun_boringssl_sys::OwnedSslCtx,
-        is_client: bool,
+        role: TlsRole,
         server_verify: ServerVerify,
         half_open: bool,
     ) -> RefPtr<Self> {
@@ -475,7 +475,7 @@ impl UpgradedDuplex {
             tls: SocketOwnerRef::new(Some(tls)),
             ctx: JsCell::new(Some(ctx)),
             is_open: Cell::new(false),
-            is_client,
+            role,
             server_verify,
             half_open,
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),

@@ -140,7 +140,7 @@ impl Rule for NoUnneededTernary {
             return;
         };
         // oxlint looks through `as T` and the like.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let unwrapped = |it: Expr<'a>| if is_oxlint { get_inner_expression(it) } else { it };
         if let (Some(consequent), Some(alternate)) = (boolean_literal(yes), boolean_literal(no)) {
             cx.report(e, UNNECESSARY_CONDITIONAL_EXPRESSION).fix(|fixer| {

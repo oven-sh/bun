@@ -79,7 +79,7 @@ test("failing require() calls and repeated throws behave as in bun run", async (
     });
     const executable = join(String(dir), "compiled-" + entry.replace(".cjs", ""));
     const build = await run(
-      [bunExe(), "build", "--no-install", "--compile", "--aot", "--production", "./" + entry, "--outfile", executable],
+      [bunExe(), "build", "--compile", "--aot", "--production", "./" + entry, "--outfile", executable],
       String(dir),
       bunEnv,
     );

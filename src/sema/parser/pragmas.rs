@@ -7,7 +7,8 @@ pub(crate) use code_pragmas::{CommentMark, comment_marks};
 
 use bun_sema::atom::Atom;
 use bun_sema::hir::{
-    Diagnostic, DiagnosticKind, FileBuilder, FileKind, JsxPragmas, ReferenceKind, ResolutionMode,
+    Diagnostic, DiagnosticKind, FileBuilder, FileKind, JsxPragmas, JsxRuntimePragma, ReferenceKind,
+    ResolutionMode,
 };
 
 /// `getCommentPragmas` and `processPragmasIntoFields`. `leading`: the comments before the first
@@ -183,9 +184,11 @@ fn multi_line_pragmas(
             pragmas.import_source = intern(argument);
         } else if is(b"jsxRuntime") {
             // `GetJSXImplicitImportBase`
-            pragmas.classic = match argument {
-                b"classic" => Some(true),
-                b"automatic" => Some(false),
+            pragmas.runtime = match argument {
+                b"classic" => Some(JsxRuntimePragma::Classic),
+                b"automatic" => Some(JsxRuntimePragma::Automatic {
+                    is_development: None,
+                }),
                 _ => None,
             };
         }

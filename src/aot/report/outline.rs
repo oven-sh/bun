@@ -127,12 +127,18 @@ pub(super) enum Load {
     OtherModule,
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Outlined {
+    ProgramFile(FileId),
+    #[default]
+    ForeignFile,
+    DataFile,
+}
+
 /// What the syntax of a module says about a place, which the engine only knows by its offset.
 #[derive(Default)]
 pub struct Outline {
-    file: Option<FileId>,
-    is_in_program: bool,
-    is_data: bool,
+    of: Outlined,
     regions: Vec<Region>,
     regions_by_start: Blocks,
     members: Vec<Member>,
@@ -233,8 +239,10 @@ impl Outline {
     pub fn of<'s>(hir: &File<'s>, bound: &Bound<'s>, links: &Links<'_>) -> Outline {
         let tree = &Tree::new(hir, bound);
         let mut outline = Outline {
-            file: Some(links.file),
-            is_in_program: links.is_in_program,
+            of: match links.is_in_program {
+                true => Outlined::ProgramFile(links.file),
+                false => Outlined::ForeignFile,
+            },
             ..Outline::default()
         };
         outline.add_functions(tree, links);
@@ -262,10 +270,10 @@ impl Outline {
         let (mut own_names, mut own_files) = (FxHashSet::default(), FxHashSet::default());
         let mut typed_fields = FxHashSet::default();
         for outline in outlines.iter_mut().flatten() {
-            if outline.is_in_program {
+            if let Outlined::ProgramFile(file) = outline.of {
                 by_program.extend(&outline.changed_fields);
                 own_names.extend(take(&mut outline.names_of_functions));
-                own_files.extend(outline.file);
+                own_files.insert(file);
                 let fields = outline.types_of_fields.iter();
                 typed_fields.extend(fields.filter(|it| !it.1.is_empty()).map(|it| it.0));
             }
@@ -279,16 +287,16 @@ impl Outline {
             outline.forget_fields_but(&typed_fields);
             outline.follow_relays(&relays);
             outline.forget_own_calls(&own_files, &own_names);
-            outline.distrust_fields(match outline.is_in_program {
-                true => &by_program,
-                false => &by_any,
+            outline.distrust_fields(match outline.of {
+                Outlined::ProgramFile(_) => &by_program,
+                Outlined::ForeignFile | Outlined::DataFile => &by_any,
             });
         });
     }
 
     pub fn of_data() -> Outline {
         Outline {
-            is_data: true,
+            of: Outlined::DataFile,
             ..Outline::default()
         }
     }
@@ -647,7 +655,7 @@ impl Outline {
     }
 
     pub(super) fn is_data(&self) -> bool {
-        self.is_data
+        self.of == Outlined::DataFile
     }
 
     /// The innermost loop or function.

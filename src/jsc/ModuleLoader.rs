@@ -295,13 +295,13 @@ extern "C" fn Bun__getDefaultLoader(
         ) => return api::Loader::_none,
         Some(loader) => loader,
         None => {
-            match global
-                .bun_vm()
-                .transpiler
-                .get()
-                .options
-                .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
-            {
+            let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+            let loader = match global.bun_vm().transpiler.get().options.loader(ext) {
+                // As in `loader_for_path`, only the bundler copies a file.
+                Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
+                loader => loader,
+            };
+            match loader {
                 Loader::File | Loader::Bunsh => Loader::Js,
                 loader => loader,
             }

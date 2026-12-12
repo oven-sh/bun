@@ -1549,7 +1549,7 @@ fn overrides_field(
 }
 
 /// Reads the root package.json into the cache, where the later readers find it. Warns when it
-/// asks for a newer Bun than this one.
+/// asks for another Bun than this one.
 fn check_declared_bun(
     manager: &mut PackageManager,
     root_package_json_path: &ZStr,
@@ -1567,7 +1567,7 @@ fn check_declared_bun(
             let package_manager = entry.root.get(b"packageManager");
             let engines = entry.root.get(b"engines");
             if package_manager.is_some() || engines.is_some() {
-                warn_if_declared_bun_is_newer(path, package_manager, engines);
+                warn_unless_declared_bun_matches(path, package_manager, engines);
             }
             return Ok(());
         }
@@ -1591,7 +1591,7 @@ pub(crate) fn check_declared_bun_before_exit(manager: &mut PackageManager) {
         .workspace_package_json_cache
         .get_with_path(&unreported, path, Default::default())
     {
-        warn_if_declared_bun_is_newer(
+        warn_unless_declared_bun_matches(
             path,
             entry.root.get(b"packageManager"),
             entry.root.get(b"engines"),
@@ -1599,11 +1599,12 @@ pub(crate) fn check_declared_bun_before_exit(manager: &mut PackageManager) {
     }
 }
 
-/// `packageManager: "bun@1.2.3"` is the oldest Bun the project accepts. Without one, or with one
-/// for another package manager, `engines.bun` is a range. A value that is neither is skipped.
+/// `packageManager: "bun@1.2.3"` is the oldest Bun the project accepts: a newer one is fine.
+/// Without one, or with one for another package manager, `engines.bun` is a range, which a Bun
+/// that is too new does not satisfy either. A value that is neither is skipped.
 #[cold]
 #[inline(never)]
-fn warn_if_declared_bun_is_newer(
+fn warn_unless_declared_bun_matches(
     root_package_json_path: &[u8],
     package_manager: Option<bun_ast::Expr>,
     engines: Option<bun_ast::Expr>,
@@ -1652,7 +1653,7 @@ fn warn_if_declared_bun_is_newer(
     let Ok(group) = query::parse(range, SlicedString::init(range, range)) else {
         return;
     };
-    if group.is_empty() || group.has_skipped() || group.satisfies(running, range, running_text) {
+    if group.has_skipped() || group.satisfies(running, range, running_text) {
         return;
     }
     bun_core::warn!(

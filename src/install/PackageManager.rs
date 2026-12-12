@@ -777,7 +777,7 @@ impl Subcommand {
         !matches!(self, Self::Link) || has_package_args
     }
 
-    /// These warn when the root package.json asks for a newer Bun than the one that runs.
+    /// These warn when the root package.json asks for another Bun than the one that runs.
     pub(crate) fn checks_declared_bun(self) -> bool {
         matches!(self, Self::Install | Self::Add | Self::Remove | Self::Update)
     }

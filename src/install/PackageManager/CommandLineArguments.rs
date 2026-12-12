@@ -83,7 +83,7 @@ const RUNTIME_FLAGS_PARAM: ParamType = clap::param!(
 // Only the commands of `Subcommand::checks_declared_bun` have it. The value is optional so that
 // `--ignore-engines=<anything>` stays accepted, as it was when the flag did nothing.
 const IGNORE_ENGINES_PARAM: ParamType = clap::param!(
-    "--ignore-engines <STR>?               Don't warn when package.json asks for a newer version of Bun"
+    "--ignore-engines <STR>?               Don't check the version of Bun that package.json asks for"
 );
 
 const SHARED_HEAD_PARAMS: &[ParamType] = &[

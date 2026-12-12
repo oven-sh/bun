@@ -17240,6 +17240,8 @@ describe.concurrent("the flags of npm, yarn and pnpm", () => {
 describe.concurrent("a root package.json that asks for another bun", () => {
   // A canary or debug build counts as the release it leads to.
   const running = Bun.version.replace(/-.*$/, "");
+  const [major, minor, patch] = running.split(".").map(Number);
+  const nextPatch = `${major}.${minor}.${patch + 1}`;
   const fromPackageManager = (pin: string) =>
     `warn: packageManager in <root>/package.json is "${pin}", which is newer than this bun (${running})`;
   const fromEngines = (range: string) =>
@@ -17311,6 +17313,15 @@ describe.concurrent("a root package.json that asks for another bun", () => {
   });
 
   it.each([
+    // One past the running version.
+    [{ packageManager: `bun@${nextPatch}` }, fromPackageManager(`bun@${nextPatch}`)],
+    [{ packageManager: `bun@${nextPatch}-canary.1` }, fromPackageManager(`bun@${nextPatch}-canary.1`)],
+    [{ packageManager: `bun@${major}.${minor + 1}.0` }, fromPackageManager(`bun@${major}.${minor + 1}.0`)],
+    [{ packageManager: `bun@${major + 1}.0.0` }, fromPackageManager(`bun@${major + 1}.0.0`)],
+    [{ engines: { bun: `>${running}` } }, fromEngines(`>${running}`)],
+    [{ engines: { bun: `>=${nextPatch}` } }, fromEngines(`>=${nextPatch}`)],
+    // A range can also end below the running version.
+    [{ engines: { bun: `<${running}` } }, fromEngines(`<${running}`)],
     [{ packageManager: "bun@99.0.0+sha512.2f1c" }, fromPackageManager("bun@99.0.0")],
     [{ packageManager: "bun@99.0.0-canary.1" }, fromPackageManager("bun@99.0.0-canary.1")],
     [{ packageManager: "bun@99.0.0", engines: { bun: "*" } }, fromPackageManager("bun@99.0.0")],
@@ -17332,6 +17343,11 @@ describe.concurrent("a root package.json that asks for another bun", () => {
     [{ packageManager: `bun@${running}` }],
     [{ packageManager: `bun@${running}+sha512.2f1c` }],
     [{ packageManager: `bun@${running}-canary.1` }],
+    // A lower major with a higher minor and patch.
+    [{ packageManager: `bun@${major - 1}.${minor + 1}.${patch + 1}` }],
+    [{ engines: { bun: `<=${running}` } }],
+    [{ engines: { bun: `~${running}` } }],
+    [{ engines: { bun: `<${nextPatch}` } }],
     [{ engines: { bun: `>=${running}` } }],
     [{ engines: { bun: `^${running}` } }],
     [{ engines: { bun: "*" } }],
@@ -17464,7 +17480,13 @@ describe.concurrent("a root package.json that asks for another bun", () => {
 
   it("isn't checked for a package in node_modules", async () => {
     const pin = { name: "pkg", packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
-    const files = { "node_modules/pkg/package.json": JSON.stringify(pin) };
+    const files = {
+      "node_modules/pkg/package.json": JSON.stringify(pin),
+      "not_modules/pkg/package.json": JSON.stringify(pin),
+    };
+    const elsewhere = await outcome({}, ["install"], { files, cwd: "not_modules/pkg" });
+    expect(elsewhere.warnings).toEqual([fromPackageManager("bun@99.0.0").replace("<root>", "<root>/not_modules/pkg")]);
+
     const { warnings, exitCode } = await outcome({}, ["install"], { files, cwd: "node_modules/pkg" });
     expect(warnings).toEqual([]);
     expect(exitCode).toBe(0);
@@ -17472,10 +17494,22 @@ describe.concurrent("a root package.json that asks for another bun", () => {
 
   it("isn't checked with --global", async () => {
     const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
-    const files = { ".bun/install/global/package.json": JSON.stringify(pin) };
-    const { warnings, stderr, exitCode } = await outcome(pin, ["add", "--global", "./dep"], { files });
-    expect(warnings).toEqual([]);
-    expect(stderr.join("\n")).not.toContain("error:");
+    using dir = tempDir("install-declared-bun-global", {
+      "package.json": JSON.stringify(pin),
+      ".bun/install/global/package.json": JSON.stringify(pin),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+    });
+    const local = await bunIn(String(dir), ["add", "./dep"]);
+    expect(local.stderr.split("\n").filter(isCheck)).toHaveLength(1);
+
+    const { stderr, exitCode } = await bunIn(String(dir), ["add", "--global", "./dep"]);
+    expect(stderr.split("\n").filter(isCheck)).toEqual([]);
+    expect(stderr).not.toContain("error:");
+    // The package.json of the global folder is the root of this install.
+    expect(await file(join(String(dir), ".bun/install/global/package.json")).json()).toEqual({
+      ...pin,
+      dependencies: { dep: expect.any(String) },
+    });
     expect(exitCode).toBe(0);
   });
 
@@ -17488,17 +17522,21 @@ describe.concurrent("a root package.json that asks for another bun", () => {
     expect(exitCode).toBe(0);
   });
 
-  // They don't install, or they aren't one of the five commands.
-  it.each([[["pm", "ls"]], [["outdated"]], [["why", "dep"]], [["link"]], [["pm", "pack", "--dry-run"]], [["dedupe"]]])(
-    "bun %j doesn't check",
-    async cmd => {
-      const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
-      const { warnings, stderr, exitCode } = await outcome(pin, cmd, { lock: true });
-      expect(warnings).toEqual([]);
-      expect(stderr.join("\n")).not.toContain("error:");
-      expect(exitCode).toBe(0);
-    },
-  );
+  // They aren't one of the five commands. `dedupe` installs, and `outdated` shares an exit with `bun update`.
+  it.each([
+    [["dedupe"], { lock: true }, 0],
+    [["link"], { lock: true }, 0],
+    [["outdated"], { lock: true }, 0],
+    [["outdated"], {}, 1],
+    [["outdated"], { files: { "bun.lock": "{ not a lockfile" } }, 1],
+  ] as [string[], Setup, number][])("bun %j with %j doesn't check", async (cmd, setup, exitCode) => {
+    const pin = { packageManager: "bun@99.0.0", engines: { bun: ">=99" } };
+    const plain = await outcome({}, cmd, setup);
+    expect(plain.exitCode).toBe(exitCode);
+    const pinned = await outcome(pin, cmd, setup);
+    expect(pinned.warnings).toEqual([]);
+    expectSameAs(plain, pinned, pin);
+  });
 });
 
 describe.concurrent.each([

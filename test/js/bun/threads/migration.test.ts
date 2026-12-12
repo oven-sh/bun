@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isLinux, isMacOS, tempDir } from "harness";
 import { join } from "node:path";
-import { locksEnvironment } from "../../../aot/hardened";
+import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
 async function run(cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
@@ -11,6 +11,7 @@ async function run(cmd: string[], env = {}) {
 
 const cases = [
   "frames keep their values",
+  "numbers stay in their registers",
   "frames of callbacks, iterators and spread calls",
   "a string is built across waits",
   "a Map is changed on another VM",
@@ -28,7 +29,8 @@ const cases = [
   "Threads are terminated while they move",
 ];
 
-const threadsCanMove = isLinux && process.arch === "x64" && !isASAN;
+const signsReturnAddresses = isArm64 && isHardened;
+const threadsCanMove = (isLinux || (isMacOS && isArm64)) && !signsReturnAddresses && !isASAN;
 const smallHeap = { BUN_JSC_gcMaxHeapSize: "500000", BUN_JSC_scribbleFreeCells: "1" };
 const everyWait = { BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 
@@ -45,7 +47,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   const passesWith =
-    (env: object, fewestMoves: number, mostMoves = Infinity) =>
+    (env: object, fewestMoves: number, mostMoves = Infinity, program = executable) =>
     async (name: string) => {
       const options = {
         BUN_JSC_useJSThreadMigration: "1",
@@ -53,7 +55,7 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
         BUN_JSC_logJSThreadScheduler: "1",
         ...env,
       };
-      const { stdout, stderr: log, exitCode } = await run([executable(), name], options);
+      const { stdout, stderr: log, exitCode } = await run([program(), name], options);
       const stderr = log.replace(/^\[Threads: .*\n/gm, "");
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
       const moves = Array.from(log.matchAll(/(\d+) moved/g), match => +match[1]);
@@ -93,5 +95,39 @@ describe.skipIf(locksEnvironment)("compiled Threads move between VMs", () => {
       "turned off: %s",
       passesWith({ ...everyWait, BUN_JSC_useJSThreadMigration: "0" }, 0, 0),
     );
+  });
+
+  // ARM64 reaches the words beyond the first 4096 through a register that points into the frame.
+  describe.if(threadsCanMove)("a large frame", () => {
+    const program = () => join(String(dir), "large");
+
+    beforeAll(async () => {
+      const each = (line: (i: number) => string) => Array.from({ length: 4500 }, (_, i) => line(i)).join("\n");
+      const source = `
+        const gate = { arrived: 0 };
+        function meet() {
+          const end = (Atomics.add(gate, "arrived", 1) | 31) + 1;
+          if (Atomics.load(gate, "arrived") >= end) Atomics.notify(gate, "arrived");
+          for (let seen; (seen = Atomics.load(gate, "arrived")) < end; ) Atomics.wait(gate, "arrived", seen);
+        }
+        function large(seed, meet) {
+          let sum = 0;
+          for (let round = 0; round < 10; round++) {
+            const v0 = seed + round;
+            ${each(i => `const v${i + 1} = v${i} + 0.5;`)}
+            meet();
+            ${each(i => `sum += v${i};`)}
+          }
+          return sum;
+        }
+        const threads = Array.from({ length: 32 }, (_, i) => new Thread(() => large(i, meet)));
+        console.log(threads.every((thread, i) => thread.join() === large(i, () => {})) ? "ok" : "wrong sum");`;
+      await Bun.write(program() + ".js", source);
+      expect(await run([bunExe(), "compile", program() + ".js", "--outfile", program()])).toMatchObject({
+        exitCode: 0,
+      });
+    }, 120_000);
+
+    test.each(["keeps its values"])("%s", passesWith(everyWait, 50, Infinity, program));
   });
 });

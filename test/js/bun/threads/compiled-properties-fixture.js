@@ -9,6 +9,15 @@ const isIn = hide((object, key) => key in object);
 const isOwn = hide((object, key) => hasOwnProperty.call(object, key));
 const remove = hide((object, key) => delete object[key]);
 
+// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
+const fenceWord = new Int32Array(new SharedArrayBuffer(4));
+const isOrdered = process.arch === "x64";
+function keepOrder() {
+  if (isOrdered) return;
+  Atomics.store(fenceWord, 0, 0);
+  Atomics.load(fenceWord, 0);
+}
+
 function check(actual, expected) {
   if (actual !== expected) throw new Error(`${typeof actual === "object" ? "an object" : actual}, not ${expected}`);
 }
@@ -36,12 +45,15 @@ function meet(make, use, change, after = () => {}) {
       let turns = 0;
       do use(object, ++turns);
       while (table.object && !box.isDone);
-      if (!table.object) after(object, turns);
+      if (table.object) return;
+      keepOrder();
+      after(object, turns);
     },
     round => {
       const { object } = table;
       if (!object) return;
       change(object, round);
+      keepOrder();
       table.object = null;
     },
   );
@@ -340,12 +352,15 @@ const cases = {
           count(counter, box);
         } catch {}
         while (table.counter && !box.isDone);
-        if (!table.counter) check(counter.count, table.last);
+        if (table.counter) return;
+        keepOrder();
+        check(counter.count, table.last);
       },
       () => {
         const { counter } = table;
         if (!counter) return;
         table.last = Object.freeze(counter).count;
+        keepOrder();
         table.counter = null;
       },
     );
@@ -368,6 +383,7 @@ const cases = {
         const object = Published.newest;
         if (!object) return;
         while (object.third === undefined);
+        keepOrder();
         check(countKeys(object) >= 2, true);
         Published.newest = null;
       },

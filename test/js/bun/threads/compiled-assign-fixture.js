@@ -2,6 +2,15 @@
 // Prints the name of the case if it has passed. Argument: the case.
 const hidden = value => new WeakRef([value]).deref()[process.argv.length ? 0 : "x"];
 
+// Plain accesses may be reordered. x64 keeps two loads or two stores in order, and a fence would only hide a short race.
+const fenceWord = new Int32Array(new SharedArrayBuffer(4));
+const isOrdered = process.arch === "x64";
+function keepOrder() {
+  if (isOrdered) return;
+  Atomics.store(fenceWord, 0, 0);
+  Atomics.load(fenceWord, 0);
+}
+
 function race(...steps) {
   const box = { isDone: false };
   const repeat = step => {
@@ -62,7 +71,9 @@ const cases = {
     const box = { target: { first: 0 } };
     const read = () => {
       const target = box.target;
-      if (second in target && target.first !== 1) throw new Error("the second property came first");
+      if (!(second in target)) return;
+      keepOrder();
+      if (target.first !== 1) throw new Error("the second property came first");
     };
     race(() => Object.assign((box.target = { first: 0 }), source), read, read);
   },
@@ -87,6 +98,7 @@ const cases = {
       for (let i = 4; i--;) {
         if (has(orders[target.number][i])) hasLater = true;
         else if (hasLater) throw new Error(orders[target.number][i] + " came late");
+        keepOrder();
       }
     };
     race(i => Object.assign((box.target = { number: i & 1, one: 0, four: 0 }), sources[i & 1]), read, read);
@@ -99,7 +111,9 @@ const cases = {
     box.target.start = box.target.middle = box.target.end = 1;
     const read = turn => {
       const target = box.target;
-      if (target.end && !("start" in target && target.middle && (turn & 255 || Object.keys(target).length === 4)))
+      if (!target.end) return;
+      keepOrder();
+      if (!("start" in target && target.middle && (turn & 255 || Object.keys(target).length === 4)))
         throw new Error("the last field came first");
     };
     race(() => Object.assign((box.target = make()), source), read, read);

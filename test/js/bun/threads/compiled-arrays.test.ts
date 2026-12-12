@@ -28,10 +28,20 @@ const cases = [
   "restrict",
 ];
 
+// Logs where the time of each process went, at once, since CI shows no times of tests and may end the file.
 async function run(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+  const start = performance.now();
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, BUN_JSC_logJSThreadScheduler: "1" }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout, stderr, exitCode };
+  const { cpuTime, contextSwitches } = proc.resourceUsage()!;
+  const ms = (microseconds: number | bigint) => Math.round(Number(microseconds) / 1000);
+  const counts = /^\[Threads: .*\r?\n/gm;
+  console.log(
+    `${cmd[1] ?? "program"}: ${Math.round(performance.now() - start)} ms, user ${ms(cpuTime.user)}, system ${ms(cpuTime.system)},`,
+    `${contextSwitches.voluntary} sleeps, ${contextSwitches.involuntary} preemptions`,
+    stderr.match(counts)?.at(-1)?.trim() ?? "",
+  );
+  return { stdout, stderr: stderr.replace(counts, ""), exitCode };
 }
 
 describe.each([

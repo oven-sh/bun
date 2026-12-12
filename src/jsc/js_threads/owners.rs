@@ -79,6 +79,24 @@ unsafe extern "C" fn Bun__JSThreads__postToOwner(vm: *const c_void, id: u64, tas
     Owner { vm, id }.post::<CppTask>(task);
 }
 
+/// The `JSThread` whose event loop runs the owner's tasks. None while that is not known, also when an heir has tasks
+/// that were sent before the owner started another event loop.
+///
+/// # Safety
+/// `vm` is alive. Any thread, which uses the `JSThread` only while it has heap access.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__JSThreads__threadOfOwner(
+    vm: *const VirtualMachine,
+    id: u64,
+) -> Option<NonNull<c_void>> {
+    // SAFETY: fn contract. The field is `Sync`.
+    let state = unsafe { &(*vm).owners }.0.lock();
+    match state.inboxes.get(&id)?.as_slice() {
+        [inbox] => inbox.thread(),
+        _ => None,
+    }
+}
+
 /// Those of one VM.
 #[derive(Default)]
 pub(crate) struct Owners(Guarded<State>);

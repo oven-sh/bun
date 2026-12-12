@@ -244,6 +244,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function WithThreads (^|\s)JSC::JSObject::(putDirectInternal|getDirect|trySetIndexQuickly|getOwnNonIndexPropertySlot)WithThreads[<(]
   cxx-function WithThreads (^|\s)JSC::JSOrderedHashTable<[^>]*>::(add|find|remove)WithThreads[<(]
   cxx-function WithThreads (^|\s)(JSC::(mayHaveToJSON|resumeGenerator|executeImporters|ProxyObject::getHandlerTrap)|Bun::requireCommonJS)WithThreads\(
+  cxx-function WithThreads (^|\s)JSC::AOT::StructureTable::(find|findOrCreate)WithThreads\(
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads)\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(

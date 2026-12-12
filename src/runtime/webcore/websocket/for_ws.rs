@@ -56,7 +56,7 @@ pub(crate) fn create_web_socket<'a>(
     let context = WeakDomContext::current(&cx.heap);
     let mut options = Options::from_object(cx, object)?;
     let ws = WsClientOptions::from_js(cx.global(), object.to_js())?;
-    if (ws.extensions.as_ref()).is_some_and(|it| !is_valid_header_value(it)) {
+    if (ws.extensions.as_ref()).is_some_and(|it| !is_valid_header_value(it.to_encoded_slice())) {
         return Err(cx.heap.error_with_code(
             ErrorCode::INVALID_CHAR,
             format_args!("Invalid character in header content [\"Sec-WebSocket-Extensions\"]"),

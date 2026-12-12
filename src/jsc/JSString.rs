@@ -1,8 +1,16 @@
+use core::cell::Cell;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 
-use crate::bindgen::{JsHeap, JsLocal, JsScope, Maybe};
+use crate::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Maybe};
 use crate::{JSGlobalObject, JSValue, JsResult};
-use bun_core::{RacyBytes, SharedString, StringView, Utf8Bytes, WTFString, WTFStringImplStruct};
+use bun_alloc::AllocError;
+use bun_core::strings::{self, CodeUnits};
+use bun_core::vec::BorrowedBuf;
+use bun_core::{
+    EncodedSlice, RacyBytes, SharedString, StringView, Utf8Bytes, WTFString, WTFStringImplExt,
+    WTFStringImplStruct,
+};
 
 bun_opaque::opaque_handle! {
     /// Opaque JSC `JSString*` cell. Never constructed in Rust; only handled by reference.
@@ -17,9 +25,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         owner: &mut &'a JSString,
     ) -> StringView<'a>;
-    fn JSC__JSString__iterator(this: &JSString, global_object: &JSGlobalObject, iter: *mut c_void);
     safe fn JSC__JSString__length(this: &JSString) -> usize;
-    safe fn JSC__JSString__is8Bit(this: &JSString) -> bool;
     fn JSC__JSString__substringOfResolved(
         this: &JSString,
         global: &JSGlobalObject,
@@ -80,8 +86,7 @@ impl JSString {
 
     #[inline]
     pub fn ensure_still_alive(&self) {
-        // Keep the cell pointer observable to the GC's conservative stack scan.
-        core::hint::black_box(std::ptr::from_ref::<Self>(self));
+        drop(crate::EnsureStillAlive(self.to_js()));
     }
 
     /// Throws when resolving a rope runs out of memory.
@@ -99,18 +104,8 @@ impl JSString {
         })
     }
 
-    pub fn iterator(&self, global_object: &JSGlobalObject, iter: &mut Iterator) {
-        // SAFETY: `self`/`global_object` are valid opaque GC-cell handles; `iter`
-        // is a caller-owned `Iterator` (extern struct) passed through to C++.
-        unsafe { JSC__JSString__iterator(self, global_object, core::ptr::from_mut(iter).cast()) }
-    }
-
     pub fn length(&self) -> usize {
         JSC__JSString__length(self)
-    }
-
-    pub fn is_8bit(&self) -> bool {
-        JSC__JSString__is8Bit(self)
     }
 
     #[inline(always)]
@@ -120,16 +115,27 @@ impl JSString {
         unsafe { ((std::ptr::from_ref(self) as usize + offset) as *const T).read_unaligned() }
     }
 
-    /// The characters of an 8-bit string that is no rope, read in place.
-    #[inline(always)]
-    pub fn flat_latin1_characters(&self) -> Option<&[u8]> {
+    #[inline]
+    fn flat_impl(&self) -> Option<&WTFStringImplStruct> {
         // SAFETY: every JSString has `m_fiber`.
         let fiber: usize = unsafe { self.read_at(layout::FIBER) };
         if fiber & layout::IS_ROPE != 0 {
             return None;
         }
         // SAFETY: the fiber of a string that is no rope is its StringImpl, never null.
-        let text = unsafe { &*(fiber as *const bun_core::WTFStringImplStruct) };
+        Some(unsafe { &*(fiber as *const WTFStringImplStruct) })
+    }
+
+    /// The characters of a string that is no rope, read in place.
+    #[inline]
+    pub(crate) fn flat_characters(&self) -> Option<EncodedSlice<'_>> {
+        self.flat_impl().map(WTFStringImplExt::to_encoded_slice)
+    }
+
+    /// The characters of an 8-bit string that is no rope, read in place.
+    #[inline(always)]
+    pub fn flat_latin1_characters(&self) -> Option<&[u8]> {
+        let text = self.flat_impl()?;
         if !text.is_8bit() {
             return None;
         }
@@ -369,6 +375,32 @@ unsafe extern "C" {
         heap: &JsHeap<'a>,
         string: SharedString,
     ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__adopt<'a>(heap: &JsHeap<'a>, string: WTFString)
+    -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__createSharing<'a>(
+        heap: &JsHeap<'a>,
+        string: &WTFStringImplStruct,
+    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__createFromCodeUnit<'a>(
+        heap: &JsHeap<'a>,
+        unit: u16,
+    ) -> JsLocal<'a, JSString>;
+    safe fn JSC__JSString__cachedFor<'a>(
+        heap: &JsHeap<'a>,
+        string: &WTFStringImplStruct,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSString__cache<'a>(heap: &JsHeap<'a>, string: JsLocal<'a, JSString>);
+    safe fn JSC__JSString__concat<'a>(
+        heap: &JsHeap<'a>,
+        first: JsLocal<'a, JSString>,
+        second: JsLocal<'a, JSString>,
+        third: JsLocal<'a, JSString>,
+    ) -> Maybe<'a, JSString>;
+    safe fn JSC__JSString__toInt32(string: JsLocal<'_, JSString>, heap: &JsHeap<'_>) -> i32;
+    safe fn JSC__JSValue__toStringImpl(
+        value: JsLocal<'_>,
+        global: &JSGlobalObject,
+    ) -> Option<WTFString>;
     safe fn JSC__Identifier__latin1AtomFor(
         heap: &JsHeap<'_>,
         string: &WTFStringImplStruct,
@@ -406,6 +438,36 @@ impl<'a> JsLocal<'a, JSString> {
     #[inline]
     pub fn is_empty(self) -> bool {
         JSC__JSString__isEmpty(self)
+    }
+
+    /// The characters of a rope of ASCII, which stays unresolved. `None` for any other string.
+    #[inline]
+    pub fn ascii_rope_to_uint8_array(
+        self,
+        heap: &JsHeap<'a>,
+    ) -> JsResult<Option<JsLocal<'a, BufferSource>>> {
+        let length = JSC__JSString__lengthIfLatin1Rope(self) as usize;
+        if length == 0 {
+            return Ok(None);
+        }
+        // SAFETY: the pieces of a rope cover its length, so all bytes are written unless the copier stops.
+        let (array, to) = unsafe { heap.allocate_uint8_array(length)? };
+        let mut copier = AsciiCopier {
+            data: core::ptr::null_mut(),
+            stop: false,
+            append8: AsciiCopier::refuse_whole,
+            append16: AsciiCopier::refuse_whole,
+            write8: AsciiCopier::copy,
+            write16: AsciiCopier::refuse,
+            to,
+        };
+        JSC__JSString__iterate(self, &mut copier);
+        Ok((!copier.stop).then_some(array))
+    }
+
+    /// `string | 0`
+    pub fn to_int32(self, heap: &JsHeap<'a>) -> JsResult<i32> {
+        heap.unless_thrown(|| JSC__JSString__toInt32(self, heap))
     }
 
     /// False for a rope.
@@ -451,6 +513,16 @@ impl<'a> JsLocal<'a> {
         crate::call_null_is_throw(global, || {
             JSC__JSValue__toResolvedString(self, global).get()
         })
+    }
+
+    /// As [`to_string`](Self::to_string), without a cell for the result.
+    #[inline]
+    pub fn to_wtf_string(self, cx: &mut JsScope<'a>) -> JsResult<WTFString> {
+        if let Some(string) = self.as_string().and_then(|it| it.resolved(&cx.heap)) {
+            return Ok(WTFString::from(&*string));
+        }
+        let global = cx.global();
+        crate::call_null_is_throw(global, || JSC__JSValue__toStringImpl(self, global))
     }
 
     /// `USVString` of WebIDL.
@@ -500,9 +572,138 @@ impl<'a> JsHeap<'a> {
         JSC__JSString__adoptShared(self, string)
     }
 
+    #[inline]
+    pub fn adopt_string(&self, string: WTFString) -> JsLocal<'a, JSString> {
+        JSC__JSString__adopt(self, string)
+    }
+
+    #[inline]
+    pub fn create_atom_string(&self, text: EncodedSlice<'_>) -> JsLocal<'a, JSAtomString> {
+        JSC__JSString__createAtom(self, &text)
+    }
+
+    /// `first + second + third`, which copies no characters.
+    pub fn concat_strings(
+        &self,
+        [first, second, third]: [JsLocal<'a, JSString>; 3],
+    ) -> JsResult<JsLocal<'a, JSString>> {
+        self.empty_is_throw(|| JSC__JSString__concat(self, first, second, third))
+    }
+
+    /// It allocates nothing, so `string` can be in a cell that is borrowed.
+    #[inline]
+    pub fn prepare_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
+        if string.length() > 1 {
+            return PreparedString::ToCreate(string.into());
+        }
+        self.prepare_short_string(string)
+    }
+
+    /// As `JSC::jsStringWithCache`: the last JS string that it made is used again for the same string.
+    #[inline]
+    pub fn prepare_string_with_cache(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
+        if string.length() > 1 {
+            let cached = JSC__JSString__cachedFor(self, string).get();
+            return cached.map_or_else(
+                || PreparedString::ToCache(string.into()),
+                PreparedString::Exists,
+            );
+        }
+        self.prepare_short_string(string)
+    }
+
+    #[inline]
+    fn prepare_short_string(&self, string: &WTFStringImplStruct) -> PreparedString<'a> {
+        match string.length() {
+            0 => PreparedString::Exists(self.empty_string()),
+            _ if string.is_8bit() => {
+                PreparedString::Exists(self.create_latin1_string(&string.latin1_slice()[..1]))
+            }
+            _ => PreparedString::CodeUnit(string.utf16_slice()[0]),
+        }
+    }
+
+    /// As [`prepare_string_with_cache`](Self::prepare_string_with_cache), in one step.
+    #[inline]
+    pub fn create_string_with_cache(&self, string: &WTFStringImplStruct) -> JsLocal<'a, JSString> {
+        if string.length() > 1 {
+            let cached = JSC__JSString__cachedFor(self, string).get();
+            return cached.unwrap_or_else(|| {
+                let created = JSC__JSString__createSharing(self, string);
+                JSC__JSString__cache(self, created);
+                created
+            });
+        }
+        self.prepare_short_string(string).finish(self)
+    }
+
+    /// `cell` can be used while this allocates.
+    #[inline]
+    pub fn create_string_of(&self, cell: &StringCell) -> Option<JsLocal<'a, JSString>> {
+        self.create_string_of_with(cell, |it| JSC__JSString__createSharing(self, it))
+    }
+
+    #[inline]
+    pub fn create_string_with_cache_of(&self, cell: &StringCell) -> Option<JsLocal<'a, JSString>> {
+        self.create_string_of_with(cell, |it| self.create_string_with_cache(it))
+    }
+
+    /// `create` gets a string of two units or more, and refs it before it allocates.
+    #[inline]
+    fn create_string_of_with(
+        &self,
+        cell: &StringCell,
+        create: impl FnOnce(&WTFStringImplStruct) -> JsLocal<'a, JSString>,
+    ) -> Option<JsLocal<'a, JSString>> {
+        // SAFETY: a `Cell` lends no reference that this could alias. It keeps the string alive until something
+        // allocates, and by then `string` is either not used any more or has another ref.
+        let string = unsafe { &*cell.as_ptr() }.as_deref()?;
+        if string.length() > 1 {
+            return Some(create(string));
+        }
+        Some(self.prepare_short_string(string).finish(self))
+    }
+
+    /// As [`prepare_string`](Self::prepare_string), for a copy of Latin-1 or UTF-16.
+    #[inline]
+    pub fn prepare_copy(&self, text: EncodedSlice<'_>) -> Result<PreparedString<'a>, AllocError> {
+        match text.code_units() {
+            CodeUnits::U8(short @ ([] | [_])) => {
+                Ok(PreparedString::Exists(self.create_latin1_string(short)))
+            }
+            _ => WTFString::try_copy(text).map(PreparedString::ToCreate),
+        }
+    }
+
     /// The atom for a 16-bit string that could be an 8-bit one.
     pub fn latin1_atom_for(&self, string: &WTFStringImplStruct) -> Option<WTFString> {
         JSC__Identifier__latin1AtomFor(self, string)
+    }
+}
+
+type StringCell = Cell<Option<WTFString>>;
+
+/// All that it takes to make a JS string.
+pub enum PreparedString<'a> {
+    Exists(JsLocal<'a, JSString>),
+    CodeUnit(u16),
+    ToCreate(WTFString),
+    ToCache(WTFString),
+}
+
+impl<'a> PreparedString<'a> {
+    #[inline]
+    pub fn finish(self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {
+        match self {
+            Self::Exists(existing) => existing,
+            Self::CodeUnit(unit) => JSC__JSString__createFromCodeUnit(heap, unit),
+            Self::ToCreate(string) => heap.adopt_string(string),
+            Self::ToCache(string) => {
+                let string = heap.adopt_string(string);
+                JSC__JSString__cache(heap, string);
+                string
+            }
+        }
     }
 }
 
@@ -549,40 +750,45 @@ impl Drop for JSStringView<'_> {
     }
 }
 
-pub(crate) type JStringIteratorAppend8Callback =
-    unsafe extern "C" fn(*mut Iterator, *const u8, u32);
-pub(crate) type JStringIteratorAppend16Callback =
-    unsafe extern "C" fn(*mut Iterator, *const u16, u32);
-pub(crate) type JStringIteratorWrite8Callback =
-    unsafe extern "C" fn(*mut Iterator, *const u8, u32, u32);
-pub(crate) type JStringIteratorWrite16Callback =
-    unsafe extern "C" fn(*mut Iterator, *const u16, u32, u32);
-
+/// A `jsstring_iterator`, and what its functions write to.
 #[repr(C)]
-pub struct Iterator {
-    pub data: *mut c_void,
-    pub stop: u8,
-    pub append8: Option<JStringIteratorAppend8Callback>,
-    pub append16: Option<JStringIteratorAppend16Callback>,
-    pub write8: Option<JStringIteratorWrite8Callback>,
-    pub write16: Option<JStringIteratorWrite16Callback>,
+struct AsciiCopier<'t> {
+    data: *mut c_void,
+    stop: bool,
+    append8: extern "C" fn(&mut Self, *const c_void, u32),
+    append16: extern "C" fn(&mut Self, *const c_void, u32),
+    write8: unsafe extern "C" fn(&mut Self, *const u8, u32, u32),
+    write16: extern "C" fn(&mut Self, *const c_void, u32, u32),
+    to: &'t mut [MaybeUninit<u8>],
 }
 
-impl Iterator {
-    /// Raw type-erased user-data pointer.
-    ///
-    /// This is the sole accessor for the `data` field. A `&T`-returning
-    /// accessor is intentionally **not** provided: `data` is an opaque
-    /// `*mut c_void` whose concrete pointee type is known only to the caller
-    /// that constructed the `Iterator`, and that pointee is mutated by the
-    /// append/write callbacks while C++ holds `*mut Iterator` re-entrantly.
-    /// Callers must cast and dereference under their own `unsafe` block.
-    ///
-    /// Invariant: may be null. When set by
-    /// `iter()`-style constructors it points to a stack-local context struct
-    /// that outlives the `JSC__JSString__iterator` call.
-    #[inline]
-    pub fn data_ptr(&self) -> *mut c_void {
-        self.data
+impl AsciiCopier<'_> {
+    /// SAFETY: there are `length` characters at `piece`.
+    unsafe extern "C" fn copy(&mut self, piece: *const u8, length: u32, offset: u32) {
+        // SAFETY: forwarded.
+        let piece = unsafe { core::slice::from_raw_parts(piece, length as usize) };
+        let mut to = BorrowedBuf::from(&mut self.to[offset as usize..][..piece.len()]);
+        if strings::copy_ascii_prefix(to.unfilled(), piece) != piece.len() {
+            self.stop = true;
+        }
     }
+
+    extern "C" fn refuse(&mut self, _: *const c_void, _: u32, _: u32) {
+        self.stop = true;
+    }
+
+    extern "C" fn refuse_whole(&mut self, _: *const c_void, _: u32) {
+        self.stop = true;
+    }
+}
+
+unsafe extern "C" {
+    safe fn JSC__JSString__createAtom<'a>(
+        heap: &JsHeap<'a>,
+        text: &EncodedSlice<'_>,
+    ) -> JsLocal<'a, JSAtomString>;
+    /// 0 for any other string.
+    safe fn JSC__JSString__lengthIfLatin1Rope(string: JsLocal<'_, JSString>) -> u32;
+    #[expect(improper_ctypes, reason = "C++ does not see `to`")]
+    safe fn JSC__JSString__iterate(string: JsLocal<'_, JSString>, copier: &mut AsciiCopier<'_>);
 }

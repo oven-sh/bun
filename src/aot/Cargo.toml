@@ -29,6 +29,7 @@ bun_sema_parser.workspace = true
 bun_builtin_sources.workspace = true
 bun_react_compiler = { path = "../react_compiler" }
 bun_resolve_builtins.workspace = true
+bun_opaque.workspace = true
 bun_options_types.workspace = true
 bun_removable_features.workspace = true
 bun_collections.workspace = true

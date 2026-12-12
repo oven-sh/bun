@@ -172,6 +172,7 @@ dependencies = [
  "bun_glob",
  "bun_hash",
  "bun_js_parser",
+ "bun_opaque",
  "bun_options_types",
  "bun_paths",
  "bun_react_compiler",

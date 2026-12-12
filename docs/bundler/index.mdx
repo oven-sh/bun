@@ -593,7 +593,16 @@ The compiler has two output modes. The default depends on [`target`](#target).
 | `"client"` | `target: "browser"`       | Memoized components and hooks, as in the example   |
 | `"ssr"`    | `target: "bun"`, `"node"` | Components reduced to what one server render needs |
 
-`"ssr"` output has no memo cache and no `react/compiler-runtime` import. The compiler replaces `useState` and `useReducer` with their initial values, removes effects, and removes event handler props and `ref` props from built-in elements such as `<button>`. With `--target=bun` added to the command above, the `Counter` function in `out/Counter.js` becomes:
+A standalone executable (`--compile`) and a bytecode build (`--bytecode`) use the `bun` target, so they select `"ssr"` too.
+
+`"ssr"` output has no memo cache and no `react/compiler-runtime` import. The compiler assumes one render in which no state changes:
+
+- `useState(x)` becomes `x` when the compiler can tell that `x` is a primitive, a plain object, or an array. Otherwise the call stays, as in `useState(props.initial)`. `useReducer(reducer, x)` becomes `x`.
+- Calls of `useEffect`, `useLayoutEffect`, and `useInsertionEffect` are removed.
+- A function that calls a state setter or `startTransition` becomes `undefined`, also when you pass it to one of your own components.
+- Built-in elements such as `<button>` lose their `ref` prop and their event handler props: each prop whose name is `on` plus a capital letter, such as `onClick`.
+
+With `--target=bun` added to the command above, the `Counter` function in `out/Counter.js` becomes:
 
 {/* prettier-ignore */}
 ```js out/Counter.js icon="/icons/javascript.svg"
@@ -605,7 +614,7 @@ function Counter() {
 }
 ```
 
-Do not send `"ssr"` output to a browser. The components never update and never handle events. To bundle interactive components with `target: "bun"` or `target: "node"`, set the mode in the JavaScript API. The CLI has no flag for it: the mode follows `--target`.
+Do not use `"ssr"` output for a user interface that updates: not in a browser, and not in a standalone executable. The components never update and never handle events. To keep components interactive with `target: "bun"`, `target: "node"`, or `compile`, set the mode in the JavaScript API. The CLI has no flag for it: the mode follows `--target`.
 
 ```ts title="build.ts" icon="/icons/typescript.svg"
 await Bun.build({
@@ -2044,7 +2053,7 @@ interface BuildConfig {
     development?: boolean;
   };
   /**
-   * Run the React Compiler over `.jsx`/`.tsx` source files. Experimental.
+   * Run the React Compiler over `.js`/`.jsx`/`.tsx` source files. Experimental.
    * @default false
    */
   reactCompiler?: boolean;

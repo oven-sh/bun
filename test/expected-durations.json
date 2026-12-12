@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-deep-chain-of-async-generators-goes-on-behind-a-yield.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/a-heap-snapshot-lists-each-reference-once.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -63,6 +71,10 @@
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000
+  },
+  "aot/deep-equality-of-objects-with-keys-in-another-order-takes-linear-time.test.ts": {
+    "default": 5000,
+    "asan": 14000
   },
   "aot/equality-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,

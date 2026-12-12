@@ -140,3 +140,24 @@ describe.concurrent("setInterval", () => {
     expect(await analyze(program)).toMatchObject(missesNothing);
   });
 });
+
+describe.concurrent("process.nextTick", () => {
+  testCallbacks(`(callback, value) => process.nextTick(callback, value)`);
+
+  test("many ticks, with many arguments or without a function", async () => {
+    const body = `for (let i = 0; i < 10000; i++) process.nextTick((a, b, c, d, list) => list.push(i), 1, 2, 3, 4, own);
+      await new Promise(done => process.nextTick(done));
+      try { process.nextTick(1); } catch { return own.length === 10000; }`;
+    expect(await analyze(besideMain("", body))).toEqual(isExact);
+  });
+
+  test.each([
+    ["a hook", `import { createHook } from "node:async_hooks"; createHook({ init: note }).enable();`, `() => {}`],
+    ["a replacement", `process.nextTick = note;`, `() => {}`],
+    ["what is described in an error", ``, `{ get constructor() { note(); } }`],
+  ])("follows %s", async (_, head, callback) => {
+    expect(await analyze(withLog(head, `try { process.nextTick(${callback}); } catch {}`))).toMatchObject(
+      missesNothing,
+    );
+  });
+});

@@ -124,6 +124,8 @@ export default b.declarations(
 
   // Timer.rs leaves the warning of a delay to the main thread.
   marked("RunsNoLibraryOnThreads", "setInterval", "setTimeout"),
+  marked("LoadsOnlyModulesForThreads", "process.nextTick"),
+  marked("HooksModulesForThreads", modules("async_hooks")),
 
   wraps("node:fs", "promises", () => "node:fs/promises"),
   wraps("node:path", "posix win32", () => "node:path"),

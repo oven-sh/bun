@@ -35,8 +35,8 @@ test.failing(
   },
 );
 
-test.failing(
-  "another file makes the written import: it prints what bun test prints: a wrong answer today: under `bun test --aot` it gets the module that is loaded, patched, where `bun test` waits for the factory and gives the mock",
+test(
+  "another file makes the written import: it waits for the factory and gets the mock, as in bun test",
   async () => {
     const project = projectOf(
       `import { ask } from "./asker.mjs";

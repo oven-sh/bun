@@ -49,7 +49,7 @@ impl Lock {
         self.try_lock().unwrap_or_else(|| self.wait())
     }
 
-    fn is_held_by_this_thread(&self) -> bool {
+    pub(crate) fn is_held_by_this_thread(&self) -> bool {
         match self.0.get() & !AWAITED {
             0 | LOCKED => false,
             // The thread may have been given a record since.

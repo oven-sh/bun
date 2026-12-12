@@ -1224,6 +1224,11 @@ export const linkerFlags: Flag[] = [
     desc: "18MB stack, skip compact unwind",
   },
   {
+    flag: "-Wl,-headerpad,0x400",
+    when: c => c.darwin,
+    desc: "Room for the load commands of the segments that `bun build --compile` adds for C code",
+  },
+  {
     // Force the linker to reserve + emit LC_CODE_SIGNATURE on arm64 cross
     // links so the post-link fixup (shims/macho-postlink.c) has a signature
     // to replace after patching the stack size — arm64 macOS refuses to exec
@@ -2019,6 +2024,12 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: ["-O2"],
     when: c => c.debug,
     desc: "Same as highway_json.cpp below: the kernel runs over every line of an HTTP response head.",
+  },
+  {
+    file: "src/jsc/bindings/highway_c.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte of a C file and its headers.",
   },
   {
     file: "src/jsc/bindings/highway_checksums.cpp",

@@ -1,0 +1,40 @@
+bytes 10: 0 ff ab 0 1 ff f 0 0 9
+small 8: ffffffffffffff80 ffffffffffffffff 7f ffffffffffffff80 fffffffffffffffe 0 ffffffffffffff81 fffffffffffffff8
+shorts 5: ffffffffffff8000 7fff ffffffffffffffff 0 2345
+words 11: ffffffff 0 ffffffff 1 2 3 4 5 6 7 8
+wide 21: ffffffffffffffff ffffffff80000001 ffffffff80000000 ffffffff7fffffff ffffffff80000001 80000000 1 ffffffff ffffffff ffffffffffffffff ffffffffffffffff ffffffffffffffff 80000000 de0b6b3a763ffff 7fffffffffffffff ffffffffffffffff 1 7fffffffffffffff ffffffffffffffff 8000000000000001 0
+truths 6: 0 1 1 1 1 1
+from_reals 7: 1 2 1e 10 5 5 6
+levels 4: 0 1 11170 3
+addresses 3: 0 0 0
+spaced 11: 1 2 3 4 6 7 9 a b c d
+expressions 14: 1 5 4 fffffffffffffff5 7 fffffffffffffff0 2 61 9 a 4 1 25 2
+macros 13: 1 9 2 a b 3 4 5 fffffffffffffff7 6 fffffffffffffff9 9 9
+directives 7: 1 2 5 6 c d e
+too_many 3: 1 2 3
+too_few 5: 1 2 0 0 0
+designated 14: a 4 5 6 0 0 0 8 9 0 b b b c
+of_thread 3: 1 2 3
+of_macro 10: 7 1 2 fffffffffffffffd 8 1 2 fffffffffffffffd 9 a
+escapes 24: 0 ff ab 7 7a 41 41 42 1 32 41 5c 78 34 31 5c 41 22 5c 22 5c 5c 4 0
+quotes 6: 27 5c 22 22 41 5d
+spliced 11: 61 5c 62 63 5c 5c 64 22 22 65 0
+in_function 4: 1 fffffffffffffffe 3 4
+automatic 4: 1 fffffffffffffffe 3 4
+1 2 -3 16 5 rows[i] 3: 1 5 0
+rows[i] 3: 1 5 0
+rows[i] 3: 1 5 0
+full_rows[i] 2: 1 4
+full_rows[i] 2: 1 4
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+braced_rows[i] 3: 1 5 8
+1 5 members[i].middle 3: 2 8 0
+6 10 members[i].middle 3: 2 8 0
+11 14 members[i].middle 3: 2 8 0
+15 0 members[i].middle 3: 2 8 0
+4030201 8070605 77 1 4 -4 \"}\\"{

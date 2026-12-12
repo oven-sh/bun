@@ -9,7 +9,8 @@ use crate::image::{
     subtract_cuts,
 };
 use crate::pe::{
-    self, DataDirectory, OptionalHeader64, PEFile, PEHeader, PELayout, SectionHeader, align_up_u32,
+    self, DataDirectory, IMAGE_DIRECTORY_ENTRY_BASERELOC, IMAGE_DIRECTORY_ENTRY_EXCEPTION,
+    OptionalHeader64, PEFile, PEHeader, PELayout, SectionHeader, align_up_u32,
 };
 use crate::{Error, read_struct, write_struct};
 
@@ -23,9 +24,7 @@ const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
-pub(crate) const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
-const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
 const DEBUG_DIRECTORY_ENTRY_SIZE: usize = 28;
 const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
@@ -165,6 +164,22 @@ pub(crate) fn make_room_behind_section(
     let raw_size = { header.size_of_raw_data }.checked_add(headers.optional.file_alignment);
     header.size_of_raw_data = raw_size.ok_or(pe::Error::Overflow)?;
     write_sections_behind_table(file, &headers, new_sections, free_slots)
+}
+
+/// Ahead of a cut: takes out the `NativeCode` of an earlier build. With `keeps_slots` there are sections in its place, so that no cut
+/// takes their slots, if there are as many.
+pub fn prepare_for_native_code(pe: &mut Vec<u8>, keeps_slots: bool) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = match keeps_slots {
+        true => match file.add_sections_for_native_code() {
+            Err(pe::Error::InsufficientHeaderSpace | pe::Error::TooManySections) => Ok(()),
+            result => result,
+        },
+        false => file.remove_native_code(),
+    };
+    *pe = core::mem::take(&mut file.data);
+    Ok(result?)
 }
 
 /// The holes that an earlier cut has left are zeros in the file again, each in the section that it was cut out of, and their slots

@@ -363,6 +363,10 @@ impl TrimPlan {
         self.decision.removed()
     }
 
+    pub fn leaves_template(&self) -> bool {
+        self.keeps_table
+    }
+
     pub fn is_empty(&self) -> bool {
         self.decision.unused.is_empty() && self.icu_packages.is_empty()
     }

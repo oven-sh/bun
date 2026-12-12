@@ -71,11 +71,12 @@ impl MemoryAccessor {
         mem: -1,
     };
 
-    fn read(&mut self, address: usize, buf: &mut [u8]) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// `None` if it cannot be asked.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn read_through_kernel(&mut self, address: usize, buf: &mut [u8]) -> Option<bool> {
         loop {
             match self.mem {
-                -2 => break,
+                -2 => return None,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
                     let pid = crate::ffi::getpid();
@@ -92,10 +93,10 @@ impl MemoryAccessor {
                         libc::process_vm_readv(pid, &raw const local, 1, &raw const remote, 1, 0)
                     };
                     if bytes_read >= 0 {
-                        return bytes_read as usize == buf.len();
+                        return Some(bytes_read as usize == buf.len());
                     }
                     match crate::ffi::errno() {
-                        libc::EFAULT => return false,
+                        libc::EFAULT => return Some(false),
                         // EPERM (containers), ENOMEM, ENOSYS (qemu) → fall through to /proc/pid/mem
                         _ => {}
                     }
@@ -111,11 +112,7 @@ impl MemoryAccessor {
                     let fd = unsafe {
                         libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC)
                     };
-                    if fd < 0 {
-                        self.mem = -2;
-                        break;
-                    }
-                    self.mem = fd;
+                    self.mem = if fd < 0 { -2 } else { fd };
                 }
                 fd => {
                     // SAFETY: fd is a valid open file descriptor; buf is writable.
@@ -127,9 +124,16 @@ impl MemoryAccessor {
                             address as libc::off_t,
                         )
                     };
-                    return n >= 0 && n as usize == buf.len();
+                    return Some(n >= 0 && n as usize == buf.len());
                 }
             }
+        }
+    }
+
+    fn read(&mut self, address: usize, buf: &mut [u8]) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(is_read) = self.read_through_kernel(address, buf) {
+            return is_read;
         }
         if !is_valid_memory(address) {
             return false;
@@ -344,6 +348,100 @@ fn is_behind_call(address: usize, mut load: impl FnMut(usize) -> Option<usize>) 
     let calls_through =
         |length: usize| bytes[8 - length] == OPCODE_OF_GROUP_5 && bytes[9 - length] >> 3 & 7 == 2;
     bytes[3] == OPCODE_OF_NEAR_CALL || [2, 3, 4, 6, 7].into_iter().any(calls_through)
+}
+
+/// No address makes it fault.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub struct DistrustedMemory(MemoryAccessor);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl DistrustedMemory {
+    pub const INIT: Self = Self(MemoryAccessor::INIT);
+
+    pub fn read<'a>(&mut self, address: usize, into: &'a mut [u8]) -> Option<&'a [u8]> {
+        self.0.read_through_kernel(address, into)?.then_some(into)
+    }
+
+    pub fn word(&mut self, address: usize) -> Option<usize> {
+        let mut bytes = [0; 8];
+        self.read(address, &mut bytes)?;
+        Some(usize::from_le_bytes(bytes))
+    }
+
+    pub fn is_behind_call(&mut self, address: usize) -> bool {
+        address >= 8 && is_behind_call(address, |address| self.word(address))
+    }
+}
+
+/// Among so many bytes of the stack. `is_wanted` gets the words below it too.
+#[cfg(all(unix, target_arch = "x86_64"))]
+pub fn lowest_return_address(
+    sp: usize,
+    bytes: usize,
+    is_wanted: &dyn Fn(usize, &[usize]) -> bool,
+) -> Option<usize> {
+    const BYTES_OF_WORD: usize = core::mem::size_of::<usize>();
+    let (mut memory, sp) = (MemoryAccessor::INIT, sp & !(BYTES_OF_WORD - 1));
+    for count in 0..bytes / BYTES_OF_WORD {
+        let word = memory.load_usize(sp.wrapping_add(count * BYTES_OF_WORD))?;
+        // SAFETY: they are aligned, have just been read, and belong to this thread.
+        let below = unsafe { core::slice::from_raw_parts(sp as *const usize, count) };
+        if is_wanted(word, below) && is_behind_call(word, |address| memory.load_usize(address)) {
+            return Some(word);
+        }
+    }
+    None
+}
+
+/// Of the call that ends at `address`, unless that has been in a register. Jumps through memory are followed.
+#[cfg(target_arch = "x86_64")]
+pub fn target_of_call(address: usize) -> Option<usize> {
+    let mut memory = MemoryAccessor::INIT;
+    let call = memory.load_usize(address - 8)?.to_le_bytes();
+    let mut aligned = |at: usize| at.is_multiple_of(8).then(|| memory.load_usize(at))?;
+    let at = |end: usize, distance| end.wrapping_add_signed(i32::from_le_bytes(distance) as isize);
+    let mut target = match call {
+        [_, _, 0xff, 0x15, distance @ ..] => aligned(at(address, distance))?,
+        [_, _, _, 0xe8, distance @ ..] => at(address, distance),
+        _ => return None,
+    };
+    for _ in 0..2 {
+        if let Some([0xff, 0x25, distance @ .., _, _]) = aligned(target).map(usize::to_le_bytes) {
+            target = aligned(at(target + 6, distance))?;
+        }
+    }
+    Some(target)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn target_of_call(address: usize) -> Option<usize> {
+    const BLR_X16: u32 = 0xd63f_0200;
+    const BR_X16: u32 = 0xd61f_0200;
+    const BR_X17: u32 = 0xd61f_0220;
+    let load = |at: usize| { MemoryAccessor::INIT }.load_usize(at);
+    let instruction = |at: usize| load(at & !7).map(|both| (both >> ((at & 4) * 8)) as u32);
+    let loaded_into_x16_or_x17 = |at: usize| {
+        let (adrp, ldr) = (instruction(at)?, instruction(at + 4)?);
+        if adrp & 0x9f00_001f != 0x9000_0010 || ldr & 0xffc0_03fe != 0xf940_0210 {
+            return None;
+        }
+        let pages = ((adrp << 8) as i32 >> 13 << 2) | (adrp >> 29 & 3) as i32;
+        let page = (at & !0xfff).wrapping_add_signed((pages as isize) << 12);
+        load(page + (ldr >> 10 & 0xfff) as usize * 8)
+    };
+    let mut target = match instruction(address - 4)? {
+        BLR_X16 => loaded_into_x16_or_x17(address - 12)?,
+        bl if bl >> 26 == 0x25 => {
+            (address - 4).wrapping_add_signed(((bl << 6) as i32 >> 4) as isize)
+        }
+        _ => return None,
+    };
+    for _ in 0..2 {
+        if instruction(target + 8) == Some(BR_X16) || instruction(target + 12) == Some(BR_X17) {
+            target = loaded_into_x16_or_x17(target).unwrap_or(target);
+        }
+    }
+    Some(target)
 }
 
 /// The registers of the caller of native code that keeps a frame record, given its own: (pc, sp, fp).

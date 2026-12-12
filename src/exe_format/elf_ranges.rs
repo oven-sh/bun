@@ -9,8 +9,8 @@ use crate::elf::{
     SHT_NOBITS, SHT_PROGBITS, read_ehdr,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PF_W, PT_BUN_PAYLOAD, PT_BUN_RESERVED, PT_NULL, PT_PHDR,
-    ProgramHeaderTable, bytes_at, read_header,
+    PAYLOAD_SEGMENT_COUNT, PF_W, PT_BUN_RESERVED, PT_NULL, PT_PHDR, ProgramHeaderTable, bytes_at,
+    find_payload_headers, find_reserved_segment, read_header,
 };
 use crate::image::{
     AddressRange, Architecture, ExecutableFormat, ImageBytes, ImageError, MappedSpan,
@@ -101,8 +101,12 @@ pub(crate) fn remove_ranges(
     if table.headers.len() + reserved_count > table.capacity() {
         return Err(ImageError::HeaderRoomExhausted);
     }
+    let payload = find_payload_headers(&table.headers);
     for _ in 0..reserved_count {
-        table.insert_by_address(create_reserved_header(image_end, removal.alignment)?);
+        match &payload {
+            Some(payload) => table.headers.insert(payload.end, Elf64_Phdr::ZEROED),
+            None => table.insert_by_address(create_reserved_header(image_end, removal.alignment)?),
+        }
     }
     let section_table = removal.plan_section_table(elf, &ehdr)?;
 
@@ -137,13 +141,6 @@ fn compute_headers_end(table: &ProgramHeaderTable) -> u64 {
     table.end_file_offset().max(size_of::<Elf64_Ehdr>() as u64)
 }
 
-fn find_payload_headers(headers: &[Elf64_Phdr]) -> Option<Range<usize>> {
-    let start = headers
-        .iter()
-        .position(|header| header.p_type == PT_BUN_PAYLOAD)?;
-    Some(start..start + PAYLOAD_SEGMENT_COUNT)
-}
-
 fn headers_in_use(headers: &[Elf64_Phdr]) -> impl Iterator<Item = &Elf64_Phdr> {
     let payload = find_payload_headers(headers).unwrap_or(0..0);
     headers
@@ -158,10 +155,7 @@ fn headers_in_use(headers: &[Elf64_Phdr]) -> impl Iterator<Item = &Elf64_Phdr> {
 }
 
 fn count_headers_to_reserve(headers: &[Elf64_Phdr]) -> usize {
-    match find_payload_headers(headers) {
-        Some(_) => 0,
-        None => PAYLOAD_SEGMENT_COUNT,
-    }
+    PAYLOAD_SEGMENT_COUNT - find_payload_headers(headers).map_or(0, |payload| payload.len())
 }
 
 fn count_free_slots(
@@ -315,11 +309,19 @@ fn read_section_headers(elf: &[u8], ehdr: &Elf64_Ehdr) -> Result<Vec<Elf64_Shdr>
 pub fn reserve_payload_segments(elf: &mut [u8]) -> Result<bool, ImageError> {
     let ehdr = read_header(elf)?;
     let mut table = ProgramHeaderTable::read(elf, &ehdr)?;
-    if table
-        .headers
-        .iter()
-        .any(|header| matches!(header.p_type, PT_BUN_RESERVED | PT_BUN_PAYLOAD))
-    {
+    let reserved = find_reserved_segment(elf).map(|reserved| {
+        let first = reserved.header_index;
+        (first..first + reserved.header_count, table.headers[first])
+    });
+    let payload = find_payload_headers(&table.headers);
+    if let Some((present, spare)) = payload.map(|it| (it, Elf64_Phdr::ZEROED)).or(reserved) {
+        let free_headers = table.capacity().saturating_sub(table.headers.len());
+        let missing = PAYLOAD_SEGMENT_COUNT.saturating_sub(present.len());
+        let added = core::iter::repeat_n(spare, missing.min(free_headers));
+        if added.len() != 0 {
+            table.headers.splice(present.end..present.end, added);
+            table.write(elf)?;
+        }
         return Ok(true);
     }
     table.headers.retain(|header| header.p_type != PT_NULL);

@@ -42,6 +42,7 @@ pub use crate::executable_request::{
     ExecutableDetails, ExecutableOutcome, ExecutableRequest, GraphRequest, to_graph_bytes,
     with_graph_slices, write_executable,
 };
+use crate::native_code::{self, NativePrograms, Placed};
 
 bun_core::declare_scope!(StandaloneModuleGraph, hidden);
 
@@ -85,6 +86,9 @@ pub struct StandaloneModuleGraph {
     pub startup_module_count: u32,
     pub runtime_options: RuntimeOptions,
     pub compiled_program: Option<CompiledProgram>,
+    pub has_c_files: bool,
+    /// Where the executable has loaded the code of its C files. Null if it has none, or the files hold it.
+    pub native_code: *mut u8,
     pub(crate) sources_on_disk: bun_threading::Guarded<StringArrayHashMap<Option<Box<[u8]>>>>,
 }
 
@@ -736,6 +740,9 @@ mod pe {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use elf::exit_if_page_is_past_eof;
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 mod elf {
     // Declared inline rather than in a dedicated `*_sys` crate: this crate is
@@ -882,7 +889,7 @@ mod elf {
 
     /// Exits with an error if the page at `addr` is past the end of a truncated executable.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn exit_if_page_is_past_eof(addr: usize) {
+    pub fn exit_if_page_is_past_eof(addr: usize) {
         if is_page_past_eof(addr) {
             exit_truncated();
         }
@@ -1184,7 +1191,9 @@ bitflags::bitflags! {
         const HAS_LINKED_BYTECODE_PAYLOAD   = 1 << 13;
         /// After the linked-payload record: the record of the program compiled ahead of time (`compiled_program.rs`).
         const HAS_COMPILED_PROGRAM          = 1 << 14;
-        // _padding: u17
+        /// The payload is followed by the code of the C files (`native_code.rs`).
+        const HAS_NATIVE_CODE               = 1 << 15;
+        // _padding: u16
     }
 }
 
@@ -1224,6 +1233,8 @@ impl StandaloneModuleGraph {
                 startup_module_count: 0,
                 runtime_options: RuntimeOptions::default(),
                 compiled_program: None,
+                has_c_files: false,
+                native_code: core::ptr::null_mut(),
                 sources_on_disk: bun_threading::Guarded::default(),
             });
         }
@@ -1445,6 +1456,7 @@ impl StandaloneModuleGraph {
             file_prelinked_index[file as usize] = module_index as u32;
         }
 
+        let mut has_c_files = false;
         let mut modules = StringArrayHashMap::<File>::new();
         modules.reserve(modules_list_count);
         for i in 0..modules_list_count {
@@ -1480,6 +1492,7 @@ impl StandaloneModuleGraph {
                     slice_to_z(raw_const, raw_len, module.bytecode_origin_path),
                 )
             };
+            has_c_files |= module.loader == Loader::C;
             let _ = modules.put(
                 name.as_bytes(),
                 File {
@@ -1592,6 +1605,11 @@ impl StandaloneModuleGraph {
             startup_module_count: startup_module_count.min(module_count as u32),
             runtime_options,
             compiled_program,
+            has_c_files,
+            native_code: match offsets.flags.contains(Flags::HAS_NATIVE_CODE) {
+                true => native_code::address_behind(raw_ptr, raw_len),
+                false => core::ptr::null_mut(),
+            },
             sources_on_disk: bun_threading::Guarded::default(),
         })
     }
@@ -1736,16 +1754,17 @@ fn max_graph_bytes() -> usize {
     limit
 }
 
-pub(crate) fn to_bytes(
+pub(crate) fn to_bytes<'a>(
     target: &CompileTarget,
     prefix: &[u8],
-    output_files: &[OutputFile],
+    output_files: &'a [OutputFile],
     output_format: Format,
     compile_exec_argv: &[u8],
     flags: Flags,
     runtime_options: RuntimeOptions,
     program: Option<&CompiledProgramInput<'_>>,
     image_place: ImagePlace,
+    mut behind_payload: Option<&mut NativePrograms<'a>>,
 ) -> crate::Result<GraphBytes> {
     // RAII trace handle ends on drop.
     let _serialize_trace = bun_perf::trace(bun_perf::PerfEvent::StandaloneModuleGraphSerialize);
@@ -2112,6 +2131,10 @@ pub(crate) fn to_bytes(
         if is_stored_as_string(output_file) {
             (module.contents, module.encoding, hash) =
                 encode_text_module(&mut string_builder, output_file.value.as_slice());
+        } else if let Some(native) = &mut behind_payload
+            && let Some(stand_in) = native.take(output_file)
+        {
+            module.contents = string_builder.append_count_z(&stand_in);
         } else {
             let bytes = output_file.value.as_slice();
             if bytes.len() >= bun_sys::private_copy::MIN_MAPPED_BYTES {
@@ -2217,6 +2240,8 @@ pub(crate) fn to_bytes(
         )?;
         flags |= Flags::HAS_COMPILED_PROGRAM;
     }
+    let has_native_code = behind_payload.is_some_and(|it| !it.is_empty());
+    flags.set(Flags::HAS_NATIVE_CODE, has_native_code);
     if !target.is_host_platform()
         && output_files
             .iter()
@@ -2417,6 +2442,43 @@ type ExecutableFile = bun_sys::close_on_fork::File;
 #[cfg(windows)]
 type ExecutableFile = bun_sys::File;
 
+fn placed_or_report(placed: Result<Placed, String>) -> Option<Placed> {
+    placed.map_err(|e| bun_core::err_generic!("{}", e)).ok()
+}
+
+/// `step`: the addresses at which the system loads an executable are multiples of it.
+fn warn_unless_aligned(native: &Placed, step: u32) {
+    if native.alignment > step {
+        bun_core::warn!(
+            "compiled C code asks for an alignment of {} bytes, and gets {}",
+            native.alignment,
+            step
+        );
+    }
+}
+
+fn add_bun_section_and_native_code(
+    file: &mut bun_pe::PEFile,
+    bytes: &[u8],
+    code: Option<core::ops::Range<u64>>,
+    native: &NativePrograms<'_>,
+) -> Option<()> {
+    use bun_exe_format::image::{Architecture::Aarch64, ExecutableFormat::Pe};
+    let page = bun_exe_format::native_code::page_size(Pe, Aarch64);
+    let added = match file.add_bun_section_for_native_code(bytes, code) {
+        Ok(place) => {
+            let native = native.place(place.address.into(), page, &place.ahead_of_functions);
+            let native = placed_or_report(native)?;
+            warn_unless_aligned(&native, 64 << 10);
+            file.add_native_code(native.parts(), native.functions.clone(), place)
+        }
+        Err(e) => Err(e),
+    };
+    added
+        .map_err(|e| bun_core::pretty_errorln!("Error adding compiled C code to PE file: {}", e))
+        .ok()
+}
+
 pub(crate) fn inject(
     payload: &mut PayloadParts<'_>,
     self_exe: &ZStr,
@@ -2425,6 +2487,11 @@ pub(crate) fn inject(
     temporary: &TemporaryExecutable,
     additions: &mut InjectionAdditions<'_>,
 ) -> Option<()> {
+    use bun_exe_format::image::{Architecture::Aarch64, ExecutableFormat::MachO};
+    use bun_exe_format::macho_ranges::prepare_for_native_code;
+    use bun_exe_format::native_code::page_size;
+    use bun_exe_format::pe_ranges;
+
     additions.name_executable(payload);
     additions.log_part("behind the engine: name of the executable");
 
@@ -2485,9 +2552,28 @@ pub(crate) fn inject(
         CompileTargetOs::Mac => {
             let code = find_code_range(payload);
             let bytes = payload.joined();
-            let symbols_size = additions.symbols.map_or(0, |symbols| symbols.table.len());
+            let (length, page) = (bytes.len() as u64, page_size(MachO, Aarch64));
+            let place_native_code = |address| match payload.native.is_empty() {
+                true => Some(None),
+                false => placed_or_report(payload.native.place(address, page, &[])).map(Some),
+            };
+            let table_with = |native: &Placed| {
+                additions.symbols?;
+                native.symbol_table(additions.symbols, length, page)
+            };
+            let anywhere = place_native_code(0)?;
+            let native_size = anywhere.as_ref().map_or(0, |native| {
+                let gap = page.max(native.alignment.into()) as usize;
+                native.parts().bytes.len() + gap * 16 * payload.native.len()
+            });
+            let table = anywhere.as_ref().and_then(table_with);
+            let symbols_size = match table {
+                Some(table) => table.len(),
+                None => additions.symbols.map_or(0, |symbols| symbols.table.len()),
+            };
             let mapped = MappedFile::open_with_room(self_exe, |template_size| {
-                bun_macho::MachoFile::room_for(template_size, bytes.len(), symbols_size)
+                let payload_size = bytes.len() + native_size;
+                bun_macho::MachoFile::room_for(template_size, payload_size, symbols_size)
             });
             let mut template = match mapped {
                 Some(mapped) => FileBytes::Mapping(mapped),
@@ -2499,8 +2585,26 @@ pub(crate) fn inject(
                     }
                 },
             };
+            let prepare = |template: &mut FileBytes, is_wanted: bool| {
+                let result = prepare_for_native_code(template, is_wanted);
+                if let Err(e) = &result {
+                    bun_core::pretty_errorln!("Error making room for compiled C code: {}", e);
+                }
+                result.ok()
+            };
+            // No cut takes the room of segments that are there.
+            let holds_room = anywhere.is_none()
+                && additions.others_may_add_native_code()
+                && prepare_for_native_code(&mut template, true).is_ok();
+            if !holds_room {
+                prepare(&mut template, anywhere.is_some())?;
+            }
+            let symbols = additions.symbols;
             if !additions.edit_template(&mut template) {
                 return None;
+            }
+            if holds_room {
+                prepare(&mut template, false)?;
             }
             let mut macho_file = match bun_macho::MachoFile::over(template) {
                 Ok(f) => f,
@@ -2509,8 +2613,17 @@ pub(crate) fn inject(
                     return None;
                 }
             };
-            additions.add_macho_symbols(&mut macho_file);
-            if let Err(e) = macho_file.write_section(bytes, code) {
+            let address = macho_file.native_code_address(length).unwrap_or(0);
+            let native = place_native_code(address)?;
+            if let Some(native) = &native {
+                let is_arm64 = target.arch == bun_core::env::Architecture::Arm64;
+                warn_unless_aligned(native, if is_arm64 { 16 << 10 } else { 4 << 10 });
+            }
+            let table = (native.as_ref().filter(|_| symbols.is_some()))
+                .and_then(|native| native.symbol_table(symbols, length, page));
+            additions.add_macho_symbols(&mut macho_file, table.as_deref().zip(Some(address)));
+            let native = native.as_ref().map(Placed::parts);
+            if let Err(e) = macho_file.write_sections(bytes, code, native) {
                 bun_core::pretty_errorln!("Error writing standalone module graph: {}", e);
                 return None;
             }
@@ -2551,6 +2664,13 @@ pub(crate) fn inject(
                     return None;
                 }
             };
+            let keeps_slots = !payload.native.is_empty() || additions.others_may_add_native_code();
+            if additions.trims()
+                && let Err(e) = pe_ranges::prepare_for_native_code(&mut input_bytes, keeps_slots)
+            {
+                bun_core::pretty_errorln!("Error making room for compiled C code: {}", e);
+                return None;
+            }
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }
@@ -2568,7 +2688,9 @@ pub(crate) fn inject(
                 }
             }
             // Always strip authenticode when adding .bun section for --compile
-            if let Err(e) = pe_file.add_bun_section(bytes, code) {
+            if !payload.native.is_empty() {
+                add_bun_section_and_native_code(&mut pe_file, bytes, code, &payload.native)?;
+            } else if let Err(e) = pe_file.add_bun_section(bytes, code) {
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }
@@ -2675,6 +2797,7 @@ pub(crate) fn inject(
                         ElfWriteError::Elf(e) => {
                             bun_core::pretty_errorln!("Error writing .bun section to ELF: {}", e)
                         }
+                        ElfWriteError::NativeCode(e) => bun_core::err_generic!("{}", e),
                         ElfWriteError::Seek(err) => bun_core::pretty_errorln!(
                             "Error seeking to start of temporary file: {}",
                             err
@@ -3115,6 +3238,7 @@ pub fn to_executable(
     additions: &mut ExecutableAdditions<'_, '_>,
 ) -> crate::Result<CompileResult> {
     let image_place = place_of_image(target, additions.compiled_program.as_deref());
+    let mut native = NativePrograms::default();
     let GraphBytes { mut bytes, image } = match to_bytes(
         target,
         module_prefix,
@@ -3125,6 +3249,7 @@ pub fn to_executable(
         runtime_options,
         additions.compiled_program.as_deref(),
         image_place,
+        Some(&mut native),
     ) {
         Ok(b) => b,
         Err(e) => {
@@ -3156,6 +3281,7 @@ pub fn to_executable(
             .map(|program| &mut *program.image),
     };
     let mut payload = PayloadParts::new(&mut bytes, image, image_outside_graph);
+    payload.native = native;
     let output_path = match output_path(root_dir, outfile) {
         Ok(path) => path,
         Err(err) => {

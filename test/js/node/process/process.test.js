@@ -842,7 +842,6 @@ it("process.versions", async () => {
   const depsDir = resolve(import.meta.dir, "../../../../scripts/build/deps");
   const deps = {
     boringssl: "boringssl",
-    tinycc: "tinycc",
     lolhtml: "lolhtml",
   };
 

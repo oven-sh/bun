@@ -18,7 +18,6 @@ function mockToolchain(): Toolchain {
   return {
     cc: "/fake/llvm/bin/clang",
     cxx: "/fake/llvm/bin/clang++",
-    hostCc: undefined,
     hostCxx: undefined,
     clangVersion: "23.1.1",
     clangResourceDir: "/fake/llvm/lib/clang/23",
@@ -203,13 +202,14 @@ int answer(void) { return 42; }`,
       for (const load of [
         () => dlopen(process.env.LIBRARY, { answer: signature }),
         () => cc({ source: process.env.SOURCE, library: ["answer"], flags: ["-L" + process.env.DIRECTORY], symbols: { twice: signature } }),
+        () => cc({ source: process.env.SOURCE, flags: ["-L" + process.env.DIRECTORY, "-lanswer"], symbols: { twice: signature } }),
       ]) {
         try { load(); console.log("returned"); } catch (error) { console.log(error.name + ": " + error.message); }
       }
     `;
     const env = { LIBRARY: library, SOURCE: join(String(dir), "source.c"), DIRECTORY: String(dir) };
     expect(await run(source, env)).toEqual({
-      stdout: Array(2)
+      stdout: Array(3)
         .fill("TypeError: " + refusal)
         .join("\n"),
       stderr: "",

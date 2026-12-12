@@ -334,8 +334,11 @@ dependencies = [
  "bun_aot_interface",
  "bun_ast",
  "bun_base64",
+ "bun_cc",
+ "bun_cc_runtime",
  "bun_collections",
  "bun_core",
+ "bun_crash_handler",
  "bun_css",
  "bun_dispatch",
  "bun_dotenv",
@@ -411,6 +414,26 @@ dependencies = [
  "bun_sys",
  "enum-map",
  "thiserror",
+]
+
+[[package]]
+name = "bun_cc"
+version = "0.0.0"
+dependencies = [
+ "bstr",
+ "bun_highway",
+ "bun_sort",
+ "bun_threading",
+]
+
+[[package]]
+name = "bun_cc_runtime"
+version = "0.0.0"
+dependencies = [
+ "bun_alloc",
+ "bun_cc",
+ "bun_threading",
+ "libc",
 ]
 
 [[package]]
@@ -1669,6 +1692,8 @@ dependencies = [
  "bun_bundler",
  "bun_bundler_jsc",
  "bun_bunfig",
+ "bun_cc",
+ "bun_cc_runtime",
  "bun_clap",
  "bun_collections",
  "bun_core",
@@ -1742,7 +1767,6 @@ dependencies = [
  "bun_standalone_graph",
  "bun_sys",
  "bun_sys_jsc",
- "bun_tcc_sys",
  "bun_test_schedule",
  "bun_text_diff",
  "bun_threading",
@@ -2067,6 +2091,7 @@ dependencies = [
  "bun_archive",
  "bun_ast",
  "bun_bundler",
+ "bun_cc",
  "bun_collections",
  "bun_core",
  "bun_dotenv",
@@ -2135,18 +2160,6 @@ dependencies = [
  "bun_highway",
  "bun_zlib",
  "itoa",
- "thiserror",
-]
-
-[[package]]
-name = "bun_tcc_sys"
-version = "0.0.0"
-dependencies = [
- "bun_alloc",
- "bun_core",
- "bun_opaque",
- "bun_ptr",
- "strum",
  "thiserror",
 ]
 

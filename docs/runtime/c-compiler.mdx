@@ -3,7 +3,146 @@ title: C Compiler
 description: Compile and run C from JavaScript with low overhead
 ---
 
-`bun:ffi` has experimental support for compiling and running C from JavaScript with low overhead.
+Bun has experimental support for compiling and running C from JavaScript with low overhead.
+
+---
+
+## Importing a `.c` file
+
+<Note>
+  The headers of the C library, such as `stdio.h`, come from `/usr/include`, the macOS SDK or the Windows SDK, and from
+  the directories in `C_INCLUDE_PATH`.
+</Note>
+
+Every function that is not `static` is an export. Its C signature says how values are converted.
+
+```c math.c
+int add(int a, int b) {
+  return a + b;
+}
+```
+
+```ts index.ts icon="file-code"
+import { add } from "./math.c";
+
+console.log(add(1, 2)); // 3
+```
+
+| C type                                    | JavaScript argument                                          | JavaScript result            |
+| ----------------------------------------- | ------------------------------------------------------------ | ---------------------------- |
+| `_Bool`                                   | `boolean`                                                    | `boolean`                    |
+| integers up to 32 bits, `float`, `double` | `number`                                                     | `number`                     |
+| 64-bit integers                           | `number` or `bigint`                                         | `number`, `bigint` if larger |
+| `const char *`                            | `string`, typed array, pointer or `null`                     | `string` or `null`           |
+| `napi_value`                              | any value                                                    | any value                    |
+| other pointers                            | typed array, [`JSCallback`](/runtime/ffi), pointer or `null` | pointer or `null`            |
+
+A function that is variadic, or that takes or returns a struct, a union, a 128-bit integer or a `long double` that is wider than `double`, throws when JavaScript calls it.
+
+### Node-API
+
+`node_api.h` comes with Bun. A function gets its `napi_env` from Bun, so JavaScript does not pass one.
+
+```c greet.c
+#include <node_api.h>
+
+napi_value greet(napi_env env, napi_value name) {
+  napi_value greeting;
+  napi_create_object(env, &greeting);
+  napi_set_named_property(env, greeting, "hello", name);
+  return greeting;
+}
+```
+
+```ts index.ts icon="file-code"
+import { greet } from "./greet.c";
+
+console.log(greet("world")); // { hello: "world" }
+```
+
+A function with the signature of a `napi_callback` is called as one. A file that uses `NAPI_MODULE_INIT` or `NAPI_MODULE` is loaded like a `.node` addon: it exports what that function returns, and nothing else.
+
+`main` may take a `napi_env` too, in any position. Once it has returned, the event loop runs until it has nothing left to do, and the process exits with the value that `main` has returned.
+
+```c main.c
+#include <node_api.h>
+
+int main(int argc, char **argv, napi_env env) {
+  napi_value script, result;
+  napi_create_string_utf8(env, "console.log(Bun.version)", NAPI_AUTO_LENGTH, &script);
+  return napi_run_script(env, script, &result);
+}
+```
+
+`napi.h`, of the package `node-addon-api`, is C++ and cannot be included.
+
+### Libraries
+
+C code can call what the process has loaded, which includes the C library. `#pragma comment(lib, "name")` links with a library, shared or static, on every platform. Bun looks for it next to the file that has the `#pragma`, or next to the output of `bun build`, and then where the system keeps its libraries.
+
+```c main.c
+#include <stdio.h>
+#include <zlib.h>
+#pragma comment(lib, "z")
+
+int main(void) {
+  puts(zlibVersion());
+}
+```
+
+`bun build` copies what is used of a static library into its output. On macOS, a framework is loaded when one of its headers is included.
+
+### Dialect
+
+On Linux and macOS Bun compiles the dialect of GCC. `__GNUC__` is 12, and `__OPTIMIZE__` is defined unless `cc()` is given `-O0`. `_Float128` is available on Linux.
+
+To tell Bun from other compilers, check for `__BUNC__`. It is defined on all platforms, as `major * 1000000 + minor * 1000 + patch` of the version of Bun that compiles the file:
+
+```c
+#if __BUNC__ >= 1004006 // Bun 1.4.6 or later
+#endif
+```
+
+### SIMD
+
+`vector_size`, `immintrin.h` and `arm_neon.h` work as in GCC and Clang. Macros such as `__AVX2__` describe the oldest processor that Bun runs on. To ask for more, use `__attribute__((target("avx2")))` or `#pragma GCC target("avx2")`, and check with `__builtin_cpu_supports("avx2")`.
+
+The optimizer also vectorizes plain loops, and statements that do the same to neighboring elements. On x64 it uses AVX2 for loops if the processor that runs the code has it, and SSE4.2 if not. The results are the same either way: Bun does not reorder floating point sums, and does not fuse a multiplication with an addition unless you call `fma`.
+
+### Windows
+
+On Windows Bun compiles the dialect of Microsoft's compiler: `_MSC_VER` is defined and `__GNUC__` is not, `long` has 32 bits, and `__declspec`, `__try` and the functions of `intrin.h` are there. So are the extensions of GCC, such as `__attribute__` and statement expressions.
+
+### When the code is compiled
+
+Bun compiles the file when it is imported, loads it like a CommonJS module, and optimizes the functions that turn out to be hot on another thread while they run. The functions of a file of more than 1 MB are compiled when they are first called. An error in such a function ends the process at that time.
+
+`--no-ffi-cc` and `--no-addons` turn this off.
+
+`bun main.c` runs the `main` function of a file.
+
+`bun build --compile` and [`bun compile`](/compiler/aot) compile C files ahead of time, so the executable needs neither the source nor the headers. The machine code and the constants are read-only parts of the executable, like its own. All of the code is optimized, for any `--target`. Assembly and object files have to be position-independent.
+
+```sh terminal icon="terminal"
+bun compile --trim main.c
+```
+
+For [`--trim`](/compiler/size), a C file that JavaScript can call counts as a native addon if it uses Node-API or loads a shared library.
+
+### When the code crashes
+
+If C code that JavaScript has called crashes, Bun names the functions that were running, and does not send a crash report. `--minify-identifiers` leaves the names out of what `bun build` makes. A program that has been started with `bun main.c` ends as any other does.
+
+```txt
+panic(main thread): Segmentation fault at address 0x0
+oh no: C code has crashed. This indicates a bug in that code, or in how Bun has compiled it.
+
+C code on the stack:
+  copy_name (/app/parse.c)
+  parse (/app/parse.c)
+```
+
+Functions that have been inlined, or whose last act was the call, are not in the list.
 
 ---
 
@@ -47,7 +186,7 @@ bun hello.ts
 What is the answer to the universe? 42
 ```
 
-`cc` uses [TinyCC](https://bellard.org/tcc/) to compile the C code, then links it with the JavaScript runtime, converting types in-place.
+`cc` compiles the C code with the same compiler as `import`, then links it with the JavaScript runtime, converting types in-place.
 
 ### Primitive types
 
@@ -135,7 +274,7 @@ napi_value hello(napi_env env) {
 
 #### `library: string | string[]`
 
-Use `library` to specify the libraries to link with the C code.
+Use `library` to specify the libraries to link with the C code, shared or static.
 
 ```ts
 type Library = string | string[];
@@ -161,10 +300,10 @@ type Symbols = {
 
 #### `source`
 
-`source` is the path to the C code to compile and link with the JavaScript runtime.
+`source` is the path to the C code to compile and link with the JavaScript runtime. An array names several files, among which may be object files (`.o`, `.obj`) and static libraries (`.a`, `.lib`).
 
 ```ts
-type Source = string | URL | BunFile;
+type Source = string | URL | BunFile | (string | URL | BunFile)[];
 
 cc({
   source: "hello.c",
@@ -179,17 +318,29 @@ cc({
 
 #### `flags: string | string[]`
 
-`flags` is an optional string or array of strings passed to the TinyCC compiler.
+`flags` is an optional string or array of strings passed to the compiler.
 
 ```ts
 type Flags = string | string[];
 ```
 
-These are flags like `-I` for include directories and `-D` for preprocessor definitions.
+| Flags                                                                   |                                      |
+| ----------------------------------------------------------------------- | ------------------------------------ |
+| `-I`, `-isystem`, `-iquote`, `-idirafter`, `-nostdinc`, `--sysroot`     | Where to look for headers            |
+| `-D`, `-U`, `-include`, `-pthread`                                      | What to define ahead of the source   |
+| `-L`, `-l`, `-static`, `-F`, `-framework`                               | What to link with                    |
+| `-std=`, `-ansi`, `-funsigned-char`, `-fsigned-char`, `-fms-extensions` | The dialect                          |
+| `-fshort-enums`, `-fshort-wchar`, `-fpack-struct`, `-mms-bitfields`     | The layout of types                  |
+| `-fcommon`, `-fgnu89-inline`, `-fno-builtin`                            | What definitions and calls stand for |
+| `-fwrapv`, `-fno-strict-overflow`                                       | Signed integers wrap around          |
+| `-frounding-math`                                                       | The rounding mode may change         |
+| `-ftrapping-math`                                                       | Floating-point exceptions may trap   |
+
+Flags that ask for another ABI, character set or layout of the stack are errors, as are `-Wl,--wrap` and `-Wl,--whole-archive`. Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
 
 #### `define: Record<string, string>`
 
-`define` is an optional object of preprocessor definitions passed to the TinyCC compiler.
+`define` is an optional object of preprocessor definitions passed to the compiler.
 
 ```ts
 type Defines = Record<string, string>;

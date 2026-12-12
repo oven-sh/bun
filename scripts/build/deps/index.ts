@@ -19,7 +19,6 @@ import { lsquic } from "./lsquic.ts";
 import { nodejsHeaders } from "./nodejs-headers.ts";
 import { rustArgon2 } from "./rust-argon2.ts";
 import { sqlite } from "./sqlite.ts";
-import { tinycc } from "./tinycc.ts";
 import { webkit } from "./webkit.ts";
 
 /**
@@ -36,7 +35,6 @@ export const allDeps: readonly Dependency[] = [
   rustArgon2,
   lsqpack,
   sqlite,
-  tinycc,
   boringssl,
   // lsquic after boringssl: needs ssl.h at compile time (fetchDeps), and as
   // a DirectBuild dep its .o files go straight on the link line so static
@@ -48,4 +46,4 @@ export const allDeps: readonly Dependency[] = [
 ];
 
 // Re-export individuals for direct import when needed.
-export { boringssl, highway, lolhtml, lsqpack, lsquic, nodejsHeaders, rustArgon2, sqlite, tinycc, webkit };
+export { boringssl, highway, lolhtml, lsqpack, lsquic, nodejsHeaders, rustArgon2, sqlite, webkit };

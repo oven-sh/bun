@@ -110,8 +110,6 @@ bun_core::comptime_string_map! {
 enum ToC {
     /// Either [`ToCFormatter`] writes the conversion inline or this isn't an argument type.
     Special,
-    /// `f(arg)`
-    Infallible(&'static str),
     /// `f(JS_GLOBAL_OBJECT, <ABIType>, &threw, arg)`. Can throw from `JSVALUE_TO_SLOT_SLOW`.
     Fallible(&'static str),
 }
@@ -133,18 +131,18 @@ static ABI_TABLE: [AbiRow; 22] = {
         AbiRow { c_type, to_c, to_js }
     }
     [
-    /* Char      */ r(b"char",       Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int8T     */ r(b"int8_t",     Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint8T    */ r(b"uint8_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int16T    */ r(b"int16_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint16T   */ r(b"uint16_t",   Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int32T    */ r(b"int32_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint32T   */ r(b"uint32_t",   Infallible("JSVALUE_TO_INT32"),   Some(("UINT32_TO_JSVALUE(", ")"))),
+    /* Char      */ r(b"char",       Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int8T     */ r(b"int8_t",     Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint8T    */ r(b"uint8_t",    Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int16T    */ r(b"int16_t",    Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint16T   */ r(b"uint16_t",   Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int32T    */ r(b"int32_t",    Fallible("JSVALUE_TO_INT32"),     Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint32T   */ r(b"uint32_t",   Fallible("JSVALUE_TO_INT32"),     Some(("UINT32_TO_JSVALUE(", ")"))),
     /* Int64T    */ r(b"int64_t",    Fallible("JSVALUE_TO_INT64"),     Some(("INT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, ", ")"))),
     /* Uint64T   */ r(b"uint64_t",   Fallible("JSVALUE_TO_UINT64"),    Some(("UINT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, ", ")"))),
-    /* Double    */ r(b"double",     Infallible("JSVALUE_TO_DOUBLE"),  Some(("DOUBLE_TO_JSVALUE(", ")"))),
-    /* Float     */ r(b"float",      Infallible("JSVALUE_TO_FLOAT"),   Some(("FLOAT_TO_JSVALUE(", ")"))),
-    /* Bool      */ r(b"bool",       Infallible("JSVALUE_TO_BOOL"),    Some(("BOOLEAN_TO_JSVALUE(", ")"))),
+    /* Double    */ r(b"double",     Fallible("JSVALUE_TO_DOUBLE"),    Some(("DOUBLE_TO_JSVALUE(", ")"))),
+    /* Float     */ r(b"float",      Fallible("JSVALUE_TO_FLOAT"),     Some(("FLOAT_TO_JSVALUE(", ")"))),
+    /* Bool      */ r(b"bool",       Fallible("JSVALUE_TO_BOOL"),      Some(("BOOLEAN_TO_JSVALUE(", ")"))),
     /* Ptr       */ r(b"void*",      Fallible("JSVALUE_TO_PTR"),       Some(("PTR_TO_JSVALUE(", ")"))),
     /* Void      */ r(b"void",       Special,                          None),
     /* CString   */ r(b"void*",      Fallible("JSVALUE_TO_PTR"),       Some(("PTR_TO_JSVALUE(", ")"))),
@@ -201,20 +199,6 @@ impl ABIType {
         })
     }
 
-    /// Types that we can directly pass through as an `int64_t`
-    pub(crate) fn needs_a_cast_in_c(self) -> bool {
-        !matches!(
-            self,
-            ABIType::Char
-                | ABIType::Int8T
-                | ABIType::Uint8T
-                | ABIType::Int16T
-                | ABIType::Uint16T
-                | ABIType::Int32T
-                | ABIType::Uint32T
-        )
-    }
-
     pub(crate) fn is_floating_point(self) -> bool {
         matches!(self, ABIType::Double | ABIType::Float)
     }
@@ -251,7 +235,6 @@ impl fmt::Display for ToCFormatter<'_> {
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let symbol = BStr::new(self.symbol);
         match self.tag.row().to_c {
-            ToC::Infallible(function) => write!(writer, "{function}({symbol})"),
             ToC::Fallible(function) => write!(
                 writer,
                 "{function}(JS_GLOBAL_OBJECT, {}, &threw, {symbol})",

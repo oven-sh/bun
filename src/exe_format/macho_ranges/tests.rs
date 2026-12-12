@@ -876,6 +876,27 @@ fn cuts_leave_room_for_the_segments_of_code() {
 }
 
 #[test]
+fn empty_segments_hold_the_room_for_native_code() {
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let mut held = template.clone();
+        prepare_for_native_code(&mut held, true).unwrap();
+        assert!(cut_model(&held).max_cuts() + 3 <= cut_model(&template).max_cuts());
+        remove_ranges(&mut held, &[cut(3, 5)]).unwrap();
+        prepare_for_native_code(&mut held, false).unwrap();
+
+        let mut expected = template.clone();
+        remove_ranges(&mut expected, &[cut(3, 5)]).unwrap();
+        let program = create_program(4);
+        let [held, expected] = [held, expected].map(|it| write_program(&it, &program, None));
+        assert_eq!(read_segment_names(&held), read_segment_names(&expected));
+        assert!(read_payload(&held) == read_payload(&expected));
+        assert_eq!(unchanged_contents(&held), unchanged_contents(&expected));
+        assert_ad_hoc_signature(&held);
+    }
+}
+
+#[test]
 fn executable_with_code_is_a_template() {
     let (large, small) = (create_program(9), create_program(4));
     for architecture in [Architecture::X86_64, Architecture::Aarch64] {
@@ -1050,6 +1071,119 @@ mod files {
             assert!(signed == sign_in_memory(&template, &cuts));
             assert_ad_hoc_signature(&signed);
         }
+    }
+}
+
+#[test]
+fn native_code_gets_segments_behind_the_payload() {
+    let bytes = [9; 4 * PAGE as usize];
+    let native = NativeCode {
+        bytes: &bytes,
+        code: PAGE,
+        data: 3 * PAGE,
+        end: 9 * PAGE,
+    };
+    let write = |template: &[u8], cuts: &[AddressRange], native: Option<NativeCode<'_>>| {
+        let (mut template, mut signed) = (template.to_vec(), Vec::new());
+        prepare_for_native_code(&mut template, native.is_some()).unwrap();
+        remove_ranges(&mut template, cuts).unwrap();
+        let mut file = MachoFile::init(&template, PAYLOAD.len()).unwrap();
+        let address = file.native_code_address(PAYLOAD.len() as u64).unwrap();
+        file.write_sections(&PAYLOAD, None, native).unwrap();
+        file.build_and_sign(&mut signed).unwrap();
+        assert_removal_can_be_planned(&signed);
+        let fixups = find_blob(&signed, LC::DYLD_CHAINED_FIXUPS).unwrap();
+        let segments = parse(&signed).unwrap().segments;
+        assert_eq!(
+            read_struct::<u32>(&fixups[32..]) as usize,
+            segments.len(),
+            "the loader compares the two"
+        );
+        let payload = (segments.iter()).position(|it| it.command.seg_name() == b"__BUN");
+        let found: Vec<_> = (segments[payload.unwrap() + 1..].iter())
+            .map(|it| {
+                let it = &it.command;
+                let sizes = (it.filesize / PAGE, it.vmsize / PAGE);
+                let at = it.vmaddr.wrapping_sub(address) / PAGE;
+                (it.seg_name().to_vec(), at, sizes, it.initprot, it.maxprot)
+            })
+            .collect();
+        (signed, address, found)
+    };
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let (signed, address, found) = write(&template, &[cut(3, 5)], Some(native));
+        let expected = [
+            (b"__C_CONST".to_vec(), 0, (1, 1), 1, 1),
+            (b"__C_TEXT".to_vec(), 1, (2, 2), 5, 5),
+            (b"__C_DATA".to_vec(), 3, (1, 6), 3, 3),
+        ];
+        assert_eq!(found[..3], expected);
+        assert_eq!((&found[3].0[..], found[3].1), (SEG_LINKEDIT, 9));
+        let loaded = AddressRange::from_size(address, 4 * PAGE).unwrap();
+        for page in (loaded.start..loaded.end).step_by(PAGE as usize) {
+            let page = AddressRange::from_size(page, PAGE).unwrap();
+            assert!(read_addresses(&signed, page) == Some(&bytes[..PAGE as usize]));
+        }
+        assert_eq!(unchanged_contents(&signed), unchanged_contents(&template));
+
+        assert_eq!(write(&signed, &[], Some(native)).2, found);
+        let (plain, _, found) = write(&signed, &[], None);
+        assert_eq!((found.len(), found[0].1), (1, 4));
+        let (_, _, found) = write(&plain, &[], Some(native));
+        assert_eq!(found[..3], expected);
+    }
+}
+
+#[test]
+fn native_code_follows_a_payload_that_is_split() {
+    let (bytes, program) = ([9; 3 * PAGE as usize], create_program(6));
+    let native = NativeCode {
+        bytes: &bytes,
+        code: PAGE,
+        data: 2 * PAGE,
+        end: 5 * PAGE,
+    };
+    let write = |template: &[u8], native: Option<NativeCode<'_>>| {
+        let (mut template, mut written) = (template.to_vec(), Vec::new());
+        prepare_for_native_code(&mut template, native.is_some()).unwrap();
+        let mut file = MachoFile::init(&template, program.len()).unwrap();
+        let code = 2 * PAGE - 8..4 * PAGE - 8;
+        file.write_sections(&program, Some(code), native).unwrap();
+        file.build_and_sign(&mut written).unwrap();
+        written
+    };
+    let segments = |bytes: &[u8]| -> Vec<_> {
+        let all = parse(bytes).unwrap().segments;
+        let first = all.iter().position(|it| it.command.seg_name() == b"__BUN");
+        let commands = all[first.unwrap()..].iter().map(|it| &it.command);
+        let pages = |it: &segment_command_64| (it.filesize / PAGE, it.vmsize / PAGE);
+        (commands.take_while(|it| it.seg_name() != SEG_LINKEDIT))
+            .map(|it| (it.seg_name().to_vec(), pages(it), it.initprot))
+            .collect()
+    };
+    let expected = [
+        (b"__BUN".to_vec(), (2, 2), 1),
+        (b"__BUN_CODE".to_vec(), (2, 2), 5),
+        (b"__BUN_DATA".to_vec(), (2, 2), 1),
+        (b"__C_CONST".to_vec(), (1, 1), 1),
+        (b"__C_TEXT".to_vec(), (1, 1), 5),
+        (b"__C_DATA".to_vec(), (1, 3), 3),
+    ];
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let both = write(&template, Some(native));
+        assert_eq!(segments(&both), expected);
+        assert_eq!(read_payload(&both).0, program);
+        assert_eq!(unchanged_contents(&both), unchanged_contents(&template));
+        assert_eq!(segments(&write(&both, Some(native))), expected);
+        let without = write(&both, None);
+        assert_eq!(segments(&without).len(), 3);
+        assert_eq!(read_payload(&without).0, program);
+        let plain = write(&template, None);
+        assert_eq!(segments(&write(&plain, Some(native))), expected);
+        let longer = [&template[..], b"what no segment holds"].concat();
+        assert!(write(&longer, Some(native)) == both);
     }
 }
 

@@ -301,6 +301,8 @@ pub mod features {
         59 => (cross_compiled_bytecode, "cross_compiled_bytecode"),
         /// A program whose functions were compiled to machine code ahead of time (`--aot`).
         60 => (aot, "aot"),
+        /// Code that Bun has compiled from C runs in the process.
+        61 => (c_code, "c_code"),
     }
 
     // C++ declares these as `extern "C" size_t Bun__...;` and

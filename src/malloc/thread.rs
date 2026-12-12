@@ -263,6 +263,12 @@ impl Thread {
     }
 }
 
+/// If so, the handler of a signal must not wait for a thread that allocates.
+#[cfg(unix)]
+pub fn is_thread_holding_lock() -> bool {
+    fork::all().any(Lock::is_held_by_this_thread)
+}
+
 /// The child must not inherit a lock that another thread has.
 #[cfg(unix)]
 mod fork {
@@ -283,6 +289,10 @@ mod fork {
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
             .chain([&arena::MAP_LOCK])
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
+    }
+
+    pub(super) fn all() -> impl Iterator<Item = &'static Lock> {
+        inner().chain(OUTER)
     }
 
     /// Only whoever has the allocator's locks uses this.
@@ -311,12 +321,12 @@ mod fork {
         if HAS_STREAM_LIST.get() {
             os::_IO_list_unlock();
         }
-        inner().chain(OUTER).for_each(Lock::unlock);
+        all().for_each(Lock::unlock);
     }
 
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
-        inner().chain(OUTER).for_each(Lock::unlock);
+        all().for_each(Lock::unlock);
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]
         if HAS_STREAM_LIST.get() {
@@ -330,6 +340,16 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_thread_knows_whether_it_holds_a_lock() {
+        let guard = crate::profile::LOCK.lock();
+        assert!(is_thread_holding_lock());
+        let by_another = std::thread::scope(|it| it.spawn(is_thread_holding_lock).join());
+        drop(guard);
+        assert!(!by_another.unwrap() && !is_thread_holding_lock());
+    }
 
     #[test]
     fn a_free_does_not_start_an_ended_thread_again() {

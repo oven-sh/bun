@@ -3271,7 +3271,7 @@ pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'sta
 /// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
 #[inline]
 #[cfg(not(windows))]
-fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
+pub fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
     let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
     if p.is_null() {
         return None;

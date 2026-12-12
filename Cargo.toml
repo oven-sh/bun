@@ -6,6 +6,8 @@ members = [
   "src/analytics",
   "src/base64",
   "src/bundler",
+  "src/cc",
+  "src/cc/runtime",
   "src/collections",
   "src/css",
   "src/errno",
@@ -129,7 +131,6 @@ members = [
   "src/patch_jsc",
   "src/router",
   "src/shell_parser",
-  "src/tcc_sys",
   "src/uws_sys",
   "src/lsquic_sys",
   "src/zstd",
@@ -399,6 +400,8 @@ bun_pod = { path = "src/pod" }
 bun_analytics = { path = "src/analytics" }
 bun_base64 = { path = "src/base64" }
 bun_bundler = { path = "src/bundler" }
+bun_cc = { path = "src/cc" }
+bun_cc_runtime = { path = "src/cc/runtime" }
 bun_collections = { path = "src/collections" }
 bun_css = { path = "src/css" }
 bun_errno = { path = "src/errno" }
@@ -516,7 +519,6 @@ bun_router = { path = "src/router" }
 bun_shell_parser = { path = "src/shell_parser" }
 bun_spawn = { path = "src/spawn" }
 bun_spawn_sys = { path = "src/spawn_sys" }
-bun_tcc_sys = { path = "src/tcc_sys" }
 bun_uws_sys = { path = "src/uws_sys" }
 bun_lsquic_sys = { path = "src/lsquic_sys" }
 bun_global_allocator = { path = "src/global_allocator" }
@@ -577,6 +579,10 @@ opt-level = 3
 # Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.
 [profile.dev.package.bun_icu]
 opt-level = 3
+
+# Unoptimized, it takes seconds to optimize a page of C.
+[profile.dev.package.bun_cc]
+opt-level = 1
 
 # It stands in for vector code that every test program runs over each byte it parses.
 [profile.dev.package.bun_sema_standalone]

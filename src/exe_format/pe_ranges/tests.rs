@@ -1728,3 +1728,153 @@ fn code_in_a_section_of_its_own_has_a_row() {
     let record = read_addresses(&written, widen_address_range(record_address, 8)).unwrap();
     assert_eq!(record, crate::pe_unwind::RECORD);
 }
+
+/// It has no functions of its own.
+fn with_native_code(template: &[u8], payload: &[u8], code: Option<Range<u64>>) -> Vec<u8> {
+    let mut file = PEFile::init(template).unwrap();
+    let place = file.add_bun_section_for_native_code(payload, code).unwrap();
+    let mut bytes = place.ahead_of_functions.clone();
+    let functions = 0..bytes.len() as u32;
+    let code = crate::align_up(bytes.len() as u64, PAGE.into());
+    let [data, end] = [1, 2].map(|pages| code + pages * u64::from(PAGE));
+    bytes.resize(end as usize, 0);
+    let native = crate::native_code::NativeCode {
+        bytes: &bytes,
+        code,
+        data,
+        end,
+    };
+    file.add_native_code(native, functions, place).unwrap();
+    file.data
+}
+
+#[test]
+fn entries_go_whatever_native_code_there_was_and_will_be() {
+    let functions = toy_functions();
+    let among_other_data = edited_toy(|bytes| {
+        let entries = encode_functions(Architecture::X86_64, &functions[200..300]);
+        write_at_address(bytes, RDATA_ADDRESS + PAGE, &entries);
+        set_function_directory(bytes, RDATA_ADDRESS + PAGE, entries.len() as u32);
+    });
+    let templates = [
+        toy_with_functions(Architecture::X86_64, &functions),
+        toy_with_functions(Architecture::Aarch64, &functions),
+        toy_with_functions(Architecture::Aarch64, &functions[256..300]),
+        among_other_data,
+        toy(),
+    ];
+    let entries = |bytes: &[u8]| {
+        let table = function_directory(bytes);
+        let entries = (!table.is_empty()).then(|| read_addresses(bytes, table).unwrap());
+        entries.unwrap_or_default().to_vec()
+    };
+    let with_program = |template: &[u8]| write_program(template, b"payload", None);
+    let with_native_code = |template: &[u8]| with_native_code(template, b"payload", None);
+    let cuts = [cut(0x2000, 0x4000)];
+    for plain in templates {
+        let mut expected = plain.clone();
+        remove_ranges(&mut expected, &cuts, &[]).unwrap();
+        for (mut trimmed, keeps_slots) in [
+            (plain.clone(), true),
+            (with_native_code(&plain), false),
+            (with_native_code(&plain), true),
+        ] {
+            prepare_for_native_code(&mut trimmed, keeps_slots).unwrap();
+            remove_ranges(&mut trimmed, &cuts, &[]).unwrap();
+            let program = with_program(&trimmed);
+            assert_eq!(function_directory(&program), function_directory(&expected));
+            assert_eq!(hole_addresses(&program), hole_addresses(&expected));
+            assert!(entries(&program) == entries(&expected));
+
+            let native = with_native_code(&trimmed);
+            assert!(entries(&native) == entries(&expected));
+            let again = with_program(&native);
+            assert_eq!(function_directory(&again), function_directory(&expected));
+        }
+    }
+}
+
+#[test]
+fn slots_for_native_code_outlast_a_program_without_any() {
+    let removable = |index: u32| RemovableBytes {
+        range: page_cut((3 * index + 2) * PAGE),
+        is_code: true,
+        can_be_cut: true,
+        can_be_filled: true,
+    };
+    let wanted: Vec<RemovableBytes> = (1..40).map(removable).collect();
+    for keeps_slots in [false, true] {
+        let mut trimmed = toy_with_sections(40, PAGE);
+        prepare_for_native_code(&mut trimmed, keeps_slots).unwrap();
+        let plan = cut_model(&trimmed).choose(&wanted);
+        assert!(plan.uncut.is_some());
+        remove_ranges(&mut trimmed, &plan.cuts, &plan.fills).unwrap();
+        let mut file = PEFile::init(&write_program(&trimmed, b"payload", None)).unwrap();
+        let place = file.add_bun_section_for_native_code(b"payload", None);
+        assert_eq!(place.is_ok(), keeps_slots);
+    }
+}
+
+#[test]
+fn slots_that_are_not_there_are_not_kept() {
+    let template = toy_with_sections(94, 2 * PAGE);
+    let mut prepared = template.clone();
+    prepare_for_native_code(&mut prepared, true).unwrap();
+    assert!(
+        write_program(&prepared, b"payload", None) == write_program(&template, b"payload", None)
+    );
+}
+
+#[test]
+fn last_section_without_virtual_size_moves_behind_native_code() {
+    let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 3);
+    let (file, mut edited) = (PEFile::init(&template).unwrap(), template.clone());
+    let last = *headers(&template).sections.last().unwrap();
+    let header =
+        file.section_headers_offset + size_of::<SectionHeader>() * (file.num_sections as usize - 1);
+    let without = SectionHeader {
+        virtual_size: 0,
+        ..last
+    };
+    crate::write_struct(&mut edited[header..], &without);
+    let written = with_native_code(&edited, b"payload", None);
+    let moved = *headers(&written).sections.last().unwrap();
+    assert_eq!(
+        (moved.name, { moved.size_of_raw_data }),
+        (last.name, { last.size_of_raw_data })
+    );
+}
+
+#[test]
+fn native_code_follows_a_payload_with_code_and_has_its_row() {
+    // The payload ends with its page, and one of the tables does.
+    let (payload, code) = (vec![7; 7 * PAGE as usize - 8], pages_of_payload(2, 5));
+    for rows in [3, 1024] {
+        let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, rows);
+        let written = with_native_code(&template, &payload, Some(code.clone()));
+        let sections = headers(&written).sections;
+        let names: Vec<_> = sections[4..].iter().map(|it| &it.name[..]).collect();
+        let expected = b".bundata.buncode.bundata.crdata\0.ctext\0\0.cdata\0\0.rsrc\0\0\0";
+        assert_eq!(names.concat(), expected);
+        let (start, constants) = (sections[4].virtual_address, sections[7].virtual_address);
+        assert_eq!(constants, start + 7 * PAGE);
+
+        let linked = read_addresses(&template, exception_directory(&template)).unwrap();
+        let row = unwind_words(&[start + 2 * PAGE, start + 5 * PAGE, constants]);
+        let all = read_addresses(&written, exception_directory(&written)).unwrap();
+        assert!(all == [linked, &row].concat());
+        let record = read_addresses(&written, widen_address_range(constants, 8)).unwrap();
+        assert_eq!(record, crate::pe_unwind::RECORD);
+
+        let without = with_code(&template, &payload, Some(code.clone()));
+        let directory = |bytes: &[u8]| exception_directory(&with_code(bytes, b"no code", None));
+        assert_eq!(directory(&written), exception_directory(&template));
+        for template in [&written, &without] {
+            let again = with_native_code(template, &payload, Some(code.clone()));
+            let all_again = read_addresses(&again, exception_directory(&again)).unwrap();
+            assert!(all_again == all);
+        }
+        let again = with_code(&written, &payload, Some(code.clone()));
+        assert_eq!(exception_directory(&again), exception_directory(&without));
+    }
+}

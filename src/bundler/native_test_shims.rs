@@ -20,6 +20,7 @@ macro_rules! not_called_by_tests {
 not_called_by_tests! {
     __bun_resolver_parse_dependency @ bun_resolver
     __bun_resolver_init_package_manager @ bun_resolver
+    __bun_runtime_engine_for_c @ bun_bundler
     __bun_macro_context_call @ bun_js_parser
     __bun_jsc_wtf_string_hash @ bun_bundler
     __bun_jsc_host_builtins @ bun_bundler
@@ -54,6 +55,17 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    highway_byte_set_prefix_length
+    highway_classify_c
+    highway_cpuid
+    highway_length_ahead_of_triple
+    highway_narrow_count_char
+    highway_narrow_index_of_any_char
+    highway_narrow_index_of_char
+    highway_narrow_index_of_not_char
+    highway_narrow_last_index_of_char
+    highway_narrow_memmem
+    highway_narrow_memrmem
 }
 
 #[unsafe(no_mangle)]

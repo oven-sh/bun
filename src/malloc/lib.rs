@@ -72,3 +72,5 @@ mod thread;
 pub use capi::*;
 pub use global::Global;
 pub use options::Opt;
+#[cfg(unix)]
+pub use thread::is_thread_holding_lock;

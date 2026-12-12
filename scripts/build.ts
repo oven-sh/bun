@@ -4,7 +4,7 @@
  *   bun scripts/build.ts --profile=debug
  *   bun scripts/build.ts --profile=release
  *   bun scripts/build.ts --asan=off test foo.test.ts    # override + build + run
- *   bun scripts/build.ts --target tinycc                # build one dep
+ *   bun scripts/build.ts --target lsquic                # build one dep
  *   bun scripts/build.ts --configure-only               # make the graph, don't run it
  *   bun scripts/build.ts -- --target=browser x.ts       # `--` → rest to runtime
  *
@@ -455,7 +455,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   canary: "boolean",
   staticSqlite: "boolean",
   staticLibatomic: "boolean",
-  tinycc: "boolean",
   valgrind: "boolean",
   fuzzilli: "boolean",
   fuzzilliCompilerOnly: "boolean",
@@ -727,7 +726,7 @@ Examples:
   bun scripts/build.ts --profile=release --lto=off
   bun scripts/build.ts test foo.test.ts
   bun scripts/build.ts --profile=debug-local run script.ts
-  bun scripts/build.ts --local-deps=tinycc=~/code/tinycc test foo.test.ts
+  bun scripts/build.ts --local-deps=boringssl=~/code/boringssl test foo.test.ts
   bun scripts/build.ts --target=bun-rust
   bun scripts/build.ts --configure-only
 `;

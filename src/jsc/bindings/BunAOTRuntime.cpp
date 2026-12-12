@@ -10,6 +10,7 @@
 #include <JavaScriptCore/AOTOrderRecorder.h>
 #include <JavaScriptCore/AOTRealmStartup.h>
 #include <JavaScriptCore/AOTRuntimeDescription.h>
+#include <JavaScriptCore/ExecutableAllocator.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/MarkedBlockCage.h>
 #include <JavaScriptCore/Options.h>
@@ -396,6 +397,11 @@ extern "C" int64_t Bun__AOT__offsetInCode(const void* address)
 {
     auto offset = JSC::AOT::imageCodeOffset(address);
     return offset ? static_cast<int64_t>(*offset) : -1;
+}
+
+extern "C" bool Bun__isJITPC(void* address)
+{
+    return JSC::isJITPC(address);
 }
 
 // As CompiledFrame::decode in src/bun_core/debug.rs reads it. Negative outside compiled code.

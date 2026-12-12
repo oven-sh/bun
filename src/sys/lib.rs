@@ -5081,13 +5081,27 @@ impl DynLib {
     ///
     /// SAFETY: as [`Self::open_with_flags`].
     pub unsafe fn open(path: &[u8]) -> core::result::Result<Self, bun_errno::SystemErrno> {
+        // SAFETY: the caller's contract.
+        unsafe { Self::open_path(path, RTLD::LAZY) }
+    }
+    /// The same with `RTLD_GLOBAL`.
+    ///
+    /// SAFETY: as [`Self::open_with_flags`].
+    pub unsafe fn open_global(path: &[u8]) -> core::result::Result<Self, bun_errno::SystemErrno> {
+        // SAFETY: the caller's contract.
+        unsafe { Self::open_path(path, RTLD::LAZY | RTLD::GLOBAL) }
+    }
+    unsafe fn open_path(
+        path: &[u8],
+        flags: i32,
+    ) -> core::result::Result<Self, bun_errno::SystemErrno> {
         // The loader copies the name to the stack.
         if path.len() >= bun_paths::MAX_PATH_BYTES {
             return Err(bun_errno::SystemErrno::ENAMETOOLONG);
         }
         let path = bun_paths::Path::from(path);
         // SAFETY: the caller's contract.
-        unsafe { Self::open_with_flags(&path, RTLD::LAZY) }.ok_or(bun_errno::SystemErrno::ENOENT)
+        unsafe { Self::open_with_flags(&path, flags) }.ok_or(bun_errno::SystemErrno::ENOENT)
     }
     /// `dlopen(filename, flags)`. Windows → `LoadLibraryExW` (UTF-8 → UTF-16).
     ///
@@ -5136,6 +5150,21 @@ impl DynLib {
         let address = unsafe { dlsym(self.handle, name.as_ptr()) };
         (!address.is_null()).then_some(address)
     }
+    /// As [`Self::lookup`], without the libraries that this one depends on.
+    #[cfg(unix)]
+    pub fn lookup_own(&self, name: &ZStr) -> Option<*mut c_void> {
+        let address = self.lookup(name)?;
+        let mut info = core::mem::MaybeUninit::<libc::Dl_info>::uninit();
+        // SAFETY: `dladdr` fills `info` unless it returns zero, and `RTLD_NOLOAD` runs nothing.
+        let owner = unsafe {
+            if libc::dladdr(address, info.as_mut_ptr()) == 0 {
+                return None;
+            }
+            let path = ZStr::from_c_ptr(info.assume_init().dli_fname);
+            Self::open_with_flags(path, libc::RTLD_LAZY | libc::RTLD_NOLOAD)?
+        };
+        (owner.handle == self.handle).then_some(address)
+    }
     /// SAFETY: `T` is a pointer to what the symbol names, and is not used after `self` is dropped.
     pub unsafe fn lookup_as<T>(&self, name: &ZStr) -> Option<T> {
         const { assert!(core::mem::size_of::<T>() == core::mem::size_of::<*mut c_void>()) };
@@ -5159,12 +5188,14 @@ impl Drop for DynLib {
 pub mod RTLD {
     pub const LAZY: i32 = libc::RTLD_LAZY;
     pub const LOCAL: i32 = libc::RTLD_LOCAL;
+    pub const GLOBAL: i32 = libc::RTLD_GLOBAL;
 }
 #[cfg(windows)]
 pub mod RTLD {
     // Windows `LoadLibrary` ignores these; provided so cross-platform call
     // sites compile. Values match POSIX so any bitmask logic stays inert.
     pub const LAZY: i32 = 0x1;
+    pub const GLOBAL: i32 = 0x100;
 }
 
 // ── open helpers (posix arms) ──

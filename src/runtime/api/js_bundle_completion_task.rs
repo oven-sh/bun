@@ -1086,6 +1086,10 @@ impl JSBundleCompletionTask {
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
 
+        if let Some(compile) = &config.compile {
+            transpiler.options.target_of_c = compile.compile_target;
+        }
+
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {
             Some(compile)

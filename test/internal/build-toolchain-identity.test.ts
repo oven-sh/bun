@@ -57,10 +57,9 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
     buildDir: join(root, "build"),
     cc: clang,
     cxx: clang,
-    hostCc: clang,
     ld: join(root, "ld.lld"),
   } as Config;
-  const read = (name: "cc" | "cxx" | "hostCc" | "ld") => readFileSync(toolIdentityFile(cfg, name), "utf8");
+  const read = (name: "cc" | "cxx" | "ld") => readFileSync(toolIdentityFile(cfg, name), "utf8");
 
   const write = () => {
     const n = new Graph({ buildDir: cfg.buildDir });
@@ -72,24 +71,21 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
   // Nothing of this machine in it: the same tool gives the same file anywhere.
   expect(read("cc")).toBe("clang version 21.1.8 (https://github.com/llvm/llvm-project 2078da43e25a)\n");
   expect(read("cxx")).toBe(read("cc"));
-  expect(read("hostCc")).toBe(read("cc"));
   expect(read("ld")).toBe("LLD 23.1.1 (compatible with GNU linkers)\n");
   // No nasm on this platform: no file, and no edge that would name one.
   expect(existsSync(toolIdentityFile(cfg, "nasm"))).toBe(false);
 
   // Same tools: every file is left alone, so nothing that depends on one rebuilds.
-  const written = (["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs);
+  const written = (["cc", "cxx", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs);
   write();
-  expect((["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs)).toEqual(
-    written,
-  );
+  expect((["cc", "cxx", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs)).toEqual(written);
 
   rmSync(current);
   symlinkSync(join(root, "v23"), current, "dir");
   write();
   expect(read("cc")).toBe("clang version 23.1.1 (https://github.com/llvm/llvm-project 6dfe1677ab8d)\n");
   // The linker was not replaced: its file is untouched, and what only it produced stays.
-  expect(statSync(toolIdentityFile(cfg, "ld")).mtimeMs).toBe(written[3]);
+  expect(statSync(toolIdentityFile(cfg, "ld")).mtimeMs).toBe(written[2]);
 });
 
 test("an edge takes the identity of the tools it runs, and of no other", () => {
@@ -117,7 +113,7 @@ test("an edge takes the identity of the tools it runs, and of no other", () => {
   link(n, cfg, "exe", ["obj/a.c.o"], { flags: [], libs: [] });
 
   const identity = (tool: IdentifiedTool) => toolIdentityFile(cfg, tool);
-  const identityFiles = (["cc", "cxx", "hostCc", "nasm", "ld"] as const).map(identity);
+  const identityFiles = (["cc", "cxx", "nasm", "ld"] as const).map(identity);
   const identitiesOf = (rule: string): string[] =>
     n.edges.find(edge => edge.rule === rule)!.implicitInputs.filter(path => identityFiles.includes(path));
   expect(identitiesOf("cc")).toEqual([identity("cc")]);

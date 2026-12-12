@@ -88,6 +88,10 @@ new!(pub BUN_AOT_ORDER_OUT: string, "BUN_AOT_ORDER_OUT", {});
 new!(pub BUN_AOT_WRITES_PROGRAM_ALONE: boolean, "BUN_AOT_WRITES_PROGRAM_ALONE", { default: false });
 new!(pub BUN_DEBUG: string, "BUN_DEBUG", {});
 new!(pub BUN_DEBUG_ALL: boolean, "BUN_DEBUG_ALL", {});
+#[cfg(debug_assertions)]
+new!(pub BUN_DEBUG_C_OPTIMIZER: string, "BUN_DEBUG_C_OPTIMIZER", {});
+// Testing hook: a C function is optimized after this many turns of its loops. A call counts as 15.
+new!(pub BUN_DEBUG_C_OPTIMIZE_AFTER: unsigned, "BUN_DEBUG_C_OPTIMIZE_AFTER", { deser: { error_handling: NotSet } });
 new!(pub BUN_DEBUG_CSS_ORDER: boolean, "BUN_DEBUG_CSS_ORDER", { default: false });
 new!(pub BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: boolean, "BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE", { default: false });
 // Testing hook for `bun build --compile`: force `hostUsesNixStoreInterpreter()`
@@ -161,10 +165,11 @@ new!(pub BUN_RUNTIME_TRANSPILER_CACHE_PATH: string, "BUN_RUNTIME_TRANSPILER_CACH
 new!(pub BUN_SSG_DISABLE_STATIC_ROUTE_VISITOR: boolean, "BUN_SSG_DISABLE_STATIC_ROUTE_VISITOR", { default: false });
 new!(pub BUN_TCC_OPTIONS: string, "BUN_TCC_OPTIONS", {});
 // Standard C compiler environment variable for include paths (colon-separated).
-// Used by bun:ffi's TinyCC integration for systems like NixOS.
-platform_specific_new!(pub C_INCLUDE_PATH: string, posix = "C_INCLUDE_PATH", windows = None, {});
+// Where the C compiler looks for headers first, e.g. on NixOS.
+new!(pub C_INCLUDE_PATH: string, "C_INCLUDE_PATH", {});
+new!(pub _STDBUF_O: string, "_STDBUF_O", {});
 // Standard C compiler environment variable for library paths (colon-separated).
-// Used by bun:ffi's TinyCC integration for systems like NixOS.
+// Where the C compiler looks for libraries first, e.g. on NixOS.
 platform_specific_new!(pub LIBRARY_PATH: string, posix = "LIBRARY_PATH", windows = None, {});
 // Drain the event loop after a file's tests finish so node-style
 // `process.on('exit')` checks (e.g. common.mustCall) see completed async work.
@@ -197,6 +202,8 @@ new!(pub GITHUB_WORKSPACE: string, "GITHUB_WORKSPACE", {});
 platform_specific_new!(pub HOME: string, posix = "HOME", windows = "USERPROFILE", {});
 new!(pub HOSTALIASES: string, "HOSTALIASES", {});
 new!(pub HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET: string, "HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET", {});
+platform_specific_new!(pub INCLUDE: string, posix = None, windows = "INCLUDE", {});
+platform_specific_new!(pub LIB: string, posix = None, windows = "LIB", {});
 new!(pub IS_BUN_AUTO_UPDATE: boolean, "IS_BUN_AUTO_UPDATE", { default: false });
 new!(pub JENKINS_URL: string, "JENKINS_URL", {});
 new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});

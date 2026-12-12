@@ -1985,6 +1985,7 @@
     "aot/query-beside-data-in-test-run.test.ts",
     "aot/code-import-with-type-by-computed-name.test.ts",
     "aot/a-project-lists-a-file-that-imports-with-attributes.test.ts",
-    "aot/sorts-that-a-timeout-ends.test.ts"
+    "aot/sorts-that-a-timeout-ends.test.ts",
+    "aot/c-files.test.ts"
   ]
 }

@@ -1141,6 +1141,16 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
     });
 }
 
+/// In place of `use_image`, for a program all of which is C.
+pub fn run_without_engine() {
+    #[cfg(not(bun_hardened))]
+    write_execute::deny();
+    #[cfg(bun_hardened)]
+    if let Err(failure) = write_execute::refuse_new_executable_memory(0..0) {
+        exit_with(&sentence_of_failure(failure));
+    }
+}
+
 /// What the BUN_AOT_ variables ask for.
 #[cfg(not(bun_locked_environment))]
 mod settings_for_debugging {

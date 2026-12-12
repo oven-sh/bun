@@ -124,7 +124,8 @@ impl RootsOfFiles {
             self.named.extend(named);
             let uses = source.builtins.uses();
             self.lets_in_what_nobody_names |= uses.lets_in_what_nobody_names;
-            self.lets_it_in_beside_uses_of_files |= source.contents.names.may_go_to_loader_of_host;
+            self.lets_it_in_beside_uses_of_files |=
+                source.contents.names.may_go_to_loader_of_host || source.is_c_that_may_reach_engine;
             self.asks_module_of_host |= uses.has_module_of_host();
             self.asks_of_texts.add(&uses.asks);
         }

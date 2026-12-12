@@ -35,6 +35,7 @@ pub mod error;
 pub use error::{Error, Result};
 
 pub mod build_id;
+mod c_code;
 mod compiled_frames;
 #[cfg(all(
     target_os = "linux",
@@ -42,6 +43,9 @@ mod compiled_frames;
 ))]
 mod fault_registers;
 mod stopped_builds;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod unwind_tables;
+pub use c_code::{CCode, report_crashes_in_c};
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
@@ -590,7 +594,6 @@ mod draft {
 
         /// Posix-only
         BusError(usize),
-        /// Posix-only
         FloatingPointError(usize),
         /// Posix-only; libc/mimalloc `abort()`, `std::terminate`, etc.
         Abort,
@@ -747,6 +750,40 @@ mod draft {
         None,
     }
 
+    impl TraceSeed<'_> {
+        pub(crate) fn callers_through_libraries(self, room: &mut [usize]) -> &[usize] {
+            match self {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                TraceSeed::FaultOnStack {
+                    behind_pc, fp, sp, ..
+                } => {
+                    let pc = behind_pc.wrapping_sub(1);
+                    let at = crate::unwind_tables::Registers { pc, sp, fp };
+                    crate::c_code::callers_through_libraries(at, room)
+                }
+                _ => &room[..0],
+            }
+        }
+
+        /// The return address that the trace lacks where the function that has been called keeps no frame record.
+        pub(crate) fn caller_without_record(self) -> Option<crate::c_code::Caller> {
+            match self {
+                #[cfg(all(unix, target_arch = "x86_64"))]
+                TraceSeed::FaultOnStack { pc, fp, sp, .. } => {
+                    crate::c_code::caller_below_record(pc, sp, fp)
+                }
+                #[cfg(all(unix, not(target_arch = "x86_64")))]
+                TraceSeed::FaultOnStack { context, .. } => {
+                    return_address_at_function_entry(context).map(|it| crate::c_code::Caller {
+                        return_address: bun_core::debug::strip_return_address_signature(it),
+                        is_a_guess: false,
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
     /// A thread that has used up its stack faults on the guard page below it: at the stack pointer, or inside the frame
     /// that was just laid there. Wherever else the stack pointer stands, the memory around it is mapped.
     fn has_run_out_of_stack(reason: &CrashReason<'_>, seed: &TraceSeed<'_>) -> bool {
@@ -814,6 +851,7 @@ mod draft {
                 let _ = PANICKING.fetch_add(1, Ordering::SeqCst);
                 let addresses_in_trace: [usize; 20];
                 let trace_address_count: usize;
+                let c_frames;
 
                 {
                     let _panic_guard = PANIC_MUTEX.lock();
@@ -1006,6 +1044,9 @@ mod draft {
                         }
                     }
                     crate::stopped_builds::write_where_this_thread_stopped(writer);
+                    crate::c_code::write_work_of_this_thread(&mut |text| {
+                        let _ = writer.write_all(text);
+                    });
 
                     let mut addr_buf: [usize; 20] = [0; 20];
 
@@ -1047,8 +1088,15 @@ mod draft {
                     };
                     addresses_in_trace = addr_buf;
                     trace_address_count = trace.len();
+                    c_frames = crate::c_code::Frames::of(trace, seed);
 
-                    if debug_trace {
+                    if c_frames.have_crashed && !debug_trace {
+                        if !HAS_PRINTED_MESSAGE.swap(true, Ordering::Relaxed) {
+                            let _ = writer.write_all(
+                                b"oh no: C code has crashed. This indicates a bug in that code, or in how Bun has compiled it.\n",
+                            );
+                        }
+                    } else if debug_trace {
                         // SAFETY: single-threaded mutation under panic_mutex
                         HAS_PRINTED_MESSAGE.store(true, Ordering::Relaxed);
 
@@ -1114,6 +1162,10 @@ mod draft {
                             } else if matches!(reason, CrashReason::OutOfMemory) {
                                 if writer.write_all(
                                 b"Bun has run out of memory.\n\nTo send a redacted crash report to Bun's team,\nplease file a GitHub issue using the link below:\n\n",
+                            ).is_err() { abort(); }
+                            } else if !c_frames.is_empty() {
+                                if writer.write_all(
+                                b"Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.\n\nTo send a redacted crash report to Bun's team,\nplease file a GitHub issue using the link below:\n\n",
                             ).is_err() { abort(); }
                             } else {
                                 if writer.write_all(
@@ -1191,7 +1243,9 @@ mod draft {
                 // This is important so that we do not try to run the following reload logic twice.
                 wait_for_other_thread_to_finish_panicking();
 
-                report(trace_str_buf.const_slice());
+                if !c_frames.have_crashed {
+                    report(trace_str_buf.const_slice());
+                }
 
                 // At this point, the crash handler has performed it's job. Reset the segfault handler
                 // so that a crash will actually crash. We need this because we want the process to
@@ -1202,6 +1256,9 @@ mod draft {
                 // want another thread to interrupt the crashing of the first one.
                 reset_segfault_handler();
 
+                c_frames.write(&mut |text| {
+                    let _ = stderr_writer().write_all(text);
+                });
                 crate::compiled_frames::write_frames_on_stack(
                     &addresses_in_trace[..trace_address_count],
                     &mut |text| {
@@ -1711,10 +1768,15 @@ mod draft {
             .map(|a| std::ptr::from_ref(a))
             .unwrap_or(core::ptr::null());
         for signal in bun_core::CRASH_HANDLER_SIGNALS {
-            // SAFETY: valid sigaction pointer or null; null oldact is permitted.
+            let mut before: libc::sigaction = bun_core::ffi::zeroed();
+            // SAFETY: valid sigaction pointer or null; `before` is writable.
             unsafe {
-                libc::sigaction(signal, act_ptr, core::ptr::null_mut());
+                libc::sigaction(signal, act_ptr, &raw mut before);
             }
+            bun_core::SIGNALS_IGNORED_BY_PARENT.fetch_or(
+                u32::from(before.sa_sigaction == libc::SIG_IGN) << signal,
+                Ordering::Relaxed,
+            );
         }
         Ok(())
     }
@@ -1963,6 +2025,9 @@ mod draft {
                 let _ = writeln!(writer, "Crashed while {}", action);
             }
             crate::stopped_builds::write_where_this_thread_stopped(writer);
+            crate::c_code::write_work_of_this_thread(&mut |text| {
+                let _ = writer.write_all(text);
+            });
 
             let mut addr_buf: [usize; 20] = [0; 20];
             let idx = debug::capture_stack_trace(debug::return_address(), &mut addr_buf);
@@ -2148,6 +2213,10 @@ mod draft {
                 // `CONTEXT` layout.
                 CrashReason::IllegalInstruction(record.ExceptionAddress as usize)
             }
+            bun_sys::windows::EXCEPTION_INT_DIVIDE_BY_ZERO
+            | bun_sys::windows::EXCEPTION_INT_OVERFLOW => {
+                CrashReason::FloatingPointError(record.ExceptionAddress as usize)
+            }
             bun_sys::windows::EXCEPTION_STACK_OVERFLOW => CrashReason::StackOverflow,
             _ => return None,
         })
@@ -2193,8 +2262,11 @@ mod draft {
         let pc = record.ExceptionAddress as usize;
         let base = WINDOWS_EXE_IMAGE_BASE.load(Ordering::Relaxed);
         let end = WINDOWS_EXE_IMAGE_END.load(Ordering::Relaxed);
-        if !matches!(reason, CrashReason::StackOverflow) && base != 0 && !(base..end).contains(&pc)
-        {
+        // Bun divides 128 bits for C, which may have a `__try` for it.
+        let is_foreign = !(base..end).contains(&pc)
+            || crate::c_code::is_c_code(pc)
+            || matches!(reason, CrashReason::FloatingPointError(_));
+        if !matches!(reason, CrashReason::StackOverflow) && base != 0 && is_foreign {
             return bun_sys::windows::EXCEPTION_CONTINUE_SEARCH;
         }
 

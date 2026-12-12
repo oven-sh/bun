@@ -52,6 +52,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/c-files.test.ts": {
+    "default": 8000,
+    "asan": 32000
+  },
   "aot/console-log-of-objects-that-lost-many-keys.test.ts": {
     "default": 2500,
     "asan": 10000

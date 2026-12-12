@@ -714,6 +714,16 @@ test.concurrent.each([
     `const lock = new Lock(); process.on("exit", () => lock.hold(() => {})); lock.hold(() => exit(0).join());`,
     1,
   ],
+  [
+    "while a listening socket has the number of stdout",
+    `process.on("exit", () => {
+       require("node:fs").closeSync(1);
+       const { fd } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+       while (fd === 1 || ${isWindows}) Bun.sleepSync(1000);
+     });
+     exit(5);`,
+    5,
+  ],
 ])(
   "a thread's exit ends listeners that wait for good %s",
   async (_, source, exitCode) => {
@@ -725,6 +735,61 @@ test.concurrent.each([
       stderr: expect.stringContaining(`"exit" listeners did not finish in 10 seconds`),
       exitCode,
     });
+  },
+  60_000,
+);
+
+test.concurrent(
+  "the time that a thread's exit waits for the reader of its output does not count",
+  async () => {
+    await using all = new AsyncDisposableStack();
+    async function start(write: string, name: "stdout" | "stderr" = "stdout") {
+      const other = name === "stdout" ? "stderr" : "stdout";
+      const source = `
+        const fs = require("node:fs"), bytes = Buffer.alloc(4_000_000, "a");
+        process.on("exit", () => { process.${other}.write("!"); ${write} });
+        new Thread(() => process.exit(0));`;
+      const cmd = [bunExe(), "--useJSThreads", "-e", source];
+      const proc = all.use(Bun.spawn({ cmd, env: { ...bunEnv, ...withoutLeakCheck }, stderr: "pipe", lazy: true }));
+      const notes = proc[other].getReader();
+      expect([write, Buffer.from((await notes.read()).value ?? []).toString()]).toEqual([write, "!"]);
+      notes.releaseLock();
+      return async (exitCode: number) => {
+        const text = (await proc[name].text()).trim();
+        const note = Buffer.concat(await Array.fromAsync(proc[other])).toString();
+        expect([write, note]).toEqual([
+          write,
+          exitCode ? `error: "exit" listeners did not finish in 10 seconds\n` : "",
+        ]);
+        expect([write, text.replace(/a+/, ""), text.length, await proc.exited]).toEqual([
+          write,
+          "",
+          4_000_000,
+          exitCode,
+        ]);
+      };
+    }
+    // Its limit goes on once its output has been read.
+    const readStuck = await start(`for (console.log(String(bytes)); ; ) Bun.sleepSync(1000);`);
+    const readers = await Promise.all([
+      start(`console.log(String(bytes))`),
+      start(`console.error(String(bytes))`, "stderr"),
+      start(`process.stdout.write(bytes), console.log("")`),
+      start(`new Thread(() => console.log(String(bytes))).join()`),
+      start(`new Thread(() => void process.stdout.write(bytes)).join()`),
+      ...(isWindows
+        ? []
+        : [
+            start(`new Thread(() => void Bun.stdout.writer().write(bytes)).join()`),
+            start(`new Thread(() => void Bun.write(Bun.stdout, bytes)).join()`),
+            start(`fs.writeSync(1, bytes)`),
+            start(`Bun.spawnSync(["cat"], { stdin: bytes, stdout: "inherit" })`),
+          ]),
+    ]);
+    // Its end shows that ten seconds have passed for the others.
+    const readLast = await start(`for (fs.writeSync(1, bytes); ; ) Bun.sleepSync(1000);`);
+    await Promise.all([readStuck(1), readLast(1)]);
+    await Promise.all(readers.map(read => read(0)));
   },
   60_000,
 );

@@ -480,7 +480,7 @@ extern "C" void Bun__JSThreads__sleepUntilTerminated(VM* vm)
         Bun__JSThreads__trySleepInExit(vm, Seconds::infinity().value());
 }
 
-extern "C" void Bun__JSThreads__setAlarm(VM* vm, double seconds, void (*function)(const void*), const void* argument)
+extern "C" void Bun__JSThreads__setAlarm(VM* vm, double seconds, double (*function)(const void*), const void* argument)
 {
     vm->group()->scheduler().setAlarm(MonotonicTime::now() + Seconds(seconds), function, argument);
 }

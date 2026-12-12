@@ -696,21 +696,27 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     });
 
     test.each([
-      ["pipe", ""],
+      ["pipe", "const end = pipe[0];"],
       [
         "terminal",
-        `const master = openSync("/dev/ptmx", "r+"); libc.unlockpt(master), libc.dup2(openSync(String(libc.ptsname(master)), "w"), 2);`,
+        `const end = openSync("/dev/ptmx", "r+"); libc.unlockpt(end), libc.dup2(openSync(String(libc.ptsname(end)), "w"), 2);`,
       ],
     ])(
-      "the deadline of an exit does not wait for a full %s",
+      "the deadline of an exit waits for the reader of a full %s",
       async (_, redirect) => {
         const result = await runScript(
           `${setup()} ${redirect}
-        process.on("exit", () => { for (;;) writeSync(2, line(40)); });
+        process.on("exit", () => {
+          const text = String(Buffer.alloc(200_000, "x"));
+          // Nothing shows that the ten seconds would have run out.
+          const reader = new Thread(() => (Bun.sleepSync(12_000), read(end, text.length)));
+          writeSync(2, text);
+          console.log(reader.join() === text);
+        });
         all(() => process.exit(5));`,
           { env: { ASAN_OPTIONS: "detect_leaks=0:allow_user_segv_handler=1" } },
         );
-        expect(result).toEqual({ stdout: "", stderr: "", exitCode: 5 });
+        expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 5 });
       },
       60_000,
     );

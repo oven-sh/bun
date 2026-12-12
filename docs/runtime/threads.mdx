@@ -100,6 +100,8 @@ When there are listeners for the main thread, the exit takes these steps:
 | After 1 second   | If Bun couldn't stop the main thread, the exiting thread runs the listeners. It then gives the main thread another second to shut down.                         |
 | After 10 seconds | If the listeners haven't finished, Bun prints an error and exits with a non-zero code. This limit also covers the exiting thread's own listeners.               |
 
+The 10 seconds don't include time in which `stdout` or `stderr` isn't ready for more output, whoever wrote to it. So a listener can block on a slow reader for any time, but sleeping between retries counts once there is room. A stuck listener times out only after the reader catches up. On a socket, a hundred unread lines can be enough to delay that. On Windows, they leave out the time in writes through `console`, `process.stdout` and `process.stderr` instead. The other limits don't wait for the reader, and the exit drops what `process.stdout.write()` has only queued.
+
 Bun can't stop the main thread while it holds a `Lock`, evaluates a module that another thread waits for, or is in a native call such as `Bun.spawnSync()`. That includes `asyncHold()` calls that overlap or are never released.
 
 The other threads keep running until the listeners are done. During these steps they can change `process.exitCode` only while it is 0, and an uncaught exception in one of their callbacks sets it to 1.

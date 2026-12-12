@@ -17,6 +17,8 @@
 #include <wtf/threads/BinarySemaphore.h>
 #else
 #include <fcntl.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -75,6 +77,9 @@ public:
     }
 
     JSC::ThreadScheduler::Lane lane;
+    // Of those under the console's lock, so it is odd during one.
+    std::atomic<unsigned> startsAndEndsOfWrites { 0 };
+    std::atomic<unsigned> startsAndEndsAtLastCheck { 0 };
 
     bool isEmpty()
     {
@@ -199,6 +204,45 @@ static JSC::VM* sharedVM()
     return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
 }
 
+#if !OS(WINDOWS)
+// A program can close the descriptor, and get its number for something that is never writable.
+static bool canHaveReader(int fd)
+{
+    struct stat status;
+    if (fstat(fd, &status) || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
+        return false;
+    struct sockaddr_storage peer;
+    socklen_t length = sizeof(peer);
+    return S_ISFIFO(status.st_mode) || isatty(fd) || !getpeername(fd, reinterpret_cast<struct sockaddr*>(&peer), &length);
+}
+#endif
+
+extern "C" bool Bun__SharedStandardOutput__isFull()
+{
+    for (int fd : { 1, 2 }) {
+        auto& backlog = OutputBacklog::of(fd);
+        unsigned count = backlog.startsAndEndsOfWrites.load();
+        bool isInWrite = count % 2;
+#if OS(WINDOWS)
+        // Asking a synchronous pipe whether it has room would wait behind the write.
+        if (isInWrite)
+            return true;
+#else
+        // A reader in splice() blocks writes to a pipe that has room.
+        if (isInWrite && backlog.startsAndEndsAtLastCheck.exchange(count) == count)
+            return true;
+        // poll() does not take a terminal on macOS.
+        fd_set writable;
+        FD_ZERO(&writable);
+        FD_SET(fd, &writable);
+        struct timeval noWait = {};
+        if (!::select(fd + 1, nullptr, &writable, nullptr, &noWait) && canHaveReader(fd))
+            return true;
+#endif
+    }
+    return false;
+}
+
 extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
 {
     auto write = [&] { call(function); };
@@ -212,7 +256,10 @@ static void withLockOfStream(int fd, const ScopedLambda<void()>& function)
 {
     auto locked = [&] {
         Bun__ConsoleObject__lockStream(fd == 2);
+        auto& count = OutputBacklog::of(fd).startsAndEndsOfWrites;
+        ++count;
         function();
+        ++count;
         Bun__ConsoleObject__unlockStream(fd == 2);
     };
     JSC::VM* vm = sharedVM();

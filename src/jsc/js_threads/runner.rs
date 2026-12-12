@@ -42,6 +42,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__tryIgnoreTimeout(vm: &VM) -> bool;
     safe fn Bun__JSThreads__sleepUntilTerminated(vm: &VM);
     safe fn Bun__JSThreads__trySleepInExit(vm: &VM, seconds: f64) -> bool;
+    safe fn Bun__SharedStandardOutput__isFull() -> bool;
     fn Bun__SharedStandardOutput__writeLastWords(bytes: *const u8, length: usize);
     fn Bun__JSThreads__setAlarm(vm: &VM, seconds: f64, ring: Option<Alarm>, group: *const c_void);
     safe fn Bun__JSThreads__defersTermination(vm: &VM) -> bool;
@@ -65,7 +66,8 @@ unsafe extern "C" {
     ) -> CppTask;
 }
 
-type Alarm = unsafe extern "C" fn(*const c_void);
+/// Returns the seconds until it is to be called again, or zero.
+type Alarm = unsafe extern "C" fn(*const c_void) -> f64;
 
 /// What a root and its threads have in common. Made when the root starts its first thread.
 pub struct Group {
@@ -83,6 +85,7 @@ pub struct Group {
     /// Counts the starts and ends of that thread's writes of a fatal error.
     fatal_writes: AtomicU64,
     offer: Guarded<Offer>,
+    ticks_until_overdue: AtomicU8,
     code_if_overdue: AtomicU8,
     /// The exit code for the main thread's fatal error, or zero.
     failure_of_root: AtomicU8,
@@ -152,6 +155,7 @@ impl Group {
             exiting: AtomicU64::new(NO_THREAD),
             fatal_writes: AtomicU64::new(0),
             offer: Guarded::new(Offer::None),
+            ticks_until_overdue: AtomicU8::new(0),
             code_if_overdue: AtomicU8::new(0),
             failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
             is_exit_requested: AtomicBool::new(false),
@@ -432,16 +436,23 @@ const PATIENCE_WITH_ROOT: Duration = Duration::from_secs(1);
 /// Sets a deadline: a listener can wait for what the exiting or the main thread is in the middle of.
 // HOST_EXPORT(Bun__JSThreads__planToOfferExit, c)
 pub fn plan_to_offer_exit(vm: &VirtualMachine) {
-    const SECONDS: f64 = 10.0;
+    const SECONDS_PER_TICK: f64 = 0.1;
+    const TICKS: u8 = 100;
 
-    unsafe extern "C" fn give_up(group: *const c_void) {
+    unsafe extern "C" fn tick(group: *const c_void) -> f64 {
         // SAFETY: see below.
         let group = unsafe { &*group.cast::<Group>() };
         if *group.offer.lock() == Offer::None
             || group.is_exit_requested.load(Ordering::Acquire)
             || group.is_root_exiting.load(Ordering::Acquire)
         {
-            return;
+            return 0.0;
+        }
+        // Whoever writes: a listener can be waiting for another thread, a Worker or a child process.
+        if Bun__SharedStandardOutput__isFull()
+            || group.ticks_until_overdue.fetch_sub(1, Ordering::SeqCst) > 1
+        {
+            return SECONDS_PER_TICK;
         }
         let text = b"error: \"exit\" listeners did not finish in 10 seconds\n";
         // SAFETY: it is static.
@@ -454,10 +465,11 @@ pub fn plan_to_offer_exit(vm: &VirtualMachine) {
         return;
     }
     (group.code_if_overdue).store(vm.exit_handler.exit_code.get().max(1), Ordering::SeqCst);
+    group.ticks_until_overdue.store(TICKS, Ordering::SeqCst);
+    *group.offer.lock() = Offer::Planned;
     let argument = Arc::as_ptr(group).cast();
     // SAFETY: the root has the group until it has destroyed its `JSC::VM`, which joins the monitor.
-    unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), SECONDS, Some(give_up), argument) };
-    *group.offer.lock() = Offer::Planned;
+    unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), SECONDS_PER_TICK, Some(tick), argument) };
 }
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {

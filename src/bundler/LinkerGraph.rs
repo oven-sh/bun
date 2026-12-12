@@ -159,6 +159,8 @@ pub mod js_meta {
         pub(crate) needs_string_exports: bool,
         /// Entry points are linked together, so one of them may also be a part of another.
         pub(crate) is_imported: bool,
+        /// A `require()` in a `try` block loads this file, directly or through other files.
+        pub(crate) is_required_in_try: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;

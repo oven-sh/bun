@@ -80,6 +80,7 @@ pub(crate) fn scan_imports_and_exports(
         let dyn_ref_aliases = meta.dynamic_import_referenced_aliases;
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
         let code_splitting = this.graph.code_splitting;
+        let mut required_in_try: Vec<IndexInt> = Vec::new();
 
         // Step 1: Figure out what modules must be CommonJS
         for source_index_ in &reachable {
@@ -325,6 +326,9 @@ pub(crate) fn scan_imports_and_exports(
                     // unless a split `require()` loads the file at runtime as its own
                     // chunk (no wrapper, the same as a cross-chunk `import()` below).
                     {
+                        if (record.flags).contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS) {
+                            required_in_try.push(record.source_index.get());
+                        }
                         if !is_external_dynamic_import(
                             code_splitting,
                             entry_point_kinds,
@@ -407,6 +411,18 @@ pub(crate) fn scan_imports_and_exports(
                     || output_format == Format::Esm)
             {
                 meta.flags[id].wrap = WrapKind::Cjs;
+            }
+        }
+
+        while let Some(id) = required_in_try.pop() {
+            if let Some(flags) = meta.flags.get_mut(id as usize)
+                && !core::mem::replace(&mut flags.is_required_in_try, true)
+            {
+                for record in ast.import_records[id as usize].as_slice() {
+                    if record.source_index.is_valid() && record.kind != ImportKind::Dynamic {
+                        required_in_try.push(record.source_index.get());
+                    }
+                }
             }
         }
 

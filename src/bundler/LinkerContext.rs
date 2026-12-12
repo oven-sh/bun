@@ -2689,6 +2689,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
+    pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
+        if !self.graph.meta.items_flags()[source_index].is_required_in_try {
+            self.cjs_runtime_ref
+        } else if self.options.profiler_names {
+            self.runtime_function(b"__commonJSRetry")
+        } else {
+            self.runtime_function(b"__commonJSRetryMin")
+        }
+    }
+
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped
     /// file and records its part index.
     pub(crate) fn create_wrapper_for_file(
@@ -2713,22 +2724,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             // dependencies and let the general-purpose reachability analysis take care
             // of it.
             WrapKind::Cjs => {
-                let common_js_parts =
-                    self.top_level_symbols_to_parts_for_runtime(self.cjs_runtime_ref);
-
-                // Note: the inner loop is intentionally a no-op
-                // (`if r#ref.eql(...) continue;` only).
-                for &part_id in common_js_parts {
-                    let runtime_parts =
-                        self.graph.ast.items_parts()[Index::RUNTIME.get() as usize].as_slice();
-                    let part: &Part = &runtime_parts[part_id as usize];
-                    let symbol_refs = part.symbol_uses.keys();
-                    for r#ref in symbol_refs {
-                        if *r#ref == self.cjs_runtime_ref {
-                            continue;
-                        }
-                    }
-                }
+                let cjs_runtime_ref = self.cjs_runtime_ref_for(source_index as usize);
+                let common_js_parts = self.top_level_symbols_to_parts_for_runtime(cjs_runtime_ref);
 
                 // generate a dummy part that depends on the "__commonJS" symbol.
                 let dependencies: DependencyList =
@@ -2787,7 +2784,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         .generate_symbol_import_and_use(
                             source_index,
                             part_index,
-                            self.cjs_runtime_ref,
+                            cjs_runtime_ref,
                             1,
                             crate::Index::RUNTIME,
                         )

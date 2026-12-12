@@ -298,6 +298,26 @@ describe("bundler", () => {
     },
     run: true,
   });
+  for (const minifyIdentifiers of [false, true]) {
+    itBundled(`extra/CJSThatThrewRunsAgain${minifyIdentifiers ? "Minify" : ""}`, {
+      files: {
+        "in.js": `
+          for (let i = 0; i < 4; i++) {
+            try { console.log(require('./outer').runs) } catch (e) { console.log(e.message) }
+          }
+        `,
+        "outer.js": `exports.runs = require('./inner').runs`,
+        "inner.js": `
+          require('./outer')
+          exports.counter = (exports.counter | 0) + 1
+          exports.runs = globalThis.runs = (globalThis.runs | 0) + 1
+          if (runs < 3) throw new Error('stop' + exports.counter)
+        `,
+      },
+      minifyIdentifiers,
+      run: { stdout: "stop1\nstop1\n3\n3" },
+    });
+  }
   itBundled("extra/CJSSelfExport1", {
     files: {
       "in.js": `exports.foo = 123; const out = require('./in'); if (out.__esModule || out.foo !== 123) throw 'fail'`,

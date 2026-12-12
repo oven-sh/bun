@@ -174,7 +174,7 @@ For reproducible installs, use `--frozen-lockfile`. Bun installs the exact versi
 bun install --frozen-lockfile
 ```
 
-The install fails when an edit to `package.json` adds a package, removes one or changes a version. The error names the first dependency that changed. Run `bun install` and commit the new `bun.lock` to fix it. Edits that keep every package at its locked version are fine, such as changing `^1.0.0` to `>=1.0.0`, moving a dependency to another group, or changing a workspace's `version` or `scripts`.
+The install fails when an edit to `package.json` adds a package, removes one or changes a version. If a dependency of the root or of a workspace is the reason, the error names it. Run `bun install` and commit the new `bun.lock` to fix it. Edits that keep every package at its locked version are fine, such as changing `^1.0.0` to `>=1.0.0`, moving a dependency to another group, or changing a workspace's `version` or `scripts`.
 
 Bun doesn't turn on `--frozen-lockfile` in CI by itself. Pass the flag or use `bun ci`. To check the lockfile without installing anything, run `bun install --frozen-lockfile --dry-run`.
 

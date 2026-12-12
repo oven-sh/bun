@@ -753,13 +753,12 @@ pub fn install_with_manager(
     {
         'frozen_lockfile: {
             let mut changed_section = frozen_changed_section(manager, root_package_json_path);
+            // Only an install stores a hash in bun.lockb. The hash covers lifecycle scripts too.
+            let compares_folders = load_result.loaded_from_text_lockfile()
+                || load_result.migrated_from().is_some()
+                || manager.lockfile.meta_hash == [0; 32];
             if changed_section.is_none() {
-                // Only an install stores a hash in bun.lockb. The hash covers lifecycle scripts
-                // too.
-                let same_packages = if load_result.loaded_from_text_lockfile()
-                    || load_result.migrated_from().is_some()
-                    || manager.lockfile.meta_hash == [0; 32]
-                {
+                let same_packages = if compares_folders {
                     bun_core::handle_oom(Lockfile::eql(
                         &manager.lockfile,
                         &lockfile_before_clean,
@@ -780,17 +779,27 @@ pub fn install_with_manager(
                 }
             }
 
-            if changed_section.is_none() && manager.summary.first_change.is_some() {
-                changed_section = Some("dependencies");
-            }
             if log_level != Options::LogLevel::Silent {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> lockfile had changes, but lockfile is frozen"
                 );
+                let changed_dependency = if changed_section.is_none() {
+                    manager.summary.first_change(
+                        &direct_deps_before,
+                        &lockfile_before_clean,
+                        &manager.lockfile,
+                        compares_folders,
+                    )
+                } else {
+                    None
+                };
+                if changed_dependency.is_some() {
+                    changed_section = Some("dependencies");
+                }
                 if let Some(section) = changed_section {
                     let lockfile_name = loaded_lockfile_name(&load_result);
-                    match &manager.summary.first_change {
-                        Some(change) if section == "dependencies" => {
+                    match &changed_dependency {
+                        Some(change) => {
                             bun_core::note!(
                                 "{} in package.json changed since {} was saved: {}",
                                 section,
@@ -798,7 +807,7 @@ pub fn install_with_manager(
                                 change
                             );
                         }
-                        _ => {
+                        None => {
                             bun_core::note!(
                                 "{} in package.json changed since {} was saved",
                                 section,

@@ -64,6 +64,14 @@ impl DirectDependencies {
         out
     }
 
+    /// How many dependencies of the root and of the workspaces had `package` when the lockfile was
+    /// loaded.
+    pub(crate) fn loaded_dependents(&self, package: PackageID) -> usize {
+        (self.rows.iter())
+            .filter(|&&(_, _, resolved)| resolved == package)
+            .count()
+    }
+
     /// Edges on the previous package of a moved direct dependency follow it if their range allows.
     pub fn redirect_dependents(&self, lockfile: &mut Lockfile, direct_only: bool) {
         if self.owners.is_empty() || lockfile.loaded_package_count == 0 {

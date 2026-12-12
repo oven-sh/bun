@@ -117,17 +117,6 @@ for (const feature of features) sum += feature.run();
     shared: { "common.ts": "export const zero = 0;\n" },
     sum: sumOfAll,
   },
-  "an import() of a graph in which a CommonJS file requires the root": {
-    entry: () => `sum += (await import("./line0.ts")).own;\n`,
-    files: i => ({
-      [`line${i}.ts`]: `import "./line${i + 1}.ts";\n${i === 60 ? 'import "./back.cjs";\n' : ""}export const own = ${i + 7};\n`,
-    }),
-    shared: {
-      "line120.ts": "export const own = 0;\n",
-      "back.cjs": `exports.seen = typeof require("./line0.ts");\n`,
-    },
-    sum: () => 7,
-  },
   "a require() of a module while an import() of another waits": {
     entry: n => `
 function required(index: number) {

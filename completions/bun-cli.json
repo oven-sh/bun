@@ -4663,14 +4663,14 @@
         },
         {
           "name": "dts",
-          "description": "Write declaration files (.d.ts), and each output file with its types kept (.aot.ts, experimental), to --outdir. Implies --check",
+          "description": "Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check",
           "hasValue": false,
           "required": false,
           "multiple": false
         },
         {
           "name": "library",
-          "description": "(EXPERIMENTAL) Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
+          "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
           "hasValue": false,
           "required": false,
           "multiple": false

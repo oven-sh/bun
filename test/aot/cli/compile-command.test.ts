@@ -142,7 +142,7 @@ const experimentalFlags: Record<string, string[]> = {
   "": ["--aot"],
   run: ["--aot"],
   test: [],
-  build: ["--aot", "--trim", "--library", "--app"],
+  build: ["--aot", "--trim", "--app"],
   compile: ["--aot", "--trim", "--app"],
 };
 

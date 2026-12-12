@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d4ec546d111b3d72e8341e12a5b81b648b557158f590e298bafc5df713682c67.
+// Written against that file with the SHA-256 fc85cbf51e2ee4b63d43e52fc0cd79dc8d9c695fa7b7843711547208ff114a90.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -15,6 +15,7 @@ const {
   startPerf,
   stopPerf,
   builtinChannel,
+  optionOf,
 } = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
@@ -53,6 +54,7 @@ const finished = require("internal/streams/end-of-stream");
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectKeys = Object.keys;
+const ObjectPrototypePropertyIsEnumerable = Object.prototype.propertyIsEnumerable;
 const NumberIsFinite = Number.isFinite;
 const ArrayIsArray = Array.isArray;
 
@@ -510,6 +512,16 @@ function ClientRequest(
     protocol === "https:" &&
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
+  ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  // The Agent spreads its options over the request's, so only a callback that a spread copies replaces this one.
+  if (
+    optionOf(options, "pskCallback") &&
+    protocol === "https:" &&
+    !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }

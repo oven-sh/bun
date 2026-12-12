@@ -814,6 +814,8 @@ each read. With `ignoresAssignment: true`, assigning to a getter without a sette
 With `alsoOnPrototype: true`, in a class with `nodeInvalidThis`, the prototype has a getter of `own` too, and it returns
 `false` for what is no instance.
 
+With `staticAfterPrototype: true` on the class, the properties of `static` come after `prototype`, as in JavaScript.
+
 `{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the
 crate of the class.
 

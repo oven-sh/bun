@@ -11,6 +11,7 @@ const {
   startPerf,
   stopPerf,
   builtinChannel,
+  optionOf,
 } = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
@@ -47,6 +48,7 @@ const finished = require("internal/streams/end-of-stream");
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectKeys = Object.keys;
+const ObjectPrototypePropertyIsEnumerable = Object.prototype.propertyIsEnumerable;
 const NumberIsFinite = Number.isFinite;
 const ArrayIsArray = Array.isArray;
 
@@ -376,6 +378,16 @@ function ClientRequest(input?, options?, cb?): void {
     protocol === "https:" &&
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
+  ) {
+    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+  }
+
+  // The same mark keeps what this request's key established out of the Agent's pools and sessions.
+  // The Agent spreads its options over the request's, so only a callback that a spread copies replaces this one.
+  if (
+    optionOf(options, "pskCallback") &&
+    protocol === "https:" &&
+    !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
     options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
   }

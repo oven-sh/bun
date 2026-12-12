@@ -793,8 +793,7 @@ impl BlobExt for Blob {
         let mut ct = Vec::with_capacity(CONTENT_TYPE_PREFIX.len() + boundary.len());
         ct.extend_from_slice(CONTENT_TYPE_PREFIX);
         ct.extend_from_slice(boundary);
-        blob.content_type
-            .set(BlobContentType::Owned(std::sync::Arc::from(ct)));
+        blob.content_type.set(BlobContentType::owned(ct));
         blob.content_type_was_set.set(true);
 
         Ok(blob)
@@ -4620,8 +4619,7 @@ pub(crate) fn from_bytes_with_type(
     let blob = from_bytes(global_this, bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
-        blob.content_type
-            .set(BlobContentType::Owned(mime_slice.into()));
+        blob.content_type.set(BlobContentType::owned(mime_slice));
         blob.content_type_was_set.set(true);
     }
     blob
@@ -4661,8 +4659,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
         let blob = Blob::init_with_store(store, global_this);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {
-            blob.content_type
-                .set(BlobContentType::Owned(mime_slice.into()));
+            blob.content_type.set(BlobContentType::owned(mime_slice));
             blob.content_type_was_set.set(true);
         }
         Blob::new(blob)

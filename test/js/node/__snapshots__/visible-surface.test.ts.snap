@@ -2086,7 +2086,7 @@ net[Server][prototype][getsockname]: function function name="getsockname" length
 net[Server][prototype][getsockname][length] c-- number
 net[Server][prototype][getsockname][name] c-- string
 net[Server][prototype][Symbol(kForeignListener)] cew function
-net[Server][prototype][Symbol(kForeignListener)]: function function name="" length=3 above=Function extensible=true
+net[Server][prototype][Symbol(kForeignListener)]: function function name="" length=4 above=Function extensible=true
 net[Server][prototype][Symbol(kForeignListener)][length] c-- number
 net[Server][prototype][Symbol(kForeignListener)][name] c-- string
 net[Server][prototype][Symbol(Symbol.asyncDispose)] cew function
@@ -3523,11 +3523,11 @@ util[TextEncoder][prototype][encodeInto] cew function
 util[TextEncoder][prototype][encodeInto]: function native name="encodeInto" length=2 above=Function extensible=true
 util[TextEncoder][prototype][encodeInto][length] c-- number
 util[TextEncoder][prototype][encodeInto][name] c-- string
-util[TextEncoder][prototype][Symbol(Symbol.toStringTag)] c-- string
 util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
 util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="[nodejs.util.inspect.custom]" length=2 above=Function extensible=true
 util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 util[TextEncoder][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
+util[TextEncoder][prototype][Symbol(Symbol.toStringTag)] c-- string
 util[MIMEType] cew function
 util[MIMEType]: function native name="MIMEType" length=1 above=Function extensible=true
 util[MIMEType][length] c-- number

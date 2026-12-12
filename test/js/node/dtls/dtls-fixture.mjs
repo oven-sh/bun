@@ -738,8 +738,8 @@ export const cases = {
     for (const [psk, expected] of [
       [() => 42, /must return an object/],
       [() => ({ key }), /string 'identity'/],
-      [() => ({ identity: "x".repeat(129), key }), /identity is too long/],
-      [() => ({ identity: "a", key: Buffer.alloc(257) }), /key is too long/],
+      [() => ({ identity: "x".repeat(257), key }), /identity is too long/],
+      [() => ({ identity: "a", key: Buffer.alloc(513) }), /key is too long/],
       [() => ({ identity: "a\0b", key }), /null bytes/],
       [
         () => {

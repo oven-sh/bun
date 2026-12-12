@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7ea0d6cf8a017df30eb4843b5e7ad1834237617c5a8b98a36bab779b4eb3d57a.
+// Written against that file with the SHA-256 a634eefae3a2bc990da0ee70d1fec56dd908807d9e125909d2d8e9895c1bd37f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -20,7 +20,7 @@ export default {
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
-  // `{ pskCallback, pskIdentityHint }` on a tls.Server or a TLSSocket that was given them.
+  // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
   kPsk: Symbol("kPsk"),
   // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
   kRealListen: Symbol("kRealListen"),
@@ -88,7 +88,12 @@ export default {
   partsOfTLS:
     | (Pick<
         $BunModules["internal/tls"],
-        "getSessionForReuse" | "hasStreamMethods" | "tlsHandshakeError" | "wrapSessionState"
+        | "askPskCallback"
+        | "getSessionForReuse"
+        | "hasStreamMethods"
+        | "isValidPskIdentityHint"
+        | "tlsHandshakeError"
+        | "wrapSessionState"
       > & {
         callbacks(): typeof import("internal/tls_callbacks").default;
         acceptedTransport(): typeof import("internal/net/accepted_transport").default;

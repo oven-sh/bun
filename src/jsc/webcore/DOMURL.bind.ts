@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import * as table from "../../codegen/builtins/lib.ts";
 import { createObjectURL, revokeObjectURL } from "../../runtime/webcore/ObjectURLRegistry.bind.ts";
 
 export default b.module({ rustPath: "crate::webcore::dom_url" });
@@ -59,7 +60,8 @@ export const URLSearchParamsIterator = b.class({
 
 export const previewURLSearchParamsIterator = b.fn({
   args: { value: b.any },
-  returns: b.any,
+  returns: b.any.returning(table.plainData.fresh.spec, "undefined"),
+  uses: { value: [table.readsContents()] },
   rustPath: "crate::webcore::URLSearchParamsIterator::preview",
   ...heap,
 });

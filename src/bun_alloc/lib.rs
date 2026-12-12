@@ -113,6 +113,24 @@ pub mod default_alloc {
         }
     }
 
+    /// Zeros, at a multiple of `align`, which is a power of two.
+    #[cfg(bun_hardened_malloc)]
+    pub(crate) fn zalloc_aligned(size: usize, align: usize) -> *mut c_void {
+        if cfg!(bun_asan) {
+            let mut block = core::ptr::null_mut();
+            // SAFETY: the alignment is a power of two and a multiple of a pointer's size, and a block that was allocated has `size` bytes.
+            unsafe {
+                if libc::posix_memalign(&raw mut block, align.max(size_of::<usize>()), size) != 0 {
+                    return core::ptr::null_mut();
+                }
+                block.write_bytes(0, size);
+            }
+            block
+        } else {
+            crate::mimalloc::mi_zalloc_auto_align(size, align)
+        }
+    }
+
     /// # Safety
     /// `ptr` must be null or a live allocation from the default allocator.
     #[inline]
@@ -384,6 +402,99 @@ macro_rules! oom_from_alloc {
             fn from(_: $crate::AllocError) -> Self { <$t>::OutOfMemory }
         }
     )+ };
+}
+
+#[cfg(bun_hardened_malloc)]
+use mimalloc::MI_MAX_ALIGN_SIZE;
+
+/// A `Box` for a value that has bytes of input in it, such as the state of a hash. With `bun_hardened_malloc` it lies outside of the domain of Rust's
+/// objects, among what C allocates: `GlobalAlloc` would take it for an object, by its alignment.
+#[cfg(not(bun_hardened_malloc))]
+pub type ApartBox<T> = Box<T>;
+
+#[cfg(bun_hardened_malloc)]
+pub struct ApartBox<T>(core::ptr::NonNull<T>);
+
+/// Zeros for a `T` in an [`ApartBox`], if there is memory.
+#[cfg(not(bun_hardened_malloc))]
+pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+    Box::try_new_zeroed().ok()
+}
+
+#[cfg(bun_hardened_malloc)]
+pub use apart_box::try_apart_zeroed;
+
+#[cfg(bun_hardened_malloc)]
+mod apart_box {
+    use super::{ApartBox, MI_MAX_ALIGN_SIZE, default_alloc};
+    use core::mem::MaybeUninit;
+    use core::ops::{Deref, DerefMut};
+    use core::ptr::NonNull;
+
+    impl<T> ApartBox<T> {
+        pub fn new(value: T) -> Self {
+            const { assert!(size_of::<T>() > 0 && align_of::<T>() <= MI_MAX_ALIGN_SIZE) };
+            let Some(block) = NonNull::new(default_alloc::malloc(size_of::<T>()).cast::<T>())
+            else {
+                crate::out_of_memory()
+            };
+            // SAFETY: the block was just allocated, with the size of `T` and at least its alignment.
+            unsafe { block.write(value) };
+            Self(block)
+        }
+    }
+
+    pub fn try_apart_zeroed<T>() -> Option<ApartBox<MaybeUninit<T>>> {
+        const { assert!(size_of::<T>() > 0) };
+        NonNull::new(default_alloc::zalloc_aligned(size_of::<T>(), align_of::<T>()).cast())
+            .map(ApartBox)
+    }
+
+    impl<T> ApartBox<MaybeUninit<T>> {
+        /// # Safety
+        /// As for `Box::assume_init`.
+        pub unsafe fn assume_init(self) -> ApartBox<T> {
+            ApartBox(core::mem::ManuallyDrop::new(self).0.cast())
+        }
+    }
+
+    impl<T> Deref for ApartBox<T> {
+        type Target = T;
+        #[inline]
+        fn deref(&self) -> &T {
+            // SAFETY: the value was written by `new`, or (of `MaybeUninit`) needs no writing, and it lives until `drop`.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl<T> DerefMut for ApartBox<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as in `deref`, and `self` is the only owner.
+            unsafe { self.0.as_mut() }
+        }
+    }
+
+    impl<T> Drop for ApartBox<T> {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner. The block came from `default_alloc`.
+            unsafe {
+                self.0.drop_in_place();
+                default_alloc::free(self.0.as_ptr().cast());
+            }
+        }
+    }
+
+    impl<T: Clone> Clone for ApartBox<T> {
+        fn clone(&self) -> Self {
+            Self::new((**self).clone())
+        }
+    }
+
+    // SAFETY: it owns a `T`, as a `Box` does.
+    unsafe impl<T: Send> Send for ApartBox<T> {}
+    // SAFETY: as above.
+    unsafe impl<T: Sync> Sync for ApartBox<T> {}
 }
 
 // ──────────────────────────────────────────────────────────────────────────

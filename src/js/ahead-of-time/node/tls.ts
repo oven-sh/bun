@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ce78ab828f9c11cb546647b72975b59b92ca9121c36dfbbfe9a23499722f389c.
+// Written against that file with the SHA-256 965212ea0a724c4241246f600e0d1ad87b09ebc169a4d382d8f3946ffe6ffcec.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -29,6 +29,9 @@ const {
   normalizePemKeyOption,
   packCertificateCompression,
   processPfxOptions,
+  readPskOptions,
+  askPskCallback,
+  isValidPskIdentityHint,
   readSecureContextOptions,
   stripTls13CipherNames,
   validateSecureContextOptions,
@@ -50,8 +53,10 @@ const {
 const { Server: NetServer, Socket: NetSocket } = net;
 const netSymbols = require("internal/net/symbols");
 netSymbols.partsOfTLS = {
+  askPskCallback,
   getSessionForReuse,
   hasStreamMethods,
+  isValidPskIdentityHint,
   tlsHandshakeError: require("internal/tls").tlsHandshakeError,
   wrapSessionState,
   callbacks: () => require("internal/tls_callbacks"),
@@ -272,6 +277,7 @@ function getCipherListSelectors() {
       "aDSS",
       "DSS",
       "kPSK",
+      "kECDHEPSK",
       "aPSK",
       "AES",
       "AES128",
@@ -728,14 +734,6 @@ function takeServerCallbacks(target, options) {
   }
 }
 
-function takePskOptions(target, options, prefix) {
-  const pskCallback = optionOf(options, "pskCallback");
-  const pskIdentityHint = optionOf(options, "pskIdentityHint");
-  if (pskCallback) validateFunction(pskCallback, `${prefix}pskCallback`);
-  if (pskIdentityHint && (pskCallback || prefix)) validateString(pskIdentityHint, "options.pskIdentityHint");
-  if (pskCallback) target[kPsk] = { pskCallback, pskIdentityHint };
-}
-
 function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
   this[kAcceptedTLS] = null;
   this[ksecureContext] = undefined;
@@ -815,7 +813,8 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
 
   // They mean nothing to a client, so Node doesn't look at a client's.
   if (isServer) takeServerCallbacks(this, options);
-  takePskOptions(this, options, "");
+
+  const psk = (this[kPsk] = readPskOptions(options, false));
 
   const { ALPNProtocols, secureContext } = options;
   if (ALPNProtocols) {
@@ -836,8 +835,8 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       checkCipherMatch(ciphers);
     }
   }
-  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs.
-  this[ksecureContext] = secureContext || newSecureContext(options, true, true);
+  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs. So does a PSK server: the digest names no callback, and a resumed session asks none.
+  this[ksecureContext] = secureContext || newSecureContext(options, !(isServer && psk), true);
   if (!secureContext) this[kservername] = options.servername;
   this.secureConnecting = true;
   const checkServerIdentityOption = options.checkServerIdentity;
@@ -1213,10 +1212,10 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   }
   if (options != null) {
     takeServerCallbacks(this, options);
-    takePskOptions(this, options, "options.");
     const enableTrace = optionOf(options, "enableTrace");
     if (enableTrace != null) this[kEnableTrace] = enableTrace;
   }
+  const psk = options != null ? readPskOptions(options, true) : undefined;
 
   // The listener belongs on "secureConnection", not "connection": do not let
   // the net.Server constructor register it.
@@ -1324,7 +1323,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
         ca,
         crl: given.crl,
         allowPartialTrustChain: !!given.allowPartialTrustChain,
-        sessionIdContext: given.sessionIdContext ?? defaultSessionIdContext(),
+        // Without one, us_ssl_on_psk turns resumption off.
+        sessionIdContext: given.sessionIdContext ?? (psk ? undefined : defaultSessionIdContext()),
         sessionTimeout: given.sessionTimeout,
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1482-L1483: omitting it keeps the previous keys
         ticketKeys: given.ticketKeys || this.ticketKeys,
@@ -1358,7 +1358,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       contextOptions = staged;
       ObjectAssign(this, staged);
     }
-    this._sharedCreds = isContext ? options : own;
+    this._sharedCreds = isContext && !psk ? options : own;
   };
 
   this[buntls] = function (host) {
@@ -1370,6 +1370,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
         requestCert: this._requestCert,
         ALPNProtocols: this.ALPNProtocols,
         contexts,
+        [kPsk]: psk,
       },
       TLSSocket as unknown as $Node.SocketConstructor,
     ];
@@ -1394,13 +1395,14 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       secureContext: this._sharedCreds,
       isServer: true,
       server: this,
-      ...this[kPsk],
       enableTrace: this[kEnableTrace],
       requestCert: this._requestCert,
       rejectUnauthorized: this._rejectUnauthorized,
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
+      pskCallback: psk?.callback,
+      pskIdentityHint: psk?.identityHint,
     });
     wrapped._requestCert = this._requestCert;
     wrapped._rejectUnauthorized = this._rejectUnauthorized;
@@ -1544,6 +1546,7 @@ function connect(...args: unknown[]) {
     ALPNProtocols: options.ALPNProtocols,
     rejectUnauthorized,
     isServer: false,
+    pskIdentityHint: undefined,
   };
   if (!ObjectPrototypeHasOwnProperty.$call(options, "ciphers") || connectOptions.ciphers == null) {
     connectOptions.ciphers = getDefaultCiphers();

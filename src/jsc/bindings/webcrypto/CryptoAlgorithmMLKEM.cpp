@@ -150,7 +150,7 @@ void CryptoAlgorithmMLKEM::decapsulate(Ref<CryptoKey>&& key, Vector<uint8_t>&& c
     }
     sharedKey.shrink(sharedKeyLength);
 
-    callback(sharedKey);
+    callback(WTF::move(sharedKey));
 }
 
 } // namespace WebCore

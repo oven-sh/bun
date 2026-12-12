@@ -151,7 +151,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tls`](https://nodejs.org/api/tls.html)
 
-🟡 `pskCallback` works up to TLS 1.2. The handshake does not wait for the callback of `'newSession'`. `--tls-cipher-list` is accepted and has no effect. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
+🟡 The handshake does not wait for the callback of `'newSession'`. `--tls-cipher-list` is accepted and has no effect. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information. `pskCallback` works up to TLS 1.2. To use it, set `maxVersion: "TLSv1.2"` and select the PSK suites with `ciphers`, for example `ciphers: "PSK"`. TLS 1.3 never asks for the key, so without `maxVersion` a server that has a certificate, its own or one selected by SNI, also accepts clients that have no key. A PSK handshake carries no certificate, so pass the client `checkServerIdentity: (host, cert) => (cert.raw ? tls.checkServerIdentity(host, cert) : undefined)`. A PSK does not satisfy `requestCert`. A resumed session does not call `pskCallback`, so a server that has one resumes no sessions, from a ticket or from `'resumeSession'`, unless its context has a `sessionIdContext`. It then resumes only sessions issued under that `sessionIdContext` for the same server name. A key holds up to 512 bytes. An identity or a `pskIdentityHint` holds up to 256 bytes.
 
 ### [`node:util`](https://nodejs.org/api/util.html)
 
@@ -199,7 +199,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:dtls`](https://github.com/nodejs/node/blob/main/doc/api/dtls.md)
 
-🟢 Implemented. Needs `--experimental-dtls`, as in Node.js. The cipher suites are those of BoringSSL: there are no CCM or DHE suites, the PSK suites are `ECDHE-PSK-CHACHA20-POLY1305` and those with AES-CBC-SHA, and `@SECLEVEL` is refused. A PSK identity has at most 128 bytes and a key 256. A peer that asks to renegotiate ends the session, and a message that arrives before the last flight of the handshake is dropped. `onkeylog` is not called for the step at which a handshake fails. Servers that share `ticketKeys` resume each other's sessions only if their `cert`, `ca`, `psk` and verification options are the same. `bun build --compile --aot` does not support the module.
+🟢 Implemented. Needs `--experimental-dtls`, as in Node.js. The cipher suites are those of BoringSSL: there are no CCM or DHE suites, the PSK suites are `ECDHE-PSK-CHACHA20-POLY1305` and those with AES-CBC-SHA, and `@SECLEVEL` is refused. A PSK identity has at most 256 bytes and a key 512. A peer that asks to renegotiate ends the session, and a message that arrives before the last flight of the handshake is dropped. `onkeylog` is not called for the step at which a handshake fails. Servers that share `ticketKeys` resume each other's sessions only if their `cert`, `ca`, `psk` and verification options are the same. `bun build --compile --aot` does not support the module.
 
 ### [`node:sea`](https://nodejs.org/api/single-executable-applications.html)
 

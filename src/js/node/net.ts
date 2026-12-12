@@ -191,6 +191,7 @@ interface InternalSocketHandler<Data> extends SocketHandler<Data> {
     servername: string | undefined,
     protocolsWire: Uint8Array,
   ): string | false | undefined;
+  pskCallback?(socket: Socket<Data>, peerName: string | null): object | undefined;
   serverName?(
     server: ServerInstance | TLSSocketInstance,
     servername: string,
@@ -313,6 +314,7 @@ const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred")
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
+const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const isOwnedByHTTP = $bindgen("socket_body.bind.ts", "isOwnedByHTTP");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
@@ -663,6 +665,16 @@ function writeAfterFIN(chunk, encoding, cb) {
 
   return false;
 }
+// False if it has failed the connection.
+function startPsk(self, socket) {
+  const identityHint = self[kPsk]?.identityHint;
+  if (identityHint === undefined) return true;
+  if (require("internal/tls").isValidPskIdentityHint(identityHint) && usePsk(socket, identityHint)) return true;
+  SocketHandlers.error.$call(socket, socket, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
+  // destroy() closes `_handle` once the error is emitted. An fd upgrade assigns that after `open`.
+  if (self._handle !== socket) socket.close();
+  return false;
+}
 // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
 function startNameCheckInHandshake(self, socket) {
   const options = self[bunTLSConnectOptions];
@@ -679,7 +691,6 @@ function startNameCheckInHandshake(self, socket) {
 }
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/tls/wrap.js#L984-L1058
 function startTLSCallbacks(self, handle) {
-  const psk = self[kPsk];
   let sessions = false;
   let ocsp = false;
   if (!self.isServer) {
@@ -692,7 +703,7 @@ function startTLSCallbacks(self, handle) {
     }
   }
   if (self[kEnableTrace]) require("internal/tls_callbacks").enableTrace(handle);
-  if (sessions || ocsp || psk) require("internal/tls_callbacks").enable(self, handle, sessions, ocsp, psk);
+  if (sessions || ocsp) require("internal/tls_callbacks").enable(handle, sessions, ocsp);
 }
 // An end() from inside the handshake waits for the handshake, like one behind a write.
 function leaveHandshakeCallback(self, hadWrite) {
@@ -1125,6 +1136,23 @@ const SocketHandlers = {
     }
     return result;
   },
+  // What it throws goes to `error`.
+  pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
+    const self = socket.data;
+    const psk = self?.[kPsk];
+    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (!psk || self.destroyed || !self._handle || isOfEarlierConnection(self, socket)) return;
+    if (self.isServer) self.servername = socket.getServername();
+    const hadWrite = self[kPreHandshakeWrite];
+    self[kPreHandshakeWrite] = true;
+    try {
+      const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
+      // The close of a transport comes later. A client's can be that of an earlier connection.
+      return self.destroyed || (self.isServer && self[kupgraded]?.destroyed) ? undefined : answer;
+    } finally {
+      leaveHandshakeCallback(self, hadWrite);
+    }
+  },
   serverName(server, servername, socketHandle, socket = socketHandle?.data) {
     // Returns what the SNICallback selects for this handshake:
     //   - the native SecureContext (synchronous selection)
@@ -1198,6 +1226,7 @@ const SocketHandlers = {
     if (session) session = require("internal/tls").getSessionForReuse(session, self._tlsOptions);
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(session);
+    if (!startPsk(self, socket)) return;
     startNameCheckInHandshake(self, socket);
     if (typeof self[bunTlsSymbol] === "function") {
       socket._secureContext = self[bunTLSConnectOptions]?._secureContext;
@@ -1471,6 +1500,8 @@ function onconnection(err, clientHandle) {
     allowHalfOpen: self.allowHalfOpen,
     highWaterMark: self.highWaterMark,
     secureContext: SClass === Socket ? undefined : self._sharedCreds,
+    // Own, so that the constructor finds none on Object.prototype. The listener's is set below.
+    pskCallback: undefined,
   }) as SocketInstance;
   _socket.isServer = true;
   // Use the server's normalized fields so the per-socket flag agrees with the
@@ -1536,8 +1567,8 @@ function onconnection(err, clientHandle) {
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket);
     _socket[kAcceptedTLS] = self;
+    _socket[kPsk] = options[kPsk];
     const tlsServer = self[kInnerTLSServer]?.() ?? self;
-    _socket[kPsk] = tlsServer[kPsk];
     _socket[kEnableTrace] = tlsServer[kEnableTrace] ?? _socket[kEnableTrace];
     startTLSCallbacks(_socket, clientHandle);
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
@@ -1557,6 +1588,7 @@ function onconnection(err, clientHandle) {
     reportUncaughtException(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: connection });
+  startPsk(_socket, clientHandle);
 }
 
 // The net.Socket under a TLSSocket that native code accepted as one.
@@ -2304,6 +2336,7 @@ Socket.prototype.connect = function connect(...args) {
     var tls: TLSConnectOptions | undefined = undefined;
     if (isTLS) {
       if (checkServerIdentity !== undefined) validateFunction(checkServerIdentity, "options.checkServerIdentity");
+      if (this.isServer) this[kPsk] = undefined;
       this.isServer = false;
       // Client always request Cert
       this._requestCert = true;
@@ -3669,8 +3702,13 @@ Object.defineProperty(Server.prototype, "listening", {
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
 // The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
-Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure) {
-  this[bunSocketServerOptions] = { [kSocketClass]: SocketClass, [kOnAccepted]: onAccepted, [kOnSecure]: onSecure };
+Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk) {
+  this[bunSocketServerOptions] = {
+    [kSocketClass]: SocketClass,
+    [kOnAccepted]: onAccepted,
+    [kOnSecure]: onSecure,
+    [kPsk]: psk,
+  };
   const handlers = asyncWrap.hooks?.trackSocketHandlers(serverHandlersFor(this)) ?? serverHandlersFor(this);
   return [handlers, { _handle: { [owner_symbol]: this, onconnection } }];
 };
@@ -3947,6 +3985,7 @@ function listenWithOptions(server, options, backlog, onListen) {
       [tls, TLSSocketClass] = bunTLS.$call(server, hostname);
       serverOptions.servername = tls.serverName;
       serverOptions[kSocketClass] = TLSSocketClass;
+      serverOptions[kPsk] = tls[kPsk];
       contexts = tls.contexts;
     } else {
       serverOptions[kSocketClass] = Socket;

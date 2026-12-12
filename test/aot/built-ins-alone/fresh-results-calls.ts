@@ -328,6 +328,9 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:event_loop.bind.ts:getActiveTasks": [
     'import { getEventLoopStats } from "bun:internal-for-testing";\ngetEventLoopStats()',
   ],
+  "native:Bindgen:virtual_machine_exports.bind.ts:rustDomainsForTesting": [
+    'import { dedicatedByteRange } from "bun:internal-for-testing";\ndedicatedByteRange.rustDomains()',
+  ],
   "native:Bindgen:headers_jsc.bind.ts:h2LiveCounts": [
     'import { fetchH2Internals } from "bun:internal-for-testing";\nfetchH2Internals.liveCounts()',
   ],
@@ -695,6 +698,8 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_timing.bind.ts:loopCounters": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_timing.bind.ts:loopTimes": ofOneModule("node:perf_hooks"),
   "native:Bindgen:node_tls_binding.bind.ts:getCertificateCompressionAlgorithms": ofOneModule("node:tls"),
+  "native:Bindgen:DOMURL.bind.ts:previewURLSearchParamsIterator": ofOneModule("internal/util/inspect"),
+  "native:Bindgen:FetchHeaders.bind.ts:previewHeaders": ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:getDuplicateErrorFrameRanges": ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:parseEnv": ofOneModule("node:util"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionPreviewEntries": ofOneModule("internal/util/inspect"),

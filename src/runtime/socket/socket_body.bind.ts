@@ -184,7 +184,8 @@ export const upgradeDuplexToTLS = b.fn({
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });
-export const enableTLSCallbacks = b.fn({ args: { socket: SocketHandle, sessions: b.bool, ocsp: b.bool, psk: b.bool } });
+export const usePsk = b.fn({ args: { socket: SocketHandle, identityHint: b.string.utf8 }, returns: b.bool });
+export const enableTLSCallbacks = b.fn({ args: { socket: SocketHandle, sessions: b.bool, ocsp: b.bool } });
 export const enableTLSTrace = b.fn({ args: { socket: SocketHandle } });
 export const answerTLSCallback = b.fn({
   args: { socket: SocketHandle, kind: b.i32, data: b.bytes({ from: ["buffer"] }) },

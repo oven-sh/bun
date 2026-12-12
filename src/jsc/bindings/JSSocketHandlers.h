@@ -16,9 +16,9 @@ using namespace JSC;
 // callbacks live exactly as long as something that can still invoke them.
 // Replaces manual gcProtect/gcUnprotect of raw JSValues, and lets `reload` swap
 // callbacks in place for live sockets.
-class JSSocketHandlers final : public JSC::JSInternalFieldObjectImpl<16> {
+class JSSocketHandlers final : public JSC::JSInternalFieldObjectImpl<17> {
 public:
-    using Base = JSC::JSInternalFieldObjectImpl<16>;
+    using Base = JSC::JSInternalFieldObjectImpl<17>;
 
     // Field order is ABI shared with src/runtime/socket/Handlers.rs.
     enum class Field : uint32_t {
@@ -35,6 +35,7 @@ public:
         Keylog,
         ServerName,
         ALPNCallback,
+        PSKCallback,
         WriteComplete,
         TLSCallback,
         // Not a callback: the `Bun.connect` promise, cleared once settled.

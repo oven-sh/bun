@@ -333,12 +333,15 @@ BunString toStringView(StringView view)
 template<typename CharacterType>
 static RefPtr<WTF::StringImpl> tryCreateUninitializedExternal(size_t length, std::span<CharacterType>& characters)
 {
-    CharacterType* data = nullptr;
-    if (!WTF::StringImpl::isValidLength<CharacterType>(length) || !WTF::tryFastMalloc(length * sizeof(CharacterType)).getValue(data)) [[unlikely]]
+    if (!WTF::StringImpl::isValidLength<CharacterType>(length)) [[unlikely]]
+        return nullptr;
+    // StringImplMalloc: the characters lie among bytes.
+    auto* data = static_cast<CharacterType*>(WTF::StringImplMalloc::tryMalloc(length * sizeof(CharacterType)));
+    if (!data) [[unlikely]]
         return nullptr;
     characters = { data, length };
     return WTF::ExternalStringImpl::create(std::span<const CharacterType> { characters }, nullptr, [](void*, void* buffer, unsigned) {
-        WTF::fastFree(buffer);
+        WTF::StringImplMalloc::free(buffer);
     });
 }
 

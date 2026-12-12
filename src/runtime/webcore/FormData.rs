@@ -237,8 +237,7 @@ pub(crate) fn to_js_from_multipart_data(
                     );
                     blob.content_type.set(BlobContentType::from(mime));
                 } else if !declared.is_empty() {
-                    blob.content_type
-                        .set(BlobContentType::Owned(declared.into()));
+                    blob.content_type.set(BlobContentType::owned(declared));
                     blob.content_type_was_set.set(true);
                 }
 

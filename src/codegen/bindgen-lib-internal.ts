@@ -3634,6 +3634,8 @@ export interface ClassOptions extends ClassTableColumns {
   nodeInvalidThis?: boolean | "illegalInvocation";
   /** With `webIDL`, for a class that Node.js writes with private names: for what is no instance, an accessor throws that it cannot read this one. */
   privateMember?: `#${string}`;
+  /** The properties of `static` come after `prototype`, as those of a class in JavaScript and of a `webIDL` class do. */
+  staticAfterPrototype?: boolean;
   /** JavaScript only sees a function bound to the instance. Members are called with that function as `this` and get its `boundThis`. */
   forBind?: boolean;
   /** The struct's method that calls every native function of `proto`. It receives a pointer to the function. */
@@ -4085,6 +4087,7 @@ export class ClassType extends NamedType {
   readonly rustTarget: string;
   readonly nodeInvalidThis: boolean | "illegalInvocation";
   readonly privateMember: string | undefined;
+  readonly staticAfterPrototype: boolean;
   readonly forBind: boolean;
   readonly protoCaller: string | undefined;
   readonly illegalConstructor: boolean;
@@ -4136,6 +4139,7 @@ export class ClassType extends NamedType {
       "final",
       "overridesToJS",
       "nodeInvalidThis",
+      "staticAfterPrototype",
       "privateMember",
       "forBind",
       "protoCaller",
@@ -4299,6 +4303,11 @@ export class ClassType extends NamedType {
     this.rustTraits = options.rustTraits ?? [];
     this.rustTarget = options.rustTarget ?? this.rustPath;
     this.nodeInvalidThis = options.nodeInvalidThis ?? false;
+    this.staticAfterPrototype = options.staticAfterPrototype ?? false;
+    assert(
+      !this.staticAfterPrototype || (!this.webIDL && options.construct && Object.keys(options.static ?? {}).length > 0),
+      "staticAfterPrototype: for a class with construct and something in static, and without webIDL",
+    );
     this.privateMember = options.privateMember;
     this.forBind = options.forBind ?? false;
     assert(

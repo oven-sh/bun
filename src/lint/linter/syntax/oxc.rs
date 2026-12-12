@@ -748,7 +748,10 @@ fn translate_jsx_error<'a>(
     Some(match it.code {
         17002 => mismatch(label, opened_before(label.start.checked_sub(2)?)?).stage(Stage::Parser),
         17015 => {
-            let fragment = hir.jsx.iter().find(|it| it.close_pos + 2 == label.start)?;
+            let fragment = hir
+                .jsx
+                .iter()
+                .find(|it| it.close_pos.checked_add(2) == Some(label.start))?;
             let opening = Span::new(fragment.opening_end.checked_sub(2)?, fragment.opening_end);
             SyntaxError::oxc_error(
                 label,

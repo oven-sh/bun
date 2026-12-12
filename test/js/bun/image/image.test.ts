@@ -810,6 +810,37 @@ describe("Bun.Image", () => {
       expect(Array.from(got!)).toEqual(Array.from(fakeProfile));
     });
 
+    // All that Bun.Image encodes is RGB, whatever the source was.
+    describe("a profile that is not for RGB", () => {
+      function profileFor(colorSpace: string): Uint8Array {
+        const profile = Buffer.alloc(200, 1);
+        profile.write(colorSpace, 16, "latin1");
+        profile.write("acsp", 36, "latin1");
+        return profile;
+      }
+      async function profilesOf(src: Uint8Array) {
+        const img = () => new Bun.Image(src);
+        return [
+          extractPngIccp(await img().png().bytes()),
+          extractPngIccp(await img().png({ palette: true }).bytes()),
+          extractJpegIcc(await img().jpeg().bytes()),
+          extractWebpIccp(await img().webp().bytes()),
+          extractWebpIccp(await img().webp({ lossless: true }).bytes()),
+        ].map(it => it && Buffer.from(it));
+      }
+
+      test.each(["GRAY", "CMYK", "Lab "])("%s does not get into the output", async colorSpace => {
+        const src = pngWithIccp(cornersPng, profileFor(colorSpace));
+        expect(await profilesOf(src)).toEqual([null, null, null, null, null]);
+      });
+
+      test("is told from one that is", async () => {
+        const profile = profileFor("RGB ");
+        const src = pngWithIccp(cornersPng, profile);
+        expect(await profilesOf(src)).toEqual(Array(5).fill(profile));
+      });
+    });
+
     test("WebP without ICCP stays a bare VP8/VP8L — no VP8X wrapper added", async () => {
       // The no-profile fast path skips the mux round-trip entirely. A
       // bare lossy WebP is RIFF····WEBP·VP8 ···; a lossless one is

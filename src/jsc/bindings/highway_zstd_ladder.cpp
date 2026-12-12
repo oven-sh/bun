@@ -857,6 +857,7 @@ struct Arrival {
 };
 
 // The state after a match of that kind from that node, and `RepeatsAfter` of it. The last kind is for the recent distance less one.
+// Where that is the second distance as well, it gets written as that, and the third distance is another: a check costs more than it saves.
 static HWY_INLINE Arrival After(const Node* node, size_t kind)
 {
     static constexpr uint32_t kLanes[8][4] = { { 4, 5, 1, 2 }, { 4, 6, 1, 2 }, { 4, 7, 1, 2 }, { 4, 4, 4, 4 }, { 4, 1, 2, 3 }, { 4, 2, 1, 3 }, { 4, 3, 1, 2 }, { 4, 1, 1, 2 } };
@@ -950,8 +951,7 @@ static HWY_NOINLINE Match Linger(const Chunk& c, Walk& walk, uint32_t hits, size
     const uint32_t price = walk.price[0];
     const uint32_t follows_match = w.graph.nodes[at].state[0] == 0;
     // Right after a match, the last of `walk.repeats` is the recent distance less one. A distance of 1 has none: 0 is not a distance.
-    // Where it is the second distance, it gets written as that, which leaves another state.
-    const uint32_t has_nearer = w.graph.nodes[at].state[1] < -1 && walk.repeats[3] != walk.repeats[1];
+    const uint32_t has_nearer = w.graph.nodes[at].state[1] < -1;
     Match repeated = {};
     for (uint32_t left = hits >> 1 & 7 >> (follows_match & ~has_nearer); left; left &= left - 1) {
         const uint32_t number = __builtin_ctz(left);

@@ -194,6 +194,9 @@ extern struct ssl_ctx_st *us_dispatch_server_name(void *bun_socket, const char *
 extern int us_dispatch_alpn_offer(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
 /* BoringSSL's ALPN select callback, for a server-side SSL whose listen socket has no us_listen_socket_set_alpn list. */
 extern int us_dispatch_alpn_select(struct ssl_st *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen);
+/* BoringSSL's PSK callbacks, for an SSL that called us_ssl_on_psk. A client gets the server's hint (or NULL) and fills `identity`, whose size
+ * counts the terminator. A server gets the client's identity and a NULL `identity`. Returns the length of `psk`, or 0 to fail the handshake. */
+extern unsigned int us_dispatch_psk(struct ssl_st *ssl, const char *peer_name, char *identity, unsigned int identity_size, unsigned char *psk, unsigned int psk_size);
 extern struct us_socket_t *us_dispatch_ssl_raw_tap(us_socket_r s, char *data, int length);
 
 extern int Bun__addrinfo_get(struct us_loop_t* loop, const char* host, uint16_t port,  struct addrinfo_request** ptr);

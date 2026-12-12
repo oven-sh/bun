@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 029ecb3ad6b848da511b262db074eab9fee5a09147b17b5927bb3040db79c7a4.
+// Written against that file with the SHA-256 57e3b76975dd01cc4492a12284b7a905a2fcc9b0de8e75a537991cf3ee9f4e7e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -28,6 +28,7 @@ const {
   nativeCiphersAndVersions,
   normalizePemKeyOption,
   processPfxOptions,
+  readPskOptions,
   readSecureContextOptions,
   stripTls13CipherNames,
   validateSecureContextOptions,
@@ -48,6 +49,7 @@ const netSymbols = require("internal/net/symbols");
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
+const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const kSecureConnectDone: typeof netSymbols.kSecureConnectDone = netSymbols.kSecureConnectDone;
 const kSNIContexts: typeof netSymbols.kSNIContexts = netSymbols.kSNIContexts;
 const kStandaloneWrap: typeof netSymbols.kStandaloneWrap = netSymbols.kStandaloneWrap;
@@ -254,6 +256,7 @@ function getCipherListSelectors() {
       "aDSS",
       "DSS",
       "kPSK",
+      "kECDHEPSK",
       "aPSK",
       "AES",
       "AES128",
@@ -768,6 +771,8 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
   // They mean nothing to a client, so Node doesn't look at a client's.
   if (isServer) takeServerCallbacks(this, options);
 
+  const psk = (this[kPsk] = readPskOptions(options, false));
+
   const { ALPNProtocols, secureContext } = options;
   if (ALPNProtocols) {
     convertALPNProtocols(ALPNProtocols, this);
@@ -787,8 +792,8 @@ function TLSSocket(this: $Node.TLSSocket, socket?, options?) {
       checkCipherMatch(ciphers);
     }
   }
-  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs.
-  this[ksecureContext] = secureContext || newSecureContext(options, true, true);
+  // Cached by digest. createSecureContext() and new tls.SecureContext() own theirs. So does a PSK server: the digest names no callback, and a resumed session asks none.
+  this[ksecureContext] = secureContext || newSecureContext(options, !(isServer && psk), true);
   if (!secureContext) this[kservername] = options.servername;
   this.secureConnecting = true;
   const checkServerIdentityOption = options.checkServerIdentity;
@@ -1139,6 +1144,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
     throw $ERR_INVALID_ARG_TYPE("options", "object", options);
   }
   if (options != null) takeServerCallbacks(this, options);
+  const psk = options != null ? readPskOptions(options, true) : undefined;
 
   // The listener belongs on "secureConnection", not "connection": do not let
   // the net.Server constructor register it.
@@ -1278,7 +1284,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       contextOptions = staged;
       ObjectAssign(this, staged);
     }
-    this._sharedCreds = isContext ? options : own;
+    this._sharedCreds = isContext && !psk ? options : own;
   };
 
   this[buntls] = function (host) {
@@ -1290,6 +1296,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
         requestCert: this._requestCert,
         ALPNProtocols: this.ALPNProtocols,
         contexts,
+        [kPsk]: psk,
       },
       TLSSocket as unknown as $Node.SocketConstructor,
     ];
@@ -1318,6 +1325,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
+      pskCallback: psk?.callback,
+      pskIdentityHint: psk?.identityHint,
     });
     wrapped.server = this;
     wrapped._requestCert = this._requestCert;
@@ -1440,6 +1449,7 @@ function connect(...args: unknown[]) {
     ALPNProtocols: options.ALPNProtocols,
     rejectUnauthorized,
     isServer: false,
+    pskIdentityHint: undefined,
   };
   if (!ObjectPrototypeHasOwnProperty.$call(options, "ciphers") || connectOptions.ciphers == null) {
     connectOptions.ciphers = getDefaultCiphers();

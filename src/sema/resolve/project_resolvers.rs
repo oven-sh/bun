@@ -36,7 +36,7 @@ impl<'h> ProjectResolvers<'h> {
             options,
             caches: match shares_caches {
                 true => std::sync::Arc::clone(&program.caches),
-                false => std::sync::Arc::new(Caches::new(false)),
+                false => std::sync::Arc::new(Caches::new(MemoKind::Sharded)),
             },
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(program.session)),
             links: bun_threading::Guarded::new(Vec::new_in(program.session)),

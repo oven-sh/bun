@@ -734,23 +734,23 @@ impl<'a> Mapped<'a> {
 
     #[inline]
     pub fn readonly(self) -> MappedModifier {
-        self.raw().readonly
+        self.raw().readonly()
     }
 
     #[inline]
     pub fn optional(self) -> MappedModifier {
-        self.raw().optional
+        self.raw().optional()
     }
 
     /// `+readonly`, as opposed to `readonly`.
     #[inline]
     pub fn is_readonly_with_plus(self) -> bool {
-        self.raw().is_readonly_with_plus
+        self.raw().readonly_token == hir::MappedToken::Plus
     }
 
     /// `+?`, as opposed to `?`.
     #[inline]
     pub fn is_optional_with_plus(self) -> bool {
-        self.raw().is_optional_with_plus
+        self.raw().question_token == hir::MappedToken::Plus
     }
 }

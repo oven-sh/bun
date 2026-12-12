@@ -34,6 +34,7 @@
 //! the end of its task, and `finish_file` doesn't read any HIR.
 
 use super::aot::{DiagnosticClass, DiagnosticSubject};
+use super::commit::CommitPoint;
 use super::explain::NOWHERE;
 use super::*;
 use crate::content_mapper::ExternalDiagnostic;
@@ -1343,8 +1344,8 @@ impl Checker<'_, '_> {
     }
 
     /// Takes the diagnostics that a commit publishes. A query's diagnostics go with the query's entry, which the commit
-    /// stores. The task's own diagnostics go once the file has been checked to the end (`is_between_files`). If the
-    /// task is discarded before that, the task that rechecks the file reports them.
+    /// stores. The task's own diagnostics go once the file has been checked to the end (`CommitPoint::BetweenFiles`).
+    /// If the task is discarded before that, the task that rechecks the file reports them.
     ///
     /// Returns `None` if the commit has to wait:
     /// - One of them is a callback that hasn't been called yet. `check_file` calls it at the end of the file.
@@ -1358,7 +1359,7 @@ impl Checker<'_, '_> {
     /// fails or the task is discarded: the recheck hits the cached entry and never reports them.
     pub(super) fn take_diagnostics_for_commit(
         &mut self,
-        is_between_files: bool,
+        point: CommitPoint,
     ) -> Option<[Logged; 2]> {
         let while_writing_immediately = self.task.logged_while_writing_immediately();
         let logged = &mut self.task.diagnostics;
@@ -1371,12 +1372,12 @@ impl Checker<'_, '_> {
         let must_wait = |it: &(Option<Query>, Reported)| {
             it.1.deferred.is_some() || it.0.is_some_and(is_withheld)
         };
-        if !is_between_files && logged.iter().any(must_wait) {
+        if point == CommitPoint::WithinFile && logged.iter().any(must_wait) {
             return None;
         }
         let mut to_publish: Vec<(usize, (Option<Query>, Reported))> = Vec::new();
         for (at, it) in logged.iter_mut().enumerate() {
-            if is_between_files
+            if point == CommitPoint::BetweenFiles
                 || it
                     .0
                     .is_some_and(|q| is_same_in_every_task(q) && !is_withheld(q))
@@ -1384,7 +1385,7 @@ impl Checker<'_, '_> {
                 to_publish.push((at, std::mem::replace(it, (None, Reported::placeholder()))));
             }
         }
-        if is_between_files {
+        if point == CommitPoint::BetweenFiles {
             logged.clear();
         }
         let mut directives = Default::default();

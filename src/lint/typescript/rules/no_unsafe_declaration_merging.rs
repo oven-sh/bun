@@ -17,7 +17,7 @@ fn check_unsafe_declaration<'a>(
         return;
     };
     // oxlint compares a declaration with the name's first declaration, which is also what it points at.
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         if let Some(first) = variable.declarations().next().filter(|it| is_unsafe_kind(*it))
             && let Some(report_span) = first.name_span()
         {
@@ -64,7 +64,7 @@ impl Rule for NoUnsafeDeclarationMerging {
                 let own = Node::Stmt(statement).scope();
                 let scope = match interface.type_params().is_empty() {
                     true => Some(own),
-                    false => own.parent().filter(|_| cx.language().is_oxlint),
+                    false => own.parent().filter(|_| cx.language().is_oxlint()),
                 };
                 if let Some(scope) = scope {
                     check_unsafe_declaration(scope, interface.name(), |it| matches!(it, Declaration::Class(_)), cx);

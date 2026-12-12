@@ -79,6 +79,12 @@ pub(crate) struct WrappedDefault {
     pub(crate) kind: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsxKind {
+    Element,
+    Fragment,
+}
+
 /// A diagnostic that the flavor's own lowering records and Bun's doesn't.
 pub(crate) enum Recorded {
     /// A read of a function's implicit `arguments`.
@@ -87,7 +93,7 @@ pub(crate) enum Recorded {
     DynamicImport(Span),
     /// JSX as the default of a parameter or in a pattern. Bun's lowering sees a call, which can be
     /// evaluated earlier if its operands can.
-    DefaultIsJsx { span: Span, is_fragment: bool },
+    DefaultIsJsx { span: Span, jsx_kind: JsxKind },
     /// An `<fbt>` with more than one `<fbt:plural>` in it, at any depth. Bun's lowering sees JSX as
     /// a call and knows nothing about fbt.
     DuplicateFbtTags {
@@ -566,7 +572,11 @@ impl<'a> Converter<'a, '_> {
         if let ExprKind::Jsx(jsx) = value.skip_type_wrappers().kind() {
             self.recorded.push(Recorded::DefaultIsJsx {
                 span: value.span(),
-                is_fragment: jsx.is_fragment(),
+                jsx_kind: if jsx.is_fragment() {
+                    JsxKind::Fragment
+                } else {
+                    JsxKind::Element
+                },
             });
         }
         let converted = self.expr(value)?;

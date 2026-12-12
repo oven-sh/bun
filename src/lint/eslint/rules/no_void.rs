@@ -26,7 +26,7 @@ impl Rule for NoVoid {
         }
         let report = cx.report(e, NO_VOID);
         // oxlint's suggestion.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             report.fix(|fixer| fixer.replace(e, "undefined"));
         }
     }

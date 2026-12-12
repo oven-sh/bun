@@ -1,11 +1,13 @@
 //! `ExportMap` and `ExportMapBuilder` from eslint-plugin-import 2.32.0: the exports of another file as it is on disk,
 //! evaluated with the settings, resolvers and `esModuleInterop` of the file being linted.
 
-use crate::import_export_record::{self, Dependency, Entry, ExportRecord, Reexport, When};
+use crate::import_export_record::{
+    self, Dependency, Entry, ExportRecord, ParseGoal, Reexport, When,
+};
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::{DocStyle, Settings};
 use bun_lint::language::Parser;
-use bun_lint::modules::{Modules, Reader};
+use bun_lint::modules::{ModuleSystem, Modules, Reader};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -192,7 +194,7 @@ impl<'a> ExportMap<'a> {
 
     /// `parseGoal === 'ambiguous'`
     pub(crate) fn is_ambiguous(self) -> bool {
-        !self.facts.record.is_module
+        self.facts.record.parse_goal != ParseGoal::Module
     }
 
     fn id(self) -> Id {
@@ -345,7 +347,9 @@ impl<'a> ExportMaps<'a> {
 
     /// `ExportMapBuilder.get(source, context)`
     pub(crate) fn get(&self, source: &[u8]) -> Option<ExportMap<'a>> {
-        let path = self.resolvers.resolve(self.file, source, false);
+        let path = self
+            .resolvers
+            .resolve(self.file, source, ModuleSystem::Import);
         self.at(path.file()?)
     }
 
@@ -366,7 +370,7 @@ impl<'a> ExportMaps<'a> {
         let facts = modules.facts(&path, language, &READER)?;
         let facts = facts.downcast_ref::<Facts>()?;
         // "ambiguous modules return null"
-        (!facts.record.is_null).then_some(ExportMap { facts, is_relative })
+        (facts.record.parse_goal != ParseGoal::Null).then_some(ExportMap { facts, is_relative })
     }
 
     /// `RemotePath.resolve`, in `map`. `None` is `null` or `undefined`.
@@ -374,7 +378,7 @@ impl<'a> ExportMaps<'a> {
         let from = map.path();
         match self
             .resolvers
-            .resolve_from(self.modules, from, value, false)
+            .resolve_from(self.modules, from, value, ModuleSystem::Import)
         {
             Resolved::File(path) => Some(path),
             Resolved::Nothing | Resolved::Builtin => None,

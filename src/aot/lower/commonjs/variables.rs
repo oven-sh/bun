@@ -2,7 +2,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, CommonJsVariable, Parent, ScopeKind};
 use bun_sema::fold::{Decisions, FoldedValue};
 use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, StmtId, StmtKind, UnOp};
-use bun_sema::import_sites::{ImportSiteKind, WHERE_FILE_LIES, is_escaped_in_url};
+use bun_sema::import_sites::{ImportSiteKind, ResolvedForm, WHERE_FILE_LIES, is_escaped_in_url};
 use bun_sema::program::{CompiledModule, FileId};
 use bun_sema::util::FxHashMap;
 use smallvec::SmallVec;
@@ -11,7 +11,7 @@ use crate::builtins::id::BuiltinId;
 use crate::builtins::resolve::{
     ModuleField, ModuleObjectOwner, ModuleObjectUse, redeclares_what_wrapper_hands_in,
 };
-use crate::builtins::table::{self, Platforms, Scope};
+use crate::builtins::table::{self, Scope};
 use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::ir::generated::CommonJsParameter;
 use crate::ir::{FunctionKey, PropertyKeyId, TypeId, ValueId, VariableId, VariableKey};
@@ -20,7 +20,7 @@ use crate::load::contents::worker_entries::{
     join_to_url_of_module, read_file_url, resolve_paths, with_forward_slashes, write_url_of_module,
     write_url_of_path,
 };
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::load::sources::parsed_source;
 use crate::lower::context::CreatedRequire;
 use crate::lower::member::PropertyName;
@@ -398,9 +398,9 @@ impl FileLowering<'_, '_, '_, '_> {
             return None;
         }
         let path = self.inputs.sources.source_path(self.file)?;
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
+        let style = PathStyle::of(self.inputs.options.platform);
         Some(match is_folder {
-            true => directory_of_source(&path, is_windows).to_vec(),
+            true => directory_of_source(&path, style).to_vec(),
             false => {
                 let source = parsed_source(self.queries.files(), self.file);
                 let with_query = source.and_then(|source| source.file_with_query.as_ref());
@@ -414,8 +414,8 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(text) = self.find_source_path_text_if_named(CommonJsVariable::Dirname) else {
             return spellings;
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        let joined = with_separators_of_host(&text, is_windows);
+        let style = PathStyle::of(self.inputs.options.platform);
+        let joined = with_separators_of_host(&text, style);
         let is_other_text = joined != text;
         spellings.push(text);
         if is_other_text {
@@ -432,7 +432,7 @@ impl FileLowering<'_, '_, '_, '_> {
         if is_name_of_text(self.inputs.sources.public_path(self.file)) {
             return found;
         }
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
+        let style = PathStyle::of(self.inputs.options.platform);
         let mut directories: SmallVec<[Vec<u8>; 3]> = SmallVec::new();
         directories.extend(self.find_path_text(self.file, BuiltinId::ImportMetaDir));
         directories.extend(self.find_spellings_of_source_directory());
@@ -454,7 +454,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 if names_folder && joined.last() != Some(&b'/') {
                     joined.push(b'/');
                 }
-                let joined = with_separators_of_host(&joined, is_windows);
+                let joined = with_separators_of_host(&joined, style);
                 let seen = match directories.iter().find(|it| joined.starts_with(it)) {
                     Some(cut) => {
                         let rest = with_forward_slashes(joined[cut.len()..].to_vec());
@@ -493,7 +493,7 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn find_url_and_name_joined_to_own_url(
         &self,
         spelled: &SpelledModule,
-        is_url: bool,
+        form: ResolvedForm,
     ) -> [Option<Vec<u8>>; 2] {
         let ModuleRef::File(file) = spelled.module else {
             return [None, None];
@@ -504,10 +504,10 @@ impl FileLowering<'_, '_, '_, '_> {
             true => join_to_url_of_module(sources.public_path(self.file), name),
             false => None,
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        [write_url_of_module(sources.public_path(file)), joined].map(|url| match is_url {
-            true => url,
-            false => Some(with_separators_of_host(&read_file_url(&url?)?, is_windows)),
+        let style = PathStyle::of(self.inputs.options.platform);
+        [write_url_of_module(sources.public_path(file)), joined].map(|url| match form {
+            ResolvedForm::Url | ResolvedForm::UrlObject => url,
+            ResolvedForm::Path => Some(with_separators_of_host(&read_file_url(&url?)?, style)),
         })
     }
 
@@ -515,11 +515,14 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn find_escaped_urls(
         &self,
         spelled: &SpelledModule,
-        is_url: bool,
+        form: ResolvedForm,
     ) -> Vec<Vec<u8>> {
         let name = self.queries.atom_bytes(spelled.spelling);
         let mut urls = Vec::new();
-        if !is_url || !matches!(spelled.module, ModuleRef::File(_)) || !is_relative_path(name) {
+        if form == ResolvedForm::Path
+            || !matches!(spelled.module, ModuleRef::File(_))
+            || !is_relative_path(name)
+        {
             return urls;
         }
         let own_path = self.inputs.sources.public_path(self.file);
@@ -581,8 +584,11 @@ pub(in crate::lower) fn find_wrapper_path(
     }
 }
 
-pub(super) fn directory_of_source(path: &[u8], is_windows: bool) -> &[u8] {
-    let separator = if is_windows { b'\\' } else { b'/' };
+pub(super) fn directory_of_source(path: &[u8], style: PathStyle) -> &[u8] {
+    let separator = match style {
+        PathStyle::Windows => b'\\',
+        PathStyle::Posix => b'/',
+    };
     let first = bun_core::strings::index_of_char_usize(path, separator);
     match bun_core::strings::last_index_of_char(path, separator) {
         Some(last) if Some(last) == first => &path[..=last],

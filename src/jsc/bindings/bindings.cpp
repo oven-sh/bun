@@ -3202,9 +3202,6 @@ size_t JSC__VM__heapSize(JSC::VM* arg0)
     return arg0->heap.size();
 }
 
-extern "C" size_t JSC__VM__heapCapacity(JSC::VM* vm) { return vm->heap.capacity(); }
-extern "C" size_t JSC__VM__extraMemorySize(JSC::VM* vm) { return vm->heap.extraMemorySize(); }
-
 bool JSC__JSValue__isStrictEqual(JSC::EncodedJSValue l, JSC::EncodedJSValue r, JSC::JSGlobalObject* globalObject)
 {
     auto& vm = globalObject->vm();

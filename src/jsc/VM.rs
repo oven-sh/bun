@@ -17,8 +17,7 @@ unsafe extern "C" {
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
     safe fn Bun__zeroStackBelow();
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
-    safe fn JSC__VM__heapCapacity(vm: &VM) -> usize;
-    safe fn JSC__VM__extraMemorySize(vm: &VM) -> usize;
+    safe fn JSC__VM__heapSizes(vm: &VM) -> HeapSizes;
     safe fn JSC__VM__collectAsync(vm: &VM, full: bool);
     safe fn JSC__VM__collectAsyncIdle(vm: &VM);
     safe fn JSC__VM__shrinkFootprintNow(vm: &VM) -> bool;
@@ -37,6 +36,15 @@ bun_opaque::opaque_handle! {
     /// Opaque handle to a `JSC::VM`.
     pub struct VM;
 }
+
+/// Mirrors `Bun::HeapSizes` in NodeV8.h.
+#[repr(C)]
+pub(crate) struct HeapSizes {
+    pub(crate) used: usize,
+    pub(crate) capacity: usize,
+    pub(crate) extra_memory: usize,
+}
+bun_core::assert_ffi_layout!(HeapSizes, 24, 8);
 
 impl VM {
     // Note: `JSC__VM__create` was removed from bindings.cpp (Bun creates
@@ -86,12 +94,9 @@ impl VM {
         JSC__VM__heapSize(self)
     }
 
-    pub(crate) fn heap_capacity(&self) -> usize {
-        JSC__VM__heapCapacity(self)
-    }
-
-    pub(crate) fn extra_memory_size(&self) -> usize {
-        JSC__VM__extraMemorySize(self)
+    /// What `v8.getHeapStatistics()` reports. It reads counters, where [`heap_size`](Self::heap_size) walks the heap.
+    pub(crate) fn heap_sizes(&self) -> HeapSizes {
+        JSC__VM__heapSizes(self)
     }
 
     /// Request a concurrent collection; JSC picks the scope unless `full`.

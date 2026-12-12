@@ -112,11 +112,14 @@ impl Question {
     fn answer(self, vm: &crate::VM) -> Answer {
         match self {
             Self::HeapSnapshot => Answer::Text(bun_heap_profiler::generate_heap_snapshot_v8(vm)),
-            Self::HeapStatistics => Answer::HeapStatistics {
-                size: vm.heap_size(),
-                capacity: vm.heap_capacity(),
-                extra: vm.extra_memory_size(),
-            },
+            Self::HeapStatistics => {
+                let sizes = vm.heap_sizes();
+                Answer::HeapStatistics {
+                    size: sizes.used,
+                    capacity: sizes.capacity,
+                    extra: sizes.extra_memory,
+                }
+            }
             Self::StartCpuProfile => {
                 if !bun_cpu_profiler::is_cpu_profiler_running() {
                     bun_cpu_profiler::start_cpu_profiler(vm);

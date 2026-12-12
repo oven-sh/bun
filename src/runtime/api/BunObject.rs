@@ -982,6 +982,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             may_start_development_server: true,
             previous_fetch: false,
             previous_routes: false,
+            previous_development: None,
         },
     )?;
 

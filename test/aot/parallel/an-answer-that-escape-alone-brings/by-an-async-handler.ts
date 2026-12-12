@@ -1,3 +1,4 @@
+// Env: NODE_ENV=development
 const kept = JSON.parse("[]");
 const box: any = { v: "text" };
 kept.push(box);

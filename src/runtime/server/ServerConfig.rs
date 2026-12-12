@@ -1,3 +1,4 @@
+use core::sync::atomic::Ordering;
 use std::io::Write as _;
 
 use bun_core::ZBox;
@@ -10,6 +11,9 @@ use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
+use bun_jsc::virtual_machine::isBunTest;
+use bun_options_types::ForceNodeEnv;
+use bun_options_types::context::HotReload;
 use bun_removable_features::{Feature, is_removed};
 use bun_url::URL;
 pub(crate) use http_method::{Method, Optional as MethodOptional};
@@ -105,7 +109,7 @@ impl Default for ServerConfig {
             base_uri: Box::default(),
             tls: ServerTls::Off,
             max_request_body_size: 1024 * 1024 * 128,
-            development: DevelopmentOption::Development,
+            development: DevelopmentOption::Production,
             broadcast_console_log_from_browser_to_server_for_bake: false,
             enable_chrome_devtools_automatic_workspace_folders: true,
             on_error: JSValue::ZERO,
@@ -503,20 +507,44 @@ fn validate_route_name(global: &JSGlobalObject, path: &[u8]) -> JsResult<()> {
     Ok(())
 }
 
-/// Returns true if JavaScript set `process.env.NODE_ENV` or `BUN_ENV` to "production". `env_loader()` only has the values from startup.
-fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
+/// Whether the variable `key` is `mode`, as the program reads it now. `None` if it is unset or empty.
+fn env_is(global: &JSGlobalObject, key: &str, mode: &[u8]) -> JsResult<Option<bool>> {
     let Some(process_env) = global.process_env_if_created() else {
-        return Ok(false);
+        let value = global.bun_vm().env_loader().get(key.as_bytes());
+        return Ok(value.filter(|v| !v.is_empty()).map(|v| v == mode));
     };
-    for key in ["NODE_ENV", "BUN_ENV"] {
-        if let Some(value) = process_env.get(global, key)?
-            && value.is_string()
-            && value.to_js_string_view(global)?.eq_ascii(b"production")
-        {
-            return Ok(true);
-        }
+    let Some(value) = process_env.get(global, key)?.filter(|v| v.is_string()) else {
+        return Ok(None);
+    };
+    let value = value.to_js_string_view(global)?;
+    Ok((!value.is_empty()).then(|| value.eq_ascii(mode)))
+}
+
+/// The mode of a server that has no `development` option.
+fn default_development(global: &JSGlobalObject) -> JsResult<DevelopmentOption> {
+    let vm = global.bun_vm();
+    let options = &vm.transpiler.get().options;
+    let hmr = options.transform_options.serve_hmr;
+    let started_in_production =
+        options.production || vm.env_loader().get(b"NODE_ENV") == Some(b"production");
+    // A test gets the same server with `--watch` and without.
+    let reloads = vm.hot_reload.get() != HotReload::None && !isBunTest.load(Ordering::Relaxed);
+    let command_asks = reloads || options.force_node_env == ForceNodeEnv::Development;
+
+    let is_production = started_in_production
+        || env_is(global, "NODE_ENV", b"production")? == Some(true)
+        || env_is(global, "BUN_ENV", b"production")? == Some(true);
+    let (bun_env, node_env) = (
+        env_is(global, "BUN_ENV", b"development")?,
+        env_is(global, "NODE_ENV", b"development")?,
+    );
+    if is_production || !(command_asks || bun_env.or(node_env) == Some(true)) {
+        return Ok(DevelopmentOption::Production);
     }
-    Ok(false)
+    Ok(match hmr {
+        Some(false) => DevelopmentOption::DevelopmentWithoutHmr,
+        _ => DevelopmentOption::Development,
+    })
 }
 
 fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
@@ -642,15 +670,9 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.get().options.transform_options.serve_hmr
-            {
-                if !hmr {
-                    DevelopmentOption::DevelopmentWithoutHmr
-                } else {
-                    DevelopmentOption::Development
-                }
-            } else {
-                DevelopmentOption::Development
+            development: match opts.previous_development {
+                Some(development) => development,
+                None => default_development(global)?,
             },
 
             // If this is a node:cluster child, let's default to SO_REUSEPORT.
@@ -660,14 +682,6 @@ impl ServerConfig {
         };
         let mut hostname: Option<ZBox> = None;
         let mut unix: Option<ZBox> = None;
-
-        if env.get(b"NODE_ENV").unwrap_or(b"") == b"production" {
-            args.development = DevelopmentOption::Production;
-        }
-
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
-            args.development = DevelopmentOption::Production;
-        }
 
         // Set tcp port from env / options
         let mut port: u16 = 'brk: {
@@ -727,7 +741,7 @@ impl ServerConfig {
                     DevelopmentOption::Production
                 };
             }
-            args.reuse_port = args.development == DevelopmentOption::Production;
+            args.reuse_port |= args.development == DevelopmentOption::Production;
         }
 
         if let Some(static_) = get_routes_object(global, arg)? {
@@ -1115,7 +1129,7 @@ impl ServerConfig {
 
                     if args.development == DevelopmentOption::Production {
                         return Err(global.throw_invalid_arguments(format_args!(
-                            "TODO: 'development: false' in serve options with 'app'. For now, use `bun build --app` or set 'development: true'",
+                            "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
                         )));
                     }
 
@@ -1335,6 +1349,8 @@ pub(crate) struct FromJSOptions {
     /// reload, so they count for nothing here. Both are false for `Bun.serve()`.
     pub(crate) previous_fetch: bool,
     pub(crate) previous_routes: bool,
+    /// The mode of the running server, for a `reload()` config without `development`.
+    pub(crate) previous_development: Option<DevelopmentOption>,
 }
 
 pub(crate) struct UserRouteBuilder {

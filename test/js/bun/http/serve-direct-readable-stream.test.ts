@@ -279,8 +279,6 @@ test.skipIf(!isASAN)(
     const server = Bun.serve({
       port: 0,
       idleTimeout: 0,
-      // development:false keeps the late rejection out of stderr; the dev
-      // reporter is irrelevant to the lifetime bug under test.
       development: false,
       fetch(req) {
         if (new URL(req.url).pathname === "/probe") return new Response("probe");
@@ -360,7 +358,6 @@ test.concurrent(
       port: 0,
       hostname: "127.0.0.1",
       idleTimeout: 0,
-      // handle_reject_stream only reports the rejection in development mode.
       development: true,
       fetch(req) {
         if (new URL(req.url).pathname === "/probe") return new Response("probe");
@@ -2190,7 +2187,7 @@ describe("direct stream contract", () => {
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${body}`);
     return body;
   };
-  // The error shapes fail the body on purpose; answer 500 (if headers are not out yet) instead of logging to stderr.
+  // The error shapes fail the body on purpose; answer 500 if headers are not out yet.
   const quiet = { development: false, error: (e: any) => new Response(String(e?.message ?? e), { status: 500 }) };
   const consumers: Record<string, (s: ReadableStream) => Promise<string>> = {
     "Bun.serve response body (http)": async s => {

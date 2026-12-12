@@ -1,6 +1,17 @@
 import { serve } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isLinux, isWindows, tempDir, tls, tmpdirSync } from "../../../harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  expectRssDeltaBelow,
+  forEachLine,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls,
+  tmpdirSync,
+} from "../../../harness";
 
 const defaultHostname = "localhost";
 
@@ -478,7 +489,15 @@ describe("Bun.serve development options", () => {
 
     test.concurrent("when it's unset at launch", async () => {
       expect(await run(undefined)).toEqual({
-        stdout: { atLaunch: true, production: false, productionWithOption: true, development: true, deleted: true },
+        stdout: { atLaunch: false, production: false, productionWithOption: true, development: true, deleted: false },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("when it's development at launch", async () => {
+      expect(await run("development")).toEqual({
+        stdout: { atLaunch: true, production: false, productionWithOption: true, development: true, deleted: false },
         stderr: "",
         exitCode: 0,
       });
@@ -491,6 +510,71 @@ describe("Bun.serve development options", () => {
         exitCode: 0,
       });
     });
+  });
+
+  const errorPage = "development, the error page";
+  const plainError = "production, Something went wrong!";
+  test.concurrent.each([
+    [[], {}, plainError],
+    [[], { NODE_ENV: "staging" }, plainError],
+    [[], { NODE_ENV: "development", BUN_ENV: "staging" }, plainError],
+    [[], { NODE_ENV: "development", BUN_ENV: "" }, errorPage],
+    [["--env-file=development.env"], {}, errorPage],
+    [['--define=process.env.NODE_ENV="development"'], {}, errorPage],
+    [["--hot"], {}, errorPage],
+    [["--watch"], {}, errorPage],
+    [["--hot"], { NODE_ENV: "production" }, plainError],
+    [["test"], {}, plainError],
+    [["test", "--watch"], {}, plainError],
+    [["--watch"], { SCRIPT: "worker" }, errorPage],
+    [["test", "--watch"], { SCRIPT: "worker" }, plainError],
+  ])("the default under bun %j with %j", async (flags, env, expected) => {
+    using dir = tempDir("serve-default-mode", {
+      "server.test.js": `if (process.env.SCRIPT) await new Promise(done => (new Worker("./server.js").onclose = done));
+        else await import("./server.js");`,
+      "server.js": `using server = Bun.serve({ port: 0, fetch() { throw new Error("private"); } });
+        const text = await (await fetch(server.url)).text();
+        const mode = server.development ? "development" : "production";
+        console.log(mode + ", " + (text.includes("private") ? "the error page" : text));`,
+      "development.env": "NODE_ENV=development\n",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "./server.test.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_ENV: undefined, BUN_ENV: undefined, ...env },
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let printed: string | undefined;
+    for await (const line of forEachLine(proc.stdout))
+      if ((printed = /(development|production), .*/.exec(line)?.[0])) break;
+    expect(printed).toBe(expected);
+  });
+
+  test.concurrent("app needs development mode", async () => {
+    const { stdout } = await bunRun(
+      [
+        "-e",
+        `try { Bun.serve({ port: 0, app: { framework: "react" } }) } catch (error) { console.log(error.message) }`,
+      ],
+      { BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1" },
+    );
+    expect(stdout).toBe(
+      "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
+    );
+  });
+
+  test.concurrent.skipIf(!isLinux)("development: true leaves the workers of a cluster sharing a port", async () => {
+    const { stdout } = await bunRun(
+      [
+        "-e",
+        `using first = Bun.serve({ port: 0, development: true, fetch() {} });
+         using second = Bun.serve({ port: first.port, development: true, fetch() {} });
+         console.log(first.port === second.port);`,
+      ],
+      { NODE_UNIQUE_ID: "1" },
+    );
+    expect(stdout).toBe("true");
   });
 });
 

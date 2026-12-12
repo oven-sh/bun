@@ -1579,6 +1579,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 may_start_development_server: false,
                 previous_fetch: !self.config.get().on_request.is_empty_or_undefined_or_null(),
                 previous_routes: !self.user_routes.get().is_empty(),
+                previous_development: Some(self.config.get().development),
             },
         )?;
 

@@ -630,8 +630,7 @@ declare module "bun" {
           /**
            * Enable Hot Module Replacement for routes (including React Fast Refresh, if React is in use)
            *
-           * @default true if process.env.NODE_ENV !== 'production'
-           *
+           * @default true
            */
           hmr?: boolean;
 
@@ -880,8 +879,11 @@ declare module "bun" {
       idleTimeout?: number;
 
       /**
-       * Whether to render contextual errors with Bun's error page
-       * @default process.env.NODE_ENV !== 'production'
+       * Whether to render contextual errors with Bun's error page, and hot reload HTML imports
+       *
+       * On by default with `NODE_ENV=development`, and under `bun --hot` and `bun --watch` unless
+       * `NODE_ENV` is `production`.
+       * @default false
        */
       development?: Development;
 

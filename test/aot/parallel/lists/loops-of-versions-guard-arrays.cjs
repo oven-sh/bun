@@ -3,7 +3,7 @@
 "use strict";
 const out = [];
 function shift(h, t) {
-  for (let i = 1; i < h.length; i++) h[i - 1] = h[i];
+  for (let i = 1; i < h.length; i++) h[i - 1] = h[i] + t;
   h[h.length - 1] = t & 127;
   return h[0];
 }

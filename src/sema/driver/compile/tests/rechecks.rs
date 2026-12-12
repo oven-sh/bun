@@ -36,3 +36,19 @@ export const found: null = either.f((error) => error);
     );
     assert_eq!(reported.len(), 1, "{reported:?}");
 }
+
+// What `nested` returns is a function type that is built from another one of the same declaration. So TypeScript has
+// created the inner one first, whatever has been asked for.
+#[test]
+fn no_file_is_checked_again_where_a_function_type_is_built_from_another() {
+    let reported = check_in_every_order(
+        "declare function wrap<A, R>(body: (argument: A) => R): (argument: A) => R;
+function nested<T>(example?: T) {
+  return wrap((_: null) => wrap((value: T) => value));
+}
+const ofString = nested('' as string);
+export const inferred: typeof ofString = nested();
+",
+    );
+    assert_eq!(reported, [""; 0]);
+}

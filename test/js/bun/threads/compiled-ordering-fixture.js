@@ -49,7 +49,7 @@ class Published {
 
 // A read loads the length, the list is cut and refilled, and the read finds the new element before the new length is stored.
 // If it returns that element, the next read finds it gone. A locker would end the owner's sections, so the readers rarely lock.
-function refill(cut, get) {
+function refill(cut, get, append = (list, next) => list.push(next, next, next, next)) {
   const idle = { word: 0 };
   const read = () => {
     const list = box.latest;
@@ -65,7 +65,7 @@ function refill(cut, get) {
     box.latest = list;
     for (let next = 1; next < 200; next++) {
       cut(list);
-      list.push(next, next, next, next);
+      append(list, next);
       for (let i = 0; i < 200; i++) Atomics.load(idle, "word");
     }
   };
@@ -126,6 +126,12 @@ const cases = {
 
   refillAfterPop: () => refill(popFour, (list, index) => list[index]),
   refillAfterStoreOfLength: () => refill(list => (list.length = 22), getBelowLength),
+  refillByStoreAtLength: () =>
+    refill(
+      list => (list.length = 22),
+      getBelowLength,
+      (list, next) => (list[22] = next),
+    ),
   refillIsReadInLoop: () =>
     refill(popFour, (list, index) => {
       for (let i = 20; i < list.length; i++) {

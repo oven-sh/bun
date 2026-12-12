@@ -221,8 +221,9 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--react-compiler" type="boolean">
-  Run the React Compiler over `.jsx`/`.tsx` files, automatically memoizing components and hooks. The bundler derives the
-  output mode from `--target` (`browser` → client, `bun`/`node` → ssr). Experimental.
+  Run the React Compiler over every JavaScript and TypeScript file outside `node_modules`, automatically memoizing
+  components and hooks. The bundler derives the output mode from `--target` (`browser` → client, `bun`/`node` → ssr).
+  Experimental.
 </ParamField>
 
 ### Standalone Executables

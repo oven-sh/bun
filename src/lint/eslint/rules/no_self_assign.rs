@@ -58,11 +58,28 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
             }
         }
         (ExprKind::Dot { .. } | ExprKind::Index { .. }, ExprKind::Dot { .. } | ExprKind::Index { .. }) => {
-            if props && ast_utils::is_same_reference(left, right, false) {
+            if props
+                && ast_utils::is_same_reference(left, right, false)
+                && !(left.file().language().is_oxlint && (has_unnamed_index(left) || has_unnamed_index(right)))
+            {
                 report(right);
             }
         }
         _ => {}
+    }
+}
+
+/// True for `a[0]`, and for a property of that. oxlint doesn't compare an index like `0` or `null`.
+fn has_unnamed_index(mut e: Expr<'_>) -> bool {
+    loop {
+        let is_unnamed = |it: Expr<'_>| ast_utils::is_literal(it) && !matches!(it.tag(), ExprTag::String | ExprTag::Regex);
+        if e.index().is_some_and(|it| is_unnamed(it) || has_unnamed_index(it)) {
+            return true;
+        }
+        match e.object() {
+            Some(object) => e = object,
+            None => return false,
+        }
     }
 }
 
@@ -99,7 +116,12 @@ impl Rule for NoSelfAssign {
         each_self_assignment(target, value, self.props, &mut |found| {
             // A default value in a destructuring assignment isn't an assignment.
             if !utils::is_assignment_target(e) {
-                cx.report(found, SELF_ASSIGNMENT).data("name", strings::without_js_whitespace(found.text()));
+                // In oxlint, a name's parentheses are part of the range.
+                let report_span = match cx.language().is_oxlint && found.tag() == ExprTag::Ident {
+                    true => found.outer_span(),
+                    false => found.span(),
+                };
+                cx.report(report_span, SELF_ASSIGNMENT).data("name", strings::without_js_whitespace(found.text()));
             }
         });
     }

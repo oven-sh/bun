@@ -10,12 +10,15 @@ const EMPTY_CONSTRUCTOR: &Message = &Message::new("noUselessConstructor", "Empty
 const REDUNDANT_SUPER_CALL: &Message = &Message::new("noUselessConstructor", "Redundant super call in constructor");
 const REMOVE_CONSTRUCTOR: &Message = &Message::new("removeConstructor", "Remove the constructor.");
 
-/// Returns the arguments, if `body` is a single `super` call.
-fn single_super_call<'a>(body: List<'a, Stmt<'a>>) -> Option<List<'a, Expr<'a>>> {
-    if body.len() != 1 {
+/// Returns the arguments, if `body` is a single `super` call after its first `directives` statements.
+fn single_super_call<'a>(body: List<'a, Stmt<'a>>, directives: usize) -> Option<List<'a, Expr<'a>>> {
+    if body.len() != directives + 1 {
         return None;
     }
-    let e = body.first()?.as_expr()?;
+    let e = body.last()?.as_expr()?;
+    if e.file().language().is_oxlint && e.is_parenthesized() {
+        return None;
+    }
     let call = e.as_call()?;
     (call.callee().tag() == ExprTag::Super).then(|| call.args())
 }
@@ -37,6 +40,9 @@ fn is_valid_pair<'a>(param: Param<'a>, arg: Expr<'a>) -> bool {
         _ if param.is_rest() => return false,
         _ => arg,
     };
+    if arg.is_parenthesized() && arg.file().language().is_oxlint {
+        return false;
+    }
     arg.as_ident().is_some_and(|name| param.pat().as_ident() == Some(name))
 }
 
@@ -45,8 +51,13 @@ fn is_passing_through<'a>(params: List<'a, Param<'a>>, args: List<'a, Expr<'a>>)
 }
 
 /// `has_this` is true if a `this` parameter comes before `params`. No argument can match it.
-fn is_redundant_super_call<'a>(body: List<'a, Stmt<'a>>, params: List<'a, Param<'a>>, has_this: bool) -> bool {
-    single_super_call(body).is_some_and(|args| {
+fn is_redundant_super_call<'a>(
+    body: List<'a, Stmt<'a>>,
+    directives: usize,
+    params: List<'a, Param<'a>>,
+    has_this: bool,
+) -> bool {
+    single_super_call(body, directives).is_some_and(|args| {
         params.iter().all(is_simple)
             && (is_spread_arguments(args) || (!has_this && is_passing_through(params, args)))
     })
@@ -68,10 +79,15 @@ fn check_constructor<'a, R: Rule>(member: Member<'a>, cx: &Cx<'a, R>) {
     let Some(body) = func.body_statements() else {
         return;
     };
+    // For oxlint a directive isn't a statement.
+    let directives = match cx.language().is_oxlint {
+        true => body.iter().take_while(|it| it.directive().is_some()).count(),
+        false => 0,
+    };
     let (params, has_super_class) = (func.params(), class.extends().is_some());
     let is_useless = match has_super_class {
-        true => is_redundant_super_call(body, params, func.this_param().is_some()),
-        false => body.is_empty(),
+        true => is_redundant_super_call(body, directives, params, func.this_param().is_some()),
+        false => body.len() == directives,
     };
     let has_useful_accessibility = member.flags().intersects(Flags::PROTECTED | Flags::PRIVATE)
         || (has_super_class && member.flags().contains(Flags::PUBLIC));
@@ -109,7 +125,7 @@ fn check_constructor<'a, R: Rule>(member: Member<'a>, cx: &Cx<'a, R>) {
     };
     cx.report(location, message)
         .labels_with(|labels| {
-            if has_super_class && let Some(StmtKind::Expr(super_call)) = body.first().map(Stmt::kind) {
+            if has_super_class && let Some(StmtKind::Expr(super_call)) = body.last().map(Stmt::kind) {
                 labels.first("This constructor is unnecessary,");
                 labels.push(super_call, "because it only passes arguments through to the superclass");
             }

@@ -3663,6 +3663,187 @@ describe.concurrent("bun lint", () => {
         expect(exitCode).toBe(0);
       });
 
+      // Each row is what oxlint 1.87 prints: each error's message, and the offset and length of its labels.
+      test("rules report what oxlint's rules report", async () => {
+        const rows: [rule: string, extension: string, code: string, errors: string[]][] = [
+          [
+            "eslint/no-case-declarations",
+            "ts",
+            "switch (a) { case 1: function f(x: string): string; function f(x: any) { return x; } }",
+            [
+              "Unexpected lexical declaration in case block. 21+8",
+              "Unexpected lexical declaration in case block. 52+8",
+            ],
+          ],
+          [
+            "eslint/no-dupe-else-if",
+            "js",
+            "if ((a)) {} else if (a) {} else if ((a && b)) {}",
+            ["Duplicate conditions in if-else-if chain 4+3,21+1", "Duplicate conditions in if-else-if chain 21+1,36+8"],
+          ],
+          [
+            "eslint/no-dupe-keys",
+            "js",
+            'x = { 1: 1, 0x1: 2, [`1`]: 3, "1": 4 };',
+            ["Duplicate key '0x1' 6+1,12+3", "Duplicate key '`1`' 12+3,21+3", "Duplicate key '1' 21+3,30+3"],
+          ],
+          ["eslint/no-dupe-keys", "js", "x = { a() {}, set a(v) {}, get a() {} };", ["Duplicate key 'a' 6+1,18+1"]],
+          [
+            "eslint/no-empty-function",
+            "ts",
+            "const f = () => async () => {}; class A { a = () => () => {}; } const g = () => (() => {}); h(() => {});",
+            [
+              "Unexpected empty function `f` 28+2",
+              "Unexpected empty function `a` 58+2",
+              "Unexpected empty function 87+2",
+              "Unexpected empty function 100+2",
+            ],
+          ],
+          [
+            "eslint/no-empty-pattern",
+            "ts",
+            "function f([]: any) {} const {}: A = b;",
+            ["Empty array binding pattern 11+2", "Empty object binding pattern 29+2"],
+          ],
+          [
+            "eslint/no-extend-native",
+            "js",
+            'Array.prototype.a.b = 1; Array.prototype = 2; Object.defineProperty(String.prototype.a, "b", {}); Array.prototype.a().b = 3;',
+            [
+              "Array prototype is read-only, properties should not be added. 0+23",
+              "Array prototype is read-only, properties should not be added. 25+19",
+              "String prototype is read-only, properties should not be added. 46+50",
+            ],
+          ],
+          [
+            "eslint/no-magic-numbers",
+            "js",
+            'const a = (1), b = (-2), c = 3; const d = { e: (4), f: 5 }; parseInt("1", (10));',
+            [
+              "No magic number: 1 11+1",
+              "No magic number: -2 20+2",
+              "No magic number: 4 48+1",
+              "No magic number: 10 75+2",
+            ],
+          ],
+          [
+            "eslint/no-self-assign",
+            "js",
+            'a[0] = a[0]; a["b"][1].c = a["b"][1].c; a["b"] = a["b"]; a = (a); a.b = (a.b);',
+            [
+              "this expression is assigned to itself 49+6",
+              "this expression is assigned to itself 61+3",
+              "this expression is assigned to itself 73+3",
+            ],
+          ],
+          [
+            "eslint/no-undef",
+            "js",
+            "({ a: b = 1 } = {}); [c = 2] = [];",
+            ["'b' is not defined. 6+1", "'c' is not defined. 22+1"],
+          ],
+          [
+            "eslint/no-useless-computed-key",
+            "ts",
+            'abstract class A { abstract ["a"]: number; } ({ ["b"]: x } = y); var { ["c"]: z } = y;',
+            ['Unnecessarily computed property `"a"` found. 29+3', 'Unnecessarily computed property `"c"` found. 71+8'],
+          ],
+          [
+            "eslint/no-useless-constructor",
+            "js",
+            'class A { constructor() { "use strict"; } } class B extends A { constructor() { "use strict"; super(); } } class C extends A { constructor(a) { super((a)); } } class D extends A { constructor() { (super()); } }',
+            ["Empty constructors are unnecessary 10+31", "Redundant super call in constructor 64+11,94+7"],
+          ],
+          [
+            "typescript/class-literal-property-style",
+            "ts",
+            "class A { static get a() { return 1; } set a(v) {} get b() { return 1; } set b(v) {} }",
+            ["Literals should be exposed using readonly fields. 21+1"],
+          ],
+          [
+            "typescript/consistent-indexed-object-style",
+            "ts",
+            "type A<K> = { [_ in string as K]: V }; type B = { [_ in string]: V };",
+            ["A record is preferred over an index signature. 48+20"],
+          ],
+          [
+            "typescript/no-confusing-non-null-assertion",
+            "ts",
+            "(a!) = 1; (a!) == 1;",
+            [
+              "Confusing combinations of non-null assertion and assignment like `a! = b`, which looks very similar to not equal `a != b`. 0+8",
+            ],
+          ],
+          [
+            "typescript/no-inferrable-types",
+            "ts",
+            'let a: `b` = "b", c: (number) = 1, d: "e" = "e";',
+            ["Type can be trivially inferred from the initializer 36+5"],
+          ],
+          [
+            "typescript/no-unnecessary-type-constraint",
+            "ts",
+            "function f<T extends any>() {}",
+            ['constraining the generic type "T" to "any" does nothing and is unnecessary 11+1,21+3'],
+          ],
+          [
+            "typescript/prefer-literal-enum-member",
+            "ts",
+            'enum E { A = (1), B = -(1), C = -1, D = +-1, F = -`a`, G = -"a" }',
+            [
+              "Explicit enum values must only be literal values (string, number, boolean, etc.). 9+7",
+              "Explicit enum values must only be literal values (string, number, boolean, etc.). 18+8",
+              "Explicit enum values must only be literal values (string, number, boolean, etc.). 36+7",
+              "Explicit enum values must only be literal values (string, number, boolean, etc.). 45+8",
+            ],
+          ],
+          [
+            "typescript/triple-slash-reference",
+            "ts",
+            "/// <reference path='a' />",
+            ["Do not use a triple slash reference for 'a', use `import` style instead. 0+26"],
+          ],
+          [
+            "typescript/triple-slash-reference",
+            "ts",
+            '/// <reference path="a" b="c" />',
+            ["Do not use a triple slash reference for a, use `import` style instead. 0+32"],
+          ],
+          [
+            "unicorn/no-static-only-class",
+            "ts",
+            "declare class A { static a: string; } declare class B { static readonly a: string; } class C { static declare a: string; }",
+            ["Use an object instead of a `class` with only `static` members. 0+37"],
+          ],
+        ];
+        const { raw } = await lint(
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript", "unicorn"],
+              categories: { correctness: "off" },
+              rules: Object.fromEntries(rows.map(([rule]) => [rule.replace("eslint/", ""), "error"])),
+            }),
+            ...Object.fromEntries(rows.map(([, extension, code], i) => [`a${i}.${extension}`, code + "\n"])),
+          },
+          ["-f", "json"],
+        );
+        type Diagnostic = {
+          code?: string;
+          filename: string;
+          message: string;
+          labels: { span: { offset: number; length: number } }[];
+        };
+        const diagnostics: Diagnostic[] = JSON.parse(raw).diagnostics;
+        const found = rows.map(([rule, extension, code], i) => {
+          const errors = diagnostics
+            .filter(it => it.filename === `a${i}.${extension}` && it.code === rule.replace("/", "(") + ")")
+            .sort((a, b) => a.labels[0].span.offset - b.labels[0].span.offset)
+            .map(it => `${it.message} ${it.labels.map(({ span }) => `${span.offset}+${span.length}`).join(",")}`);
+          return [rule, extension, code, errors];
+        });
+        expect(found).toEqual(rows);
+      });
+
       test("--fix makes one pass, and reports the remaining problems at their positions before the fix", async () => {
         const result = await lint(
           {

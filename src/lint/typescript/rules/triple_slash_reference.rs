@@ -38,10 +38,20 @@ pub struct Directive<'a> {
     policy: Policy,
 }
 
+/// `attribute` starts at the quote. In oxlint's message, the module in `'a'` still has the quotes.
+fn module_for_oxlint(attribute: &[u8]) -> Option<&[u8]> {
+    let (&quote, rest) = attribute.split_first()?;
+    let end = strings::index_of_char_usize(rest, quote)?;
+    match quote {
+        b'\'' => attribute.get(..end + 2),
+        _ => rest.get(..end),
+    }
+}
+
 impl TripleSlashReference {
     /// `/^\/\s*<reference\s*(types|path|lib)\s*=\s*["|'](.*)["|']/`. Returns the policy for the
     /// first group, and the second group.
-    fn parse<'a>(&self, value: &'a [u8]) -> Option<(Policy, &'a [u8])> {
+    fn parse<'a>(&self, value: &'a [u8], is_oxlint: bool) -> Option<(Policy, &'a [u8])> {
         let rest = strings::trim_js_whitespace_start(value.strip_prefix(b"/")?);
         let rest = strings::trim_js_whitespace_start(rest.strip_prefix(b"<reference")?);
         let (policy, rest) = if let Some(rest) = rest.strip_prefix(b"types") {
@@ -52,9 +62,13 @@ impl TripleSlashReference {
             (self.lib, rest.strip_prefix(b"lib")?)
         };
         let rest = strings::trim_js_whitespace_start(strings::trim_js_whitespace_start(rest).strip_prefix(b"=")?);
+        let value = rest;
         let (b'"' | b'|' | b'\'', rest) = rest.split_first()? else {
             return None;
         };
+        if is_oxlint {
+            return Some((policy, module_for_oxlint(value)?));
+        }
         Some((policy, rest.get(..strings::last_index_of_any(rest, b"\"|'")?)?))
     }
 
@@ -101,7 +115,7 @@ impl Rule for TripleSlashReference {
         }
         for comment in file.comments_before(program) {
             if comment.kind() == TokenKind::Line
-                && let Some((policy, module)) = self.parse(comment.comment_value())
+                && let Some((policy, module)) = self.parse(comment.comment_value(), file.language().is_oxlint)
                 && policy != Policy::Always
             {
                 directives.push(Directive {

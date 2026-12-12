@@ -135,6 +135,8 @@ impl Rule for NoUndef {
             let order = UnresolvedOrder::new(file);
             // The sort is stable, so references to the same name stay in source order.
             utils::sort::sort_by_cached_key(&mut found, |it| order.rank(it.name()));
+            // ESLint has two references for the `a` of `[a = 0] = b`, and oxc has one.
+            found.dedup_by_key(|it| it.span());
         }
         for reference in found {
             cx.report(reference, UNDEF)

@@ -32,11 +32,29 @@ impl NoExtendNative {
         .then_some(name)
     }
 
+    /// Like [`Self::builtin_of_prototype`], where oxlint also takes any property of the prototype:
+    /// `Builtin.prototype.p.q`.
+    fn builtin_of_prototype_member<'a>(&self, mut e: Expr<'a>) -> Option<Name<'a>> {
+        let is_oxlint = e.file().language().is_oxlint;
+        let mut is_inner = false;
+        loop {
+            let builtin = self.builtin_of_prototype(e);
+            let is_last = !is_oxlint || e.is_in_optional_chain() || is_inner && e.is_parenthesized();
+            if builtin.is_some() || is_last {
+                return builtin;
+            }
+            e = ast_utils::member_object(e)?;
+            is_inner = true;
+        }
+    }
+
     /// `Builtin.prototype.p = 0`
     fn check_assignment<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         if let Some((_, target, _)) = e.as_assign()
-            && let Some(prototype) = ast_utils::member_object(target)
-            && let Some(builtin) = self.builtin_of_prototype(prototype)
+            // oxlint also reports `Builtin.prototype = 0`.
+            && let Some(prototype) =
+                if cx.language().is_oxlint { Some(target) } else { ast_utils::member_object(target) }
+            && let Some(builtin) = self.builtin_of_prototype_member(prototype)
             && !utils::is_assignment_target(e)
         {
             cx.report(e, UNEXPECTED).data("builtin", builtin);
@@ -48,7 +66,7 @@ impl NoExtendNative {
         if let Some(call) = e.as_call()
             && ast_utils::member_object(call.callee()).is_some_and(|object| object.is_ident("Object"))
             && ast_utils::is_member_access_of_any(call.callee(), &["defineProperty", "defineProperties"])
-            && let Some(builtin) = call.args().first().and_then(|first| self.builtin_of_prototype(first))
+            && let Some(builtin) = call.args().first().and_then(|first| self.builtin_of_prototype_member(first))
         {
             cx.report(e, UNEXPECTED).data("builtin", builtin);
         }

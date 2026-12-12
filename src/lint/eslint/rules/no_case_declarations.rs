@@ -9,8 +9,8 @@ const UNEXPECTED: &Message =
 
 fn is_lexical_declaration(statement: Stmt) -> bool {
     match statement.kind() {
-        // Without a body it's a `TSDeclareFunction`.
-        StmtKind::Fn(func) => func.has_body(),
+        // Without a body it's a `TSDeclareFunction`, which oxc doesn't have.
+        StmtKind::Fn(func) => func.has_body() || statement.file().language().is_oxlint,
         StmtKind::Class(_) => true,
         StmtKind::Var(declarations) => {
             declarations.first().is_some_and(|it| it.var_kind() != VarKind::Var)

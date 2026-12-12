@@ -281,6 +281,8 @@ impl Checker {
         let parent = e.parent();
         // Positions where no number is reported.
         let is_allowed = match parent {
+            // For oxc the parentheses are the parent.
+            _ if e.is_parenthesized() && cx.language().is_oxlint => false,
             Node::VarDecl(_) => !self.enforce_const,
             Node::Prop(property) => !self.detect_objects && property.kind() != PropKind::Spread,
             _ => false,
@@ -393,7 +395,11 @@ impl Checker {
             value,
             number: Some(e),
         };
-        self.check(literal, parent_kind_of_expr(full, parent), cx);
+        let parent_kind = match is_oxlint && full.is_parenthesized() {
+            true => ParentKind::Other,
+            false => parent_kind_of_expr(full, parent),
+        };
+        self.check(literal, parent_kind, cx);
     }
 
     fn check_type<'a, R: Rule>(&self, ty: TypeNode<'a>, cx: &Cx<'a, R>) {

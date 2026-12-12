@@ -35,6 +35,7 @@ fn inferrable_type(annotation: TypeNode<'_>, init: Expr<'_>) -> Option<&'static 
     // `init`.
     let is_oxlint = init.file().language().is_oxlint;
     let kind = match annotation.kind() {
+        _ if is_oxlint && (annotation.is_parenthesized() || annotation.text().starts_with(b"`")) => return None,
         TypeKind::StringLit(_) if is_oxlint => TypeKind::Keyword(Keyword::String),
         TypeKind::NumberLit(value) if is_oxlint && value.is_sign_positive() => TypeKind::Keyword(Keyword::Number),
         TypeKind::BigIntLit { negative: false, .. } if is_oxlint => TypeKind::Keyword(Keyword::BigInt),

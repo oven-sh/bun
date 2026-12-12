@@ -252,6 +252,9 @@ impl ConsistentIndexedObjectStyle {
         if mapped.param().symbol().is_some_and(|key| key.references().any(Reference::is_type)) {
             return;
         }
+        if mapped.name_type().is_some() && cx.language().is_oxlint {
+            return;
+        }
         // oxlint only looks for a cycle if the mapped type is the alias's whole type.
         let is_whole_alias = matches!(ty.parent(), Node::Stmt(_)) && !ty.is_parenthesized();
         if let Some(alias) = find_parent_declaration(ty)

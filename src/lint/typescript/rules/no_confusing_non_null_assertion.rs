@@ -36,7 +36,12 @@ const WRAP_UP_LEFT: &Message = &Message::new(
 fn check<'a>(e: Expr<'a>, left: Expr<'a>, operator: &'static str, cx: &Cx<'a, NoConfusingNonNullAssertion>) {
     // Only a non-null assertion ends with a `!`. This also finds the one in `1 + two! === 3`.
     let end = left.span().end;
-    if cx.text().get(end.wrapping_sub(1) as usize) != Some(&b'!') || left.is_parenthesized() {
+    // For oxlint, the parentheses of an assignment's target aren't a node.
+    let has_no_parentheses = || {
+        !left.is_parenthesized()
+            || operator == "=" && cx.language().is_oxlint && left.tag() == ExprTag::NonNull
+    };
+    if cx.text().get(end.wrapping_sub(1) as usize) != Some(&b'!') || !has_no_parentheses() {
         return;
     }
     // A default value in a destructuring assignment is an `AssignmentPattern`.

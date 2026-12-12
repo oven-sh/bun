@@ -40,6 +40,8 @@ export const lolhtml: Dependency = {
     sha256: LOLHTML_SHA256,
   }),
 
+  patches: ["patches/lolhtml/integration-point-stale-hint-flag.patch"],
+
   // No separate build — compiled as part of the workspace cargo build via
   // `bun_runtime`/`bun_bundler`'s path dep on `vendor/lolhtml`.
   build: () => ({ kind: "none" }),

@@ -3,7 +3,9 @@ use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ExprId, Flags, FnBody, FnId, FnKind, StmtId};
 use smallvec::SmallVec;
 
-use super::{Context, EvalUse, Initialization, PatternRole, Task, WalkedFunctionId, Walker};
+use super::{
+    Access, Context, EvalUse, Initialization, PatternRole, Runs, Task, WalkedFunctionId, Walker,
+};
 use crate::ir::{ClassSlot, FunctionKey};
 use crate::lower::parameters::parameter_symbols;
 use crate::lower::scope::lexical_owners::ScopeObjectSearch;
@@ -199,7 +201,7 @@ impl Walker<'_, '_> {
     pub(super) fn use_arguments_binding(
         &mut self,
         owner: CodeUnit,
-        is_store: bool,
+        access: Access,
         context: Context,
     ) {
         let creator = match owner {
@@ -217,7 +219,7 @@ impl Walker<'_, '_> {
         if let Some(creator) = creator {
             self.record_slot_use(creator, scope, ScopeSlot::Arguments);
         }
-        if is_store {
+        if access == Access::Store {
             self.record_slot_store(context, scope, ScopeSlot::ArgumentsBinding);
         }
     }
@@ -243,9 +245,9 @@ impl Walker<'_, '_> {
             .evals_under_names_of_file
             .push(under_names_of_file);
         let is_repeated_or_guarded =
-            context.enclosing_try.is_some() || context.enclosing_loop.is_some();
+            context.enclosing_try.is_some() || matches!(context.runs, Runs::InLoop(_));
         if is_repeated_or_guarded && context.function == WalkedFunctionId::MODULE_BODY {
-            for symbol in bound.ids(eval.file_symbols) {
+            for symbol in bound.ids(eval.names_of_file()) {
                 self.record_store(context, BindingRef::Symbol(symbol));
             }
         }

@@ -173,11 +173,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         Some(self.atom(text.unwrap_or_default()))
     }
 
-    pub(super) fn is_strict_body(&self, body: FnBody) -> bool {
-        self.has_context(ctx::STRICT)
+    pub(super) fn strictness_of_body(&self, body: FnBody) -> Strictness {
+        if self.has_context(ctx::STRICT)
             || self.options.compiles
                 && self.f.rare_syntax & rare::DIRECTIVE_IN_FUNCTION != 0
                 && self.f.has_use_strict_directive(body)
+        {
+            Strictness::BySyntax
+        } else {
+            Strictness::Sloppy
+        }
     }
 
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
@@ -190,9 +195,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if has_module_declaration {
             return self.f.set_strict_by_syntax();
         }
-        let is_strict = self.has_context(ctx::STRICT);
-        self.f.is_strict = is_strict;
-        self.f.is_strict_by_syntax = is_strict;
+        self.f.strictness = match self.has_context(ctx::STRICT) {
+            true => Strictness::BySyntax,
+            false => Strictness::Sloppy,
+        };
     }
 
     pub(super) fn sort_runtime_side_tables(&mut self) {

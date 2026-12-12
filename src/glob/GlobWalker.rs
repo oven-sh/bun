@@ -1331,7 +1331,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         next_pattern: Option<&Component>,
         entry_name: &[u8],
         component_idx: u32,
-        is_last: bool,
         add: &mut bool,
     ) -> Option<u32> {
         if (self.is_ignored)(entry_name) {
@@ -1347,7 +1346,9 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             // Example: src/**/*.js
             // - Matches: src/bun.js/
             //            src/bun.js/foo/bar/baz.js
-            if !is_last && self.match_pattern_impl(next_pattern.unwrap(), entry_name) {
+            if let Some(next_pattern) = next_pattern
+                && self.match_pattern_impl(next_pattern, entry_name)
+            {
                 // But if the next pattern is the last
                 // component, it should match and propagate the
                 // double wildcard recursion to the directory's
@@ -1376,7 +1377,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 return None;
             }
 
-            if is_last {
+            if next_pattern.is_none() {
                 *add = true;
             }
 
@@ -1387,7 +1388,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         // which lets patterns that explicitly start with `.` through.
         let matches = self.match_pattern_impl(pattern, entry_name);
         if matches {
-            if is_last {
+            if next_pattern.is_none() {
                 *add = true;
                 return None;
             }
@@ -1410,7 +1411,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         &self,
         entry_name: &[u8],
         component_idx: u32,
-        is_last: bool,
         pattern: &Component,
         next_pattern: Option<&Component>,
     ) -> bool {
@@ -1419,11 +1419,11 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         }
 
         // Handle case b)
-        if !is_last {
+        if let Some(next_pattern) = next_pattern {
             return pattern.syntax_hint == SyntaxHint::Double
                 && (component_idx + 1) as usize == self.pattern_components.len().saturating_sub(1)
-                && next_pattern.unwrap().syntax_hint != SyntaxHint::Double
-                && self.match_pattern_impl(next_pattern.unwrap(), entry_name);
+                && next_pattern.syntax_hint != SyntaxHint::Double
+                && self.match_pattern_impl(next_pattern, entry_name);
         }
 
         // Handle case a)
@@ -1495,16 +1495,10 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             } else {
                 None
             };
-            let is_last = idx == len - 1;
             let mut add_this = false;
-            if let Some(bump) = self.match_pattern_dir(
-                pattern,
-                next_pattern,
-                entry_name,
-                idx,
-                is_last,
-                &mut add_this,
-            ) {
+            if let Some(bump) =
+                self.match_pattern_dir(pattern, next_pattern, entry_name, idx, &mut add_this)
+            {
                 child.set(self.normalize_idx(idx + bump) as usize);
                 // At `**/X` boundaries, keep the outer `**` alive unless
                 // idx+2 is itself `**` (whose recursion already covers it)
@@ -1535,8 +1529,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             } else {
                 None
             };
-            let is_last = idx == len - 1;
-            if self.match_pattern_file(entry_name, idx, is_last, pattern, next_pattern) {
+            if self.match_pattern_file(entry_name, idx, pattern, next_pattern) {
                 return true;
             }
         }

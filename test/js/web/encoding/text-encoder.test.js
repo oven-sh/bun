@@ -628,6 +628,19 @@ describe("TextEncoder latin1 ASCII fast path boundaries", () => {
     expect(Array.from(dest.subarray(8))).toEqual(new Array(8).fill(0xaa));
   });
 
+  it("encodeInto should fill a destination of any size with whole characters", () => {
+    const characters = [..."aé€😀\ud800b€é😀\udc00a"];
+    const all = encoder.encode(characters.join(""));
+    for (let size = 0; size <= all.length + 4; size++) {
+      const fitting = characters.findIndex((_, i) => encoder.encode(characters.slice(0, i + 1).join("")).length > size);
+      const read = characters.slice(0, fitting < 0 ? Infinity : fitting).join("");
+      const written = encoder.encode(read).length;
+      const dest = new Uint8Array(size + 4).fill(0xaa);
+      expect(encoder.encodeInto(characters.join(""), dest.subarray(0, size))).toEqual({ read: read.length, written });
+      expect([...dest]).toEqual([...all.subarray(0, written), ...Array(size + 4 - written).fill(0xaa)]);
+    }
+  });
+
   it("encodeInto should stop cleanly mid-ASCII-run when the destination is smaller than the input", () => {
     const text = flatten("a".repeat(150));
     const dest = new Uint8Array(200).fill(0xaa);

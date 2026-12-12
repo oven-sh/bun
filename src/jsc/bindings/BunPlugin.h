@@ -177,8 +177,13 @@ public:
         WTF::HashMap<String, unsigned> filesWithEarlierOriginal = {};
         // Files that a preload ran and a test mocked over the mock of the preload's hook, with the last test file that did.
         WTF::HashMap<String, unsigned> filesMockedOverHook = {};
+        // Whether vi.resetModules() or jest.resetModules() has been called.
+        bool wereModulesReset { false };
+        // The own exports of CommonJS files whose importers go on reading what a preload's mock patched.
+        WTF::HashMap<String, JSC::Strong<JSC::JSObject>> exportsOfFilesPatchedForImporters = {};
         // The ones of them that the hook mocked again in the same test file.
         WTF::HashMap<String, unsigned> filesMockedAgainByHook = {};
+        WTF::HashSet<String> packagesMockedByEarlierTestFiles = {};
 
         struct Matches {
             JSC::JSString* path { nullptr };
@@ -214,7 +219,10 @@ public:
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();
+            wereModulesReset = false;
+            exportsOfFilesPatchedForImporters.clear();
             filesMockedAgainByHook.clear();
+            packagesMockedByEarlierTestFiles.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();
             compiledMocksOverPatches.clear();

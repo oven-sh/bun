@@ -87,7 +87,7 @@ impl Rule for JsxFragments {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Names<'a>> {
         // oxlint doesn't read the settings or the pragma comment, and doesn't check the React version.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return is_jsx(file).then(|| Names {
                 react_pragma: b"React",
                 fragment_pragma: b"Fragment",
@@ -121,7 +121,7 @@ impl Rule for JsxFragments {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let (is_oxlint, names, name) = (cx.language().is_oxlint, &cx.state, jsx.tag());
+        let (is_oxlint, names, name) = (cx.language().is_oxlint(), &cx.state, jsx.tag());
         let is_other_form =
             if name.is_none() { self.prefers_element } else { !self.prefers_element && jsx.attrs().is_empty() };
         if names.has_fragments && !is_other_form {

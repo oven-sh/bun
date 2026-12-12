@@ -398,11 +398,23 @@ impl Default for MimallocArena {
     }
 }
 
+/// With `bun_hardened_malloc` the arenas have a domain of their own: the addresses of one go to arenas only. (Within it, text of the input and what is built from it are not kept apart.)
+#[inline]
+fn new_heap() -> Option<&'static mimalloc::Heap> {
+    /// `bmalloc/MimallocDomains.cpp` has the others.
+    #[cfg(bun_hardened_malloc)]
+    const DOMAIN_OF_ARENAS: usize = 10;
+    #[cfg(bun_hardened_malloc)]
+    return mimalloc::mi_heap_new_in_domain(DOMAIN_OF_ARENAS);
+    #[cfg(not(bun_hardened_malloc))]
+    mimalloc::mi_heap_new()
+}
+
 impl MimallocArena {
     #[inline]
     pub fn new() -> Self {
         Self {
-            heap: mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory()),
+            heap: new_heap().unwrap_or_else(|| crate::out_of_memory()),
             owns: true,
             #[cfg(debug_assertions)]
             owning_thread: AtomicU64::new(debug_thread_stamp()),
@@ -486,7 +498,7 @@ impl MimallocArena {
         // invariant.
         unsafe { mimalloc::mi_heap_destroy(self.heap_ptr()) };
         self.filling.set(Filling::NOTHING);
-        self.heap = mimalloc::mi_heap_new().unwrap_or_else(|| crate::out_of_memory());
+        self.heap = new_heap().unwrap_or_else(|| crate::out_of_memory());
         // `&mut self` proves exclusive access; re-stamp the debug thread-lock
         // so an arena `Send`-moved to a worker and then reset there may
         // allocate on that worker.
@@ -570,7 +582,7 @@ impl MimallocArena {
     #[inline]
     fn aligned_alloc(&self, len: usize, align: usize) -> *mut u8 {
         self.assert_owning_thread();
-        mimalloc::mi_heap_malloc_auto_align(self.heap, len, align).cast()
+        mimalloc::patient::mi_heap_malloc_auto_align(self.heap, len, align).cast()
     }
 
     /// The allocator gives a larger block a page of its own, as long as the block.
@@ -645,8 +657,13 @@ impl MimallocArena {
         // allocated by this arena (caller contract). `mi_heap_realloc_aligned`
         // preserves the `min(old, new)` prefix.
         unsafe {
-            mimalloc::mi_heap_realloc_aligned(self.heap_ptr(), ptr.as_ptr().cast(), new_len, align)
-                .cast()
+            mimalloc::patient::mi_heap_realloc_aligned(
+                self.heap_ptr(),
+                ptr.as_ptr().cast(),
+                new_len,
+                align,
+            )
+            .cast()
         }
     }
 
@@ -802,7 +819,8 @@ unsafe impl Allocator for &MimallocArena {
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         self.assert_owning_thread();
-        let p = mimalloc::mi_heap_zalloc_aligned(self.heap, layout.size(), layout.align());
+        let (size, align) = (layout.size(), layout.align());
+        let p = mimalloc::patient::mi_heap_zalloc_aligned(self.heap, size, align);
         alloc_result(p.cast(), layout.size())
     }
 
@@ -941,7 +959,7 @@ impl<'a, T> ArenaVecExt<'a, T> for Vec<T, &'a MimallocArena> {
     }
 }
 
-impl<'a, T> ArenaVecExt<'a, T> for crate::BabyVec<'a, T> {
+impl<'a, T> ArenaVecExt<'a, T> for crate::ArenaVec<'a, T> {
     #[inline]
     fn into_bump_slice(self) -> &'a [T] {
         &*self.leak()

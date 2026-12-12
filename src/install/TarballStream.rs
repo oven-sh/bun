@@ -70,6 +70,14 @@ pub struct TarballStream {
     network_task: *mut NetworkTask,
 }
 
+/// What follows a chunk of the response's body.
+#[derive(Clone, Copy)]
+pub(crate) enum BodyProgress {
+    More,
+    Complete,
+    Failed(crate::Error),
+}
+
 /// What the HTTP thread hands to the drain task.
 #[derive(Default)]
 struct Incoming {
@@ -227,12 +235,7 @@ impl TarballStream {
     /// HTTP thread concurrently with `drain()` on a worker, so this never
     /// materialises `&mut TarballStream` — all access is via raw-ptr field
     /// projection.
-    pub(crate) unsafe fn on_chunk(
-        this: *mut Self,
-        chunk: &[u8],
-        is_last: bool,
-        err: Option<crate::Error>,
-    ) {
+    pub(crate) unsafe fn on_chunk(this: *mut Self, chunk: &[u8], progress: BodyProgress) {
         let drain_threshold = Self::drain_threshold();
         // SAFETY: see fn-level # Safety — `this` is live, raw-ptr field
         // projection only (no `&mut TarballStream` formed).
@@ -243,14 +246,17 @@ impl TarballStream {
                     incoming.pending.extend_from_slice(chunk);
                     incoming.bytes_received += chunk.len();
                 }
-                if is_last {
-                    incoming.closed = true;
-                }
-                if let Some(e) = err {
-                    incoming.http_err = Some(e);
+                match progress {
+                    BodyProgress::More => {}
+                    BodyProgress::Complete => incoming.closed = true,
+                    BodyProgress::Failed(e) => {
+                        incoming.closed = true;
+                        incoming.http_err = Some(e);
+                    }
                 }
                 // One wakeup per batch of small chunks. `finish()` never waits on the threshold.
-                (is_last || err.is_some() || incoming.pending.len() >= drain_threshold)
+                (!matches!(progress, BodyProgress::More)
+                    || incoming.pending.len() >= drain_threshold)
                     && !core::mem::replace(&mut incoming.draining, true)
             };
 

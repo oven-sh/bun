@@ -164,7 +164,7 @@ impl ConsistentTypeAssertions {
             }
             Style::As => {
                 cx.report(node, AS).data("cast", cast).fix(|fixer| {
-                    if fixer.file().language().is_oxlint {
+                    if fixer.file().language().is_oxlint() {
                         return fix_as_oxlint(fixer, node, expression, cast);
                     }
                     let as_precedence = OperatorPrecedence::Relational;

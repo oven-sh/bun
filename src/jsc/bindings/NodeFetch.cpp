@@ -4,8 +4,8 @@
 
 #include "GeneratedBlob.h"
 #include "GeneratedResponse.h"
-#include "JSFetchHeaders.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFetchHeaders.h"
+#include "GeneratedFormData.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 
 #include "helpers.h"
@@ -41,12 +41,12 @@ JSC::JSValue createNodeFetchInternalBinding(Zig::GlobalObject* globalObject)
     RETURN_IF_EXCEPTION(scope, {});
     obj->putDirectIndex(
         globalObject, 3,
-        WebCore::JSFetchHeaders::getConstructor(vm, globalObject));
+        Bun::Bindgen::Generated::JSHeaders::getConstructor(vm, globalObject));
     RETURN_IF_EXCEPTION(scope, {});
 
     obj->putDirectIndex(
         globalObject, 4,
-        WebCore::JSDOMFormData::getConstructor(vm, globalObject));
+        Bun::Bindgen::Generated::JSFormData::getConstructor(vm, globalObject));
     RETURN_IF_EXCEPTION(scope, {});
     obj->putDirectIndex(
         globalObject, 5,

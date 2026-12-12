@@ -49,7 +49,7 @@ impl Rule for ClassMethodsUseThis {
         for func in cx.state.methods_without_this() {
             // oxlint points at the key.
             let key = match func.owner() {
-                _ if !cx.language().is_oxlint => None,
+                _ if !cx.language().is_oxlint() => None,
                 Node::Member(member) => member.key(),
                 Node::Expr(value) => match value.parent() {
                     Node::Member(member) => member.key(),
@@ -61,12 +61,12 @@ impl Rule for ClassMethodsUseThis {
             let report_span =
                 key.map_or_else(head, |it| utils::oxlint::property_key_span(it, cx.file()));
             let name = match (
-                cx.language().is_oxlint,
+                cx.language().tool(),
                 key.and_then(utils::oxlint::property_key_name),
             ) {
-                (false, _) => eslint_utils::get_function_name_with_kind(func, false),
-                (true, Some(name)) => [&b" `"[..], name, b"`"].concat(),
-                (true, None) => Vec::new(),
+                (Tool::Eslint, _) => eslint_utils::get_function_name_with_kind(func, false),
+                (Tool::Oxlint, Some(name)) => [&b" `"[..], name, b"`"].concat(),
+                (Tool::Oxlint, None) => Vec::new(),
             };
             cx.report(report_span, MISSING_THIS)
                 .called_with(func.owner())

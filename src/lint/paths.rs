@@ -9,7 +9,16 @@
 use bun_core::strings;
 use bun_node_path as node;
 use bun_paths::{to_native_in_place, to_portable_in_place};
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema::resolve::is_same_path;
+use std::borrow::Cow;
+
+/// What a path names, for rules that treat the two differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    File,
+    Directory,
+}
 
 /// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -166,12 +175,16 @@ pub(crate) fn relative_to_base(base: &[u8], path: &[u8]) -> Vec<u8> {
         return rest.to_vec();
     }
     // `relative` in `@std/path/windows` compares the two paths after `toLowerCase()`.
-    let is_case_sensitive = Style::of(base) == Style::Posix;
+    let case_sensitivity = if Style::of(base) == Style::Posix {
+        CaseSensitivity::Sensitive
+    } else {
+        CaseSensitivity::Insensitive
+    };
     let (base, path) = (names(base), names(path));
     let common = base
         .iter()
         .zip(&path)
-        .take_while(|(a, b)| is_same_path(a, b, is_case_sensitive))
+        .take_while(|(a, b)| is_same_path(a, b, case_sensitivity))
         .count();
     let mut parts: Vec<&[u8]> = vec![b".."; base.len() - common];
     parts.extend_from_slice(&path[common..]);
@@ -320,13 +333,13 @@ pub fn normalize(path: &[u8]) -> Vec<u8> {
 }
 
 /// The package that `name` belongs to. `name` is a package name or a path to a file inside one, because eslint-config-next
-/// writes `require.resolve("eslint-import-resolver-node")`.
-pub fn package_of(name: &[u8]) -> &[u8] {
+/// writes `require.resolve("eslint-import-resolver-node")`. A scope and a name are joined by `/`, whatever the path has.
+pub fn package_of(name: &[u8]) -> Cow<'_, [u8]> {
     const FOLDER: &[u8] = b"node_modules";
     let after =
         bun_core::strings::last_index_of(name, FOLDER).and_then(|at| name.get(at + FOLDER.len()..));
     let Some([b'/' | b'\\', inside @ ..]) = after else {
-        return name;
+        return Cow::Borrowed(name);
     };
     let end_of_part =
         |from: usize| Some(from + bun_core::strings::index_of_any(inside.get(from..)?, b"/\\")?);
@@ -334,7 +347,16 @@ pub fn package_of(name: &[u8]) -> &[u8] {
         (Some(b'@'), Some(scope)) => end_of_part(scope + 1),
         (_, end) => end,
     };
-    &inside[..end.unwrap_or(inside.len())]
+    let package = &inside[..end.unwrap_or(inside.len())];
+    match bun_core::strings::contains_char(package, b'\\') {
+        true => Cow::Owned(
+            package
+                .iter()
+                .map(|it| if *it == b'\\' { b'/' } else { *it })
+                .collect(),
+        ),
+        false => Cow::Borrowed(package),
+    }
 }
 
 /// `directory` and its ancestors, up to the root.

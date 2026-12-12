@@ -591,8 +591,9 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
       function work() {
         let sum = 0;
         for (const end = performance.now() + 50; performance.now() < end; ) {
-          // This takes about as long as the call, and compiled code has no position here.
+          // Compiled code has the position of the last call in front of it that may throw. Here that is none.
           for (let i = 0; i < 60; i++) sum += i % 7;
+          sum += +process.argv[0] || 1;
         }
         return sum;
       }

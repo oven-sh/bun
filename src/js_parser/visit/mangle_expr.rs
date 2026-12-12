@@ -149,7 +149,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if property.flags.contains(flags::Property::IsComputed)
                 || property.flags.contains(flags::Property::IsMethod)
                 || (!self.should_mangle() && (is_shorthand || !is_only_property))
-                || (!is_only_property && !self.expr_can_be_removed_if_unused(&value))
+                || (!is_only_property && !self.can_skip_evaluating(&value))
             {
                 return None;
             }

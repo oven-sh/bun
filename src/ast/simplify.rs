@@ -169,9 +169,6 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
             };
         }
 
-        // "Boolean(class extends a {})" tests whether "a" is a constructor
-        ExprData::EClass(_) => {}
-
         // "1" is shorter than "!0"
         ExprData::ENumber(e) if e.value() == 0.0 || e.value() == 1.0 => {}
 

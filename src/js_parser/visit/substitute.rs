@@ -325,7 +325,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // "class extends a {}" tests whether "a" is a constructor
                 let effects = SideEffects::simplify_unused_expr(self, e.test).filter(|it| {
                     !matches!(it.data, ExprData::EClass(class) if class.extends.is_none())
-                        || !self.expr_can_be_removed_if_unused(it)
+                        || !self.can_skip_evaluating(it)
                 });
                 Some(effects.map_or(taken, |effects| effects.join_with_comma(taken)))
             }

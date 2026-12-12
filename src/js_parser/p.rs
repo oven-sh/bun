@@ -487,6 +487,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// The call that is the last expression statement of the file.
     pub(crate) last_call: Option<js_ast::StoreRef<E::Call>>,
     pub(crate) loop_body: js_ast::StmtData,
+    /// See `can_skip_evaluating`.
+    classes_may_throw: bool,
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
@@ -5433,7 +5435,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn iife_can_be_removed_if_unused(&mut self, args: &[G::Arg], body: &G::FnBody) -> bool {
-        args.iter().all(|arg| {
+        self.classes_may_throw = !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow;
+        let result = args.iter().all(|arg| {
             matches!(arg.binding.data, js_ast::b::B::BIdentifier(_))
                 && arg
                     .default
@@ -5445,13 +5448,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // See `may_be_feature_test`
             js_ast::StmtData::STry(_) => false,
             _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
-        })
+        });
+        self.classes_may_throw = false;
+        result
     }
 
     // This one is never called in places that haven't already checked if DCE is enabled.
     pub(crate) fn class_can_be_removed_if_unused(&mut self, class: &G::Class) -> bool {
         if let Some(extends) = &class.extends {
-            if !self.expr_can_be_removed_if_unused_without_dce_check(extends) {
+            if self.classes_may_throw
+                || !self.expr_can_be_removed_if_unused_without_dce_check(extends)
+            {
                 return false;
             }
         }
@@ -5493,7 +5500,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
                 if !key.is_primitive_literal()
                     && !self.is_symbol_instance(&key)
-                    && !(is_reference && self.expr_can_be_removed_if_unused_without_dce_check(&key))
+                    && !(is_reference
+                        && !self.classes_may_throw
+                        && self.expr_can_be_removed_if_unused_without_dce_check(&key))
                 {
                     return false;
                 }
@@ -5526,6 +5535,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return false;
         }
         self.expr_can_be_removed_if_unused_without_dce_check(expr)
+    }
+
+    /// Unlike tree shaking, takes "class extends a {}" for a test of whether "a" is a constructor.
+    pub(crate) fn can_skip_evaluating(&mut self, expr: &Expr) -> bool {
+        self.classes_may_throw = true;
+        let result = self.expr_can_be_removed_if_unused(expr);
+        self.classes_may_throw = false;
+        result
     }
 
     fn expr_can_be_removed_if_unused_without_dce_check(&mut self, expr: &Expr) -> bool {
@@ -8467,6 +8484,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_import_item: Default::default(),
             may_have_const_value: Default::default(),
             export_default_alias_of_import: Ref::NONE,
+            classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
             may_be_commonjs_with_imports: false,

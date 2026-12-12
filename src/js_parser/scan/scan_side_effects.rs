@@ -31,7 +31,7 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
 
     #[inline]
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool {
-        self.expr_can_be_removed_if_unused(expr)
+        self.can_skip_evaluating(expr)
     }
 
     #[inline]

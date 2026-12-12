@@ -96,6 +96,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/an-object-created-below-the-prototype-of-a-constructor-function-is-as-in-plain-bun.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/built-in-objects-with-methods-of-the-program.test.ts": {
     "default": 5000,
     "asan": 14000

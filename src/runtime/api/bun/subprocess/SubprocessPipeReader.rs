@@ -98,7 +98,8 @@ impl PipeReader {
         self.reader
             .update_flags(|f| f.insert(ReaderFlags::SOCKET | ReaderFlags::NONBLOCKING));
         let pipe = self.stdio_result.take().unwrap();
-        if lazy {
+        // Only reads charge `maxBuffer`, so a reader that has one reads before JS first pulls.
+        if lazy && !self.reader.has_maxbuf() {
             // No read until JS first pulls, so that the child blocks on the pipe.
             return self.reader.set_exclusive_pipe(self.event_loop, pipe);
         }

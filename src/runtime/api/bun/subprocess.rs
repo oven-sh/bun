@@ -694,7 +694,7 @@ impl Subprocess<'_> {
         // Node.js keeps reading stdout/stderr until EOF after the direct child
         // is reaped (a grandchild may still be writing). Sync and async both
         // resume reads here; timeout/maxBuffer bound the sync wait. A lazy
-        // reader is paused until JS pulls, so unpause it first; backpressure
+        // reader can be paused until JS pulls, so unpause it first; backpressure
         // is moot once the direct child has exited.
         for out in [&self.stdout, &self.stderr] {
             if let Some(pipe) = out.get().pipe() {

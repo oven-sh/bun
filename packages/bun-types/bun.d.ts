@@ -8870,6 +8870,11 @@ declare module "bun" {
        * This can improve performance when you don't need to read output
        * immediately.
        *
+       * Has no effect when `maxBuffer` sets a limit. Bun counts output against
+       * `maxBuffer` as it reads it, so it reads the pipes from the start.
+       * Until you read a stream, Bun holds its output in memory, up to
+       * `maxBuffer` plus one 64 KiB read.
+       *
        * @default false
        *
        * @example

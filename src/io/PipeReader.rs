@@ -123,6 +123,10 @@ impl BufferedReader {
         self.maxbuf = OnceCell::from(maxbuf);
     }
 
+    pub fn has_maxbuf(&self) -> bool {
+        self.maxbuf.get().is_some()
+    }
+
     /// Ends the reader after the next `len` bytes of the source as if they were followed by EOF (`ReadLimit`); `None` reads to EOF. Set before starting.
     pub fn set_limit(&self, len: Option<usize>) {
         self.limit.0.set(len);
@@ -506,6 +510,7 @@ impl PosixBufferedReader {
 
     /// Like `start_exclusive_pipe`, but reads nothing until `unpause`.
     pub fn set_exclusive_pipe(&self, ev: EventLoopHandle, pipe: sys::File) {
+        debug_assert!(!self.has_maxbuf(), "only reads charge a `MaxBuf`");
         self.update_flags(|f| f.insert(ReaderFlags::IS_PAUSED));
         let _ = self.start_exclusive_pipe(ev, pipe);
     }
@@ -1067,6 +1072,7 @@ impl WindowsBufferedReader {
     }
 
     pub fn set_exclusive_pipe(&self, ev: EventLoopHandle, pipe: sys::File) {
+        debug_assert!(!self.has_maxbuf(), "only reads charge a `MaxBuf`");
         self.set_pipe(Pipe::new_exclusive(ev.loop_().port(), pipe));
     }
 

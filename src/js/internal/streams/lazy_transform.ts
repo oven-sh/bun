@@ -18,7 +18,8 @@ function makeGetter(name) {
     // Not in the constructor: a Thread that owns something can no longer move, and most hashes never become streams.
     if (USES_THREADS) {
       require("internal/threads").takeOwnership(this);
-      require("internal/threads").checkOwner(this, "A stream");
+      // Only the owner builds the state. Other threads see that of an unused stream.
+      if (require("internal/threads").isOfAnotherThread(this)) return new Transform()[name];
     }
     Transform.$call(this, this._options);
     this._writableState.decodeStrings = false;

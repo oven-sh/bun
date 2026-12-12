@@ -16,7 +16,7 @@ use crate::hir::environment::Environment;
 use crate::hir::{
     AstAlloc, BasicBlock, BlockId, BlockKind, EvaluationOrder, FunctionId, HIR, HirFunction,
     IdentifierId, IdentifierName, Instruction, InstructionId, InstructionKind, InstructionValue,
-    JsxAttribute, JsxTag, LValuePattern, NonLocalBinding, NonLocalKind, ObjectPattern,
+    JsxAttribute, JsxCall, JsxTag, LValuePattern, NonLocalBinding, NonLocalKind, ObjectPattern,
     ObjectProperty, ObjectPropertyKey, ObjectPropertyOrSpread, ObjectPropertyType, ParamPattern,
     Pattern, Place, ReactFunctionType, ReturnVariant, StoreStr, Terminal,
 };
@@ -378,6 +378,25 @@ fn emit_outlined_jsx(
     // Create the replacement JsxExpression using the last JSX instruction's lvalue
     let last_info = jsx_group.last().unwrap();
     let last_instr = &func.instructions[last_info.instr_idx];
+    // Not in upstream: the new element is a call of its group's runtime, with the key argument of `jsx()` first.
+    let mut props = props;
+    let key = props
+        .iter()
+        .position(|prop| matches!(prop, JsxAttribute::Attribute { name, .. } if name == b"key"));
+    let bun_call = match (&last_instr.value, key) {
+        (
+            InstructionValue::JsxExpression {
+                bun_call: JsxCall::CreateElement,
+                ..
+            },
+            _,
+        ) => JsxCall::CreateElement,
+        (_, Some(key)) => {
+            props[..=key].rotate_right(1);
+            JsxCall::JsxWithKey
+        }
+        (_, None) => JsxCall::Jsx,
+    };
     let jsx_expr = Instruction {
         id: EvaluationOrder(0),
         lvalue: last_instr.lvalue.clone(),
@@ -385,6 +404,7 @@ fn emit_outlined_jsx(
             tag: JsxTag::Place(load_place),
             props,
             children: None,
+            bun_call,
             loc: None,
             opening_loc: None,
             closing_loc: None,
@@ -524,6 +544,7 @@ fn emit_updated_jsx(
             tag,
             props,
             children,
+            bun_call,
             loc,
             opening_loc,
             closing_loc,
@@ -573,6 +594,7 @@ fn emit_updated_jsx(
                     tag: tag.clone(),
                     props: new_props,
                     children: new_children,
+                    bun_call: bun_call.without_key(),
                     loc: *loc,
                     opening_loc: *opening_loc,
                     closing_loc: *closing_loc,

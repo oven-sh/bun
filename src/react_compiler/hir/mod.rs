@@ -721,6 +721,8 @@ pub enum InstructionValue {
         tag: JsxTag,
         props: HirVec<JsxAttribute>,
         children: Option<HirVec<Place>>,
+        /// The call that the visit pass made of the element, restored at codegen.
+        bun_call: JsxCall,
         loc: Option<SourceLocation>,
         opening_loc: Option<SourceLocation>,
         closing_loc: Option<SourceLocation>,
@@ -1330,6 +1332,27 @@ pub enum JsxTag {
 pub enum JsxAttribute {
     SpreadAttribute { argument: Place },
     Attribute { name: StoreStr, place: Place },
+}
+
+/// Not in upstream, which prints JSX syntax: the call that Bun's visit pass made of the element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsxCall {
+    /// `createElement(type, props, ...children)`: every attribute is a property of `props`.
+    CreateElement,
+    /// `jsx(type, props)`: every attribute is a property of `props`.
+    Jsx,
+    /// `jsx(type, props, key)`: the first attribute is the `key` argument, every other one is a property of `props`.
+    JsxWithKey,
+}
+
+impl JsxCall {
+    /// The same call once every attribute named `key` is removed.
+    pub fn without_key(self) -> Self {
+        match self {
+            JsxCall::CreateElement => JsxCall::CreateElement,
+            JsxCall::Jsx | JsxCall::JsxWithKey => JsxCall::Jsx,
+        }
+    }
 }
 
 // =============================================================================

@@ -6,9 +6,9 @@
 
 use crate::diagnostics::{CompilerError, CompilerErrorDetail, ErrorCategory};
 use crate::hir::{
-    AstAlloc, BuiltinTag, Effect, HirVec, InstructionValue, JsxAttribute, JsxTag, ObjectProperty,
-    ObjectPropertyOrSpread, ObjectPropertyType, Place, PrimitiveValue, PropertyLiteral,
-    SourceLocation, StoreStr, VariableBinding,
+    AstAlloc, BuiltinTag, Effect, HirVec, InstructionValue, JsxAttribute, JsxCall, JsxTag,
+    ObjectProperty, ObjectPropertyOrSpread, ObjectPropertyType, Place, PrimitiveValue,
+    PropertyLiteral, SourceLocation, StoreStr, VariableBinding,
 };
 use bun_ast::expr::Data as ExprData;
 use bun_ast::{E, Expr, G, Loc, Ref};
@@ -197,7 +197,7 @@ fn lower_tag_identifier(
 ///     jsx(tag, props, key)                               — 3 args
 ///     jsxDEV(tag, props, key|undefined, isStatic, undefined, this) — 6 args
 ///     where `props` is always an `E::Object` and `children` (if any) is one of
-///     its properties (single expr or `E::Array`).
+///     its properties (single expr or `E::Array`). A `key` property of `props` is not the key.
 ///   Classic runtime, and the automatic runtime when `key` follows a spread:
 ///     createElement(tag, propsOrNull, ...children)
 ///     where `key` stays in `props` and the callee is `options.jsx.factory`
@@ -254,6 +254,7 @@ pub(super) fn lower_jsx_call(
 
     let mut props: HirVec<JsxAttribute> = AstAlloc::vec();
     let mut children: HirVec<Place> = AstAlloc::vec();
+    let mut bun_call = JsxCall::CreateElement;
 
     if let Some(obj) = automatic_props {
         // visit_expr.rs only wraps `children` in a synthetic E::Array when
@@ -266,20 +267,6 @@ pub(super) fn lower_jsx_call(
         } else {
             callee == Some(JsxImportKind::Jsxs)
         };
-
-        // `key` was hoisted out of the props object into args[2] by the visit
-        // pass. Lower it BEFORE children so instruction order matches JSX
-        // source order (attributes precede children) — upstream build_hir.rs
-        // lowers opening_element.attributes before children.
-        if let Some(key_arg) = args.get(2) {
-            if !matches!(key_arg.data, ExprData::EUndefined(_)) {
-                let place = lower_expression_to_temporary(builder, key_arg)?;
-                props.push(JsxAttribute::Attribute {
-                    name: StoreStr::new(b"key"),
-                    place,
-                });
-            }
-        }
 
         let last_index = obj.properties.len().saturating_sub(1);
         for (index, prop) in obj.properties.iter().enumerate() {
@@ -319,6 +306,21 @@ pub(super) fn lower_jsx_call(
             let place = lower_expression_to_temporary(builder, value_expr)?;
             props.push(JsxAttribute::Attribute { name, place });
         }
+        // Unlike upstream: the visit pass's `jsx(type, props, key)` evaluates the key last. It is filed first.
+        bun_call = match args.get(2) {
+            Some(key_arg) if !matches!(key_arg.data, ExprData::EUndefined(_)) => {
+                let place = lower_expression_to_temporary(builder, key_arg)?;
+                props.insert(
+                    0,
+                    JsxAttribute::Attribute {
+                        name: StoreStr::new(b"key"),
+                        place,
+                    },
+                );
+                JsxCall::JsxWithKey
+            }
+            _ => JsxCall::Jsx,
+        };
         // args[3..6] (isStatic, source, self) are dev-only metadata; ignore.
     } else {
         // createElement(tag, propsOrNull, ...children)
@@ -388,6 +390,7 @@ pub(super) fn lower_jsx_call(
         } else {
             Some(children)
         },
+        bun_call,
         loc,
         opening_loc,
         closing_loc,

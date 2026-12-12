@@ -3380,6 +3380,215 @@ describe("bundler", () => {
     run: { stdout: '{"h":"div","props":{"title":"A"},"children":["hi"]}' },
   });
 
+  // The automatic runtime's call is `jsx(type, props, key)`. Its third argument
+  // is evaluated after the props and the children. Lowering evaluated it first,
+  // so a key that became a statement (a memo block of its own, a hook call, an
+  // operand ahead of a statement) ran ahead of them.
+  //
+  // A `key` property of the props object is not that argument. Codegen moved
+  // every one to the third argument, kept the last, and printed a
+  // `createElement` call when one followed a spread.
+  //
+  // Every build prints what the build without the compiler prints. A form is
+  // rendered twice, and its second render reads the memo cache of the first.
+  const jsxKeyFiles = {
+    "/entry.js": /* js */ `
+      import * as forms from "./forms";
+      import { calls } from "./calls";
+      const props = { n: 2, rest: { id: "r" }, name: "x" };
+      const lines = [];
+      const render = Form => {
+        try {
+          return JSON.stringify(Form(props));
+        } catch (e) {
+          return "threw " + e;
+        }
+      };
+      for (const [name, Form] of Object.entries(forms)) {
+        globalThis.mounted = name;
+        const first = render(Form);
+        lines.push(name + "=" + first + (calls.length ? " calls " + calls.splice(0) : ""));
+        const second = render(Form);
+        if (second !== first) lines.push(name + " rendered again=" + second);
+        calls.length = 0;
+      }
+      console.log(lines.join("\\n"));
+    `,
+    "/calls.js": /* js */ `
+      export const calls = [];
+      export const log = name => {
+        calls.push(name);
+        return { id: name, v: name };
+      };
+      export const useA = () => log("useA") && "A";
+      export const useB = () => log("useB") && "B";
+    `,
+    "/forms.jsx": /* jsx */ `
+      import { log, useA, useB } from "./calls";
+
+      // In client mode one of the two calls has a memo block of its own, ahead of the element.
+      export function CallInAPropThenInTheKey(p) {
+        return <div a={log("a").v} key={log("k").id} />;
+      }
+      export function CallInTheKeyThenInAProp(p) {
+        return <div key={log("k").id} a={log("a").v} />;
+      }
+      export function CallInTheKeyThenInAChild(p) {
+        return <div key={log("k").id}>{log("a").v}</div>;
+      }
+      export function HookInAPropThenInTheKey(p) {
+        return <a b={useA()} key={useB()} />;
+      }
+      export function KeyReadsALocalThatAPropAssigns(p) {
+        let t;
+        return <a x={(t = log("a"))} key={t.id} />;
+      }
+      // The store is a statement ahead of the call, in ssr mode too.
+      export function StatementInALaterAttribute(p) {
+        const r = { n: p.n };
+        return <a key={\`k\${r.n}\`} title={(() => {
+          r.n = 10;
+          return r.n;
+        })()} />;
+      }
+      export function KeyIsTheLastAttribute(p) {
+        const r = { n: p.n };
+        return <a title={(() => {
+          r.n = 10;
+          return r.n;
+        })()} key={r.n} />;
+      }
+      export function StatementInAChild(p) {
+        const r = { n: p.n };
+        return <a key={\`k\${r.n}\`}>{(() => {
+          r.n = 10;
+          return r.n;
+        })()}{r.n}</a>;
+      }
+      export function CallInTheKey(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <a key={bump()} title={r.n} id={[r.n]} />;
+      }
+      export function StoreInTheKey(p) {
+        const r = { n: p.n };
+        return <a key={++r.n} title={[r.n, p.n]} id={r.n} />;
+      }
+      export function UpdateOfALocalInTheKey(p) {
+        let n = p.n;
+        return <li value={n} key={n++} />;
+      }
+      export function KeysOfNestedElements(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <ul key={bump()} title={r.n}><li key={bump()} value={r.n} />{r.n}</ul>;
+      }
+      export function KeyAheadOfASpread(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <a key={bump()} {...p.rest} title={r.n} />;
+      }
+      // The key writes an object that the nested element has by then: the compiler leaves this form as written.
+      export function KeyAheadOfANestedSpreadOfAWrittenObject(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <a key={bump()} a={<b {...r} />} />;
+      }
+
+      // A \`key\` property of the props object.
+      export function KeyInAnInlinedSpread(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <a {...{ key: bump(), title: r.n }} />;
+      }
+      export function KeyAndAKeyInAnInlinedSpread(p) {
+        const r = { n: p.n };
+        const bump = () => ++r.n;
+        return <a key={bump()} {...{ key: bump(), title: r.n }} />;
+      }
+      // Behind a spread it is still a property of a \`jsx()\` call.
+      export function KeyInAnInlinedSpreadBehindASpread(p) {
+        return <a {...{ ...p.rest, key: "k" + p.n }} />;
+      }
+      export function KeyInAnInlinedSpreadBehindAComputedKey(p) {
+        return <a {...{ [p.name]: 1, key: "k" + p.n }} />;
+      }
+    `,
+    "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    "/node_modules/react/index.js": /* js */ `
+      export const createElement = (type, props, ...children) => ({ createElement: type, props, children });
+    `,
+    "/node_modules/react/jsx-runtime.js": /* js */ `
+      export const jsx = (type, props, key) => ({ type, props, key });
+      export const jsxs = jsx;
+    `,
+    "/node_modules/react/jsx-dev-runtime.js": /* js */ `
+      export const jsxDEV = (type, props, key) => ({ type, props, key });
+    `,
+    // A mounted component keeps its memo cache. Here each form has one.
+    "/node_modules/react/compiler-runtime.js": /* js */ `
+      const caches = new Map();
+      export function c(size) {
+        let cache = caches.get(globalThis.mounted);
+        if (!cache) {
+          cache = new Array(size).fill(Symbol.for("react.memo_cache_sentinel"));
+          caches.set(globalThis.mounted, cache);
+        }
+        return cache;
+      }
+    `,
+  };
+  const jsxKeyResults = `
+    CallInAPropThenInTheKey={"type":"div","props":{"a":"a"},"key":"k"} calls a,k
+    CallInTheKey={"type":"a","props":{"title":2,"id":[2]},"key":3}
+    CallInTheKeyThenInAChild={"type":"div","props":{"children":"a"},"key":"k"} calls a,k
+    CallInTheKeyThenInAProp={"type":"div","props":{"a":"a"},"key":"k"} calls a,k
+    HookInAPropThenInTheKey={"type":"a","props":{"b":"A"},"key":"B"} calls useA,useB
+    KeyAheadOfANestedSpreadOfAWrittenObject={"type":"a","props":{"a":{"type":"b","props":{"n":2}}},"key":3}
+    KeyAheadOfASpread={"type":"a","props":{"id":"r","title":2},"key":3}
+    KeyAndAKeyInAnInlinedSpread={"type":"a","props":{"key":3,"title":3},"key":4}
+    KeyInAnInlinedSpread={"type":"a","props":{"key":3,"title":3}}
+    KeyInAnInlinedSpreadBehindAComputedKey={"type":"a","props":{"x":1,"key":"k2"}}
+    KeyInAnInlinedSpreadBehindASpread={"type":"a","props":{"id":"r","key":"k2"}}
+    KeyIsTheLastAttribute={"type":"a","props":{"title":10},"key":10}
+    KeyReadsALocalThatAPropAssigns={"type":"a","props":{"x":{"id":"a","v":"a"}},"key":"a"} calls a
+    KeysOfNestedElements={"type":"ul","props":{"title":2,"children":[{"type":"li","props":{"value":2},"key":3},3]},"key":4}
+    StatementInAChild={"type":"a","props":{"children":[10,10]},"key":"k10"}
+    StatementInALaterAttribute={"type":"a","props":{"title":10},"key":"k10"}
+    StoreInTheKey={"type":"a","props":{"title":[2,2],"id":2},"key":3}
+    UpdateOfALocalInTheKey={"type":"li","props":{"value":2},"key":2}
+  `;
+  const jsxKeyBuilds = {
+    plain: { target: "browser", reactCompiler: false },
+    client: { target: "browser", reactCompiler: true },
+    ssr: { target: "bun", reactCompiler: true },
+  } as const;
+  for (const [build, options] of Object.entries(jsxKeyBuilds)) {
+    // `jsx(type, props)` and `jsx(type, props, key)` are the calls of a production build.
+    for (const runtime of ["jsxDEV", "jsx"] as const) {
+      itBundled(`react-compiler/JsxKeyIsEvaluatedWhereTheCallEvaluatesIt-${build}-${runtime}`, {
+        files: jsxKeyFiles,
+        ...options,
+        backend: "cli",
+        env: runtime === "jsx" ? { NODE_ENV: "production" } : {},
+        onAfterBundle(api) {
+          const out = api.readFile("/out.js");
+          expect(out).toContain(`${runtime}(`);
+          if (build !== "client") return;
+          // A form that is left as written prints the same values. A compiled one starts with its memo cache.
+          const compiled = out.matchAll(/function (\w+)\(p\) \{\s*let \$ = c\(\d+\);/g);
+          const forms = jsxKeyResults.trim().split("\n");
+          expect(Array.from(compiled, match => match[1]).sort()).toEqual(
+            forms
+              .map(form => form.trim().split("=")[0])
+              .filter(form => form !== "KeyAheadOfANestedSpreadOfAWrittenObject"),
+          );
+        },
+        run: { stdout: jsxKeyResults },
+      });
+    }
+  }
+
   // `a.b = a = c` and `a[i] = i++` read `a` and `i` for the member target
   // before the right-hand side runs. The compiler removes assignments and
   // propagates constants by the order of its own instructions, so it has to

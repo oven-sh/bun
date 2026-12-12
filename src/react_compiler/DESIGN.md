@@ -164,8 +164,22 @@ The visit pass emits two call shapes. The automatic runtime calls
 runtime, and the automatic runtime when `key` follows a spread, calls
 `factory(type, props | null, ...children)` with `key` left in `props`. The two
 overlap in arity, so lowering tells them apart by the callee
-(`Host::jsx_import_kind`), and codegen picks the shape the visit pass would
-(`Host::is_jsx_classic`, and whether the HIR `key` attribute follows a spread).
+(`Host::jsx_import_kind`) and records the shape it read in the HIR
+`JsxExpression` (`bun_call`). Codegen prints that shape. It picks `jsx` or
+`jsxs` from the children, as the visit pass does.
+
+Lowering emits the operands in the order in which the call evaluates them, so
+the third argument of `jsx()` comes after the props and the children. This
+differs from upstream on purpose. Upstream lowers `key` with the other
+attributes, in source order, and prints JSX. Only `createElement` evaluates in
+that order: the automatic JSX transform that runs after upstream moves the key
+behind the props. Bun's compiler runs after that transform, and its output has
+to do what the build without the compiler does.
+
+The key argument is the first attribute of the `JsxExpression`
+(`JsxCall::JsxWithKey`). A `key` property of the props object is not the key
+argument, and stays an attribute in place.
+
 The callee is not an operand of the HIR `JsxExpression`: codegen resolves the
 classic factory again (`Host::jsx_classic_factory`). Lowering rejects a factory
 that is a local of the function, because the compiler would drop it as unused.

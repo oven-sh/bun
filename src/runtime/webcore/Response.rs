@@ -993,7 +993,7 @@ impl Response {
     fn from_body_and_init(
         global_this: &JSGlobalObject,
         body: JSValue,
-        mut init: Init,
+        init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
         let body: Body = 'brk: {
@@ -1003,8 +1003,15 @@ impl Response {
             // `Body::extract` is a free fn re-exported as `body::extract`.
             super::body::extract(global_this, body)?
         };
+        // Moved before it is borrowed: a body whose address was taken is copied once more.
+        let response = RefPtr::new(Response {
+            body,
+            init: JsCell::new(init),
+            ..Default::default()
+        });
+        let body = &response.body;
 
-        if let Some(headers) = init.headers.as_deref() {
+        if let Some(headers) = response.get_init_headers() {
             body.value
                 .get()
                 .put_content_type_default(headers, global_this)?;
@@ -1016,17 +1023,13 @@ impl Response {
                 if let BodyValue::Locked(stream) = body.value_mut() {
                     stream.set_content_type(source.content_type().clone());
                 } else {
-                    let headers = init.headers.insert(HeadersRef::create_empty());
-                    source.put_content_type_default(headers, global_this)?;
+                    let headers = HeadersRef::create_empty();
+                    source.put_content_type_default(&headers, global_this)?;
+                    response.set_init_headers(Some(headers));
                 }
             }
         }
 
-        let response = RefPtr::new(Response {
-            body,
-            init: JsCell::new(init),
-            ..Default::default()
-        });
         response.calculate_estimated_byte_size();
         Ok(response)
     }

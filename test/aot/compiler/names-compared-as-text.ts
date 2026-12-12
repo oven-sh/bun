@@ -99,12 +99,6 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "asked only of a value made of the file's own `__filename` or `__dirname`, and it only chooses the equalities that also compare the file's other path. A function of the program with such a name changes no answer: whole paths are compared",
   },
   {
-    paths: /^src\/aot\/lower\/call\/assignment_to_new_object\.rs$/,
-    lines: /b"__assign"/,
-    reason:
-      "a guess at what a call calls: the call compares its callee with the built-in `Object.assign`. A function of the program with such a name changes no answer",
-  },
-  {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
     lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
     reason:
@@ -493,6 +487,19 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/sema\/import_sites\/made_requires\.rs$/,
     lines: /MemberKey::Name\(known::createRequire\)/,
     reason: "an export of `node:module`: the module that the name is read off is asked next",
+  },
+  {
+    paths: /^src\/aot\/load\/contents\/held_requires\.rs$/,
+    lines:
+      /^let Some\(\(object, MemberKey::Name\(known::require\)\)\) = |obj == value && name == known::bind =>|^Some\(\(function, MemberKey::Name\(known::call\)\)\) => \{$|properties\.any\(\|it\| matches!\(it\.key, PropKey::Name\(known::createRequire\)\)\)$/,
+    reason:
+      "`module.require` and `import.meta.require`, whose object is asked next, and the members `bind` and `call` of a function in hand: what is found only names more files that a `require` may ask for. A pattern that takes `createRequire` out of an object only has the file read for one",
+  },
+  {
+    paths: /^src\/aot\/load\/contents\/scan\.rs$/,
+    lines:
+      /^ExprKind::Ident\(known::require \| known::module\)$|^Some\(\(_, MemberKey::Name\(known::(?:require|createRequire)\)\)\) => \{$/,
+    reason: "places that may hold a `require`: held_requires.rs asks the binding or the object of each",
   },
   {
     paths: /^src\/bundler\/aot\/defines\.rs$/,

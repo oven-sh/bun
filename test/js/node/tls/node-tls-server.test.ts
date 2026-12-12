@@ -7628,6 +7628,38 @@ describe("pskCallback", () => {
       });
     });
 
+    it.each([[["a.example", "b.example"]], [["*.example"]]])(
+      "a session doesn't resume for another name with addContext() for %p",
+      async patterns => {
+        const names: unknown[] = [];
+        const server = createServer({
+          ...serverDefaults,
+          sessionIdContext: "name",
+          pskCallback: (socket: TLSSocket) => (names.push(socket.servername), names.length === 1 ? psk : null),
+        } as Options);
+        for (const pattern of patterns) server.addContext(pattern, serverDefaults as Options);
+        const address = await listen(server);
+        const outcomes: Seen[] = [];
+        let session: Buffer | undefined;
+        try {
+          for (const servername of ["a.example", "a.example", "b.example"]) {
+            const seen: Seen = { server: [], client: [] };
+            const serverSideClosed = watchServer(server, seen.server);
+            const client = connect({ ...clientDefaults, ...address, servername, session } as Options);
+            const keep = () => (session = Buffer.from(client.getSession()!));
+            outcomes.push(await finish({ client, serverSideClosed }, seen, keep));
+            server.removeAllListeners("tlsClientError");
+          }
+          expect({ outcomes, names }).toEqual({
+            outcomes: [completed, completed, serverRefused],
+            names: ["a.example", "b.example"],
+          });
+        } finally {
+          server.close();
+        }
+      },
+    );
+
     it("a tls.Server doesn't share the SecureContext that setSecureContext() is given", async () => {
       const secureContext = tls.createSecureContext({ ...serverDefaults, sessionIdContext: "shared" } as Options);
       const session = await sessionFrom("a Duplex", { secureContext });

@@ -1,6 +1,7 @@
 //! The `bun.strings` namespace:
 //! SIMD-accelerated immutable string utilities operating on `&[u8]` (NOT `&str`).
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
@@ -36,6 +37,8 @@ pub use whitespace::{
 };
 #[path = "immutable/icu_collation.rs"]
 mod icu_collation;
+#[path = "immutable/icu_idna.rs"]
+pub(crate) mod icu_idna;
 #[path = "immutable/icu_normalize.rs"]
 mod icu_normalize;
 #[path = "immutable/icu_properties.rs"]
@@ -45,6 +48,7 @@ mod unicode_draft;
 pub use icu_collation::{locale_compare, locale_compare_numeric_base};
 pub use icu_normalize::{NormalizationForm, normalize};
 pub use icu_properties::{is_id_continue, is_id_start};
+pub(crate) use icu_properties::{is_mark, is_right_to_left_or_arabic_number};
 #[path = "immutable/utf16_offsets.rs"]
 mod utf16_offsets;
 pub use utf16_offsets::Utf16OffsetTable;
@@ -74,13 +78,14 @@ pub use crate::strings_impl::{
 };
 // Transcoding helpers from `unicode_draft` — re-exported so downstream
 // `bun_core::strings::*` callers (e.g. runtime/webcore/encoding.rs) resolve.
+pub(crate) use unicode_draft::utf8_to_latin1;
 pub use unicode_draft::{
-    BOM, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
-    copy_latin1_into_ascii, copy_latin1_into_utf8_stop_on_non_ascii, copy_latin1_into_utf16,
-    copy_u8_into_u16, copy_u16_into_u8, copy_utf16_into_utf8_impl,
-    element_length_cp1252_into_utf16, element_length_utf8_into_utf16, push_codepoint_wtf8,
-    to_utf8_list_with_type_bun, to_utf16_alloc_maybe_buffered, u16_is_lead, u16_is_trail,
-    utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd, wtf8_sequence,
+    BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
+    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
+    copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
+    element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
+    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
+    wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -298,16 +303,18 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
+pub use crate::string::code_units::{cmp_short, copy_replacing_until};
+
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a
 /// macro (callers write `bun_core::strings::w!("…")`); a `fn` returning
 /// `&'static [u16]` would require leaking. Re-export of the crate-root `w!`.
 pub use crate::string::w;
 pub use crate::strings_impl::{
-    EncodeIntoResult, copy_latin1_into_utf8, copy_utf16_into_utf8,
-    copy_utf16_into_utf8_with_utf8_len, element_length_latin1_into_utf8,
-    element_length_utf16_into_utf8, encode_surrogate_pair, push_codepoint_utf16, to_utf8_alloc_z,
-    to_utf8_from_latin1_z, u16_lead, u16_trail,
+    EncodeIntoResult, copy_ascii_prefix, copy_latin1_into_utf8, copy_utf16_into_utf8,
+    element_length_latin1_into_utf8, element_length_utf16_into_utf8, encode_surrogate_pair,
+    push_codepoint_utf16, to_utf8_alloc_z, to_utf8_from_latin1_z, u16_lead, u16_trail,
+    write_utf16_as_utf8,
 };
 
 /// memmem — `highway_memmem` (HWY_DYNAMIC_DISPATCH MemMemImpl), same on all platforms.
@@ -514,6 +521,12 @@ pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
 pub fn last_index_before_char(in_: &[u8], char: u8, before: u8) -> Option<usize> {
     let before_pos = index_of_char(in_, before).map_or(in_.len(), |i| i as usize);
     last_index_of_char(&in_[0..before_pos], char)
+}
+
+/// The part of `text` after its last `char`, or all of it.
+#[inline]
+pub fn after_last_char(text: &[u8], char: u8) -> &[u8] {
+    last_index_of_char(text, char).map_or(text, |at| &text[at + 1..])
 }
 
 #[inline]
@@ -1042,7 +1055,7 @@ pub fn eql_case_insensitive_t<T: crate::NoUninit + Into<u32>>(a: &[T], b: &[u8])
     true
 }
 
-pub(crate) fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
+pub fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
     str: &[T],
     prefix: &[u8],
 ) -> bool {
@@ -1739,12 +1752,12 @@ pub type U3Fast = u8;
 
 pub fn sort_asc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(a, b));
+    in_.shared_sort_by(|a, b| order(a, b));
 }
 
 pub fn sort_desc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(b, a));
+    in_.shared_sort_by(|a, b| order(b, a));
 }
 
 #[inline]
@@ -2081,7 +2094,7 @@ unsafe extern "C" {
 pub use crate::strings_impl::{
     allocate_latin1_into_utf8_with_list, convert_utf16_to_utf8_append, encode_wtf8_rune,
     is_all_ascii, latin1_to_codepoint_bytes_assume_not_ascii, narrow_ascii_u16, to_utf8_alloc,
-    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1,
+    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
 };
 
 #[inline]
@@ -2299,7 +2312,7 @@ pub fn to_utf8_list_with_type(mut list: Vec<u8>, utf16: &[u16]) -> Result<Vec<u8
 /// Errors from `to_utf16_alloc`. `InvalidByteSequence` is only returned when
 /// `fail_if_invalid = true`; `OutOfMemory` can be returned by any call.
 ///
-/// Re-exported from `unicode_draft` so that `to_utf16_alloc_maybe_buffered`
+/// Re-exported from `unicode_draft` so that `decode_utf8_alloc_maybe_buffered`
 /// (defined there) and `to_utf16_alloc` (defined here) share a single error
 /// type — callers like `TextDecoder` match on `strings::ToUTF16Error` for both.
 pub use unicode_draft::ToUTF16Error;
@@ -2323,10 +2336,28 @@ pub fn to_utf16_alloc(
     fail_if_invalid: bool,
     sentinel: bool,
 ) -> Result<Option<Vec<u16>>, ToUTF16Error> {
-    let Some(_first) = first_non_ascii(bytes) else {
-        return Ok(None);
-    };
+    first_non_ascii_usize(bytes)
+        .map(|_| non_ascii_to_utf16_alloc(bytes, fail_if_invalid, sentinel))
+        .transpose()
+}
 
+/// [`to_utf16_alloc`] for text that becomes a JS string: half the size where no code point is above U+00FF.
+pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedUtf8, ToUTF16Error> {
+    let Some(first) = first_non_ascii_usize(bytes) else {
+        return Ok(DecodedUtf8::Ascii);
+    };
+    match unicode_draft::utf8_to_latin1(bytes, first) {
+        Some(latin1) => Ok(DecodedUtf8::Latin1(latin1)),
+        None => non_ascii_to_utf16_alloc(bytes, fail_if_invalid, false).map(DecodedUtf8::Utf16),
+    }
+}
+
+#[inline(always)]
+fn non_ascii_to_utf16_alloc(
+    bytes: &[u8],
+    fail_if_invalid: bool,
+    sentinel: bool,
+) -> Result<Vec<u16>, ToUTF16Error> {
     let input = WithUtf16Len::utf8(bytes);
     let out_length = input.utf16_len();
     let cap = out_length + if sentinel { 1 } else { 0 };
@@ -2345,7 +2376,7 @@ pub fn to_utf16_alloc(
         if sentinel {
             out.push(0);
         }
-        return Ok(Some(out));
+        return Ok(out);
     }
     if fail_if_invalid {
         return Err(ToUTF16Error::InvalidByteSequence);
@@ -2358,7 +2389,7 @@ pub fn to_utf16_alloc(
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).
-        out.extend(remaining[..i].iter().map(|&b| u16::from(b)));
+        unicode_draft::append_u8_as_u16(&mut out, &remaining[..i]);
         remaining = &remaining[i..];
         // Decode one codepoint via `convert_utf8_bytes_into_utf16` so the
         // number/position of U+FFFD emissions stays consistent: advance by
@@ -2367,11 +2398,11 @@ pub fn to_utf16_alloc(
         remaining = &remaining[(replacement.len as usize).max(1)..];
         push_codepoint_utf16(&mut out, replacement.code_point);
     }
-    out.extend(remaining.iter().map(|&b| u16::from(b)));
+    unicode_draft::append_u8_as_u16(&mut out, remaining);
     if sentinel {
         out.push(0);
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 /// WTF-8 → UTF-16LE iff `bytes` contains any non-ASCII byte; pure-ASCII inputs return `None`.

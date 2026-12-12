@@ -7,6 +7,7 @@ edition.workspace = true
 path = "lib.rs"
 
 [dependencies]
+bun_sort.workspace = true
 bun_sema.workspace = true
 bun_sema_parser.workspace = true
 bun_core.workspace = true

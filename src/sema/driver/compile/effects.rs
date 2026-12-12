@@ -1,5 +1,5 @@
 use super::{BuildDiagnostic, BunTypes, WithoutBunTypes};
-use crate::host::UncachedDisk;
+use crate::host::{UncachedDisk, from_native};
 use crate::{Category, Diagnostic, MessageChain};
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
@@ -11,7 +11,7 @@ use bun_sema::import_sites::ImportSpecifier;
 use bun_sema::program::{
     CodeAnswer, ComputedTargets, FileId, FileRole, Files, ReadingWithoutKeeping, Sym,
 };
-use bun_sema::resolve::{CodeHost, Host, is_relative, join};
+use bun_sema::resolve::{CodeHost, Host, is_relative, is_same_path, join};
 
 pub(super) fn compute_origins(
     files: &Files<'_>,
@@ -153,6 +153,7 @@ const USED_BEFORE_ASSIGNED_CODE: u32 = 2454;
 const USES_OF_WHAT_HAS_NO_DECLARATION_CODES: [u32; 2] = [2347, 2709];
 
 const UNKNOWN_TYPE_LIBRARY_CODE: u32 = 2688;
+const UNREADABLE_FILE_CODE: u32 = 5083;
 const UNUSED_EXPECT_ERROR_CODE: u32 = 2578;
 const BODY_TOO_LARGE_FOR_FLOW_ANALYSIS_CODE: u32 = 2563;
 
@@ -349,6 +350,30 @@ impl ProgramOrigins<'_, '_> {
         endings.any(|ending| disk.is_file(&[&path[..], ending].concat()))
     }
 
+    // A build reads its whole project for what a file may declare for every other. What is wrong in a file that the code
+    // doesn't refer to stops nothing, and neither does such a file that can't be read: another program may be writing it.
+    // A file that the configuration names one by one has to be there.
+    fn is_unreadable_file_that_no_code_refers_to(&self, diagnostic: &Diagnostic) -> bool {
+        let (Some(files), None, UNREADABLE_FILE_CODE, Some(path)) = (
+            self.files,
+            diagnostic.file,
+            diagnostic.code,
+            diagnostic.args.first(),
+        ) else {
+            return false;
+        };
+        let file = files.by_path.get(&from_native(path));
+        file.is_some_and(|file| {
+            let module = files.module(file);
+            let is_named_by_configuration = (files.options.file_specs.iter())
+                .any(|(_, named)| is_same_path(named, module.file_name(), files.is_case_sensitive));
+            !is_named_by_configuration
+                && !module.is_lib
+                && !module.is_from_external_library
+                && !files.is_reached_from_code(file)
+        })
+    }
+
     fn is_import_that_the_build_loads(&self, diagnostic: &Diagnostic, specifier: Atom) -> bool {
         let (Some(files), Some(file)) = (self.files, diagnostic.file) else {
             return false;
@@ -443,6 +468,11 @@ impl ProgramOrigins<'_, '_> {
                     return None;
                 }
                 Effect::StopsBuild if diagnostic.code == UNUSED_EXPECT_ERROR_CODE => Effect::Warns,
+                Effect::StopsBuild
+                    if self.is_unreadable_file_that_no_code_refers_to(&diagnostic) =>
+                {
+                    Effect::Warns
+                }
                 Effect::StopsBuild if is_for_lack_of_bun_types => return None,
                 Effect::Warns if origin == FileOrigin::TestedSource && is_for_lack_of_bun_types => {
                     return None;

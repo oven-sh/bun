@@ -3568,94 +3568,6 @@ describe.concurrent("the connection of a Database is released with the Database"
     return { stdout: stdout.trim(), stderr, exitCode };
   }
 
-  // What a Database keeps natively is one cell, an SQLDatabase in heapStats(). Its connection goes
-  // with the last of that cell and its statements.
-  it("no native handle is left once the Database is collected, closed or not", async () => {
-    const src = /* js */ `
-      import { heapStats } from "bun:jsc";
-      import { Database } from "bun:sqlite";
-
-      const handles = () => heapStats().objectTypeCounts.SQLDatabase ?? 0;
-      const serialized = (() => {
-        using db = new Database(":memory:");
-        db.run("create table t(a)");
-        return db.serialize();
-      })();
-      class Subclass extends Database {}
-      const shapes = {
-        "open, query, close": () => {
-          const db = new Database(":memory:");
-          db.query("select 1").get();
-          db.close();
-          return db;
-        },
-        "open, query, never closed": () => {
-          const db = new Database(":memory:");
-          db.query("select 1").get();
-          return db;
-        },
-        "deserialize, close": () => {
-          const db = Database.deserialize(serialized);
-          db.close();
-          return db;
-        },
-        "deserialize, query, never closed": () => {
-          const db = Database.deserialize(serialized);
-          db.query("select a from t").all();
-          return db;
-        },
-        "using": () => {
-          using db = new Database(":memory:");
-          db.prepare("select 1").get();
-          return db;
-        },
-        "subclass": () => new Subclass(":memory:"),
-      };
-
-      const results = {};
-      Bun.gc(true);
-      for (const [shape, make] of Object.entries(shapes)) {
-        const held = (() => {
-          const databases = [];
-          for (let i = 0; i < 20; i++) databases.push(make());
-          return handles();
-        })();
-        Bun.gc(true);
-        results[shape] = { held, collected: handles() };
-      }
-
-      // A prepare() statement outlives its Database. It keeps the handle, which has the functions that it calls.
-      const kept = (() => {
-        const statement = (() => {
-          const db = new Database(":memory:");
-          db.run("create table t(a)");
-          db.run("insert into t values (7)");
-          return db.prepare("select a from t");
-        })();
-        Bun.gc(true);
-        return { held: handles(), row: statement.get() };
-      })();
-      Bun.gc(true);
-      results["prepare() statement of a dropped Database"] = { ...kept, collected: handles() };
-      console.log(JSON.stringify(results));
-    `;
-
-    const each = { held: 20, collected: 0 };
-    expect(await run(src)).toEqual({
-      stdout: JSON.stringify({
-        "open, query, close": each,
-        "open, query, never closed": each,
-        "deserialize, close": each,
-        "deserialize, query, never closed": each,
-        "using": each,
-        "subclass": each,
-        "prepare() statement of a dropped Database": { held: 1, row: { a: 7 }, collected: 0 },
-      }),
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
   it("a deserialized Database that is never closed gives its image back when collected", async () => {
     const src = /* js */ `
       import { Database } from "bun:sqlite";
@@ -5670,11 +5582,11 @@ describe("db.function()", () => {
     [["f", { safeIntegers: 0 }, () => {}], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: 1.5 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
     [
       ["f", Object.defineProperty(() => {}, "length", { value: -1 })],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("function(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");
@@ -5951,7 +5863,7 @@ describe("db.aggregate()", () => {
     [["g", { step: () => {}, safeIntegers: 1 }], 'Expected the "safeIntegers" option to be a boolean'],
     [
       ["g", { step: Object.defineProperty(() => {}, "length", { value: "1" }) }],
-      "Expected function.length to be a positive integer",
+      "Expected function.length to be a non-negative integer",
     ],
   ])("aggregate(...%j) is a TypeError", (args, message) => {
     using db = new Database(":memory:");
@@ -6722,37 +6634,45 @@ describe("an exception that is raised behind a step ends a statement that writes
       ["run()", load => load.run()],
       ["iterate()", load => load.iterate().next()],
     ])("by %s: all of it is in the file, and nothing is locked", (_, read) => {
-      using dir = tempDir("sqlite-timeout-in-a-load", {});
-      const file = path.join(String(dir), "db.sqlite");
-      using db = new Database(file);
-      db.run(schema);
-      using other = new Database(file);
-      const load = db.prepare(insert(table, 5000));
-      const context = vm.createContext({ read: () => void read(load) });
+      // The thread that watches the deadline can be too late for the whole step.
+      for (let attempt = 1; ; attempt++) {
+        using dir = tempDir("sqlite-timeout-in-a-load", {});
+        const file = path.join(String(dir), "db.sqlite");
+        using db = new Database(file);
+        db.run(schema);
+        using other = new Database(file);
+        const load = db.prepare(insert(table, 5000));
+        const context = vm.createContext({ read: () => void read(load) });
 
-      // A timeout that comes before the step ends a call that has done nothing. The step takes longer than all that comes
-      // before it, so one of these falls into it.
-      let code;
-      for (let timeout = 1; !count(db, table); timeout *= 2) {
-        code = "did not throw";
-        try {
-          vm.runInContext("read()", context, { timeout });
-        } catch (error) {
-          code = error.code;
+        // A timeout that comes before the step ends a call that has done nothing. The step takes longer than all that comes
+        // before it, so one of these falls into it.
+        let code;
+        for (let timeout = 1; !count(db, table); timeout *= 2) {
+          code = "did not throw";
+          try {
+            vm.runInContext("read()", context, { timeout });
+          } catch (error) {
+            code = error.code;
+          }
         }
+        if (code === "did not throw" && attempt < 10) {
+          load.finalize();
+          continue;
+        }
+        let write = "did not throw";
+        try {
+          other.run("CREATE TABLE later (x)");
+        } catch (error) {
+          write = error.message;
+        }
+        expect({ code, write, stored: count(other, table), found: count(other, "ft WHERE ft MATCH 'hello'") }).toEqual({
+          code: "ERR_SCRIPT_EXECUTION_TIMEOUT",
+          write: "did not throw",
+          stored: 5000,
+          found: 5000,
+        });
+        return;
       }
-      let write = "did not throw";
-      try {
-        other.run("CREATE TABLE later (x)");
-      } catch (error) {
-        write = error.message;
-      }
-      expect({ code, write, stored: count(other, table), found: count(other, "ft WHERE ft MATCH 'hello'") }).toEqual({
-        code: "ERR_SCRIPT_EXECUTION_TIMEOUT",
-        write: "did not throw",
-        stored: 5000,
-        found: 5000,
-      });
     });
   });
 

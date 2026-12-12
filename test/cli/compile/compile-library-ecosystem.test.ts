@@ -1,6 +1,7 @@
+import type { Problem } from "@arethetypeswrong/core";
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import * as esbuild from "esbuild";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { dirname, join, posix } from "path";
 import { slot, unsupported } from "../../aot/harness/commands";
@@ -56,7 +57,7 @@ const library = {
     name: "@acme/shapes",
     version: "1.2.3",
     license: "MIT",
-    scripts: { build: "bun compile --library" },
+    scripts: { build: "bun build --library" },
   }),
   "library/README.md": "# Shapes\n",
   "library/src/index.ts": `import { area } from "./area";
@@ -150,10 +151,10 @@ const conditions = (stem: string) => ({
 });
 
 const makers = {
-  "bun compile --library": {
+  "bun build --library": {
     folder: "",
     async make(library: string) {
-      const built = await bun(library, "compile", "--library", "src/index.ts", "src/version.ts");
+      const built = await bun(library, "build", "--library", "src/index.ts", "src/version.ts");
       expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
       return join(library, "dist");
     },
@@ -197,8 +198,9 @@ function once<T>(name: string, install: (dir: string) => Promise<T>): () => Prom
 
 async function install(dir: string, maker: Maker) {
   const made = await maker.make(join(dir, "library"));
-  await add(dir, await pack(dir, made));
-  return { dir, made, app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
+  const tarball = await pack(dir, made);
+  await add(dir, tarball);
+  return { dir, made, tarball, app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
 }
 
 const JAVASCRIPT_CONDITIONS = ["import", "require", "node", "browser", "module", "default"];
@@ -261,6 +263,30 @@ function problemsOf(folder: string) {
   return problems;
 }
 
+/** What makes `attw` exit with 1. A package of ES modules is read like `attw --profile esm-only` reads it. */
+async function typeProblems(tarball: string) {
+  // It runs the TypeScript compiler, which takes a debug build 20 times as long.
+  const runtime = parseInt(nodeSays("process.versions.node")) >= 20 ? node! : bunExe();
+  const checked = await run(import.meta.dir, [runtime, "are-the-types-wrong-fixture.mjs", tarball]);
+  expect({ stderr: checked.stderr, exitCode: checked.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  const { name, type, types, problems } = JSON.parse(checked.stdout);
+  if (!types) return ["the package has no types"];
+  const ignored = type === "module" ? ["node10", "node16-cjs"] : [];
+  const file = (path: string) => path.slice(`/node_modules/${name}/`.length);
+  return (problems as Problem[])
+    .filter(problem => !("resolutionKind" in problem) || !ignored.includes(problem.resolutionKind))
+    .map(problem => {
+      if ("entrypoint" in problem) return `${problem.kind}: ${problem.entrypoint} under ${problem.resolutionKind}`;
+      if (problem.kind === "InternalResolutionError")
+        return `${problem.kind}: ${file(problem.fileName)} imports ${problem.moduleSpecifier} under ${problem.resolutionOption}`;
+      if (problem.kind === "NamedExports")
+        return `${problem.kind}: ${file(problem.implementationFileName)} does not name ${problem.missing.join(", ")}`;
+      if ("fileName" in problem) return `${problem.kind}: ${file(problem.fileName)}`;
+      return `${problem.kind}: ${file(problem.typesFileName)} and ${file(problem.implementationFileName)}`;
+    })
+    .sort();
+}
+
 const webpackScript = (webpack: string) => `require(${JSON.stringify(webpack)})(
   { mode: "development", devtool: false, context: __dirname, entry: "./app.mjs", output: { path: __dirname + "/out-webpack", filename: "app.cjs" } },
   (error, stats) => {
@@ -286,6 +312,7 @@ async function compileAheadOfTime(app: string, entry: string) {
     "--compile",
     "--aot",
     "--explain",
+    "--explain=json",
     ...withoutDebugInformation,
     entry,
     "--outfile",
@@ -297,9 +324,10 @@ async function compileAheadOfTime(app: string, entry: string) {
     said: null,
     exitCode: 0,
   });
+  const { free, tested, byName } = JSON.parse(built.stdout.match(/^\{.*$/m)![0]).dependencyAccesses;
   return {
     read: javascriptOfPackage(Object.keys(json(join(app, meta)).inputs)),
-    accessesOfPackages: built.stderr.match(/^Dependencies: .* of property accesses are one load: (.*) \(\d+\)$/m)?.[1],
+    accessesOfPackages: `${free} of ${free + tested + byName}`,
     ran: await run(app, [executable(app, compiled)]),
   };
 }
@@ -336,10 +364,452 @@ test("the rules find what is wrong with a package", () => {
   ]);
 });
 
+test("Are the Types Wrong finds what is wrong with a package", async () => {
+  using dir = tempDir("library-attw-fires", {
+    "package.json": JSON.stringify({
+      name: "wrong",
+      version: "1.0.0",
+      type: "commonjs",
+      main: "./index.js",
+      types: "./index.d.ts",
+      exports: { ".": { types: "./index.d.ts", default: "./index.js" }, "./package.json": "./package.json" },
+    }),
+    "index.js": `function install(exported) {\n  exported.greet = () => "hello";\n}\ninstall(module.exports);\n`,
+    "index.d.ts": `import type { Options } from "./options";\nexport declare function greet(options: Options): string;\n`,
+  });
+  expect(await typeProblems(await pack(String(dir), String(dir)))).toEqual([
+    `InternalResolutionError: index.d.ts imports ./options under bundler`,
+    `InternalResolutionError: index.d.ts imports ./options under node10`,
+    `InternalResolutionError: index.d.ts imports ./options under node16`,
+    `NamedExports: index.js does not name greet`,
+  ]);
+});
+
+// One export for each way in which a declaration file can get to another file, and the type that it has to arrive with.
+const reachedThrough = [
+  [`export { paths } from "@/through/paths";`, "typeof ways.paths", "number"],
+  [`export type { Builtin } from "events/builtin";`, "ways.Builtin", "number"],
+  [`export { hash } from "#through/hash";`, "typeof ways.hash", "number"],
+  [`export { self } from "@acme/ways/self";`, "typeof ways.self", "number"],
+  [`export { extension } from "./through/extension.ts";`, "typeof ways.extension", "number"],
+  [`export { folder } from "./through/folder";`, "typeof ways.folder", "number"],
+  [`export { dotted } from "./.generated/dotted";`, "typeof ways.dotted", "number"],
+  [`export { quote } from '@/through/it\\'s/quote';`, "typeof ways.quote", "number"],
+  [`export type { Suffix } from "./through/suffix";`, `ways.Suffix["a"]`, "number"],
+  [`export type { RootDirs } from "./root-dirs";`, `ways.RootDirs["a"]`, "number"],
+  [`export type { HandWritten } from "./through/hand-written";`, `ways.HandWritten["a"]`, "number"],
+  [`export type { Outside } from "../types/outside";`, `ways.Outside["a"]`, "number"],
+  [`export { beside } from "./through/beside.js";`, "typeof ways.beside", "number"],
+  [`export { default as assigned } from "./through/assigned.js";`, "typeof ways.assigned", "() => number"],
+  [`export { default as whole } from "./through/whole.js";`, "typeof ways.whole.a", "number"],
+  [`export type Reference = Referenced;`, `ways.Reference["a"]`, "number"],
+  [`export type Types = ReferencedAsTypes;`, `ways.Types["a"]`, "number"],
+  [`export { default as data } from "./through/data.json";`, "typeof ways.data.a", "number"],
+  [`export { version } from "../package.json";`, "typeof ways.version", "string"],
+  [`export { default as arbitrary } from "./through/arbitrary.module.css";`, "typeof ways.arbitrary.a", "string"],
+  [`export { default as assigns } from "./through/assigns.module.css";`, "typeof ways.assigns.a", "string"],
+  [`export { default as text } from "./through/note.txt";`, "typeof ways.text", "`note${string}`"],
+  [`export { default as another } from "./through/note.text";`, "typeof ways.another", "`note${string}`"],
+  [`export { default as classes } from "./through/style.module.css";`, "typeof ways.classes.a", "string"],
+  [`export { default as url } from "./through/icon.svg";`, "typeof ways.url", "string"],
+  [`export type { Props } from "./through/icon.svg";`, "ways.Props", "{ a: number; b: string }"],
+  [`export type { Icon } from "./through/icon.svg";`, "ways.Icon", "typeof ways.icon"],
+  [`export const icon = made.icon;`, "typeof ways.icon.a", "number"],
+  [`export type { render } from "./through/page.toml";`, `ReturnType<typeof import("@acme/ways").render>`, "number"],
+  [
+    `export type { default as page } from "./through/page.toml";`,
+    `ReturnType<typeof import("@acme/ways").page.render>`,
+    "number",
+  ],
+  [`export type { Row } from "./through/rows.yaml";`, `ways.Row["a"]`, "number"],
+  [`export type { default as Both } from "./through/globals.xml";`, `typeof import("@acme/ways").Both.a`, "number"],
+  [`export type { Globals } from "./through/globals.xml";`, "ways.Globals", "[number, string, 1, 2, number]"],
+  [`export type { Routes } from "virtual:routes";`, `ways.Routes[0]["a"]`, "number"],
+  [`export const augmented = made.augmented;`, "typeof ways.augmented.b", "string"],
+  [`export const global = () => settings;`, `ReturnType<typeof ways.global>["a"]`, "number"],
+  [`export const nested = () => nestedProject;`, `ReturnType<typeof ways.nested>["a"]`, "number"],
+  [`export { dependency } from "#dependency";`, "typeof ways.dependency", "number"],
+  [`export type { Matched } from "dependency/matched";`, "ways.Matched", `import("dependency/another").Matched`],
+  [`export type { Mapped } from "mapped";`, "ways.Mapped", `import("mapped").Mapped`],
+  [`export type { Listed } from "listed";`, "ways.Listed", `import("listed").Listed`],
+];
+const ways = {
+  "library/tsconfig.json": JSON.stringify({
+    compilerOptions: {
+      ...compilerOptions,
+      outDir: "out",
+      paths: { "@/*": ["./src/*"], "events/*": ["./src/through/*"], mapped: ["./types/mapped.d.ts"] },
+      rootDirs: ["src", "src/generated"],
+      moduleSuffixes: [".native", ""],
+      allowImportingTsExtensions: true,
+      allowArbitraryExtensions: true,
+      resolveJsonModule: true,
+    },
+    include: ["src"],
+    files: ["node_modules/listed/index.d.ts"],
+  }),
+  "library/package.json": JSON.stringify({
+    name: "@acme/ways",
+    version: "1.2.3",
+    exports: { ".": "./src/index.ts", "./self": "./src/self.ts" },
+    imports: { "#through/*": "./src/through/*.ts", "#dependency": "dependency" },
+    dependencies: { dependency: "1.0.0", mapped: "1.0.0" },
+    devDependencies: { listed: "1.0.0" },
+  }),
+  "library/src/index.ts": [
+    `/// <reference path="./through/referenced.d.ts" preserve="true" />`,
+    `/// <reference types="./through/types.d.ts" preserve="true" />`,
+    `import "./through/plain.css";`,
+    `import "./through/augments";`,
+    `import * as made from "./through/made";`,
+    ...reachedThrough.map(([line]) => line),
+  ].join("\n"),
+  "library/src/self.ts": `export const self: number = 1;`,
+  "library/src/through/paths.ts": `export const paths: number = 1;`,
+  "library/src/through/builtin.ts": `export type Builtin = number;`,
+  "library/src/through/hash.ts": `export const hash: number = 1;`,
+  "library/src/through/extension.ts": `export const extension: number = 1;`,
+  "library/src/through/folder/package.json": JSON.stringify({ main: "./main.ts" }),
+  "library/src/through/folder/main.ts": `export const folder: number = 1;`,
+  "library/src/.generated/dotted.ts": `export const dotted: number = 1;`,
+  "library/src/through/it's/quote.ts": `export const quote: number = 1;`,
+  "library/src/through/suffix.native.ts": `export interface Suffix { a: number }`,
+  "library/src/generated/root-dirs.ts": `export interface RootDirs { a: number }`,
+  "library/src/through/hand-written.d.ts": `export type { HandWritten } from "./hand-written-too";`,
+  "library/src/through/hand-written-too.d.ts": `export interface HandWritten { a: number }`,
+  "library/types/outside.d.ts": `export interface Outside { a: number }`,
+  "library/src/through/beside.js": `export const beside = 1;`,
+  "library/src/through/beside.d.ts": `export declare const beside: number;`,
+  "library/src/through/assigned.js": `module.exports = () => 1;`,
+  "library/src/through/assigned.d.ts": `declare const assigned: () => number;\nexport = assigned;`,
+  "library/src/through/whole.js": `exports.a = 1;`,
+  "library/src/through/whole.d.ts": `export declare const a: number;`,
+  "library/src/through/referenced.d.ts": `interface Referenced { a: number }
+declare module "virtual:routes" {
+  import type { Suffix } from "@acme/ways";
+  export type Routes = Suffix[];
+}
+`,
+  "library/src/through/types.d.ts": `interface ReferencedAsTypes { a: number }`,
+  "library/src/through/data.json": `{ "a": 1 }`,
+  "library/src/through/arbitrary.module.css": `.a { color: red }`,
+  "library/src/through/arbitrary.module.d.css.ts": `declare const classes: { a: string };\nexport default classes;`,
+  "library/src/through/assigns.module.css": `.a { color: red }`,
+  "library/src/through/assigns.module.d.css.ts": `declare const classes: { a: string };\nexport = classes;`,
+  "library/src/through/note.txt": `note`,
+  "library/src/through/note.text": `note`,
+  "library/src/through/plain.css": `a { color: red }`,
+  "library/src/through/style.module.css": `.a { color: red }`,
+  "library/src/through/icon.svg": `<svg />`,
+  "library/src/through/made.ts": `import type { Icon } from "./other.svg";
+import type { Augmented } from "./augmented";
+export const icon: Icon = null!;
+export const augmented: Augmented = { a: 1, b: "" };
+`,
+  "library/src/through/augmented.ts": `export interface Augmented { a: number }`,
+  "library/src/through/augments.ts": `import "./plain.css";
+declare module "@/through/augmented" {
+  interface Augmented { b: string }
+}
+`,
+  // No import leads to these two files, or to the ones that they import.
+  "library/src/globals.d.ts": `type Classes = { readonly [name: string]: string };
+declare module "*.module.css" {
+  const classes: Classes;
+  export default classes;
+}
+declare module "*.css";
+declare module "*.txt" {
+  const text: import("./through/brand").Text;
+  export default text;
+}
+declare module "*.text" {
+  export { default } from "*.txt";
+}
+declare module "*.svg" {
+  export interface Props { a: number }
+  export class Icon { private b: number; a: number }
+  const url: string;
+  export default url;
+}
+declare module "*.toml" {
+  interface Page { a: number }
+  function render(page: Page): number;
+}
+declare module "*.yaml" {
+  function rows(): rows.Row[];
+  namespace rows { interface Row { a: number } }
+  export = rows;
+}
+interface Both { a: number }
+declare class Class { a: number }
+declare namespace Space { type A = 1 }
+declare const two: 2;
+declare module "*.xml" {
+  class Extends extends Class {}
+  export type Globals = [Class["a"], Elsewhere["a"], Space.A, typeof two, Extends["a"]];
+  const Both: Both;
+  export default Both;
+}
+declare const settings: import("./through/settings").Settings;
+declare const nestedProject: import("./nested/nested").Nested;
+`,
+  "library/src/through/more-globals.d.ts": `interface Elsewhere { a: import("./brand").Plain }
+declare module "*.svg" {
+  export interface Props { b: import("./brand").Plain }
+}
+`,
+  "library/src/through/brand.d.ts": "export type Text = `note${string}`;\nexport type Plain = string;",
+  "library/src/through/settings.ts": `export type { Settings } from "./settings-too";`,
+  "library/src/through/settings-too.ts": `export interface Settings { a: number }`,
+  "library/src/nested/tsconfig.json": JSON.stringify({ compilerOptions }),
+  "library/src/nested/nested.ts": `export type { Settings as Nested } from "@/through/settings";`,
+  "library/types/mapped.d.ts": `export declare class Mapped { private a: number }`,
+  "library/node_modules/dependency/package.json": JSON.stringify({ name: "dependency", version: "1.0.0" }),
+  "library/node_modules/dependency/index.js": `exports.dependency = 1;`,
+  "library/node_modules/dependency/index.d.ts": `/// <reference path="./pattern.d.ts" />\nexport declare const dependency: number;`,
+  "library/node_modules/dependency/pattern.d.ts": `declare module "dependency/*" {\n  export class Matched { private a: number }\n}`,
+  "library/node_modules/mapped/package.json": JSON.stringify({ name: "mapped", version: "1.0.0" }),
+  "library/node_modules/mapped/index.d.ts": `export declare class Mapped { private a: number }`,
+  "library/node_modules/listed/package.json": JSON.stringify({ name: "listed", version: "1.0.0" }),
+  "library/node_modules/listed/index.d.ts": `export declare class Listed { private a: number }`,
+  "app/package.json": consumer["app/package.json"],
+  "app/app.ts": [
+    `import type * as ways from "@acme/ways";`,
+    `type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;`,
+    `// @ts-expect-error: a type that got lost is \`any\``,
+    `true satisfies Same<any, number>;`,
+    ...reachedThrough.map(([, actual, expected]) => `true satisfies Same<${actual}, ${expected}>;`),
+  ].join("\n"),
+};
+
+test.concurrent.each(["esm", "cjs"])(
+  "--format=%s: every file that the types lead to is in the package",
+  async format => {
+    using dir = tempDir("library-ways", ways);
+    const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
+    const built = await bun(library, "build", "--library", `--format=${format}`, "src/index.ts", "src/self.ts");
+    expect({ errors: built.stderr.match(/^error.*$/gm), exitCode: built.exitCode }).toEqual({
+      errors: null,
+      exitCode: 0,
+    });
+    expect(await typeProblems(await pack(String(dir), join(library, "dist")))).toEqual([]);
+
+    cpSync(join(library, "dist"), join(app, "node_modules/@acme/ways"), { recursive: true });
+    cpSync(join(library, "node_modules"), join(app, "node_modules"), { recursive: true });
+    for (const [module, moduleResolution] of [
+      ["nodenext", "nodenext"],
+      ["esnext", "bundler"],
+    ]) {
+      const tsconfig = { compilerOptions: { ...compilerOptions, module, moduleResolution }, files: ["app.ts"] };
+      writeFileSync(join(app, "tsconfig.json"), JSON.stringify(tsconfig));
+      const { stdout, stderr, exitCode } = await bun(app, "check", "--pretty", "false");
+      expect({ module, errors: (stdout + stderr).match(/^.*error TS.*$/gm), exitCode }).toEqual({
+        module,
+        errors: null,
+        exitCode: 0,
+      });
+    }
+  },
+);
+
+// One entry point for each way to export something, and what has to be 1 for whoever imports it as `ns`. WHOLE is
+// `module.exports`, DEFAULT is what `export default` exports, and NAMED has the properties of `module.exports`.
+const exportedWith: Record<string, [source: string, ...ones: string[]]> = {
+  "default-function.ts": [`export default function one(): number {\n  return 1;\n}`, "DEFAULT()"],
+  "default-and-named.ts": [`export default (): number => 1;\nexport const a = 1;`, "DEFAULT()", "ns.a"],
+  "default-class.ts": [`export default class A {\n  a = 1;\n}`, "new DEFAULT().a"],
+  "default-object.ts": [`export default { a: 1 };`, "DEFAULT.a"],
+  "default-type.ts": [`export default interface A {\n  a: 1;\n}\nexport const a = 1;`, "ns.a"],
+  "types.ts": [`export interface A {\n  a: 1;\n}`, `1 as ns.A["a"]`],
+  "script.ts": [`const inScript: number = 1;\nvoid inScript;`],
+  "enums.ts": [
+    `export enum A {\n  a = 1,\n}\nexport const enum B {\n  a,\n}\nexport declare const enum C {\n  a,\n}`,
+    "ns.A.a",
+  ],
+  "strings.ts": [`const a = 1;\nexport { a as "a-b", a as class };`, `ns["a-b"]`, "ns.class"],
+  "module.mts": [`export const a = 1;`, "ns.a"],
+  "commonjs.cts": [`export const a = 1;`, "ns.a"],
+  "assigned-function.cts": [
+    `function one(): number {\n  return 1;\n}\nnamespace one {\n  export const a = 1;\n  export type A = 1;\n}\nexport = one;`,
+    "WHOLE()",
+    "NAMED.a",
+    "1 as ns.A",
+  ],
+  "assigned-class.ts": [`class A {\n  static a = 1;\n  b = 1;\n}\nexport = A;`, "WHOLE.a", "new WHOLE().b"],
+  "assigned-object.ts": [`export = { a: 1 };`, "WHOLE.a", "NAMED.a"],
+  "exports.js": [`exports.a = 1;\nexports["a-b"] = 1;`, "NAMED.a", `NAMED["a-b"]`],
+  "module-function.js": [
+    `module.exports = function () {\n  return 1;\n};\nmodule.exports.a = 1;`,
+    "WHOLE()",
+    "NAMED.a",
+  ],
+  "module-object.cjs": [`const a = 1;\nmodule.exports = { a };`, "WHOLE.a", "NAMED.a"],
+  "module-instance.js": [`class A {\n  a = 1;\n}\nmodule.exports = new A();`, "WHOLE.a"],
+  "module-number.js": [`module.exports = 1;`, "WHOLE"],
+  "module-require.js": [`module.exports = require("./exports.js");`, "WHOLE.a", "NAMED.a"],
+  "inherits.js": [`class A {\n  static a = 1;\n}\nmodule.exports = class extends A {};`, "WHOLE.a"],
+  "transpiled.js": [`exports.__esModule = true;\nexports.default = () => 1;\nexports.a = 1;`, "DEFAULT()", "ns.a"],
+  "default-property.js": [`exports.default = { a: 1 };\nexports.b = 1;`, "DEFAULT.a", "ns.b"],
+  "required-default.js": [`exports.__esModule = true;\nexports.default = 1;\nexports.a = 1;`, "WHOLE.default"],
+  "requires-default.js": [`export const a = require("./required-default.js").a;`, "ns.a"],
+  "declared-object.js": [`module.exports = { a: 1 };`, "WHOLE.a"],
+  "declared-over-errors.js": [`exports.a = require("./inner/private.js").a;`, "ns.a"],
+  "declared-names.js": [`(exported => (exported.a = 1))(module.exports);`, "NAMED.a"],
+  "declared-assignment.js": [`module.exports = Object.assign(() => 1, { a: 1 });`, "WHOLE()", "NAMED.a"],
+  "declared-default.js": [`module.exports = () => 1;`, "WHOLE()"],
+  "declared-elsewhere.js": [`export const a = JSON.parse("1");`, "ns.a"],
+  "declared-and-missing.ts": [
+    `export declare const a: unique symbol;\nexport interface A {\n  [a]: 1;\n}`,
+    `1 as ns.A[typeof import("@acme/forms/declared-and-missing").a]`,
+  ],
+  "data.json": [`{ "a": 1, "a-b": [1] }`, "WHOLE.a", "ns.a", `WHOLE["a-b"][0]!`],
+  "star-of-commonjs.ts": [`export * from "./exports.js";`, "1 as typeof ns.a"],
+  "star-of-types.ts": [`export type * from "./enums";\nexport const a = 1;`, "ns.a", "1 as ns.A"],
+  "star-of-dependency.ts": [`export * from "commonjs";`, "ns.a"],
+  "star-of-star.ts": [`export * from "./inner/star";`, "ns.a"],
+  "star-of-entry-point.ts": [`export * from "./star-of-dependency";`, "ns.a"],
+  "star-of-data.js": [`export * from "./data.json";`],
+  "namespace-of-commonjs.ts": [`export * as all from "./exports.js";`, "ns.all.a"],
+  "default-of-commonjs.ts": [`export { default as one } from "./module-function.js";`, "ns.one()"],
+  "bundled.ts": [`export { a, type A } from "bundled";`, "ns.a", "1 as ns.A"],
+  "untyped.ts": [`// @ts-expect-error\nexport { a as untyped } from "untyped";\nexport const a = 1;`, "ns.a"],
+  "globals.ts": [`export const a: Size = 1;\nexport const b: Sizes.Inner = 1;`, "ns.a", "ns.b"],
+  "global-value.ts": [`Object.assign(globalThis, { count: 1 });\nexport default count;`, "DEFAULT"],
+  "stems.ts": [`export { a } from "./inner/stem.js";\nexport { b } from "./inner/stem.mjs";`, "ns.a", "ns.b"],
+  "[glob].ts": [`export const a = 1;`, "ns.a"],
+  "lazy.ts": [`export const load = () => import("./inner/stem.js");`, "(await ns.load()).a"],
+  "imports-data.ts": [
+    `import data from "./data.json";\nexport { data };\nexport { a } from "./data.json";`,
+    "ns.data.a",
+    "ns.a",
+  ],
+};
+const installed = (name: string, manifest: object, javascript: string, types?: string) => ({
+  [`library/node_modules/${name}/package.json`]: JSON.stringify({ name, version: "1.0.0", ...manifest }),
+  [`library/node_modules/${name}/index.js`]: javascript,
+  ...(types && { [`library/node_modules/${name}/index.d.ts`]: types }),
+});
+const forms = {
+  "library/tsconfig.json": JSON.stringify({
+    compilerOptions: { ...compilerOptions, module: "preserve", allowJs: true, resolveJsonModule: true },
+  }),
+  "library/package.json": JSON.stringify({
+    name: "@acme/forms",
+    version: "1.2.3",
+    exports: { "./declared-elsewhere": { types: "./types/elsewhere.d.ts", default: "./src/declared-elsewhere.js" } },
+    dependencies: { commonjs: "1.0.0" },
+    devDependencies: { bundled: "1.0.0", untyped: "1.0.0" },
+  }),
+  ...Object.fromEntries(Object.entries(exportedWith).map(([name, [source]]) => [`library/src/${name}`, source])),
+  "library/src/declared-names.d.ts": `export declare const a: number;`,
+  "library/src/declared-assignment.d.ts": `declare function one(): number;\ndeclare namespace one {\n  const a: number;\n}\nexport = one;`,
+  "library/src/declared-default.d.ts": `export default function one(): number;`,
+  "library/src/declared-object.d.ts": `declare const all: { a: number };\nexport default all;`,
+  "library/src/declared-over-errors.d.ts": `export declare const a: number;`,
+  "library/types/elsewhere.d.ts": `export declare const a: number;`,
+  "library/types/globals.d.ts": `type Size = number;\ndeclare namespace Sizes {\n  type Inner = Size;\n}\ndeclare const count: 1;`,
+  "library/src/inner/private.js": `class A {
+  #a = 1;
+  /** @param {Date} it */
+  static read(it) {
+    return it.#a;
+  }
+}
+exports.a = A.read(new A());
+exports.b = new (class {\n  #b = 1;\n})();`,
+  "library/src/inner/star.ts": `export * from "commonjs";`,
+  "library/src/inner/stem.ts": `export const a = 1;`,
+  "library/src/inner/stem.mts": `export const b = 1;`,
+  ...installed("commonjs", {}, `exports.a = 1;`, `export declare const a: number;`),
+  ...installed("bundled", { type: "module" }, `export const a = 1;`, `export type A = 1;\nexport declare const a: A;`),
+  ...installed("untyped", {}, `exports.a = 1;`),
+};
+
+function importsEveryForm(importOf: (ns: string, specifier: string) => string, spelling: Record<string, string>) {
+  const entries = Object.entries(exportedWith).map(([name, [, ...ones]], index) => ({ name, ones, ns: `ns${index}` }));
+  const ones = entries.flatMap(({ name, ones, ns }) =>
+    ones.map(one => {
+      const value = one.replace(/WHOLE|DEFAULT|NAMED/, word => spelling[word]).replaceAll(/\bns\b/g, ns);
+      return `  if (one(${value}) !== 1) console.log(${JSON.stringify(`${name}: ${one}`)});`;
+    }),
+  );
+  return [
+    ...entries.map(({ name, ns }) => importOf(ns, JSON.stringify(`@acme/forms/${name.replace(/\.\w+$/, "")}`))),
+    `declare const console: { log(text: string): void };`,
+    `const one = <T extends number>(value: T, ..._: 0 extends 1 & T ? [isAny: never] : []) => value;`,
+    `(async () => {`,
+    ...ones,
+    `})().then(() => console.log("done"));`,
+  ].join("\n");
+}
+
+test.concurrent.each([
+  "--format=esm",
+  "--format=cjs",
+  "--format=esm --splitting",
+  "--format=esm --minify --entry-naming=[dir]/[name].mjs",
+  "--format=cjs --minify --entry-naming=lib/[name]-[hash].cjs",
+  "--format=cjs --target=bun",
+])("%s: the types say what the JavaScript exports", async flags => {
+  using dir = tempDir("library-forms", forms);
+  const [library, app] = [join(String(dir), "library"), join(String(dir), "app")];
+  const entryPoints = Object.keys(exportedWith).map(name => `src/${name}`);
+  const built = await bun(library, "build", "--library", "--root=src", ...flags.split(" "), ...entryPoints);
+  expect({ errors: built.stderr.match(/^error.*$/gm), exitCode: built.exitCode }).toEqual({
+    errors: null,
+    exitCode: 0,
+  });
+  expect(await typeProblems(await pack(String(dir), join(library, "dist")))).toEqual([]);
+
+  cpSync(join(library, "dist"), join(app, "node_modules/@acme/forms"), { recursive: true });
+  cpSync(join(library, "node_modules"), join(app, "node_modules"), { recursive: true });
+  const isCommonJS = flags.includes("--format=cjs");
+  const programs = {
+    "imports.mts": importsEveryForm(
+      (ns, specifier) => `import * as ${ns} from ${specifier};`,
+      isCommonJS
+        ? { WHOLE: "ns.default", DEFAULT: "ns.default.default", NAMED: "ns" }
+        : { WHOLE: "ns.default", DEFAULT: "ns.default", NAMED: "ns.default" },
+    ),
+    ...(isCommonJS && {
+      "requires.cts": importsEveryForm((ns, specifier) => `import ${ns} = require(${specifier});`, {
+        WHOLE: "ns",
+        DEFAULT: "ns.default",
+        NAMED: "ns",
+      }),
+    }),
+  };
+  const options = { ...compilerOptions, module: "nodenext", moduleResolution: "nodenext" };
+  writeFileSync(join(app, "tsconfig.json"), JSON.stringify({ compilerOptions: options }));
+  for (const [name, program] of Object.entries(programs)) writeFileSync(join(app, name), program);
+  const { stdout, stderr, exitCode } = await bun(app, "check", "--pretty", "false");
+  expect({ errors: (stdout + stderr).match(/^.*error TS.*$/gm), exitCode }).toEqual({ errors: null, exitCode: 0 });
+
+  // Bun has its own rule for the default export of a CommonJS module.
+  for (const [name, program] of node ? Object.entries(programs) : []) {
+    const javascript = name.replace(/ts$/, "js");
+    writeFileSync(join(app, javascript), new Bun.Transpiler({ loader: "ts" }).transformSync(program));
+    expect(await run(app, [node!, javascript])).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  }
+});
+
 const webpack = (() => {
   try {
     return require.resolve("webpack");
   } catch {}
+})();
+
+const npmPack = async (folder: string, cache: string) =>
+  await run(folder, [Bun.which("npm")!, "pack", "--dry-run", "--json"], {
+    npm_config_cache: cache,
+    npm_config_update_notifier: "false",
+  });
+// An npm that cannot pack any package says nothing about these.
+const npmPacks = await (async () => {
+  if (!Bun.which("npm")) return false;
+  using dir = tempDir("npm-packs", { "package.json": JSON.stringify({ name: "empty", version: "1.0.0" }) });
+  return (await npmPack(String(dir), join(String(dir), "npm-cache"))).stdout.includes('"files"');
 })();
 
 describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
@@ -368,21 +838,18 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
       expect(json(join(folder, "package.json"))).toEqual(json(join(made, "package.json")));
     });
 
-    test.skipIf(!Bun.which("npm"))("npm packs the same files", async () => {
+    test.skipIf(!npmPacks)("npm packs the same files", async () => {
       const { dir, made } = await installed();
-      const packed = await run(made, [Bun.which("npm")!, "pack", "--dry-run", "--json"], {
-        npm_config_cache: join(dir, "npm-cache"),
-        npm_config_update_notifier: "false",
-      });
-      // An npm that cannot pack any package says nothing about this one.
-      if (packed.exitCode !== 0 && !packed.stdout.includes('"files"')) return;
+      const packed = await npmPack(made, join(dir, "npm-cache"));
+      expect(packed.stdout).toContain('"files"');
       const [{ files }] = Object.values<{ files: { path: string }[] }>(JSON.parse(packed.stdout));
       expect(files.map(file => file.path).sort()).toEqual(published);
     });
 
-    test("package.json and the declaration files pass the rules of publint and arethetypeswrong", async () => {
-      const { installed: folder } = await installed();
+    test("package.json and the declaration files pass the rules of publint and Are the Types Wrong", async () => {
+      const { installed: folder, tarball } = await installed();
       expect(problemsOf(folder)).toEqual([]);
+      expect(await typeProblems(tarball)).toEqual([]);
       expect(json(join(folder, "package.json")).exports).toEqual({
         ".": conditions(maker.folder + "index"),
         "./version": conditions(maker.folder + "version"),
@@ -456,10 +923,7 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
         expect(await compileAheadOfTime(app, entry)).toEqual({
           read: inPackage("index.aot.ts", "version.aot.ts"),
           // The free ones count each copy that the build makes of a function, so that number moves with the compiler. The number by name is what the test is for.
-          accessesOfPackages:
-            entry === "app.cjs"
-              ? expect.stringMatching(/^\d+ free, 0 tested, 0 by name$/)
-              : "4 free, 0 tested, 0 by name",
+          accessesOfPackages: entry === "app.cjs" ? expect.stringMatching(/^(\d+) of \1$/) : "4 of 4",
           ran: { stdout: printed, stderr: "", exitCode: 0 },
         });
       },
@@ -609,19 +1073,21 @@ describe.concurrent("a package with ES modules and CommonJS, from two runs of bu
   );
 });
 
-describe.concurrent("a package from bun compile --library --format=cjs", () => {
+describe.concurrent("a package from bun build --library --format=cjs", () => {
   async function installCommonJS(dir: string) {
     const library = join(dir, "library");
-    const built = await bun(library, "compile", "--library", "--format=cjs", "src/index.ts", "src/version.ts");
+    const built = await bun(library, "build", "--library", "--format=cjs", "src/index.ts", "src/version.ts");
     expect(built.exitCode).toBe(0);
-    await add(dir, await pack(dir, join(library, "dist")));
-    return { app: join(dir, "app"), installed: join(dir, "app/node_modules/@acme/shapes") };
+    const tarball = await pack(dir, join(library, "dist"));
+    await add(dir, tarball);
+    return { app: join(dir, "app"), tarball, installed: join(dir, "app/node_modules/@acme/shapes") };
   }
   const installed = once("library-cjs", installCommonJS);
 
   test("passes the rules", async () => {
-    const { installed: folder } = await installed();
+    const { installed: folder, tarball } = await installed();
     expect(problemsOf(folder)).toEqual([]);
+    expect(await typeProblems(tarball)).toEqual([]);
     expect(json(join(folder, "package.json")).type).toBe("commonjs");
   });
 
@@ -652,28 +1118,30 @@ describe.concurrent("a package from bun compile --library --format=cjs", () => {
     expect(await run(app, [node!, "default.mjs"])).toEqual({ stdout: "0 ruler\n", stderr: "", exitCode: 0 });
   });
 
-  test.todoIf(!!node)("Node.js imports its exports by name", async () => {
+  test.skipIf(!node)("Node.js imports its exports by name", async () => {
     const { app } = await installed();
     expect(await run(app, [node!, "app.mjs"])).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
   });
 });
 
-describe.concurrent("a package from bun compile --library --splitting", () => {
+describe.concurrent("a package from bun build --library --splitting", () => {
   async function installSplit(dir: string) {
     const library = join(dir, "library");
     const entryPoints = ["src/index.ts", "src/version.ts", "src/area.ts"];
-    const built = await bun(library, "compile", "--library", "--splitting", ...entryPoints);
+    const built = await bun(library, "build", "--library", "--splitting", ...entryPoints);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    await add(dir, await pack(dir, join(library, "dist")));
+    const tarball = await pack(dir, join(library, "dist"));
+    await add(dir, tarball);
     const installed = join(dir, "app/node_modules/@acme/shapes");
     const [chunk] = filesIn(installed).filter(path => /^index-\w+\.js$/.test(path));
-    return { app: join(dir, "app"), installed, chunk: chunk.slice(0, -".js".length) };
+    return { app: join(dir, "app"), tarball, installed, chunk: chunk.slice(0, -".js".length) };
   }
   const installed = once("library-split", installSplit);
 
   test("passes the rules", async () => {
-    const { installed: folder, chunk } = await installed();
+    const { installed: folder, tarball, chunk } = await installed();
     expect(problemsOf(folder)).toEqual([]);
+    expect(await typeProblems(tarball)).toEqual([]);
     expect(readFileSync(join(folder, "index.js"), "utf8")).toContain(`from "./${chunk}.js"`);
     expect(readFileSync(join(folder, "index.aot.ts"), "utf8")).toContain(`from "./${chunk}.aot.ts"`);
   });
@@ -690,7 +1158,7 @@ describe.concurrent("a package from bun compile --library --splitting", () => {
       const { app, chunk } = await installed();
       expect(await compileAheadOfTime(app, "app.ts")).toEqual({
         read: [chunk, "index", "version"].map(stem => `node_modules/@acme/shapes/${stem}.aot.ts`),
-        accessesOfPackages: "4 free, 0 tested, 0 by name",
+        accessesOfPackages: "4 of 4",
         ran: { stdout: printed, stderr: "", exitCode: 0 },
       });
     },

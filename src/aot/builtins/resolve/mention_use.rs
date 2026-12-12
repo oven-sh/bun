@@ -1,5 +1,5 @@
 use super::SourceDialect;
-use super::mentions::mentioned_id;
+use super::mentions::{STEPS_CLIMBED_WITHOUT_NOTES, mentioned_id};
 use super::resolver::{
     ExprState, HolderKind, HooksOfInstanceof, ResolvedValue, Resolver, is_of_loader,
 };
@@ -7,6 +7,7 @@ use super::written_members::{follows_unlisted_names_of, holder_of, writes_on_fir
 use crate::builtins::table::{
     self, BuiltinId, BuiltinKind, BuiltinName, Intrinsic, Platforms, Prototype, Scope,
 };
+use crate::ir::Opcode;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, BindingStability, Parent, SymbolId};
 use bun_sema::hir::{
@@ -113,10 +114,44 @@ impl Resolver<'_, '_> {
         value.is_some_and(|value| value.path.id == BuiltinId::ModuleObjectExports)
     }
 
+    /// The outermost operator of a row of `||`, `??` and `&&` that may answer with what `operand` answers.
+    pub(super) fn find_end_of_row(&self, operand: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let mut node = operand;
+        let mut climbed = Vec::new();
+        while let Parent::Expr(parent) = bound.parent_of_expr(node)
+            && match hir[parent].kind {
+                ExprKind::Binary { op, right, .. } => match op {
+                    BinOp::Or | BinOp::Nullish => true,
+                    BinOp::And => node == right,
+                    _ => false,
+                },
+                _ => false,
+            }
+        {
+            node = parent;
+            if let Some(&end) = self.ends_of_rows.borrow().get(&node) {
+                node = end;
+                break;
+            }
+            climbed.push(node);
+        }
+        if !climbed.is_empty() {
+            let mut ends = self.ends_of_rows.borrow_mut();
+            ends.extend(climbed.into_iter().map(|expr| (expr, node)));
+        }
+        node
+    }
+
     pub(super) fn classify_use(&self, e: ExprId) -> MentionUse {
         let input = self.input;
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let flow = match input.bound.parent_of_expr(node) {
                 Parent::Expr(parent) => self.classify_expr_parent(e, node, parent),
                 Parent::Stmt(stmt) => {
@@ -329,6 +364,9 @@ impl Resolver<'_, '_> {
         if is_first && self.input.runs_tests && self.is_receiver_of_own_method(operand, callee) {
             return MentionUse::Inspected;
         }
+        if self.takes_receiver(call, operand) {
+            return MentionUse::Inspected;
+        }
         let Some(builtin) = mentioned_id(self.state(callee)) else {
             return MentionUse::Exposed;
         };
@@ -339,7 +377,7 @@ impl Resolver<'_, '_> {
                     && self.input.runs_tests
                     && writes_on_first_operand(builtin)
                     && !self.is_of_loader(operand)
-                    && !self.exposes_first_operand(call, builtin) =>
+                    && !self.exposes_first_operand(call, operand, builtin) =>
             {
                 MentionUse::Inspected
             }
@@ -350,6 +388,34 @@ impl Resolver<'_, '_> {
     fn is_of_loader(&self, object: ExprId) -> bool {
         let object = self.input.hir.skip_type_assertions(object);
         mentioned_id(self.state(object)).is_none_or(is_of_loader)
+    }
+
+    pub(super) fn is_receiver(&self, object: ExprId) -> bool {
+        let operand = self.outermost_assertion_of(object);
+        match self.input.bound.parent_of_expr(operand) {
+            Parent::Expr(user) => match self.input.hir[user].kind {
+                ExprKind::Call(call) => self.takes_receiver(call, operand),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn takes_receiver(&self, call: CallId, operand: ExprId) -> bool {
+        let hir = self.input.hir;
+        if self.input.dialect == SourceDialect::Program {
+            return false;
+        }
+        let callee = hir.skip_type_assertions(hir[call].callee);
+        match self.state(callee) {
+            ExprState::Intrinsic(Intrinsic::Operation(
+                Opcode::FindsDeclaredMember | Opcode::FindsNoMember,
+            )) => true,
+            _ => {
+                hir.ids(hir[call].args).next() == Some(operand)
+                    && self.is_receiver_of_own_method(operand, callee)
+            }
+        }
     }
 
     fn is_receiver_of_own_method(&self, operand: ExprId, callee: ExprId) -> bool {
@@ -390,6 +456,9 @@ impl Resolver<'_, '_> {
             }
             Some((_, MemberKey::Name(_) | MemberKey::PrivateName(_))) => MentionUse::Holder,
             Some((_, MemberKey::Computed(_))) if self.is_resolved(member) => MentionUse::Holder,
+            Some((_, MemberKey::Computed(key))) if self.names_no_builtin_member(object, key) => {
+                MentionUse::Holder
+            }
             Some((_, MemberKey::Computed(_))) => MentionUse::ReadByComputedKey,
             None => MentionUse::Exposed,
         }
@@ -417,7 +486,12 @@ impl Resolver<'_, '_> {
             return false;
         }
         let mut node = e;
+        let mut steps = 0;
         loop {
+            steps += 1;
+            if steps % STEPS_CLIMBED_WITHOUT_NOTES == 0 {
+                node = self.find_end_of_row(node);
+            }
             let parent = match bound.parent_of_expr(node) {
                 Parent::Expr(parent) => parent,
                 Parent::PropKey(_)

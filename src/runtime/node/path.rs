@@ -7,6 +7,7 @@ use crate::jsc::rare_data::PathBuf as RarePathBuf;
 use crate::node::validators::{validate_object, validate_string};
 use bun_collections::smallvec::SmallVec;
 use bun_core::Utf8Bytes;
+use bun_core::vec::BorrowedBuf;
 use bun_node_path::{
     CHAR_BACKWARD_SLASH, CHAR_FORWARD_SLASH, PathParsed, RelativePosixLatin1,
     basename_posix_latin1, basename_posix_t, basename_windows_t,
@@ -34,15 +35,17 @@ impl PathScratch<'_> {
     const POOL_MAX: usize = 32 * MAX_PATH_BYTES;
 
     #[inline]
-    fn new(heap: &JsHeap<'_>, len: usize) -> Self {
+    fn new(heap: &JsHeap<'_>, len: usize) -> Result<Self, bun_alloc::AllocError> {
         if len > Self::POOL_MAX {
-            return Self::Spill(vec![0; len].into_boxed_slice());
+            return Ok(Self::Spill(
+                bun_core::vec::try_zeroed(len)?.into_boxed_slice(),
+            ));
         }
         // SAFETY: the global object is only asked for its VM.
         let vm = unsafe { heap.global() }.bun_vm();
         // SAFETY: a path function makes one scratch and runs no script while it has it.
         let pool: &mut RarePathBuf = unsafe { vm.rare_data().path_buf.get_mut() };
-        Self::Pooled(&mut pool.get(len)[..len])
+        Ok(Self::Pooled(&mut pool.get(len)[..len]))
     }
 
     #[inline]
@@ -450,13 +453,6 @@ const FEW: usize = 8;
 
 type Parts<'p> = [core::mem::MaybeUninit<&'p [u8]>; FEW];
 
-/// SAFETY: All of `parts` are written.
-#[inline(always)]
-unsafe fn written<'s, 'p>(parts: &'s [core::mem::MaybeUninit<&'p [u8]>]) -> &'s [&'p [u8]] {
-    // SAFETY: forwarded.
-    unsafe { &*(core::ptr::from_ref(parts) as *const [&'p [u8]]) }
-}
-
 #[inline(always)]
 fn normalize_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
@@ -489,7 +485,7 @@ fn normalize_untidy<'a, const WINDOWS: bool>(
     text: JsLatin1<'a>,
 ) -> Option<Text<'a>> {
     let characters = text.characters();
-    let mut scratch = PathScratch::new(heap, normalize_buf_len(characters));
+    let mut scratch = PathScratch::new(heap, normalize_buf_len(characters)).ok()?;
     let answer = if WINDOWS {
         normalize_windows_t(characters, scratch.slice())
     } else {
@@ -506,7 +502,7 @@ fn normalize_untidy<'a, const WINDOWS: bool>(
 fn normalize_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
     let path = path.view(heap)?;
     let utf8 = path.to_utf8();
-    let mut scratch = PathScratch::new(heap, normalize_buf_len(utf8.slice()));
+    let mut scratch = PathScratch::new(heap, normalize_buf_len(utf8.slice()))?;
     heap.create_utf8_string(if WINDOWS {
         normalize_windows_t(utf8.slice(), scratch.slice())
     } else {
@@ -561,26 +557,24 @@ fn join_windows_latin1<'a, const FLAT_ONLY: bool>(
         return Ok(None);
     }
     let mut parts: Parts<'_> = [const { core::mem::MaybeUninit::uninit() }; FEW];
-    let mut count = 0;
+    let mut parts = BorrowedBuf::from(&mut parts[..]);
     for &path in paths {
         let Some(text) = ascii_of::<FLAT_ONLY>(heap, path)? else {
             return Ok(None);
         };
         if !text.characters().is_empty() {
-            parts[count].write(text.characters());
-            count += 1;
+            parts.unfilled().append(&[text.characters()]);
         }
     }
-    // SAFETY: the first `count` are written.
-    Ok(join_windows_parts(heap, unsafe {
-        written(&parts[..count])
-    }))
+    // With this bound LLVM unrolls the loop over the parts in `join_windows_parts`.
+    assert!(parts.len() <= FEW);
+    Ok(join_windows_parts(heap, parts.filled()))
 }
 
 #[inline(never)]
 fn join_windows_parts<'a>(heap: &JsHeap<'a>, parts: &[&[u8]]) -> Option<Text<'a>> {
     let buf_len = join_buf_len(true, parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let mut scratch = PathScratch::new(heap, buf_len * 2).ok()?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
     latin1_answer(heap, join_windows_t(parts, buf, buf2))
 }
@@ -599,7 +593,7 @@ fn join_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, paths: &'a [Text<'a>]) 
     let owned: SmallVec<[Utf8Bytes<'_>; FEW]> = views.iter().map(|view| view.to_utf8()).collect();
     let parts: SmallVec<[&[u8]; FEW]> = owned.iter().map(Utf8Bytes::slice).collect();
     let buf_len = join_buf_len(WINDOWS, &parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
     heap.create_utf8_string(if WINDOWS {
         join_windows_t(&parts, buf, buf2)
@@ -609,16 +603,8 @@ fn join_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, paths: &'a [Text<'a>]) 
 }
 by_form_of_operands!(join, join_other, join_latin1, join_utf8, (paths: &'a [Text<'a>]) -> Text<'a>);
 
-/// # Safety
-/// `rhs_ptr[..rhs_len]` must be a valid readable slice. Called only from C++.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Node__Path_joinWTF(
-    lhs: &bun_core::String,
-    rhs_ptr: *const u8,
-    rhs_len: usize,
-) -> bun_core::String {
-    // SAFETY: caller passes a valid slice from C++.
-    let rhs = unsafe { bun_core::ffi::slice(rhs_ptr, rhs_len) };
+// HOST_EXPORT(Bun__Node__Path_joinWTF, c)
+pub(crate) fn join_wtf(lhs: &bun_core::String, rhs: &[u8]) -> bun_core::String {
     let lhs = lhs.to_utf8();
     let paths: [&[u8]; 2] = [lhs.slice(), rhs];
     let buf_len = join_buf_len::<u8>(cfg!(windows), &paths);
@@ -727,7 +713,7 @@ fn relative_of_absolute_posix<'a>(
         return None;
     }
     let buf_len = relative_buf_len(from, to);
-    let mut scratch = PathScratch::new(heap, buf_len * 3);
+    let mut scratch = PathScratch::new(heap, buf_len * 3).ok()?;
     let (buf, rest) = scratch.slice().split_at_mut(buf_len);
     let (from_buf, tmp_buf) = rest.split_at_mut(buf_len);
     latin1_answer(heap, relative_posix_t(from, to, buf, from_buf, tmp_buf))
@@ -747,7 +733,7 @@ fn relative_utf8<'a, const WINDOWS: bool>(
     let (from, to) = (from_view.to_utf8(), to_view.to_utf8());
     let (from, to) = (from.slice(), to.slice());
     let buf_len = relative_buf_len(from, to);
-    let mut scratch = PathScratch::new(heap, buf_len * 3);
+    let mut scratch = PathScratch::new(heap, buf_len * 3)?;
     let (buf, rest) = scratch.slice().split_at_mut(buf_len);
     let (from_buf, tmp_buf) = rest.split_at_mut(buf_len);
     heap.create_utf8_string(if WINDOWS {
@@ -868,7 +854,7 @@ fn resolve_utf8<'a, const WINDOWS: bool>(
     }
 
     let buf_len = resolve_buf_len(WINDOWS, &parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
     heap.create_utf8_string(if WINDOWS {
         resolve_windows_t(&parts, buf, buf2)
@@ -932,7 +918,7 @@ fn format_with_separator<'a>(
         }))
         .max(path_size::<u8>());
     let heap = &cx.heap;
-    let mut scratch = PathScratch::new(heap, buf_len);
+    let mut scratch = PathScratch::new(heap, buf_len)?;
     heap.create_utf8_string(format_t(
         &PathParsed {
             root,
@@ -1023,7 +1009,7 @@ pub(crate) fn to_namespaced_path_win32<'a>(
     }
     let utf8 = view.to_utf8();
     let buf_len = to_namespaced_path_buf_len(utf8.slice());
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
     let answer = to_namespaced_path_windows_t(utf8.slice(), buf, buf2);
     heap.create_utf8_string(answer).map(JsLocal::as_value)

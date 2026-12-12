@@ -7,8 +7,9 @@
 use crate::atom::Atom;
 pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
-use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::hint::cold_path;
 use std::marker::PhantomData;
@@ -23,6 +24,7 @@ mod runtime_syntax;
 mod stretch;
 #[cfg(test)]
 mod tests;
+mod trimmable;
 
 pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
@@ -31,6 +33,8 @@ pub use runtime_syntax::{
     is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
 };
 pub use stretch::Stretch;
+pub(crate) use trimmable::Run;
+pub use trimmable::{Items, Trimmable};
 
 macro_rules! define_id {
     ($($name:ident),* $(,)?) => {$(
@@ -50,6 +54,7 @@ macro_rules! define_id {
         impl Default for $name { #[inline] fn default() -> Self { Self::NONE } }
         impl From<u32> for $name { #[inline] fn from(v: u32) -> Self { $name(v) } }
         impl From<$name> for u32 { #[inline] fn from(v: $name) -> u32 { v.0 } }
+        bun_sort::id_key! { $name, |it| it.0, |number| $name(number); }
     )*};
 }
 pub(crate) use define_id;
@@ -88,6 +93,7 @@ define_id!(
     ParenId,
 );
 
+bun_sort::id_key! { Atom, |it| it.0, |number| Atom(number); }
 impl From<Atom> for u32 {
     #[inline]
     fn from(v: Atom) -> u32 {
@@ -230,10 +236,12 @@ impl BranchesAt {
     /// `ids` must be the file's [`File::ids`].
     #[inline]
     pub fn of(self, ids: &[u32]) -> Branches {
-        let at = self.0 as usize;
-        Branches {
-            yes: ExprId(ids[at]),
-            no: ExprId(ids[at + 1]),
+        match ids[..].get(self.0 as usize..) {
+            Some(&[yes, no, ..]) => Branches {
+                yes: ExprId(yes),
+                no: ExprId(no),
+            },
+            _ => out_of_bounds(),
         }
     }
 }
@@ -303,11 +311,16 @@ impl<T> Default for ArenaFew<'_, T> {
     }
 }
 
+#[inline(never)]
+fn free_elements<T>(list: &mut ArenaVec<'_, T>) {
+    *list = ArenaVec::new_in(list.allocator());
+}
+
 impl<T> Drop for ArenaFew<'_, T> {
     /// Frees the elements. The three words of the list header stay in the arena.
     fn drop(&mut self) {
         if let Some(list) = self.0.take() {
-            *list = ArenaVec::new_in(list.allocator());
+            free_elements(list);
         }
     }
 }
@@ -416,6 +429,8 @@ pub trait Storage {
     type Symbols: crate::bind::SymbolList;
     /// A list of nodes of a `FileIn`.
     type Nodes<T: 'static>: DerefMut<Target = [T]>;
+    /// A list that is mostly about function bodies.
+    type Trimmable<T: 'static>: Items<T>;
     /// A `BoundIn` list of ids that is only read by index.
     type Ids<T: Id>: Ids<T> + Default;
     /// A list that is empty in most files.
@@ -445,6 +460,7 @@ impl Storage for Growable {
     type List<T: 'static> = Vec<T>;
     type Symbols = Vec<crate::bind::GrowingSymbol>;
     type Nodes<T: 'static> = Vec<T>;
+    type Trimmable<T: 'static> = Vec<T>;
     type Ids<T: Id> = Vec<T>;
     type Few<T: 'static> = Vec<T>;
     type Map<K: 'static, V: 'static> = FxHashMap<K, V>;
@@ -465,6 +481,7 @@ impl<'s> Storage for InArena<'s> {
     type List<T: 'static> = Fixed<'s, T>;
     type Symbols = crate::bind::Symbols<'s>;
     type Nodes<T: 'static> = Fixed<'s, T>;
+    type Trimmable<T: 'static> = Trimmable<'s, T>;
     type Ids<T: Id> = Narrow<'s, T>;
     type Few<T: 'static> = ArenaFew<'s, T>;
     type Map<K: 'static, V: 'static> = FixedMap<'s, K, V>;
@@ -519,6 +536,8 @@ enum FixedOwner {
     Lent,
     /// A `&[T]`.
     Shared,
+    /// An empty slice, whose pointer only means something to `Trimmable`.
+    Trimmed,
 }
 
 /// What a `Fixed` stands for.
@@ -578,11 +597,7 @@ impl<'s, T> Fixed<'s, T> {
     }
 
     fn owning(list: ArenaBox<'s, [T]>) -> Self {
-        // SAFETY: a box is never null.
-        Fixed::new(
-            unsafe { NonNull::new_unchecked(list.into_raw()) },
-            FixedOwner::Arena,
-        )
+        Fixed::new(list.into_non_null(), FixedOwner::Arena)
     }
 
     #[inline]
@@ -653,7 +668,7 @@ impl<'s> ListBlock<'s> {
         let mut words = Box::<[u128], _>::new_uninit_slice_in(size / ListBlock::ALIGNMENT, arena);
         crate::util::prefault(&mut words);
         ListBlock {
-            first: ArenaBox::from_box(words).into_raw().cast(),
+            first: ArenaBox::from_box(words).into_non_null().as_ptr().cast(),
             size,
             used: 0,
             chunk: std::ptr::null_mut(),
@@ -725,6 +740,7 @@ impl<'s> ListBlock<'s> {
         self.take_items(list, arena)
     }
 
+    #[inline(never)]
     fn take_items<T: Copy>(&mut self, list: &mut Vec<T>, arena: &'s Arena) -> Fixed<'s, T> {
         let exact = self.copy(list, arena);
         list.clear();
@@ -798,7 +814,7 @@ impl<T: Copy> Ids<T> for Vec<T> {
 /// `u32` otherwise.
 pub struct Narrow<'s, T> {
     /// Each id plus one, so `NONE` is 0. Empty if some id doesn't fit.
-    short: Fixed<'s, u16>,
+    pub(crate) short: Trimmable<'s, u16>,
     /// Empty if `short` is used.
     long: Fixed<'s, T>,
 }
@@ -806,7 +822,7 @@ pub struct Narrow<'s, T> {
 impl<T> Default for Narrow<'_, T> {
     fn default() -> Self {
         Narrow {
-            short: Fixed::default(),
+            short: Trimmable::default(),
             long: Fixed::default(),
         }
     }
@@ -829,7 +845,7 @@ impl<'s, T: Id> Narrow<'s, T> {
             |found: bool, &id: &T| found & (id.into().wrapping_add(1) <= u32::from(u16::MAX));
         if !list.iter().fold(true, all_fit) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: copy_to_arena(list, arena),
             };
         }
@@ -837,7 +853,7 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = Fixed::owning(ArenaBox::from_iter_in(short, arena));
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
@@ -863,7 +879,7 @@ impl<'s, T: Id> Narrow<'s, T> {
     ) -> Self {
         if !Self::all_fit(list) {
             return Narrow {
-                short: Fixed::default(),
+                short: Trimmable::default(),
                 long: block.take(list, arena),
             };
         }
@@ -871,14 +887,14 @@ impl<'s, T: Id> Narrow<'s, T> {
         let short = block.collect(short, arena);
         list.clear();
         Narrow {
-            short,
+            short: short.into(),
             long: Fixed::default(),
         }
     }
 
     pub(crate) fn shared(&'s self) -> Self {
         Narrow {
-            short: Fixed::shared(&self.short),
+            short: Fixed::shared(&self.short).into(),
             long: Fixed::shared(&self.long),
         }
     }
@@ -900,9 +916,25 @@ pub struct Lazy<'s> {
     pub(crate) session: &'s Session,
     /// `File::arena`
     pub(crate) arena: &'s Arena,
-    pub(crate) cells: &'s LazyCells,
+    pub(crate) cells: LazyCellsRef<'s>,
     /// Holds the long lists of a file that owns them.
     pub(crate) block: ListBlock<'s>,
+}
+
+pub(crate) enum LazyCellsRef<'s> {
+    Unique(&'s mut LazyCells),
+    Shared(&'s LazyCells),
+}
+
+impl Deref for LazyCellsRef<'_> {
+    type Target = LazyCells;
+    #[inline]
+    fn deref(&self) -> &LazyCells {
+        match self {
+            LazyCellsRef::Unique(cells) => cells,
+            LazyCellsRef::Shared(cells) => cells,
+        }
+    }
 }
 
 /// Data computed from a loaded file on demand, by the first thread that needs it.
@@ -913,86 +945,50 @@ pub struct Lazy<'s> {
 #[derive(Default)]
 pub struct LazyCells {
     /// `node.Parent`, by `Node`: `File::parent`.
-    pub(crate) parents: LazyCell<crate::node::Parents>,
+    pub(crate) parents: OnceLock<crate::node::Parents>,
     /// `File::nearest_holder`
-    pub(crate) nearest_holders: LazyCell<Box<[crate::node::Node]>>,
+    pub(crate) nearest_holders: OnceLock<Box<[crate::node::Node]>>,
     /// `File::kind`
-    pub(crate) kinds: LazyCell<Box<[AtomicU16]>>,
+    pub(crate) kinds: OnceLock<Box<[AtomicU16]>>,
     /// `FnId::to_node`, `ClassId::to_node`
-    pub(crate) owners: LazyCell<crate::node::Owners>,
+    pub(crate) owners: OnceLock<crate::node::Owners>,
     /// `File::is_in_ambient_or_type_node`
-    pub(crate) ambient_or_type_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) ambient_or_type_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_type_query`
-    pub(crate) type_query_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) type_query_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_class_extends`
-    pub(crate) class_extends_ranges: LazyCell<RangeSet<Box<[TextRange]>>>,
+    pub(crate) class_extends_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
+    /// `File::unchecked_jsdoc_types`
+    pub(crate) unchecked_jsdoc_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::keyword_identifiers`
-    pub(crate) keyword_identifiers: LazyCell<Box<[Node]>>,
-    pub(crate) has_ambient_nodes: LazyCell<bool>,
-    pub(crate) ambient_ranges_hold_every_ambient_node: LazyCell<bool>,
-    pub(crate) names_that_hold_own_requires: LazyCell<Box<[(crate::bind::SymbolId, bool)]>>,
+    pub(crate) keyword_identifiers: OnceLock<Box<[Node]>>,
+    pub(crate) has_ambient_nodes: OnceLock<bool>,
+    pub(crate) ambient_ranges_hold_every_ambient_node: OnceLock<bool>,
+    pub(crate) names_that_hold_own_requires: OnceLock<Box<[(crate::bind::SymbolId, bool)]>>,
     pub(crate) names_used_otherwise_than_called:
-        LazyCell<Box<[(crate::bind::SymbolId, crate::import_sites::OtherUse)]>>,
-    pub(crate) identifiers_by_name: LazyCell<Box<[(Atom, ExprId)]>>,
+        OnceLock<Box<[(crate::bind::SymbolId, crate::import_sites::OtherUse)]>>,
+    pub(crate) identifiers_by_name: OnceLock<Box<[(Atom, ExprId)]>>,
     /// `File::is_valid_evaluation`
-    pub(crate) early_errors_in_evaluations: LazyCell<Box<[u32]>>,
-}
-
-/// A `OnceLock` that can be emptied while nothing reads the file.
-pub(crate) struct LazyCell<T>(std::cell::UnsafeCell<OnceLock<T>>);
-
-// SAFETY: it is a `OnceLock` but for `clear`, whose caller is alone.
-unsafe impl<T: Send + Sync> Sync for LazyCell<T> {}
-
-impl<T> Default for LazyCell<T> {
-    #[inline]
-    fn default() -> Self {
-        LazyCell::new()
-    }
-}
-
-impl<T> LazyCell<T> {
-    #[inline]
-    const fn new() -> LazyCell<T> {
-        LazyCell(std::cell::UnsafeCell::new(OnceLock::new()))
-    }
-
-    #[inline]
-    pub(crate) fn get_or_init(&self, compute: impl FnOnce() -> T) -> &T {
-        // SAFETY: nothing clears it while the file is read.
-        unsafe { &*self.0.get() }.get_or_init(compute)
-    }
-
-    #[inline]
-    pub(crate) fn get(&self) -> Option<&T> {
-        // SAFETY: nothing clears it while the file is read.
-        unsafe { &*self.0.get() }.get()
-    }
-
-    /// # Safety
-    /// No reference to the value is alive, and no other thread uses the cell.
-    unsafe fn clear(&self) {
-        // SAFETY: caller contract.
-        unsafe { *self.0.get() = OnceLock::new() };
-    }
+    pub(crate) early_errors_in_evaluations: OnceLock<Box<[u32]>>,
 }
 
 /// The cells of every file without nodes. What's computed from such a file is the same for all of them.
 static EMPTY_FILE_CELLS: LazyCells = LazyCells {
-    parents: LazyCell::new(),
-    nearest_holders: LazyCell::new(),
-    kinds: LazyCell::new(),
-    owners: LazyCell::new(),
-    ambient_or_type_ranges: LazyCell::new(),
-    type_query_ranges: LazyCell::new(),
-    class_extends_ranges: LazyCell::new(),
-    keyword_identifiers: LazyCell::new(),
-    has_ambient_nodes: LazyCell::new(),
-    ambient_ranges_hold_every_ambient_node: LazyCell::new(),
-    names_that_hold_own_requires: LazyCell::new(),
-    names_used_otherwise_than_called: LazyCell::new(),
-    identifiers_by_name: LazyCell::new(),
-    early_errors_in_evaluations: LazyCell::new(),
+    parents: OnceLock::new(),
+    nearest_holders: OnceLock::new(),
+    kinds: OnceLock::new(),
+    owners: OnceLock::new(),
+    ambient_or_type_ranges: OnceLock::new(),
+    type_query_ranges: OnceLock::new(),
+    class_extends_ranges: OnceLock::new(),
+    unchecked_jsdoc_ranges: OnceLock::new(),
+    keyword_identifiers: OnceLock::new(),
+    has_ambient_nodes: OnceLock::new(),
+    ambient_ranges_hold_every_ambient_node: OnceLock::new(),
+    names_that_hold_own_requires: OnceLock::new(),
+    names_used_otherwise_than_called: OnceLock::new(),
+    identifiers_by_name: OnceLock::new(),
+    early_errors_in_evaluations: OnceLock::new(),
 };
 
 /// Copies `list` to a block of exactly its size in `arena` and clears it. `list` keeps its capacity.
@@ -1006,7 +1002,7 @@ pub(crate) fn copy_to_arena<'s, T: Copy>(list: &mut Vec<T>, arena: &'s Arena) ->
     exact
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s, T> {
     match list.is_empty() {
         true => ArenaFew::default(),
@@ -1251,7 +1247,12 @@ pub fn template_in(tagged_templates: &[(CallId, ExprId)], call: CallId) -> ExprI
 /// [`FileIn::name_pos`] for callers that only have the file's lists.
 #[inline]
 pub fn name_pos_in(exprs: &[Expr], far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
-    match exprs.get(e.idx()) {
+    name_pos_of(exprs.get(e.idx()), far_names, e)
+}
+
+#[inline]
+fn name_pos_of(expr: Option<&Expr>, far_names: &[(ExprId, u32)], e: ExprId) -> u32 {
+    match expr {
         Some(&Expr {
             kind: ExprKind::Dot {
                 name_before_end, ..
@@ -2699,6 +2700,8 @@ pub enum JsDocTypeOwner {
     Assign(ExprId),
     /// `export default e`, `export = e`
     Export(StmtId),
+    /// The `arguments` of a function: the type of its last `@param` tag, if no parameter has the tag's name.
+    Arguments(FnId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -3009,8 +3012,8 @@ pub struct CopiedFactory {
 /// The parser's output for one source file.
 #[derive(Default)]
 pub struct FileIn<S: Storage> {
-    pub exprs: S::Nodes<Expr>,
-    pub stmts: S::Nodes<Stmt>,
+    pub exprs: S::Trimmable<Expr>,
+    pub stmts: S::Trimmable<Stmt>,
     pub types: S::Nodes<TypeNode>,
     pub fns: S::Nodes<Func>,
     pub members: S::Nodes<Member>,
@@ -3173,7 +3176,8 @@ pub struct FileIn<S: Storage> {
     /// type literal is synthesized from (`GetTextOfJSDocComment`). Sorted.
     pub jsdoc_member_comments: S::Owning<(MemberId, Box<[u8]>)>,
     /// `checkUnmatchedJSDocParameters`, the part that only needs syntax: the function and the diagnostic for the name
-    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does.
+    /// in its `@param` tag. 8024 and 8032 apply unless the function references `arguments`. 8029 applies if it does and
+    /// the tag's type isn't an array (`JsDocTypeOwner::Arguments`).
     pub jsdoc_param_errors: S::Owning<(FnId, Diagnostic)>,
     /// The functions whose JSDoc comment has a `@param` tag with a name. `checkUnmatchedJSDocParameters` calls
     /// `containsArgumentsReference` for each of them. The functions in `jsdoc_param_errors` are among them, in the same
@@ -3196,9 +3200,9 @@ pub struct FileIn<S: Storage> {
     pub enums: S::Few<Enum>,
     pub enum_members: S::Few<EnumMember>,
     pub modules: S::Few<Module>,
-    pub props: S::Nodes<Prop>,
+    pub props: S::Trimmable<Prop>,
     pub var_decls: S::Nodes<VarDecl>,
-    pub calls: S::Nodes<Call>,
+    pub calls: S::Trimmable<Call>,
     pub cases: S::Nodes<Case>,
     pub jsx: S::Few<Jsx>,
     pub imports: S::Nodes<Import>,
@@ -3217,7 +3221,7 @@ pub struct FileIn<S: Storage> {
     /// node. In the order the parser encountered them, including those in syntax it abandoned.
     pub keyword_identifier_positions: S::Few<u32>,
     /// Parallel to `exprs`. Read it with `expr_flags`.
-    pub expr_flags: S::Nodes<ExprFlags>,
+    pub expr_flags: S::Trimmable<ExprFlags>,
     /// The parts of one template are contiguous. Read them with `template_parts`.
     pub template_parts: S::Nodes<TemplatePart>,
     /// Each `Template`, and each `String` that is the template of a tagged template, with the index of its first part.
@@ -3240,7 +3244,18 @@ pub type File<'s> = FileIn<InArena<'s>>;
 pub type FileBuilder = FileIn<Growable>;
 
 macro_rules! arenas {
-    ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
+    (@node $list:expr, $index:expr) => {
+        match $list[..].get($index) {
+            Some(node) => node,
+            None => out_of_bounds(),
+        }
+    };
+    (@node $list:expr, $index:expr, trimmable) => {
+        &$list[$index]
+    };
+    ($(
+        $field:ident: $node:ident => $id:ident $([$trimmable:ident])? $(, $add:ident, $add_all:ident)?;
+    )*) => {
         impl FileBuilder {
             $($(
                 #[inline]
@@ -3263,7 +3278,7 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    &self.$field[id.idx()]
+                    arenas!(@node self.$field, id.idx() $(, $trimmable)?)
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3277,8 +3292,8 @@ macro_rules! arenas {
 }
 
 arenas! {
-    exprs: Expr => ExprId;
-    stmts: Stmt => StmtId, add_stmt_node, add_stmt_nodes;
+    exprs: Expr => ExprId [trimmable];
+    stmts: Stmt => StmtId [trimmable], add_stmt_node, add_stmt_nodes;
     types: TypeNode => TypeNodeId, add_type_node, add_type_nodes;
     pats: Pat => PatId, add_pat_node, add_pat_nodes;
     pat_props: PatProp => PatPropId, add_pat_prop, add_pat_props;
@@ -3293,9 +3308,9 @@ arenas! {
     enum_members: EnumMember => EnumMemberId, add_enum_member, add_enum_members;
     modules: Module => ModuleId, add_module, add_modules;
     members: Member => MemberId, add_member, add_members;
-    props: Prop => PropId, add_prop, add_props;
+    props: Prop => PropId [trimmable], add_prop, add_props;
     var_decls: VarDecl => VarDeclId, add_var_decl, add_var_decls;
-    calls: Call => CallId, add_call, add_calls;
+    calls: Call => CallId [trimmable], add_call, add_calls;
     cases: Case => CaseId, add_case, add_cases;
     jsx: Jsx => JsxId, add_jsx, add_jsxs;
     imports: Import => ImportId, add_import, add_imports;
@@ -3348,7 +3363,7 @@ impl<S: Storage> FileIn<S> {
     /// Returns `node.Modifiers()` of the statement `s`.
     #[inline]
     pub fn stmt_modifiers(&self, s: StmtId) -> Span<ModifierId> {
-        match self.stmts.get(s.idx()) {
+        match self.stmts.item(s.idx()) {
             Some(statement) if statement.kind.may_have_modifiers() => self.find_stmt_modifiers(s),
             _ => Span::EMPTY,
         }
@@ -3516,6 +3531,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
+    #[inline(never)]
     fn find_written_position(&self, pos: u32) -> u32 {
         let copied = self.copied_factory_at(pos);
         copied.map_or(pos, |it| pos - it.start + it.written_start)
@@ -3599,7 +3615,7 @@ impl<S: Storage> FileIn<S> {
                 Some((function, code))
             })
             .collect();
-        found.sort_unstable_by_key(|it| it.0.0);
+        found.sort_by_number(|it| it.0.0);
         found
     }
 
@@ -3690,7 +3706,11 @@ impl<S: Storage> FileIn<S> {
         &self,
         list: IdList<T>,
     ) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + Clone + '_ {
-        self.ids[list.range()].iter().map(|&i| T::from(i))
+        let ids = match self.ids[..].get(list.range()) {
+            Some(ids) => ids,
+            None => out_of_bounds(),
+        };
+        ids.iter().map(|&i| T::from(i))
     }
 
     /// Returns the texts of an entity name's names.
@@ -3720,13 +3740,16 @@ impl<S: Storage> FileIn<S> {
     /// Returns the position of the name in the `Dot` expression `e`.
     #[inline]
     pub fn name_pos(&self, e: ExprId) -> u32 {
-        name_pos_in(&self.exprs, &self.far_names, e)
+        name_pos_of(self.exprs.item(e.idx()), &self.far_names, e)
     }
 
     #[inline]
     pub fn id_at<T: From<u32>>(&self, list: IdList<T>, i: usize) -> T {
         debug_assert!(i < list.len());
-        T::from(self.ids[list.start as usize + i])
+        match self.ids[..].get(list.start as usize + i) {
+            Some(&id) => T::from(id),
+            None => out_of_bounds(),
+        }
     }
 }
 
@@ -3982,8 +4005,6 @@ macro_rules! file_in_storage {
             unmatched_augments_tags: $few!($this.unmatched_augments_tags),
             ids: $long!($this.ids),
             numbers: $long!($this.numbers),
-            exprs: $long!($this.exprs),
-            stmts: $long!($this.stmts),
             types: $long!($this.types),
             pats: $long!($this.pats),
             pat_props: $long!($this.pat_props),
@@ -3998,9 +4019,7 @@ macro_rules! file_in_storage {
             enum_members: $few!($this.enum_members),
             modules: $few!($this.modules),
             members: $long!($this.members),
-            props: $long!($this.props),
             var_decls: $long!($this.var_decls),
-            calls: $long!($this.calls),
             cases: $long!($this.cases),
             jsx: $few!($this.jsx),
             imports: $long!($this.imports),
@@ -4015,7 +4034,6 @@ macro_rules! file_in_storage {
             bases: $this.bases,
             lazy: $lazy,
             keyword_identifier_positions: $few!($this.keyword_identifier_positions),
-            expr_flags: $long!($this.expr_flags),
             template_parts: $long!($this.template_parts),
             template_part_starts: $few!($this.template_part_starts),
             jsx_attribute_texts: $few!($this.jsx_attribute_texts),
@@ -4023,6 +4041,12 @@ macro_rules! file_in_storage {
             bigint_names: $few!($this.bigint_names),
             is_strict: $this.is_strict,
             is_strict_by_syntax: $this.is_strict_by_syntax,
+            // Last in the block, next to the binder's, so that `Files::trim_bodies` frees whole pages.
+            exprs: $long!($this.exprs).into(),
+            stmts: $long!($this.stmts).into(),
+            props: $long!($this.props).into(),
+            calls: $long!($this.calls).into(),
+            expr_flags: $long!($this.expr_flags).into(),
         }
     };
 }
@@ -4306,14 +4330,15 @@ impl FileBuilder {
     }
 
     pub fn move_to_arena<'s>(&mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
-        self.move_to_arena_with(arena, session, session.keep(LazyCells::default()))
+        let cells = LazyCellsRef::Unique(session.keep(LazyCells::default()));
+        self.move_to_arena_with(arena, session, cells)
     }
 
     fn move_to_arena_with<'s>(
         &mut self,
         arena: &'s Arena,
         session: &'s Session,
-        cells: &'s LazyCells,
+        cells: LazyCellsRef<'s>,
     ) -> File<'s> {
         // Most callers drop the comments at once, so they get a block of their own.
         let mut comments = std::mem::take(&mut self.comments);
@@ -4361,7 +4386,7 @@ impl FileBuilder {
             self,
             arena,
             session,
-            &self.lazy,
+            LazyCellsRef::Shared(&self.lazy),
             lent,
             few,
             owning,
@@ -4438,7 +4463,7 @@ impl File<'_> {
             self,
             arena,
             session,
-            self.lazy.cells,
+            LazyCellsRef::Shared(&self.lazy.cells),
             shared,
             few,
             owning,
@@ -4452,7 +4477,7 @@ impl<'s> File<'s> {
     /// (`Files::free_tree`). Only the thread that owns an arena can allocate in it.
     pub fn empty_in(arena: &'s Arena, session: &'s Session) -> File<'s> {
         let mut no_nodes = FileBuilder::default();
-        no_nodes.move_to_arena_with(arena, session, &EMPTY_FILE_CELLS)
+        no_nodes.move_to_arena_with(arena, session, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
     }
 
     /// The arena that holds the lists.
@@ -4465,37 +4490,22 @@ impl<'s> File<'s> {
         !self.lazy.block.is_empty()
     }
 
-    /// Frees the long lists, which is most of the file, and leaves them empty.
+    /// Frees the caches and the long lists, which are most of the file, and leaves them empty.
     pub(crate) fn free_long_lists(&mut self) {
+        self.clear_caches();
         macro_rules! empty {
-            ($($list:ident),*) => { $(self.$list = Fixed::default();)* };
+            ($($list:ident),*) => { $(self.$list = Default::default();)* };
         }
         long_lists!(empty);
         self.lazy.block = ListBlock::default();
     }
 
-    /// Drops what was computed from the file on demand.
-    ///
-    /// # Safety
-    /// No other file shares the cells, and nothing reads the file.
-    pub(crate) unsafe fn clear_caches(&self) {
-        let cells = self.lazy.cells;
-        // SAFETY: caller contract.
-        unsafe {
-            cells.parents.clear();
-            cells.nearest_holders.clear();
-            cells.kinds.clear();
-            cells.owners.clear();
-            cells.ambient_or_type_ranges.clear();
-            cells.type_query_ranges.clear();
-            cells.class_extends_ranges.clear();
-            cells.keyword_identifiers.clear();
-            cells.has_ambient_nodes.clear();
-            cells.ambient_ranges_hold_every_ambient_node.clear();
-            cells.names_that_hold_own_requires.clear();
-            cells.names_used_otherwise_than_called.clear();
-            cells.identifiers_by_name.clear();
-            cells.early_errors_in_evaluations.clear();
+    /// Drops what was computed on demand from a file that owns its lists.
+    pub(crate) fn clear_caches(&mut self) {
+        if self.owns_its_lists()
+            && let LazyCellsRef::Unique(cells) = &mut self.lazy.cells
+        {
+            **cells = LazyCells::default();
         }
     }
 }

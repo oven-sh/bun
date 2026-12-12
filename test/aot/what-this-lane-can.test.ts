@@ -26,12 +26,16 @@ test("this lane can what it could", () => {
   writeFileSync(whereTheLineOfThisLaneLies, JSON.stringify(can));
   if (!isCI && !process.env.AOT_LANE) return;
   const could = (stored as Record<string, Partial<Record<Capability, boolean | null>>>)[lane];
-  if (!could) throw new Error(`what-this-lane-can.json has no line for ${lane}. It can: ${JSON.stringify(can)}`);
+  if (!could)
+    throw new Error(
+      `what-this-lane-can.json has no entry for lane "${lane}". Add this one: ${JSON.stringify({ [lane]: can })}`,
+    );
   const differing = capabilities.filter(
     capability => could[capability] !== null && can[capability] !== could[capability],
   );
+  const state = (isAvailable: boolean | null | undefined) => (isAvailable ? "available" : "unavailable");
   const say = (capability: Capability) =>
-    `${capability}: ${reasons[capability] ?? "it is to be had"} (the line says ${could[capability]})`;
+    `${capability}: ${reasons[capability] === undefined ? "available" : `unavailable (${reasons[capability]})`}, but what-this-lane-can.json says ${state(could[capability])}`;
   expect({ lane, differing: differing.map(say), line: differing.length ? JSON.stringify(can) : "" }).toEqual({
     lane,
     differing: [],
@@ -66,8 +70,8 @@ test("a test skips itself for want of a thing only through without()", () => {
   // The list says who skips for want of a thing that no line of the table holds. A file that asks without() by now comes off it.
   const command =
     "AOT_LANE_UPDATE=1 BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=1 BUN_GARBAGE_COLLECTOR_LEVEL=1 bun test test/aot/what-this-lane-can.test.ts";
-  const added = `the condition of a skipIf() here names more than the platform. Best: ask without(<capability>) of harness/capabilities.ts. Else this writes the file's line into what-this-lane-can.not-yet.txt, to land with the test: ${command}`;
-  const mended = `asks without() by now. This takes its line out of what-this-lane-can.not-yet.txt: ${command}`;
+  const added = `these files skip tests on a condition other than the platform. Skip through without(<capability>) of harness/capabilities.ts instead, so that CI notices when a lane loses the capability. If that can't be done, add the files to what-this-lane-can.not-yet.txt by running: ${command}`;
+  const mended = `these files now skip only through without(). Remove them from what-this-lane-can.not-yet.txt by running: ${command}`;
   expect({
     [added]: [...found].filter(name => !notYet.has(name)).sort(),
     [mended]: [...notYet].filter(name => !found.has(name)).sort(),

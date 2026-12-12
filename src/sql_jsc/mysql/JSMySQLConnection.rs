@@ -17,9 +17,10 @@ use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::OffsetByteList;
 use bun_core::fmt::ConnTimeoutKind;
+use bun_core::scoped::ScopedFlag as _;
 use bun_core::strings;
 use bun_jsc::rare_data::SocketGroups;
-use bun_ptr::{AsCtxPtr, BackRef, RefPtr};
+use bun_ptr::{BackRef, RefPtr};
 use bun_sql::mysql::auth_method::Transport;
 use bun_sql::mysql::mysql_request;
 use bun_sql::mysql::protocol::any_mysql_error::Error as AnyMySQLErrorT;
@@ -28,7 +29,7 @@ use bun_sql::mysql::protocol::packet_reader::PacketReader;
 use bun_sql::mysql::session::{Command, Event, Failure, Login, Packet, ReplyEvent, Session, State};
 use bun_sql::postgres::socket_monitor as SocketMonitor;
 use bun_sql::shared::SSLMode;
-use bun_uws::{self as uws, AnySocket, NewSocketHandler, SocketTCP};
+use bun_uws::{self as uws, AnySocket, AnySocketCell, NewSocketHandler};
 
 use super::js_my_sql_query::JSMySQLQuery;
 use super::my_sql_request_queue::MySQLRequestQueue;
@@ -51,10 +52,8 @@ pub struct JSMySQLConnection {
     global_object: GlobalRef,
     vm: BackRef<VirtualMachine>,
     poll_ref: bun_io::JsKeepAlive,
-    /// Held from the socket's open to its close.
-    socket_ref: Cell<Option<RefPtr<Self>>>,
 
-    socket: Cell<AnySocket>,
+    socket: AnySocketCell,
     secure: Option<OwnedSslCtx>,
     tls_config: SSLConfig,
 
@@ -65,20 +64,12 @@ pub struct JSMySQLConnection {
     write_buffer: JsCell<OffsetByteList>,
     has_backpressure: Cell<bool>,
     read_buffer: JsCell<OffsetByteList>,
-    reading: Cell<Reading>,
+    is_reading: Cell<bool>,
     /// The handshake finished during this read; `onconnect` runs at the end of it.
     on_connect_pending: Cell<bool>,
 
     auto_flush_registered: Cell<bool>,
     timers: ConnectionTimers,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    Idle,
-    LastPacket,
-    /// A read from a nested event loop tick only appends to `read_buffer`.
-    Deferring,
 }
 
 bun_event_loop::impl_timer_owner!(JSMySQLConnection;
@@ -134,11 +125,9 @@ impl TimedConnection for JSMySQLConnection {
             State::Ready(_) => Phase::Connected,
             State::Failed => Phase::Failed,
             State::Dial => Phase::Connecting(""),
-            State::Greeting
-            | State::TlsHandshake(_)
-            | State::IdentityCheck(_)
-            | State::Verdict(_)
-            | State::PublicKey(_) => Phase::Connecting(" (during authentication)"),
+            State::Greeting | State::TlsHandshake(_) | State::Verdict(_) | State::PublicKey(_) => {
+                Phase::Connecting(" (during authentication)")
+            }
             State::SessionSetup => Phase::Connecting(" (during session setup)"),
         }
     }
@@ -148,7 +137,7 @@ impl TimedConnection for JSMySQLConnection {
     }
 
     fn is_processing_data(&self) -> bool {
-        self.reading.get() != Reading::Idle
+        self.is_reading.get()
     }
 
     fn fail_timeout(&self, kind: ConnTimeoutKind, message: core::fmt::Arguments<'_>) {
@@ -260,13 +249,11 @@ impl JSMySQLConnection {
 
     fn upgrade_to_tls(&self) {
         let started = start_tls(
-            self.as_ctx_ptr(),
-            self.socket.get(),
-            (uws::SocketKind::MysqlTls, SocketGroups::mysql_group::<true>),
+            self,
+            SocketGroups::mysql_group::<true>,
             self.secure.as_ref(),
             &self.tls_config,
             self.session.get().ssl_mode(),
-            |socket| self.socket.set(socket),
         );
         // `NotPlain`: the handshake is under way.
         if let Err(StartTlsError::Failed) = started {
@@ -405,7 +392,7 @@ impl JSMySQLConnection {
             global_object: GlobalRef::from(global_object),
             vm: BackRef::new(VirtualMachine::get()),
             poll_ref: Default::default(),
-            socket: Cell::new(AnySocket::SocketTcp(SocketTCP::detached())),
+            socket: Default::default(),
             secure,
             tls_config,
             session: JsCell::new(Session::new(
@@ -428,9 +415,8 @@ impl JSMySQLConnection {
             write_buffer: JsCell::default(),
             has_backpressure: Cell::new(false),
             read_buffer: JsCell::default(),
-            reading: Cell::new(Reading::Idle),
+            is_reading: Cell::new(false),
             on_connect_pending: Cell::new(false),
-            socket_ref: Cell::new(None),
             auto_flush_registered: Cell::new(false),
             timers: ConnectionTimers::new(
                 args.idle_timeout_ms,
@@ -440,43 +426,19 @@ impl JSMySQLConnection {
                 EventLoopTimerTag::MySQLConnectionMaxLifetime,
             ),
         });
-        let ptr = this.as_ptr();
 
-        {
-            // MySQL always opens plain TCP first; STARTTLS adopts into the TLS
-            // group after the SSLRequest exchange.
-            let group = vm.mysql_socket_group::<false>(context);
-            let result = if !path.is_empty() {
-                SocketTCP::connect_unix_group(
-                    group,
-                    uws::DispatchKind::Mysql,
-                    None,
-                    &path[..],
-                    ptr,
-                    false,
-                )
-            } else {
-                SocketTCP::connect_group(
-                    group,
-                    uws::DispatchKind::Mysql,
-                    None,
-                    hostname,
-                    port,
-                    ptr,
-                    false,
-                )
-            };
-            let socket = match result {
-                Ok(s) => s,
-                Err(_) => {
-                    return Err(global_object.throw_value(mysql_error_to_js(
-                        global_object,
-                        Some(b"Failed to connect"),
-                        AnyMySQLErrorT::ConnectionRefused,
-                    )));
-                }
-            };
-            this.socket.set(AnySocket::SocketTcp(socket));
+        let target = match &path[..] {
+            b"" => uws::ConnectTarget::Host(hostname, port, None),
+            path => uws::ConnectTarget::Unix(path),
+        };
+        // Plain TCP first: STARTTLS adopts into the TLS group after the SSLRequest exchange.
+        let group = vm.mysql_socket_group::<false>(context);
+        if (group.connect::<_, false>(None, target, 0, this.clone())).is_err() {
+            return Err(global_object.throw_value(mysql_error_to_js(
+                global_object,
+                Some(b"Failed to connect"),
+                AnyMySQLErrorT::ConnectionRefused,
+            )));
         }
         this.reset_connection_timeout();
         this.poll_ref.r#ref(vm.vm_ctx());
@@ -645,36 +607,20 @@ impl JSMySQLConnection {
         run_callback(&self.global_object, on_connect, &[JSValue::NULL, js_value]);
     }
 
-    fn read(&self, mut data: &[u8]) {
+    fn read(&self, data: &[u8]) {
         SocketMonitor::read(data);
-        if self.reading.get() == Reading::Deferring {
-            self.read_buffer
-                .with_mut(|buffer| buffer.byte_list.extend_from_slice(data));
-            return;
-        }
-        self.reading.set(Reading::LastPacket);
+        let _reading = self.is_reading.raise_for_scope();
 
         let mut buffer = self.read_buffer.take();
-        loop {
-            if buffer.is_empty() {
-                let rest = self.handle_packets(data);
-                buffer.byte_list.extend_from_slice(rest);
-            } else {
-                buffer.byte_list.extend_from_slice(data);
-                let rest = self.handle_packets(buffer.remaining());
-                buffer.consume(buffer.len() - rest.len());
-            }
-            let read_meanwhile = self.read_buffer.take();
-            if read_meanwhile.is_empty() {
-                break;
-            }
-            buffer
-                .byte_list
-                .extend_from_slice(read_meanwhile.remaining());
-            data = b"";
+        if buffer.is_empty() {
+            let rest = self.handle_packets(data);
+            buffer.byte_list.extend_from_slice(rest);
+        } else {
+            buffer.byte_list.extend_from_slice(data);
+            let rest = self.handle_packets(buffer.remaining());
+            buffer.consume(buffer.len() - rest.len());
         }
         self.read_buffer.set(buffer);
-        self.reading.set(Reading::Idle);
     }
 
     /// Returns what has to wait for more bytes.
@@ -688,10 +634,6 @@ impl JSMySQLConnection {
                     return b"";
                 }
             };
-            self.reading.set(match rest {
-                [] => Reading::LastPacket,
-                _ => Reading::Deferring,
-            });
             match self.handle_packet(&packet) {
                 Ok(()) => continue,
                 Err(Failure::Protocol(err)) => self.on_error(err),
@@ -741,8 +683,6 @@ impl JSMySQLConnection {
             ReplyEvent::ColumnRedescribed => statement.clear_description(),
             ReplyEvent::ColumnRenamed(index) => {
                 statement.clear_structure();
-                // The column transform can run the event loop; rows must wait for it.
-                self.reading.set(Reading::Deferring);
                 self.on_column_name(request, statement, index)?;
             }
             ReplyEvent::Result(result) => {
@@ -887,116 +827,107 @@ impl JSMySQLConnection {
     }
 }
 
-/// uSockets event handlers for the MySQL connection (plain and TLS).
-pub struct SocketHandler<const SSL: bool>;
+// SAFETY: the kinds of a MySQL connection, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
+    const KIND: uws::SocketKind = if SSL {
+        uws::SocketKind::MysqlTls
+    } else {
+        uws::SocketKind::Mysql
+    };
+    const HAS_ON_TIMEOUT: bool = false;
 
-impl<const SSL: bool> SocketHandler<SSL> {
-    fn socket(s: NewSocketHandler<SSL>) -> AnySocket {
-        if SSL {
-            AnySocket::SocketTls(s.assume_ssl())
-        } else {
-            AnySocket::SocketTcp(s.assume_tcp())
-        }
+    type Handle = AnySocket<'static>;
+    fn socket(&self) -> &AnySocketCell {
+        &self.socket
     }
 
-    pub fn on_open(this: &RefPtr<JSMySQLConnection>, s: NewSocketHandler<SSL>) {
-        this.socket.set(Self::socket(s));
-        this.session.with_mut(Session::on_open);
-        this.socket_ref.set(Some(this.clone()));
+    fn on_open(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.session.with_mut(Session::on_open);
         // The bound on a query whose peer is gone: no timer runs while one is in flight.
-        if this.session.get().transport() == Transport::Tcp {
+        if self.session.get().transport() == Transport::Tcp {
             let _ = s.set_keep_alive(true, 60);
         }
         // Only set up the timers after all status changes are complete — the timers rely on the status to determine timeouts.
-        this.reset_connection_timeout();
-        this.update_reference_type();
+        self.reset_connection_timeout();
+        self.update_reference_type();
     }
 
-    pub fn on_handshake(
-        this: &JSMySQLConnection,
+    fn on_handshake(
+        self: RefPtr<Self>,
         _: NewSocketHandler<SSL>,
         success: i32,
         ssl_error: uws::us_bun_verify_error_t,
     ) {
         // A server can renegotiate, which ends in another handshake event.
-        if success == 1 && !this.awaits_tls_handshake() {
+        if success == 1 && !self.awaits_tls_handshake() {
             return;
         }
-        let socket = this.socket.get();
+        let socket = self.socket.get();
+        // SAFETY: the close event detaches the socket, and `ssl` is last used before anything closes it.
+        let mut ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         let name_matches = |hostname: &[u8]| {
-            let AnySocket::SocketTls(tls) = &socket else {
-                return false;
-            };
             !hostname.is_empty()
-                && tls
-                    .ssl_mut()
+                && ssl
+                    .as_deref_mut()
                     .is_some_and(|ssl| uws::check_server_identity(ssl, hostname))
         };
         if success != 1
-            || (ssl_error.error_no != 0 && this.verifies_certificate())
-            || !this.native_identity_hostname().is_none_or(name_matches)
+            || (ssl_error.error_no != 0 && self.verifies_certificate())
+            || !self.native_identity_hostname().is_none_or(name_matches)
         {
-            let v = crate::jsc::verify_error_to_js(&ssl_error, &this.global_object);
-            return this.fail_with_js_value(v);
+            let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
+            return self.fail_with_js_value(v);
         }
-        this.session.with_mut(Session::on_tls_handshake);
-        if let Some(callback) = this.check_server_identity_callback() {
-            let hostname = this.tls_config.server_name_bytes();
+        if let Some(callback) = self.check_server_identity_callback() {
+            let hostname = self.tls_config.server_name_bytes();
             if let Err(reason) =
-                server_identity::check(&this.global_object, callback, &socket, hostname)
+                server_identity::check(&self.global_object, callback, socket, ssl, hostname)
             {
-                return this.fail_with_js_value(reason);
+                return self.fail_with_js_value(reason);
             }
         }
-        match this.write(|out| this.session.with_mut(|s| s.on_identity_accepted(out))) {
-            Ok(()) => this.flush_data(),
-            Err(e) => this.fail_fmt(e, format_args!("Failed to send handshake response")),
+        match self.write(|out| self.session.with_mut(|s| s.on_identity_accepted(out))) {
+            Ok(()) => self.flush_data(),
+            Err(e) => self.fail_fmt(e, format_args!("Failed to send handshake response")),
         }
     }
 
-    pub fn on_close(this: &JSMySQLConnection) {
-        this.socket_ref.set(None);
-        // usockets frees this socket at end-of-tick; drop the stored pointer
-        // now so nothing (timer callbacks, close) dereferences it after
-        // the free.
-        this.socket.set(AnySocket::SocketTcp(SocketTCP::detached()));
-        match this.phase() {
+    fn on_close(self: RefPtr<Self>, _: NewSocketHandler<SSL>, _: i32) {
+        match self.phase() {
             // The server, or a port proxy in front of one that is still starting, accepted and left.
-            Phase::Connecting(_) => this.fail(
+            Phase::Connecting(_) => self.fail(
                 b"Connection closed before the connection was established",
                 AnyMySQLErrorT::ConnectionFailed,
             ),
-            Phase::Connected => this.fail(b"Connection closed", AnyMySQLErrorT::ConnectionClosed),
+            Phase::Connected => self.fail(b"Connection closed", AnyMySQLErrorT::ConnectionClosed),
             Phase::Failed => {}
         }
     }
 
-    pub fn on_end(_: &JSMySQLConnection, socket: NewSocketHandler<SSL>) {
+    fn on_end(self: RefPtr<Self>, socket: NewSocketHandler<SSL>) {
         // no half closed sockets
         socket.close(uws::CloseKind::Normal);
     }
 
-    pub fn on_connect_error(this: &JSMySQLConnection, _: NewSocketHandler<SSL>, _: i32) {
-        // As in `on_close`.
-        this.socket.set(AnySocket::SocketTcp(SocketTCP::detached()));
-        this.fail(b"Failed to connect", AnyMySQLErrorT::ConnectionRefused);
+    fn on_connect_error(self: RefPtr<Self>, _: NewSocketHandler<SSL>, _: i32) {
+        self.fail(b"Failed to connect", AnyMySQLErrorT::ConnectionRefused);
     }
 
-    pub fn on_data(this: &JSMySQLConnection, _: NewSocketHandler<SSL>, data: &[u8]) {
+    fn on_data(self: RefPtr<Self>, _: NewSocketHandler<SSL>, data: &[u8]) {
         {
-            let _loop_guard = this.event_loop().enter_scope();
-            this.ensure_js_value_is_alive();
+            let _loop_guard = self.event_loop().enter_scope();
+            self.ensure_js_value_is_alive();
 
-            this.read(data);
-            this.notify_connected();
-            this.retire_if_idle();
+            self.read(data);
+            self.notify_connected();
+            self.retire_if_idle();
         }
-        this.on_queue_changed();
+        self.on_queue_changed();
     }
 
-    pub fn on_writable(this: &JSMySQLConnection, _: NewSocketHandler<SSL>) {
-        this.has_backpressure.set(false);
-        this.drain_internal();
+    fn on_writable(self: RefPtr<Self>, _: NewSocketHandler<SSL>) {
+        self.has_backpressure.set(false);
+        self.drain_internal();
     }
 }
 

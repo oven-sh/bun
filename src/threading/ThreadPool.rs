@@ -369,7 +369,7 @@ impl ThreadPool {
 
     /// Queues a task from `new_task` for every thread the pool has spawned, to run on that thread
     /// when it is next idle, and wakes them. Does not wait for any of them.
-    pub fn push_idle_task_to_each_thread(&self, mut new_task: impl FnMut() -> *mut Task) {
+    pub fn push_idle_task_to_each_thread(&self, mut new_task: impl FnMut() -> Batch) {
         let mut next = self.threads.load(Ordering::Acquire);
         while let Some(thread) = NonNull::new(next) {
             // A registered worker stays in the list, and alive, until the pool shuts down:
@@ -501,11 +501,13 @@ pub struct Batch {
 
 impl Batch {
     /// Create a batch from a single task.
-    pub fn from(task: *mut Task) -> Batch {
+    /// SAFETY: `task` is in no queue, and is live and left alone until its callback is called, on any thread
+    /// that the batch is given to.
+    pub unsafe fn from(task: *mut Task) -> Batch {
         let task = NonNull::new(task);
         if let Some(task) = task {
             // A rescheduled task may still carry the link from its last batch.
-            // SAFETY: caller passes a live Task that is not currently queued.
+            // SAFETY: fn contract.
             unsafe { (*Task::node_of(task).as_ptr()).next = ptr::null_mut() };
         }
         Batch {
@@ -543,13 +545,13 @@ impl Batch {
         }
         let mut first = Batch::default();
         for _ in 0..count {
-            let task = self.head.expect("`len` counts it");
-            // SAFETY: a task of this batch, which isn't queued.
-            let next = unsafe { (*Task::node_of(task).as_ptr()).next };
-            self.head = NonNull::new(Task::from_node(next));
-            self.len -= 1;
-            let task: *mut Task = task.as_ptr();
-            first.push(Batch::from(task));
+            let task = self.head.expect("`len` counts it").as_ptr();
+            // SAFETY: a task of this batch, which it leaves.
+            unsafe {
+                self.head = NonNull::new(Task::from_node((*task).node.next));
+                self.len -= 1;
+                first.push(Batch::from(task));
+            }
         }
         first
     }
@@ -694,7 +696,8 @@ impl ThreadPool {
         group.add(tasks.len());
         let mut batch = Batch::default();
         for runner_task in tasks.iter_mut() {
-            batch.push(Batch::from(&raw mut runner_task.task.task));
+            // SAFETY: `tasks` is left alone until `wait` returns, and the bounds let any thread run `call`.
+            batch.push(unsafe { Batch::from(&raw mut runner_task.task.task) });
         }
         self.schedule_all_at_once(batch);
         on_calling_thread();
@@ -969,13 +972,6 @@ fn exit_spawn_failed(err: &std::io::Error) -> ! {
     }
     bun_core::Global::crash()
 }
-
-// NOTE: a `prewarm_mimalloc_numa()` helper was tried here to call
-// `_mi_os_numa_node_count()` once on the spawning thread so workers don't race
-// the `/sys/devices/system/node/node%u` slow path, but mimalloc is built as
-// `-x c++` (see scripts/build/deps/mimalloc.ts `lang: "cxx"`) so that internal
-// symbol is C++-mangled (`_Z22_mi_os_numa_node_countv`) and not reachable via
-// `extern "C"`. Left for a follow-up that adds an `extern "C"` shim.
 
 impl ThreadPool {
     /// Warm the thread pool up to the given number of threads.
@@ -1371,21 +1367,11 @@ fn now_ns() -> u64 {
     // CLOCK_MONOTONIC nanoseconds; only used when `stats_enabled()`.
     #[cfg(unix)]
     {
-        // `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-        // (thin non-null pointer to a `#[repr(C)]` struct); the type encodes
-        // the only pointer-validity precondition, so `safe fn` discharges the
-        // link-time proof and the call needs no `unsafe` block.
-        unsafe extern "C" {
-            safe fn clock_gettime(
-                clk_id: libc::clockid_t,
-                tp: &mut libc::timespec,
-            ) -> core::ffi::c_int;
-        }
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        bun_core::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         (ts.tv_sec as u64)
             .wrapping_mul(1_000_000_000)
             .wrapping_add(ts.tv_nsec as u64)
@@ -1404,25 +1390,16 @@ impl Thread {
         CURRENT.with(|c| c.get())
     }
 
-    pub fn push_idle_task(&self, task: *mut Task) {
-        let node_ptr = Task::node_of(NonNull::new(task).expect("non-null task"));
+    pub fn push_idle_task(&self, Batch { head, tail, .. }: Batch) {
         let list = node::List {
-            head: node_ptr,
-            tail: node_ptr,
+            head: Task::node_of(head.expect("not empty")),
+            tail: Task::node_of(tail.expect("not empty")),
         };
         self.idle_queue.push(&list);
     }
 
     /// Thread entry point which runs a worker for the ThreadPool
     fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Task>>) {
-        // No args, no preconditions; marks this OS thread as a mimalloc
-        // threadpool worker so deferred frees are processed eagerly. `safe fn`
-        // (Rust 2024) discharges the link-time proof so no `unsafe` block.
-        unsafe extern "C" {
-            safe fn mi_thread_set_in_threadpool();
-        }
-        mi_thread_set_in_threadpool();
-
         {
             let mut counter_buf = [0u8; 100];
             let int = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -2061,6 +2038,7 @@ pub mod node {
 
     pub(crate) struct Stole {
         pub(crate) node: NonNull<Node>,
+        /// Whether nodes are left that another thread could take.
         pub(crate) pushed: bool,
     }
 
@@ -2232,10 +2210,18 @@ pub mod node {
                 self.tail
                     .store(tail.wrapping_add(pushed), Ordering::Release);
             }
+
+            #[cfg(test)]
+            if let Some(hook) = tests::AFTER_LAST_POP.take() {
+                hook(queue);
+            }
+
+            // Before the check below: a thread woken for a later push may have met this consumer and gone back to sleep.
+            drop(consumer);
             Some(Stole {
                 // SAFETY: node is non-null (from queue.pop or array slot we wrote).
                 node: unsafe { NonNull::new_unchecked(node) },
-                pushed: pushed > 0,
+                pushed: pushed > 0 || !queue.is_empty(),
             })
         }
 
@@ -2307,6 +2293,52 @@ pub mod node {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use core::cell::Cell;
+
+        std::thread_local! {
+            /// Runs once in `consume`, where another thread's push finds the queue still held.
+            pub(super) static AFTER_LAST_POP: Cell<Option<Box<dyn FnOnce(&Queue)>>> = const { Cell::new(None) };
+        }
+
+        fn list_of(node: NonNull<Node>) -> List {
+            List {
+                head: node,
+                tail: node,
+            }
+        }
+
+        #[test]
+        fn consume_reports_nothing_left_after_the_only_node() {
+            let (queue, buffer) = (Queue::default(), Buffer::default());
+            let mut only = Node::default();
+            let only = NonNull::from(&mut only);
+            queue.push(&list_of(only));
+
+            let stole = buffer.consume(&queue).unwrap();
+            assert_eq!((stole.node, stole.pushed), (only, false));
+        }
+
+        #[test]
+        fn consume_reports_a_node_pushed_while_it_held_the_queue() {
+            let (queue, buffer) = (Queue::default(), Buffer::default());
+            let (mut first, mut late) = (Node::default(), Node::default());
+            let (first, late) = (NonNull::from(&mut first), NonNull::from(&mut late));
+            queue.push(&list_of(first));
+            AFTER_LAST_POP.set(Some(Box::new(move |queue| {
+                queue.push(&list_of(late));
+                // What the thread woken for `late` finds.
+                assert!(Buffer::default().consume(queue).is_none());
+            })));
+
+            let stole = buffer.consume(&queue).unwrap();
+            assert_eq!((stole.node, stole.pushed), (first, true));
+            assert_eq!(buffer.consume(&queue).unwrap().node, late);
         }
     }
 }

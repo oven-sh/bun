@@ -1,7 +1,7 @@
 //! What a build asks so that an executable finds its entry points by the names of their packages.
 
+use bun_sort::SharedSort;
 use core::ops::DerefMut;
-use core::ptr::NonNull;
 
 use bun_ast::{ImportKind, Log};
 use bun_core::scoped::SetForScope;
@@ -116,7 +116,7 @@ fn list_places<'a>(folders: &[BuildPaths<'a>]) -> Vec<BuildPaths<'a>> {
         .flat_map(with_folders_above)
         .collect();
     places.retain(|place| last_component(place.source_path) != NODE_MODULES);
-    places.sort_unstable();
+    places.shared_sort();
     places.dedup();
     places
 }
@@ -161,7 +161,7 @@ pub fn add_written_names(
             is_hidden_from_import: false,
         });
     }
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
     names
 }
@@ -189,7 +189,7 @@ fn list_other_names(base: &[u8]) -> Vec<Vec<u8>> {
 /// `names` and `hidden`, each name once.
 pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -> Vec<PackageName> {
     names.extend(hidden);
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| {
         let is_same = later.public_path == earlier.public_path;
         earlier.is_hidden_from_require |= is_same && later.is_hidden_from_require;
@@ -200,11 +200,6 @@ pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -
 }
 
 impl Resolver<'_> {
-    #[must_use]
-    fn logging_to<'r>(&'r mut self, log: &'r mut Log) -> impl DerefMut<Target = Self> {
-        SetForScope::new(self, |this| &mut this.log, NonNull::from(log))
-    }
-
     /// A bundler takes `module` where it can. `bun run`, whose answers these are, takes `main`.
     #[must_use]
     fn preferring_main_field(&mut self) -> impl DerefMut<Target = Self> {
@@ -236,27 +231,26 @@ impl Resolver<'_> {
             .iter()
             .map(|file| (file.source_path, file.public_path))
             .collect();
-        public_paths.sort_unstable_by(|a, b| compare_source_paths(a.0, b.0));
+        public_paths.shared_sort_by(|a, b| compare_source_paths(a.0, b.0));
         let mut packages: Vec<Vec<u8>> = files
             .iter()
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         // The build may spell the root directory with forward slashes, and `parent()` goes by those of the host.
         let folder = bun_paths::to_native(root.source_path);
         let folder = bun_paths::without_trailing_sep(&folder);
         let public_root = bun_paths::without_trailing_sep(root.public_path);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let separator = &[bun_paths::SEP][..];
         let written_subpaths = |resolver: &mut Self, directory: &[u8]| {
             let manifest = resolver
                 .read_dir_info_ignore_error(directory)
-                .and_then(|directory| directory.package_json());
+                .and_then(|directory| directory.package_json);
             let exports = manifest.and_then(|manifest| manifest.exports.as_ref());
             exports.map(|exports| -> Vec<Vec<u8>> {
                 let subpaths = exports.written_subpaths().into_iter();
@@ -306,7 +300,7 @@ impl Resolver<'_> {
         while let Some(place) = own_folder {
             let manifest = this
                 .read_dir_info_ignore_error(place)
-                .and_then(|directory| directory.package_json());
+                .and_then(|directory| directory.package_json);
             if let Some(manifest) = manifest {
                 let own = manifest.name.to_vec();
                 if !own.is_empty() {
@@ -327,7 +321,7 @@ impl Resolver<'_> {
             }
             own_folder = parent(place);
         }
-        names.sort_by(|a, b| a.path.cmp(&b.path));
+        names.shared_sort_by(|a, b| a.path.cmp(&b.path));
         names.dedup_by(|later, earlier| later.path == earlier.path);
         names
     }
@@ -345,7 +339,7 @@ impl Resolver<'_> {
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()
         });
-        names.sort_unstable();
+        names.shared_sort();
         names
     }
 
@@ -377,11 +371,10 @@ impl Resolver<'_> {
             .filter_map(|it| find_name_of_package(&[it.source_path, separator, b"."].concat()))
             .map(|name| (name.to_ascii_lowercase(), name))
             .collect();
-        compiled.sort_unstable();
+        compiled.shared_sort();
         compiled.dedup();
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut places = list_places(folders);
         places.retain(|place| {
@@ -415,7 +408,7 @@ impl Resolver<'_> {
                     .take_while(|(lower, _)| lower.starts_with(&start_of_names))
                     .map(|(_, written)| &written[..scope.len()])
                     .collect();
-                scopes_as_written.sort_unstable();
+                scopes_as_written.shared_sort();
                 scopes_as_written.dedup();
                 for written in scopes_as_written {
                     let inside = this.list_names_in(&Path::from_parts(&[&node_modules, written]));
@@ -479,13 +472,13 @@ impl Resolver<'_> {
         entry_points: &[BuildPaths<'_>],
     ) -> Vec<PackageName> {
         let mut compiled: Vec<&[u8]> = files.iter().map(|file| file.source_path).collect();
-        compiled.sort_unstable_by(|a, b| compare_source_paths(a, b));
+        compiled.shared_sort_by(|a, b| compare_source_paths(a, b));
         let without_extension = |path: &'_ [u8]| path.len() - bun_paths::extension(path).len();
         let mut stems_of_entry_points: Vec<&[u8]> = entry_points
             .iter()
             .map(|it| &it.source_path[..without_extension(it.source_path)])
             .collect();
-        stems_of_entry_points.sort_unstable_by(|a, b| compare_source_paths(a, b));
+        stems_of_entry_points.shared_sort_by(|a, b| compare_source_paths(a, b));
         let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, bool)> = Vec::new();
         for file in files {
             let (Some(source_path), Some(public_path)) =
@@ -509,13 +502,12 @@ impl Resolver<'_> {
             }
             asked.extend(names.into_iter().map(|name| (folder, name, false)));
         }
-        asked.sort_unstable();
+        asked.shared_sort();
         asked.dedup();
         let separator = &[bun_paths::SEP][..];
         let generation = self.generation;
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         let is_compiled = |path: &[u8]| {
@@ -617,7 +609,7 @@ impl Resolver<'_> {
             .iter()
             .filter_map(|&place| {
                 let directory = self.read_dir_info_ignore_error(place.source_path)?;
-                Some((place, self.enclosing_tsconfig_json(&directory)?))
+                Some((place, self.enclosing_tsconfig_json(directory)?))
             })
             .collect();
         let mut aliases: Vec<PathAlias> = Vec::new();
@@ -693,14 +685,13 @@ impl Resolver<'_> {
         let mut packages: Vec<Vec<u8>> = files
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         let places = list_places(folders);
 
         // A name that leads nowhere is no error of the build.
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
-        let mut this = this.preferring_main_field();
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
         // Only a folder above an entry point can lead to one.
@@ -714,12 +705,12 @@ impl Resolver<'_> {
             })
             .flat_map(with_folders_above)
             .collect();
-        folders_of_entry_points.sort_unstable();
+        folders_of_entry_points.shared_sort();
         folders_of_entry_points.dedup();
         for place in &folders_of_entry_points {
             let names_main_file = this
                 .read_dir_info_ignore_error(place.source_path)
-                .and_then(|directory| directory.package_json())
+                .and_then(|directory| directory.package_json)
                 .is_some_and(|manifest| manifest.main_fields.count() > 0);
             if !names_main_file {
                 continue;
@@ -753,7 +744,7 @@ impl Resolver<'_> {
                 continue;
             };
             let exports = directory
-                .package_json()
+                .package_json
                 .and_then(|manifest| manifest.exports.as_ref());
             let real_directory = match directory.abs_real_path {
                 b"" => directory.abs_path,
@@ -774,7 +765,7 @@ impl Resolver<'_> {
                     subpaths.extend(exports.subpaths_by_pattern(&path));
                     subpaths.push(path);
                 }
-                subpaths.sort_unstable();
+                subpaths.shared_sort();
                 subpaths.dedup();
             }
             for subpath in &subpaths {
@@ -813,7 +804,7 @@ impl Resolver<'_> {
                 }
             }
         }
-        names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+        names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
         names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
         names
     }
@@ -827,8 +818,7 @@ impl Resolver<'_> {
     ) -> Vec<PackageName> {
         let root_directory = bun_paths::to_native(root.source_path);
         let root_directory = bun_paths::without_trailing_sep(&root_directory);
-        let mut unread_log = Log::default();
-        let mut this = self.logging_to(&mut unread_log);
+        let _unread_log = self.log.set_for_scope(Log::default());
         let mut names = Vec::new();
         for name in refused {
             let Some(package) = Package::parse_name(&name.specifier) else {
@@ -839,7 +829,7 @@ impl Resolver<'_> {
                 .filter(|folder| last_component(folder) != NODE_MODULES)
                 .find(|&folder| {
                     let installed = Path::from_parts(&[folder, NODE_MODULES, package]);
-                    this.read_dir_info_ignore_error(&installed).is_some()
+                    self.read_dir_info_ignore_error(&installed).is_some()
                 });
             let Some(relative) = place.and_then(|it| to_relative_specifier(root_directory, it))
             else {

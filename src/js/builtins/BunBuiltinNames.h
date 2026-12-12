@@ -38,8 +38,6 @@ using namespace JSC;
     macro(WritableStreamDefaultWriter) \
     macro(_events) \
     macro(abort) \
-    macro(addAbortAlgorithmToSignal) \
-    macro(armedTimeout) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
@@ -65,11 +63,11 @@ using namespace JSC;
     macro(ctimeMs) \
     macro(data) \
     macro(decode) \
+    macro(defaultTimeout) \
     macro(dest) \
     macro(detail) \
     macro(dirname) \
     macro(document) \
-    macro(domain) \
     macro(drain) \
     macro(encoding) \
     macro(end) \
@@ -83,27 +81,25 @@ using namespace JSC;
     macro(evaluateCommonJSModule) \
     macro(evictIsolationSourceProviderCache) \
     macro(exchange) \
-    macro(expires) \
     macro(exports) \
     macro(extname) \
     macro(fastPath) \
     macro(fatal) \
     macro(fd) \
+    macro(fdIsWriteOnly) \
     macro(filename) \
     macro(flush) \
     macro(format) \
     macro(globScan) \
     macro(globScanSync) \
     macro(handleEvent) \
-    macro(hasWaitingResponses) \
     macro(headers) \
-    macro(heldChunk) \
     macro(highWaterMark) \
     macro(host) \
     macro(hostDefinedImportType) \
     macro(hostname) \
-    macro(httpOnly) \
     macro(ignoreBOM) \
+    macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
     macro(initialExports) \
@@ -111,7 +107,6 @@ using namespace JSC;
     macro(internalMessage) \
     macro(internalModuleRegistry) \
     macro(internalRequire) \
-    macro(isAbortSignal) \
     macro(isAbsolute) \
     macro(isEqualNode) \
     macro(isOpen) \
@@ -131,7 +126,6 @@ using namespace JSC;
     macro(makeErrorWithCode) \
     macro(makeGetterTypeError) \
     macro(masked) \
-    macro(maxAge) \
     macro(maxHeaderPairs) \
     macro(metafileJson) \
     macro(method) \
@@ -153,14 +147,11 @@ using namespace JSC;
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
     macro(parse) \
-    macro(partitioned) \
     macro(path) \
     macro(paths) \
     macro(peekPromiseSettledValue) \
     macro(peekPromiseStatus) \
-    macro(pipelinedResponses) \
     macro(pokePromiseAsHandled) \
     macro(port) \
     macro(prev) \
@@ -170,12 +161,10 @@ using namespace JSC;
     macro(processBindingConstants) \
     macro(pull) \
     macro(rawHeaders) \
-    macro(read) \
     macro(readable) \
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
-    macro(removeAbortAlgorithmFromSignal) \
     macro(requestListener) \
     macro(require) \
     macro(requireCacheCompiledEntry) \
@@ -189,8 +178,6 @@ using namespace JSC;
     macro(resolveSync) \
     macro(resumeUnlessFlowing) \
     macro(runTail) \
-    macro(sameSite) \
-    macro(secure) \
     macro(self) \
     macro(setColumnNameTransform) \
     macro(sharedFd) \
@@ -230,15 +217,11 @@ using namespace JSC;
 // Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
-    macro(armedTimeout) \
     macro(exchange) \
-    macro(hasWaitingResponses) \
-    macro(heldChunk) \
+    macro(ignoresNonReadEvents) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
-    macro(ownWritableState) \
-    macro(pipelinedResponses) \
     macro(requestListener) \
     macro(resumeUnlessFlowing)
 

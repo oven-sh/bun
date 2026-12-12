@@ -14,6 +14,7 @@
 #include <JavaScriptCore/Error.h>
 #include "NodeValidator.h"
 #include <JavaScriptCore/FunctionPrototype.h>
+#include "UpdateWithUTF8.h"
 
 namespace Bun {
 
@@ -205,8 +206,8 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
         auto inputView = inputString->view(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        if (encoding == WebCore::BufferEncodingType::utf8 && inputView->is8Bit() && WTF::charactersAreAllASCII(inputView->span8())) {
-            if (!hash->update(byteCast<uint8_t>(inputView->span8()))) {
+        if (encoding == WebCore::BufferEncodingType::utf8) {
+            if (!updateWithUTF8(*hash, inputView)) {
                 return Bun::ERR::CRYPTO_HASH_UPDATE_FAILED(scope, globalObject);
             }
             return JSValue::encode(hashWrapper);

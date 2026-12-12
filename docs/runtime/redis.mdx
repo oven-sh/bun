@@ -102,8 +102,8 @@ await redis.set("user:1:name", "Alice");
 // Get a key
 const name = await redis.get("user:1:name");
 
-// Get a key as Uint8Array
-const buffer = await redis.getBuffer("user:1:name");
+// Get a key as a Buffer
+const buffer = await redis.get("user:1:name", { buffer: true });
 
 // Delete a key
 await redis.del("user:1:name");
@@ -176,6 +176,17 @@ const randomTag = await redis.srandmember("tags");
 
 // Pop (remove and return) a random member
 const poppedTag = await redis.spop("tags");
+```
+
+### Binary Data
+
+Bun decodes replies as UTF-8. To get `Buffer`s, pass `{ buffer: true }` as the last argument of `send()` or of a method that reads stored data. In a transaction, `true` holds for the result in the reply to `EXEC`, and on `EXEC` for all results. `dump()` needs no option. `getBuffer(key)` is deprecated as of Bun 1.5: use `get(key, { buffer: true })`.
+
+```ts redis.ts icon="/icons/typescript.svg"
+await redis.hset("images", "logo", new Uint8Array([0xff, 0xd8]));
+
+await redis.hget("images", "logo", { buffer: true }); // <Buffer ff d8>
+await redis.send("HGET", ["images", "logo"], { buffer: true }); // <Buffer ff d8>
 ```
 
 ---
@@ -348,11 +359,11 @@ console.log(client.bufferedAmount);
 The client automatically converts Redis responses to JavaScript values:
 
 - Integer responses are returned as JavaScript numbers
-- Bulk strings are returned as JavaScript strings
+- Bulk and verbatim strings are returned as JavaScript strings, or as `Buffer`s with `{ buffer: true }`. Object keys are always strings: with the option, a key that is not UTF-8 text is an `ERR_ENCODING_INVALID_ENCODED_DATA` error, whose `reply` has `[key, value]` pairs.
 - Simple strings are returned as JavaScript strings
 - Null bulk strings and null arrays are returned as `null`
 - Array responses are returned as JavaScript arrays
-- Big number responses (RESP3) are returned as `BigInt`. A payload that is not an integer literal is returned as a string. `getBuffer` returns the payload as a `Buffer`.
+- Big number responses (RESP3) are returned as `BigInt`. A payload that is not an integer literal is returned as a string.
 - Error responses throw JavaScript errors with appropriate error codes
 - Boolean responses (RESP3) are returned as JavaScript booleans
 - Map responses (RESP3) are returned as JavaScript objects
@@ -420,6 +431,7 @@ const client = new RedisClient("redis://localhost:6379", {
   //   cert: "path/to/cert.pem",
   //   key: "path/to/key.pem",
   //   serverName: "redis.example.com", // SNI and the name the certificate must match (default: the URL host)
+  //   checkServerIdentity: (hostname, cert) => undefined, // replaces the name check; return an Error to refuse
   // }
 });
 ```

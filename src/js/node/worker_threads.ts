@@ -86,7 +86,7 @@ const {
   14: MessageChannel,
   15: BroadcastChannel,
   16: WebWorker,
-} = $cpp("Worker.cpp", "createNodeWorkerThreadsBinding") as [
+} = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
   (port: unknown) => unknown,
@@ -666,7 +666,7 @@ function fakeParentPort() {
     },
   });
 
-  const postMessage = $newCppFunction("Worker.cpp", "jsFunctionPostMessage", 1);
+  const postMessage = $bindgen("Worker.bind.ts", "postMessageToParent");
   Object.defineProperty(fake, "postMessage", {
     value(...args: [any, any]) {
       return postMessage.$apply(null, args);
@@ -1239,11 +1239,11 @@ class Worker extends EventEmitter {
     if (message !== "") {
       error = new Error(message, { cause: event });
     }
-    // Reshape the native 'ModuleNotFound ... (entry point)' error into node's
+    // Reshape the native 'Could not find the entry point "..."' error into node's
     // "Cannot find module '<path>'" (MODULE_NOT_FOUND).
     const errorMessage = error?.message;
-    if (typeof errorMessage === "string" && errorMessage.includes("(entry point)")) {
-      const m = /ModuleNotFound resolving "(.+?)"/.exec(errorMessage);
+    if (typeof errorMessage === "string") {
+      const m = /Could not find the entry point "(.+?)"/.exec(errorMessage);
       if (m) {
         error = new Error(`Cannot find module '${m[1]}'`, { cause: error });
         (error as any).code = "MODULE_NOT_FOUND";

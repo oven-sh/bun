@@ -23,6 +23,13 @@
 
 extern char** environ;
 
+#if OS(DARWIN)
+// BunAOTRuntime.cpp
+namespace Bun {
+void setCellCageIsInherited(bool);
+}
+#endif
+
 #ifndef CLOSE_RANGE_CLOEXEC
 #define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
@@ -339,12 +346,21 @@ extern "C" ssize_t posix_spawn_bun(
         // cgroup v1 / pre-5.7 fallback. First, so every page the exec'd image
         // touches is charged to the cgroup. Writing "0" moves the writer.
         if (join_cgroup_in_child) {
-            int procs = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
-            if (procs < 0 || write(procs, "0", 1) != 1) {
+            int members = openat(request->cgroup_fd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+            if (members >= 0) {
+                // v1's "tasks" moves only the calling thread, which is all this child
+                // has. Newer kernels then skip the lock that writing cgroup.procs takes.
+                int tasks = openat(request->cgroup_fd, "tasks", O_WRONLY | O_CLOEXEC);
+                if (tasks >= 0) {
+                    close(members);
+                    members = tasks;
+                }
+            }
+            if (members < 0 || write(members, "0", 1) != 1) {
                 cgroup_failed = true;
                 return childFailed();
             }
-            close(procs);
+            close(members);
         }
 #endif
 
@@ -552,7 +568,15 @@ extern "C" ssize_t posix_spawn_bun(
 #else
     // On macOS, we must use fork() because vfork() is more strictly enforced.
     // This code path should only be used for PTY spawns on macOS.
+#if OS(DARWIN)
+    // The child needs no JavaScript object, and macOS would take no page of a cage back that was part of a fork.
+    Bun::setCellCageIsInherited(false);
+#endif
     child = fork();
+#if OS(DARWIN)
+    if (child != 0)
+        Bun::setCellCageIsInherited(true);
+#endif
     if (child == 0) {
         // Close read end in child
         close(errpipe[0]);

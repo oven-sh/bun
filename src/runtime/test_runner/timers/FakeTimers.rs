@@ -10,7 +10,7 @@ use crate::timer::{
 };
 use crate::generated_bindgen::fake_timers as generated;
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
     JSFunction, JSGlobalObject, JSHostFn, JSPromiseStrong, JSValue, JsError, JsResult, Strong,
     StrongCell, StrongOptional,
@@ -138,7 +138,7 @@ impl Api {
         match self {
             Api::NextTick => bun_jsc::cpp::Bun__FakeTimers__processObject(global),
             Api::Date => bun_jsc::cpp::Bun__FakeTimers__dateConstructor(global),
-            Api::Performance => bun_jsc::cpp::Bun__FakeTimers__performanceObject(global),
+            Api::Performance => JsHeap::from_global(global).performance_object().to_js(),
             _ => global.to_js_value(),
         }
     }
@@ -485,6 +485,8 @@ pub(crate) struct FakeTimers {
     /// Empty while inactive.
     faked: Cell<ApiSet>,
     fakes_abort_signal_timeout: Cell<bool>,
+    /// `fakeLibraryTimers()` of `bun:internal-for-testing`.
+    fakes_library_timers: Cell<bool>,
     /// A preload script set up the current mock, so `on_test_file_end` keeps it.
     from_preload: Cell<bool>,
     /// Bumped by `activate` and `forget_installation`. If it changes mid-run, that run's clock is gone.
@@ -517,6 +519,7 @@ impl Default for FakeTimers {
             active: Cell::new(false),
             faked: Cell::new(ApiSet::default()),
             fakes_abort_signal_timeout: Cell::new(false),
+            fakes_library_timers: Cell::new(false),
             from_preload: Cell::new(false),
             installs: Cell::new(0),
             firing: Cell::new(0),
@@ -595,6 +598,15 @@ impl FakeTimers {
         }
     }
 
+    /// The clock of the `setTimeout()` that a fake replaces. Built-in modules keep calling it.
+    pub(crate) fn replaced_set_timeout_clock(&self) -> Clock {
+        if self.fakes_library_timers.get() {
+            self.set_timeout_clock()
+        } else {
+            Clock::Real
+        }
+    }
+
     /// Like `setTimeout()` for "bun:test". Vitest has nothing that fakes it, so tests written for it wait for one with fake timers on.
     pub(crate) fn abort_signal_timeout_clock(&self) -> Clock {
         if self.fakes_abort_signal_timeout.get() {
@@ -644,7 +656,9 @@ impl FakeTimers {
         u32::from(
             self.active.get()
                 && (self.firing.get() > 0
-                    || self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))),
+                    || bun_removable_features::removable_body_behind_value!(Test, {
+                        self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))
+                    })),
         )
     }
 
@@ -739,7 +753,9 @@ impl FakeTimers {
                     tag if tag.is_js_timer() => {
                         discard_js_timer(timer);
                     }
-                    EventLoopTimerTag::CronJob => (*CronJob::from_timer_ptr(timer)).stop_now(),
+                    EventLoopTimerTag::CronJob => bun_removable_features::removable_body_behind_value!(Cron, {
+                        (*CronJob::from_timer_ptr(timer)).stop_now()
+                    }),
                     tag => debug_assert!(
                         false,
                         "{} timer in the fake heap has no release path",
@@ -1391,13 +1407,14 @@ fn loop_limit_error(global: &JSGlobalObject, limit: u32) -> JsResult<JSValue> {
 // JS Functions
 // ===
 
+const NOT_ACTIVE_MESSAGE: core::fmt::Arguments<'static> =
+    format_args!("Fake timers are not active. Call useFakeTimers() first.");
+
 fn error_unless_fake_timers(global: &JSGlobalObject) -> JsResult<()> {
     if is_active() {
         return Ok(());
     }
-    Err(global.throw(format_args!(
-        "Fake timers are not active. Call useFakeTimers() first."
-    )))
+    Err(global.throw(NOT_ACTIVE_MESSAGE))
 }
 
 fn error_if_reading_globals(global: &JSGlobalObject) -> JsResult<()> {
@@ -1757,20 +1774,25 @@ pub(crate) fn set_timer_tick_mode(
     Ok(chainable_this(global, this_value))
 }
 
-pub(crate) fn get_timer_count(heap: &JsHeap<'_>) -> JsResult<usize> {
-    // SAFETY: throws, and the body returns.
-    error_unless_fake_timers(unsafe { heap.global() })?;
+pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usize> {
+    if !is_active() {
+        return Err(heap.error(NOT_ACTIVE_MESSAGE));
+    }
 
     Ok(timer_all().fake_timers.count())
 }
 
 pub(crate) fn clear_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
-    let global = cx.global();
-    error_unless_fake_timers(global)?;
+    // As in Jest and Vitest: a shared `afterEach` also calls this after a test that faked no timers.
+    if is_active() {
+        timer_all().fake_timers.clear();
+    }
 
-    timer_all().fake_timers.clear();
+    Ok(chainable_this(cx.global(), this_value))
+}
 
-    Ok(chainable_this(global, this_value))
+pub(crate) fn fake_library_timers(enabled: bool) {
+    timer_all().fake_timers.fakes_library_timers.set(enabled);
 }
 
 pub(crate) fn is_fake_timers() -> bool {

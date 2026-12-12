@@ -69,12 +69,8 @@ pub enum Error {
     RequestBodyLengthMismatch,
     #[error("UnsupportedRedirectProtocol")]
     UnsupportedRedirectProtocol,
-    #[error("RedirectURLTooLong")]
-    RedirectURLTooLong,
     #[error("RedirectURLInvalid")]
     RedirectURLInvalid,
-    #[error("InvalidRedirectURL")]
-    InvalidRedirectURL,
     #[error("UnexpectedRedirect")]
     UnexpectedRedirect,
     #[error("ShortRead")]
@@ -294,9 +290,7 @@ impl Error {
             Self::RequestBodyNotReusable => "RequestBodyNotReusable",
             Self::RequestBodyLengthMismatch => "RequestBodyLengthMismatch",
             Self::UnsupportedRedirectProtocol => "UnsupportedRedirectProtocol",
-            Self::RedirectURLTooLong => "RedirectURLTooLong",
             Self::RedirectURLInvalid => "RedirectURLInvalid",
-            Self::InvalidRedirectURL => "InvalidRedirectURL",
             Self::UnexpectedRedirect => "UnexpectedRedirect",
             Self::ShortRead => "ShortRead",
             Self::HTTP3HandshakeFailed => "HTTP3HandshakeFailed",
@@ -352,12 +346,6 @@ impl From<bun_zstd::ZstdError> for Error {
             bun_zstd::ZstdError::ShortRead => Error::ShortRead,
             _ => Error::Zstd(e),
         }
-    }
-}
-
-impl From<bun_uws::ConnectError> for Error {
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Error::FailedToOpenSocket
     }
 }
 

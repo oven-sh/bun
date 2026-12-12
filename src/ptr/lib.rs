@@ -13,6 +13,9 @@
 //! types (`Box`, `Rc`, `Arc`, `Cow`) and `bun_collections` (`TaggedPtr`,
 //! `TaggedPtrUnion`). This crate hosts the intrusive/FFI-crossing variants.
 
+#[cfg(test)]
+extern crate self as bun_ptr;
+
 mod cell_ext;
 pub use cell_ext::{CellExt, OptionCellExt, RefPtrCellExt, VecCellExt};
 
@@ -30,7 +33,9 @@ pub use bun_core::{RawSlice, cast_fn_ptr};
 mod aliasable_box;
 pub use aliasable_box::AliasableBox;
 
-pub mod raw_ref_count;
+mod intrusive_ptr;
+pub use intrusive_ptr::{IntrusivePtr, Unique};
+
 pub mod weak_ptr;
 
 pub mod tagged_pointer;
@@ -48,16 +53,12 @@ pub use bun_core_macros::{CellRefCounted, RefCounted, ThreadSafeRefCounted};
 
 pub mod parent_ref;
 pub use parent_ref::ParentRef;
-pub use raw_ref_count::RawRefCount;
 pub use weak_ptr::WeakPtr;
 
 // Intrusive parent-from-field recovery — canonical helpers live in `bun_core`
 // (lowest tier, every crate can reach them); re-exported here so callers can
 // spell `bun_ptr::container_of` / `bun_ptr::from_field_ptr!`.
-pub use bun_core::{
-    IntrusiveField, assert_not_freeze, container_of, from_field_ptr, impl_field_parent,
-    intrusive_field,
-};
+pub use bun_core::{IntrusiveField, container_of, from_field_ptr, intrusive_field};
 
 // C-callback `void *user_data` → `&mut T` recovery — same tiering rationale
 // as `container_of`; canonical impl lives in `bun_core`, re-exported here so
@@ -303,11 +304,7 @@ pub use detach_lifetime_ref as detach_ref;
 //     session). The widen is unsound the moment the value escapes the holder.
 //
 // `Interned` is the type-level proof that a `&'static [u8]` came from
-// Population A. Safe constructors accept only genuinely-process-lifetime
-// inputs (`from_static`, `leak`, `leak_vec`); the single `unsafe` escape hatch
-// (`assume`) forces every Population-B caller to spell out — in its SAFETY
-// comment — exactly which owner backs the bytes and when it drops, so the lie
-// is grep-able rather than ambient.
+// Population A. Its constructors accept only genuinely-process-lifetime inputs.
 //
 // `repr(transparent)` over `&'static [u8]`: zero-cost, FFI-identical to the
 // fields it replaces, `Option<Interned>` niche-packs, and `Send + Sync` is
@@ -328,9 +325,7 @@ pub use detach_lifetime_ref as detach_ref;
 ///
 /// `Interned` exists so that the ~80 open-coded `&[u8] → &'static [u8]` widens
 /// become a safe value flowing from the store, and so that the ~24 sites whose
-/// backing **does** drop can no longer pretend to be `'static` — they must
-/// spell `unsafe { Interned::assume(..) }` and name the owner in the SAFETY
-/// comment, or (correctly) switch to [`RawSlice<u8>`] / [`BackRef<T>`].
+/// backing **does** drop can no longer pretend to be `'static`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Interned(&'static [u8]);
@@ -344,20 +339,6 @@ impl Interned {
     #[inline]
     pub const fn from_static(s: &'static [u8]) -> Self {
         Interned(s)
-    }
-
-    /// Escape hatch for storage this module cannot see (mmap'd standalone
-    /// graph, mimalloc arena leaked for the process, C-side constant table).
-    ///
-    /// # Safety
-    /// `s` must remain valid and immutable for the rest of the process. Name
-    /// the owning store in the SAFETY comment. **Never** call this on bytes
-    /// owned by a value with a `Drop` impl that runs before process exit — use
-    /// [`RawSlice<u8>`] for holder-lifetime slices instead.
-    #[inline]
-    pub const unsafe fn assume(s: &[u8]) -> Self {
-        // SAFETY: caller contract — `s` is process-lifetime and immutable.
-        Interned(unsafe { &*core::ptr::from_ref::<[u8]>(s) })
     }
 
     /// Recover the underlying `&'static [u8]` (for storing into legacy fields
@@ -570,68 +551,20 @@ impl<T: AnyRefCounted> AsCtxPtr for T {}
 
 #[cfg(test)]
 mod container_of_tests {
-    //! The shapes `container_of` / `impl_field_parent!` are used in, kept
-    //! Miri-clean under Tree Borrows (`bun run rust:miri`). Stacked Borrows
-    //! rejects every reference-derived form by design; only
-    //! `raw_place_projection` is defined under both models.
-    use core::cell::{Cell, UnsafeCell};
-
     struct Parent {
-        count: Cell<u32>,
         plain: u32,
-        by_mut: ByMut,
-        by_shared: UnsafeCell<ByShared>,
+        child: Child,
     }
-    /// A `Freeze` child reached through `&mut self`.
-    struct ByMut {
+    struct Child {
         hits: u32,
     }
-    /// A `!Freeze` child reached through `&self`, itself sitting in an
-    /// interior-mutable slot the parent writes through (the `JsCell` shape).
-    struct ByShared {
-        hits: Cell<u32>,
-    }
-
-    bun_core::impl_field_parent! { ByMut => Parent.by_mut; fn parent; fn mut parent_ptr; }
-    bun_core::impl_field_parent! { ByShared => Parent.by_shared; fn shared parent; }
 
     impl Parent {
         fn boxed() -> *mut Parent {
             bun_core::heap::into_raw(Box::new(Parent {
-                count: Cell::new(0),
                 plain: 0,
-                by_mut: ByMut { hits: 0 },
-                by_shared: UnsafeCell::new(ByShared { hits: Cell::new(0) }),
+                child: Child { hits: 0 },
             }))
-        }
-        /// Parent method that reaches back into the child it was called from.
-        fn bump_shared_child(&self) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe {
-                (*self.by_shared.get())
-                    .hits
-                    .set((*self.by_shared.get()).hits.get() + 1)
-            };
-            self.count.set(self.count.get() + 1);
-        }
-    }
-
-    impl ByMut {
-        fn touch(&mut self) {
-            self.hits += 1;
-            self.parent().count.set(10);
-            // SAFETY: `plain` is disjoint from `by_mut`; deref at point of use.
-            unsafe { (*self.parent_ptr()).plain = 20 };
-            self.hits += 1;
-        }
-    }
-
-    impl ByShared {
-        fn touch(&self) {
-            self.hits.set(1);
-            self.parent().count.set(30);
-            self.parent().bump_shared_child();
-            assert_eq!(self.hits.get(), 2);
         }
     }
 
@@ -640,62 +573,13 @@ mod container_of_tests {
         let p = Parent::boxed();
         // SAFETY: `p` is live; the field pointer keeps whole-`Parent` provenance.
         unsafe {
-            let field = &raw mut (*p).by_mut;
-            let back: *mut Parent = bun_core::from_field_ptr!(Parent, by_mut, field);
+            let field = &raw mut (*p).child;
+            let back: *mut Parent = bun_core::from_field_ptr!(Parent, child, field);
             assert!(core::ptr::eq(back, p));
             (*back).plain = 1;
-            (*back).by_mut.hits = 1;
-            assert_eq!(((*p).plain, (*p).by_mut.hits), (1, 1));
+            (*back).child.hits = 1;
+            assert_eq!(((*p).plain, (*p).child.hits), (1, 1));
             drop(bun_core::heap::take(p));
         }
-    }
-
-    /// `&mut self` arms, called the way the runtime calls them: through a
-    /// `&mut Parent` that is a protected function argument.
-    #[test]
-    fn mut_receiver_under_parent_borrow() {
-        fn drive(parent: &mut Parent) {
-            parent.by_mut.touch();
-            assert_eq!(
-                (parent.count.get(), parent.plain, parent.by_mut.hits),
-                (10, 20, 2)
-            );
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live and uniquely owned here.
-        unsafe {
-            drive(&mut *p);
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    /// `shared` arm: `&self` on a `!Freeze` child, writing the parent's cells
-    /// and letting the parent write back into the child mid-call.
-    #[test]
-    fn shared_receiver_with_reentrant_parent() {
-        fn drive(parent: &Parent) {
-            // SAFETY: single-threaded test; no `&mut ByShared` is live.
-            unsafe { (*parent.by_shared.get()).touch() };
-            assert_eq!(parent.count.get(), 31);
-        }
-        let p = Parent::boxed();
-        // SAFETY: `p` is live.
-        unsafe {
-            drive(&*p);
-            drop(bun_core::heap::take(p));
-        }
-    }
-
-    #[test]
-    fn freeze_detection() {
-        use bun_core::__NotFreeze as _;
-        const {
-            assert!(<bun_core::__IsFreeze<ByMut>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<ByShared>>::IS_FREEZE);
-            assert!(!<bun_core::__IsFreeze<Parent>>::IS_FREEZE);
-            // Interior mutability behind a pointer does not count.
-            assert!(<bun_core::__IsFreeze<Box<Cell<u32>>>>::IS_FREEZE);
-        }
-        bun_core::assert_not_freeze!(ByShared, Parent);
     }
 }

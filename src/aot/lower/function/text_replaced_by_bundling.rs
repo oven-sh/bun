@@ -1,5 +1,6 @@
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Bound, FnOwner, Parent};
+use bun_sema::check::spans::skip_trivia;
 use bun_sema::erasure::ReplacedText;
 use bun_sema::fold::{Constant, Decision, Decisions};
 use bun_sema::hir::{
@@ -7,7 +8,10 @@ use bun_sema::hir::{
     StmtKind, UnOp, VarKind, end_of_expr, is_parenthesized, start_inside_parentheses, start_of,
 };
 use bun_sema::hir_from_data::DataValue;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
+
+use super::text::follows_keyword;
 
 pub(super) fn find_text_replaced_by_bundling<'s>(
     hir: &File<'s>,
@@ -65,8 +69,31 @@ impl Finder<'_, '_> {
         self.replace(start, end, Box::default());
     }
 
+    /// A line that cannot continue `a++` or `() => {}` may continue what stands in front of them.
+    fn leave_out_last_operand(&mut self, start: u32, end: u32) {
+        self.leave_out(start, end);
+        let next = skip_trivia(&self.hir.text, end as usize) as u32;
+        let would_continue = match self.byte_at(next) {
+            // `--` continues nothing, and `-->` is a comment.
+            Some(b'-') => self.byte_at(next + 1) != Some(b'-'),
+            // A type assertion is erased: what it stands in front of may continue the line.
+            Some(b'<') => true,
+            byte => matches!(byte, Some(b'(' | b'[' | b'`' | b'+' | b'*' | b'/')),
+        };
+        if start < end && would_continue {
+            self.replace(next, next, Box::new(*b";"));
+        }
+    }
+
     fn byte_at(&self, offset: u32) -> Option<u8> {
         self.hir.text.get(offset as usize).copied()
+    }
+
+    /// `return!0?a:b` must not become `returna`.
+    fn keep_apart_from_keyword(&mut self, start: u32) {
+        if follows_keyword(self.hir, start) {
+            self.replace(start, start, Box::new(*b" "));
+        }
     }
 
     fn add_branches_of_statements(&mut self) {
@@ -228,7 +255,7 @@ impl Finder<'_, '_> {
             .chain(goes_on.iter().copied())
             .filter(|&expression| !decisions.is_dead_expr(expression))
             .collect();
-        folded.sort_unstable();
+        folded.sort_numbers();
         folded.dedup();
         folded.retain(|&expression| {
             let Some(printed) = decisions.find_operand_alone_in_bun_run(hir, expression) else {
@@ -250,7 +277,7 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         let Some(kept) = self.find_operand_kept(expression) else {
             if let ExprKind::Binary { left, right, .. } = hir[expression].kind {
-                self.leave_out(end_of_expr(hir, left), end_of_expr(hir, right));
+                self.leave_out_last_operand(end_of_expr(hir, left), end_of_expr(hir, right));
             }
             return;
         };
@@ -262,8 +289,9 @@ impl Finder<'_, '_> {
             b""
         };
         let start = start_inside_parentheses(hir, expression);
+        self.keep_apart_from_keyword(start);
         self.replace(start, start_of(hir, kept), in_front.into());
-        self.leave_out(end_of_expr(hir, kept), hir[expression].end);
+        self.leave_out_last_operand(end_of_expr(hir, kept), hir[expression].end);
         for operator in self.find_operators_that_would_end_head_of_loop(expression, kept) {
             let (start, end) = (start_of(hir, operator), end_of_expr(hir, operator));
             self.replace(start, start, Box::new(*b"("));
@@ -409,6 +437,7 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         let mut folded = None;
         let mut assignment = None;
+        let mut asserted = None;
         while !is_parenthesized(hir, first) {
             if let Some(kept) = self.find_operand_kept(first) {
                 (folded, assignment, first) = (Some(first), None, kept);
@@ -425,11 +454,19 @@ impl Finder<'_, '_> {
                 _ => false,
             };
             if let (true, Some(folded)) = (needs_parentheses, folded) {
+                // Erasing the `<T>` in front of it puts it in parentheses already.
+                if asserted == Some(first) {
+                    self.opened.insert(first);
+                    return;
+                }
                 let end = hir[assignment.unwrap_or(first)].end;
                 self.opened.insert(folded);
                 self.replace(end, end, Box::new(*b")"));
                 return;
             }
+            asserted = hir
+                .type_assertion_operand(first)
+                .filter(|&operand| hir[operand].end == hir[first].end);
             assignment = match hir[first].kind {
                 ExprKind::Assign { .. } => Some(first),
                 _ => None,
@@ -441,8 +478,13 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn would_be_reference(&self, expression: ExprId, mut kept: ExprId) -> bool {
+    fn would_be_reference(&self, mut expression: ExprId, mut kept: ExprId) -> bool {
         let hir = self.hir;
+        while let Parent::Expr(parent) = self.bound.parent_of_expr(expression)
+            && hir.type_assertion_operand(parent) == Some(expression)
+        {
+            expression = parent;
+        }
         let Parent::Expr(parent) = self.bound.parent_of_expr(expression) else {
             return false;
         };
@@ -451,7 +493,10 @@ impl Finder<'_, '_> {
             user,
             ExprKind::Call(call) | ExprKind::TaggedTemplate(call) if hir[call].callee == expression
         );
-        while let Some(operand) = self.find_operand_kept(kept) {
+        while let Some(operand) = self
+            .find_operand_kept(kept)
+            .or_else(|| hir.type_assertion_operand(kept))
+        {
             kept = operand;
         }
         match (hir[kept].kind, user) {
@@ -461,7 +506,8 @@ impl Finder<'_, '_> {
             (ExprKind::Dot { .. } | ExprKind::Index { .. }, _) => is_callee,
             (ExprKind::Ident(name), ExprKind::Call(_)) => is_callee && name == known::eval,
             (ExprKind::Ident(_), ExprKind::Unary { op, .. }) => {
-                op == UnOp::Typeof && self.bound.binding(kept) == Binding::Free
+                op == UnOp::Delete
+                    || (op == UnOp::Typeof && self.bound.binding(kept) == Binding::Free)
             }
             _ => false,
         }
@@ -485,21 +531,26 @@ impl Finder<'_, '_> {
             match hir[operand].kind {
                 ExprKind::Binary { op: BinOp::In, .. } => found.push(operand),
                 ExprKind::Cond { .. } if self.kept_alone.contains_key(&operand) => {}
-                ExprKind::Binary { left, right, .. } => operands.extend([left, right]),
+                ExprKind::Binary { left, right, .. } => {
+                    match self.decisions.find_operand_alone_in_bun_run(hir, operand) {
+                        Some(alone) => operands.push(alone),
+                        None => operands.extend([left, right]),
+                    }
+                }
                 ExprKind::Assign { value, .. } => operands.push(value),
                 ExprKind::Cond { test, branches } => {
                     operands.extend([test, hir.branches(branches).no]);
                 }
                 ExprKind::Unary { operand, .. }
                 | ExprKind::Await(operand)
-                | ExprKind::Spread(operand)
-                | ExprKind::Yield { value: operand, .. } => operands.push(operand),
+                | ExprKind::Spread(operand) => operands.push(operand),
+                ExprKind::Yield { value, .. } => operands.extend(value.some()),
                 ExprKind::Fn(function) => {
                     if let FnBody::Expr(body) = hir[function].body {
                         operands.push(body);
                     }
                 }
-                _ => {}
+                _ => operands.extend(hir.type_assertion_operand(operand)),
             }
         }
         if !found.is_empty() && !self.stands_open_in_head_of_loop(expression) {
@@ -530,7 +581,10 @@ impl Finder<'_, '_> {
                 | ExprKind::Yield { .. }
                 | ExprKind::Fn(_) => true,
                 ExprKind::Assign { value, .. } => value == expression,
-                ExprKind::Cond { branches, .. } => hir.branches(branches).yes != expression,
+                ExprKind::Cond { branches, .. } => {
+                    hir.branches(branches).yes != expression
+                        || self.kept_alone.contains_key(&parent)
+                }
                 _ => hir.type_assertion_operand(parent) == Some(expression),
             };
             if !is_open {
@@ -589,27 +643,44 @@ impl Finder<'_, '_> {
                 printed = [b"(", &printed[..], b")"].concat();
             } else if printed.starts_with(b"-") && in_front == Some(b'-') {
                 printed.insert(0, b' ');
-            } else if printed.iter().all(u8::is_ascii_digit) && self.byte_at(end) == Some(b'.') {
-                printed.push(b' ');
+            } else if printed.iter().all(u8::is_ascii_digit) {
+                let asserted = self.skip_type_assertions_around(expression);
+                if self.byte_at(self.hir[asserted].end) == Some(b'.') {
+                    printed.push(b' ');
+                }
             }
+            self.keep_apart_from_keyword(start);
             self.replace(start, end, printed.into_boxed_slice());
         }
     }
 
+    /// `x` is all that stays of `x!`.
+    fn skip_type_assertions_around(&self, mut expression: ExprId) -> ExprId {
+        let hir = self.hir;
+        while !is_parenthesized(hir, expression)
+            && let Parent::Expr(parent) = self.bound.parent_of_expr(expression)
+            && hir.type_assertion_operand(parent) == Some(expression)
+        {
+            expression = parent;
+        }
+        expression
+    }
+
     fn needs_parentheses(&self, expression: ExprId, printed: &[u8]) -> bool {
         let hir = self.hir;
-        if is_parenthesized(hir, expression) {
+        let asserted = self.skip_type_assertions_around(expression);
+        if is_parenthesized(hir, asserted) {
             return false;
         }
-        let parent = match self.bound.parent_of_expr(expression) {
+        let parent = match self.bound.parent_of_expr(asserted) {
             Parent::Expr(parent) => hir[parent].kind,
             _ => ExprKind::Missing,
         };
         match printed.first() {
             Some(b'{') => self.defined_at_heads.contains(&expression),
             Some(b'-') => match parent {
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj == expression,
-                ExprKind::Binary { op, left, .. } => op == BinOp::Pow && left == expression,
+                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj == asserted,
+                ExprKind::Binary { op, left, .. } => op == BinOp::Pow && left == asserted,
                 _ => false,
             },
             _ => false,

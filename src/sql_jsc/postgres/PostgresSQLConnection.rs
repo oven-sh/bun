@@ -18,7 +18,7 @@ use bun_core::strings;
 use bun_core::{self};
 use bun_io::KeepAlive;
 use bun_jsc::rare_data::SocketGroups;
-use bun_ptr::{AsCtxPtr, BackRef, ParentRef, RefPtr};
+use bun_ptr::{BackRef, ParentRef, RefPtr};
 use bun_uws as uws;
 use std::rc::Rc;
 
@@ -50,7 +50,7 @@ use bun_sql::shared::ConnectionFlags;
 use bun_sql::shared::SQLQueryResultMode;
 use bun_sql::shared::SSLMode;
 
-type Socket = uws::AnySocket;
+type Socket<'a> = uws::AnySocket<'a>;
 type Pipeline = pipeline::Pipeline<RefPtr<PostgresSQLQuery>, StatementError, JsCell<Columns>>;
 type Entry = pipeline::Entry<RefPtr<PostgresSQLQuery>, StatementError, JsCell<Columns>>;
 
@@ -68,16 +68,10 @@ mod copy_stream;
 
 use crate::jsc::verify_error_to_js;
 
-/// The `onnotification` callback, with the channel and the payload.
-struct PendingNotification {
-    callback: JSValue,
-    arguments: [JSValue; 2],
-}
-
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
 #[derive(bun_ptr::CellRefCounted)]
 pub struct PostgresSQLConnection {
-    socket: JsCell<Socket>,
+    socket: uws::AnySocketCell,
     ref_count: Cell<u32>,
 
     handshake: JsCell<Handshake>,
@@ -85,8 +79,6 @@ pub struct PostgresSQLConnection {
 
     write_buffer: JsCell<OffsetByteList>,
     read_buffer: JsCell<OffsetByteList>,
-    /// While set, a read from a nested event loop tick only appends to `read_buffer`.
-    defer_reads: Cell<bool>,
     writer: Cell<Writer>,
 
     pub(crate) poll_ref: KeepAlive,
@@ -144,15 +136,6 @@ impl Drop for PostgresSQLConnection {
     fn drop(&mut self) {
         self.timers.stop();
         self.unregister_auto_flusher();
-        if self.is_ready() {
-            // The close event would count from 0.
-            match self.socket.get() {
-                Socket::SocketTcp(tcp) => tcp.take_ext_owner::<Self>(),
-                Socket::SocketTls(tls) => tls.take_ext_owner::<Self>(),
-            };
-            self.close_socket();
-            self.poll_ref.unref(self.vm_ctx());
-        }
     }
 }
 
@@ -218,7 +201,7 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// User code inside a Bind runs the event loop. It may wait for a request that cannot be written before it returns.
+    /// User code inside a Bind closes the connection, or reaches the auto flusher (`process.exit()`).
     fn abandon_incomplete_request(&self) {
         if let Writer::Encoding { start } = self.writer.get() {
             self.writer.set(Writer::Terminated);
@@ -314,16 +297,11 @@ impl PostgresSQLConnection {
     /// `on_handshake` sends the StartupMessage.
     fn setup_tls(&self) {
         let started = start_tls(
-            self.as_ctx_ptr(),
-            *self.socket.get(),
-            (
-                uws::SocketKind::PostgresTls,
-                SocketGroups::postgres_group::<true>,
-            ),
+            self,
+            SocketGroups::postgres_group::<true>,
             self.secure.as_ref(),
             &self.tls_config,
             self.handshake.get().ssl_mode,
-            |socket| self.socket.set(socket),
         );
         if started.is_err() {
             self.fail(
@@ -510,13 +488,12 @@ impl PostgresSQLConnection {
     }
 
     fn request_tls(&self) {
-        let socket = self.socket.get();
+        let socket = &self.socket;
         self.handshake
-            .with_mut(|it| it.request_tls(|bytes| socket.write(bytes).max(0) as usize));
+            .with_mut(|it| it.request_tls(|bytes| socket.get().write(bytes).max(0) as usize));
     }
 
     fn on_open(&self, socket: uws::AnySocket) {
-        self.socket.set(socket);
         // What ends a query whose peer is gone without a FIN. Not a unix socket's option.
         if self.handshake.get().strings.path().is_empty() {
             let _ = match socket {
@@ -571,10 +548,13 @@ impl PostgresSQLConnection {
             return;
         }
 
-        let socket = *self.socket.get();
+        let socket = self.socket.get();
+        // SAFETY: the close event detaches the socket, and both checks last use `ssl` before user code runs.
+        let ssl = socket.as_tls().and_then(|tls| unsafe { tls.ssl_mut() });
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
-            if let Err(reason) = server_identity::check(self.global(), callback, &socket, hostname)
+            if let Err(reason) =
+                server_identity::check(self.global(), callback, socket, ssl, hostname)
             {
                 self.fail_with_js_value(reason);
                 return;
@@ -583,10 +563,6 @@ impl PostgresSQLConnection {
                 return;
             }
         } else if let Some(hostname) = self.native_identity_hostname() {
-            let ssl = match &socket {
-                Socket::SocketTls(tls) => tls.ssl_mut(),
-                Socket::SocketTcp(_) => None,
-            };
             if hostname.is_empty()
                 || !ssl.is_some_and(|ssl| uws::check_server_identity(ssl, hostname))
             {
@@ -639,20 +615,11 @@ impl PostgresSQLConnection {
             return;
         }
         SocketMonitor::read(data);
-        if self.defer_reads.get() {
-            bun_core::handle_oom(self.read_buffer.with_mut(|buffer| buffer.write(data)));
-            return;
-        }
         self.update_flags(|f| f.insert(ConnectionFlags::IS_PROCESSING_DATA));
 
         let entered = self.event_loop().enter_scope();
 
-        let mut result = self.parse(data);
-        while let Ok(Some(pending)) = result {
-            run_callback(self.global(), pending.callback, &pending.arguments);
-            result = self.parse(b"");
-        }
-        if let Err(err) = result
+        if let Err(err) = self.parse(data)
             && err != AnyPostgresError::ShortRead
         {
             self.fail(b"Failed to read data", err);
@@ -670,34 +637,25 @@ impl PostgresSQLConnection {
         }
     }
 
-    /// Handles what is buffered, then `data`, up to a notification. The rest is in `read_buffer`.
-    fn parse(&self, mut data: &[u8]) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    /// Handles what is buffered, then `data`. The rest is in `read_buffer`.
+    fn parse(&self, data: &[u8]) -> Result<(), AnyPostgresError> {
         let mut buffer = self.read_buffer.take();
-        let result = loop {
-            let cursor = Cell::new(0usize);
-            let message_start = Cell::new(0usize);
-            let result;
-            if buffer.remaining().is_empty() {
-                let reader = protocol::NewReader::new(data, &cursor, &message_start);
-                result = self.read_messages(&reader);
-                if let Ok(Some(_)) | Err(AnyPostgresError::ShortRead) = result {
-                    bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
-                }
-            } else {
-                bun_core::handle_oom(buffer.write(data));
-                let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
-                result = self.read_messages(&reader);
-                buffer.consume(message_start.get());
+        let cursor = Cell::new(0usize);
+        let message_start = Cell::new(0usize);
+        let result;
+        if buffer.remaining().is_empty() {
+            let reader = protocol::NewReader::new(data, &cursor, &message_start);
+            result = self.read_messages(&reader);
+            if let Err(AnyPostgresError::ShortRead) = result {
+                bun_core::handle_oom(buffer.write(&data[message_start.get()..]));
             }
-            let read_meanwhile = self.read_buffer.take();
-            bun_core::handle_oom(buffer.write(read_meanwhile.remaining()));
-            if read_meanwhile.is_empty() || !matches!(result, Err(AnyPostgresError::ShortRead)) {
-                break result;
-            }
-            data = b"";
-        };
+        } else {
+            bun_core::handle_oom(buffer.write(data));
+            let reader = protocol::NewReader::new(buffer.remaining(), &cursor, &message_start);
+            result = self.read_messages(&reader);
+            buffer.consume(message_start.get());
+        }
         self.read_buffer.set(buffer);
-        self.defer_reads.set(false);
         result
     }
 }
@@ -795,7 +753,7 @@ pub(crate) fn create_connection<'a>(
             cancel: None,
         },
     )
-    .map_err(|_| {
+    .ok_or_else(|| {
         global_object.throw_value(postgres_error_to_js(
             global_object,
             Some(b"Failed to connect"),
@@ -849,15 +807,13 @@ impl Seat {
 
 fn open(
     global_object: &JSGlobalObject,
-    group: &uws::SocketGroup,
+    group: uws::InitializedGroup,
     params: ConnectParams<'_>,
-) -> Result<JSValue, uws::ConnectError> {
+) -> Option<JSValue> {
     let carries_cancel_request = params.cancel.is_some();
 
     let this = RefPtr::new(PostgresSQLConnection {
-        socket: JsCell::new(Socket::SocketTcp(uws::SocketTCP {
-            socket: uws::InternalSocket::Detached,
-        })),
+        socket: Default::default(),
         ref_count: Cell::new(1),
         handshake: JsCell::new(Handshake::new(
             params.strings,
@@ -870,7 +826,6 @@ fn open(
         )),
         write_buffer: JsCell::new(OffsetByteList::default()),
         read_buffer: JsCell::new(OffsetByteList::default()),
-        defer_reads: Cell::new(false),
         writer: Cell::new(Writer::Idle),
         poll_ref: KeepAlive::default(),
         global_object: BackRef::new(global_object),
@@ -897,36 +852,13 @@ fn open(
         channel_names: JsCell::new(Vec::new()),
         copy_out: JsCell::new(Vec::new()),
     });
-    let ptr = this.as_ptr();
 
-    {
-        // Postgres always opens plain TCP first (SSLRequest happens in-band),
-        // so even `ssl_mode != .disable` lands in the TCP group; `setupTLS()`
-        // adopts into `postgres_tls_group` after the server's `S`.
-        let path_slice = this.handshake.get().strings.path();
-        let result = if !path_slice.is_empty() {
-            uws::SocketTCP::connect_unix_group(
-                group,
-                uws::SocketKind::Postgres,
-                None,
-                path_slice,
-                ptr,
-                false,
-            )
-        } else {
-            uws::SocketTCP::connect_group(
-                group,
-                uws::SocketKind::Postgres,
-                None,
-                params.hostname,
-                params.port,
-                ptr,
-                false,
-            )
-        };
-
-        this.socket.set(Socket::SocketTcp(result?));
-    }
+    let target = match this.handshake.get().strings.path() {
+        b"" => uws::ConnectTarget::Host(params.hostname, params.port, None),
+        path => uws::ConnectTarget::Unix(path),
+    };
+    // Plain TCP first: `setup_tls` adopts into `postgres_tls_group` after the server's `S`.
+    (group.connect::<_, false>(None, target, 0, this.clone())).ok()?;
 
     // only call toJS if connectUnixAnon does not fail immediately
     this.reset_connection_timeout();
@@ -948,61 +880,56 @@ fn open(
     if !carries_cancel_request {
         bun_analytics::features::postgres_connections.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(js_value)
+    Some(js_value)
 }
 
-pub struct SocketHandler<const SSL: bool>;
+type SocketType<'a, const SSL: bool> = uws::NewSocketHandler<'a, SSL>;
 
-pub type SocketType<const SSL: bool> = uws::NewSocketHandler<SSL>;
+// SAFETY: the kinds of a Postgres connection, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for PostgresSQLConnection {
+    const KIND: uws::SocketKind = if SSL {
+        uws::SocketKind::PostgresTls
+    } else {
+        uws::SocketKind::Postgres
+    };
+    const HAS_ON_TIMEOUT: bool = false;
 
-impl<const SSL: bool> SocketHandler<SSL> {
-    fn socket(s: SocketType<SSL>) -> Socket {
-        if SSL {
-            Socket::SocketTls(uws::SocketTLS { socket: s.socket })
-        } else {
-            Socket::SocketTcp(uws::SocketTCP { socket: s.socket })
-        }
+    type Handle = Socket<'static>;
+    fn socket(&self) -> &uws::AnySocketCell {
+        &self.socket
     }
 
-    pub fn on_open(this: &PostgresSQLConnection, socket: SocketType<SSL>) {
-        this.on_open(Self::socket(socket));
+    fn on_open(self: RefPtr<Self>, socket: SocketType<SSL>) {
+        Self::on_open(&self, socket.into());
     }
 
-    pub fn on_handshake(
-        this: &PostgresSQLConnection,
+    fn on_handshake(
+        self: RefPtr<Self>,
         _: SocketType<SSL>,
         success: i32,
         ssl_error: uws::us_bun_verify_error_t,
     ) {
-        this.on_handshake(success, ssl_error);
+        Self::on_handshake(&self, success, ssl_error);
     }
 
-    pub fn on_close(this: &PostgresSQLConnection) {
-        // usockets frees this socket at end-of-tick; drop the stored pointer
-        // now so nothing (timer callbacks, ref()) dereferences it
-        // after the free.
-        this.socket
-            .set(Socket::SocketTcp(uws::SocketTCP::detached()));
-        this.on_close();
+    fn on_close(self: RefPtr<Self>, _: SocketType<SSL>, _: i32) {
+        Self::on_close(&self);
     }
 
-    pub fn on_end(this: &PostgresSQLConnection, _socket: SocketType<SSL>) {
-        this.on_close();
+    fn on_end(self: RefPtr<Self>, _: SocketType<SSL>) {
+        Self::on_close(&self);
     }
 
-    pub fn on_connect_error(this: &PostgresSQLConnection, _socket: SocketType<SSL>, _: i32) {
-        // As in `on_close`.
-        this.socket
-            .set(Socket::SocketTcp(uws::SocketTCP::detached()));
-        this.on_connect_error();
+    fn on_connect_error(self: RefPtr<Self>, _: SocketType<SSL>, _: i32) {
+        Self::on_connect_error(&self);
     }
 
-    pub fn on_data(this: &RefPtr<PostgresSQLConnection>, _socket: SocketType<SSL>, data: &[u8]) {
-        this.on_data(data);
+    fn on_data(self: RefPtr<Self>, _: SocketType<SSL>, data: &[u8]) {
+        Self::on_data(&self, data);
     }
 
-    pub fn on_writable(this: &PostgresSQLConnection, _socket: SocketType<SSL>) {
-        this.on_drain();
+    fn on_writable(self: RefPtr<Self>, _: SocketType<SSL>) {
+        self.on_drain();
     }
 }
 
@@ -1053,7 +980,7 @@ impl PostgresSQLConnection {
     }
 
     fn close_socket(&self) {
-        let socket = *self.socket.get();
+        let socket = self.socket.get();
         if !socket.is_closed() {
             // event loop need to be alive to close the socket
             self.poll_ref.ref_(self.vm_ctx());
@@ -1152,11 +1079,9 @@ impl PostgresSQLConnection {
             port = i32::from(peer_port);
         }
 
-        // SAFETY: `raw` is the live connected socket of this session, in a group of its context.
-        let group = unsafe {
-            bun_jsc::rare_data::SocketGroups::of((*raw).group())
-                .postgres_group::<false>(self.vm().uws_loop())
-        };
+        // SAFETY: the socket of a session is in a group of its context.
+        let groups = unsafe { SocketGroups::of(raw) };
+        let group = groups.postgres_group::<false>(self.vm().uws_loop());
         open(
             self.global(),
             group,
@@ -1191,7 +1116,7 @@ impl PostgresSQLConnection {
                 }),
             },
         )
-        .is_ok()
+        .is_some()
     }
 
     /// `asked`: the CancelRequest for `turn` went out, and the server has dealt with it.
@@ -1281,7 +1206,7 @@ impl PostgresSQLConnection {
         if request.staged.replace(true) {
             return true;
         }
-        // That code can wait for the reply to a request that is still in the write buffer.
+        // `process.exit()` in that code still sends what is in the write buffer.
         self.register_auto_flusher();
         match PostgresRequest::stage_parameters(self.global(), values, statement) {
             Ok(replaced) => !replaced,
@@ -1407,11 +1332,7 @@ impl PostgresSQLConnection {
         PostgresRequest::bind_and_execute(self, self.global(), statement, values, formats)
     }
 
-    /// Stops after a notification: a listener can run the event loop, which reuses the receive buffer.
-    fn read_messages(
-        &self,
-        reader: &protocol::NewReader<'_>,
-    ) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    fn read_messages(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
         if let Phase::SslRequest { .. } = self.state() {
             // The one byte without a frame. What follows it is not a reply to anything, and is dropped.
             let reply = reader.int::<u8>()?;
@@ -1420,7 +1341,7 @@ impl PostgresSQLConnection {
                 Ok(false) => self.start(),
                 Err(refusal) => self.refuse(&refusal),
             }
-            return Ok(None);
+            return Ok(());
         }
         // A handler can `fail()` and user code can close: the rest of the read is dropped.
         while !self.is_closed() {
@@ -1430,18 +1351,13 @@ impl PostgresSQLConnection {
 
             let (before, length) = reader.peek_length()?;
             let after = before - length;
-            // The column transform can run the event loop; rows must wait for it.
-            self.defer_reads.set(after != 0 || c == b'T');
 
             if c != b'A' {
                 self.on_message(c, reader)?;
             } else {
                 let notification = protocol::NotificationResponse::decode_internal(reader)?;
-                if reader.peek().len() == after
-                    && let Some(pending) = self.prepare_notification(&notification)?
-                {
-                    reader.mark_message_start();
-                    return Ok(Some(pending));
+                if reader.peek().len() == after {
+                    self.on_notification(&notification)?;
                 }
             }
 
@@ -1457,7 +1373,7 @@ impl PostgresSQLConnection {
                 return Err(AnyPostgresError::InvalidMessage);
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     #[inline]
@@ -1506,10 +1422,10 @@ impl PostgresSQLConnection {
             b'T' => self.on_row_description(reader)?,
             b'R' => {
                 let body = reader.body()?;
-                let tls = match self.socket.get() {
-                    Socket::SocketTls(tls) => tls.ssl_mut(),
-                    Socket::SocketTcp(_) => None,
-                };
+                let socket = self.socket.get();
+                let tls = socket.as_tls();
+                // SAFETY: the close event detaches the socket, and `authenticate` only reads its certificate.
+                let tls = tls.and_then(|tls| unsafe { tls.ssl_mut() });
                 let replied = self.write(|out| {
                     self.handshake
                         .with_mut(|it| it.authenticate(body, tls, out))
@@ -1786,23 +1702,21 @@ impl PostgresSQLConnection {
 
     /// A conversion the VM cut short (OOM, a worker's termination) is this connection's
     /// failure like any other in [`Self::on_data`]: `JSError` takes the pending exception.
-    fn prepare_notification(
+    fn on_notification(
         &self,
         notification: &protocol::NotificationResponse<'_>,
-    ) -> Result<Option<PendingNotification>, AnyPostgresError> {
+    ) -> Result<(), AnyPostgresError> {
         let Some(this_value) = self.js_value.get().try_get() else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(callback) = js::onnotification_get_cached(this_value) else {
-            return Ok(None);
+            return Ok(());
         };
         let global = self.global();
         let channel_js = self.channel_name_js(global, notification.channel)?;
         let payload_js = bun_string_jsc::create_utf8_for_js(global, notification.payload)
             .map_err(crate::jsc::js_error_to_postgres)?;
-        Ok(Some(PendingNotification {
-            callback,
-            arguments: [channel_js, payload_js],
-        }))
+        run_callback(global, callback, &[channel_js, payload_js]);
+        Ok(())
     }
 }

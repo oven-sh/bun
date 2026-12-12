@@ -19,7 +19,7 @@ const withMembers = (holder: b.BuiltinPath, ...names: readonly string[]) => [
   ...names.map(name => `${holder}.${name}`),
 ];
 
-const runtimeTranspilerFeatures = ["RuntimeTranspiler", "Buffer", "RegExp"];
+const runtimeTranspilerFeatures = ["RuntimeTranspiler", "Macros", "Buffer", "RegExp"];
 const interpreterFeatures = ["Interpreter", "BuiltinSourceText", "RegExpUnicodeProperties"];
 const serveFeatures = ["Serve", "Cookie", ...tlsSocketFeatures, "NodeHttp"];
 const inspectorFeatures = ["Inspector", ...runtimeTranspilerFeatures, "Sockets", ...serveFeatures, "Profilers"];
@@ -128,6 +128,13 @@ export default b.declarations(
     ["InternalForTesting", "TlsSockets"],
     ...nativeBindings("Bindgen", "SecureContext.bind.ts", "liveCount"),
     ...nativeBindings("Bindgen", "socket_body.bind.ts", "setSocketOptions"),
+    ...nativeBindings(
+      "Bindgen",
+      "socket_body.bind.ts",
+      "namedPipeLiveCount",
+      "sweepSocketTimers",
+      "upgradedDuplexLiveCount",
+    ),
   ),
   extendAll(
     ["InternalForTesting", "NodeFs"],
@@ -139,7 +146,16 @@ export default b.declarations(
       "stringToFlagsForTesting",
     ),
   ),
+  extendAll(["InternalForTesting", "Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(
+    ["InternalForTesting"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "icuToASCII", "icuToUnicode"),
+  ),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "Cookie.bind.ts", "decodeURIComponentSIMD")),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD")),
+  extendAll(["InternalForTesting", "Udp"], ...nativeBindings("Bindgen", "udp_socket.bind.ts", "dgramListenFd")),
   extendAll(["InternalForTesting", "FsStats"], ...nativeBindings("Bindgen", "Stat.bind.ts", "createStatsForIno")),
+  extendAll(["InternalForTesting", "Test"], ...nativeBindings("Bindgen", "FakeTimers.bind.ts", "fakeLibraryTimers")),
   extendAll(["InternalForTesting", "Buffer"], ...nativeBindings("Bindgen", "memory_pressure.bind.ts", "psiTrigger")),
 
   extendAll(
@@ -233,8 +249,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "Buffer"], "Bun.Archive"),
-  extendAll(["Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer"], "Bun.Archive"),
 
   extendAll(["Semver"], "Bun.semver"),
   extendAll(["Diff"], "Bun.diff"),
@@ -303,18 +318,19 @@ export default b.declarations(
   extendAll(["BunJsc", ...inspectorFeatures], "bun:jsc.startRemoteDebugger"),
   extendAll(
     ["BunJsc", "Profilers"],
-    "bun:jsc.codeCoverageForFile",
     "bun:jsc.generateHeapSnapshotForDebugging",
     "bun:jsc.profile",
     "bun:jsc.samplingProfilerStackTraces",
     "bun:jsc.startSamplingProfiler",
   ),
+  extendAll(["BunJsc", "Profilers", "CodeCoverage"], "bun:jsc.codeCoverageForFile"),
   extendAll(["BunJsc"], "node:v8"),
 
   extendAll(["ModuleGraph"], "Bun.ModuleGraph"),
   extendAll(["Valkey", "X509", ...tlsSocketFeatures, "FileSink"], "Bun.redis", "Bun.RedisClient"),
 
-  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler", "Bun.registerMacro"),
+  extendAll([...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.Transpiler"),
+  extendAll(["Macros", ...runtimeTranspilerFeatures, ...interpreterFeatures], "Bun.registerMacro"),
 
   // JSBundler.rs from_js(): `check` and `dts` enter the type checker. `compile`, and a `target` that starts with "bun-", enter the compiler, which checks types,
   // or copy this executable for a program that runs on the JIT compilers. A plugin may change the options before they are read.
@@ -367,7 +383,6 @@ export default b.declarations(
       "dgramGetSockNameFd",
       "dgramGuessHandleType",
       "dgramIsFdAdopted",
-      "dgramListenFd",
       "dgramNewSocketFd",
       "disconnect",
       "getFd",
@@ -404,7 +419,8 @@ export default b.declarations(
   extendAll(
     ["Sockets"],
     "%Listener%",
-    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBufferedAmount", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBytesRead", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),
 
   extendAll(
@@ -426,32 +442,44 @@ export default b.declarations(
       "resolvePtr",
       "resolveSoa",
       "resolveSrv",
+      "resolveTlsa",
       "resolveTxt",
       "reverse",
       "setServers",
     ),
     "node:dns",
     "node:dns/promises",
-    "%DNSResolver%",
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "getRuntimeDefaultResultOrderOption"),
-    ...nativeBindings("Bindgen", "dns_internals.bind.ts", "newResolver"),
+    "internal/dns",
+    "%ChannelWrap%",
+    ...nativeBindings(
+      "Bindgen",
+      "dns_internals.bind.ts",
+      "ChannelWrap",
+      "getRuntimeDefaultResultOrderOption",
+      "getaddrinfo",
+      "getnameinfo",
+      "globalChannel",
+      "preferAsyncStack",
+      "setConnectResultOrder",
+    ),
   ),
 
   extendAll(
     ["BunUtilities"],
     "Bun.stripANSI",
-    "Bun.mmap",
     "Bun.which",
     "Bun.indexOfLine",
     "Bun.sleep",
     "Bun.sleepSync",
     "Bun.gc",
     "Bun.shrink",
-    "Bun.allocUnsafe",
     "Bun.nanoseconds",
     "Bun.peek",
     "Bun.concatArrayBuffers",
   ),
+
+  extendAll(["Mmap"], "Bun.mmap"),
+  extendAll(["AllocUnsafe"], "Bun.allocUnsafe"),
 
   extendAll(["Image", ...s3RequestFeatures], "Bun.Image", "Blob.prototype.image"),
   extendAll(["Cookie"], "Bun.Cookie", "Bun.CookieMap", "%BunRequest%.prototype.cookies"),
@@ -467,23 +495,33 @@ export default b.declarations(
 
   extendAll(tlsSocketFeatures, ...nativeBindings("Bindgen", "SecureContext.bind.ts", "SecureContext")),
   extendAll(["TlsSockets", "X509"], "%TLSSocket%"),
-  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%", "%DebugHTTPSServer%"),
+  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%"),
 
   extendAll(
     ["Tls"],
     ...nativeBindings("Bindgen", "Listener.bind.ts", "addServerName", "setSecureContext"),
+    ...nativeBindings("Bindgen", "SSLConfig.bind.ts", "protocolVersionCode"),
+    ...nativeBindings(
+      "Bindgen",
+      "node_tls_binding.bind.ts",
+      "getDefaultCA",
+      "getDefaultCACertificateTypes",
+      "setDefaultCA",
+    ),
     ...nativeBindings(
       "Bindgen",
       "socket_body.bind.ts",
       "checkServerIdentityInHandshake",
       "firstFlightBeforeFin",
       "releaseHeldFlight",
+      "usePsk",
     ),
     ...nativeBindings(
       "NewCppFunction",
       "NodeTLS.cpp",
       "getBundledRootCertificates",
       "getExtraCACertificates",
+      "getOpenSSLDefaultCertificates",
       "getSystemCACertificates",
       "loadExtraCACertificates",
       "parseCACertificates",
@@ -506,7 +544,7 @@ export default b.declarations(
     ],
     "Bun.serve",
   ),
-  extendAll(["Serve"], "%HTTPServer%", "%DebugHTTPServer%", "%ServerWebSocket%"),
+  extendAll(["Serve"], "%HTTPServer%", "%ServerRouteList%", "%ServerWebSocket%"),
 
   b.fn("Bun.file", [
     {

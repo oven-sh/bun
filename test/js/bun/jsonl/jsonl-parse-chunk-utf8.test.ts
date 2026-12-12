@@ -71,6 +71,8 @@ describe("Bun.JSONL.parseChunk on UTF-8 bytes", () => {
         const inChunk = () => Bun.JSONL.parseChunk(bytes).values;
         const inTwoSteps = () => [JSON.parse(decoder.decode(bytes))];
         const timeOf = parse => {
+          // Otherwise a collection can start in every run of the same side.
+          require("bun:jsc").edenGC();
           const began = performance.now();
           parse();
           return performance.now() - began;

@@ -14,7 +14,7 @@
 
 #include "Bindgen/IDLConvert.h"
 #include "ErrorCode.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 #include "JSBufferEncodingType.h"
 #include "NodeValidator.h"
 
@@ -223,7 +223,7 @@ template<typename Arguments> ALWAYS_INLINE JSC::EncodedJSValue validateAbortSign
     if (!signal.isUndefined()) {
         auto* object = signal.getObject();
         if (!object) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "AbortSignal"_s, signal);
-        if (object->inherits<WebCore::JSAbortSignal>()) {
+        if (object->inherits<Bun::Bindgen::Generated::JSAbortSignal>()) {
             return JSValue::encode(jsUndefined());
         }
 
@@ -345,7 +345,7 @@ template<typename Arguments> ALWAYS_INLINE JSC::EncodedJSValue validateOneOf(JSC
             RETURN_IF_EXCEPTION(scope, {});
             if (element == value)
                 return JSValue::encode(jsUndefined());
-            auto same = JSC::sameValue(globalObject, value, element);
+            auto same = JSC::sameValueZero(globalObject, value, element);
             RETURN_IF_EXCEPTION(scope, {});
             if (same) {
                 return JSValue::encode(jsUndefined());

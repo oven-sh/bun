@@ -1409,27 +1409,26 @@ it("object property enumeration scales linearly with property count", () => {
     for (let i = 0; i < n; i++) o["p" + i] = i;
     return o;
   }
-  function timeInspect(o) {
+  function timeInspect(o, times) {
     const t0 = performance.now();
-    const out = Bun.inspect(o);
-    return { ms: performance.now() - t0, out };
+    for (let i = 0; i < times; i++) Bun.inspect(o);
+    return performance.now() - t0;
   }
 
   const small = makeWide(3000);
   const large = makeWide(30000);
 
   withoutAggressiveGC(() => {
-    Bun.inspect(small); // warm up
-    const s = timeInspect(small);
-    const l = timeInspect(large);
-
     // Output still lists every property (no behavior change).
-    expect(s.out.includes("p2999")).toBe(true);
-    expect(l.out.includes("p29999")).toBe(true);
+    expect(Bun.inspect(small).includes("p2999")).toBe(true);
+    expect(Bun.inspect(large).includes("p29999")).toBe(true);
 
     // Per-property cost must stay roughly constant as n grows 10x. The previous
     // Vector-based visited-property dedup was O(n^2), giving a ~9x ratio here.
-    expect(l.ms / 30000 / (s.ms / 3000)).toBeLessThan(3);
+    // A busy machine gets more rounds.
+    let ratio = Infinity;
+    for (let i = 0; i < 5 && ratio >= 3; i++) ratio = timeInspect(large, 1) / timeInspect(small, 10);
+    expect(ratio).toBeLessThan(3);
   });
 });
 
@@ -1793,4 +1792,18 @@ it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.cust
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stdout).toEndWith("</div-abcdefghijklmnopqrstuvwxyz>\n");
   expect(exitCode).toBe(0);
+});
+
+it("prints an object that lost many keys in the order in which it got the others", () => {
+  const lostKeys = {};
+  for (let i = 0; i < 100; i++) lostKeys["k" + i] = i;
+  for (let i = 0; i < 100; i++) delete lostKeys["k" + i];
+  const texts = [{}, lostKeys].map(object => {
+    object.first = 0;
+    object[Symbol("s")] = 1;
+    object.after = 2;
+    return Bun.inspect(object);
+  });
+  expect(texts[0]).toBe("{\n  first: 0,\n  [Symbol(s)]: 1,\n  after: 2,\n}");
+  expect(texts[1]).toBe(texts[0]);
 });

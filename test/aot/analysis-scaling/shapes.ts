@@ -231,6 +231,22 @@ export const shapes: Shape[] = [
     }),
   },
   {
+    name: "functions that read the file that a row of a list names, under a parameter",
+    counted: "rows and functions",
+    sizes: [100, 200],
+    instructionsPerItem: 8_000_000,
+    bytesPerItem: 128 * 1024,
+    write: count => {
+      const places = Array.from({ length: count + 1 }, (_, index) => index);
+      const rows = places.map(index => `  { name: "n${index}", file: path.join(__dirname, "shelf${index % 4}", "notes.txt") },\n`);
+      const readers = places.map(index => `exports.read${index} = key => {\n  const { name, file } = rows[key];\n  return fs.readFileSync(file, "utf8") + name;\n};\n`);
+      return {
+        "main.ts": `import "./helpers.cjs";\n`,
+        "helpers.cjs": `const fs = require("fs"), path = require("path");\nconst rows = [\n${rows.join("")}];\n${readers.join("")}`,
+      };
+    },
+  },
+  {
     name: "a file whose path an object holds that is spread into itself",
     counted: "assignments",
     sizes: [1_000, 4_000],
@@ -281,5 +297,16 @@ export const shapes: Shape[] = [
     instructionsPerItem: 10_000_000,
     bytesPerItem: 1024 * 1024,
     write: declaredInterfaceOverConditionalTypes,
+  },
+  {
+    name: "a ring of generic functions",
+    counted: "functions",
+    sizes: [2_500, 10_000],
+    instructionsPerItem: 800_000,
+    bytesPerItem: 64 * 1024,
+    write: count => ({
+      "tsconfig.json": `{ "compilerOptions": { "strict": false, "target": "esnext", "module": "preserve" } }\n`,
+      "main.ts": `${Array.from({ length: count }, (_, index) => `function link${index}<T>(value: T, steps: number) { return steps > 0 ? link${(index + 1) % count}(value, steps - 1) : value; }\n`).join("")}${count ? "console.log(link0(3, 5));" : "export {};"}\n`,
+    }),
   },
 ];

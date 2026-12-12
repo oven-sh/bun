@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_paths::basename;
@@ -40,6 +41,7 @@ pub(crate) fn imports_vitest(path: &[u8], text: &[u8]) -> bool {
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text, &atoms);
@@ -96,7 +98,7 @@ pub(crate) fn lists_laid_anew_between_test_files() -> Vec<u32> {
     let holders = [&b"process"[..], b"Bun"].into_iter();
     let lists = holders.filter_map(|holder| find_locked_member_of_global(holder, b"argv"));
     let mut lists: Vec<u32> = lists.map(BuiltinId::to_wire).collect();
-    lists.sort_unstable();
+    lists.sort_numbers();
     lists
 }
 

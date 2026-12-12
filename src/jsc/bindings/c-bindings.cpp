@@ -21,7 +21,6 @@
 #include <pthread.h>
 #include <termios.h>
 #include <sys/ioctl.h>
-#include <sys/socket.h>
 #if OS(DARWIN)
 #include <mach-o/loader.h>
 #endif
@@ -35,13 +34,16 @@
 #endif
 #endif
 #else
-#include <uv.h>
+#include <fcntl.h>
 #include <windows.h>
 #include <corecrt_io.h>
 #include <atomic>
 #include <new>
 #include <wtf/Threading.h>
 #endif // !OS(WINDOWS)
+#if BUSE(HARDENED_MALLOC)
+#include <bmalloc/MimallocDomains.h>
+#endif
 
 // Runs before Output and the Windows env block are initialized, so it uses the CRT.
 extern "C" [[noreturn]] void bun_abort_missing_simd()
@@ -60,34 +62,23 @@ extern "C" [[noreturn]] void bun_abort_missing_simd()
     exit(134);
 }
 
+#if !OS(WINDOWS)
 // Error condition is encoded as max int32_t.
 // The only error in this function is ESRCH (no process found)
 extern "C" int32_t get_process_priority(int32_t pid)
 {
-#if OS(WINDOWS)
-    int priority = 0;
-    if (uv_os_getpriority(pid, &priority))
-        return std::numeric_limits<int32_t>::max();
-    return priority;
-#else
     errno = 0;
     int priority = getpriority(PRIO_PROCESS, pid);
     if (priority == -1 && errno != 0)
         return std::numeric_limits<int32_t>::max();
     return priority;
-#endif // OS(WINDOWS)
 }
 
 extern "C" int32_t set_process_priority(int32_t pid, int32_t priority)
 {
-#if OS(WINDOWS)
-    return uv_os_setpriority(pid, priority);
-#else
     return setpriority(PRIO_PROCESS, pid, priority);
-#endif // OS(WINDOWS)
 }
 
-#if !OS(WINDOWS)
 extern "C" bool is_executable_file(const char* path)
 {
 #if defined(O_EXEC) && !OS(LINUX)
@@ -104,13 +95,6 @@ extern "C" bool is_executable_file(const char* path)
 }
 #endif
 
-extern "C" void bun_ignore_sigpipe()
-{
-#if !OS(WINDOWS)
-    // ignore SIGPIPE
-    signal(SIGPIPE, SIG_IGN);
-#endif
-}
 extern "C" ssize_t bun_sysconf__SC_CLK_TCK()
 {
 #ifdef __APPLE__
@@ -120,18 +104,14 @@ extern "C" ssize_t bun_sysconf__SC_CLK_TCK()
 #endif
 }
 
+#if !OS(WINDOWS)
 // Host CPU count, ignoring sched_getaffinity and cgroup cpu.max (unlike WTF::numberOfProcessorCores).
 // Used to size os.cpus() so it matches the native cpus() result count.
 extern "C" int32_t bun_sysconf__SC_NPROCESSORS_ONLN()
 {
-#if OS(WINDOWS)
-    SYSTEM_INFO sysinfo;
-    GetSystemInfo(&sysinfo);
-    return sysinfo.dwNumberOfProcessors;
-#else
     return sysconf(_SC_NPROCESSORS_ONLN);
-#endif
 }
+#endif
 
 #if OS(DARWIN) && BUN_DEBUG
 #include <malloc/malloc.h>
@@ -496,6 +476,14 @@ extern "C" int __real_execve(const char*, char* const[], char* const[]);
 extern "C" bool CrashHandler__isReloadingProcess();
 extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
 
+// The addresses that this file draws lie above.
+[[maybe_unused]] constexpr uintptr_t lowestRandomAddress =
+#if BUSE(HARDENED_MALLOC)
+    74ull << 40; // the allocator places its arenas between 48 TB and 74 TB (on arm64: 38 TB and 64 TB). Nothing of Bun or WebKit maps there: a convention that this code keeps, which the kernel does not enforce.
+#else
+    64ull << 30;
+#endif
+
 #if defined(BUN_SAFE_STACK)
 extern "C" __attribute__((visibility("default"))) thread_local void* __safestack_unsafe_stack_ptr = nullptr;
 
@@ -525,7 +513,6 @@ UnsafeStack* retiredUnsafeStacks = nullptr;
 // Runs before the C library's own initializers too: it asks the kernel itself for the random number.
 void* mapAtRandomAddress(size_t mappingSize)
 {
-    constexpr uintptr_t lowestRandomAddress = 64ull << 30;
     constexpr uintptr_t highestRandomAddress = 124ull << 40;
     constexpr unsigned maxDraws = 16;
     if (WTF::isAddressRandomizationDisabled())
@@ -783,13 +770,9 @@ static termios termios_to_restore_later[3];
 // from normal execution; sig_atomic_t is the only integral type POSIX
 // guarantees can be accessed atomically across that boundary.
 extern "C" volatile sig_atomic_t bun_stdio_modified[3] = { 0, 0, 0 };
-#endif
 
 extern "C" void bun_restore_stdio()
 {
-
-#if !OS(WINDOWS)
-
     // Only suppress the restore when Bun is a pipeline producer (stdout is a
     // pipe, not a TTY) and it didn't touch termios itself. That's the #29592
     // case — a downstream consumer on the same /dev/pts/* device has already
@@ -825,10 +808,8 @@ extern "C" void bun_restore_stdio()
         while (err == -1 && errno == EINTR);
         pthread_sigmask(SIG_UNBLOCK, &sa, nullptr);
     }
-#endif
 }
 
-#if !OS(WINDOWS)
 // Implemented by bun_core::Global::raise_default_action.
 extern "C" [[noreturn]] void Bun__raiseDefaultAction(int sig);
 
@@ -840,22 +821,7 @@ extern "C" void onExitSignal(int sig)
 #endif
 
 #if OS(WINDOWS)
-extern "C" void Bun__restoreWindowsStdio();
-BOOL WINAPI Ctrlhandler(DWORD signal)
-{
-
-    if (signal == CTRL_C_EVENT) {
-        Bun__restoreWindowsStdio();
-        SetConsoleCtrlHandler(Ctrlhandler, FALSE);
-    }
-
-    return FALSE;
-}
-
-extern "C" void Bun__setCTRLHandler(BOOL add)
-{
-    SetConsoleCtrlHandler(Ctrlhandler, add);
-}
+extern "C" void Bun__installConsoleControlHandler();
 
 // Held, never released, across ExitProcess: a WTF suspender it kills between
 // SuspendThread and ResumeThread of this thread would leave it suspended forever.
@@ -909,6 +875,14 @@ static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 }
 #endif
 
+#if BUSE(HARDENED_MALLOC)
+// bun_global_allocator defines the first and WebKit's library (MimallocDomains.cpp) the second, which refers to the other two as well: a build with one of the three switched off does not link.
+extern "C" const uint8_t Bun__rustSortsIntoDomains;
+extern "C" const uint8_t Bun__webkitSortsIntoDomains;
+extern "C" const uint8_t Bun__bindingsSortIntoDomains;
+const uint8_t Bun__bindingsSortIntoDomains = 1;
+#endif
+
 extern "C" void bun_initialize_process()
 {
 #if OS(DARWIN)
@@ -931,6 +905,14 @@ extern "C" void bun_initialize_process()
     bun_close_range(4, ~0U, CLOSE_RANGE_CLOEXEC);
 
     execve_counting_pid = getpid();
+#if BUSE(HARDENED_MALLOC)
+    asm volatile("" ::"r"(&Bun__rustSortsIntoDomains), "r"(&Bun__webkitSortsIntoDomains));
+    if (bmalloc::MimallocDomains::endOfWindows() > lowestRandomAddress) [[unlikely]] {
+        static constexpr char lastWords[] = "error: the allocator places its arenas where Bun draws addresses at random.\n";
+        (void)write(STDERR_FILENO, lastWords, sizeof(lastWords) - 1);
+        abort();
+    }
+#endif
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
@@ -971,41 +953,20 @@ extern "C" void bun_initialize_process()
     }
 #elif OS(WINDOWS)
     for (int fd = 0; fd <= 2; ++fd) {
-        auto handle = reinterpret_cast<HANDLE>(uv_get_osfhandle(fd));
+        auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
         if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) == FILE_TYPE_UNKNOWN) {
             // Ignore _close result. If it fails or not depends on used Windows
             // version. We will just check _open result.
             _close(fd);
             bun_is_stdio_null[fd] = 1;
-            if (fd != _open("nul", O_RDWR)) {
-                RELEASE_ASSERT_NOT_REACHED();
-            } else {
-                switch (fd) {
-                case 0: {
-                    SetStdHandle(STD_INPUT_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_INPUT_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                case 1: {
-                    SetStdHandle(STD_OUTPUT_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_OUTPUT_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                case 2: {
-                    SetStdHandle(STD_ERROR_HANDLE, uv_get_osfhandle(fd));
-                    ASSERT(GetStdHandle(STD_ERROR_HANDLE) == uv_get_osfhandle(fd));
-                    break;
-                }
-                default: {
-                    ASSERT_NOT_REACHED();
-                }
-                }
-            }
+            int nullFd = _open("nul", O_RDWR);
+            RELEASE_ASSERT(nullFd == fd);
+            constexpr DWORD standardHandles[] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+            SetStdHandle(standardHandles[fd], reinterpret_cast<HANDLE>(_get_osfhandle(fd)));
         }
     }
 
-    // add ctrl+c handler on windows
-    Bun__setCTRLHandler(1);
+    Bun__installConsoleControlHandler();
 #endif
 
 #if OS(DARWIN)
@@ -1020,13 +981,7 @@ extern "C" void bun_initialize_process()
 #endif
 }
 
-#if OS(WINDOWS)
-extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
-{
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-#else
+#if !OS(WINDOWS)
 
 static bool can_open_as_nonblocking_tty(int32_t fd)
 {
@@ -1071,26 +1026,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] size_t Bun__ramSize()
     // This value is cached internally.
     return WTF::ramSize();
 }
-
-#if !OS(WINDOWS)
-
-extern "C" void Bun__disableSOLinger(int fd)
-{
-    struct linger l = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof(l));
-}
-
-#else
-
-#include <winsock2.h>
-
-extern "C" void Bun__disableSOLinger(SOCKET fd)
-{
-    struct linger l = { 1, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_LINGER, (char*)&l, sizeof(l));
-}
-
-#endif
 
 extern "C" int ffi_vprintf(const char* fmt, va_list ap)
 {
@@ -1391,12 +1326,35 @@ struct BlobHeader {
 
 extern "C" BlobHeader __attribute__((section("__BUN,__bun"))) BUN_COMPILED = { 0, 0 };
 
+// A payload with compiled code is three sections, one behind the other: the pages that hold the code are executable,
+// the data in front of them and behind them is not.
+static unsigned long sizeOfPayloadSections()
+{
+    static constexpr struct {
+        const char* segment;
+        const char* section;
+    } parts[] = { { "__BUN", "__bun_data" }, { "__BUN_CODE", "__bun_code" }, { "__BUN_DATA", "__bun_data" } };
+
+    unsigned long totalSize = 0;
+    if (getsectiondata(&_mh_execute_header, "__BUN", "__bun", &totalSize)) return totalSize;
+
+    totalSize = 0;
+    const uint8_t* end = nullptr;
+    for (const auto& part : parts) {
+        unsigned long size = 0;
+        const uint8_t* start = getsectiondata(&_mh_execute_header, part.segment, part.section, &size);
+        if (!start || (end && start != end)) break;
+        end = start + size;
+        totalSize += size;
+    }
+    return totalSize;
+}
+
 extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
 {
     // A corrupt file can claim any length, so check it against the section size from the load command.
-    unsigned long sectionSize = 0;
-    uint8_t* sectionData = getsectiondata(&_mh_execute_header, "__BUN", "__bun", &sectionSize);
-    if (!sectionData || sectionSize < sizeof(uint64_t)) return nullptr;
+    unsigned long sectionSize = sizeOfPayloadSections();
+    if (sectionSize < sizeof(uint64_t)) return nullptr;
     if (BUN_COMPILED.size > sectionSize - sizeof(uint64_t)) return nullptr;
     return &BUN_COMPILED.size;
 }
@@ -1420,6 +1378,11 @@ extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr()
 static uint64_t* pe_section_size = nullptr;
 static uint8_t* pe_section_data = nullptr;
 
+static bool hasName(const IMAGE_SECTION_HEADER& section, const char (&name)[9])
+{
+    return memcmp(section.Name, name, 8) == 0;
+}
+
 // Helper function to find and map the .bun section
 static bool initializePESection()
 {
@@ -1436,12 +1399,21 @@ static bool initializePESection()
 
     PIMAGE_SECTION_HEADER sectionHeader = IMAGE_FIRST_SECTION(ntHeaders);
 
-    for (int i = 0; i < ntHeaders->FileHeader.NumberOfSections; i++) {
-        if (memcmp(sectionHeader->Name, ".bun\0\0\0\0", 8) == 0) {
+    const PIMAGE_SECTION_HEADER endOfSections = sectionHeader + ntHeaders->FileHeader.NumberOfSections;
+
+    for (; sectionHeader != endOfSections; sectionHeader++) {
+        if (hasName(*sectionHeader, ".bun\0\0\0\0") || hasName(*sectionHeader, ".bundata")) {
             // Found the .bun section
             // Section format: 8 bytes size (uint64_t) + data
             // A corrupt file can claim any length, but only VirtualSize bytes are mapped.
             uint64_t sectionSize = sectionHeader->Misc.VirtualSize;
+            // A payload with compiled code goes on in the sections behind it: the pages that hold the code are executable,
+            // the data in front of them and behind them is not.
+            for (PIMAGE_SECTION_HEADER next = sectionHeader + 1; next != endOfSections; next++) {
+                if (!hasName(*next, ".buncode") && !hasName(*next, ".bundata")) break;
+                if (next->VirtualAddress != sectionHeader->VirtualAddress + sectionSize) break;
+                sectionSize += next->Misc.VirtualSize;
+            }
             if (sectionSize < sizeof(uint64_t)) return false;
 
             BYTE* sectionData = (BYTE*)hModule + sectionHeader->VirtualAddress;
@@ -1453,7 +1425,6 @@ static bool initializePESection()
             pe_section_data = sectionData + sizeof(uint64_t); // Skip size (8)
             return true;
         }
-        sectionHeader++;
     }
 
     return false;
@@ -1469,6 +1440,21 @@ extern "C" uint8_t* Bun__getStandaloneModuleGraphPEData()
 {
     if (!initializePESection()) return nullptr;
     return pe_section_data;
+}
+
+#endif
+
+#if BUSE(HARDENED_MALLOC) && !ASAN_ENABLED
+
+// For C and C++ that has no allocator of WTF's (us_malloc_bytes). mi_free() frees them.
+extern "C" void* Bun__allocateBytes(size_t size)
+{
+    return bmalloc::MimallocDomains::tryMalloc(bmalloc::MimallocHeap::PrimitiveBytes, size);
+}
+
+extern "C" void* Bun__reallocateBytes(void* block, size_t size)
+{
+    return bmalloc::MimallocDomains::tryRealloc(bmalloc::MimallocHeap::PrimitiveBytes, block, size);
 }
 
 #endif

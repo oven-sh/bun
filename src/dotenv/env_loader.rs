@@ -199,10 +199,6 @@ impl Loader {
         self.get(upper)
     }
 
-    pub fn iterator(&mut self) -> <HashTable as ArrayHashMapExt>::Iterator<'_> {
-        self.map.iterator()
-    }
-
     pub fn has(&self, input: &[u8]) -> bool {
         let Some(value) = self.get(input) else {
             return false;
@@ -794,9 +790,9 @@ impl Loader {
                     E::EBUSY | E::EACCES => {
                         if !self.quiet {
                             bun_core::pretty_errorln!(
-                                "<r><red>{}<r> error loading {} file",
-                                bstr::BStr::new(err.name()),
-                                bstr::BStr::new(base)
+                                "<r><red>error<r><d>:<r> could not load {}: {}",
+                                bstr::BStr::new(base),
+                                bun_core::coreutils_error_map::Described(err.name()),
                             );
                         }
                         // prevent retrying
@@ -813,9 +809,9 @@ impl Loader {
             ReadEnvFile::ReadErr(err) => {
                 if !self.quiet {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> error loading {} file",
-                        bstr::BStr::new(err.name()),
-                        bstr::BStr::new(base)
+                        "<r><red>error<r><d>:<r> could not load {}: {}",
+                        bstr::BStr::new(base),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     );
                 }
             }
@@ -857,9 +853,9 @@ impl Loader {
             ReadEnvFile::ReadErr(err) => {
                 if !self.quiet {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> error loading {} file",
-                        bstr::BStr::new(err.name()),
-                        bstr::BStr::new(file_path)
+                        "<r><red>error<r><d>:<r> could not load {}: {}",
+                        bstr::BStr::new(file_path),
+                        bun_core::coreutils_error_map::Described(err.name()),
                     );
                 }
             }
@@ -874,12 +870,8 @@ impl Loader {
 }
 
 /// `O_NONBLOCK`: a blocking `open` of a FIFO named `.env` waits for a writer.
-#[cfg(unix)]
 const DEFAULT_ENV_FILE_OPEN_FLAGS: i32 =
     bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
-/// No `O_NONBLOCK`: an overlapped Windows handle cannot be read synchronously.
-#[cfg(not(unix))]
-const DEFAULT_ENV_FILE_OPEN_FLAGS: i32 = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
 
 /// Decides what happens to an env file that is not a regular file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1351,10 +1343,6 @@ impl Map {
         // Terminator: four trailing NUL u16s (already zero-initialized above).
         result.truncate(i + 4);
         result
-    }
-
-    pub fn iterator(&mut self) -> <HashTable as ArrayHashMapExt>::Iterator<'_> {
-        self.map.iterator()
     }
 
     #[inline]

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { basename, dirname, extname, join } from "path";
 
 async function run(cwd: string, cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, NO_COLOR: "1" }, stdout: "pipe", stderr: "pipe" });
@@ -10,7 +10,8 @@ async function run(cwd: string, cmd: string[]) {
 }
 
 const bun = (cwd: string, ...args: string[]) => run(cwd, [bunExe(), ...args]);
-const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
+const text = (path: string) => readFileSync(path, "utf8");
+const json = (path: string) => JSON.parse(text(path));
 const filesIn = (folder: string) =>
   readdirSync(folder, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
@@ -80,7 +81,7 @@ const packageJson = {
   main: "dist/index.js",
   types: "dist/index.d.ts",
   files: ["dist"],
-  scripts: { build: "bun compile --library" },
+  scripts: { build: "bun build --library" },
   workspaces: ["packages/*"],
   sideEffects: false,
   engines: { node: ">=18" },
@@ -97,10 +98,10 @@ const conditions = (stem: string) => ({
   default: `./${stem}.js`,
 });
 const untypedConditions = (stem: string) => ({ types: `./${stem}.d.ts`, default: `./${stem}.js` });
-const NO_TYPED_FILES_WITHOUT_BUNDLING =
-  "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --no-bundle yet\n";
+const NO_TYPED_FILES_WITHOUT_ESM =
+  "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --format other than esm yet\n";
 
-describe.concurrent("bun compile --library", () => {
+describe.concurrent("bun build --library", () => {
   test("writes JavaScript, declaration files and a package.json into dist", async () => {
     using dir = tempDir("library", {
       ...sources,
@@ -109,7 +110,7 @@ describe.concurrent("bun compile --library", () => {
       "LICENSE": "MIT\n",
       "NOTES.md": "",
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const dist = join(String(dir), "dist");
@@ -163,7 +164,7 @@ describe.concurrent("bun compile --library", () => {
     using dir = tempDir("library-unnamed", { "My Shapes!/x": "" });
     const project = join(String(dir), "My Shapes!");
     for (const [path, text] of Object.entries(sources)) await Bun.write(join(project, path), text);
-    const built = await bun(project, "compile", "--library", "src/index.ts", "--outdir", "out");
+    const built = await bun(project, "build", "--library", "src/index.ts", "--outdir", "out");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(project, "out/package.json"))).toEqual({
@@ -186,7 +187,7 @@ describe.concurrent("bun compile --library", () => {
       "src/tools/index.ts": `export const tool: string = "hammer";\n`,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts", "src/tools/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts", "src/tools/index.ts");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const written = json(join(String(dir), "dist/package.json"));
@@ -233,7 +234,7 @@ describe.concurrent("bun compile --library", () => {
       }),
       "app/app.mjs": `import { where } from "shapes/where";\nimport { double } from "shapes/more";\nconsole.log(where, double(2));\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr.split("\n").filter(line => line !== "")).toEqual([
       `warn: dist/package.json has no "require" condition for ".", because this build doesn't write ./dist/index.cjs`,
       `warn: dist/package.json is missing 2 conditions for "./where" (the first is "worker" > "import"), because this build doesn't write ./lib/worker.mjs`,
@@ -265,7 +266,7 @@ describe.concurrent("bun compile --library", () => {
       ...sources,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: "./src/extra.ts" }),
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
@@ -274,90 +275,178 @@ describe.concurrent("bun compile --library", () => {
     });
   });
 
-  test("--no-bundle: a package that imports itself by name finds the file that its own conditions choose", async () => {
-    using dir = tempDir("library-imports-itself", {
+  test("the declaration files name the files they import, and the package has every one of them", async () => {
+    using dir = tempDir("library-declaration-imports", {
       "tsconfig.json": tsconfig,
-      ...where,
-      "src/index.ts": `import { where } from "shapes/where";\nexport const place: string = "on the " + where;\n`,
-      "package.json": JSON.stringify({
-        name: "shapes",
-        version: "1.0.0",
-        exports: {
-          ".": "./src/index.ts",
-          "./where": { browser: "./src/where/browser.ts", default: "./src/where/server.ts" },
-        },
-      }),
-      "app/app.mjs": `import { place } from "shapes";\nconsole.log(place);\n`,
-    });
-    const built = await bun(String(dir), "compile", "--library", "--no-bundle");
-    expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_BUNDLING);
-    expect(built.exitCode).toBe(0);
-    expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
-      ".": untypedConditions("index"),
-      "./where": { browser: untypedConditions("where/browser"), default: untypedConditions("where/server") },
-      "./package.json": "./package.json",
-    });
-    cpSync(join(String(dir), "dist"), join(String(dir), "app/node_modules/shapes"), { recursive: true });
-    expect(await bun(join(String(dir), "app"), "app.mjs")).toEqual({
-      stdout: "on the server\n",
-      stderr: "",
-      exitCode: 0,
-    });
-    expect(await bun(join(String(dir), "app"), "--conditions=browser", "app.mjs")).toEqual({
-      stdout: "on the browser\n",
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
-  test("--no-bundle: every file is an entry point", async () => {
-    using dir = tempDir("library-no-bundle", {
-      ...sources,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `/// <reference path="./globals.d.ts" preserve="true" />
+import type { Options } from "./options";
+import data from "./data.json";
+import "./style.css";
+export { make } from "./make";
+export type { Options };
+export type Data = typeof data;
+export const name: string = data.name;
+export const size: GlobalSize = 1;
+`,
+      "src/css.d.ts": `declare module "*.css";
+`,
+      // A declaration file that the project wrote by hand, which imports another one.
+      "src/options.d.ts": `import type { Unit } from "./unit";
+export interface Options { unit: Unit }
+`,
+      "src/unit.d.ts": `export type Unit = "cm" | "in";
+`,
+      "src/globals.d.ts": `declare type GlobalSize = number;
+`,
+      "src/make.ts": `import type { Options } from "./options";
+export function make(options: Options): string {
+  return options.unit;
+}
+`,
+      "src/data.json": JSON.stringify({ name: "shapes" }),
+      "src/style.css": "a { color: red }\n",
     });
-    const built = await bun(
-      String(dir),
-      "compile",
-      "--library",
-      "--no-bundle",
-      "src/index.ts",
-      "src/area.ts",
-      "src/extra.ts",
-    );
-    expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_BUNDLING);
-    expect(built.exitCode).toBe(0);
-    expect(filesIn(join(String(dir), "dist"))).toEqual([
-      "area.d.ts",
-      "area.js",
-      "extra.d.ts",
-      "extra.js",
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const dist = join(String(dir), "dist");
+    expect(filesIn(dist)).toEqual([
+      "data.json.d.cts",
+      "globals.d.ts",
+      "index.aot.ts",
+      "index.css",
       "index.d.ts",
       "index.js",
+      "make.d.ts",
+      "options.d.ts",
       "package.json",
+      "unit.d.ts",
     ]);
-    const written = json(join(String(dir), "dist/package.json"));
-    expect(written.exports).toEqual({
-      ".": untypedConditions("index"),
-      "./area": untypedConditions("area"),
-      "./extra": untypedConditions("extra"),
-      "./package.json": "./package.json",
-    });
-    expect(written.main).toBe("./index.js");
+    const read = (name: string) => readFileSync(join(dist, name), "utf8");
+    // A reference names a declaration file; an import names the JavaScript file beside one.
+    expect(read("index.d.ts")).toBe(`/// <reference path="./globals.d.ts" preserve="true" />
+import type { Options } from "./options.js";
+import data from "./data.json.cjs";
+export { make } from "./make.js";
+export type { Options };
+export type Data = typeof data;
+export declare const name: string;
+export declare const size: GlobalSize;
+`);
+    expect(read("options.d.ts")).toBe(`import type { Unit } from "./unit.js";
+export interface Options { unit: Unit }
+`);
+    expect(read("data.json.d.cts")).toBe(`declare const value: {
+    name: string;
+};
+export = value;
+`);
+    expect(json(join(dist, "package.json")).files).toContain("data.json.d.cts");
   });
 
-  test("a source outside the root directory has no place for its declaration file", async () => {
+  test("a declaration file that nothing imports is left out", async () => {
+    using dir = tempDir("library-declaration-unused", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export const size: number = 1;
+`,
+      "src/unused.d.ts": `export type Unused = number;
+`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(filesIn(join(String(dir), "dist"))).toEqual(["index.aot.ts", "index.d.ts", "index.js", "package.json"]);
+  });
+
+  test("--format=cjs: the JavaScript names the exports that only the declaration file knows", async () => {
+    using dir = tempDir("library-commonjs-export-names", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, module: "commonjs", moduleResolution: "bundler" },
+      }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      // `module.exports = twice` leaves `factor` where nothing in the JavaScript names it.
+      "src/index.ts": `function twice(n: number): number {
+  return n * 2;
+}
+namespace twice {
+  export const factor = 2;
+}
+export = twice;
+`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/index.ts");
+    expect(built.stderr).toBe(NO_TYPED_FILES_WITHOUT_ESM);
+    expect(built.exitCode).toBe(0);
+    const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
+    expect(javascript).toEndWith(
+      `module.exports = twice;\n// Annotate the CommonJS export names for ESM import in node:\n0 && (exports.factor = null);\n`,
+    );
+  });
+
+  test("--format=cjs: the JavaScript names the exports of the hand-written .d.ts beside it", async () => {
+    using dir = tempDir("library-commonjs-hand-written-names", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/old.js": `function install(exported) {\n  exported.old = 1;\n}\ninstall(module.exports);\n`,
+      "src/old.d.ts": `export declare const old: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/old.js");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.old = null);\n`);
+  });
+
+  test("--format=cjs: the JavaScript does not name what export type * exports", async () => {
+    using dir = tempDir("library-commonjs-type-star", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export * from "./old.cjs";\nexport type * from "./types";\n`,
+      "src/old.cjs": `exports.old = 1;\n`,
+      "src/old.d.cts": `export declare const old: number;\n`,
+      "src/types.ts": `export class OnlyAType {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/index.ts");
+    expect(built.stderr).not.toContain("error");
+    expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toEndWith(`(module.exports = { old: null });\n`);
+  });
+
+  test("--format=cjs: the JavaScript does not name what a class with a namespace inherits", async () => {
+    using dir = tempDir("library-commonjs-inherited", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/old.js": `class Base {\n  static inherited() {}\n}\nclass Old extends Base {\n  static own() {}\n}\nmodule.exports = Old;\n`,
+      "src/old.d.ts": `declare class Base {\n  static inherited(): void;\n}\ndeclare class Old extends Base {}\ndeclare namespace Old {\n  function own(): void;\n}\nexport = Old;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", "src/old.js");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/old.js"), "utf8")).toEndWith(`\n0 && (exports.own = null);\n`);
+  });
+
+  test("the package has the declaration files in the output directory that the types import", async () => {
+    using dir = tempDir("library-already-in-outdir", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export type { A } from "../dist/a";\n`,
+      "dist/a.d.ts": `export type { B as A } from "./b.js";\n`,
+      "dist/b.d.ts": `export type B = 1;\n`,
+      "dist/unrelated.d.ts": `export type C = 1;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const { files } = json(join(String(dir), "dist/package.json"));
+    expect(files).toEqual(["a.d.ts", "b.d.ts", "index.aot.ts", "index.d.ts", "index.js"]);
+  });
+
+  test("a source outside the root directory has its declaration file inside the package", async () => {
     using dir = tempDir("library-outside-the-root", {
       "tsconfig.json": tsconfig,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       "src/index.ts": `export { shared } from "../shared/value";\n`,
       "shared/value.ts": `export const shared: number = 1;\n`,
     });
-    const refused = await bun(String(dir), "compile", "--library", "src/index.ts");
-    expect(refused.stderr).toBe(
-      `error: cannot write a declaration file for ${join(String(dir), "shared/value.ts")} because it is outside the root directory ${join(String(dir), "src")}. Pass --root to change it\n`,
-    );
-    expect(refused.exitCode).toBe(1);
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--root", ".");
+    const inside = await bun(String(dir), "build", "--library", "src/index.ts", "--outdir", "inside");
+    expect({ stderr: inside.stderr, exitCode: inside.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(existsSync(join(String(dir), "inside/_.._/shared/value.d.ts"))).toBe(true);
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--root", ".");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
@@ -365,6 +454,736 @@ describe.concurrent("bun compile --library", () => {
       "./package.json": "./package.json",
     });
     expect(existsSync(join(String(dir), "dist/shared/value.d.ts"))).toBe(true);
+  });
+
+  type Case = [string, string[], Record<string, string>, Record<string, string>, omittedExport?: string];
+  test.each<Case>([
+    [
+      "a hand-written .d.ts outside the root directory is written inside the package",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Options } from "../types/options";\n`,
+        "types/options.d.ts": `export type { Unit as Options } from "./unit";\n`,
+        "types/unit.d.ts": `export type Unit = "cm";\n`,
+      },
+      {
+        "_.._/types/options.d.ts": `export type { Unit as Options } from "./unit.js";\n`,
+        "_.._/types/unit.d.ts": `export type Unit = "cm";\n`,
+        "index.d.ts": `export type { Options } from "./_.._/types/options.js";\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for the JavaScript beside it",
+      ["src/index.ts", "src/old.js"],
+      {
+        "src/index.ts": `export { old, type Old } from "./old.js";\n`,
+        "src/old.js": `export const old = { a: 1 };\n`,
+        "src/old.d.ts": `export interface Old { a: number }\nexport declare const old: Old;\n`,
+      },
+      {
+        "index.d.ts": `export { old, type Old } from "./old.js";\n`,
+        "old.d.ts": `export interface Old { a: number }\nexport declare const old: Old;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for the JavaScript beside it, which nothing imports",
+      ["src/old.js"],
+      {
+        "src/old.js": `export const old = { a: 1 };\n`,
+        "src/old.d.ts": `export declare const old: import("./kind").Old;\n`,
+        "src/kind.d.ts": `export interface Old { a: number }\n`,
+      },
+      {
+        "kind.d.ts": `export interface Old { a: number }\n`,
+        "old.d.ts": `export declare const old: import("./kind.js").Old;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts with the name of a source gets another name",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `/// <reference path="./area.d.ts" preserve="true" />\nexport { area } from "./area";\nexport const size: Size = 1;\n`,
+        "src/area.ts": `export const area: number = 1;\n`,
+        "src/area.d.ts": `declare type Size = number;\n`,
+      },
+      {
+        "area-2.d.ts": `declare type Size = number;\n// Written by bun build for shapes from ../src/area.d.ts\n`,
+        "area.d.ts": `export declare const area: number;\n`,
+        "index.d.ts": `/// <reference path="./area-2.d.ts" preserve="true" />\nexport { area } from "./area.js";\nexport declare const size: Size;\n`,
+      },
+    ],
+    [
+      "a file that only a global imports is written if the types name it",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export const read = () => named;\n`,
+        "src/globals.d.ts": `declare const named: import("./named").Named;\ndeclare const unnamed: import("./unnamed").Unnamed;\n`,
+        "src/named.ts": `import { helper } from "./helper";\nexport interface Named { a: number }\nexport const one: number = helper;\n`,
+        "src/helper.ts": `export const helper: number = 1;\n`,
+        "src/unnamed.ts": `export interface Unnamed { a: number }\n`,
+      },
+      {
+        "index.d.ts": `export declare const read: () => import("./named.js").Named;\n`,
+        "named.d.ts": `export interface Named {\n    a: number;\n}\nexport declare const one: number;\n`,
+      },
+    ],
+    [
+      "a module that the project declares is written to a file, and one that is not installed keeps its name",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `/// <reference path="../types/untyped.d.ts" />\nexport type { Thing } from "untyped";\nexport type { Options } from "./options";\n`,
+        "src/options.d.ts": `import "optional-peer/augment";\nimport "./gone";\nexport interface Options { a: number }\n`,
+        "types/untyped.d.ts": `declare module "untyped" {\n  export interface Thing { a: number }\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { Thing } from "./untyped.js";\nexport type { Options } from "./options.js";\n`,
+        "options.d.ts": `import "optional-peer/augment";\nexport interface Options { a: number }\n`,
+        "untyped.d.ts": `export interface Thing { a: number }\nexport {};\n`,
+      },
+    ],
+    [
+      "a file stays a module without its import of a file that has no types",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `import "./theme";\nexport type { Options } from "./options";\nexport const one = 1;\n`,
+        "src/theme.ts": `import "./a.css";\nimport "./b.css";\ndeclare global {\n  interface Themed {}\n}\n`,
+        // `export {}` would keep Options in the file.
+        "src/options.d.ts": `import "./a.css";\ninterface Options { a: number }\n`,
+        "src/css.d.ts": `declare module "*.css";\n`,
+        "src/a.css": `a { color: red }\n`,
+        "src/b.css": `b { color: red }\n`,
+      },
+      {
+        "index.d.ts": `import "./theme.js";\nexport type { Options } from "./options.js";\nexport declare const one = 1;\n`,
+        "options.d.ts": `import "./options.js";\ninterface Options { a: number }\n`,
+        "theme.d.ts": `export {};\ndeclare global {\n    interface Themed {\n    }\n}\n// Written by bun build for shapes from ../src/theme.ts\n`,
+      },
+    ],
+    [
+      "a pattern that two files declare is written once, with the first of each name",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./icon.svg";\n`,
+        "src/icon.svg": `<svg />\n`,
+        "src/a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n`,
+        "src/b.d.ts": `declare module "*.svg" {\n  export const Component: () => null;\n  const src: URL;\n  export default src;\n}\n`,
+      },
+      {
+        "_.svg.d.ts": `/** Where it is. */\ndeclare const src: string;\nexport default src;\nexport const Component: () => null;\n`,
+        "a.d.ts": `declare module "*.svg" {\n  /** Where it is. */\n  const src: string;\n  export default src;\n}\n// Written by bun build for shapes from ../src/a.d.ts\n`,
+        "index.d.ts": `/// <reference path="./a.d.ts" preserve="true" />\nexport { default as url, type Component } from "./_.svg.js";\n`,
+      },
+    ],
+    [
+      "two files that declare a pattern can import the same names, and add to each other",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Icon } from "./icon.svg";\n`,
+        "src/a.d.ts": `declare module "*.svg" {\n  import D, { A } from "names";\n  export interface Icon { a: [A, D] }\n}\n`,
+        "src/b.d.ts": `declare module "*.svg" {\n  import D, { A, B as C } from "names";\n  export class Icon { b: [A, C, D] }\n}\n`,
+        "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+        "node_modules/names/index.d.ts": `export type A = 1;\nexport type B = 2;\nexport default interface D {}\n`,
+      },
+      {
+        "_.svg.d.ts": `import D, { A } from "names";\nexport interface Icon { a: [A, D] }\nimport { B as C } from "names";\nexport class Icon { b: [A, C, D] }\nexport {};\n`,
+        "index.d.ts": `export type { Icon } from "./_.svg.js";\n`,
+      },
+    ],
+    ...Object.entries({
+      "a private name means something else in each": [
+        `const a: 1;\n  export default a;`,
+        `const a: 2;\n  export { a as b };`,
+      ],
+      "one exports the private name of the other": [`const b: 1;\n  export default b;`, `export const b: 2;`],
+      "a private name hides a global from the other": [
+        `type Global = 1;\n  const a: Global;\n  export default a;`,
+        `export const b: Global;`,
+      ],
+      "both overload a function": [`export function b(a: string): 1;`, `export function b(a: number): 2;`],
+      "one adds a type to the export = of the other": [`const a: { a: 1 };\n  export = a;`, `export interface b {}`],
+      "a statement declares a second default": [
+        `const a: 1;\n  export default a;\n  export const b: 2;`,
+        `export default function c(): void;`,
+      ],
+    }).map(([how, blocks]): Case => [
+      `two blocks of a pattern are not written to one file if ${how}`,
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "src/index.ts": `export type { b } from "./icon.svg";\n`,
+        "src/svg.d.ts": blocks.map(block => `declare module "*.svg" {\n  ${block}\n}\n`).join(""),
+        "src/globals.d.ts": `type Global = 2;\ntype Uses = Global;\n`,
+      },
+      { "index.d.ts": `export type { b } from "./icon.svg";\n` },
+    ]),
+    [
+      "--format=cjs: a file that forwards does not name what stripInternal leaves out",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, stripInternal: true },
+        }),
+        "src/index.ts": `export type * from "./shape";\n/** @internal */\nexport const hidden = 1;\nexport const shown = 1;\n`,
+        "src/shape.ts": `export class Shape {}\n`,
+      },
+      {
+        "index-2.d.ts": `export type * from "./shape.js";\nexport declare const shown = 1;\n`,
+        "index.d.ts": `export { shown } from "./index-2.js";\nexport type { Shape } from "./index-2.js";\n`,
+        "shape.d.ts": `export declare class Shape {\n}\n`,
+      },
+    ],
+    [
+      "an export of a pattern does not hide a global from another global",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { b } from "./icon.svg";\n`,
+        "src/svg.d.ts": `declare module "*.svg" {\n  export type Global = 1;\n  export const b: Uses;\n}\n`,
+        "src/globals.d.ts": `type Global = 2;\ntype Uses = Global;\n`,
+      },
+      {
+        "_.svg.d.ts": `export type Global = 1;\nexport const b: Uses;\nexport {};\nimport { Uses } from "./globals.globals.js";\n`,
+        "globals.globals.d.ts": `export type Global = 2;\nexport type Uses = Global;\n`,
+        "index.d.ts": `export type { b } from "./_.svg.js";\n`,
+      },
+    ],
+    [
+      "a name that only a package's pattern matches is left to the application",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["host/client"] },
+        }),
+        "src/index.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n  interface Routes { a: 1 }\n}\n`,
+        "node_modules/host/client.d.ts": `declare module "v:*" {\n  interface Routes {}\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { Routes } from "v:routes";\ndeclare module "v:routes" {\n    interface Routes {\n        a: 1;\n    }\n}\n// Written by bun build for shapes from ../src/index.ts\n`,
+      },
+    ],
+    [
+      "--format=cjs: a file with export = has the format of the package",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "src/index.ts": `export type { default as Whole } from "./whole";\n`,
+        "src/whole.d.ts": `declare class Whole {}\nexport = Whole;\n`,
+      },
+      {
+        "index.d.ts": `export type { default as Whole } from "./whole.js";\n`,
+        "whole.d.ts": `declare class Whole {}\nexport = Whole;\n`,
+      },
+    ],
+    [
+      "a match of a pattern that is augmented gets a file of its own",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { A } from "v:a";\nexport type { A as B } from "v:b";\ndeclare module "v:a" {\n  interface A { b: 2 }\n}\n`,
+        "src/v.d.ts": `declare module "v:*" {\n  interface A { a: 1 }\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { A } from "./v__-2.js";\nexport type { A as B } from "./v__.js";\ndeclare module "./v__-2.js" {\n    interface A {\n        b: 2;\n    }\n}\n// Written by bun build for shapes from ../src/index.ts\n`,
+        "v__-2.d.ts": `export interface A { a: 1 }\nexport {};\n`,
+        "v__.d.ts": `export interface A { a: 1 }\nexport {};\n`,
+      },
+    ],
+    ...["dist", "lib"].map((earlier): Case => [
+      `the name of the package, which leads to an earlier build in ${earlier}, leads to this build`,
+      ["index.ts", "plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["*.ts"] }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: `./${earlier}/index.js` }),
+        "index.ts": `export interface Shape {}\n`,
+        "plugin.ts": `export type { Shape } from "shapes";\n`,
+        [`${earlier}/index.d.ts`]: `export interface Shape { earlier: true }\n`,
+      },
+      {
+        "index.d.ts": `export interface Shape {\n}\n`,
+        "plugin.d.ts": `export type { Shape } from "${earlier === "dist" ? "./index.js" : "shapes"}";\n`,
+      },
+    ]),
+    ...[
+      ["index.ts", "out/", "shapes"],
+      ["a/index.ts", "", "./lib/index.js"],
+    ].map(([main, folder, specifier]): Case => [
+      `the name of the package follows the source, ${main}, and not --entry-naming`,
+      [`--entry-naming=${folder}[name].js`, main, "plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["*.ts", "a"] }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: "./lib/index.js" }),
+        [main]: `export interface Shape {}\n`,
+        "plugin.ts": `export type { Shape } from "shapes";\n`,
+        "lib/index.d.ts": `export interface Shape { earlier: true }\n`,
+      },
+      {
+        [`${folder}index.d.ts`]: `export interface Shape {\n}\n`,
+        ...(specifier !== "shapes" && { "lib/index.d.ts": `export interface Shape { earlier: true }\n` }),
+        [`${folder}plugin.d.ts`]: `export type { Shape } from "${specifier}";\n`,
+      },
+      specifier === "shapes" ? "" : ".",
+    ]),
+    ...(
+      [
+        ["shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true, ""],
+        ["@acme/shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true, ""],
+        ["shapes", "/plugin", { "./*": "./lib/*.js" }, true, "./*"],
+        ["shapes", "/extra", { "./extra": { types: "./lib/plugin.d.ts", default: "./src/plugin.ts" } }, true, ""],
+        ["shapes", "/extra", { "./extra": "./lib/plugin.js" }, false, "./extra"],
+        ["shapes", "", { ".": "./lib/plugin.js", "./all": "./src/index.ts" }, false, "."],
+      ] as const
+    ).map(([name, subpath, exports, stays, omitted]): Case => [
+      `"${name}${subpath}" ${stays ? "stays" : "does not stay"} with the exports ${JSON.stringify(exports)}`,
+      ["src/index.ts", "src/plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src"] }),
+        "package.json": JSON.stringify({ name, version: "1.0.0", exports }),
+        "src/index.ts": `export type { Shape } from "${name}${subpath}";\n`,
+        "src/plugin.ts": `export interface Shape {}\n`,
+        "lib/plugin.d.ts": `export interface Shape { earlier: true }\n`,
+      },
+      {
+        ...(!stays && { "_.._/lib/plugin.d.ts": `export interface Shape { earlier: true }\n` }),
+        "index.d.ts": `export type { Shape } from "${stays ? name + subpath : "./_.._/lib/plugin.js"}";\n`,
+        "plugin.d.ts": `export interface Shape {\n}\n`,
+      },
+      omitted,
+    ]),
+    [
+      "the name of a package among the sources does not stay",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Shape } from "./inner/shape";\n`,
+        "src/inner/package.json": JSON.stringify({ name: "inner", exports: "./main.js" }),
+        "src/inner/shape.ts": `export type { Shape } from "inner";\n`,
+        "src/inner/main.d.ts": `export interface Shape {}\n`,
+      },
+      {
+        "index.d.ts": `export type { Shape } from "./inner/shape.js";\n`,
+        "inner/main.d.ts": `export interface Shape {}\n`,
+        "inner/shape.d.ts": `export type { Shape } from "./main.js";\n`,
+      },
+    ],
+    [
+      "a file with a default export keeps its format, although an .mts file takes the module for the default",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            ...JSON.parse(tsconfig).compilerOptions,
+            module: "nodenext",
+            moduleResolution: "nodenext",
+          },
+        }),
+        "src/index.ts": `export type { default as B } from "./b.js";\nexport type * from "./m.mjs";\n`,
+        "src/m.mts": ["a", "b", "c"].map(name => `export type { default as ${name} } from "./${name}.js";\n`).join(""),
+        "src/a.ts": `export default class A {}\n`,
+        "src/b.d.ts": `export default class B {}\n`,
+        "src/c.d.ts": `export default class C {}\n`,
+      },
+      {
+        "a.d.ts": `export default class A {\n}\n`,
+        "b.d.ts": `export default class B {}\n`,
+        "c.d.cts": `export default class C {}\n`,
+        "index.d.ts": `export type { default as B } from "./b.js";\nexport type * from "./m.js";\n`,
+        "m.d.ts": `export type { default as a } from "./a.js";\nexport type { default as b } from "./b.js";\nexport type { default as c } from "./c.cjs";\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for JavaScript whose types can't be inferred",
+      ["src/index.ts", "src/old.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { old: ["./src/old.js"] } },
+        }),
+        "src/index.ts": `import "old";\nexport const one = 1;\n`,
+        "src/old.js": `export const make = () => class {\n  #a = 1;\n};\n`,
+        "src/old.d.ts": `export declare const make: () => new () => object;\n`,
+      },
+      {
+        "index.d.ts": `import "./old.js";\nexport declare const one = 1;\n`,
+        "old.d.ts": `export declare const make: () => new () => object;\n`,
+      },
+    ],
+    [
+      "a hand-written .d.ts counts for a script that declares the same globals",
+      ["src/old.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, checkJs: true, strict: false },
+          include: ["src/*.js"],
+        }),
+        "src/old.js": `const old = 1;\nclass Old {}\nglobalThis.both = [old, Old];\n`,
+        "src/old.d.ts": `declare const old: number;\ndeclare class Old {}\n`,
+      },
+      {
+        "old-2.d.ts": `declare const old: number;\ndeclare class Old {}\n// Written by bun build for shapes from ../src/old.d.ts\n`,
+        "old.d.ts": `import "./old-2.js";\nexport {};\n// Written by bun build, like the JavaScript beside it, for shapes from ../src/old.js\n`,
+      },
+    ],
+    [
+      "a .d.ts that only has globals does not count for the module beside it",
+      ["src/index.js"],
+      {
+        "src/index.js": `export const old = 1;\n`,
+        "src/index.d.ts": `declare module "*.css";\n`,
+      },
+      { "index.d.ts": `export declare const old = 1;\n` },
+    ],
+    [
+      "a .d.ts that only has globals counts for a module that exports nothing",
+      ["index.js"],
+      {
+        "index.js": `import "./other.js";\nglobalThis.old = 1;\n`,
+        "other.js": `export {};\n`,
+        "index.d.ts": `declare var old: number;\n`,
+      },
+      {
+        "index-2.d.ts": `declare var old: number;\n// Written by bun build for shapes from ../index.d.ts\n`,
+        "index.d.ts": `import "./index-2.js";\nexport {};\n// Written by bun build, like the JavaScript beside it, for shapes from ../index.js\n`,
+      },
+    ],
+    ...["src", "lib"].map((root): Case => [
+      `a declare module with the name of an entry point in ${root} has its types`,
+      [`${root}/index.js`, `${root}/extra.js`],
+      {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", types: "shapes.d.ts" }),
+        [`${root}/index.js`]: `export const area = size => size;\n`,
+        [`${root}/extra.js`]: `module.exports = size => size;\n`,
+        "shapes.d.ts": `type Size = number;\ndeclare module "shapes" {\n  export function area(size: Size): number;\n}\ndeclare module "shapes/extra" {\n  import { area } from "shapes";\n  const twice: typeof area;\n  export default twice;\n}\n`,
+      },
+      {
+        "_.._/shapes.globals.d.cts": `export type Size = number;\n`,
+        "extra.d.ts": `import value = require("./shapes_extra.cjs");\nexport default value.default;\n`,
+        "index.d.ts": `export * from "./shapes.cjs";\n`,
+        "shapes.d.cts": `export function area(size: Size): number;\nexport {};\nimport { Size } from "./_.._/shapes.globals.cjs";\n`,
+        "shapes_extra.d.cts": `import { area } from "./shapes.cjs";\ndeclare const twice: typeof area;\nexport default twice;\n`,
+      },
+    ]),
+    ...[
+      ["shapes/lib/b", undefined],
+      ["shapes/c", { ".": "./lib/index.js", "./c": "./lib/b.js" }],
+    ].map(([name, exports]): Case => [
+      `declare module "${name}" has the types of the file that the name leads to`,
+      ["lib/index.js", "lib/b.js"],
+      {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", types: "shapes.d.ts", exports }),
+        "lib/index.js": `export const a = 1;\n`,
+        "lib/b.js": `export const b = 1;\n`,
+        "shapes.d.ts": `declare module "${name}" {\n  export const b: number;\n}\n`,
+      },
+      {
+        "b.d.ts": `export const b: number;\nexport {};\n`,
+        "index.d.ts": `export declare const a = 1;\n`,
+      },
+    ]),
+    ...[`declare module "shapes";\n`, `declare module "*" {\n  const a: 2;\n}\n`].map((declared): Case => [
+      `${declared.split(/[;{]/)[0].trim()} does not have the types of an entry point`,
+      ["index.js"],
+      { "index.js": `export const a = 1;\n`, "index.d.ts": declared },
+      { "index.d.ts": `export declare const a = 1;\n` },
+    ]),
+    [
+      "a source outside the root directory that is not in the bundle is written inside the package",
+      ["src/old.js"],
+      {
+        "src/old.js": `export const old = 1;\n`,
+        "src/old.d.ts": `export declare const old: import("../shared/kind").Old;\n`,
+        "shared/kind.ts": `export type Old = number;\n`,
+      },
+      {
+        "_.._/shared/kind.d.ts": `export type Old = number;\n`,
+        "old.d.ts": `export declare const old: import("./_.._/shared/kind.js").Old;\n`,
+      },
+    ],
+    [
+      "the name of the package can lead to a file that is bundled",
+      ["src/index.ts"],
+      {
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          exports: { ".": "./src/index.ts", "./*": "./src/*.js" },
+        }),
+        "src/index.ts": `export { old } from "shapes/old";\n`,
+        "src/old.js": `export const old = 1;\n`,
+        "src/old.d.ts": `export declare const old: number;\n`,
+      },
+      { "index.d.ts": `export { old } from "./old.js";\n`, "old.d.ts": `export declare const old: number;\n` },
+      "./*",
+    ],
+    [
+      "the name of the package can lead to a hand-written .d.ts",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { "shapes/*": ["./src/*"] } },
+        }),
+        "src/index.ts": `export type { Unit } from "shapes/unit";\n`,
+        "src/unit.d.ts": `export type Unit = "cm";\n`,
+      },
+      { "index.d.ts": `export type { Unit } from "./unit.js";\n`, "unit.d.ts": `export type Unit = "cm";\n` },
+    ],
+    ...["import Shape", "export *"].map((statement): Case => [
+      `the name of the package can lead to a source that no file imports: ${statement}`,
+      ["src/index.ts", "src/plugin.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", types: "./src/index.ts" }),
+        "src/index.ts": `export default class Shape {}\n`,
+        "src/plugin.js": `export const plugin = 1;\n`,
+        "src/plugin.d.ts": `${statement} from "shapes";\nexport declare const plugin: number;\n`,
+      },
+      {
+        "index.d.ts": `export default class Shape {\n}\n`,
+        "plugin.d.ts": `${statement} from "./index.js";\nexport declare const plugin: number;\n`,
+      },
+    ]),
+    [
+      "a pattern can name a file which its package does not export",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["images/client"] },
+        }),
+        "src/index.ts": `export type { Image } from "./a.png";\n`,
+        "node_modules/images/package.json": JSON.stringify({
+          name: "images",
+          exports: { "./client": "./client.d.ts" },
+        }),
+        "node_modules/images/client.d.ts": `declare module "*.png" {\n  type Image = import("./image").Image;\n}\n`,
+        "node_modules/images/image.d.ts": `export interface Image { src: string }\n`,
+      },
+      {
+        "_.png.d.ts": `export type Image = import("./_node_modules/images/image.js").Image;\nexport {};\n`,
+        "_node_modules/images/image.d.ts": `export interface Image { src: string }\n`,
+        "index.d.ts": `export type { Image } from "./_.png.js";\n`,
+      },
+    ],
+    [
+      "an import of what is bundled and has no types is left out",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { "@/*": ["./src/*"] } },
+        }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { external: "*" } }),
+        "src/index.ts": `import "@/own.js";\nimport "bundled";\nimport "declared";\nimport "external";\nexport const one = 1;\n`,
+        "src/declared.d.ts": `declare module "declared";\n`,
+        "src/own.js": `globalThis.own = 1;\n`,
+        "node_modules/bundled/index.js": `globalThis.bundled = 1;\n`,
+        "node_modules/declared/index.js": `globalThis.declared = 1;\n`,
+        "node_modules/external/index.js": `globalThis.external = 1;\n`,
+      },
+      { "index.d.ts": `import "external";\nexport declare const one = 1;\n` },
+    ],
+    [
+      "patterns that get the same name, or the name of a source, are written to a file each",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { A } from "v:a";\nexport type { B } from "v/b";\nexport { c } from "./v__";\n`,
+        "src/v__.ts": `export const c = 1;\n`,
+        "src/patterns.d.ts": `declare module "v:*" {\n  type A = 1;\n}\ndeclare module "v/*" {\n  type B = 2;\n}\n`,
+      },
+      {
+        "index.d.ts": `export type { A } from "./v__-3.js";\nexport type { B } from "./v__-2.js";\nexport { c } from "./v__.js";\n`,
+        "v__-2.d.ts": `export type B = 2;\nexport {};\n`,
+        "v__-3.d.ts": `export type A = 1;\nexport {};\n`,
+        "v__.d.ts": `export declare const c = 1;\n`,
+      },
+    ],
+    [
+      "a pattern gets the globals that a declaration file can have",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true },
+        }),
+        "src/index.ts": `export type { Both } from "./icon.svg";\n`,
+        "src/svg.d.ts": `declare module "*.svg" {\n  type Both = [InComment, InScript];\n}\n`,
+        "src/comment.js": `/** @typedef {number} InComment */\n`,
+        "src/script.ts": `#!/usr/bin/env bun\ntype InScript = number;\n`,
+      },
+      {
+        "_.svg.d.ts": `export type Both = [InComment, InScript];\nexport {};\nimport { InScript } from "./script.globals.js";\n`,
+        "index.d.ts": `export type { Both } from "./_.svg.js";\n`,
+        "script.globals.d.ts": `export type InScript = number;\n`,
+      },
+    ],
+    [
+      "a file of another project is not checked again with a file that only a global imports",
+      ["a/index.ts", "b/index.ts"],
+      {
+        "a/tsconfig.json": tsconfig,
+        "a/index.ts": `export { loose } from "../b/index";\nexport const read = () => named;\n`,
+        "a/globals.d.ts": `declare const named: import("./named").Named;\n`,
+        "a/named.ts": `export interface Named {}\n`,
+        "b/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false },
+        }),
+        "b/index.ts": `export function loose(value) {\n  return value;\n}\n`,
+      },
+      {
+        "a/index.d.ts": `export { loose } from "../b/index.js";\nexport declare const read: () => import("./named.js").Named;\n`,
+        "a/named.d.ts": `export interface Named {\n}\n`,
+        "b/index.d.ts": `export declare function loose(value: any): any;\n`,
+      },
+    ],
+    [
+      "--splitting: a file that import() loads is no entry point",
+      ["--splitting", "src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, module: "preserve", allowJs: true },
+        }),
+        "src/index.ts": `export const load = (): unknown => import("./lazy.js");\nexport type { default as Lazy } from "./lazy.js";\n`,
+        "src/lazy.js": `module.exports = 1;\n`,
+      },
+      {
+        "index.d.ts": `export declare const load: () => unknown;\nexport type { default as Lazy } from "./lazy.cjs";\n`,
+        "lazy.d.cts": `declare const _exports = 1;\nexport = _exports;\n`,
+      },
+    ],
+    [
+      "the files have the format of the bundle, whatever the extension of their source",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export { text as a } from "./a.mjs";\nexport { text as b } from "./b.cjs";\n`,
+        "src/a.mts": `export { default as text } from "./note.txt";\n`,
+        "src/b.cts": `export { default as text } from "./note.txt";\n`,
+        "src/note.txt": `note\n`,
+        "src/txt.d.ts": `declare module "*.txt" {\n  const text: string;\n  export default text;\n}\n`,
+      },
+      {
+        "_.txt.d.ts": `declare const text: string;\nexport default text;\n`,
+        "a.d.ts": `export { default as text } from "./_.txt.js";\n`,
+        "b.d.ts": `export { default as text } from "./_.txt.js";\n`,
+        "index.d.ts": `export { text as a } from "./a.js";\nexport { text as b } from "./b.js";\n`,
+      },
+    ],
+    [
+      "the files of a referenced project are written once",
+      ["src/index.ts", "core/src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src"], references: [{ path: "core" }] }),
+        "src/index.ts": `import { make } from "../core/src/index";\nexport const made = make();\nexport { make };\n`,
+        "core/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, composite: true, noEmit: false, outDir: "lib" },
+          include: ["src"],
+        }),
+        "core/src/index.ts": `import type { Made } from "./made";\nexport const make = (): Made => ({ a: 1 });\n`,
+        "core/src/made.ts": `export type Made = { a: import("./unit").Unit };\n`,
+        "core/src/unit.d.ts": `export type Unit = number;\n`,
+      },
+      {
+        "core/src/index.d.ts": `import type { Made } from "./made.js";\nexport declare const make: () => Made;\n`,
+        "core/src/made.d.ts": `export type Made = {\n    a: import("./unit.js").Unit;\n};\n`,
+        "core/src/unit.d.ts": `export type Unit = number;\n`,
+        "src/index.d.ts": `import { make } from "../core/src/index.js";\nexport declare const made: import("../core/src/made.js").Made;\nexport { make };\n`,
+      },
+    ],
+    [
+      "a file that only a global imports is checked in the project that has the global",
+      ["src/index.ts"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false },
+          include: ["src"],
+        }),
+        "src/index.ts": `export const read = () => named;\n`,
+        "src/globals.d.ts": `declare const named: typeof import("../packages/other/named").named;\n`,
+        "packages/other/package.json": JSON.stringify({ name: "other" }),
+        "packages/other/named.ts": `export class Named {}\nexport function named(loose): Named {\n  return loose;\n}\n`,
+      },
+      {
+        "_.._/packages/other/named.d.ts": `export declare class Named {\n}\nexport declare function named(loose: any): Named;\n`,
+        "index.d.ts": `export declare const read: () => typeof import("./_.._/packages/other/named.js").named;\n`,
+      },
+    ],
+  ])("%s", async (_, entryPoints, files, expected, omitted = "") => {
+    using dir = tempDir("library-declarations", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      ...files,
+    });
+    const built = await bun(String(dir), "build", "--library", ...entryPoints);
+    const stderr =
+      (entryPoints.includes("--format=cjs") ? NO_TYPED_FILES_WITHOUT_ESM : "") +
+      (omitted && `warn: dist/package.json has no "${omitted}" export, because no entry point builds it\n`);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr, exitCode: 0 });
+    const dist = join(String(dir), "dist");
+    const declarations = filesIn(dist).filter(path => /\.d\.[cm]?ts$/.test(path));
+    expect(Object.fromEntries(declarations.map(path => [path, readFileSync(join(dist, path), "utf8")]))).toEqual(
+      expected,
+    );
+  });
+
+  test("a pattern of a linked package names what it imports by the name of the package", async () => {
+    const real = "node_modules/.bun/images@1.0.0/node_modules/images";
+    using dir = tempDir("library-pattern-of-linked-package", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, types: ["images/types/global"] },
+      }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", peerDependencies: { images: "*" } }),
+      "src/index.ts": `export type { Image } from "./a.png";\n`,
+      [`${real}/package.json`]: JSON.stringify({ name: "images", version: "1.0.0" }),
+      [`${real}/types/global.d.ts`]: `declare module "*.png" {\n  type Image = import("../image").Image;\n}\n`,
+      [`${real}/image.d.ts`]: `export interface Image { src: string }\n`,
+    });
+    symlinkSync(join(String(dir), real), join(String(dir), "node_modules/images"), "junction");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "dist/_.png.d.ts"), "utf8")).toBe(
+      `export type Image = import("images/image.js").Image;\nexport {};\n`,
+    );
+  });
+
+  test("the link of a workspace leads to the files of the package itself", async () => {
+    const imports = (...names: string[]) => names.map(it => `export type * from "${it}";\n`).join("");
+    using dir = tempDir("library-linked-to-itself", {
+      "node_modules": {},
+      "shapes/tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src/index.ts"] }),
+      "shapes/package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "shapes/src/index.ts": imports("shapes/plugin", "shapes/dist/plugin", "shapes/src/area", "shapes/unit"),
+      "shapes/src/plugin.ts": `export type Plugin = 1;\n`,
+      "shapes/src/area.ts": `export type Area = 1;\n`,
+      "shapes/plugin.d.ts": `export type Stub = 1;\n`,
+      "shapes/dist/plugin.d.ts": `export type Earlier = 1;\n`,
+      "shapes/unit.d.ts": `export type Unit = 1;\n`,
+    });
+    const shapes = join(String(dir), "shapes");
+    symlinkSync(shapes, join(String(dir), "node_modules/shapes"), "junction");
+    const built = await bun(shapes, "build", "--library", "src/index.ts", "src/plugin.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(text(join(shapes, "dist/index.d.ts"))).toBe(
+      imports("shapes/plugin", "./plugin.js", "./area.js", "./_.._/unit.js"),
+    );
+    expect(filesIn(join(shapes, "dist")).filter(it => it.endsWith(".d.ts"))).toEqual([
+      "_.._/unit.d.ts",
+      "area.d.ts",
+      "index.d.ts",
+      "plugin.d.ts",
+    ]);
+  });
+
+  test("a type error in a file that only a global imports fails the build", async () => {
+    using dir = tempDir("library-error-behind-global", {
+      "tsconfig.json": tsconfig,
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "src/index.ts": `export const read = () => named;\n`,
+      "src/globals.d.ts": `declare const named: import("./named").Named;\n`,
+      "src/named.ts": `export interface Named { a: number }\nexport const wrong: number = "";\n`,
+    });
+    const refused = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect(refused.stderr.match(/^error: TS\d+/gm)).toEqual(["error: TS2322"]);
+    expect(refused.exitCode).toBe(1);
   });
 
   test("dependencies and peerDependencies stay imports, devDependencies are bundled", async () => {
@@ -392,7 +1211,7 @@ describe.concurrent("bun compile --library", () => {
       "node_modules/dep/inner.js": `export const inner = "from dep/inner";\n`,
       "node_modules/dep/inner.d.ts": `export declare const inner: string;\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -423,7 +1242,7 @@ describe.concurrent("bun compile --library", () => {
       "node_modules/react/jsx-runtime.js": `export const jsx = () => null, jsxs = jsx, jsxDEV = jsx, Fragment = null;\n`,
       "node_modules/react/jsx-runtime.d.ts": `export declare function jsx(type: unknown, props: unknown): null;\nexport declare const jsxs: typeof jsx, jsxDEV: typeof jsx, Fragment: null;\nexport declare namespace JSX { type Element = null; interface IntrinsicElements { div: {} } }\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -443,7 +1262,7 @@ describe.concurrent("bun compile --library", () => {
         bin: { shapes: "./src/cli.ts", built: "dist/cli.js", other: "./bin/other.js" },
       }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/cli.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/cli.ts");
     expect(built.stderr).toBe(
       `warn: dist/package.json has no "other" bin, because ./bin/other.js is not an entry point\n`,
     );
@@ -467,7 +1286,7 @@ describe.concurrent("bun compile --library", () => {
         },
       }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built.stderr.split("\n").filter(line => line !== "")).toEqual([
       `warn: dist/package.json has no "./extra" export, because no entry point builds it`,
       `warn: dist/package.json has no "./style.css" export, because no entry point builds it`,
@@ -482,7 +1301,7 @@ describe.concurrent("bun compile --library", () => {
       ...sources,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
     });
-    expect(await bun(String(dir), "compile", "--library", "--outdir", ".")).toEqual({
+    expect(await bun(String(dir), "build", "--library", "--outdir", ".")).toEqual({
       stdout: "",
       stderr: `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${String(dir)}). Use a folder inside it, such as --outdir=dist\n`,
       exitCode: 1,
@@ -509,7 +1328,7 @@ describe.concurrent("bun compile --library", () => {
       "package.json": JSON.stringify({ name: "finds", version: "1.0.0", ...fields }),
       ...files,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     expect(readFileSync(join(String(dir), `dist/${stem}.js`), "utf8")).toContain("const from = ");
@@ -519,8 +1338,196 @@ describe.concurrent("bun compile --library", () => {
     });
   });
 
+  test.each<[string, unknown, unknown]>([
+    [
+      "get a default if Node.js finds nothing for require()",
+      { import: "./src/a.js", browser: "./src/b.js" },
+      { exports: { ".": { import: "a", browser: "b", default: "a" } }, main: "./a.js" },
+    ],
+    [
+      "get a default if Node.js finds nothing at all",
+      { browser: "./src/a.js", worker: "./src/b.js" },
+      { exports: { ".": { browser: "a", worker: "b", default: "b" } }, main: "./b.js" },
+    ],
+    [
+      "get types if only TypeScript finds nothing",
+      { browser: "./src/a.js", node: "./src/b.js" },
+      { exports: { ".": { browser: "a", node: "b", types: "./a.d.ts" } }, main: "./b.js" },
+    ],
+    [
+      "say where the search goes on",
+      { node: { import: "./src/a.js", development: "./src/b.js" }, default: "./src/c.js" },
+      { exports: { ".": { node: { import: "a", development: "b", default: "c" }, default: "c" } }, main: "./a.js" },
+    ],
+    [
+      "lose the types that they name",
+      { types: { import: "./t.d.mts" }, "types@>=5": "./t.d.ts", node: "./src/a.js", default: "./src/b.js" },
+      { exports: { ".": { node: "a", default: "b" } }, main: "./a.js" },
+    ],
+    [
+      "get typesVersions if a subpath isn't the path of its file",
+      { ".": "./src/a.js", "./b": "./src/b.js", "./x/y": "./src/c.js" },
+      {
+        exports: { ".": "a", "./b": "b", "./x/y": "c" },
+        main: "./a.js",
+        typesVersions: { "*": { "x/y": ["./c.d.ts"] } },
+      },
+    ],
+  ])("exports %s", async (_, exports, expected) => {
+    using dir = tempDir("library-conditions", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports }),
+      ...Object.fromEntries(["a", "b", "c"].map(name => [`src/${name}.js`, `export const from = "${name}";\n`])),
+    });
+    const built = await bun(String(dir), "build", "--library", ...JSON.stringify(exports).match(/src\/\w\.js/g)!);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const written = JSON.parse(readFileSync(join(String(dir), "dist/package.json"), "utf8"), (_, value) => {
+      const stem = /^\.\/(\w)\.js$/.exec(value?.default)?.[1];
+      return stem && Bun.deepEquals(value, untypedConditions(stem)) ? stem : value;
+    });
+    delete written.exports["./package.json"];
+    const { main, typesVersions } = written;
+    expect(JSON.stringify({ exports: written.exports, main, typesVersions })).toBe(JSON.stringify(expected));
+  });
+
+  test.each<[string, object, Record<string, string>]>([
+    [`"." is what module names`, { module: "src/b.js", main: "src/a.js" }, { ".": "b", "./a": "a" }],
+    [`"." is what main names`, { module: "esm/built.js", main: "src/b.js" }, { ".": "b", "./a": "a" }],
+    [`"." is what main names without an extension`, { main: "src/b" }, { ".": "b", "./a": "a" }],
+    [
+      `there is no "." if exports has none`,
+      { main: "src/b.js", exports: { "./x": "./src/a.js" } },
+      { "./x": "a", "./b": "b" },
+    ],
+    [
+      "a subpath is the entry point beside its types",
+      { exports: { ".": "./src/a.js", "./x": { types: "./src/b.d.ts", default: "./built.js" } } },
+      { ".": "a", "./x": "b" },
+    ],
+  ])("%s", async (_, fields, expected) => {
+    using dir = tempDir("library-main", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", ...fields }),
+      "src/a.js": `export const a = 1;\n`,
+      "src/b.js": `export const b = 1;\n`,
+      "src/b.d.ts": `export declare const b: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/a.js", "src/b.js");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(json(join(String(dir), "dist/package.json")).exports).toEqual({
+      ...Object.fromEntries(Object.entries(expected).map(([subpath, stem]) => [subpath, untypedConditions(stem)])),
+      "./package.json": "./package.json",
+    });
+  });
+
+  test.each<[string, object, string, "copied" | "ignored", otherFile?: string]>([
+    ["index.js", { types: "types/index.d.ts" }, "types/index.d.ts", "copied"],
+    ["a.js", { main: "a.js" }, "index.d.ts", "copied"],
+    ["lib/a.js", { main: "lib/a", types: "a.d.ts" }, "a.d.ts", "copied"],
+    ["lib/index.js", { main: "./lib/", types: "a.d.ts" }, "a.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types" }, "types/index.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types/a" }, "types/a.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types/a.js" }, "types/a.d.ts", "copied"],
+    ["source/a.js", { main: "dist/a.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["source/a.js", { exports: { "./b": { types: "./b.d.ts", default: "./dist/a.mjs" } } }, "b.d.ts", "copied"],
+    ["src/index.js", { types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["src/index.js", { main: "lib/built.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["lib/index.js", { main: "build/shapes.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["lib/index.js", { main: "index.js", types: "index.d.ts" }, "index.d.ts", "copied", "index.js"],
+    ["src/shapes.js", { main: "shapes.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["src/a.js", { exports: { "./a.js": { types: "./b.d.ts", default: "./es/b.js" } } }, "b.d.ts", "copied"],
+    [
+      "src/a.js",
+      { exports: { "./a": { import: { types: "./a.d.mts", default: "./es/b.mjs" } } } },
+      "a.d.mts",
+      "copied",
+    ],
+    ["src/index.js", { main: "lib/cjs/index.js", types: "./lib/types/index.d.ts" }, "lib/types/index.d.ts", "ignored"],
+    ["src/index.js", { main: "lib", types: "lib/index.d.ts" }, "lib/index.d.ts", "ignored"],
+    ["src/index.js", { main: "src/other.js", types: "index.d.ts" }, "index.d.ts", "ignored"],
+    ["src/index.js", { main: "other.js", types: "index.d.ts" }, "index.d.ts", "ignored"],
+    ["src/cli.js", { main: "dist/index.js", types: "index.d.ts", bin: "dist/cli.js" }, "index.d.ts", "ignored"],
+    ["cli/index.js", { main: "lib/a.js", types: "index.d.ts", bin: { a: "cli/index.js" } }, "index.d.ts", "ignored"],
+    ["a.js", { main: "lib/b.js", types: "b.d.ts" }, "b.d.ts", "ignored", "index.js"],
+    ["src/a.js", { main: "lib/b.js", types: "b.d.ts" }, "b.d.ts", "ignored", "src/index.js"],
+    ["src/a/index.js", { main: "lib/b.js", types: "b.d.ts" }, "b.d.ts", "ignored", "src/index.js"],
+    ["src/a.js", { types: "b.d.ts", exports: { ".": "./es/b.js", "./a": "./es/a.js" } }, "b.d.ts", "ignored"],
+    ["src/a.js", { types: "b.d.ts", exports: { ".": "./es/b.js", "./c": "./src/a.js" } }, "b.d.ts", "ignored"],
+    ["src/a.js", { types: "b.d.ts", exports: { ".": "./es/b.js", "./c": "./dist/a.js" } }, "b.d.ts", "ignored"],
+    ["src/index.js", { main: "dist/index.js" }, "index.d.ts", "ignored"],
+    ["a.js", { exports: "./a.js" }, "index.d.ts", "ignored"],
+  ])("for %s with %j, %s is %s", async (entryPoint, fields, types, result, otherFile = "other.js") => {
+    using dir = tempDir("library-named-types", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", ...fields }),
+      "other.js": `export {};\n`,
+      [otherFile]: `export {};\n`,
+      [entryPoint]: `import "./${"../".repeat(entryPoint.split("/").length - 1)}other.js";\nexport const a = 1;\n`,
+      [types]: `export declare const a: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", entryPoint);
+    expect(built.stderr.split("\n").filter(line => !line.endsWith("no entry point builds it"))).toEqual([""]);
+    expect(text(join(String(dir), "dist", `${basename(entryPoint, ".js")}.d.ts`))).toEndWith(
+      `export declare const a${result === "copied" ? ": number" : " = 1"};\n`,
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each([
+    [
+      "esm",
+      `module.exports = { a: 1, b: 2 };\n`,
+      `warn: "index.js" does not export "a" and 1 more, which its types declare`,
+      `note: The entry point is CommonJS, so the bundle only has a default export. Use the "cjs" output format to keep the names`,
+    ],
+    [
+      "cjs",
+      `const a = 1;\nexport { a as "module.exports" };\n`,
+      `warn: "index.js" does not export "module.exports", which its types declare`,
+    ],
+    [
+      "cjs",
+      `export const here = import.meta.resolve;\n`,
+      `warn: The "cjs" output format replaces "import.meta.resolve" with undefined`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+    [
+      "cjs",
+      `export const here = import.meta.url;\n`,
+      `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+  ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
+    using dir = tempDir("library-format-warning", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.js": source,
+    });
+    const built = await bun(String(dir), "build", "--library", `--format=${format}`);
+    expect(built.stderr.split("\n").filter(line => /^(warn|note):/.test(line))).toEqual(warning);
+    expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).not.toContain("import.meta");
+    expect(built.exitCode).toBe(0);
+  });
+
   const outdirIsProject = (dir: string) =>
     `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`;
+
+  test.each([
+    ["a#b.ts", "a#b.ts"],
+    ["c%d/index.ts", "c%d/index.ts"],
+    ["e%f/g.ts", "./e%f/g", "--entry-naming=[name].js"],
+  ])("the entry point src/%s is refused", async (source, output, ...flags) => {
+    using dir = tempDir("library-url-syntax", { ...sources, [`src/${source}`]: `export const a = 1;\n` });
+    const args = ["build", "--library", ...flags, "src/index.ts", `src/${source}`];
+    const { stderr, exitCode } = await bun(String(dir), ...args);
+    if (!flags.length) expect(existsSync(join(String(dir), "dist"))).toBe(false);
+    expect({ stderr, exitCode }).toEqual({
+      stderr: `error: could not add "${output}" to "exports" in package.json: #, ?, % and * have a special meaning there\nnote: Rename the entry point or its folder\n`,
+      exitCode: 1,
+    });
+  });
+
+  const cannotBeImported = (flag: string, naming: string, module = "an ES", extension = ".mjs") =>
+    `error: Invalid ${flag}: "${naming}". Node.js can't import ${module} module with this extension\nnote: End it with .[ext], .js or ${extension}\n`;
+
+  const buildsOnePackage = (flag: string) =>
+    `error: --library builds one package, so it cannot be used with ${flag}. To run "build" scripts, use bun run\n`;
 
   test.each([
     [["--outdir", "."], outdirIsProject],
@@ -534,7 +1541,21 @@ describe.concurrent("bun compile --library", () => {
     [["--outfile", "out.js"], () => "error: --library writes a folder. Use --outdir instead of --outfile\n"],
     [["--compile"], () => "error: --library cannot be used with --compile\n"],
     [["--aot"], () => "error: --library cannot be used with --aot\n"],
+    [["--compile", "--aot"], () => "error: --library cannot be used with --compile\n"],
     [["--trim"], () => "error: --library cannot be used with --trim\n"],
+    [["--bytecode"], () => "error: --library cannot be used with --bytecode\n"],
+    [["--app"], () => "error: --library cannot be used with --app\n"],
+    [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
+    [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
+    [
+      ["--entry-naming=[name].mjs", "--format=cjs"],
+      () => cannotBeImported("--entry-naming", "[name].mjs", "a CommonJS", ".cjs"),
+    ],
+    [["--entry-naming=[name].jsx"], () => cannotBeImported("--entry-naming", "[name].jsx")],
+    [["--splitting", "--chunk-naming=[hash].cjs"], () => cannotBeImported("--chunk-naming", "[hash].cjs")],
+    [["--filter=a"], () => buildsOnePackage("--filter")],
+    [["--filter", "a"], () => buildsOnePackage("--filter")],
+    [["--workspaces"], () => buildsOnePackage("--workspaces")],
     [["--format=iife"], () => "error: --library only supports --format=esm and --format=cjs\n"],
     [
       ["--target=bun-linux-x64"],
@@ -542,7 +1563,7 @@ describe.concurrent("bun compile --library", () => {
     ],
   ])("%j is refused", async (flags, stderr) => {
     using dir = tempDir("library-refused", { ...sources, "package.json": JSON.stringify(packageJson) });
-    expect(await bun(String(dir), "compile", "--library", "src/index.ts", ...flags)).toEqual({
+    expect(await bun(String(dir), "build", "--library", "src/index.ts", ...flags)).toEqual({
       stdout: "",
       stderr: stderr(String(dir)),
       exitCode: 1,
@@ -550,15 +1571,297 @@ describe.concurrent("bun compile --library", () => {
     expect(json(join(String(dir), "package.json"))).toEqual(packageJson);
   });
 
-  test("is the command in a project that has a compile script", async () => {
-    using dir = tempDir("library-script", {
-      ...sources,
-      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts: { compile: "echo the script" } }),
+  test.each([
+    ["self", ".", () => outdirIsProject("<dir>/self")],
+    [
+      "out",
+      "src",
+      () =>
+        "error: the entry point src/index.ts is inside --outdir, where it would be overwritten. Choose another --outdir\n",
+    ],
+  ])("--outdir %s that links to %s is refused", async (outdir, target, stderr) => {
+    const files = { ...sources, "package.json": JSON.stringify(packageJson) };
+    using dir = tempDir("library-outdir-link", files);
+    symlinkSync(join(String(dir), target), join(String(dir), outdir), "junction");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--outdir", outdir);
+    expect(built.stderr.replaceAll(String(dir), "<dir>").replaceAll("\\", "/")).toBe(stderr());
+    expect(built.exitCode).toBe(1);
+    expect(json(join(String(dir), "package.json"))).toEqual(packageJson);
+    expect(readdirSync(join(String(dir), "src")).sort()).toEqual(["area.ts", "extra.ts", "index.ts"]);
+  });
+
+  describe("with links in --outdir", () => {
+    const files = {
+      "package.json": JSON.stringify({ name: "linked", version: "1.0.0", type: "module" }),
+      "src/index.js": `export const linked = 1; // the source\n`,
+      "dist/kept.txt": "",
+    };
+    const link = (dir: string, links: Record<string, string>) => {
+      for (const [path, target] of Object.entries(links)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        symlinkSync(join(dir, target), join(dir, path), extname(target) ? "file" : "junction");
+      }
+    };
+
+    test.each([
+      [["dist/index.js"], { "dist/index.js": "src/index.js" }],
+      [["dist/index.js", "--outdir=out"], { "dist/index.js": "src/index.js", out: "dist" }],
+      [["out/index.js"], { "dist/index.js": "src/index.js", out: "dist" }],
+      [["out/lib/index.js"], { "dist/lib": "src", out: "dist" }],
+      [["./dist"], { "dist/index.js": "src/index.js" }],
+    ])("%j with the links %j is refused", async (args, links) => {
+      using dir = tempDir("library-link-out", files);
+      link(String(dir), links);
+      expect(await bun(String(dir), "build", "--library", ...args)).toEqual({
+        stdout: "",
+        stderr: `error: the entry point ${args[0]} is inside --outdir, where it would be overwritten. Choose another --outdir\n`,
+        exitCode: 1,
+      });
+      expect(text(join(String(dir), "src/index.js"))).toBe(files["src/index.js"]);
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
-    expect(built.stdout).not.toContain("the script");
+
+    test(".. after a link in --outdir does not lead to the sources", async () => {
+      using dir = tempDir("library-link-parent", { ...files, "other/kept.txt": "" });
+      link(String(dir), { "dist/link": "other" });
+      const built = await bun(String(dir), "build", "--library", "src/index.js", "--outdir=dist/link/../src");
+      expect(built.stderr).toBe("");
+      expect(built.exitCode).toBe(0);
+      expect(filesIn(join(String(dir), "src"))).toEqual(["index.js"]);
+      expect(text(join(String(dir), "src/index.js"))).toBe(files["src/index.js"]);
+      expect(filesIn(join(String(dir), "dist/src"))).toEqual(["index.d.ts", "index.js", "package.json"]);
+    });
+
+    test("a file in the folder that --outdir links to is not the default entry point", async () => {
+      using dir = tempDir("library-link-default", {
+        ...files,
+        "package.json": JSON.stringify({ name: "linked", version: "1.0.0", type: "module", main: "dist/index.js" }),
+        "dist/index.js": `export const old = 1;\n`,
+      });
+      link(String(dir), { out: "dist" });
+      const built = await bun(String(dir), "build", "--library", "--outdir=out");
+      expect(built.stderr).toBe("");
+      expect(built.exitCode).toBe(0);
+      expect(text(join(String(dir), "dist/index.js"))).toContain("linked");
+    });
+  });
+
+  test.each([
+    [["--banner", "--filter"]],
+    [["--footer", "--workspaces"]],
+    [["--public-path", "-Fa"]],
+    [["--external", "--if-present"]],
+  ])("the value in %j is not a flag of bun run", async flags => {
+    using dir = tempDir("library-flag-value", { ...sources, "package.json": JSON.stringify(packageJson) });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags);
+    expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
-    expect(existsSync(join(String(dir), "dist/package.json"))).toBe(true);
+  });
+
+  describe("in a workspace whose packages have a build script", () => {
+    const workspace = {
+      "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+      "index.ts": `export const root: number = 1;\n`,
+      "packages/one/package.json": JSON.stringify({
+        name: "one",
+        version: "1.0.0",
+        scripts: { build: "echo scripted", compile: "echo scripted" },
+      }),
+      "packages/one/index.ts": `export const one: number = 1;\n`,
+    };
+
+    test.each([
+      [["--cwd", "packages/one", "build", "--library"]],
+      [["--cwd=packages/one", "build", "--library"]],
+      [["--library", "--cwd", "packages/one", "build"]],
+      [["build", "--cwd", "packages/one", "--library"]],
+      [["--preload", "./index.ts", "--cwd", "packages/one", "build", "--library"]],
+      [["--preload=./index.ts", "--cwd=packages/one", "build", "--library"]],
+      [["--feature", "--filter", "--cwd", "packages/one", "build", "--library"]],
+      [["--conditions", "bun", "--cwd", "packages/one", "build", "--library"]],
+    ])("%j builds the package", async args => {
+      using dir = tempDir("library-cwd", workspace);
+      const built = await bun(String(dir), ...args);
+      expect(built.stdout).not.toContain("scripted");
+      expect(built.exitCode).toBe(0);
+      expect(json(join(String(dir), "packages/one/dist/package.json")).name).toBe("one");
+    });
+
+    test.each([
+      [["--cwd", "packages/one", "build"], "scripted\n"],
+      [["--cwd", "packages/one", "build", "--", "--library"], "scripted --library\n"],
+      [["--cwd", "packages/one", "build", "--banner", "--library"], "scripted --banner --library\n"],
+      [["--cwd=packages/one", "run", "build", "--library"], "scripted --library\n"],
+      [["--filter", "one", "build", "--library"], "scripted --library\n"],
+      [["--filter=one", "build", "--library"], "scripted --library\n"],
+      [["-F", "one", "build", "--library"], "scripted --library\n"],
+      [["-Fone", "build", "--library"], "scripted --library\n"],
+      [["--workspaces", "build", "--library"], "scripted --library\n"],
+      [["--filter=one", "--if-present", "build", "--library"], "scripted --library\n"],
+      [["--filter", "one", "compile", "--library"], "scripted --library\n"],
+      [["--filter=one", "compile", "--library"], "scripted --library\n"],
+      [["-F", "one", "compile", "--library"], "scripted --library\n"],
+      [["--workspaces", "compile", "--library"], "scripted --library\n"],
+    ])("%j runs the script", async (args, printed) => {
+      using dir = tempDir("library-script", workspace);
+      const ran = await bun(String(dir), ...args);
+      expect(ran.stdout).toContain(printed);
+      expect(ran.exitCode).toBe(0);
+      expect(filesIn(String(dir))).toEqual(Object.keys(workspace).sort());
+    });
+
+    test.each([
+      [["--library", "--filter=one", "build"], "--filter"],
+      [["--library", "--filter", "one", "build"], "--filter"],
+      [["--if-present", "build", "--library"], "--if-present"],
+      [["--cwd", "packages/one", "--if-present", "build", "--library"], "--if-present"],
+      [["--parallel", "build", "--library"], "--parallel"],
+      [["--sequential", "build", "--library"], "--sequential"],
+      [["--parallel", "--filter", "one", "build", "--library"], "--parallel"],
+    ])("%j is refused", async (args, flag) => {
+      using dir = tempDir("library-filter", workspace);
+      expect(await bun(String(dir), ...args)).toEqual({ stdout: "", stderr: buildsOnePackage(flag), exitCode: 1 });
+    });
+
+    describe.each(["bun", "build"])("where the value of a flag is %s", value => {
+      const files = {
+        "package.json": JSON.stringify({ name: "root", workspaces: [value], scripts: { build: "echo of the root" } }),
+        "entry.ts": `console.log("of the root");\n`,
+        [`${value}/package.json`]: JSON.stringify({ name: value, scripts: { build: "echo of the package" } }),
+        [`${value}/entry.ts`]: `console.log("of the package", process.argv.at(-1));\n`,
+      };
+
+      test.each([
+        [["--conditions", value, "build", "entry.ts"]],
+        [["--conditions", value, "bun", "entry.ts"]],
+        [["--conditions", value, "--target", "node", "build", "entry.ts"]],
+        [["--conditions", value, "-e", "react", "build", "entry.ts"]],
+      ])("%j bundles the file", async args => {
+        using dir = tempDir("library-value-bundles", files);
+        expect(await bun(String(dir), ...args)).toEqual({
+          stdout: `// entry.ts\nconsole.log("of the root");\n`,
+          stderr: "",
+          exitCode: 0,
+        });
+      });
+
+      test.each([
+        [["--cwd", value, "entry.ts", "--library"], "of the package --library\n"],
+        [["--cwd", value, "run", "build", "--library"], "of the package --library\n"],
+        [["--title", value, "run", "build", "--library"], "of the root --library\n"],
+        [["--filter", value, "build", "--library"], `${value} build: of the package --library\n`],
+      ])("%j passes the flag on", async (args, printed) => {
+        using dir = tempDir("library-value-runs", files);
+        const ran = await bun(String(dir), ...args);
+        expect(ran.stdout).toStartWith(printed);
+        expect(ran.exitCode).toBe(0);
+        expect(filesIn(String(dir))).toEqual(Object.keys(files).sort());
+      });
+    });
+
+    test.each([
+      [["--cwd", "packages/one", "build", "--library=yes"]],
+      [["--cwd=packages/one", "build", "--library=yes"]],
+      [["--cwd", "packages/one", "--library=yes", "compile"]],
+      [["--cwd", "packages/one", "compile", "--library=yes"]],
+      [["--cwd", "packages/one", "--no-script=yes", "compile"]],
+    ])("%j does not run the script", async args => {
+      using dir = tempDir("library-value", workspace);
+      const refused = await bun(String(dir), ...args);
+      expect(refused.stdout).not.toContain("scripted");
+      expect(refused.stderr).toContain("does not take a value");
+      expect(refused.exitCode).toBe(1);
+    });
+
+    test("flags of bun run in BUN_OPTIONS are ignored", async () => {
+      using dir = tempDir("library-bun-options", workspace);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--library"],
+        env: { ...bunEnv, BUN_OPTIONS: "--if-present" },
+        cwd: join(String(dir), "packages/one"),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).not.toContain("scripted");
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      expect(json(join(String(dir), "packages/one/dist/package.json")).name).toBe("one");
+    });
+  });
+
+  test.each([
+    [["compile", "--library"], {}],
+    [["compile", "--library", "src/index.ts"], {}],
+    [["compile", "--library", "src/index.ts", "--no-aot"], {}],
+    [["compile", "--library", "src/index.ts"], { compile: "echo the script" }],
+    [["--library", "compile", "src/index.ts"], { compile: "echo the script" }],
+    [["--library", "--workspaces", "compile"], { compile: "echo the script" }],
+    [["--parallel", "--workspaces", "compile", "--library"], { compile: "echo the script" }],
+  ])("%j with the scripts %j says to run bun build", async (args, scripts) => {
+    const files = { ...sources, "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", scripts }) };
+    using dir = tempDir("library-compile", files);
+    expect(await bun(String(dir), ...args)).toEqual({
+      stdout: "",
+      stderr: "error: bun compile builds an executable. To build a package, run bun build --library\n",
+      exitCode: 1,
+    });
+    expect(filesIn(String(dir))).toEqual(Object.keys(files).sort());
+  });
+
+  test("the value of a flag that only bun has is not an entry point of bun compile", async () => {
+    using dir = tempDir("library-compile-value", { "index.ts": `console.log("compiled");\n` });
+    const built = await bun(
+      String(dir),
+      "--preload",
+      "./missing.ts",
+      "compile",
+      "--no-aot",
+      "index.ts",
+      "--outfile=app",
+    );
+    expect(built.stderr).toBe("");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [join(String(dir), isWindows ? "app.exe" : "app")])).toEqual({
+      stdout: "compiled\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a project without an entry point gets the usage of bun build", async () => {
+    using dir = tempDir("library-no-entry-point", { "package.json": JSON.stringify({ name: "empty" }) });
+    const built = await bun(String(dir), "build", "--library");
+    expect(normalizeBunSnapshot(built.stderr, dir)).toMatchInlineSnapshot(`
+      "error: No entry point. There is no "exports", "module" or "main" in package.json that is a source file, and no index.ts, index.tsx, index.mts or index.js in <dir> or in its src folder
+
+      Usage:
+        $ bun build --library <entrypoint> [...flags]
+
+      To see full documentation:
+        $ bun build --help"
+    `);
+    expect(built.exitCode).toBe(1);
+  });
+
+  test("is not in the help of bun compile", async () => {
+    using dir = tempDir("library-help-compile", {});
+    const { stdout, exitCode } = await bun(String(dir), "compile", "--help");
+    expect(stdout).toContain("--no-aot");
+    expect(stdout).not.toContain("--library");
+    expect(exitCode).toBe(0);
+  });
+
+  test("is in the help of bun build", async () => {
+    using dir = tempDir("library-help", {});
+    const { stdout, exitCode } = await bun(String(dir), "build", "--help");
+    const lines = normalizeBunSnapshot(stdout, dir).split("\n");
+    expect(lines.filter(line => line.includes("--library"))).toMatchInlineSnapshot(`
+      [
+        "      --library                                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: "dist")",
+        "  bun build --library ./src/index.ts",
+      ]
+    `);
+    expect(exitCode).toBe(0);
   });
 
   test("a type error fails the build", async () => {
@@ -566,7 +1869,7 @@ describe.concurrent("bun compile --library", () => {
       "tsconfig.json": tsconfig,
       "index.ts": `export const count: number = "one";\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toContain("TS2322");
     expect(built.exitCode).toBe(1);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
@@ -577,14 +1880,14 @@ describe.concurrent("bun compile --library", () => {
       "tsconfig.json": tsconfig,
       "index.ts": `export const Shape = class {\n  private size = 1;\n};\n`,
     });
-    const built = await bun(String(dir), "compile", "--library");
+    const built = await bun(String(dir), "build", "--library");
     expect(built.stderr).toContain("TS4094");
     expect(built.exitCode).toBe(1);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
   });
 });
 
-describe.concurrent("the .aot.ts file that bun compile --library writes", () => {
+describe.concurrent("the .aot.ts file that bun build --library writes", () => {
   const library = (files: Record<string, string>) => ({
     "tsconfig.json": tsconfig,
     "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -594,7 +1897,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 
   test("is the bundle with the types of its sources", async () => {
     using dir = tempDir("library-typed-file", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(built.stdout).toMatch(/index\.aot\.ts .*\(aot source\)/);
     const typed = typedFile(dir);
@@ -646,7 +1949,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
       ...library(sources),
       "tsconfig.json": JSON.stringify({ compilerOptions: { moduleResolution: "bundler", types: [], ...stated } }),
     });
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(json(join(String(dir), "dist/package.json")).compilerOptions).toEqual(written);
     expect(filesIn(join(String(dir), "dist")).filter(path => path.includes("tsconfig"))).toEqual([]);
@@ -662,7 +1965,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 }
 `,
     });
-    const built = await bun(join(String(dir), "packages/links"), "compile", "--library", "src/index.ts");
+    const built = await bun(join(String(dir), "packages/links"), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(json(join(String(dir), "packages/links/dist/package.json")).compilerOptions).toEqual({ strict: true });
     expect(filesIn(join(String(dir), "packages/links/dist"))).toContain("index.aot.ts");
@@ -670,7 +1973,7 @@ describe.concurrent("the .aot.ts file that bun compile --library writes", () => 
 
   test("keeps the source maps that the build asks for", async () => {
     using dir = tempDir("library-typed-file-maps", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--sourcemap=external");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--sourcemap=external");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(filesIn(join(String(dir), "dist"))).toContain("index.js.map");
     expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
@@ -692,7 +1995,7 @@ export function read(keyed: Keyed): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain("const written: unique symbol = Symbol();");
     expect(typedFile(dir)).toContain('const inferred = Symbol("inferred");');
@@ -710,7 +2013,7 @@ export function same(value: typeof kind): "circle" {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain('const kind = "circle";');
     expect(typedFile(dir)).toContain("const sides = 0;");
@@ -731,7 +2034,7 @@ export function pick(names: string[], most = few): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain('const none = "none";');
     expect(typedFile(dir)).toContain("let found = none;");
@@ -752,7 +2055,7 @@ export function counts(): Counts {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir)).toContain("new Map<string, number[]> as Counts");
   });
@@ -765,7 +2068,7 @@ export function counts(): Counts {
         "src/cli.ts": `declare const console: { log(...values: unknown[]): void };\nconsole.log("cli");\n`,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/cli.ts");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/cli.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(filesIn(join(String(dir), "dist"))).toContain("cli.aot.ts");
   });
@@ -823,7 +2126,7 @@ export function warn(text: string): void {
 
   test("removes dead statements from the bundle and the .aot.ts file", async () => {
     using dir = tempDir("library-typed-file-dead", library(development));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--define", "__DEV__=false");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--define", "__DEV__=false");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toBe(`// src/index.ts
 function greet(name, times) {
@@ -901,7 +2204,7 @@ export const left: number = __LEFT__;
       }),
     );
     const flags = ["--define", "__DEV__=false", "--define", '__MODE__="fast"'];
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", ...flags);
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags);
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(typedFile(dir).match(/^declare .*$/gm)).toEqual([
       'declare const __MODE__: "fast" | "slow";',
@@ -959,7 +2262,7 @@ export function literal(which: "plain" | "loud"): { done: true } {
     "%s %s keeps the .aot.ts file",
     async (...flags) => {
       using dir = tempDir("library-typed-file-minified", library(rewritten));
-      const built = await bun(String(dir), "compile", "--library", "src/index.ts", ...flags.filter(Boolean));
+      const built = await bun(String(dir), "build", "--library", "src/index.ts", ...flags.filter(Boolean));
       expect(built).toMatchObject({ stderr: "", exitCode: 0 });
       expect(filesIn(join(String(dir), "dist"))).toContain("index.aot.ts");
       const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -985,7 +2288,7 @@ export function second(): string {
 `,
       }),
     );
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "--minify-whitespace");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "--minify-whitespace");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).toBe(
       'function first(){const wrong="one";return wrong}function second(){return"two"}export{first,second};\n',
@@ -1002,10 +2305,9 @@ export{first,second};
     ["--minify", "--minify-identifiers"],
     ["--minify-identifiers", "--minify-identifiers"],
     ["--format=cjs", "--format other than esm"],
-    ["--no-bundle", "--no-bundle"],
   ])("%s: a warning, and a package without it", async (flag, named) => {
     using dir = tempDir("library-typed-file-skipped", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", flag);
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", flag);
     expect(built.stderr).toBe(
       `warn: the .aot.ts files that --aot compiles a package from are left out: they do not support ${named} yet\n`,
     );
@@ -1016,7 +2318,7 @@ export{first,second};
 
   test("--splitting: an .aot.ts file imports the .aot.ts file of each chunk that its JavaScript imports", async () => {
     using dir = tempDir("library-typed-file-chunks", library(sources));
-    const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/extra.ts", "--splitting");
+    const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/extra.ts", "--splitting");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
     const dist = join(String(dir), "dist");
     const typedName = (path: string) => path.replace(/\.js$/, ".aot.ts");
@@ -1066,7 +2368,7 @@ export function one(): number {
 `,
         }),
       );
-      const built = await bun(String(dir), "compile", "--library", "src/index.ts", "src/make.ts", "--splitting");
+      const built = await bun(String(dir), "build", "--library", "src/index.ts", "src/make.ts", "--splitting");
       expect(built.stderr).toMatch(
         /^warn: the \.aot\.ts files that --aot compiles a package from are left out: they have type errors, the first at index\.aot\.ts:\d+:\d+: TS2345: Argument of type 'Token' is not assignable to parameter of type 'Token'\.\n$/,
       );
@@ -1077,11 +2379,11 @@ export function one(): number {
   );
 });
 
-describe.concurrent("a package built with bun compile --library", () => {
+describe.concurrent("a package built with bun build --library", () => {
   async function install(dir: string) {
     const built = await bun(
       join(dir, "library"),
-      "compile",
+      "build",
       "--library",
       "src/index.ts",
       "src/extra.ts",
@@ -1107,24 +2409,28 @@ console.log(new Canvas().add(square).add(square).total(), double(2));
     "app/wrong.ts": `import { double } from "@acme/shapes/extra";\nexport const wrong: string = double(2);\n`,
   };
 
-  test("is accepted by bun check and by tsc, with skipLibCheck off", async () => {
-    using dir = tempDir("library-checked", project);
-    const app = await install(String(dir));
-    const tsc = require.resolve("typescript/bin/tsc");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
-        said: ["TS2322"],
-        failed: true,
-      });
-    }
-    writeFileSync(join(app, "wrong.ts"), "export {};\n");
-    for (const check of [["check"], [tsc]]) {
-      const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
-      expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
-    }
-    // tsc runs twice.
-  }, 60_000);
+  test(
+    "is accepted by bun check and by tsc, with skipLibCheck off",
+    async () => {
+      using dir = tempDir("library-checked", project);
+      const app = await install(String(dir));
+      const tsc = require.resolve("typescript/bin/tsc");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), failed: exitCode !== 0 }).toEqual({
+          said: ["TS2322"],
+          failed: true,
+        });
+      }
+      writeFileSync(join(app, "wrong.ts"), "export {};\n");
+      for (const check of [["check"], [tsc]]) {
+        const { stdout, stderr, exitCode } = await bun(app, ...check, "-p", "tsconfig.json");
+        expect({ said: (stdout + stderr).match(/TS\d+/g), exitCode }).toEqual({ said: null, exitCode: 0 });
+      }
+      // tsc runs twice. CI has a limit of its own.
+    },
+    isCI ? undefined : 60_000,
+  );
 
   test("runs in Bun, and in Node.js where it is installed", async () => {
     using dir = tempDir("library-runs", project);

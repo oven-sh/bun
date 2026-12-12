@@ -2,7 +2,7 @@ use bun_dotenv::Loader as DotEnvLoader;
 use bun_uws::Loop as UwsLoop;
 
 use crate::AnyTaskWithExtraContext::AnyTaskWithExtraContext;
-use crate::ConcurrentTask::{BoxedTask, ConcurrentTask};
+use crate::ConcurrentTask::{BoxedTask, ConcurrentTask, OwnedConcurrentTask, Taskable};
 use crate::MiniEventLoop::MiniEventLoop;
 use crate::{JsEventLoop, JsEventLoopKind};
 
@@ -11,19 +11,17 @@ use crate::{JsEventLoop, JsEventLoopKind};
 // LAYERING: `bun_event_loop` is a lower tier than `bun_jsc`, so it cannot name
 // `jsc::EventLoop` / `jsc::VirtualMachine` directly. To keep
 // direct calls with no runtime registration, the concrete bodies live in
-// `bun_jsc::event_loop` as `#[no_mangle]` Rust-ABI functions and are declared
-// here as `extern "Rust"`. The linker resolves them at link time, so there is
-// no vtable, no `AtomicPtr`, and no init-order hazard.
+// `bun_jsc::event_loop`, and the linker resolves them.
 //
 // The `Js` variant stores a [`JsEventLoop`] handle (the `link_interface!`
 // newtype around the erased `*mut jsc::EventLoop`). The single `unsafe` is at
 // handle construction (`JsEventLoop::new`); all dispatch sites are safe method
 // calls.
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// `jsc::VirtualMachine::get().event_loop()` — erased `*mut jsc::EventLoop`
     /// for the current thread. Kept as a bare extern (no owner). No caller-side
     /// preconditions: panics (not UB) if no VM is bound on this thread.
-    pub(crate) safe fn __bun_js_event_loop_current() -> *mut ();
+    pub(crate) fn __bun_js_event_loop_current() -> *mut ();
 }
 
 /// Wrap an erased `*mut jsc::EventLoop` in a
@@ -117,17 +115,29 @@ pub enum EventLoopHandle {
 }
 
 /// Owned storage for either kind of concurrent task.
+#[derive(Default)]
 pub enum EventLoopTask {
+    #[default]
+    Empty,
     Js(ConcurrentTask),
     Mini(AnyTaskWithExtraContext),
 }
 
 impl EventLoopTask {
-    pub fn from_event_loop(loop_: EventLoopHandle) -> EventLoopTask {
-        match loop_ {
-            EventLoopHandle::Js { .. } => EventLoopTask::Js(ConcurrentTask::default()),
-            EventLoopHandle::Mini(_) => EventLoopTask::Mini(AnyTaskWithExtraContext::default()),
-        }
+    pub fn insert_js(&mut self) -> &mut ConcurrentTask {
+        *self = EventLoopTask::Js(ConcurrentTask::default());
+        let EventLoopTask::Js(node) = self else {
+            unreachable!()
+        };
+        node
+    }
+
+    pub fn insert_mini(&mut self) -> &mut AnyTaskWithExtraContext {
+        *self = EventLoopTask::Mini(AnyTaskWithExtraContext::default());
+        let EventLoopTask::Mini(node) = self else {
+            unreachable!()
+        };
+        node
     }
 }
 
@@ -243,23 +253,17 @@ impl EventLoopHandle {
         }
     }
 
-    /// As [`AnyEventLoop::tick`].
+    /// One turn of a mini loop, which waits if there is nothing to run.
     pub fn tick(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_once(context),
         }
     }
 
     pub fn tick_once(self, context: *mut core::ffi::c_void) {
         match self {
-            EventLoopHandle::Js { owner } => {
-                owner.tick();
-                owner.auto_tick_active();
-            }
+            EventLoopHandle::Js { .. } => unreachable!(),
             EventLoopHandle::Mini(mini) => mini.tick_without_idle(context),
         }
     }
@@ -318,22 +322,11 @@ impl EventLoopHandle {
         }
     }
 
-    #[inline]
-    pub fn platform_event_loop(self) -> &'static UwsLoop {
-        self.r#loop()
-    }
-
     /// Alias for [`r#loop`](Self::r#loop) so callers spell `handle.loop_()`
     /// without the raw-identifier escape.
     #[inline]
     pub fn loop_(self) -> &'static UwsLoop {
         self.r#loop()
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn uv_loop(self) -> *mut bun_io::Loop {
-        self.r#loop().uv_loop()
     }
 
     pub fn env(self) -> *mut DotEnvLoader {
@@ -365,23 +358,27 @@ impl EventLoopHandle {
 /// the loop's VM is closed and the caller has the task back to release on this
 /// thread.
 #[must_use = "a refused task must be released by its producer"]
-pub enum Posted<T = Box<ConcurrentTask>> {
+pub enum Posted<T = OwnedConcurrentTask> {
     Queued,
     Refused(T),
 }
 
 pub trait PostToJs: Send + Sync {
-    /// Queue `task` on the VM this poster was created for and wake it, or hand it back if the VM has closed.
-    fn post(&self, task: Box<ConcurrentTask>) -> Posted;
+    /// For `post_task`: queue `task` on this poster's VM and wake it, or hand it back if the VM has closed.
+    fn post(&self, task: OwnedConcurrentTask) -> Posted;
 }
 
 impl dyn PostToJs + '_ {
     /// As [`post`](PostToJs::post). A refused task is dropped on this thread.
-    pub fn post_boxed<T: BoxedTask>(&self, task: Box<T>) {
-        if let Posted::Refused(node) = self.post(ConcurrentTask::create_boxed(task)) {
+    pub fn post_task<T: Taskable>(&self, task: T::Payload) {
+        if let Posted::Refused(node) = self.post(ConcurrentTask::create::<T>(task)) {
             // SAFETY: the task made above.
-            drop(unsafe { node.task.into_boxed::<T>() });
+            drop(unsafe { node.into_task().into_payload::<T>() });
         }
+    }
+
+    pub fn post_boxed<T: BoxedTask>(&self, task: Box<T>) {
+        self.post_task::<T>(task);
     }
 }
 

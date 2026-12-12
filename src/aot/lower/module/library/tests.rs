@@ -43,6 +43,7 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: true,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
@@ -137,6 +138,7 @@ fn lower_library_file_for(
         reparses_function_sources: false,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
         counts_executions: false,
         runs_tests: false,

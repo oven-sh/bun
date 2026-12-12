@@ -106,7 +106,7 @@ impl<'a> Compiler<'a> {
             Err(ConvertError::ThisParameter) => return Err(Vec::new()),
             Err(ConvertError::TooDeep) => return Err(vec![too_deep()]),
         };
-        let host = LintHost::new(&converted, arena, self.file.text());
+        let host = LintHost::new(&converted, self.file.text());
         let node = match &converted.root {
             Root::Function(function) => FunctionNode::Function(function),
             Root::Arrow(arrow) => FunctionNode::Arrow(arrow),
@@ -313,7 +313,7 @@ fn description_of(converted: &Converted, it: &CompilerDiagnostic) -> Option<Stri
     }
 }
 
-fn findings(converted: &Converted, error: CompilerError) -> impl Iterator<Item = Finding> + '_ {
+fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<Item = Finding> {
     error.details.into_iter().map(move |it| match it {
         CompilerErrorOrDiagnostic::Diagnostic(it) => Finding {
             category: it.category,

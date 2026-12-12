@@ -279,7 +279,8 @@ pub(crate) fn take_messages(messages: &LoadMessages) -> Vec<Vec<u8>> {
     diagnostics.add_load_messages(messages);
     let mut log = Log::init();
     diagnostics.write_to(&mut log);
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.take();
+    let messages = msgs.iter();
     messages.map(|message| message.data.text.to_vec()).collect()
 }
 
@@ -337,6 +338,7 @@ fn with_host_under<R>(
         removable: RemovableOptions::default(),
         lists_modules: false,
         minifies_identifiers: false,
+        minifies_whitespace: false,
     };
     let provider = ScriptedProvider::default();
     let disk = create_disk(&options, NonZeroUsize::MIN);
@@ -1358,7 +1360,7 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
 }
 
 #[test]
-#[should_panic(expected = "a query string works on an import of code")]
+#[should_panic(expected = "a query string is only supported on an import of code")]
 fn query_string_require_in_executable_stops_build() {
     let files = [
         ("main.cjs", "require(\"./lib.cjs?again\");"),
@@ -1380,6 +1382,20 @@ fn query_string_import_in_test_run_is_left_to_run_time() {
         let unclaimed = HostResolution::Unclaimed;
         assert_eq!(fixture.resolve(b"./lib.ts", MAIN), unclaimed);
         assert!(fixture.take_messages().is_empty());
+    });
+}
+
+#[test]
+fn test_file_only_typescript_rejects_is_still_parsed() {
+    let refused = "export const h = 3;\nexport const k = h << (h > (1) ? h : 4);";
+    let files = [("main.ts", refused), ("both.ts", "export const h = ;")];
+    with_test_run_host(&files, |fixture| {
+        assert_eq!(fixture.parse_failure_of(MAIN), None);
+        let parsed = fixture.parse(MAIN, BY_NAME);
+        let first = syntax_errors_of(&parsed.hir).next();
+        assert_eq!(first.map(|it| it.code), Some(1005));
+        let said = fixture.parse_failure_of(b"/project/both.ts");
+        assert_eq!(said.as_deref(), Some(&b"Expression expected. (1:18)"[..]));
     });
 }
 

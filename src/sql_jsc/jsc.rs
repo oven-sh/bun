@@ -85,20 +85,9 @@ pub use bun_jsc::system_error::verify_error_to_js;
 fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     bun_boringssl_sys::ERR_clear_error();
 
-    const PREFIX: &[u8] = b"BoringSSL ";
-    let mut outbuf = [0u8; 128 + 1 + PREFIX.len()];
-    outbuf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let message_buf = &mut outbuf[PREFIX.len()..];
-    // SAFETY: `message_buf` is a valid writable buffer of `message_buf.len()` bytes.
-    unsafe {
-        bun_boringssl_sys::ERR_error_string_n(
-            err_code,
-            message_buf.as_mut_ptr().cast::<core::ffi::c_char>(),
-            message_buf.len(),
-        );
-    }
-    let error_message: &[u8] = bun_core::slice_to_nul(&outbuf[..]);
-    if error_message.len() == PREFIX.len() {
+    let mut outbuf = [0u8; 128 + 1];
+    let error_message = bun_boringssl_sys::error_string(err_code, &mut outbuf);
+    if error_message.is_empty() {
         return global
             .err(
                 ErrorCode::BORINGSSL,
@@ -109,7 +98,7 @@ fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     global
         .err(
             ErrorCode::BORINGSSL,
-            format_args!("{}", bstr::BStr::new(error_message)),
+            format_args!("BoringSSL {}", bstr::BStr::new(error_message)),
         )
         .to_js()
 }
@@ -170,27 +159,21 @@ impl JSGlobalObjectSqlExt for JSGlobalObject {
 pub use bun_jsc::event_loop::EventLoop;
 pub use bun_jsc::virtual_machine::VirtualMachine;
 
-// `bun_runtime` owns the per-VM `RuntimeState` (SSLContextCache, SSLConfig parser) and
+// `bun_runtime` owns the per-VM `RuntimeState` and the SSLConfig parser, and
 // depends on this crate, so importing it would be a cycle. This crate defines the table of
 // function pointers, `bun_runtime::hw_exports::sql_hooks` the one instance.
 pub struct SqlRuntimeHooks {
     /// `&runtime_state().sql_rare` — this crate's [`RareData`] storage.
     pub sql_rare: fn(&VirtualMachine) -> &RareData,
-    /// `SSLContextCache::getOrCreateOpts` — digest-keyed weak `SSL_CTX*` cache.
-    pub ssl_ctx_get_or_create: fn(
-        opts: &bun_uws::us_bun_socket_context_options_t,
-        err: &mut bun_uws::create_bun_socket_error_t,
-    ) -> Option<OwnedSslCtx>,
-    /// `SSLConfig::fromJS` — parse a JS TLS-options object. `None` if it held no TLS config, or threw.
+    /// Parses a JS TLS-options object. `None` if it threw.
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
 
-unsafe extern "Rust" {
-    /// The single `&'static` instance, defined `#[no_mangle]` in
+bun_core::declare_linked! {
+    /// The single `&'static` instance, defined in
     /// `bun_runtime::hw_exports::sql_hooks`. Link-time resolved — no
-    /// `AtomicPtr`, no init-order hazard. Immutable POD vtable, so reading it
-    /// has no preconditions beyond the link succeeding → `safe static`.
-    safe static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
+    /// `AtomicPtr`, no init-order hazard.
+    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
 }
 
 #[inline]
@@ -235,12 +218,12 @@ pub(crate) trait VirtualMachineSqlExt {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
     /// See [`Self::postgres_socket_group`].
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
 }
 impl VirtualMachineSqlExt for VirtualMachine {
     #[inline]
@@ -255,7 +238,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .postgres_group::<SSL>(loop_)
@@ -264,7 +247,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .mysql_group::<SSL>(loop_)
@@ -320,7 +303,7 @@ pub mod api {
     pub mod server_config {
         use super::*;
 
-        /// `None`: no TLS options were given.
+        /// `None` is a connection without TLS.
         #[derive(Default)]
         pub struct SSLConfig(Option<Box<bun_http::SSLConfig>>);
 
@@ -354,40 +337,19 @@ pub mod api {
             }
 
             pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-                let config = (hooks().ssl_config_from_js)(global, value);
-                if global.has_exception() {
-                    debug_assert!(config.is_none());
-                    return Err(JsError::Thrown);
-                }
-                Ok(Self(config))
+                let config = (hooks().ssl_config_from_js)(global, value).ok_or(JsError::Thrown)?;
+                Ok(Self(Some(config)))
             }
 
             /// `SSLConfig.asUSocketsForClientVerification` — projects to the
             /// `#[repr(C)]` `us_bun_socket_context_options_t` for client mode
             /// (request_cert=1, reject_unauthorized=0; SQL re-verifies hostname
-            /// itself). Returns `Default` for the empty/`tls:true` config.
+            /// itself).
             pub(crate) fn as_usockets_for_client_verification(
                 &self,
-            ) -> bun_uws::us_bun_socket_context_options_t {
-                match &self.0 {
-                    None => bun_uws::us_bun_socket_context_options_t {
-                        request_cert: 1,
-                        reject_unauthorized: 0,
-                        ..Default::default()
-                    },
-                    Some(config) => config.as_usockets_for_client_verification(),
-                }
+            ) -> Option<bun_uws::us_bun_socket_context_options_t<'_>> {
+                Some(self.0.as_ref()?.as_usockets_for_client_verification())
             }
         }
     }
-}
-
-use bun_boringssl_sys::OwnedSslCtx;
-
-/// The `SSL_CTX` for `opts` from the `SSLContextCache` of this thread's VM.
-pub(crate) fn ssl_ctx_get_or_create(
-    opts: &bun_uws::us_bun_socket_context_options_t,
-    err: &mut bun_uws::create_bun_socket_error_t,
-) -> Option<OwnedSslCtx> {
-    (hooks().ssl_ctx_get_or_create)(opts, err)
 }

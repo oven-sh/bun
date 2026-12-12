@@ -32,11 +32,11 @@ pub(crate) use self::build::{check_entry_points_are_kept, compile_to_executable}
 pub(crate) use self::command::compile_from_context;
 pub(crate) use self::configuration::DEFAULT_LIBRARY_OUTDIR;
 pub(crate) use self::library::{
-    TypedOutputs, add_declaration_files, add_package_files, add_typed_files, configure_library,
-    is_declaration_file, is_typed_file,
+    TypedOutputs, add_declaration_files, add_package_files, add_typed_files,
+    check_names_of_entry_points, configure_library, is_declaration_file, is_typed_file,
 };
 pub(crate) use self::printing::{
-    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_log,
+    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_messages,
     time_since_start, write_trimmed_size,
 };
 pub(crate) use self::stored_strings::print_stored_strings_and_exit;
@@ -87,8 +87,7 @@ pub(crate) struct ExecutableSettings<'r> {
     pub(crate) target: &'r CompileTarget,
     pub(crate) executable_path: Option<&'r [u8]>,
     pub(crate) root_dir: Fd,
-    /// The transpiler holds the same pointer and reads through it while the build runs. As with
-    /// `CompileRequest::log`, whoever needs the loader makes a reference for that use alone.
+    /// Aliases `Transpiler::env`, which is read while the build runs. Dereference it for each use.
     pub(crate) env: *mut bun_dotenv::Loader,
     pub(crate) windows: &'r WindowsOptions,
     pub(crate) exec_argv: &'r [u8],
@@ -107,9 +106,7 @@ pub(crate) struct CompileRequest<'r, 'a> {
     pub(crate) entry_points: &'r [&'r [u8]],
     pub(crate) bundler: Option<BundlerInputs<'a>>,
     pub(crate) executable: ExecutableSettings<'r>,
-    /// The transpiler holds the same pointer, and its resolver and bundler write through it while
-    /// the build runs. Whoever writes here makes a reference for that write alone.
-    pub(crate) log: *mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
 }
 
 pub(crate) struct CompileOutcome {

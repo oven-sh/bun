@@ -82,8 +82,8 @@ function ranges(count: number, perGroup: number, first: number) {
   }
   return all;
 }
-const lengthRanges = [...ranges(28, 4, 3), { base: 258, extra: 0 }];
-const distanceRanges = ranges(30, 2, 1);
+export const lengthRanges = [...ranges(28, 4, 3), { base: 258, extra: 0 }];
+export const distanceRanges = ranges(30, 2, 1);
 
 export const END = 256;
 /** `long258` writes a length of 258 as symbol 284 with all of its extra bits set. */

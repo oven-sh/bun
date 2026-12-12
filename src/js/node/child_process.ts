@@ -76,15 +76,6 @@ interface SpawnSyncResult {
 
 const kFromNode = Symbol("kFromNode");
 
-// Pass DEBUG_CHILD_PROCESS=1 to enable debug output
-if ($debug) {
-  $debug("child_process: debug mode on");
-  globalThis.__lastId = null;
-  globalThis.__getId = () => {
-    return globalThis.__lastId !== null ? globalThis.__lastId++ : 0;
-  };
-}
-
 // Sections:
 // 1. Exported child_process functions
 // 2. child_process helpers
@@ -690,6 +681,10 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
+const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+  "node_util_binding.bind.ts",
+  "moduleToForkInExecutable",
+);
 const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
 const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
@@ -844,7 +839,18 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
     }
   }
 
-  args = [...execArgv, modulePath, ...(args as string[])];
+  const env = options.env || process.env;
+  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+  const ownModule =
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath)
+      : undefined;
+  if (ownModule) {
+    args = ["--bun-fork=" + ownModule, ...(args as string[])];
+  } else {
+    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
+    args = [...execArgv, modulePath, ...(args as string[])];
+  }
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");
@@ -1051,7 +1057,7 @@ function normalizeSpawnArguments(file, args, options?) {
       args = ["-c", command];
     }
   } else if (process.platform === "win32" && /\.(?:cmd|bat)[\s.]*$/i.exec(file) !== null) {
-    // CreateProcess routes .bat/.cmd through cmd.exe, which re-parses argv
+    // .bat/.cmd files run through cmd.exe, which re-parses argv
     // with shell metacharacter rules. Reject unless the caller explicitly
     // opted into shell semantics. Surface via the returned options so each
     // caller can deliver the error in its API-appropriate shape (synchronous
@@ -1211,14 +1217,14 @@ class ChildProcess extends EventEmitter {
         this.#stdioOptions[0] = "destroyed";
       }
 
-      // If there was an error while spawning the subprocess, then we will never have any IO to drain.
-      if (err) {
-        if (this.#stdioOptions[1] === "pipe") this.#stdioOptions[1] = "destroyed";
-        if (this.#stdioOptions[2] === "pipe") this.#stdioOptions[2] = "destroyed";
-      }
-
       const stdout = this.#stdout,
         stderr = this.#stderr;
+
+      // If there was an error while spawning the subprocess, then we will never have any IO to drain.
+      if (err) {
+        if (stdout === undefined && this.#stdioOptions[1] === "pipe") this.#stdioOptions[1] = "destroyed";
+        if (stderr === undefined && this.#stdioOptions[2] === "pipe") this.#stdioOptions[2] = "destroyed";
+      }
 
       if (stdout === undefined) {
         this.#stdout = this.#getBunSpawnIo(1, true);
@@ -1332,6 +1338,8 @@ class ChildProcess extends EventEmitter {
             const pipe = require("internal/streams/native-readable").constructNativeReadable(
               value as ReadableStream,
               {},
+              // Most children write a few lines, or nothing.
+              2048,
             );
             this.#closesNeeded++;
             pipe.once("close", () => this.#maybeClose());
@@ -1360,7 +1368,14 @@ class ChildProcess extends EventEmitter {
             // net.connect({fd}) -> usockets will close it on socket close.
             const fd = handle && handle.stdio[i];
             if (fd == null) return null;
-            return require("node:net").connect({ fd });
+            const net = require("node:net");
+            try {
+              return net.connect({ fd });
+            } catch (err) {
+              // The child runs already, so only this pipe fails. On Windows `fd` is a HANDLE, which fs can't close.
+              if (process.platform !== "win32") require("node:fs").closeSync(fd);
+              return new net.Socket().destroy(err as Error);
+            }
         }
         return null;
     }
@@ -1442,12 +1457,9 @@ class ChildProcess extends EventEmitter {
     // as UnownedFd from the start and Subprocess.finalize_streams never
     // double-closes it. Async path only: spawnSync never wraps extra fds in
     // net.Socket (no .stdio on Bun.spawnSync's result yet) and must keep
-    // them OwnedFd so finalize_streams still closes them. On Windows extra
-    // stdio is a libuv pipe handle with no raw-fd handoff, so leave as "pipe".
-    if (process.platform !== "win32") {
-      for (let i = 3; i < bunStdio.length; i++) {
-        if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
-      }
+    // them OwnedFd so finalize_streams still closes them.
+    for (let i = 3; i < bunStdio.length; i++) {
+      if (bunStdio[i] === "pipe") bunStdio[i] = "socket-fd";
     }
 
     const has_ipc = $isJSArray(stdio) && stdio.includes("ipc");
@@ -1531,6 +1543,8 @@ class ChildProcess extends EventEmitter {
         windowsVerbatimArguments: !!options.windowsVerbatimArguments,
       }) as unknown as $Bindgen.Subprocess;
       this.pid = this.#handle!.pid;
+
+      if ($isJSArray(stdio)) stopReadingSharedStdio(stdio);
 
       $debug("ChildProcess: spawn", this.pid, spawnargs);
 
@@ -1642,7 +1656,8 @@ class ChildProcess extends EventEmitter {
       // we don't need to because the native IPC layer calls the send callback on nextTick
       if (callback) {
         callback(err);
-      } else if (err) {
+      } else if (err && (err.code !== "EPIPE" || this.listenerCount("error") > 0)) {
+        // Unlike node, no 'error' that nobody listens for when the peer never took a message: it would end a program that only lost one.
         this.emit("error", err);
       }
     });
@@ -1822,6 +1837,18 @@ function streamFdOf(item): number | undefined {
   }
 
   return undefined;
+}
+
+// The child reads these sockets now, so the parent stops: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/child_process.js#L477-L488
+function stopReadingSharedStdio(stdio) {
+  for (let i = 0; i < stdio.length; i++) {
+    const stream = stdio[i];
+    if (typeof stream !== "object" || stream === null) continue;
+    const readStop = stream[require("internal/net/symbols").kReadStop];
+    if (typeof readStop !== "function") continue;
+    readStop.$call(stream);
+    stream.pause();
+  }
 }
 
 function nodeToBun(item: string, index: number): Bun.Spawn.NodeStdio[number] {

@@ -3,6 +3,7 @@
 use core::ffi::c_int;
 use core::net::{IpAddr, SocketAddr};
 use core::time::Duration;
+use std::time::SystemTime;
 
 use bun_core::{Fd, Timespec, TimespecMockMode, ZStr, env_var};
 use bun_dns_client::{
@@ -109,6 +110,12 @@ impl<P: Poll> Os<P> {
             randoms: Default::default(),
         }
     }
+
+    fn renew_randoms(&mut self) -> Option<()> {
+        let mut randoms = [[0; 2]; _];
+        bun_core::util::os_entropy(randoms.as_flattened_mut())
+            .then(|| self.randoms = randoms.into_iter())
+    }
 }
 
 impl<P: Poll> System for Os<P> {
@@ -124,18 +131,16 @@ impl<P: Poll> System for Os<P> {
     }
 
     fn wall_clock(&self) -> i64 {
-        bun_core::time::timestamp()
+        // `bun_core::time::timestamp()` divides an `i128`, and each cache hit gets here.
+        let since_epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since_epoch.map_or(0, |it| it.as_secs() as i64)
     }
 
-    fn random(&mut self) -> u16 {
-        loop {
-            if let Some(random) = self.randoms.next() {
-                return u16::from_ne_bytes(random);
-            }
-            let mut randoms = [[0; 2]; _];
-            bun_core::util::os_entropy(randoms.as_flattened_mut());
-            self.randoms = randoms.into_iter();
+    fn random(&mut self) -> Option<u16> {
+        if self.randoms.len() == 0 {
+            self.renew_randoms()?;
         }
+        self.randoms.next().map(u16::from_ne_bytes)
     }
 
     fn connect(
@@ -144,7 +149,8 @@ impl<P: Poll> System for Os<P> {
         server: SocketAddr,
         local: Option<IpAddr>,
     ) -> Option<Socket<P>> {
-        self.randoms = Default::default();
+        // First: it may take a descriptor, which it needs only once.
+        self.renew_randoms()?;
         let mut address = Address::from_ip(server.ip(), server.port());
         if let SocketAddr::V6(server) = server {
             address.set_scope_id(server.scope_id());
@@ -311,7 +317,7 @@ impl<P: Poll> System for Os<P> {
 
     fn service_name(&self, port: u16) -> Option<Box<[u8]>> {
         #[cfg(windows)]
-        bun_sys::windows::libuv::uv__winsock_ensure();
+        bun_windows_sys::ws2_32::ensure_started();
         let address = Address::from_ip(IpAddr::from([0; 4]), port);
         let (address, mut name) = (address.as_bytes(), [0u8; 64]);
         // SAFETY: each buffer is passed with its length. The name of the host is not asked for.

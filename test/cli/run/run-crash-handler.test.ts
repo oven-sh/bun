@@ -131,14 +131,11 @@ console.log(descend(process.argv.length + 9));
   });
 
   // This is how a failed authentication ends without FEAT_FPAC. A hardened build authenticates here itself.
-  test.if(!!without("a hardened build"))(
-    "a return that faults names the place, and gives no address away",
-    async () => {
-      const { stderr, frames } = await crashed("returned to");
-      expect(frames).toEqual(callers);
-      expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
-    },
-  );
+  test.if(!!without("hardened build"))("a return that faults names the place, and gives no address away", async () => {
+    const { stderr, frames } = await crashed("returned to");
+    expect(frames).toEqual(callers);
+    expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
+  });
 });
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
@@ -728,7 +725,7 @@ describe.if(isPosix)("process.kill() aimed at the process itself is not reported
 
 // A preloaded shim fails the syscall. The `ulimit -n` value that makes the loop fail first differs between builds.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-describe.skipIf(!isGlibc || !cc)("out of file descriptors while creating the event loop", () => {
+describe.skipIf(!isGlibc || !cc)("at a system limit while creating the event loop", () => {
   const shim = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -738,7 +735,7 @@ describe.skipIf(!isGlibc || !cc)("out of file descriptors while creating the eve
 
 static int should_fail(const char *name) {
   if (strcmp(getenv("FAIL_LOOP_SYSCALL"), name) != 0) return 0;
-  errno = strcmp(getenv("FAIL_LOOP_ERRNO"), "ENFILE") == 0 ? ENFILE : EMFILE;
+  errno = atoi(getenv("FAIL_LOOP_ERRNO"));
   return 1;
 }
 
@@ -751,13 +748,20 @@ int eventfd(unsigned int initval, int flags) {
   if (should_fail("eventfd")) return -1;
   return ((int (*)(unsigned int, int)) dlsym(RTLD_NEXT, "eventfd"))(initval, flags);
 }
+
+int epoll_ctl(int epfd, int op, int fd, void *event) {
+  if (should_fail("epoll_ctl")) return -1;
+  return ((int (*)(int, int, int, void *)) dlsym(RTLD_NEXT, "epoll_ctl"))(epfd, op, fd, event);
+}
 `;
 
   test.concurrent.each([
     ["epoll_create1", "EMFILE", "bun ran out of file descriptors (ProcessFdQuotaExceeded)"],
     ["eventfd", "EMFILE", "bun ran out of file descriptors (ProcessFdQuotaExceeded)"],
     ["eventfd", "ENFILE", "Your computer ran out of file descriptors (SystemFdQuotaExceeded)"],
-  ])("%s failing with %s exits 1 with the file descriptor error", async (syscall, errno, message) => {
+    ["epoll_ctl", "ENOSPC", "ran out of epoll watches"],
+    ["epoll_ctl", "ENOMEM", "The kernel has no memory left for an event loop"],
+  ] as const)("%s failing with %s exits 1 with an error that names the limit", async (syscall, errno, message) => {
     using dir = tempDir("loop-init-fd-limit", {
       "shim.c": shim,
       "app.js": "console.log('entry point ran');\n",
@@ -773,7 +777,12 @@ int eventfd(unsigned int initval, int flags) {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "app.js", "--debug-crash-handler-use-trace-string"],
       cwd: String(dir),
-      env: { ...noReportEnv, LD_PRELOAD: shimPath, FAIL_LOOP_SYSCALL: syscall, FAIL_LOOP_ERRNO: errno },
+      env: {
+        ...noReportEnv,
+        LD_PRELOAD: shimPath,
+        FAIL_LOOP_SYSCALL: syscall,
+        FAIL_LOOP_ERRNO: String(osConstants.errno[errno]),
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -831,6 +840,36 @@ describe("automatic crash reporter", () => {
       expect(sent).toBe(true);
     });
   }
+
+  // The allocator has one that waits for its locks, which another thread may never release.
+  test.if(isGlibc)("runs no fork handler", async () => {
+    const reported = Promise.withResolvers<string>();
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        reported.resolve(request.url);
+        return new Response("printed by curl");
+      },
+    });
+    const script = `
+      import { dlopen, JSCallback } from "bun:ffi";
+      import { crash_handler } from "bun:internal-for-testing";
+      import { writeSync } from "node:fs";
+      const libc = dlopen("libc.so.6", { __register_atfork: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" } });
+      const handler = new JSCallback(() => writeSync(1, "fork handler"), {});
+      libc.symbols.__register_atfork(handler.ptr, null, null, null);
+      crash_handler.panic();
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CRASH_REPORT_URL: server.url.toString() },
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(server.url.toString());
+    expect(stdout).toBe("");
+    expect(await reported.promise).toEndWith("/ack");
+  });
 });
 
 test.if(isWindows)(

@@ -6,6 +6,7 @@ use crate::ir::WellKnownSymbol;
 use bun_collections::DynamicBitSet;
 use bun_core::UnwrapOrOom as _;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -17,6 +18,7 @@ pub struct RuntimeUses {
     pub modules_read_whole: Box<[RuntimeModule]>,
     pub exports_read: Box<[(RuntimeModule, &'static str)]>,
     pub functions: Box<[RuntimeFunction]>,
+    pub receivers: Box<[BuiltinId]>,
     pub lets_in_what_nobody_names: bool,
     pub asks: AsksOfText,
 }
@@ -56,7 +58,7 @@ impl AsksOfText {
 
     fn names_read_off_escaped_objects(&self) -> Vec<BuiltinName> {
         let mut escaped = self.escaped_objects.clone();
-        escaped.sort_unstable();
+        escaped.sort_numbers();
         escaped.dedup();
         let is_escaped =
             |object: BuiltinId| escaped.binary_search(&table::canonical_id(object)).is_ok();
@@ -394,7 +396,7 @@ fn holders_that_come_with_first_promise() -> &'static [BuiltinId] {
                     .copied(),
             )
             .collect();
-        holders.sort_unstable();
+        holders.sort_numbers();
         holders.dedup();
         holders.into_boxed_slice()
     })
@@ -424,7 +426,7 @@ fn language_members_with_code() -> &'static [(BuiltinName, BuiltinId)] {
         let members = entries.filter(|&&id| is_found_by_name_alone(id));
         let mut members: Vec<(BuiltinName, BuiltinId)> =
             members.map(|&id| (table::entry(id).name, id)).collect();
-        members.sort_unstable();
+        members.sort_numbers();
         members.into_boxed_slice()
     })
 }
@@ -548,6 +550,7 @@ impl Collected {
             modules_read_whole: list_modules(&self.modules_read_whole),
             exports_read: self.exports_read.clone().into(),
             functions: functions.collect(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }
@@ -870,21 +873,35 @@ pub struct Mentions<'a> {
     pub roads_to_namespaces: RoadsToNamespaces,
     pub namespace_names_read: &'a [BuiltinName],
     pub called: &'a [BuiltinId],
+    pub receivers: &'a [BuiltinId],
     pub is_of_program: bool,
     pub holds_language: bool,
 }
 
 impl RuntimeUses {
     pub fn of_mentions(mentions: &Mentions<'_>, platform: Platforms) -> RuntimeUses {
-        Collector::of_mentions(mentions, platform)
-            .map_or_else(RuntimeUses::default, Collector::finish)
+        let uses = Collector::of_mentions(mentions, platform)
+            .map_or_else(RuntimeUses::default, Collector::finish);
+        RuntimeUses {
+            receivers: mentions.receivers.into(),
+            ..uses
+        }
+    }
+
+    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
+        let mentions = Mentions {
+            mentioned: exposed,
+            exposed,
+            ..Mentions::default()
+        };
+        RuntimeUses::of_mentions(&mentions, platform)
     }
 
     pub fn of_asks(asks: &AsksOfText, platform: Platforms) -> RuntimeUses {
         let mut members_read = asks.names_read_off_escaped_objects();
         let asks_operands = asks.asks_operands() || !members_read.is_empty();
         members_read.extend_from_slice(&asks.members_read);
-        members_read.sort_unstable();
+        members_read.sort_numbers();
         members_read.dedup();
         let mentions = Mentions {
             members_read: &members_read,
@@ -915,14 +932,9 @@ impl RuntimeUses {
         if exposed.is_empty() {
             return RuntimeUses::default();
         }
-        exposed.sort_unstable();
+        exposed.sort_numbers();
         exposed.dedup();
-        let mentions = Mentions {
-            mentioned: &exposed,
-            exposed: &exposed,
-            ..Mentions::default()
-        };
-        RuntimeUses::of_mentions(&mentions, platform)
+        RuntimeUses::of_exposed(&exposed, platform)
     }
 }
 
@@ -945,6 +957,7 @@ impl Collector {
             mut roads_to_namespaces,
             namespace_names_read,
             called,
+            receivers: _,
             is_of_program,
             holds_language,
         } = *mentions;

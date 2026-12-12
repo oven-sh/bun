@@ -5,10 +5,9 @@
 #include "ErrorCode.h"
 #include "headers.h"
 #include "NodeValidator.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include "InternalModuleRegistry.h"
-#include "Performance.h"
 #include "WebCoreJSBuiltins.h"
 #if ENABLE(AOT)
 #include <JavaScriptCore/AOTBuiltinModules.h>
@@ -28,6 +27,7 @@ extern "C" void Bun__FakeTimers__queueTick(JSC::JSGlobalObject*, JSC::EncodedJSV
 extern "C" bool Bun__FakeTimers__isInstalled(JSC::EncodedJSValue function);
 extern "C" bool Bun__FakeTimers__fakes(uint8_t function);
 extern "C" void Bun__FakeTimers__runStep(JSC::JSGlobalObject*, uint32_t id);
+extern "C" uint64_t Bun__readOriginTimer(void*);
 extern "C" double Bun__FakeTimers__replacedPerformanceNow();
 extern "C" bool isBunTest;
 
@@ -61,7 +61,7 @@ static ALWAYS_INLINE void noteCallerForDebugger(VM& vm, CallFrame* callFrame)
     /** View the file name of the JS file that called this function
      * from a debugger */
     SourceOrigin sourceOrigin = callFrame->callerSourceOrigin(vm);
-    auto fileNameUTF8 = sourceOrigin.string().utf8();
+    auto fileNameUTF8 = makeUTF8CString(sourceOrigin.string());
     const char* fileName = fileNameUTF8.legacyCStringPointer();
     static const char* lastFileName = nullptr;
     if (lastFileName != fileName) {
@@ -507,11 +507,6 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__FakeTimers__dateCons
 {
     auto& vm = JSC::getVM(globalObject);
     return JSValue::encode(globalObject->datePrototype()->getDirect(vm, vm.propertyNames->constructor));
-}
-
-extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__FakeTimers__performanceObject(Zig::GlobalObject* globalObject)
-{
-    return JSValue::encode(globalObject->m_performanceObject.getInitializedOnMainThread(globalObject));
 }
 
 extern "C" bool Bun__FakeTimers__isNativeFunction(JSC::EncodedJSValue value)

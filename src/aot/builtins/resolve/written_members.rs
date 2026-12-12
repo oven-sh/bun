@@ -12,15 +12,15 @@ use crate::builtins::table::{
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, BindingStability, Decl, Parent, PatParent,
-    StoreKind,
+    StoreKind, SymbolId,
 };
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
     BinOp, CallId, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, MemberKind, NodeData,
     PatId, PatKind, PropKey, PropKind, StmtKind,
 };
-use bun_sema::import_sites::{ImportSiteKind, find_values_of_parameter};
-use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sema::import_sites::{ImportSiteKind, find_values_passed_for};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use smallvec::{SmallVec, smallvec};
 use std::sync::OnceLock;
 
@@ -54,12 +54,29 @@ enum WrittenKey {
 
 type WrittenKeys = SmallVec<[WrittenKey; 2]>;
 
+#[derive(Copy, Clone)]
+enum PlaceOfKeys {
+    Key(ExprId),
+    /// An object that is written out, whose own keys are asked for.
+    Object(ExprId),
+}
+
+#[derive(Default)]
+struct WalkOverKeys {
+    pending: SmallVec<[PlaceOfKeys; 4]>,
+    asked: FxHashSet<ExprId>,
+    objects_seen: FxHashSet<ExprId>,
+    keys: WrittenKeys,
+}
+
 struct NamesOfWriters {
     spy_on: BuiltinName,
     extend: Option<BuiltinName>,
     set_system_time: Option<BuiltinName>,
     isolate_modules: [Option<BuiltinName>; 2],
     mock_module: [Option<BuiltinName>; 3],
+    /// Nobody gets what the functions that these are given return.
+    hooks: [Option<BuiltinName>; 7],
 }
 
 fn names_of_writers() -> &'static NamesOfWriters {
@@ -77,6 +94,15 @@ fn names_of_writers() -> &'static NamesOfWriters {
             table::find_name(b"mock"),
             table::find_name(b"doMock"),
         ],
+        hooks: [
+            table::find_name(b"beforeAll"),
+            table::find_name(b"beforeEach"),
+            table::find_name(b"afterAll"),
+            table::find_name(b"afterEach"),
+            table::find_name(b"onTestFinished"),
+            table::find_name(b"test"),
+            table::find_name(b"it"),
+        ],
     })
 }
 
@@ -92,6 +118,13 @@ fn is_of_test_runner(id: BuiltinId) -> bool {
         table::entry(table::root_of(id)).module,
         Some(RuntimeModule::BunTest | RuntimeModule::BunTestVitest)
     )
+}
+
+fn is_test_hook(id: BuiltinId) -> bool {
+    is_of_test_runner(id)
+        && names_of_writers()
+            .hooks
+            .contains(&Some(table::entry(id).name))
 }
 
 fn mocks_modules(object: BuiltinId) -> bool {
@@ -270,6 +303,7 @@ struct WritesFound {
     hands_mock_on: bool,
     resets_modules: bool,
     stores_loader_functions: bool,
+    replaces_promise: bool,
     followed: Vec<ExprId>,
     runner_objects_out_of_sight: Vec<BuiltinId>,
 }
@@ -389,26 +423,38 @@ pub(super) fn find_what_opens_where_handed_on(
 
 impl Resolver<'_, '_> {
     /// Whether code of the program gets the object as `this` when it calls the member that the call replaces.
-    pub(super) fn exposes_first_operand(&self, call: CallId, function: BuiltinId) -> bool {
+    pub(super) fn exposes_first_operand(
+        &self,
+        call: CallId,
+        operand: ExprId,
+        function: BuiltinId,
+    ) -> bool {
         let hir = self.input.hir;
         let mut operands = hir.ids(hir[call].args).skip(1);
         match find_writer(function) {
             Some(Writer::Spy) => {
-                *(self.exposes_spy_receivers).get_or_init(|| self.spies_expose_receivers())
+                let operand = self.outermost_assertion_of(operand);
+                let stays = match self.input.bound.parent_of_expr(operand) {
+                    Parent::Expr(spy) => self.spy_stays_in_sight(spy, &mut SmallVec::new()),
+                    _ => false,
+                };
+                !stays
+                    || *(self.exposes_spy_receivers).get_or_init(|| self.spies_expose_receivers())
             }
-            Some(Writer::MemberOfOperand) => operands
-                .nth(1)
-                .is_some_and(|descriptor| self.describes_function_reading_this(descriptor)),
+            Some(Writer::MemberOfOperand) => operands.nth(1).is_some_and(|descriptor| {
+                self.describes_function_reading_this(descriptor) || self.has_spread(descriptor)
+            }),
             Some(Writer::MemberOfReceiverOperand) => operands
                 .nth(1)
                 .is_some_and(|value| self.is_function_reading_this(value)),
             Some(Writer::KeysOfOperands) => operands.any(|operand| {
-                self.any_written_property(operand, |_, value| match function {
-                    BuiltinId::ObjectDefineProperties => {
-                        self.describes_function_reading_this(value)
-                    }
-                    _ => self.is_function_reading_this(value),
-                })
+                self.has_spread(operand)
+                    || self.any_written_property(operand, |_, value| match function {
+                        BuiltinId::ObjectDefineProperties => {
+                            self.describes_function_reading_this(value) || self.has_spread(value)
+                        }
+                        _ => self.is_function_reading_this(value),
+                    })
             }),
             _ => false,
         }
@@ -586,11 +632,288 @@ impl Resolver<'_, '_> {
         })
     }
 
+    fn has_spread(&self, object: ExprId) -> bool {
+        let hir = self.input.hir;
+        match hir[hir.skip_type_assertions(object)].kind {
+            ExprKind::Object(properties) => {
+                let mut kinds = properties.iter().map(|property| hir[property].kind);
+                kinds.any(|kind| kind == PropKind::Spread)
+            }
+            _ => false,
+        }
+    }
+
     fn describes_function_reading_this(&self, descriptor: ExprId) -> bool {
         self.any_written_property(descriptor, |key, value| {
             matches!(key, PropKey::Name(known::value | known::get | known::set))
                 && self.is_function_reading_this(value)
         })
+    }
+
+    /// Whether every use of the spy that `spy` gives is one that hands nobody the receivers of its calls.
+    fn spy_stays_in_sight(&self, spy: ExprId, followed: &mut SmallVec<[SymbolId; 4]>) -> bool {
+        let hir = self.input.hir;
+        let value = self.outermost_assertion_of(spy);
+        match self.input.bound.parent_of_expr(value) {
+            Parent::Stmt(statement) => matches!(
+                hir[statement].kind,
+                StmtKind::Expr(_)
+                    | StmtKind::If { .. }
+                    | StmtKind::While { .. }
+                    | StmtKind::DoWhile { .. }
+                    | StmtKind::For { .. }
+            ),
+            Parent::VarInit(declaration) => self.pattern_keeps_spy(hir[declaration].pat, followed),
+            Parent::FnBody(function) => self.is_handed_to_hook(function),
+            Parent::Expr(user) => match hir[user].kind {
+                ExprKind::Unary { .. } => true,
+                ExprKind::Binary { op, .. } => !matches!(
+                    op,
+                    BinOp::And
+                        | BinOp::Or
+                        | BinOp::Nullish
+                        | BinOp::Comma
+                        | BinOp::In
+                        | BinOp::Instanceof
+                ),
+                ExprKind::Await(_) => self.spy_stays_in_sight(user, followed),
+                ExprKind::Assign { target, .. } if target == value => true,
+                ExprKind::Assign {
+                    op: None, target, ..
+                } => {
+                    let statement = self
+                        .input
+                        .bound
+                        .parent_of_expr(self.outermost_assertion_of(user));
+                    matches!(statement, Parent::Stmt(it) if matches!(hir[it].kind, StmtKind::Expr(_)))
+                        && self.target_keeps_spy(target, followed)
+                }
+                ExprKind::Call(call) if hir[call].callee == value => true,
+                ExprKind::Call(call) => {
+                    let callee = hir.skip_type_assertions(hir[call].callee);
+                    match mentioned_id(self.state(callee)).map(table::canonical_id) {
+                        Some(BuiltinId::Expect) => true,
+                        Some(function) if is_of_test_runner(function) => {
+                            self.spy_stays_in_sight(user, followed)
+                        }
+                        _ => false,
+                    }
+                }
+                _ => match hir.member_key(user) {
+                    Some((object, MemberKey::Name(name)))
+                        if hir.skip_type_assertions(object) == hir.skip_type_assertions(value) =>
+                    {
+                        self.member_keeps_spy(user, name, followed)
+                    }
+                    _ => false,
+                },
+            },
+            _ => false,
+        }
+    }
+
+    fn member_keeps_spy(
+        &self,
+        member: ExprId,
+        name: Atom,
+        followed: &mut SmallVec<[SymbolId; 4]>,
+    ) -> bool {
+        let hir = self.input.hir;
+        let whole = self.outermost_assertion_of(member);
+        let call = match self.input.bound.parent_of_expr(whole) {
+            Parent::Expr(user) => match hir[user].kind {
+                ExprKind::Call(call) if hir[call].callee == whole => Some((user, call)),
+                _ => None,
+            },
+            _ => None,
+        };
+        match name {
+            known::mock => {
+                let read = match self.input.bound.parent_of_expr(whole) {
+                    Parent::Expr(user) => hir.member_key(user).map(|(_, key)| key),
+                    _ => None,
+                };
+                !self.is_handed_on_whole(member)
+                    && !matches!(
+                        read,
+                        Some(MemberKey::Name(known::contexts | known::instances))
+                    )
+            }
+            known::mockReturnThis => false,
+            known::mockImplementation
+            | known::mockImplementationOnce
+            | known::withImplementation => call.is_some_and(|(made, call)| {
+                let implementation = hir.ids(hir[call].args).next();
+                implementation.is_none_or(|it| self.is_function_in_sight(it))
+                    && self.spy_stays_in_sight(made, followed)
+            }),
+            _ => call.is_none_or(|(made, _)| self.spy_stays_in_sight(made, followed)),
+        }
+    }
+
+    fn pattern_keeps_spy(&self, pattern: PatId, followed: &mut SmallVec<[SymbolId; 4]>) -> bool {
+        let hir = self.input.hir;
+        match hir[pattern].kind {
+            PatKind::Ident(_) => {
+                let variable = self.input.bound.declared_symbol(Decl::Var(pattern));
+                !variable.is_none() && self.variable_keeps_spy(variable, followed)
+            }
+            PatKind::Object(properties) => properties.iter().all(|property| {
+                let property = &hir[property];
+                match property.key {
+                    _ if property.is_rest => false,
+                    PropKey::Name(known::mock) => match hir[property.value].kind {
+                        PatKind::Object(state) => state.iter().all(|read| {
+                            let read = &hir[read];
+                            !read.is_rest
+                                && matches!(read.key, PropKey::Name(name) if !matches!(name, known::contexts | known::instances))
+                        }),
+                        _ => false,
+                    },
+                    PropKey::Name(name) => !matches!(
+                        name,
+                        known::mockImplementation
+                            | known::mockImplementationOnce
+                            | known::withImplementation
+                            | known::mockReturnThis
+                    ),
+                    _ => false,
+                }
+            }),
+            PatKind::Array(_) | PatKind::Missing => false,
+        }
+    }
+
+    fn target_keeps_spy(&self, target: ExprId, followed: &mut SmallVec<[SymbolId; 4]>) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let target = hir.skip_type_assertions(target);
+        match hir[target].kind {
+            ExprKind::Ident(_) => match bound.binding(target) {
+                Binding::Symbol(variable) => self.variable_keeps_spy(variable, followed),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn variable_keeps_spy(
+        &self,
+        variable: SymbolId,
+        followed: &mut SmallVec<[SymbolId; 4]>,
+    ) -> bool {
+        if followed.contains(&variable) {
+            return true;
+        }
+        followed.push(variable);
+        let bound = self.input.bound;
+        if !matches!(*bound.symbol(variable).decls, [Decl::Var(_)])
+            || self.is_exported(variable)
+            || self.is_named_outside(variable)
+            || bound.is_visible_to_eval(variable)
+        {
+            return false;
+        }
+        let uses = self.uses_of_variables.get_or_init(|| {
+            let mut uses: FxHashMap<SymbolId, Vec<ExprId>> = FxHashMap::default();
+            for expr in self.evaluated_exprs() {
+                if matches!(self.input.hir[expr].kind, ExprKind::Ident(_))
+                    && !matches!(bound.parent_of_expr(expr), Parent::None)
+                    && let Binding::Symbol(name) = bound.binding(expr)
+                {
+                    uses.entry(name).or_default().push(expr);
+                }
+            }
+            uses
+        });
+        let uses = uses.get(&variable).map_or(&[][..], |uses| &uses[..]);
+        uses.iter()
+            .all(|&used| self.spy_stays_in_sight(used, followed))
+    }
+
+    /// `beforeEach(() => spyOn(process, "exit"))`
+    fn is_handed_to_hook(&self, function: FnId) -> bool {
+        let hir = self.input.hir;
+        let values = self.values_of_functions.get_or_init(|| {
+            let written = self
+                .evaluated_exprs()
+                .filter_map(|expr| match hir[expr].kind {
+                    ExprKind::Fn(function) => Some((function, expr)),
+                    _ => None,
+                });
+            written.collect()
+        });
+        let Some(&value) = values.get(&function) else {
+            return false;
+        };
+        let value = self.outermost_assertion_of(value);
+        let Parent::Expr(user) = self.input.bound.parent_of_expr(value) else {
+            return false;
+        };
+        match hir[user].kind {
+            ExprKind::Call(call) if hir[call].callee != value => {
+                let callee = hir.skip_type_assertions(hir[call].callee);
+                mentioned_id(self.state(callee))
+                    .map(table::canonical_id)
+                    .is_some_and(is_test_hook)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the value is a function written in this file that doesn't read `this`, or an imported one, which is looked at where it is written.
+    fn is_function_in_sight(&self, value: ExprId) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let is_imported = |name: ExprId| match bound.binding(name) {
+            Binding::Symbol(name) => matches!(
+                *bound.symbol(name).decls,
+                [Decl::ImportSpec(_) | Decl::ImportDefault(_) | Decl::ImportNamespace(_)]
+            ),
+            _ => false,
+        };
+        if self.is_function_reading_this(value) {
+            return false;
+        }
+        let mut value = hir.skip_type_assertions(value);
+        for _ in 0..=MOST_VARIABLES_FOLLOWED {
+            match hir[value].kind {
+                ExprKind::Fn(_) | ExprKind::Null => return true,
+                ExprKind::Ident(_) if is_imported(value) => return true,
+                ExprKind::Ident(_) => {}
+                ExprKind::Call(call) => {
+                    let callee = hir.skip_type_assertions(hir[call].callee);
+                    return mentioned_id(self.state(callee)).is_some_and(is_of_test_runner)
+                        && hir
+                            .ids(hir[call].args)
+                            .all(|operand| self.is_function_in_sight(operand));
+                }
+                _ => {
+                    return match hir.member_key(value) {
+                        Some((object, MemberKey::Name(_))) => {
+                            let object = hir.skip_type_assertions(object);
+                            matches!(hir[object].kind, ExprKind::Ident(_)) && is_imported(object)
+                        }
+                        _ => false,
+                    };
+                }
+            }
+            let Binding::Symbol(name) = bound.binding(value) else {
+                return self.value_of(value).is_some() || self.is_nullish_constant(value);
+            };
+            match *bound.symbol(name).decls {
+                [Decl::Fn(_)] => return bound.binding_stability(name) == BindingStability::Stable,
+                [Decl::Var(pattern)] => match bound.pat_parent[pattern.idx()] {
+                    PatParent::Var(declaration)
+                        if hir[declaration].init.is_some()
+                            && bound.binding_stability(name) == BindingStability::Stable =>
+                    {
+                        value = hir.skip_type_assertions(hir[declaration].init);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A spy calls its implementation with the receiver, and lists the receivers as mock.contexts and mock.instances.
@@ -606,6 +929,9 @@ impl Resolver<'_, '_> {
                     let read = hir.member_key(object).map(|(_, key)| key);
                     matches!(read, Some(MemberKey::Name(known::mock)))
                 }
+                known::mock => {
+                    self.is_handed_on_whole(member) && !self.is_mock_of_another_object(object)
+                }
                 known::mockReturnThis => !self.is_mock_of_another_object(object),
                 known::mockImplementation
                 | known::mockImplementationOnce
@@ -616,6 +942,33 @@ impl Resolver<'_, '_> {
                 _ => false,
             }
         })
+    }
+
+    /// Whether more is done with the value of `member` than to call it, to compare it or to read a name off it.
+    fn is_handed_on_whole(&self, member: ExprId) -> bool {
+        let hir = self.input.hir;
+        let value = self.outermost_assertion_of(member);
+        match self.input.bound.parent_of_expr(value) {
+            Parent::Expr(user) => match hir[user].kind {
+                ExprKind::Call(call) | ExprKind::New(call) => hir[call].callee != value,
+                ExprKind::Assign { target, .. } => target != value,
+                ExprKind::Binary { op, .. } => matches!(
+                    op,
+                    BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma | BinOp::In
+                ),
+                ExprKind::Unary { .. } => false,
+                _ => !matches!(hir.member_key(user), Some((_, MemberKey::Name(_)))),
+            },
+            Parent::Stmt(statement) => matches!(
+                hir[statement].kind,
+                StmtKind::Return(_)
+                    | StmtKind::Throw(_)
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportAssign(_)
+                    | StmtKind::With { .. }
+            ),
+            _ => true,
+        }
     }
 
     fn is_given_function_reading_this(&self, method: ExprId) -> bool {
@@ -637,6 +990,8 @@ impl Resolver<'_, '_> {
     fn is_mock_of_another_object(&self, mock: ExprId) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let mut mock = hir.skip_type_assertions(mock);
+        // Twice as far each time, the variable at which the walk looks whether it came back.
+        let (mut marked, mut followed, mut next_mark) = (None, 0, 8);
         loop {
             match hir[mock].kind {
                 ExprKind::Call(call) => {
@@ -671,8 +1026,15 @@ impl Resolver<'_, '_> {
                                 && bound.binding_stability(name) == BindingStability::Stable =>
                         {
                             let initializer = hir.skip_type_assertions(hir[declaration].init);
-                            if matches!(hir[initializer].kind, ExprKind::Ident(_)) {
+                            if marked == Some(name)
+                                || matches!(hir[initializer].kind, ExprKind::Ident(_))
+                            {
                                 return false;
+                            }
+                            followed += 1;
+                            if followed == next_mark {
+                                marked = Some(name);
+                                next_mark *= 2;
                             }
                             mock = initializer;
                         }
@@ -820,8 +1182,68 @@ impl Resolver<'_, '_> {
         })
     }
 
+    pub(super) fn names_no_builtin_member(&self, holder: Option<BuiltinId>, key: ExprId) -> bool {
+        let input = self.input;
+        let is_cast = input.hir.skip_type_assertions(key) != key;
+        if is_cast || input.runs_tests || input.dialect != SourceDialect::Program {
+            return false;
+        }
+        let value = self.find_key_initializer(key);
+        let is_global_object =
+            holder.is_some_and(|it| table::has_flag(it, BuiltinFlags::IS_GLOBAL_OBJECT));
+        if is_global_object && self.find_symbol_function(value).is_some() {
+            return true;
+        }
+        [key, value].into_iter().any(|key| {
+            self.find_written_keys(key).is_some_and(|keys| {
+                let is_listed = |key: &WrittenKey| match *key {
+                    WrittenKey::Text(text) => input.names.get(text).is_some(),
+                    WrittenKey::Symbol(_) => true,
+                };
+                !keys.is_empty() && !keys.iter().any(is_listed)
+            })
+        })
+    }
+
+    fn find_symbol_function(&self, value: ExprId) -> Option<BuiltinId> {
+        let hir = self.input.hir;
+        let ExprKind::Call(call) = hir[value].kind else {
+            return None;
+        };
+        let function = self.value_of(hir.skip_type_assertions(hir[call].callee))?;
+        let function = table::canonical_id(function.path.id);
+        matches!(function, BuiltinId::Symbol | BuiltinId::SymbolFor).then_some(function)
+    }
+
+    fn find_key_initializer(&self, key: ExprId) -> ExprId {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let (ExprKind::Ident(_), Binding::Symbol(variable)) = (hir[key].kind, bound.binding(key))
+        else {
+            return key;
+        };
+        match bound.binding_initializer(hir, variable) {
+            BindingInitializer::Expression(initializer)
+                if self.is_stable(variable)
+                    && bound.dynamic_lookup_scope(NodeData::Expr(key)).is_none() =>
+            {
+                match hir[initializer].kind {
+                    ExprKind::AsConst(value) => value,
+                    _ => initializer,
+                }
+            }
+            _ => key,
+        }
+    }
+
     fn find_written_keys(&self, key: ExprId) -> Option<WrittenKeys> {
-        self.find_written_keys_once(key, &mut SmallVec::new())
+        let mut walk = WalkOverKeys::default();
+        walk.pending.push(PlaceOfKeys::Key(key));
+        while let Some(place) = walk.pending.pop() {
+            if !self.step_to_keys(place, &mut walk) {
+                return None;
+            }
+        }
+        Some(walk.keys)
     }
 
     /// The names that an operand of a call spells, where every value that it may have is written in the program.
@@ -834,14 +1256,20 @@ impl Resolver<'_, '_> {
         names.collect()
     }
 
-    fn find_written_keys_once(
-        &self,
-        key: ExprId,
-        asked: &mut SmallVec<[ExprId; 4]>,
-    ) -> Option<WrittenKeys> {
+    /// Returns whether `place` is known to write no other keys than it adds, with what it leaves to walk over.
+    fn step_to_keys(&self, place: PlaceOfKeys, walk: &mut WalkOverKeys) -> bool {
+        match place {
+            PlaceOfKeys::Key(key) => self.step_to_key(key, walk),
+            PlaceOfKeys::Object(object) => self.step_to_keys_of_object(object, walk),
+        }
+    }
+
+    fn step_to_key(&self, key: ExprId, walk: &mut WalkOverKeys) -> bool {
         let input = self.input;
         if let Some((_, symbol)) = self.symbol_that_key_is(key) {
-            return Some(smallvec![WrittenKey::Symbol(table::name_of_symbol(symbol))]);
+            walk.keys
+                .push(WrittenKey::Symbol(table::name_of_symbol(symbol)));
+            return true;
         }
         let written = key;
         let key = input.hir.skip_type_assertions(key);
@@ -861,36 +1289,40 @@ impl Resolver<'_, '_> {
         if !passes_every_assertion(input.hir, written, None)
             || !passing.all(|value| passes_every_assertion(input.hir, written, value))
         {
-            return None;
+            return false;
         }
         if values.is_empty() {
-            let mut keys = WrittenKeys::new();
-            if asked.contains(&key) {
-                return Some(keys);
+            if !walk.asked.insert(key) {
+                return true;
             }
-            asked.push(key);
-            let passed = find_values_of_parameter(input.hir, input.bound, input.decisions, key);
+            let passed =
+                find_values_passed_for(input.hir, input.bound, input.decisions, key, &|name| {
+                    self.places_that_write(name)
+                });
             if let Some(passed) = passed {
-                for value in passed {
-                    keys.extend(self.find_written_keys_once(value, asked)?);
-                }
-                return Some(keys);
+                let passed = passed.into_iter().map(PlaceOfKeys::Key);
+                walk.pending.extend(passed);
+                return true;
             }
-            let object = self.find_object_whose_keys_are_walked(key)?;
-            return (self.push_keys_of_written_object(object, asked, &mut keys)).then_some(keys);
+            return match self.find_object_whose_keys_are_walked(key) {
+                Some(object) => {
+                    walk.pending.push(PlaceOfKeys::Object(object));
+                    true
+                }
+                None => false,
+            };
         }
-        let mut keys = WrittenKeys::new();
         for &value in values {
             match value {
-                Constant::String(text) => keys.push(WrittenKey::Text(text)),
+                Constant::String(text) => walk.keys.push(WrittenKey::Text(text)),
                 Constant::Number(_)
                 | Constant::Undefined
                 | Constant::Null
                 | Constant::Boolean(_)
-                | Constant::BigInt(_) => return None,
+                | Constant::BigInt(_) => return false,
             }
         }
-        Some(keys)
+        true
     }
 
     fn find_declaration_behind(&self, name: ExprId) -> (Option<FnId>, Option<ClassId>) {
@@ -919,16 +1351,16 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn push_values_returned_by(&self, function: FnId, values: &mut SmallVec<[ExprId; 4]>) {
+    fn push_values_returned_by(&self, function: FnId, values: &mut SmallVec<[PlaceOfKeys; 4]>) {
         let hir = self.input.hir;
         match hir[function].body {
-            FnBody::Expr(value) => values.push(value),
+            FnBody::Expr(value) => values.push(PlaceOfKeys::Object(value)),
             FnBody::Block(statements) => {
                 for statement in hir.ids(statements) {
                     if let StmtKind::Return(value) = hir[statement].kind
                         && value.is_some()
                     {
-                        values.push(value);
+                        values.push(PlaceOfKeys::Object(value));
                     }
                 }
             }
@@ -936,86 +1368,71 @@ impl Resolver<'_, '_> {
         }
     }
 
-    fn push_keys_of_written_object(
-        &self,
-        object: ExprId,
-        asked: &mut SmallVec<[ExprId; 4]>,
-        keys: &mut WrittenKeys,
-    ) -> bool {
+    fn step_to_keys_of_object(&self, object: ExprId, walk: &mut WalkOverKeys) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let mut knows_all = true;
-        let mut seen: SmallVec<[ExprId; 4]> = SmallVec::new();
-        let mut pending: SmallVec<[ExprId; 4]> = smallvec![object];
-        while let Some(object) = pending.pop() {
-            let object = hir.skip_type_assertions(object);
-            if seen.contains(&object) {
-                continue;
-            }
-            seen.push(object);
-            match hir[object].kind {
-                ExprKind::Object(properties) => {
-                    for property in properties.iter() {
-                        let property = &hir[property];
-                        match property.key {
-                            PropKey::Name(name) => keys.push(WrittenKey::Text(name)),
-                            PropKey::Computed(key) => {
-                                match self.find_written_keys_once(key, asked) {
-                                    Some(computed) => keys.extend(computed),
-                                    None => knows_all = false,
-                                }
-                            }
-                            PropKey::None if property.kind == PropKind::Spread => {
-                                pending.push(property.value);
-                            }
-                            PropKey::None | PropKey::Private(_) => {}
-                        }
-                    }
-                }
-                ExprKind::Ident(_) => {
-                    knows_all = false;
-                    if let Binding::Symbol(symbol) = bound.binding(object)
-                        && self.is_stable(symbol)
-                        && let BindingInitializer::Expression(initializer) =
-                            bound.binding_initializer(hir, symbol)
-                    {
-                        pending.push(initializer);
-                    }
-                }
-                ExprKind::Call(call) => match self.find_function_run_by(hir[call].callee) {
-                    Some(BuiltinId::ObjectGetOwnPropertyDescriptors) => {
-                        pending.extend(hir.ids(hir[call].args).next());
-                    }
-                    Some(function) if hands_first_operand_on(function) => {
-                        pending.extend(hir.ids(hir[call].args).next());
-                    }
-                    Some(_) => knows_all = false,
-                    None => {
-                        knows_all = false;
-                        if let (Some(function), _) = self.find_declaration_behind(hir[call].callee)
-                        {
-                            self.push_values_returned_by(function, &mut pending);
-                        }
-                    }
-                },
-                ExprKind::New(call) => {
-                    knows_all = false;
-                    if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
-                        let members = hir[class].members.iter().map(|it| hir[it]);
-                        keys.extend(members.filter_map(|it| match it.key {
-                            PropKey::Name(name)
-                                if it.kind == MemberKind::Property
-                                    && !it.flags.contains(Flags::STATIC) =>
-                            {
-                                Some(WrittenKey::Text(name))
-                            }
-                            _ => None,
-                        }));
-                    }
-                }
-                _ => knows_all = false,
-            }
+        let object = hir.skip_type_assertions(object);
+        if !walk.objects_seen.insert(object) {
+            return true;
         }
-        knows_all
+        match hir[object].kind {
+            ExprKind::Object(properties) => {
+                for property in properties.iter() {
+                    let property = &hir[property];
+                    match property.key {
+                        PropKey::Name(name) => walk.keys.push(WrittenKey::Text(name)),
+                        PropKey::Computed(key) => walk.pending.push(PlaceOfKeys::Key(key)),
+                        PropKey::None if property.kind == PropKind::Spread => {
+                            walk.pending.push(PlaceOfKeys::Object(property.value));
+                        }
+                        PropKey::None | PropKey::Private(_) => {}
+                    }
+                }
+                true
+            }
+            ExprKind::Ident(_) => {
+                if let Binding::Symbol(symbol) = bound.binding(object)
+                    && self.is_stable(symbol)
+                    && let BindingInitializer::Expression(initializer) =
+                        bound.binding_initializer(hir, symbol)
+                {
+                    walk.pending.push(PlaceOfKeys::Object(initializer));
+                }
+                false
+            }
+            ExprKind::Call(call) => match self.find_function_run_by(hir[call].callee) {
+                Some(function)
+                    if function == BuiltinId::ObjectGetOwnPropertyDescriptors
+                        || hands_first_operand_on(function) =>
+                {
+                    let first = hir.ids(hir[call].args).next();
+                    walk.pending.extend(first.map(PlaceOfKeys::Object));
+                    true
+                }
+                Some(_) => false,
+                None => {
+                    if let (Some(function), _) = self.find_declaration_behind(hir[call].callee) {
+                        self.push_values_returned_by(function, &mut walk.pending);
+                    }
+                    false
+                }
+            },
+            ExprKind::New(call) => {
+                if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
+                    let members = hir[class].members.iter().map(|it| hir[it]);
+                    walk.keys.extend(members.filter_map(|it| match it.key {
+                        PropKey::Name(name)
+                            if it.kind == MemberKind::Property
+                                && !it.flags.contains(Flags::STATIC) =>
+                        {
+                            Some(WrittenKey::Text(name))
+                        }
+                        _ => None,
+                    }));
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn note_written_key(
@@ -1032,6 +1449,9 @@ impl Resolver<'_, '_> {
         let is_added = match name.map(|name| table::member(holder, name)) {
             Some(MemberLookup::Found(member)) => {
                 found.stores_loader_functions |= is_function_that_loader_calls(member);
+                // A store that runs where `Promise` is missing needs another one to take it away first.
+                found.replaces_promise |=
+                    runs == WriteRuns::Always && table::canonical_id(member) == BuiltinId::Promise;
                 if runs == WriteRuns::WhereNothingIsThere && is_there_and_not_falsy(member) {
                     return;
                 }
@@ -1063,8 +1483,13 @@ impl Resolver<'_, '_> {
     }
 
     fn note_keys_of_operand(&self, holders: &[BuiltinId], source: ExprId, found: &mut WritesFound) {
-        let mut keys = WrittenKeys::new();
-        let knows_all = self.push_keys_of_written_object(source, &mut SmallVec::new(), &mut keys);
+        let mut walk = WalkOverKeys::default();
+        walk.pending.push(PlaceOfKeys::Object(source));
+        let mut knows_all = true;
+        while let Some(place) = walk.pending.pop() {
+            knows_all &= self.step_to_keys(place, &mut walk);
+        }
+        let keys = walk.keys;
         for &holder in holders {
             for &key in &keys {
                 self.note_written_key(holder, key, WriteRuns::Always, found);
@@ -1504,34 +1929,108 @@ impl Resolver<'_, '_> {
         output.stores_loader_functions = found.stores_loader_functions;
     }
 
-    fn find_names_added_in_executable(&self) -> Vec<(BuiltinId, Atom)> {
-        let mut mentioned = self.output.mentioned.iter();
-        if self.input.dialect != SourceDialect::Program
-            || !mentioned.any(|&id| takes_names_that_a_file_spells(holder_of(id)))
-        {
-            return Vec::new();
-        }
-        let mut found = WritesFound::default();
-        for &call in self.evaluated_calls() {
-            self.look_at_call_of_writer(call, &mut found);
-        }
-        for expr in self.evaluated_exprs() {
-            if !matches!(self.state(expr), ExprState::NotEvaluated) {
-                self.look_at_member_written(expr, &mut found);
+    /// `(root => { root.Promise = other })(globalThis)`
+    fn writes_promise_through_variable(&self, member: ExprId) -> bool {
+        let Some((object, MemberKey::Name(name))) = self.input.hir.member_key(member) else {
+            return false;
+        };
+        self.find_how_member_is_written(member) == Some(WriteRuns::Always)
+            && self.may_be_global_promise(object, name)
+            && !self.is_behind_test_that_finds_member_missing(member, BuiltinId::Promise)
+    }
+
+    pub(super) fn may_be_global_promise(&self, object: ExprId, name: Atom) -> bool {
+        self.input.names.get(name) == Some(table::entry(BuiltinId::Promise).name)
+            && self.global_object_flows_to(object)
+    }
+
+    fn global_object_flows_to(&self, object: ExprId) -> bool {
+        let (hir, bound, decisions) = (self.input.hir, self.input.bound, self.input.decisions);
+        let mut followed = FxHashSet::default();
+        let mut pending = vec![object];
+        while let Some(value) = pending.pop() {
+            if self.find_holder_behind(value) == Some(BuiltinId::GlobalThis) {
+                return true;
+            }
+            let value = hir.skip_type_assertions(value);
+            match hir[value].kind {
+                ExprKind::Cond { branches, .. } => {
+                    let branches = hir.branches(branches);
+                    pending.extend([branches.yes, branches.no]);
+                }
+                ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Nullish,
+                    left,
+                    right,
+                }
+                | ExprKind::Assign {
+                    target: left,
+                    value: right,
+                    ..
+                } => pending.extend([left, right]),
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Comma,
+                    right,
+                    ..
+                } => pending.push(right),
+                ExprKind::Ident(_)
+                    if let Binding::Symbol(variable) = bound.binding(value)
+                        && followed.insert(variable) =>
+                {
+                    let passed = find_values_passed_for(hir, bound, decisions, value, &|name| {
+                        self.places_that_write(name)
+                    });
+                    pending.extend(passed.into_iter().flatten());
+                    for declaration in bound.symbol(variable).decls.iter() {
+                        if let Decl::Var(pattern) = *declaration {
+                            pending.extend(bound.pat_parent[pattern.idx()].initializer(hir).some());
+                        }
+                    }
+                    for store in bound.stores_to(variable) {
+                        let target = self.outermost_assertion_of(store.target);
+                        if let Parent::Expr(assignment) = bound.parent_of_expr(target) {
+                            pending.push(assignment);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        false
+    }
+
+    fn collect_writes_in_executable(&mut self) {
+        if self.input.dialect != SourceDialect::Program {
+            return;
+        }
+        let mut found = WritesFound::default();
+        self.look_at_stores_to_globals(&mut found);
+        let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
+        if holders.any(|it| it == BuiltinId::GlobalThis || takes_names_that_a_file_spells(it)) {
+            for &call in self.evaluated_calls() {
+                self.look_at_call_of_writer(call, &mut found);
+            }
+            for expr in self.evaluated_exprs() {
+                if matches!(self.state(expr), ExprState::NotEvaluated) {
+                    continue;
+                }
+                self.look_at_member_written(expr, &mut found);
+                found.replaces_promise |= self.writes_promise_through_variable(expr);
+            }
+        }
+        self.output.replaces_promise = found.replaces_promise;
         let names = self.input.names;
         found.names.retain(|&(holder, name)| {
             let member = names.get(name).map(|name| table::member(holder, name));
             takes_names_that_a_file_spells(holder)
                 && !matches!(member, Some(MemberLookup::Found(_)))
         });
-        found.names
+        self.output.names_added = found.names;
     }
 
     pub(super) fn collect_names_added(&mut self) {
         if !self.input.runs_tests {
-            self.output.names_added = self.find_names_added_in_executable();
+            self.collect_writes_in_executable();
         }
         let names = &mut self.output.names_added;
         let mut seen = FxHashSet::default();

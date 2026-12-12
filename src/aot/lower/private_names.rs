@@ -1,8 +1,7 @@
 mod access;
 mod resolve;
 
-use bun_sema::atom::Atom;
-use bun_sema::bind::{PrivateMembers, SymbolId};
+use bun_sema::bind::{PrivateMembers, PrivateNameId, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{ClassId, ExprId, MemberId};
 use smallvec::{SmallVec, smallvec};
@@ -33,7 +32,7 @@ pub(in crate::lower) struct StoredValue {
     class: ClassId,
     member: MemberId,
     holder: PrivateHolder,
-    written: Option<Atom>,
+    written: Option<PrivateNameId>,
 }
 
 #[derive(Copy, Clone)]
@@ -272,8 +271,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.constructor_function_layout(FunctionRef { file, function })?
             }
         };
-        let name = self.bound.symbol(state).name;
-        let key = layouts::private_key(self, layout, name);
+        let key = layouts::private_state_key(self, layout, self.file, state);
         Some(StateField {
             kind: found.kind,
             layout,
@@ -324,6 +322,7 @@ _Counter_x = new WeakMap(), _Counter_instances = new WeakSet(), _Counter_step = 
             reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
             counts_executions: false,
             runs_tests: false,

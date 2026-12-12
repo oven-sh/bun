@@ -106,8 +106,9 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
-    lines: /\.ends_with\(b"\.wasm"\)/,
-    reason: "whether a string ends as the name of a WebAssembly file does is a question about a path",
+    lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
+    reason:
+      "whether a string ends as the name of a WebAssembly file or of a package.json does is a question about a path",
   },
   {
     paths: /^src\/aot\/load\/test_runner_names\.rs$/,
@@ -435,6 +436,11 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/aot\/lower\/condition\.rs$/,
     lines: /name == known::function\b/,
     reason: "an answer of `typeof` that a `switch` writes out: the value of a string. A value is no name",
+  },
+  {
+    paths: /^src\/aot\/lower\/scope\/eval\.rs$/,
+    lines: /known::arguments\b/,
+    reason: "the text of an eval, which no binder has seen: all that follows is that the text is left to the run time",
   },
   {
     paths: /^src\/aot\/lower\/member\.rs$/,

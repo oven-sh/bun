@@ -148,6 +148,11 @@ pub trait SourceProvider: Sync {
         find_file_plainly(host, search)
     }
 
+    /// The "paths" of the nearest `tsconfig.json` lead from the name to a file.
+    fn is_named_by_tsconfig(&self, _search: &FileSearch<'_>) -> bool {
+        false
+    }
+
     fn has_resolve_plugins(&self) -> bool {
         true
     }
@@ -238,22 +243,12 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Returns true if code that finds `source_path` by a search reads it, as a `package.json`. A question about such a file counts as a read.
-    fn is_searched_for(&self, _source_path: &[u8]) -> bool {
-        false
-    }
-
-    /// Returns true if `embed_file_implicitly()` has embedded `source_path`. A read needs its bytes.
-    fn is_embedded_implicitly(&self, _source_path: &[u8], _is_query: bool) -> bool {
+    /// Returns true if `embed_file_implicitly()` has embedded `source_path`.
+    fn is_embedded_implicitly(&self, _source_path: &[u8]) -> bool {
         false
     }
 
     fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
-    /// Embeds each `package.json` between `module_path` and the root of its package in `node_modules`, and returns those not embedded before.
-    fn embed_package_json_files(&self, _module_path: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()
     }
 
@@ -267,22 +262,12 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    /// A search that climbs from a module finds the nearest `package.json`, so one that is embedded implicitly needs every nearer one embedded too.
-    /// Embeds those. Where one can't be embedded, the ones above it are no longer embedded. Returns each added path with the one that a search would have found.
-    fn fill_package_json_gaps(&self, _module_paths: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        Vec::new()
-    }
-
-    /// The program reads a file whose path isn't known at build time. It may be any that it has found there.
-    fn note_reads_of_unknown_paths(&self) {}
-
-    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`. `is_query`: the call asks about the file and doesn't read its contents. A file that no call reads is embedded without its bytes, unless the program reads a path that isn't known.
+    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`.
     fn embed_file_implicitly(
         &self,
         _entry_path: &[u8],
         _module_path: &[u8],
         _source_path: &[u8],
-        _is_query: bool,
     ) -> bool {
         false
     }
@@ -292,7 +277,7 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file.
+    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file. A `package.json` is embedded only if the build sees the read.
     fn embed_named_file(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
     }
@@ -376,45 +361,52 @@ pub fn expand_globs_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
 ) -> Vec<ExpandedImportMetaGlob> {
-    // SAFETY: the function reads neither the pointer nor the slices.
-    let host = unsafe { ImportMetaGlobHost::new(std::ptr::null_mut(), |_, _, _| None) };
     let mut expanded = Vec::new();
     record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(host))
+        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
     });
     expanded
+}
+
+pub fn create_parser_options(
+    loader: Loader,
+    settings: &TranspileSettings,
+) -> ParserOptions<'static> {
+    let mut pragma = jsx::Pragma::default();
+    apply_jsx_settings(&mut pragma, &settings.jsx);
+    let mut options = ParserOptions::init(pragma, loader);
+    options.warn_about_unbundled_modules = false;
+    options.tree_shaking = true;
+    options.use_define_for_class_fields = settings.use_define_for_class_fields != Some(false);
+    let has_legacy_decorators =
+        settings.experimental_decorators || settings.emits_decorator_metadata;
+    let features = &mut options.features;
+    features.emit_decorator_metadata = settings.emits_decorator_metadata;
+    features.standard_decorators = !loader.is_typescript() || !has_legacy_decorators;
+    features.allow_runtime = true;
+    features.trim_unused_imports = loader.is_typescript();
+    features.no_macros = true;
+    features.top_level_await = true;
+    options
 }
 
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost>,
+    glob_host: Option<ImportMetaGlobHost<'_>>,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();
     let source = Source::init_path_string(file.module.path, file.contents);
-    let mut pragma = jsx::Pragma::default();
-    apply_jsx_settings(&mut pragma, &file.settings.jsx);
-    let mut options = ParserOptions::init(pragma, file.loader);
+    let mut options = create_parser_options(file.loader, file.settings);
     options.bundle = true;
-    options.warn_about_unbundled_modules = false;
-    options.tree_shaking = true;
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
-    options.use_define_for_class_fields = file.settings.use_define_for_class_fields != Some(false);
     options.import_meta_glob = glob_host;
-    let has_legacy_decorators =
-        file.settings.experimental_decorators || file.settings.emits_decorator_metadata;
     let features = &mut options.features;
     features.react_compiler = file.mode;
-    features.emit_decorator_metadata = file.settings.emits_decorator_metadata;
-    features.standard_decorators = !file.loader.is_typescript() || !has_legacy_decorators;
-    features.allow_runtime = true;
     features.auto_import_jsx = true;
-    features.trim_unused_imports = file.loader.is_typescript();
-    features.no_macros = true;
-    features.top_level_await = true;
     features.dead_code_elimination = true;
     let default_define;
     let define = match define {
@@ -424,9 +416,9 @@ fn parse_without_bundler(
             &*default_define
         }
     };
-    let mut log = Log::init();
+    let log = Log::init();
     let parsed =
-        Parser::init(options, &mut log, &source, define, &arena).and_then(|parser| parser.parse());
+        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
 }
 

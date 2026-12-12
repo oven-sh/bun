@@ -6,11 +6,11 @@ use core::mem::ManuallyDrop;
 use bstr::BStr;
 use bun_core::{CStringList, EncodedSlice, ZBox, strings};
 use bun_cron::{Registration, Title};
-use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult};
-use bun_jsc::bindgen::JsScope;
-use bun_jsc::bun_string_jsc::to_jsdomurl;
+use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult, ReaderFlags};
+use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     EncodedSliceJsc as _, EventLoopHandle, GlobalRef, JSGlobalObject, JSPromiseStrong, JSValue,
     JsCell, JsResult,
@@ -21,7 +21,6 @@ use bun_removable_features::removable_body_behind_value;
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self as sys, Fd};
 
-#[cfg(not(windows))]
 use crate::api::bun::process::SpawnResultExt as _;
 use crate::api::bun::process::{self as spawn, ProcessHandle, SpawnOptions, Status, Stdio};
 use crate::generated_bindgen::cron::CronPath;
@@ -42,8 +41,10 @@ pub(crate) fn register(
     let schedule = super::cron::parse_expression(global, schedule)?;
     let script = match path {
         CronPath::Text(text) if text.starts_with(b"file://") => {
-            let url = to_jsdomurl(&bun_core::String::clone_utf8(text), global)?;
-            resolve_script(global, path_of_url(global, url)?.slice())
+            let href = bun_core::String::clone_utf8(text);
+            let url = DOMURL::create(JsHeap::from_global(global), href)
+                .map_err(|error| error.into_js_error(global))?;
+            resolve_script(global, path_of_url(global, url.to_js())?.slice())
         }
         CronPath::Text(text) => resolve_script(global, text),
         CronPath::Url(url) => resolve_script(global, path_of_url(global, url.to_js())?.slice()),
@@ -142,7 +143,7 @@ enum Failure {
     Exited(u8),
     #[error("Process killed by signal {0}")]
     Signaled(u8),
-    #[error("Process error: {}", BStr::new(.0.name()))]
+    #[error("Failed to wait for the process: {}", BStr::new(.0.name()))]
     Wait(sys::Error),
     #[cfg(windows)]
     #[error("{}", BStr::new(.0))]
@@ -204,7 +205,9 @@ pub(crate) struct OsJob {
 bun_spawn::link_impl_ProcessExit! {
     Cron for OsJob => |this| {
         // SAFETY: a live job installed the handler, and its handle detaches it.
-        on_process_exit(status, _rusage) => RefPtr::init_ref(this).on_process_exit(status),
+        on_process_exit(status, _rusage) => removable_body_behind_value!(Cron, {
+            RefPtr::init_ref(this).on_process_exit(status)
+        }),
     }
 }
 
@@ -264,11 +267,6 @@ impl OsJob {
             stderr: Stdio::Buffer,
             #[cfg(windows)]
             argv0: Some((&*schtasks).into()),
-            #[cfg(windows)]
-            windows: spawn::WindowsOptions {
-                loop_: event_loop,
-                ..Default::default()
-            },
             ..SpawnOptions::default()
         };
         #[cfg(unix)]
@@ -281,18 +279,14 @@ impl OsJob {
             .map_err(|err| Failure::Spawn(err.name()))?;
 
         let mut child = Child::OutputEnded(Ok(Vec::new()));
-        #[cfg(unix)]
-        if let Some(stdout) = spawned.stdout.take() {
-            use bun_io::PosixFlags;
-            (self.output).update_flags(|f| f.insert(PosixFlags::NONBLOCKING | PosixFlags::SOCKET));
-            let read = (self.output.start(bun_io::js_vm_ctx(), stdout.into(), true))
-                .map_err(|_| "Failed to start reading stdout")?;
+        if let Some(pipe) = spawned.stdout.take().or_else(|| spawned.stderr.take()) {
+            self.output
+                .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING | ReaderFlags::SOCKET));
+            let read = self
+                .output
+                .start_exclusive_pipe(bun_io::js_vm_ctx(), pipe)
+                .map_err(|_| "Failed to start reading the output")?;
             child = (self.take_output(read)).map_or(Child::Running, Child::OutputEnded);
-        }
-        #[cfg(windows)]
-        if let spawn::WindowsStdioResult::Buffer(pipe) = spawned.stderr.take() {
-            (self.output.start_with_pipe(pipe)).map_err(|_| "Failed to start reading stderr")?;
-            child = Child::Running;
         }
         self.step.set(Some((step, child)));
         Ok(spawned.to_process_handle(event_loop))

@@ -7,8 +7,9 @@ use crate::hir_from_data::HostValue;
 use crate::import_sites::{ExportedRequire, JsxMode};
 use crate::module_format::DeclaredModuleType;
 use crate::resolve::{
-    CodeHost, CodeImportKind, CodeOptions, CodeResolution, DeclaredSideEffects, EnclosingPackage,
-    HostPayload, JsxSettings, ProjectResolvers, SiteResolution, TranspileSettings,
+    CodeFile, CodeHost, CodeImportKind, CodeOptions, CodeResolution, DeclaredSideEffects,
+    EnclosingPackage, HostPayload, JsxSettings, ProjectResolvers, SiteResolution,
+    TranspileSettings,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,6 +62,7 @@ pub(super) struct CodeLoadContext<'a, 's: 'r, 'r> {
     entry_points_that_run_first: FxHashSet<Vec<u8>>,
     files_with_module_form: Guarded<FxHashSet<Vec<u8>>>,
     has_module_forms: AtomicBool,
+    files_required_by_unknown_names: Guarded<FxHashMap<Vec<u8>, Vec<CodeFile<'r>>>>,
     pub(super) is_case_sensitive: bool,
 }
 
@@ -110,6 +112,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             are_guesses_out: Guarded::new(false),
             entry_points_that_run_first,
             files_with_module_form: Guarded::new(FxHashSet::default()),
+            files_required_by_unknown_names: Guarded::new(FxHashMap::default()),
             has_module_forms: AtomicBool::new(false),
             is_case_sensitive,
         }
@@ -136,6 +139,16 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         let key = (to_path(key.path, self.is_case_sensitive), key.loader);
         self.keys_of_entry_points.contains(&key)
             || self.keys_of_found_entry_points.lock().contains(&key)
+    }
+
+    pub(super) fn is_entry_point_by_another_loader(&self, key: LoadKey<'_>) -> bool {
+        if key.loader == HostLoader::default() {
+            return false;
+        }
+        let path = to_path(key.path, self.is_case_sensitive);
+        let has_path = |entry: &(Cow<'_, [u8]>, HostLoader)| entry.0 == path;
+        self.keys_of_entry_points.iter().any(has_path)
+            || (self.keys_of_found_entry_points.lock().iter()).any(has_path)
     }
 
     pub(super) fn add_entry_point(&self, path: &[u8]) -> Option<CodeTarget<'r>> {
@@ -290,6 +303,21 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         self.files_with_module_form.lock().insert(path)
     }
 
+    pub(super) fn note_file_required_by_unknown_name(&self, requirer: &[u8], file: CodeFile<'r>) {
+        let mut files = self.files_required_by_unknown_names.lock();
+        let files = files.entry(requirer.to_vec()).or_default();
+        let place = files.partition_point(|it| it.path < file.path);
+        files.insert(place, file);
+    }
+
+    pub(super) fn files_required_by_unknown_names_in(&self, requirer: &[u8]) -> Vec<CodeFile<'r>> {
+        if !self.has_module_forms.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let files = self.files_required_by_unknown_names.lock();
+        files.get(requirer).cloned().unwrap_or_default()
+    }
+
     pub(super) fn runs_first(&self, key: LoadKey<'_>) -> bool {
         let path = to_path(key.path, self.is_case_sensitive);
         self.entry_points_that_run_first.contains(&*path)
@@ -306,12 +334,14 @@ pub(super) struct LoadKey<'r> {
 pub(super) struct CodeTarget<'r> {
     pub(super) key: LoadKey<'r>,
     pub(super) host_module: Option<HostModuleId>,
+    pub(super) required: Option<&'r [u8]>,
     pub(super) increases_depth: bool,
     pub(super) has_loader_attribute: bool,
     pub(super) is_linked_by_bundler: bool,
     pub(super) is_loaded_with_importer: bool,
     pub(super) has_shared_type: bool,
     pub(super) has_type_of_shared_kind: bool,
+    pub(super) is_code_export: bool,
     /// The load does not spell the name. The build has followed it through values.
     pub(super) is_name_followed: bool,
 }
@@ -321,12 +351,14 @@ impl<'r> CodeTarget<'r> {
         CodeTarget {
             key: LoadKey { path, loader },
             host_module: None,
+            required: None,
             increases_depth: false,
             has_loader_attribute: false,
             is_linked_by_bundler: false,
             is_loaded_with_importer: false,
             has_shared_type: false,
             has_type_of_shared_kind: false,
+            is_code_export: false,
             is_name_followed: false,
         }
     }

@@ -27,6 +27,11 @@ const withoutTypes = (library: string) =>
     files: ["main.ts"],
   });
 
+const installedTypesOfBun = {
+  "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }\n`,
+  "node_modules/@types/bun/index.d.ts": `declare module "bun" {\n  export const version: string;\n}\n`,
+};
+
 const scriptWithTypesOfBunInstalled = (more: string) => ({
   "main.ts": `/// <reference path="./shared.d.ts" />
 class Crate {
@@ -59,11 +64,10 @@ declare enum Grade {
     },
     files: ["main.ts"],
   }),
-  "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }\n`,
-  "node_modules/@types/bun/index.d.ts": `declare module "bun" {\n  export const version: string;\n}\n`,
+  ...installedTypesOfBun,
 });
 
-// tsc reads the declarations of such a package, and a build reads the source. The project has not installed Bun's types.
+// tsc reads the declarations of such a package, and a build reads the source.
 const packageWithAotSource = (main: string, declarations: string, source: string) => ({
   "main.ts": main,
   "tsconfig.json": JSON.stringify({
@@ -99,6 +103,16 @@ const packagesWithRootDirectories = (start: string) => {
     "packages/one/src/start.ts": `import { join } from "made-up";\nimport { two } from "../../two/src/two";\n${start}`,
     "packages/two/src/two.ts": `export const two: number = 2;\n`,
   };
+};
+
+// `bun check` says that the import of "./unit" lacks its extension. Then the build's own errors in the file all count.
+const underNode16 = {
+  "unit.ts": `export const unit = 1;\n`,
+  "package.json": `{ "name": "under-node16", "type": "module" }\n`,
+  "tsconfig.json": JSON.stringify({
+    compilerOptions: { strict: true, module: "node16", target: "esnext", moduleResolution: "node16", noEmit: true },
+    files: ["main.ts"],
+  }),
 };
 
 const rows: Record<string, Row> = {
@@ -463,6 +477,46 @@ console.log(Object.keys(faces).length, faces["\\u{1F600}"], new Faces()["\\u{1F6
     errors: [],
     stdout: "7:1\n",
   },
+  "a constant that holds another's symbol as the key of a literal, in a file whose import lacks its extension": {
+    files: {
+      "main.ts": `import { unit } from "./unit";
+const kind = Symbol("kind");
+const alias = kind;
+const found = { [alias]: "by symbol" };
+function find(key: any) {
+  return found[key];
+}
+console.log(find(kind), unit);
+`,
+      ...underNode16,
+    },
+    errors: [],
+    stdout: "by symbol 1\n",
+  },
+  "callbacks for a function that makes a class in each call, in a file whose import lacks its extension": {
+    files: {
+      "main.ts": `import { unit } from "./unit";
+const makeShape = (name: string, area: (side: number) => number) => {
+  class Shape {
+    name = name;
+    constructor(readonly side: number) {}
+    area() {
+      return area(this.side);
+    }
+  }
+  return Shape;
+};
+const Square = makeShape("square", side => side * side);
+const Cross = makeShape("cross", function (side) {
+  return side * side * 5;
+});
+console.log(new Square(2).area() * unit, new Cross(2).name, new Cross(2).area() * unit);
+`,
+      ...underNode16,
+    },
+    errors: [],
+    stdout: "4 cross 20\n",
+  },
 };
 
 // The plainest folder there is: a package.json and one file. What Bun itself provides is no error there.
@@ -506,6 +560,23 @@ for (const [name, [text, stdout]] of Object.entries(provided)) {
   rows[`a package.json and one file: ${name}`] = {
     files: { "package.json": `{ "name": "plainest" }\n`, "main.ts": text },
     errors: [],
+    stdout,
+  };
+}
+
+const nameTypesOfBun = (config: string) => {
+  const { compilerOptions, ...rest } = JSON.parse(config);
+  return JSON.stringify({ compilerOptions: { ...compilerOptions, types: ["bun"] }, ...rest });
+};
+for (const [name, { files, errors, stdout }] of Object.entries(rows)) {
+  if (!("node_modules/made-up/types.d.ts" in files) || name.includes("for lack of Bun's types")) continue;
+  const named = Object.entries(files).map(([path, text]) => [
+    path,
+    path.endsWith("tsconfig.json") ? nameTypesOfBun(text) : text,
+  ]);
+  rows[`${name}, with Bun's types installed`] = {
+    files: { ...Object.fromEntries(named), ...installedTypesOfBun },
+    errors,
     stdout,
   };
 }

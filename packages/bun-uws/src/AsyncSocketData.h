@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "PeerString.h"
 
 namespace uWS {
 
@@ -127,10 +128,10 @@ private:
         char *nb;
         if (head == 0) {
             /* mi_realloc may extend in place. */
-            nb = (char *) us_realloc(buf, newCap);
+            nb = (char *) us_realloc_bytes(buf, newCap);
             if (!nb) std::abort();
         } else {
-            nb = (char *) us_malloc(newCap);
+            nb = (char *) us_malloc_bytes(newCap);
             if (!nb) std::abort();
             if (live) std::memcpy(nb, buf + head, live);
             us_free(buf);
@@ -162,10 +163,7 @@ struct AsyncSocketData {
 
     /* Or empty */
     AsyncSocketData() = default;
-    const char *peerCertVerifyErrorCode = nullptr;
     bool isIdle = false;
-    bool isAuthorized = false; // per-socket TLS authorization status
-    bool peerCertVerified = false;
     /* Whether this socket has fired the context filter with +1. onClose and
      * upgrade only fire -1 for sockets that did, so the filter stays balanced
      * across every open/close path (TLS sockets that RST before the handshake,
@@ -176,9 +174,8 @@ struct AsyncSocketData {
      * same paths that balance +1. A filter that must account for every socket
      * that can still reach a handler counts these. */
     bool filteredAccept = false;
-    /* Whether it has fired the filter with -3 (HttpResponse::setNodeHttpTunnelIdle).
-     * +3 undoes it, and an idle socket fires -4 in place of -2. */
-    bool filteredIdleTunnel = false;
+    /* Whether it has fired the filter with -3 (HttpResponse::setParked). +3 undoes it, and a parked socket fires -4 in place of -2. */
+    bool filteredParked = false;
 };
 
 }

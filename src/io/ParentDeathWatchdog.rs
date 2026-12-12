@@ -39,6 +39,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core::ZStr;
 use bun_core::env_var;
+use bun_core::ffi::getpid;
 use bun_spawn_sys::ffi::kill;
 #[cfg(target_os = "macos")]
 use bun_sys::Fd;
@@ -47,9 +48,9 @@ use bun_sys::O;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_sys::linux::{PrctlOp, prctl};
 
-use crate::posix_event_loop::EventLoopCtx;
+use crate::EventLoopCtx;
 #[cfg(target_os = "macos")]
-use crate::posix_event_loop::{OwnedFilePoll, Owner, PollTag};
+use crate::{OwnedFilePoll, Owner, PollTag};
 
 /// Exit code used when the watchdog fires. 128 + SIGHUP, matching the
 /// convention for "terminated because the controlling end went away".
@@ -144,18 +145,7 @@ fn kill_sync_pgroups_and_descendants() {
 unsafe extern "C" {
     // safe: no args; no preconditions.
     safe fn Bun__noOrphans_killTracked();
-}
-
-unsafe extern "C" {
-    // safe: no args; read process IDs — no preconditions, never fail.
-    safe fn getpid() -> libc::pid_t;
-    #[cfg(target_os = "macos")]
     safe fn getppid() -> libc::pid_t;
-    // safe: out-param is `&mut c_int` (non-null, valid for write); kernel only
-    // writes the slot and reports failure via the return value — bad pid →
-    // `ECHILD`, never UB. Async-signal-safe.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    safe fn waitpid(pid: libc::pid_t, status: &mut c_int, options: c_int) -> libc::pid_t;
 }
 
 // `should_default_spawn_pdeathsig` moved down to `bun_spawn_sys::pdeathsig::
@@ -344,12 +334,13 @@ fn kill_descendants() {
     let mut to_visit: Vec<libc::pid_t> = Vec::new();
     let mut to_kill: Vec<libc::pid_t> = Vec::new();
 
-    to_visit.push(self_pid);
+    let mut root = Some(self_pid);
 
     let mut buf: [libc::pid_t; 4096] = [0; 4096];
     // Hard cap on tree size so a fork bomb under us can't make exit hang.
-    while !to_visit.is_empty() && to_kill.len() < 4096 {
-        let parent = to_visit.swap_remove(to_visit.len() - 1);
+    while to_kill.len() < 4096
+        && let Some(parent) = root.take().or_else(|| to_visit.pop())
+    {
         let Some(n) = list_child_pids(parent, &mut buf) else {
             continue;
         };
@@ -439,8 +430,7 @@ pub fn kill_subreaper_adoptees(siblings: &[libc::pid_t]) {
         }
         // Reap what we just killed so their children (if any raced) reparent.
         loop {
-            let mut st: c_int = 0;
-            if waitpid(-1, &mut st, libc::WNOHANG) <= 0 {
+            if bun_spawn_sys::ffi::waitpid(-1, None, libc::WNOHANG) <= 0 {
                 break;
             }
         }
@@ -607,18 +597,13 @@ fn list_child_pids(parent: libc::pid_t, out: &mut [libc::pid_t]) -> Option<usize
 /// Requires CONFIG_PROC_CHILDREN (enabled on every distro kernel that matters).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn list_child_pids_linux(parent: libc::pid_t, out: &mut [libc::pid_t]) -> Option<usize> {
-    use std::io::Write;
-
     let mut path_buf = [0u8; 64];
-    let task_path = {
-        let mut w = &mut path_buf[..];
-        write!(w, "/proc/{}/task", parent).ok()?;
-        let n = 64 - w.len();
-        // Reshaped for borrowck — recompute slice after write.
-        &path_buf[..n]
-    };
+    let task_path =
+        bun_core::fmt::buf_print_z(&mut path_buf, format_args!("/proc/{}/task", parent)).ok()?;
 
-    let tasks = bun_sys::Dir::open(task_path).ok()?;
+    // `Dir::open` copies the path to the heap, which may be used up at exit.
+    let flags = O::RDONLY | O::DIRECTORY | O::CLOEXEC;
+    let tasks = bun_sys::Dir::from_fd(bun_sys::open(task_path, flags, 0).ok()?);
 
     let mut written: usize = 0;
     // Sized so a single read can saturate the 4096-pid `out` buffer

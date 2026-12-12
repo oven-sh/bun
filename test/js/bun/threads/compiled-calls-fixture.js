@@ -1,4 +1,4 @@
-// Lists of arguments, spread, iterators and calls of built-in methods on what threads share.
+// Lists of arguments, spread, iterators, proxies, private names and calls of built-in methods on what threads share.
 // Argument: the case. A race prints its name if it has passed. A table prints answers, which have to be those of the interpreter.
 const hidden = value => new WeakRef([value]).deref()[process.argv.length ? 0 : "x"];
 const opaque = hidden(value => value);
@@ -162,6 +162,76 @@ function forEachOfMany(make, verify, ...steps) {
     () => range(64).map(make),
     (objects, results) => objects.forEach((object, i) => verify(object, ...results.map(result => result[i]))),
     ...steps.map(step => objects => objects.map(step)),
+  );
+}
+
+function attempt(action) {
+  try {
+    return action();
+  } catch (error) {
+    return error.name;
+  }
+}
+
+class Stamp extends hidden(function (object) {
+  return object;
+}) {
+  #a;
+  #b = 2;
+  #c = 3;
+  #d = 4;
+  #e = 5;
+  #f = 6;
+  constructor(object, value) {
+    super(object);
+    this.#a = value;
+  }
+  static has = object => #a in object;
+  static read = object => [object.#a, object.#b, object.#c, object.#d, object.#e, object.#f];
+}
+
+// Contexts are tracked from the first one on, so each of these takes a process.
+async function loopKeepsItsContext(generate) {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const storage = new AsyncLocalStorage();
+  const generator = new Thread(() => generate(() => storage.enterWith("of the body"))).join();
+  await new Promise(setImmediate);
+  for await (const _ of generator) check(!storage.getStore(), storage.getStore());
+}
+
+// A function that waits goes on wherever its promise is settled. So each round starts from the event loop of this thread.
+async function besideThread(step, startRound) {
+  const box = { isDone: false };
+  const other = new Thread(async () => {
+    for (let i = 0; !box.isDone; i++) await void step(i);
+  });
+  try {
+    for (let round = 0, end = performance.now() + 600; performance.now() < end; round++) {
+      let isOver = false;
+      startRound(round).then(() => (isOver = true));
+      while (!isOver) await new Promise(setImmediate);
+    }
+  } finally {
+    box.isDone = true;
+  }
+  await other.asyncJoin();
+}
+
+function drainTogether(generate) {
+  const box = { takeOne: undefined };
+  return besideThread(
+    () => box.takeOne && Atomics.exchange(box, "takeOne", undefined)(),
+    async round => {
+      const length = 3 + (round % 16);
+      const generator = generate(length);
+      const { promise, resolve } = Promise.withResolvers();
+      let sum = 0;
+      for await (const item of generator) {
+        sum += item;
+        if (item === 2) box.takeOne = () => generator.next().then(resolve);
+      }
+      check(sum + ((await promise).value ?? 0) === (length * (length - 1)) / 2, "an item is lost or came twice");
+    },
   );
 }
 
@@ -519,7 +589,463 @@ const cases = {
       counter => (counter.d = 1),
     );
   },
+
+  tableOfProxies() {
+    const log = hidden([]);
+    const logs = (trap, answer) => ({ [trap]: (...list) => (log.push(trap, list[1]), answer(...list)) });
+    class Forwards {
+      get(target, key, receiver) {
+        return Reflect.get(target, key, receiver);
+      }
+      set(target, key, value, receiver) {
+        return (log.push(key), Reflect.set(target, key, value, receiver));
+      }
+      has(target, key) {
+        return Reflect.has(target, key);
+      }
+    }
+    class Accessors {
+      kept = 1;
+      get a() {
+        return this.kept;
+      }
+      set a(value) {
+        this.kept = value;
+      }
+    }
+    const targets = [
+      () => ({ a: 1, b: 2 }),
+      () => JSON.parse('{"a":1,"0":2}'),
+      () => after({ b: 1 }, object => (object[opaque("a")] = 2)),
+      () => after(JSON.parse('{"c":1,"a":1,"b":2}'), object => delete object.c),
+      () => Object.freeze({ a: 1, b: 2 }),
+      () => Object.preventExtensions({ b: 2 }),
+      () => Object.defineProperty({ c: 1 }, opaque("a"), { value: 1 }),
+      () => Object.create({ a: 1 }),
+      () => new Accessors(),
+      () => [1, , 3],
+      () => [0.5],
+      () => Object.freeze([1]),
+      () => new Uint8Array(2),
+      () => new Map(),
+      () => function (a) {},
+      () => new Proxy({ a: 1 }, new Forwards()),
+    ];
+    const handlers = [
+      () => ({}),
+      () => new Forwards(),
+      () => ({ ...logs("get", () => 7), ...logs("set", () => true), ...logs("has", () => false) }),
+      () => ({ get: null, set: () => false, has: () => 1 }),
+      () => ({ get: 1, set: {}, has: "" }),
+      () => ({ get: Reflect.get, set: Reflect.set, has: Reflect.has }),
+      () => Object.assign(new Forwards(), logs("defineProperty", Reflect.defineProperty)),
+      () => ({
+        get get() {
+          throw new RangeError();
+        },
+        set() {
+          throw new URIError();
+        },
+        get has() {
+          log.push("has");
+        },
+      }),
+      () =>
+        new Proxy(
+          {},
+          logs("get", () => undefined),
+        ),
+    ];
+    const symbol = Symbol("key");
+    const uses = [
+      p => p.a,
+      p => p.missing,
+      p => p.length,
+      p => p.size,
+      p => p[0],
+      p => p[opaque(1)],
+      p => p[opaque(-1)],
+      p => p[opaque("a")],
+      p => p[opaque("0")],
+      p => p[symbol],
+      p => "a" in p,
+      p => opaque("length") in p,
+      p => opaque(0) in p,
+      p => opaque(1) in p,
+      p => Object.hasOwn(p, "a"),
+      p => ((p.a = [5]), p.a),
+      p => ((p.added = 5), p.added),
+      p => ((p.length = 0), p[0]),
+      p => ((p[opaque("a")] = 5), p.a),
+      p => ((p[opaque(0)] = 5), p[0]),
+      p => ((p[symbol] = 5), p[symbol]),
+      p => Reflect.get(p, opaque("a"), { kept: 9 }),
+      p => Reflect.get(p, opaque("length"), 1),
+      p => Reflect.get(p, opaque(1), p),
+      p => Reflect.get(p, opaque("0"), p),
+      p => [Reflect.set(p, opaque("a"), [6]), p.a],
+      p => [Reflect.set(p, opaque("added"), 6), p.added],
+      p => [Reflect.set(p, opaque(0), 6), p[0]],
+      p => [after({}, other => Reflect.set(p, opaque("a"), 6, other)), p.a],
+      p => Reflect.set(p, opaque("a"), 6, 1),
+    ];
+    table(
+      [
+        ...targets,
+        ...targets.flatMap(target => handlers.map(handler => () => new Proxy(target(), handler()))),
+        () => after(Proxy.revocable({}, {}), pair => pair.revoke()).proxy,
+        () => "text",
+        () => null,
+      ],
+      uses.map(use => subject => ((log.length = 0), [use(subject), use(subject), log])),
+    );
+  },
+
+  restrictedProxiesRefuse() {
+    const uses = hidden([
+      p => p.a,
+      p => p[opaque(0)],
+      p => "a" in p,
+      p => (p.a = 2),
+      p => (p[opaque(0)] = 2),
+      p => Reflect.get(p, opaque("a"), 1),
+      p => Reflect.get(p, opaque(0), 1),
+      p => Reflect.set(p, opaque("a"), 2),
+    ]);
+    const target = () => Object.assign([1], { a: 1 });
+    const handler = () => ({ get: () => 1, set: () => true, has: () => true });
+    const makeAll = restrict => [
+      after(target(), restrict),
+      after(new Proxy(target(), handler()), restrict),
+      new Proxy(target(), after(handler(), restrict)),
+      new Proxy(after(target(), restrict), {}),
+    ];
+    const subjects = makeAll(object => Thread.restrict(object));
+    new Thread(() => {
+      for (let i = 0; i < 50; i++) {
+        for (const use of uses) {
+          makeAll(opaque).forEach(use);
+          for (const subject of subjects)
+            check(attempt(() => use(subject)) === "ConcurrentAccessError", uses.indexOf(use));
+        }
+      }
+    }).join();
+  },
+
+  trapIsReadFromChangingHandler() {
+    const handler = JSON.parse("{}");
+    const proxy = opaque(new Proxy({ a: 1 }, handler));
+    const traps = hidden([() => 2, () => 3]);
+    race(
+      () => {
+        for (let i = 0; i < 100; i++) check(proxy.a !== 3, "another property was called as the trap");
+      },
+      () => {
+        // Both get the same offset.
+        handler[opaque("get")] = traps[0];
+        delete handler[opaque("get")];
+        handler[opaque("other")] = traps[1];
+        delete handler[opaque("other")];
+      },
+    );
+  },
+
+  reflectSetTellsWhetherItStored() {
+    const handler = {};
+    inRounds(
+      round => (round & 1 ? { storedUntilFrozen: 0 } : JSON.parse('{"storedUntilFrozen":0}')),
+      (object, [last, frozen]) => check(last === frozen && object.storedUntilFrozen === last, [last, frozen]),
+      (object, round) => {
+        const receiver = round & 2 ? object : new Proxy(object, handler);
+        let last = 0;
+        while (last < 1000 && Reflect.set(object, opaque("storedUntilFrozen"), last + 1, receiver)) last++;
+        return last;
+      },
+      object => Object.freeze(object).storedUntilFrozen,
+    );
+  },
+
+  tableOfPrivateNames() {
+    table(
+      [
+        () => ({}),
+        () => ({ a: 1 }),
+        () => JSON.parse('{"a":1}'),
+        () => after({}, object => (object[opaque("x")] = 1)),
+        () => [1],
+        () => [],
+        () => new Map(),
+        () => new Error(),
+        () => () => {},
+        () => new Uint8Array(1),
+        () => new Proxy({}, {}),
+        () => Object.freeze({ a: 1 }),
+      ],
+      [
+        object => [Stamp.has(object), Stamp.read(new Stamp(object, [1])), Stamp.has(object), Object.keys(object)],
+        object => [attempt(() => new Stamp(new Stamp(object, 1), 2)), Stamp.read(object)],
+        object => Stamp.read(after(new Stamp(object, 1), () => (object.added = 2))),
+      ],
+    );
+  },
+
+  privateNameIsDefinedOnce() {
+    const makers = hidden([() => new Map(), () => ({ stampedSoon: 1 }), () => JSON.parse("{}")]);
+    const stamp = number => object => attempt(() => new Stamp(object, number)) === object;
+    inRounds(
+      round => makers[round % 3](),
+      (object, won) => check(won[0] !== won[1] && Stamp.read(object)[0] === won.indexOf(true) && object.added, won),
+      stamp(0),
+      stamp(1),
+      object => (object[opaque("added")] = 1),
+    );
+  },
+
+  privateNameKeepsAddedProperty() {
+    const makers = hidden([() => new Map(), () => JSON.parse("{}"), () => ({ stampedSoon: 1 })]);
+    const box = { newest: {} };
+    let previous = { extra: 0 };
+    race(
+      i =>
+        check(
+          `${Stamp.read(new Stamp((box.newest = makers[i % 3]()), 1))}` === "1,2,3,4,5,6",
+          "a private field is lost",
+        ),
+      () => {
+        const object = box.newest;
+        object[opaque("extra")] = 0;
+        check(previous.extra === 0, "a property is lost");
+        previous = object;
+      },
+    );
+  },
+
+  privateSlotKeepsAddedProperty() {
+    const box = { newest: {} };
+    class Publishes {
+      constructor() {
+        box.newest = this;
+      }
+    }
+    class Late extends hidden(Publishes) {
+      #a = 1;
+      #b = 2;
+      #c = 3;
+      #d = 4;
+      #e = 5;
+      #f = 6;
+      sum() {
+        return this.#a + this.#b + this.#c + this.#d + this.#e + this.#f;
+      }
+    }
+    let previous = { extra: 1 };
+    race(
+      () => check(new Late().sum() === 21, "a private field is lost"),
+      () => {
+        const object = box.newest;
+        object[opaque("extra")] = 1;
+        check(`${Object.keys(previous)}` === "extra", "a property is lost");
+        previous = object;
+      },
+    );
+  },
+
+  tableOfMaps() {
+    const pairs = (length, key) => range(length).map(i => [key(i), i & 1 ? { i } : i]);
+    const thin = (collection, keeps) =>
+      after(collection, () => [...collection.keys()].forEach((key, i) => keeps(i) || collection.delete(key)));
+    const walks = [
+      collection =>
+        after([], seen => {
+          for (const entry of collection) seen.push(entry);
+        }),
+      collection => after([], seen => collection.forEach((_, key) => seen.push(key))),
+      collection =>
+        after([], seen => {
+          for (const key of opaque(collection.keys())) seen.push(key);
+        }),
+    ];
+    table(
+      [
+        () => [],
+        () => pairs(3, String),
+        () => pairs(40, i => String(i % 33)),
+        () => pairs(40, i => i),
+        () => pairs(17, i => i / 2),
+        () => [
+          [-0, -0],
+          [NaN, 1.5],
+        ],
+        () => [["a"], ["b", 1, 2]],
+        () => [[, 1]],
+        () => [["a", 1], , ["b", 2]],
+        () => [["a", 1], "bc"],
+        () => [1],
+        () => [{ 0: "a", 1: 2 }],
+        () => Object.freeze([Object.freeze(["a", 1])]),
+        () => [[opaque("a").repeat(20) + opaque("b"), 1]],
+      ],
+      [
+        list => [...new Map(list)],
+        list => [new Map(list).get("1"), new Map(list).get(1)],
+        ...[i => i % 3, i => i > 9, i => i < 30].flatMap(keeps =>
+          walks.flatMap(walk => [list => walk(thin(new Map(list), keeps)), list => walk(thin(new Set(list), keeps))]),
+        ),
+      ],
+    );
+  },
+
+  mapReadsEachPairOnce() {
+    const list = hidden(range(30).map(i => [String(i), "text"]));
+    const pair = list[0];
+    race(
+      () => {
+        const [[key, value]] = new Map(list);
+        check((key === "0" || key === 0.5) && (value === "text" || value === 1.5), "a word was read twice");
+      },
+      i => {
+        pair[0] = i & 1 ? "0" : 0.5;
+        pair[1] = i & 2 ? "text" : 1.5;
+      },
+    );
+  },
+
+  walkPassesOnlyOverDeletedEntries() {
+    const pairs = range(32).map(key => [key, key]);
+    const box = { newest: new Map(pairs) };
+    const isKept = key => key % 4 === 3;
+    race(
+      () => {
+        const map = (box.newest = new Map(pairs));
+        for (let key = 0; key < 32; key++) if (!isKept(key)) (map.delete(key), map.set(key + 0.5, key));
+      },
+      i => {
+        let kept = 0;
+        if (i & 1) for (const [key] of box.newest) kept += isKept(key);
+        else for (const key of opaque(box.newest.keys())) kept += isKept(key);
+        check(kept === 8, kept);
+      },
+    );
+  },
+
+  // Generators that follow random scripts, beside a chain of jobs that shows in which turn each thing happens.
+  async tableOfAsyncSteps() {
+    let seed = 1;
+    const random = limit => ((seed = (seed * 48271) % 2147483647) >> 4) % limit;
+    const log = [];
+    const later = value =>
+      Promise.resolve()
+        .then()
+        .then(() => value);
+    const values = hidden([
+      () => 1,
+      () => 2,
+      () => ({}),
+      () => Promise.resolve(3),
+      () => later(4),
+      () => ({ then: resolve => resolve(5) }),
+    ]);
+    const value = () => values[random(values.length)]();
+    const tick = count => count && queueMicrotask(() => (log.push("."), tick(count - 1)));
+    function* syncSource() {
+      try {
+        for (let count = random(4); count--;)
+          (random(5) || tick(3), yield random(12) ? value() : Promise.reject("rejected"));
+        if (!random(8)) throw "thrown";
+      } finally {
+        log.push("closed");
+      }
+    }
+    async function* follow(self, depth) {
+      for (let count = random(6); count--;) {
+        const step = random(14);
+        log.push("s" + step);
+        if (step === 0) await value();
+        else if (step === 1) await 0;
+        else if (step === 2) tick(random(5));
+        else if (step === 3)
+          self.generator.next().then(
+            result => log.push(show(result)),
+            error => log.push(error),
+          );
+        else if (step === 4 && depth) yield* source(depth - 1);
+        else if (step === 5 && depth) for await (const inner of source(depth - 1)) yield inner;
+        else if (step === 6 && !random(3)) throw "thrown";
+        else if (step === 7 && !random(3)) return value();
+        else yield value();
+      }
+    }
+    const box = {};
+    const source = depth =>
+      (box.source = random(4) ? after({}, self => (self.generator = follow(self, depth))).generator : syncSource());
+    await new Thread(async () => {
+      for (let round = 0; round < 1500; round++) {
+        try {
+          if (round % 4) {
+            for await (const item of source(2)) if ((log.push(show(item)), !random(10))) break;
+          } else {
+            const self = (box.source = {}),
+              generator = (self.generator = follow(self, 2));
+            for (let count = 4; count--;) log.push(show(await generator.next()));
+          }
+        } catch (error) {
+          log.push(error);
+        }
+        log.push("\n" + round);
+        for (let turn = random(2) * 20; turn--;) await 0;
+      }
+    }).asyncJoin();
+    console.log(log.join(" "));
+  },
+
+  asyncGeneratorGivesEachOnce: () =>
+    drainTogether(async function* (length) {
+      for (let i = 0; i < length; i++) yield i;
+    }),
+  asyncGeneratorThatAwaitsGivesEachOnce: () =>
+    drainTogether(async function* (length) {
+      for (let i = 0; i < length; i++) (queueMicrotask(opaque), yield i & 1 ? i : await i);
+    }),
+
+  contextOfBodyStaysThere: () =>
+    loopKeepsItsContext(async function* (enter) {
+      await 0;
+      enter();
+      yield Promise.resolve().then();
+    }),
+  contextOfThenStaysThere: () =>
+    loopKeepsItsContext(async function* (enter) {
+      await 0;
+      yield {
+        get then() {
+          enter();
+        },
+      };
+    }),
+
+  consumerIsResumedByOtherThread() {
+    const box = { resolve: undefined };
+    const pending = round => {
+      const { promise, resolve } = Promise.withResolvers();
+      box.resolve = () => resolve(round);
+      for (let i = round % 61; i--;) opaque(i);
+      return promise;
+    };
+    async function* awaits(round) {
+      await 0;
+      yield await pending(round);
+    }
+    function* yields(round) {
+      yield pending(round);
+    }
+    return besideThread(
+      () => box.resolve && Atomics.exchange(box, "resolve", undefined)(),
+      async round => {
+        await 0;
+        for await (const item of round & 1 ? awaits(round) : yields(round)) check(item === round, item);
+      },
+    );
+  },
 };
 
-cases[process.argv[2]]();
-console.log(process.argv[2]);
+Promise.resolve(cases[process.argv[2]]()).then(() => console.log(process.argv[2]));

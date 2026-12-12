@@ -1305,7 +1305,7 @@ await Bun.build({
 
 `--keep-names` preserves the `.name` property on functions and classes while still minifying the identifiers themselves. It also applies without minification, when Bun renames a function or class because another file in the bundle uses the same name.
 
-Bun sets each changed name with `Object.defineProperty` or `Reflect.defineProperty`. This makes the output larger, and the call runs each time the function or class is created. Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning.
+Bun sets each changed name with `Object.defineProperty` or `Reflect.defineProperty`. This makes the output larger, and the call runs each time the function or class is created. Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning. In a bundle with `fastify-plugin`, which parses stack traces, it does not restore the name `plugin`.
 
 ## Combined Example
 

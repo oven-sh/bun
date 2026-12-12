@@ -1382,6 +1382,8 @@ pub struct Options<'a> {
     /// Used for cross-module inlining of import items. `Some` turns `late_fold` on.
     pub const_values: Option<&'a js_ast::ConstValuesMap>,
     pub keep_names: bool,
+    /// See `searches_for_plugin_frame`.
+    pub hides_plugin_frames: Option<&'a dyn Fn() -> bool>,
     pub keep_function_text: bool,
     /// Borrowed from `LinkerGraph.ts_enums` (one shared map for the whole
     /// bundle); the printer only reads from it.
@@ -1458,6 +1460,7 @@ impl<'a> Default for Options<'a> {
             module_type: bundle_opts::Format::Esm,
             const_values: None,
             keep_names: false,
+            hides_plugin_frames: None,
             keep_function_text: false,
             ts_enums: None,
             import_member_bindings: None,

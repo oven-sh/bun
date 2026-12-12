@@ -690,13 +690,25 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         function plugin() { return new Error().stack; }
         function other() { return [plugin()]; }
-        console.log(plugin.name, other()[0].match(/at (plugin|other) /g).join().trim());
+        console.log(require("./pattern.js").test(other()[0]), other.name);
       `,
+      "/pattern.js": String.raw`module.exports = /at\s(?:.*\.)?plugin\s/`,
     },
     target: "bun",
     minifyIdentifiers: true,
     keepNames: true,
-    run: { stdout: "plugin at other" },
+    run: { stdout: "false other" },
+  });
+  itBundled("minify/KeepNamesDefinesADataProperty", {
+    files: {
+      "/entry.js": /* js */ `
+        function plugin() {}
+        console.log(JSON.stringify(Object.getOwnPropertyDescriptor(plugin, "name")));
+      `,
+    },
+    minifyIdentifiers: true,
+    keepNames: true,
+    run: { stdout: `{"value":"plugin","writable":false,"enumerable":false,"configurable":true}` },
   });
   itBundled("minify/KeepNamesWithGlobalsPinnedByAnotherFile", {
     files: {

@@ -959,6 +959,7 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_syntax: bool,
     pub(crate) keep_names: bool,
+    hides_plugin_frames: std::sync::OnceLock<bool>,
     pub(crate) keep_function_text: bool,
     pub(crate) minify_identifiers: bool,
     /// Name the closure that wraps a module after its file, for stack traces and profiles.
@@ -1012,6 +1013,7 @@ impl<'l> LinkerOptions<'l> {
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
             keep_names: options.keep_names,
+            hides_plugin_frames: Default::default(),
             keep_function_text: options.keep_function_text,
             minify_identifiers: options.minify_identifiers,
             // Unlike esbuild, output that has no paths in comments has none in its code either
@@ -1733,6 +1735,18 @@ impl<'a> LinkerContext<'_, 'a> {
             ..Default::default()
         }];
 
+        let hides_plugin_frames = || {
+            *self.options.hides_plugin_frames.get_or_init(|| {
+                let files = &self.parse_graph().input_files;
+                (files.items_source().iter())
+                    .zip(files.items_loader())
+                    .any(|(source, loader)| {
+                        loader.is_javascript_like()
+                            && keep_names::searches_for_plugin_frame(source.contents())
+                    })
+            })
+        };
+
         let print_options = js_printer::Options {
             bundling: true,
             // TODO: IIFE
@@ -1760,6 +1774,7 @@ impl<'a> LinkerContext<'_, 'a> {
                     &self.graph.symbols,
                     self.options.output_format == Format::Esm,
                 ),
+            hides_plugin_frames: Some(&hides_plugin_frames),
             keep_function_text: self.options.keep_function_text,
             ts_enums: Some(&self.graph.ts_enums),
             import_member_bindings: Some(&self.graph.import_member_bindings),

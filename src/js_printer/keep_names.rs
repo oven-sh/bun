@@ -54,6 +54,12 @@ pub fn may_capture_naming_global(
     false
 }
 
+/// fastify-plugin searches the stack with this pattern. It throws if `plugin` was called
+/// from a file without an extension, such as an executable.
+pub fn searches_for_plugin_frame(source: &[u8]) -> bool {
+    bun_core::strings::contains(source, br"(?:.*\.)?plugin\s")
+}
+
 impl<'a, W: WriterTrait> Printer<'a, W> {
     #[inline]
     pub(crate) fn keeps_names(&self) -> bool {
@@ -66,7 +72,11 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         if symbol.is_default_export_name() {
             return Some(b"default");
         }
-        Some(symbol.original_name).filter(|&name| name != self.name_for_symbol(ref_))
+        Some(symbol.original_name)
+            .filter(|&name| name != self.name_for_symbol(ref_))
+            .filter(|&name| {
+                name != b"plugin" || !self.options.hides_plugin_frames.is_some_and(|it| it())
+            })
     }
 
     #[cold]
@@ -114,13 +124,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         self.print_global(global);
         self.print(b".defineProperty(");
         print_target(self);
-        if name == b"plugin" {
-            // A stack trace does not call a getter. fastify-plugin throws when it finds
-            // a frame of this name in a file without an extension, such as an executable.
-            self.print_whitespacer(ws!(b", \"name\", { get: () => "));
-        } else {
-            self.print_whitespacer(ws!(b", \"name\", { value: "));
-        }
+        self.print_whitespacer(ws!(b", \"name\", { value: "));
         self.print_string_literal_utf8(name, false);
         self.print_whitespacer(ws!(b" })"));
     }

@@ -12082,7 +12082,10 @@ impl<'s> Files<'s> {
                         .is_some_and(|m| self.export(m, known::export_equals).is_some())
                 })
         };
-        if !self.options.module.is_node()
+        // In a compile build each file has the options of its own project.
+        let uses_node_formats =
+            (self.order.iter()).any(|&file| self.module_options(file).module.is_node());
+        if !uses_node_formats
             && !(self.may_import_namespace_of_export_equals).load(Ordering::Relaxed)
             && !(self.order.iter()).any(|&file| calls_import_of_export_equals(file))
         {
@@ -12090,7 +12093,7 @@ impl<'s> Files<'s> {
         }
         for has_export_equals in [true, false] {
             // Without an `export =` a module is its own value, and only in Node's formats does the answer depend on the importer.
-            if !has_export_equals && found.is_empty() && !self.options.module.is_node() {
+            if !has_export_equals && found.is_empty() && !uses_node_formats {
                 break;
             }
             for &file in self.order.iter() {

@@ -2766,8 +2766,9 @@ describe.skipIf(!isLinux || isASAN || isDebug)("an allocation that fails is an e
       try { ${call}; console.log("returned"); } catch (error) { console.log(error.name + ": " + error.message); }
     `;
     await using proc = Bun.spawn({
-      cmd: ["/bin/sh", "-c", `ulimit -d 1600000 && exec "$@"`, "--", bunExe(), "-e", script],
-      env: bunEnv,
+      cmd: ["/bin/sh", "-c", `ulimit -d 1500000 && exec "$@"`, "--", bunExe(), "-e", script],
+      // The engine otherwise reserves as much of the limit as it gets.
+      env: { ...bunEnv, BUN_JSC_useJIT: "0", BUN_JSC_structureHeapSizeInKB: "65536" },
       stderr: "inherit",
     });
     expect(await proc.stdout.text()).toMatch(expected);
@@ -2838,9 +2839,10 @@ describe.skipIf(isWindows)("arguments are read once", () => {
           let broken = 0;
           // Only a round counts in which the writer has written, which is rare on one core.
           for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
-            const before = Atomics.load(mapped, at);
+            // Optimized, Atomics.load() is a store-exclusive loop on arm64, which the writer never lets end.
+            const before = mapped[at];
             broken += !(${holds});
-            raced += Atomics.load(mapped, at) !== before;
+            raced += mapped[at] !== before;
           }
           console.log(broken);
           process.exit(0);

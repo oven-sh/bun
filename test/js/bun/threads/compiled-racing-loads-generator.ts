@@ -223,17 +223,31 @@ function makeWideLoops() {
       `const out = one.out[0], busy = one.busy; for (let i = 0; i < 20 + zero; i++) out[i] = ${term}; older = olderAmong(out, 20);`,
       "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
     );
-  const columns = (names: string, term: string, change: string) =>
+  const columns = (names: string, term: string, change: string, width = 8) =>
     writeLoop(
       "",
       "Holder",
-      `const c = x.out, n = 8 + zero, ${names}; for (let j = 0; j < n; j++) { let sum = 0; ` +
+      `const c = x.out, n = 8 + zero, m = ${width} + zero, ${names}; for (let j = 0; j < m; j++) { let sum = 0; ` +
         `for (let k = 0; k < n; k++) sum += ${term}; c[zero][j] = sum; } older = olderAmong(c[0], 8);`,
       change,
     );
   return [
     ...["x[i] + busy[i] + x[i + 1]", "x[i] + busy[i] + y[i + 1]", "x[i + 1] + y[i]", "x[i + 2] + x[i + 1] + x[i]"].map(
       sums,
+    ),
+    // These follow the end of a list.
+    ...[
+      ["x", "y"],
+      ["z", "w"],
+      ["x", "z"],
+    ].map(([a, b]) =>
+      writeLoop(
+        ".growing",
+        "number[]",
+        `for (let i = 0, end = x.length & 65535; i < 23; i++) { const z = all[i], w = all[i + 1], p = ${a}[end], q = ${b}[end], r = ${a}[end + zero]; ` +
+          `if (r !== undefined) end = (end + 1) & 65535; else if (p !== undefined || q !== undefined) older = 1; }`,
+        "y.push(i)",
+      ),
     ),
     ...["x[i] * 65536 + y[i]", "x[i + 2] * 65536 + y[i + 2] + x[i]"].map(sums),
     columns(
@@ -247,6 +261,9 @@ function makeWideLoops() {
       "{ y.wide[5 + (i & zero)] = i; busy[5 + (i & zero)] = 0; }",
     ),
     columns("a = x.square[7], b = y.square", "a[k] * 65536 + b[k][j]", "y.square[7][i & zero] = i"),
+    columns("a = x.square, b = y.square", "a[7][k] * 65536 + b[k][j]", "y.square[7][1 + (i & zero)] = i"),
+    columns("a = x.square, b = y.square", "a[7][k] * 65536 + b[k][j]", "y.square[7 + (i & zero)] = wideRows[i]"),
+    columns("a = x.square, b = y.rowsOfSquare", "a[7][k] * 65536 + b[k][j]", "y.square[7][i & zero] = i", 2),
     columns("a = x.square, b = y.rowsOfSquare", "a[7][k] * 65536 + b[k][j]", "y.square[7][i & zero] = i"),
     columns("b = x.square", "y.wide[k] * 65536 + x.wide[k] + b[k][j]", "y.wide = wideRows[i]"),
     columns("a = x.square, b = y.square", "a[zero][k] * 65536 + b[k][j]", "y.square[i & zero] = wideRows[i]"),

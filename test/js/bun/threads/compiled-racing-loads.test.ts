@@ -47,3 +47,10 @@ describe.each([
     expect(await run(program)).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
 });
+
+test("a product of matrices that have rows in common is right", async () => {
+  const fixture = join(import.meta.dir, "compiled-racing-loads-products-fixture.ts");
+  const program = join(String(dir), isWindows ? "products.exe" : "products");
+  expect(await run(bunExe(), "compile", fixture, "--outfile", program)).toMatchObject({ exitCode: 0 });
+  expect(await run(program)).toEqual({ stdout: "0 wrong\n", stderr: "", exitCode: 0 });
+}, 120_000);

@@ -125,6 +125,7 @@ impl File<'_> {
         out.list(&surface.calls);
         out.list(&surface.ignoring_this);
         out.list(&surface.inferred);
+        out.list(&surface.exported_aliases);
         self.surface = Cow::Owned(out.0);
     }
 }
@@ -428,11 +429,12 @@ impl<'a> Reader<'a> {
             calls: self.list()?,
             ignoring_this: self.list()?,
             inferred: self.list()?,
+            exported_aliases: self.list()?,
         };
-        let imported = surface.imports.iter().map(|it| it.part);
+        let imported = (surface.imports.iter().chain(&surface.calls)).map(|it| it.part);
         let is_in_range = (surface.uses.iter().flat_map(|it| [it.from, it.to]))
             .chain(surface.exports.iter().map(|it| it.part))
-            .chain(surface.calls.iter().map(|it| it.part))
+            .chain(surface.exported_aliases.iter().copied())
             .chain(imported.filter(|&it| it != NO_PART))
             .all(|it| (it as usize) < surface.parts.len());
         is_in_range.then_some(surface)

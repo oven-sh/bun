@@ -81,7 +81,7 @@ pub(super) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 pub fn is_reported_once(code: u32) -> bool {
     matches!(
         code,
-        1058 | 1062 | 1320 | 2321 | 2589 | 2590 | 2799 | 2800 | 2859 | 5114 | 5115
+        1058 | 1062 | 1320 | 2321 | 2589 | 2590 | 2716 | 2799 | 2800 | 2859 | 5114 | 5115
     ) || is_circularity_error(code)
 }
 

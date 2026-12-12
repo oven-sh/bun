@@ -37,6 +37,8 @@ pub const EVERYTHING: Name = 0;
 pub const STAR: Name = 2;
 /// What a script, `declare global` and a module augmentation export.
 pub const GLOBAL: Name = 4;
+/// What `import * as name` imports if the file only has `name.member`. Each member is an `Import` too.
+pub const MEMBERS: Name = 6;
 pub const NO_PART: u32 = u32::MAX;
 
 fn name_of(text: &[u8]) -> Name {
@@ -125,6 +127,8 @@ pub struct Surface {
     pub ignoring_this: Vec<Name>,
     /// The top-level declarations, exported or not, whose types can take long to infer. Sorted by part.
     pub inferred: Vec<Export>,
+    /// The parts that export an alias, other than by `export *`.
+    pub exported_aliases: Vec<u32>,
 }
 
 impl Surface {
@@ -376,6 +380,10 @@ impl<'a, 's> Builder<'a, 's> {
         for statement in hir.ids(hir.body) {
             self.add_statement(statement, previous.replace(hir[statement].kind))?;
         }
+        // A declaration file can name a type through any member.
+        if !options.emits_declarations {
+            self.narrow_namespace_imports(options);
+        }
         if self.bound.is_unbound {
             self.add_other_specifiers()?;
             self.surface.exports.clear();
@@ -625,8 +633,19 @@ impl<'a, 's> Builder<'a, 's> {
         }
         self.hidden.shared_sort_unstable();
         self.hidden.dedup_by(|inner, outer| inner.1 <= outer.1);
-        // It's an error there, but it can still be reached from outside.
-        (!hir.modules.iter().any(|it| self.is_hidden(it.name_pos))).then_some(())
+        // These are errors there, but they can still be reached from outside.
+        let exports = hir.stmts.iter().filter(|it| {
+            matches!(
+                it.kind,
+                StmtKind::ExportNamed(_)
+                    | StmtKind::ExportStar { .. }
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportAssign(_)
+            )
+        });
+        let mut positions =
+            (hir.modules.iter().map(|it| it.name_pos)).chain(exports.map(|it| it.start));
+        (!positions.any(|it| self.is_hidden(it))).then_some(())
     }
 
     /// Returns the parts that export an alias, sorted.
@@ -683,14 +702,23 @@ impl<'a, 's> Builder<'a, 's> {
                 if is_exported {
                     let name = name_of(name);
                     self.surface.exports.push(Export { name, part });
-                    aliases.extend(symbol.flags.contains(SymFlags::ALIAS).then_some(part));
+                    let alias = symbol.flags.contains(SymFlags::ALIAS).then_some(part);
+                    aliases.extend(alias);
+                    self.surface.exported_aliases.extend(alias);
                 } else if !hir.has_module_syntax {
                     self.surface.exports.push(Export { name: GLOBAL, part });
                 }
             }
             let ignores_this = |decl: &Decl| match *decl {
                 Decl::Fn(f) => hir[f].this_param.is_none(),
-                decl => matches!(decl, Decl::Class(_)),
+                decl => matches!(
+                    decl,
+                    Decl::Class(_)
+                        | Decl::Interface(_)
+                        | Decl::Alias(_)
+                        | Decl::Enum(_)
+                        | Decl::Module(_)
+                ),
             };
             if is_exported && symbol.decls.iter().all(ignores_this) {
                 self.surface.ignoring_this.push(name_of(name));
@@ -754,6 +782,85 @@ impl<'a, 's> Builder<'a, 's> {
         self.declared.get(text_of(self.atoms, name)).copied()
     }
 
+    /// What `getJsxNamespace` can return.
+    fn jsx_namespaces<'o>(&self, options: &'o Options) -> [&'o [u8]; 6]
+    where
+        'a: 'o,
+    {
+        let factories = [
+            &b"React"[..],
+            &options.react_namespace,
+            &options.jsx_factory,
+            &options.jsx_fragment_factory,
+            text_of(self.atoms, self.hir.jsx_pragmas.factory),
+            text_of(self.atoms, self.hir.jsx_pragmas.fragment_factory),
+        ];
+        factories.map(|it| word_at_start(it.trim_ascii_start()))
+    }
+
+    /// See `MEMBERS`. It takes the text alone, because a file that `awaits_parse` has no expressions yet.
+    fn narrow_namespace_imports(&mut self, options: &Options) {
+        let (hir, text) = (self.hir, &self.hir.text[..]);
+        /// The text is searched once for each.
+        const MOST_NAMESPACES: usize = 256;
+        let namespaces = self.parts.iter().filter(|it| it.namespace.is_some());
+        if !(1..=MOST_NAMESPACES).contains(&namespaces.count())
+            || positions_of(text, b"\\u").any(|at| is_escaped_word_byte(&text[at + 1..]))
+        {
+            return;
+        }
+        let statements = hir.ids(hir.body).map(|it| &hir[it]);
+        let imports = statements.filter(|it| matches!(it.kind, StmtKind::Import(_)));
+        let imports: Vec<_> = imports
+            .map(|it| it.start as usize..it.loc.end as usize)
+            .collect();
+        let is_in_import = |at: usize| {
+            let next = imports.get(imports.partition_point(|it| it.end <= at));
+            next.is_some_and(|it| it.contains(&at))
+        };
+        let jsx_namespaces = self.jsx_namespaces(options);
+        for index in 0..self.surface.imports.len() {
+            let part = &self.parts[self.surface.imports[index].part as usize];
+            let Some(specifier) = part.namespace else {
+                continue;
+            };
+            let name = text
+                .get(part.start as usize..)
+                .and_then(plain_word_at_start);
+            let Some(name) = name.filter(|it| !jsx_namespaces.contains(it)) else {
+                continue;
+            };
+            let is_mention = |&at: &usize| {
+                !text[..at].last().is_some_and(|&it| is_word_byte(it))
+                    && word_at_start(&text[at..]) == name
+                    && !is_before_property(&text[..at])
+                    && !is_in_import(at)
+            };
+            let member_at = |at: usize| {
+                let rest = text[at + name.len()..].strip_prefix(b".")?;
+                let member = plain_word_at_start(rest)?;
+                let mut after = rest[member.len()..].iter();
+                let next = after.find(|it| !matches!(it, b')' | b'!') && !it.is_ascii_whitespace());
+                let may_be_called = !matches!(next, Some(b'.' | b',' | b';' | b':' | b'}' | b']'));
+                Some((imported_name(member), may_be_called))
+            };
+            let members = positions_of(text, name).filter(is_mention).map(member_at);
+            let Some(members) = members.collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            self.surface.imports[index].name = MEMBERS;
+            for (name, may_be_called) in members {
+                let import = Import {
+                    specifier,
+                    name,
+                    part: NO_PART,
+                };
+                self.surface.imports.push(import);
+                self.surface.calls.extend(may_be_called.then_some(import));
+            }
+        }
+    }
+
     fn add_implied_mentions(&mut self, options: &Options) -> Option<()> {
         let hir = self.hir;
         let has_namespaces = self.parts.iter().any(|it| it.namespace.is_some());
@@ -774,16 +881,7 @@ impl<'a, 's> Builder<'a, 's> {
                 });
             }
         }
-        // `getJsxNamespace`
-        let factories = [
-            &b"React"[..],
-            &options.react_namespace,
-            &options.jsx_factory,
-            &options.jsx_fragment_factory,
-            text_of(self.atoms, hir.jsx_pragmas.factory),
-            text_of(self.atoms, hir.jsx_pragmas.fragment_factory),
-        ];
-        for factory in factories.map(|it| word_at_start(it.trim_ascii_start())) {
+        for factory in self.jsx_namespaces(options) {
             if let Some(&declaration) = self.declared.get(factory) {
                 for element in hir.jsx.iter() {
                     self.add_use(self.part_at(element.end.checked_sub(1)?)?, declaration);
@@ -830,7 +928,7 @@ impl<'a, 's> Builder<'a, 's> {
                 continue;
             }
             let word = word_at_start(&text[at..]);
-            let is_property = matches!(text[..at], [.., before, b'.'] if before != b'.');
+            let is_property = is_before_property(&text[..at]);
             at += word.len();
             let Some(&declaration) = self.declared.get(word).filter(|_| !is_property) else {
                 continue;
@@ -838,8 +936,7 @@ impl<'a, 's> Builder<'a, 's> {
             let imported = &self.parts[declaration as usize];
             if let Some(specifier) = imported.namespace
                 && let [b'.', rest @ ..] = &text[at..]
-                && let member @ [_, ..] = word_at_start(rest)
-                && !matches!(rest.get(member.len()), Some(b'\\' | 0x80..))
+                && let Some(member) = plain_word_at_start(rest)
             {
                 imported.hash.hash(hasher);
                 self.surface.imports.push(Import {
@@ -913,11 +1010,11 @@ impl<'a, 's> Builder<'a, 's> {
         .chain(surface.calls.iter_mut().map(|it| &mut it.part))
         .chain(surface.exports.iter_mut().map(|it| &mut it.part))
         .chain(surface.inferred.iter_mut().map(|it| &mut it.part))
+        .chain(&mut surface.exported_aliases)
         .for_each(renumber);
         surface.inferred.retain(|it| it.part != NO_PART);
         (surface.inferred).shared_sort_unstable_by_key(|it| (it.part, it.name));
         surface.inferred.dedup();
-        surface.calls.retain(|it| it.part != NO_PART);
         for list in [&mut surface.imports, &mut surface.calls] {
             list.shared_sort_unstable();
             list.dedup();
@@ -935,6 +1032,21 @@ fn is_word_byte(byte: u8) -> bool {
 
 fn word_at_start(text: &[u8]) -> &[u8] {
     &text[..text.iter().take_while(|&&it| is_word_byte(it)).count()]
+}
+
+/// `None` if there is no word, or if the name goes on with an escape or a character that isn't ASCII.
+fn plain_word_at_start(text: &[u8]) -> Option<&[u8]> {
+    let word = word_at_start(text);
+    (!word.is_empty() && !matches!(text.get(word.len()), Some(b'\\' | 0x80..))).then_some(word)
+}
+
+fn is_before_property(text: &[u8]) -> bool {
+    matches!(*text, [.., before, b'.'] if before != b'.')
+}
+
+fn positions_of(text: &[u8], needle: &[u8]) -> impl Iterator<Item = usize> {
+    let find = |from: usize| Some(from + strings::index_of(&text[from..], needle)?);
+    std::iter::successors(find(0), move |&at| find(at + needle.len()))
 }
 
 /// `text` follows a backslash.

@@ -5,8 +5,8 @@ use super::state::{
     SEARCHES_PROGRAM, SHARES_ERRORS,
 };
 use bun_sema::program::surface::{
-    Detail, EVERYTHING, GLOBAL, NO_PART, Name, STAR, Surface, Use, hash_of, hash_of_bytes,
-    mark_reachable,
+    Detail, EVERYTHING, GLOBAL, Import, MEMBERS, NO_PART, Name, STAR, Surface, Use, hash_of,
+    hash_of_bytes, mark_reachable,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
@@ -106,11 +106,22 @@ impl Reached {
             }
         }
         for call in with_key(&self.surface.calls, specifier, |it| it.specifier) {
-            self.is_changed[call.part as usize] |= theirs.reaches(EVERYTHING)
+            let is_reached = theirs.reaches(EVERYTHING)
                 && theirs.ignoring_this.binary_search(&call.name).is_err();
+            is_used |= is_reached;
+            if is_reached && call.part != NO_PART {
+                self.is_changed[call.part as usize] = true;
+            }
         }
         own.is_total |= is_used && (is_implied || self.surface.detail != Detail::Parts);
         is_used
+    }
+
+    /// Whether all that the file imports from `specifier` are names that `module` itself exports.
+    fn finds_imports_in(&self, specifier: Name, module: &Surface) -> bool {
+        let imports = with_key(&self.surface.imports, specifier, |it| it.specifier);
+        let is_found = |it: &Import| !with_key(&module.exports, it.name, |it| it.name).is_empty();
+        !imports.is_empty() && imports.iter().all(is_found)
     }
 
     fn spread(&mut self, change: &mut Change) {
@@ -222,15 +233,17 @@ pub(super) fn affected_files(
             if !file.edges.iter().any(|it| is_news(&it)) {
                 continue;
             }
-            let reached = reached[index].get_or_insert_with(|| Reached::new(file));
+            let mut own = reached[index].take().unwrap_or_else(|| Reached::new(file));
             let mut change = changes[index].clone();
             for edge in file.edges.iter().filter(is_news) {
                 let theirs = &changes[edge.target as usize];
-                is_affected[index] |= reached.import(edge.specifier, theirs, &mut change);
+                is_affected[index] |= own.import(edge.specifier, theirs, &mut change);
+                // The error about a missing export suggests one of the module's other names.
+                is_affected[index] |= file.has_diagnostics()
+                    && !(reached[edge.target as usize].as_ref())
+                        .is_some_and(|it| own.finds_imports_in(edge.specifier, &it.surface));
             }
-            // The error about a missing export suggests one of the module's other names.
-            is_affected[index] |= file.has_diagnostics();
-            reached.spread(&mut change);
+            reached[index].insert(own).spread(&mut change);
             if is_global(index, &change) {
                 return None;
             }
@@ -253,64 +266,193 @@ pub(super) fn affected_files(
 }
 
 /// How much of a file a check can look into.
-#[derive(Copy, Clone, PartialEq, PartialOrd)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Need {
     Nothing,
     /// A file that's loaded imports it, so it's in the program, but empty.
     Name,
-    /// Its imports give a file that's looked into its place in the program.
+    /// It gives files that are looked into their place in the program, and has nothing but references to them.
+    Place,
+    /// Like `Place`, but it takes its real imports.
     Imports,
     Globals,
     Exports,
     All,
 }
 
-pub(super) fn needs(files: &[File], is_affected: &[bool]) -> Vec<Need> {
-    let mut needs = vec![Need::Nothing; files.len()];
-    let mut pending: Vec<(u32, Need)> = Vec::new();
-    for ((index, file), &is_affected) in (0..).zip(files).zip(is_affected) {
-        pending.extend(file.has(DECLARES_GLOBALS).then_some((index, Need::Globals)));
-        pending.extend(is_affected.then_some((index, Need::All)));
+/// What a check can ask of a file.
+#[derive(Copy, Clone)]
+enum Demand {
+    File(Need),
+    Export(Name),
+    /// `Surface::calls`
+    Call(Name),
+    Part(u32),
+}
+
+/// A file that a check can look into.
+struct Seen {
+    /// With `imports` and `calls` sorted by part.
+    surface: Surface,
+    /// By part.
+    is_seen: Vec<bool>,
+    exports: FxHashSet<Name>,
+}
+
+impl Seen {
+    fn new(file: &File) -> Box<Seen> {
+        let mut surface = file.surface();
+        for list in [&mut surface.imports, &mut surface.calls] {
+            list.shared_sort_unstable_by_key(|it| it.part);
+        }
+        let is_seen = vec![false; surface.parts.len()];
+        Box::new(Seen {
+            surface,
+            is_seen,
+            exports: FxHashSet::default(),
+        })
     }
-    while let Some((index, need)) = pending.pop() {
-        let Some(known) = needs.get_mut(index as usize).filter(|it| **it < need) else {
+
+    /// Adds what follows from `demand`. `before`: the file's need until now.
+    fn follow(
+        &mut self,
+        file: &File,
+        index: u32,
+        before: Need,
+        demand: Demand,
+        pending: &mut Vec<(u32, Demand)>,
+    ) {
+        let surface = &self.surface;
+        let of_module = |specifier: Name, demand: Demand| {
+            let edges = with_key(&file.edges, specifier, |it| it.specifier).iter();
+            edges.map(move |it| (it.target, demand))
+        };
+        let exports = |name: Name| with_key(&surface.exports, name, |it| it.name).iter();
+        let part = |part: u32| (index, Demand::Part(part));
+        let of_stars = |demand: Demand| {
+            let stars =
+                exports(STAR).flat_map(|it| with_key(&surface.imports, it.part, |it| it.part));
+            stars.flat_map(move |it| of_module(it.specifier, demand))
+        };
+        let imported = |it: &Import| of_module(it.specifier, Demand::Export(it.name));
+        let called = |it: &Import| of_module(it.specifier, Demand::Call(it.name));
+        let everything = Demand::Export(EVERYTHING);
+        if before < Need::Globals {
+            let has_names = surface.detail == Detail::Parts
+                || surface.detail == Detail::Imports && matches!(demand, Demand::File(Need::All));
+            let whole = file
+                .edges
+                .iter()
+                .filter(|it| !has_names || it.specifier == EVERYTHING);
+            pending.extend(whole.map(|it| (it.target, everything)));
+            pending.extend(exports(GLOBAL).map(|it| part(it.part)));
+        }
+        // A search for a name, or for a way to name a symbol, resolves every export.
+        if before < Need::Exports && demand.need() >= Need::Exports {
+            pending.extend(surface.exported_aliases.iter().copied().map(part));
+            pending.extend(of_stars(Demand::File(Need::Exports)));
+        }
+        match demand {
+            Demand::File(Need::All) => {
+                pending.extend(
+                    file.edges
+                        .iter()
+                        .map(|it| (it.target, Demand::File(Need::Exports))),
+                );
+                pending.extend(surface.imports.iter().flat_map(imported));
+            }
+            Demand::Call(name) if surface.ignoring_this.binary_search(&name).is_err() => {
+                pending.push((index, everything));
+            }
+            // The error about a missing member can print all the others.
+            Demand::Export(EVERYTHING | STAR | MEMBERS) if self.exports.insert(EVERYTHING) => {
+                pending.extend(surface.exports.iter().map(|it| part(it.part)));
+            }
+            Demand::Export(name) => {
+                pending.extend(exports(name).map(|it| part(it.part)));
+                if exports(STAR).len() != 0 && self.exports.insert(name) {
+                    pending.extend(of_stars(demand));
+                }
+            }
+            Demand::Part(at) if !std::mem::replace(&mut self.is_seen[at as usize], true) => {
+                pending.extend(
+                    with_key(&surface.uses, at, |it| it.from)
+                        .iter()
+                        .map(|it| part(it.to)),
+                );
+                pending.extend(
+                    with_key(&surface.imports, at, |it| it.part)
+                        .iter()
+                        .flat_map(imported),
+                );
+                pending.extend(
+                    with_key(&surface.calls, at, |it| it.part)
+                        .iter()
+                        .flat_map(called),
+                );
+            }
+            Demand::File(_) | Demand::Call(_) | Demand::Part(_) => {}
+        }
+    }
+}
+
+impl Demand {
+    fn need(self) -> Need {
+        match self {
+            Demand::File(need) => need,
+            Demand::Export(_) | Demand::Call(_) => Need::Exports,
+            Demand::Part(_) => Need::Globals,
+        }
+    }
+}
+
+/// `can_be_referenced`: a `/// <reference path>` loads that file as an import does.
+pub(super) fn needs(
+    files: &[File],
+    is_affected: &[bool],
+    can_be_referenced: &dyn Fn(usize) -> bool,
+) -> Vec<Need> {
+    let mut needs = vec![Need::Nothing; files.len()];
+    let mut seen: Vec<Option<Box<Seen>>> = files.iter().map(|_| None).collect();
+    let mut pending: Vec<(u32, Demand)> = Vec::new();
+    for ((index, file), &is_affected) in (0..).zip(files).zip(is_affected) {
+        pending.extend(
+            file.has(DECLARES_GLOBALS)
+                .then_some((index, Demand::File(Need::Globals))),
+        );
+        pending.extend(is_affected.then_some((index, Demand::File(Need::All))));
+    }
+    while let Some((index, demand)) = pending.pop() {
+        let (at, need) = (index as usize, demand.need());
+        let Some(file) = files.get(at) else {
             continue;
         };
-        *known = need;
-        let file = &files[index as usize];
-        if need == Need::Name {
-            continue;
+        let before = needs[at];
+        needs[at] = before.max(need);
+        let has_become = |level: Need| before < level && level <= need;
+        if has_become(Need::Place) {
+            let need = if can_be_referenced(at) {
+                Need::Place
+            } else {
+                Need::Imports
+            };
+            pending.push((file.facts.first_importer, Demand::File(need)));
         }
-        if file.facts.first_importer != NO_FILE {
-            pending.push((file.facts.first_importer, Need::Imports));
+        if has_become(Need::Imports) {
+            pending.extend(
+                file.redirects
+                    .iter()
+                    .map(|&it| (it, Demand::File(Need::Imports))),
+            );
+            pending.extend(
+                file.edges
+                    .iter()
+                    .map(|it| (it.target, Demand::File(Need::Name))),
+            );
         }
-        pending.extend(file.redirects.iter().map(|&it| (it, Need::Imports)));
-        if need == Need::Imports {
-            pending.extend(file.edges.iter().map(|it| (it.target, Need::Name)));
-            continue;
-        }
-        let surface = file.surface();
-        let mut is_seen = vec![need != Need::Globals; surface.parts.len()];
-        if need == Need::Globals {
-            for it in with_key(&surface.exports, GLOBAL, |it| it.name) {
-                is_seen[it.part as usize] = true;
-            }
-            mark_reachable(&surface.uses, &mut is_seen);
-        }
-        for edge in file.edges.iter() {
-            let imports = with_key(&surface.imports, edge.specifier, |it| it.specifier);
-            let is_followed = need == Need::All
-                || surface.detail != Detail::Parts
-                || edge.specifier == EVERYTHING
-                || (imports.iter()).any(|it| is_seen.get(it.part as usize) == Some(&true));
-            pending.push((
-                edge.target,
-                if is_followed {
-                    Need::Exports
-                } else {
-                    Need::Name
-                },
-            ));
+        if need >= Need::Globals {
+            let seen = seen[at].get_or_insert_with(|| Seen::new(file));
+            seen.follow(file, index, before, demand, &mut pending);
         }
     }
     // `only_checked_file` has to be as in the whole program.

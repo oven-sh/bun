@@ -137,8 +137,8 @@ impl Queries {
 pub(super) enum View<'a> {
     /// The whole program is loaded, and what that asks is recorded.
     Whole(&'a Queries),
-    /// The source files for which this is true read as empty modules.
-    Without(&'a (dyn Fn(&[u8]) -> bool + Sync)),
+    /// The source files for which this returns a text read as empty modules that begin with it.
+    Without(&'a (dyn Fn(&[u8]) -> Option<Vec<u8>> + Sync)),
 }
 
 pub(super) struct IncrementalHost<'a> {
@@ -149,8 +149,11 @@ pub(super) struct IncrementalHost<'a> {
 }
 
 impl IncrementalHost<'_> {
-    fn is_left_out(&self, path: &[u8]) -> bool {
-        matches!(self.view, View::Without(is_left_out) if is_left_out(path))
+    fn stand_in(&self, path: &[u8]) -> Option<Vec<u8>> {
+        match self.view {
+            View::Whole(_) => None,
+            View::Without(stand_in) => stand_in(path),
+        }
     }
 
     fn record(&self, kind: QueryKind, path: &[u8], stamp: u64, answer: &dyn Fn() -> u64) {
@@ -196,17 +199,17 @@ impl Host for IncrementalHost<'_> {
         text
     }
     fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
-        match self.is_left_out(path) {
-            true if path.ends_with(b".json") => Cow::Borrowed(b"{}"),
-            true => Cow::Borrowed(b"export {};"),
-            false => {
+        match self.stand_in(path) {
+            Some(_) if path.ends_with(b".json") => Cow::Borrowed(b"{}"),
+            Some(text) => [&text[..], b"export {};"].concat().into(),
+            None => {
                 self.stamps.of(self.host, path);
                 self.host.read_source(path)
             }
         }
     }
     fn origin(&self, path: &[u8]) -> usize {
-        match self.is_left_out(path) {
+        match self.stand_in(path).is_some() {
             // Keeps the empty module from the programs that share parsed files with this one.
             true => usize::MAX,
             false => self.host.origin(path),

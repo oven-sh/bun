@@ -840,7 +840,9 @@ _bun_check_completion() {
         '--all[Show every error]' \
         '--threads[Number of threads]:threads' \
         '--incremental[Check only what a change affects]' \
+        '-i[Check only what a change affects]' \
         '--force[Check every file, whatever was saved]' \
+        '-f[Check every file, whatever was saved]' \
         '--no-follow-imports[Report only the errors of the files you name]' \
         '--timing[Print load and check times, and the slowest files]' \
         '--cwd[Set the working directory]:cwd:_files -/' \

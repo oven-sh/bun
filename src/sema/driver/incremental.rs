@@ -16,7 +16,7 @@ use bun_paths::Path;
 use bun_sema::config::Project;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{Host, displayed_path, parent_directory};
+use bun_sema::resolve::{Host, displayed_path, parent_directory, typescript_path};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
@@ -212,10 +212,7 @@ impl Check<'_> {
         let Context { host, stamps, .. } = *self.context;
         let is_read = self.context.request.plan_options.incremental != Incremental::Afresh
             && host::is_regular_file(&self.path);
-        let bytes = is_read
-            .then(|| host.read(&self.path))
-            .flatten()
-            .unwrap_or_default();
+        let bytes = is_read.then(|| self.read()).flatten().unwrap_or_default();
         let Some(mut old) = State::decode(&bytes, self.key) else {
             return self.check_program(&State::default(), true);
         };
@@ -309,20 +306,39 @@ impl Check<'_> {
             return None;
         }
 
-        let needs = needs(&files, &is_affected);
         let by_path = index_by_path(&old.files);
-        let need_of = |path: &[u8]| {
-            by_path
-                .get(path)
-                .map_or(Need::All, |&it| needs[it as usize])
-        };
+        let index = |path: &[u8]| by_path.get(path).copied().unwrap_or(NO_FILE);
+        let roots: Vec<u32> = self.project.files.iter().map(|it| index(it)).collect();
+        let mut is_root = vec![false; files.len()];
+        (roots.iter().filter(|&&it| it != NO_FILE)).for_each(|&it| is_root[it as usize] = true);
+        let needs = needs(&files, &is_affected, &|it| {
+            let path = &files[it].path;
+            is_root[it]
+                && (path.ends_with(b".ts") || path.ends_with(b".tsx"))
+                && bun_core::strings::index_of_any(path, b"\"\\\r\n").is_none()
+        });
+        let need_of = |index: u32| needs.get(index as usize).copied().unwrap_or(Need::All);
+        let mut references: FxHashMap<u32, Vec<u8>> = FxHashMap::default();
+        for (file, _) in files.iter().zip(&needs).filter(|it| *it.1 >= Need::Place) {
+            if need_of(file.facts.first_importer) == Need::Place {
+                let line = [
+                    b"/// <reference path=\"",
+                    typescript_path(&file.path),
+                    b"\" />\n",
+                ];
+                references
+                    .entry(file.facts.first_importer)
+                    .or_default()
+                    .extend(line.concat());
+            }
+        }
         let mut project = self.project.clone();
-        project.files.retain(|it| need_of(it) >= Need::Name);
+        let mut is_loaded = roots.iter().map(|&it| need_of(it) >= Need::Name);
+        project.files.retain(|_| is_loaded.next() == Some(true));
         project.options.files.clone_from(&project.files);
         let index_of: OnceLock<Vec<u32>> = OnceLock::new();
         // Whatever the check looks into has to be as it is in the whole program, and in the same order.
         let mut select = |loaded: &Files<'_>, _: &[FileId]| {
-            let index = |path: &[u8]| by_path.get(path).copied().unwrap_or(NO_FILE);
             let indices = loaded.modules.iter().map(|it| index(it.file_name()));
             let index_of = index_of.get_or_init(|| indices.collect());
             let is_seen = |&index: &u32| needs.get(index as usize) > Some(&Need::Imports);
@@ -347,7 +363,11 @@ impl Check<'_> {
                 && !has_problems)
                 .then(|| index_of.iter().map(is_selected).collect())
         };
-        let view = View::Without(&|path| need_of(path) <= Need::Name);
+        let stand_in = |path: &[u8]| {
+            let index = Some(index(path)).filter(|&it| need_of(it) <= Need::Place)?;
+            Some(references.get(&index).cloned().unwrap_or_default())
+        };
+        let view = View::Without(&stand_in);
         let (report, found) = self.pass(view, project, &mut select, &|loaded, is_too_late| {
             declarations_to_infer(loaded, &files, &is_affected, index_of.get()?, is_too_late)
         });
@@ -562,6 +582,25 @@ impl Check<'_> {
         report.files_reused = checked.saturating_sub(report.files_checked);
         report.files_checked = checked;
         Some(report)
+    }
+
+    /// Most of the time goes into page faults, which threads take in parallel.
+    fn read(&self) -> Option<Vec<u8>> {
+        const PIECE: usize = 1 << 20;
+        let file =
+            bun_sys::File::openat(Fd::cwd(), host::to_native(&self.path), O::RDONLY, 0).ok()?;
+        let mut bytes = vec![0; u32::try_from(file.get_end_pos().ok()?).ok()? as usize];
+        let pieces: Vec<_> = bytes
+            .chunks_mut(PIECE)
+            .map(bun_threading::Guarded::new)
+            .collect();
+        let is_read = map_in_parallel(self.context.host, pieces.len(), &|at| {
+            let mut piece = pieces[at].lock();
+            file.pread_all(&mut piece, (at * PIECE) as u64)
+                .is_ok_and(|it| it == piece.len())
+        });
+        drop(pieces);
+        (!is_read.contains(&false)).then_some(bytes)
     }
 
     /// `None`: it takes `save`.

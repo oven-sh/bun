@@ -1,10 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToString } from "react-dom/server";
 
 const Markdown = Bun.markdown;
+
+/** The Markdown of every example in a spec file of this directory. */
+function specExamples(file: string): string[] {
+  const content = readFileSync(join(import.meta.dir, file), "utf8").replace(/\r\n?/g, "\n");
+  const examples: string[] = [];
+  for (const match of content.matchAll(/^`{32} example\n([\s\S]*?)^\.$/gm)) {
+    examples.push(match[1].replaceAll("\u2192", "\t") + "\n");
+  }
+  return examples;
+}
 
 // Runs `script` in a child that is killed after 30s, so a super-linear
 // regression fails fast instead of hanging the test runner.
@@ -953,6 +963,76 @@ describe("pathological inline HTML inputs", () => {
   });
 });
 
+// The description of an image is the value of `alt`: a raw tag that is written there as it is
+// ends the attribute at its first `"`. md4c: https://github.com/mity/md4c/pull/376
+describe("raw HTML in the description of an image", () => {
+  const image = (alt: string) => `<p><img src="i.png" alt="${alt}" /></p>\n`;
+
+  test.each([
+    // Every kind of raw HTML.
+    ['![x <a href="u">y</a> z](i.png)', "x &lt;a href=&quot;u&quot;&gt;y&lt;/a&gt; z"],
+    ['![<a title="x" onerror="alert(1)">](i.png)', "&lt;a title=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;"],
+    ['![a <b\nc="d"> e](i.png)', "a &lt;b\nc=&quot;d&quot;&gt; e"],
+    ['![a <i c="&amp;"> b](i.png)', "a &lt;i c=&quot;&amp;amp;&quot;&gt; b"],
+    ['![a <!-- "q" --> b](i.png)', "a &lt;!-- &quot;q&quot; --&gt; b"],
+    ['![a <?php "q" ?> b](i.png)', "a &lt;?php &quot;q&quot; ?&gt; b"],
+    ['![a <![CDATA[ "q" ]]> b](i.png)', "a &lt;![CDATA[ &quot;q&quot; ]]&gt; b"],
+    ['![a <!DOCTYPE "q"> b](i.png)', "a &lt;!DOCTYPE &quot;q&quot;&gt; b"],
+    // An apostrophe stays: the attribute is in double quotes.
+    ["![a <i c='d'> b](i.png)", "a &lt;i c='d'&gt; b"],
+    // A tag that the tag filter knows.
+    [
+      '![<script title="x" onerror="alert(1)">](i.png)',
+      "&lt;script title=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;",
+    ],
+    // Every kind of image.
+    ['![a <i c="d">][r]\n\n[r]: i.png', "a &lt;i c=&quot;d&quot;&gt;"],
+    ['![a <i c="d">][]\n\n[a <i c="d">]: i.png', "a &lt;i c=&quot;d&quot;&gt;"],
+    ['![a <i c="d">]\n\n[a <i c="d">]: i.png', "a &lt;i c=&quot;d&quot;&gt;"],
+    ['![a ![b <i c="d">](j.png) e](i.png)', "a b &lt;i c=&quot;d&quot;&gt; e"],
+    ['![a [b <i c="d">](u) e](i.png)', "a b &lt;i c=&quot;d&quot;&gt; e"],
+  ])("%j", (markdown, alt) => {
+    expect(Markdown.html(markdown + "\n")).toBe(image(alt));
+    // Nothing is left for the tag filter: its `&lt;` is not escaped once more.
+    expect(Markdown.html(markdown + "\n", { tagFilter: true })).toBe(image(alt));
+  });
+
+  test("the same tag behind the image stays HTML", () => {
+    expect(Markdown.html('[![a <i c="d">](i.png) <i c="d">](u)\n')).toBe(
+      '<p><a href="u"><img src="i.png" alt="a &lt;i c=&quot;d&quot;&gt;" /> <i c="d"></a></p>\n',
+    );
+    // In a cell of a table, the tag filter still takes the `<` of the tag behind the image.
+    expect(Markdown.html('| h |\n| - |\n| ![<title c="d">](i.png) <title c="d"> |\n', { tagFilter: true })).toBe(
+      "<table>\n<thead>\n<tr><th>h</th></tr>\n</thead>\n<tbody>\n" +
+        '<tr><td><img src="i.png" alt="&lt;title c=&quot;d&quot;&gt;" /> &lt;title c="d"></td></tr>\n' +
+        "</tbody>\n</table>\n",
+    );
+  });
+
+  test("the id of a heading has the text around the tag, as before", () => {
+    expect(Markdown.html('# t ![x <a href="u">y</a> z](i.png)\n', { headings: { ids: true } })).toBe(
+      '<h1 id="t-x-y-z">t <img src="i.png" alt="x &lt;a href=&quot;u&quot;&gt;y&lt;/a&gt; z" /></h1>\n',
+    );
+  });
+
+  test("react(), render() and ansi() get the tag as it is written", () => {
+    const markdown = '![a <i c="d"> b](i.png)\n';
+    expect(Markdown.html(markdown)).toBe(image("a &lt;i c=&quot;d&quot;&gt; b"));
+    expect(Markdown.html(Buffer.from(markdown))).toBe(image("a &lt;i c=&quot;d&quot;&gt; b"));
+    // React escapes the value of the attribute by itself.
+    expect(renderToString(Markdown.react(markdown, undefined, { reactVersion: 18 }))).toBe(
+      '<p><img src="i.png" alt="a &lt;i c=&quot;d&quot;&gt; b"/></p>',
+    );
+    const texts: string[] = [];
+    const rendered = Markdown.render(markdown, {
+      text: text => (texts.push(text), text),
+      image: (children, { src }) => `[${children}](${src})`,
+    });
+    expect({ rendered, texts }).toEqual({ rendered: '[a <i c="d"> b](i.png)', texts: ["a ", '<i c="d">', " b"] });
+    expect(Markdown.ansi(markdown, { colors: false })).toBe('[img] a <i c="d"> b\n');
+  });
+});
+
 // ============================================================================
 // Pathological inputs: deep nesting through `Bun.markdown.render()`. Two
 // separate O(depth²) costs, both found by fuzzing, while html() and react()
@@ -1225,15 +1305,6 @@ describe("render() agrees with a fold over the react() tree", () => {
     return meta === undefined ? cb(children) : cb(children, meta);
   }
 
-  function specExamples(file: string): string[] {
-    const content = readFileSync(join(import.meta.dir, file), "utf8").replace(/\r\n?/g, "\n");
-    const examples: string[] = [];
-    for (const match of content.matchAll(/^`{32} example\n([\s\S]*?)^\.$/gm)) {
-      examples.push(match[1].replaceAll("\u2192", "\t") + "\n");
-    }
-    return examples;
-  }
-
   const callbackSets = [
     names,
     [],
@@ -1468,6 +1539,351 @@ describe("ansi renderer line wrapping", () => {
     const [first, second] = out.split("\n");
     expect(first).toEndWith("some bold\x1b[39m\x1b[49m");
     expect(second).toContain("\x1b[1m");
+  });
+});
+
+// The quote bars and the list indent of a line are written with the first content of that line, not behind the line
+// break before it. Behind the last line of an HTML block, and behind a line break that ends a paragraph, no line follows.
+describe("ansi renderer quote bars and list indent", () => {
+  describe.each([0, 80])("at a width of %d", columns => {
+    const plain = (markdown: string) => Markdown.ansi(markdown, { colors: false, columns });
+    const rule = (width: number) => Buffer.alloc(width, "-").toString();
+    const table = "| +-----+-----+\n| | a   | b   |\n| +-----+-----+\n| | 1   | 2   |\n| +-----+-----+\n";
+
+    test.each([
+      [
+        "behind the text of a tight list item",
+        "- para\n  <details>\n  <summary>\n  x\n  </summary>\n- next\n",
+        "  * para\n    <details>\n    <summary>\n    x\n    </summary>\n  * next\n",
+      ],
+      [
+        "first in a list item",
+        "- <details>\n  <summary>\n  x\n  </summary>\n- next\n",
+        "  * \n    <details>\n    <summary>\n    x\n    </summary>\n  * next\n",
+      ],
+      [
+        "in each item of an ordered list",
+        "1. <link to issue>\n2. <link to issue>\n\nafter\n",
+        "   1. \n      <link to issue>\n   2. \n      <link to issue>\n\nafter\n",
+      ],
+      [
+        "in a nested list",
+        "- a\n  - <div>\n    x\n    </div>\n  - b\n- c\n",
+        "  * a\n      * \n        <div>\n        x\n        </div>\n      * b\n  * c\n",
+      ],
+      ["alone in a block quote", "> <div>\n", "| <div>\n"],
+      ["behind a paragraph in a block quote", "> para\n> <div>\n> x\n> </div>\n", "| para\n| <div>\n| x\n| </div>\n"],
+      [
+        "between two paragraphs in a block quote",
+        "> para\n>\n> <div>\n>   <p>x</p>\n> </div>\n>\n> para2\n",
+        "| para\n| <div>\n|   <p>x</p>\n| </div>\n|\n| para2\n",
+      ],
+      ["behind a heading with an underline", "> # H\n> <div>\n", "| H\n| ===\n| <div>\n"],
+      ["behind a heading without an underline", "> ### H\n> <div>\n", "| H\n| <div>\n"],
+      ["behind a code block", "> ```\n> x\n> ```\n> <div>\n", "| +-\n| | x\n| +-\n| <div>\n"],
+      ["behind a table", "> | a | b |\n> |---|---|\n> | 1 | 2 |\n> <div>\n", table + "| <div>\n"],
+      ["behind a rule", "> ---\n> <div>\n", `| ${rule(58)}\n| <div>\n`],
+      ["behind a paragraph that draws nothing", "> []()\n>\n> <div>\n", "| \n| <div>\n"],
+      ["in a block quote behind a paragraph that draws nothing", "[]()\n\n> <div>\n", "| <div>\n"],
+    ])("an HTML block %s is drawn in its container", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+
+    test("an HTML block in a block quote in a list item has the prefix that a paragraph has there", () => {
+      const paragraph = plain("- > a\\\n  > x\\\n  > b\n- next\n");
+      expect(paragraph).toEndWith("\n  * next\n");
+      expect(plain("- > <div>\n  > x\n  > </div>\n- next\n")).toBe(
+        paragraph.replace("a\n", "<div>\n").replace("b\n", "</div>\n"),
+      );
+    });
+
+    test.each([
+      ["text in a tight list item", "- a\n  <!-- c -->\n  b\n- next\n", "  * a\n    <!-- c -->\n    b\n  * next\n"],
+      [
+        "a paragraph in a loose list item",
+        "- <!-- c -->\n\n  para\n- next\n",
+        "  * \n    <!-- c -->\n\n    para\n  * next\n",
+      ],
+      ["a second HTML block", "> <div>\n>\n> <p>\n", "| <div>\n| <p>\n"],
+      ["a code block", "> <div>\n>\n> ```\n> x\n> ```\n", "| <div>\n|\n| +-\n| | x\n| +-\n"],
+      ["a heading", "> <div>\n>\n> # H\n", "| <div>\n|\n| H\n| ===\n"],
+    ])("%s behind an HTML block is where it is without the block", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+
+    test.each([
+      ["a line feed reference that ends a list item", "- a&#10;\n- next\n", "  * a\n  * next\n"],
+      ["a line feed reference that ends a block quote", "> a&#10;\n\nafter\n", "| a\n\nafter\n"],
+      ["a line feed reference before an HTML block", "> a&#10;\n> <div>\n", "| a\n| <div>\n"],
+      ["a hard break that ends the alt text of an image", "> ![a\\\n> ]()\n", "| [img] a\n"],
+    ])("%s leaves no quote bar or indent behind", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+
+    test.each([
+      ["a code block", "- a\n  ```\n  x\n  ```\n  b\n- next\n", "  * a\n\n    +-\n    | x\n    +-\n    b\n  * next\n"],
+      ["a heading", "- a\n  # H\n  b\n- next\n", "  * a\n\n    H\n    ===\n    b\n  * next\n"],
+      ["a rule", "- a\n  ***\n  b\n- next\n", `  * a\n\n    ${rule(56)}\n    b\n  * next\n`],
+      [
+        "a nested block quote",
+        "- a\n  > q\n  > ***\n  b\n- next\n",
+        `  * a\n\n|     q\n|\n|     ${rule(54)}\n    b\n  * next\n`,
+      ],
+      [
+        "a nested list",
+        "- a\n  - i\n    ***\n  b\n- next\n",
+        `  * a\n      * i\n\n        ${rule(52)}\n    b\n  * next\n`,
+      ],
+      [
+        "a list in a nested block quote",
+        "- a\n  > - # b\n  c\n",
+        "  * a\n\n|       * \n|\n|         b\n|         ===\n    c\n",
+      ],
+    ])("text behind %s in a tight list item has the indent of the item", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+
+    // A line that has only its quote bars and indent is ended. The next marker does not go behind them.
+    test.each([
+      [
+        "behind a code block in a tight list item",
+        "- a\n  ```\n  x\n  ```\n  []()\n- next\n",
+        "  * a\n\n    +-\n    | x\n    +-\n    \n  * next\n",
+      ],
+      [
+        "behind a code block in a loose list item",
+        "- a\n\n  ```\n  x\n  ```\n\n  []()\n- next\n",
+        "  * a\n\n    +-\n    | x\n    +-\n\n    \n  * next\n",
+      ],
+      ["behind a hard break in a list item", "- a\\\n  []()\n- next\n", "  * a\n    \n  * next\n"],
+      ["in a block quote in a list item", "- > []()\n\n  <div>\n- a\n", "  * \n\n|     \n    <div>\n  * a\n"],
+      [
+        "in a nested list item, before a paragraph of the outer item",
+        "- outer\n\n  - inner\n    ```\n    x\n    ```\n    []()\n\n  after\n- next\n",
+        "  * outer\n      * inner\n\n        +-\n        | x\n        +-\n        \n\n    after\n  * next\n",
+      ],
+      [
+        "in strong text in a nested list item, before a paragraph of the outer item",
+        "- outer\n\n  - inner\n    ```\n    x\n    ```\n    **[]()**\n\n  after\n- next\n",
+        "  * outer\n      * inner\n\n        +-\n        | x\n        +-\n        \n\n    after\n  * next\n",
+      ],
+      [
+        "in a nested list item in a block quote, before a paragraph of the outer item",
+        "> - outer\n>\n>   - inner\n>     ```\n>     x\n>     ```\n>     []()\n>\n>   after\n> - next\n",
+        "|   * outer\n|       * inner\n|\n|         +-\n|         | x\n|         +-\n|         \n|\n|     after\n|   * next\n",
+      ],
+    ])("a link that draws nothing %s does not move what follows it", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+
+    test.each([
+      ["a hard break in a block quote", "> a  \n> b\n", "| a\n| b\n"],
+      ["a hard break that ends the text of a link", "> [a\\\n> ](u)\n", "| a\n|  (u)\n"],
+      ["a line feed reference in a paragraph", "> a&#10;&#10;b\n", "| a\n| \n| b\n"],
+      ["inline HTML over two lines in a block quote", '> a <b\n> c="d">e</b> f\n', '| a <b\n| c="d">e</b> f\n'],
+      ["an HTML block outside of a container", "<div>\n  <p>\n</div>\n\nafter\n", "<div>\n  <p>\n</div>\n\nafter\n"],
+      ["an HTML block behind a paragraph", "a\n\n<div>\n", "a\n<div>\n"],
+      [
+        "text that is not drawn, behind a code block in a tight list item",
+        "- a\n  ```\n  x\n  ```\n  \x07\n- next\n",
+        "  * a\n\n    +-\n    | x\n    +-\n  * next\n",
+      ],
+      ["emphasis in a heading in a block quote", "> # *H*\n", "| H\n| ===\n"],
+      ["inline HTML in a heading in a block quote", "> # <b>H</b>\n", "| <b>H</b>\n| ========\n"],
+      ["emphasis in a table cell in a block quote", "> | *a* | b |\n> |---|---|\n> | 1 | `2` |\n", table],
+      ["emphasis in the alt text of an image in a block quote", "> ![*a*]()\n", "| [img] a\n"],
+    ])("%s is drawn as before", (_, markdown, expected) => {
+      expect(plain(markdown)).toBe(expected);
+    });
+  });
+
+  const bar = "\x1b[38;5;242m│ \x1b[39m";
+  const bullet = "\x1b[36m• \x1b[0m";
+  const dim = (text: string) => `\x1b[2m${text}\x1b[22m`;
+  // A PNG of 1 by 1 pixel.
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==";
+
+  test("with colors, the quote bar of a line of an HTML block is not dim", () => {
+    expect(Markdown.ansi("> <div>\n> x\n", { columns: 80 })).toBe(
+      bar + dim("<div>") + dim("\n") + bar + dim("x") + dim("\n"),
+    );
+  });
+
+  test("with colors, an HTML block in a list item has the indent of the item and leaves none behind", () => {
+    expect(Markdown.ansi("- para\n  <div>\n- next\n", { columns: 80 })).toBe(
+      "  " + bullet + "para\n    " + dim("<div>") + dim("\n") + "  " + bullet + "next\n",
+    );
+  });
+
+  test("with colors, a span that starts a line opens behind the quote bar, as before", () => {
+    expect(Markdown.ansi("> a  \n> **b**\n", { columns: 80 })).toBe(`${bar}a\n${bar}\x1b[1mb\x1b[22m\x1b[0m\n`);
+    expect(Markdown.ansi("> a  \n> [b](u)\n", { columns: 80, hyperlinks: true })).toBe(
+      `${bar}a\n${bar}\x1b]8;;u\x1b\\\x1b[34m\x1b[4mb\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[0m\n`,
+    );
+  });
+
+  test("a link that a terminal draws nothing of does not move what follows it", () => {
+    const markdown = "- outer\n\n  - inner\n    ```\n    x\n    ```\n    [](u)\n\n  after\n- next\n";
+    expect(Bun.stripANSI(Markdown.ansi(markdown, { columns: 80, hyperlinks: true }))).toBe(
+      "  • outer\n      • inner\n\n        ┌─\n        │ x\n        └─\n        \n\n    after\n  • next\n",
+    );
+  });
+
+  test("an HTML block behind a paragraph that draws nothing wraps in its block quote", () => {
+    expect(Markdown.ansi("> []()\n>\n> <!-- c -->\n", { colors: false, columns: 10 })).toBe("| \n| <!-- c\n| -->\n");
+  });
+
+  test("text that a wrap moves to the next line is behind the quote bar, as before", () => {
+    const plain = (markdown: string) => Markdown.ansi(markdown, { colors: false, columns: 6 });
+    expect(plain("> aaaa bbbb\n")).toBe("| aaaa\n| bbbb\n");
+    expect(plain("> aaaa\n> bbbb\n")).toBe("| aaaa\n| bbbb\n");
+    expect(plain("> **aaaa** b\n")).toBe("| aaaa\n| b\n");
+  });
+
+  test("a closing delimiter that a wrap moves to the next line is behind the quote bar, as before", () => {
+    expect(Markdown.ansi("> [[t|aaaa ]]\n", { colors: false, columns: 8 })).toBe("| [[aaaa\n| ]]\n");
+    expect(Markdown.ansi("> $aaa $\n", { colors: false, columns: 7 })).toBe("| $aaa\n| $\n");
+  });
+
+  test("a space at the wrap column with nothing behind it leaves no quote bar behind", () => {
+    const visible = (markdown: string) => Bun.stripANSI(Markdown.ansi(markdown, { columns: 6, hyperlinks: true }));
+    expect(visible("> [aaaa ](u)\n")).toBe("│ aaaa\n");
+    expect(visible("> [aaaa\n> ](u)\n")).toBe("│ aaaa\n");
+  });
+
+  test("an image that Kitty draws leaves no quote bar behind, and text behind it gets one", () => {
+    const image = `\x1b_Ga=T,t=d,f=100,q=2;${png}\x1b\\\n`;
+    const kitty = (markdown: string) => Markdown.ansi(markdown, { columns: 80, kittyGraphics: true });
+    expect(kitty(`> ![a](data:image/png;base64,${png}) b\n`)).toBe(bar + image + bar + " b\x1b[0m\n");
+    // Without the escapes, because the reset that ends a paragraph comes behind the line break of the image.
+    const visible = (markdown: string) => Bun.stripANSI(kitty(markdown));
+    expect(visible(`> ![a](data:image/png;base64,${png})\n`)).toBe("│ \n");
+    expect(visible(`> ![a](data:image/png;base64,${png})\n>\n> b\n`)).toBe("│ \n│\n│ b\n");
+  });
+
+  test("an image file that Kitty draws leaves no quote bar behind", () => {
+    using dir = tempDir("md-kitty", { "x.png": Buffer.from(png, "base64") });
+    const path = join(String(dir), "x.png");
+    const drawn = Markdown.ansi(`> ![a](${path.replaceAll("\\", "/")})\n`, { columns: 80, kittyGraphics: true });
+    expect(drawn).toStartWith(`${bar}\x1b_Ga=T,t=f,f=100,q=2;${Buffer.from(path).toString("base64")}\x1b\\\n`);
+    expect(Bun.stripANSI(drawn)).toBe("│ \n");
+  });
+});
+
+// ============================================================================
+// A line ending in a code span is a space (CommonMark 6.1: "First, line
+// endings are converted to spaces."). html() writes the space. react() and
+// ansi() have to hand on the same text. render() does too: its output is
+// compared with a fold over the react() tree above.
+// ============================================================================
+
+describe("a code span over a line ending", () => {
+  /** The text of every code span of the tree. The code of a `pre` is not in a `code` element. */
+  function fromReact(markdown: string): string[] {
+    const found: string[] = [];
+    const walk = (node: any) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (node == null || typeof node !== "object") return;
+      if (node.type === "code") found.push(node.props.children.join(""));
+      else walk(node.props.children);
+    };
+    walk(Markdown.react(markdown, undefined, { reactVersion: 18 }));
+    return found;
+  }
+
+  /** The same texts, as html() writes them. The `code` of a `pre` follows its tag. */
+  function fromHtml(markdown: string): string[] {
+    const characters: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"' };
+    return Array.from(Markdown.html(markdown).matchAll(/(?<!<pre>)<code>([^<]*)<\/code>/g), match =>
+      match[1].replace(/&(?:lt|gt|amp|quot);/g, reference => characters[reference]),
+    );
+  }
+
+  // md-spec.test.ts compares these examples of the spec with their white space collapsed.
+  test("html() writes a space", () => {
+    expect(Markdown.html("``\nfoo\nbar  \nbaz\n``\n")).toBe("<p><code>foo bar   baz</code></p>\n");
+    expect(Markdown.html("`foo   bar \nbaz`\n")).toBe("<p><code>foo   bar  baz</code></p>\n");
+    expect(Markdown.html("`code  \nspan`\n")).toBe("<p><code>code   span</code></p>\n");
+    expect(Markdown.html("`code\\\nspan`\n")).toBe("<p><code>code\\ span</code></p>\n");
+    // What is around the space is escaped, in the alt of an image too.
+    expect(Markdown.html("`a<\nb&`\n")).toBe("<p><code>a&lt; b&amp;</code></p>\n");
+    expect(Markdown.html("![`a<\nb`](/u)\n")).toBe('<p><img src="/u" alt="a&lt; b" /></p>\n');
+  });
+
+  test("react() has the text that html() writes for every code span of the spec", () => {
+    const mismatches: unknown[] = [];
+    let spans = 0;
+    for (const markdown of specExamples("spec.txt")) {
+      // Without a backtick there is no code span. html() copies raw HTML, which can have a `<code>` of its own.
+      if (!markdown.includes("`") || /<code/i.test(markdown)) continue;
+      const react = fromReact(markdown);
+      const html = fromHtml(markdown);
+      spans += html.length;
+      if (!Bun.deepEquals(react, html) && mismatches.length < 5) mismatches.push({ markdown, react, html });
+    }
+    expect(mismatches).toEqual([]);
+    expect(spans).toBeGreaterThan(0);
+  });
+
+  // [markdown, the same with each code span on one line]
+  const pairs = [
+    ["`a\nb`\n", "`a b`\n"],
+    ["`a  \nb` and ``c\r\nd\ne``\n", "`a   b` and ``c d e``\n"],
+    ["> x `a\n> b` y\n", "> x `a b` y\n"],
+    ["- x `a\n  b` y\n", "- x `a b` y\n"],
+    ["[`a\nb`](/u) ![`c\nd`](/v)\n", "[`a b`](/u) ![`c d`](/v)\n"],
+    ["`a\nb`\n===\n", "`a b`\n===\n"],
+    ["one two `three\nfour` five six\n", "one two `three four` five six\n"],
+    ["`*a*` x\n`b\nc` `d`\n", "`*a*` x\n`b c` `d`\n"],
+  ];
+
+  test.each([
+    { colors: false },
+    { colors: true },
+    { colors: true, hyperlinks: true },
+    { colors: false, columns: 10 },
+    { colors: true, columns: 10 },
+  ])("ansi() prints it like the span on one line: %j", theme => {
+    for (const [markdown, onOneLine] of pairs) {
+      expect(Markdown.ansi(markdown, theme)).toBe(Markdown.ansi(onOneLine, theme));
+    }
+  });
+
+  test("ansi() keeps it on its line and in its container", () => {
+    expect(Markdown.ansi("`a\nb`\n", { colors: false })).toBe("a b\n");
+    expect(Markdown.ansi("> x `a\n> b` y\n", { colors: false })).toBe("| x a b y\n");
+    expect(Markdown.ansi("![`a\nb`](/u)\n", { colors: false })).toBe("[img] a b\n");
+  });
+
+  // `bun lint` and `bun fmt` make the tree of mdast-util-from-markdown from what the same parser hands on. That
+  // tree keeps the line ending, in the alt of an image too. Only debug and canary builds print it.
+  const printsTrees =
+    isDebug || Bun.spawnSync({ cmd: [bunExe(), "--revision"], env: bunEnv }).stdout.includes("canary");
+  test.skipIf(!printsTrees)("bun lint keeps the line ending", async () => {
+    const text = "![`a\nb`](/u) `c\nd`\n";
+    const cases = JSON.stringify({ id: "id", text, language: "markdown/commonmark", languageOptions: {} });
+    using dir = tempDir("md-code-span", { "cases.jsonl": cases + "\n" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "lint", "--print-markdown-trees", "cases.jsonl"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({
+      stdout: [
+        "### id",
+        "root 0-19",
+        " paragraph 0-18",
+        '  image 0-12 url="/u" alt="a\\nb"',
+        '  text 12-13 value=" "',
+        '  inlineCode 13-18 value="c\\nd"',
+        "",
+      ].join("\n"),
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
   });
 });
 
@@ -1842,6 +2258,41 @@ describe.concurrent("importing .md modules", () => {
     expect(stderr).toContain("Missing 'default' export");
     expect(exitCode).not.toBe(0);
   });
+
+  // The module loader and the bundler render with the HTML renderer of Bun.markdown.html().
+  test.each([
+    ["imported", "entry.ts"],
+    ["bundled", "bundle.ts"],
+  ])("%s: raw HTML in the description of an image is text of alt", async (_, script) => {
+    const markdown = '![x <a href="u">y</a> z](i.png)\n';
+    using dir = tempDir("md-import-alt", {
+      "doc.md": markdown,
+      "doc.txt": markdown,
+      "entry.ts": `
+        import html from "./doc.md";
+        import typed from "./doc.txt" with { type: "md" };
+        console.log(JSON.stringify([html, typed]));
+      `,
+      "bundle.ts": `
+        const built = await Bun.build({ entrypoints: ["./entry.ts"], outdir: "./out", target: "bun" });
+        if (!built.success) throw new AggregateError(built.logs);
+        await import("./out/entry.js");
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), script],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const rendered = '<p><img src="i.png" alt="x &lt;a href=&quot;u&quot;&gt;y&lt;/a&gt; z" /></p>\n';
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify([rendered, rendered]) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe("empty list items and paragraphs", () => {
@@ -1887,6 +2338,261 @@ describe("indented HTML in a paragraph", () => {
 describe("blank lines of code in list items", () => {
   test("blanks that are less than the indentation of the item are not code", () => {
     expect(Markdown.html("- ```\n  a\n \n  ```\n")).toBe("<ul>\n<li>\n<pre><code>a\n\n</code></pre>\n</li>\n</ul>\n");
+  });
+});
+
+// CommonMark 5.3: a list is loose if a blank line is between two of its items, or between two blocks of one item.
+describe("loose and tight lists", () => {
+  const code = "<pre><code>code\n</code></pre>\n";
+  const checkbox = '<li class="task-list-item"><input type="checkbox" class="task-list-item-checkbox" disabled>';
+
+  test.each([
+    // The blank line is behind indented code, and the code does not go on behind it.
+    ["-     code\n\n  text\n", `<ul>\n<li>\n${code}<p>text</p>\n</li>\n</ul>\n`],
+    ["1.     code\n\n   text\n", `<ol>\n<li>\n${code}<p>text</p>\n</li>\n</ol>\n`],
+    ["-     code\n\n\n  text\n", `<ul>\n<li>\n${code}<p>text</p>\n</li>\n</ul>\n`],
+    ["-     code\r\n\r\n  text\r\n", `<ul>\n<li>\n${code}<p>text</p>\n</li>\n</ul>\n`],
+    ["-     code\n\n- text\n", `<ul>\n<li>\n${code}</li>\n<li>\n<p>text</p>\n</li>\n</ul>\n`],
+    [
+      "- a\n  -     code\n\n  text\n",
+      `<ul>\n<li>\n<p>a</p>\n<ul>\n<li>\n${code}</li>\n</ul>\n<p>text</p>\n</li>\n</ul>\n`,
+    ],
+    // What is behind it is indented code too, but not more of the same.
+    [
+      "- a\n-     code\n\n-     more\n",
+      `<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n${code}</li>\n<li>\n<pre><code>more\n</code></pre>\n</li>\n</ul>\n`,
+    ],
+    [
+      "- a\n  000000001.     code\n\n      more\n",
+      `<ul>\n<li>\n<p>a</p>\n<ol>\n<li>\n${code}</li>\n</ol>\n<pre><code>more\n</code></pre>\n</li>\n</ul>\n`,
+    ],
+    // The blank line ends HTML.
+    ["- <div>\n  note\n  </div>\n\n  text\n", "<ul>\n<li>\n<div>\nnote\n</div>\n<p>text</p>\n</li>\n</ul>\n"],
+    [
+      "- <details>\n  **Logs**\n  </details>\n\n  text\n",
+      "<ul>\n<li>\n<details>\n**Logs**\n</details>\n<p>text</p>\n</li>\n</ul>\n",
+    ],
+    ["- <a>\n\n  text\n", "<ul>\n<li>\n<a>\n<p>text</p>\n</li>\n</ul>\n"],
+    ["- <div>\r\n\r\n  text\r\n", "<ul>\n<li>\n<div>\n<p>text</p>\n</li>\n</ul>\n"],
+    ["- <div>\n\n- text\n", "<ul>\n<li>\n<div>\n</li>\n<li>\n<p>text</p>\n</li>\n</ul>\n"],
+    ["- a\n  - <div>\n\n    text\n", "<ul>\n<li>a\n<ul>\n<li>\n<div>\n<p>text</p>\n</li>\n</ul>\n</li>\n</ul>\n"],
+    // Behind the blank line is a marker and nothing else.
+    ["- a\n\n-\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li></li>\n</ul>\n"],
+    ["- a\r\n\r\n-\r\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li></li>\n</ul>\n"],
+    ["1. a\n\n2.\n", "<ol>\n<li>\n<p>a</p>\n</li>\n<li></li>\n</ol>\n"],
+    ["- a\n\n-\n  b\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n"],
+    ["- a\n\n- [ ]\n", `<ul>\n<li>\n<p>a</p>\n</li>\n${checkbox}</li>\n</ul>\n`],
+    ["- a\n\n- [ ]\n  b\n", `<ul>\n<li>\n<p>a</p>\n</li>\n${checkbox}\n<p>b</p>\n</li>\n</ul>\n`],
+    ["- a\n\n  >\n", "<ul>\n<li>\n<p>a</p>\n<blockquote>\n</blockquote>\n</li>\n</ul>\n"],
+    ["- a\n\n  >\n  > b\n", "<ul>\n<li>\n<p>a</p>\n<blockquote>\n<p>b</p>\n</blockquote>\n</li>\n</ul>\n"],
+    ["- a\n\n  -\n", "<ul>\n<li>\n<p>a</p>\n<ul>\n<li></li>\n</ul>\n</li>\n</ul>\n"],
+    ["- a\n\n  1.\n", "<ul>\n<li>\n<p>a</p>\n<ol>\n<li></li>\n</ol>\n</li>\n</ul>\n"],
+    ["- a\n- <div>\n\n-\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<div>\n</li>\n<li></li>\n</ul>\n"],
+    ["- a\n-     code\n\n-\n", `<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n${code}</li>\n<li></li>\n</ul>\n`],
+    // Behind the blank line is a reference definition. cmark has these two tight, commonmark.js loose.
+    ["- a\n-     code\n\n  [r]: /u\n", `<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n${code}</li>\n</ul>\n`],
+    ["- a\n- <div>\n\n  [r]: /u\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<div>\n</li>\n</ul>\n"],
+    [
+      "- a\n-     code\n\n  [r]: /u\n- c\n",
+      `<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n${code}</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n`,
+    ],
+    [
+      "- a\n- <div>\n\n  [r]: /u\n- c\n",
+      "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<div>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n",
+    ],
+  ])("%j is loose", (markdown, html) => {
+    expect(Markdown.html(markdown)).toBe(html);
+  });
+
+  test.each([
+    [{ tasklists: false }, "- a\n\n-\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li></li>\n</ul>\n"],
+    [{ noIndentedCodeBlocks: true }, "- <div>\n\n  text\n", "<ul>\n<li>\n<div>\n<p>text</p>\n</li>\n</ul>\n"],
+    [{ noHtmlBlocks: true }, "-     code\n\n  text\n", `<ul>\n<li>\n${code}<p>text</p>\n</li>\n</ul>\n`],
+  ])("with %j, %j is loose", (options, markdown, html) => {
+    expect(Markdown.html(markdown, options)).toBe(html);
+  });
+
+  const quoted = "<blockquote>\n<ul>\n<li>b</li>\n</ul>\n</blockquote>\n";
+
+  test.each([
+    ["- > - b\n  >\n- c\n", `<ul>\n<li>\n${quoted}</li>\n<li>c</li>\n</ul>\n`],
+    ["- a\n  > - b\n  >\n  c\n", `<ul>\n<li>a\n${quoted}c</li>\n</ul>\n`],
+    // Two empty lines: the last one decides, and it is in the block quote.
+    ["- > - b\n  >\n  >\n- c\n", `<ul>\n<li>\n${quoted}</li>\n<li>c</li>\n</ul>\n`],
+    // The list is between two block quotes: the innermost one has the blank line.
+    [
+      "> - a\n> - > - b\n>   >\n> - c\n",
+      `<blockquote>\n<ul>\n<li>a</li>\n<li>\n${quoted}</li>\n<li>c</li>\n</ul>\n</blockquote>\n`,
+    ],
+    [
+      "> - a\n> - > - b\n>   >\n>   c\n",
+      `<blockquote>\n<ul>\n<li>a</li>\n<li>\n${quoted}c</li>\n</ul>\n</blockquote>\n`,
+    ],
+    // Only the line behind the blank line looks at it: the lists that come later are tight.
+    [
+      "- > - b\n  >\n- c\n  - d\n    - e\n    - f\n",
+      `<ul>\n<li>\n${quoted}</li>\n<li>c\n<ul>\n<li>d\n<ul>\n<li>e</li>\n<li>f</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n`,
+    ],
+  ])("%j is tight: the blank line is in the block quote", (markdown, html) => {
+    expect(Markdown.html(markdown)).toBe(html);
+  });
+
+  test.each([
+    // The blank line is in the block quote, behind indented code, behind HTML, and before a marker.
+    [
+      "- a\n- > -     code\n  >\n- c\n",
+      `<ul>\n<li>a</li>\n<li>\n<blockquote>\n<ul>\n<li>\n${code}</li>\n</ul>\n</blockquote>\n</li>\n<li>c</li>\n</ul>\n`,
+    ],
+    [
+      "- a\n- > - <div>\n  >\n- c\n",
+      "<ul>\n<li>a</li>\n<li>\n<blockquote>\n<ul>\n<li>\n<div>\n</li>\n</ul>\n</blockquote>\n</li>\n<li>c</li>\n</ul>\n",
+    ],
+    ["- a\n- > - b\n  >\n-\n", `<ul>\n<li>a</li>\n<li>\n${quoted}</li>\n<li></li>\n</ul>\n`],
+    // The list is in the block quote with the blank line.
+    ["> - a\n>\n> - b\n", "<blockquote>\n<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n</blockquote>\n"],
+    // Two empty lines: the last one decides, and it is not in the block quote.
+    ["- > - b\n  >\n\n- c\n", `<ul>\n<li>\n${quoted}</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n`],
+    // The blank line is in the code, or in HTML that it does not end.
+    [
+      "- a\n-     code\n\n      more\n",
+      "<ul>\n<li>a</li>\n<li>\n<pre><code>code\n\nmore\n</code></pre>\n</li>\n</ul>\n",
+    ],
+    [
+      "- a\n-     code\n\n      more\n  text\n",
+      "<ul>\n<li>a</li>\n<li>\n<pre><code>code\n\nmore\n</code></pre>\ntext</li>\n</ul>\n",
+    ],
+    ["- ```\n  a\n\n- b\n", "<ul>\n<li>\n<pre><code>a\n\n</code></pre>\n</li>\n<li>b</li>\n</ul>\n"],
+    // cmark has this one loose, commonmark.js tight.
+    ["- <pre>\n\n- b\n", "<ul>\n<li>\n<pre>\n\n</li>\n<li>b</li>\n</ul>\n"],
+    // Nothing of the list is behind the blank line.
+    ["- a\n-     code\n\nafter\n", `<ul>\n<li>a</li>\n<li>\n${code}</li>\n</ul>\n<p>after</p>\n`],
+    ["- a\n- <div>\n\nafter\n", "<ul>\n<li>a</li>\n<li>\n<div>\n</li>\n</ul>\n<p>after</p>\n"],
+    ["- a\n\nb\n- c\n- d\n", "<ul>\n<li>a</li>\n</ul>\n<p>b</p>\n<ul>\n<li>c</li>\n<li>d</li>\n</ul>\n"],
+    ["- a\n-     code\n\n[r]: /u\n", `<ul>\n<li>a</li>\n<li>\n${code}</li>\n</ul>\n`],
+    // Behind the blank line is a reference definition, and before it a paragraph.
+    ["- a\n- b\n\n  [r]: /u\n", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n"],
+    ["- a\n\n  [r]: /u\n", "<ul>\n<li>\n<p>a</p>\n</li>\n</ul>\n"],
+  ])("%j stays as it is", (markdown, html) => {
+    expect(Markdown.html(markdown)).toBe(html);
+  });
+
+  test("render(), react() and ansi() have the paragraph of a loose list", () => {
+    const markdown = "-     bun install\n\n  Then run it.\n";
+    expect(Markdown.render(markdown, { paragraph: children => `<p>${children}</p>` })).toBe(
+      "bun install\n<p>Then run it.</p>",
+    );
+    const [list] = (Markdown.react(markdown).props as { children: any[] }).children;
+    expect(list.props.children[0].props.children.map((child: any) => child.type ?? child)).toEqual(["pre", "p"]);
+    // The blank line before the text is what a paragraph adds.
+    expect(Markdown.ansi(markdown, { colors: false })).toBe(
+      "  * \n\n    +-\n    | bun install\n    +-\n\n    Then run it.\n",
+    );
+  });
+
+  test("render() does not call paragraph in a list that is tight", () => {
+    const paragraph = jest.fn((children: string) => `<p>${children}</p>`);
+    expect(Markdown.render("- a\n  > - b\n  >\n  c\n", { paragraph })).toBe("abc");
+    expect(paragraph).not.toHaveBeenCalled();
+  });
+
+  // Lists of every kind of block. M is a paragraph in an item of the list that is looked at: it has a <p> if the list is loose.
+  describe("every kind of block", () => {
+    const X: Record<string, string[]> = {
+      paragraph: ["x"],
+      heading: ["# x"],
+      rule: ["***"],
+      fence: ["```", "x", "```"],
+      "indented code": ["    x"],
+      "html 6": ["<div>"],
+      "html 6, three lines": ["<details>", "x", "</details>"],
+      "html 7": ["<a>"],
+      "html 2": ["<!-- x -->"],
+      "html 1": ["<pre>", "x", "</pre>"],
+      quote: ["> x"],
+      "sub list": ["- x"],
+      "ordered sub list": ["1. x"],
+      table: ["| x |", "|---|"],
+    };
+    const Y: Record<string, string[]> = {
+      paragraph: ["y"],
+      heading: ["# y"],
+      rule: ["***"],
+      fence: ["```", "y", "```"],
+      "indented code": ["    y"],
+      "html 6": ["<div>"],
+      quote: ["> y"],
+      "sub list": ["- y"],
+      "empty quote": [">"],
+      "empty sub item": ["-"],
+      "empty ordered sub item": ["1."],
+    };
+    // What a block quote in an item holds when a line with only its `>` comes.
+    const inQuoteX: Record<string, string[]> = {
+      ...X,
+      "sub list, two items": ["- x", "- x2"],
+      "paragraph, then sub list": ["x", "- x2"],
+      "sub list in sub list": ["- x", "  - z"],
+      "empty sub item": ["-"],
+      "sub list of code": ["-     x"],
+      "sub list of html 6": ["- <div>"],
+    };
+    const item = (mark: string, lines: string[]) => {
+      const indent = Buffer.alloc(mark.length, " ").toString();
+      return lines.map((l, i) => (i === 0 ? mark : l === "" ? "" : indent) + l).join("\n") + "\n";
+    };
+    const quote = (lines: string[]) => lines.map(l => (l === "" ? ">" : "> " + l));
+    const lines = (text: string) => text.trimEnd().split("\n");
+
+    const shapes: Record<string, [markdown: string, loose: boolean][]> = {};
+    const add = (shape: string, markdown: string, loose: boolean) => (shapes[shape] ??= []).push([markdown, loose]);
+    for (const mark of ["- ", "1. "]) {
+      const M = item(mark, ["M"]);
+      for (const [xn, x] of Object.entries(X)) {
+        for (const [yn, y] of Object.entries(Y)) {
+          // Indented code after a blank line goes on with the indented code before it: one block.
+          const oneBlock = xn === "indented code" && yn === "indented code";
+          // Y is in the last item of the sub list X, or is its next item.
+          const yIsInX =
+            (xn === "sub list" && ["indented code", "sub list", "empty sub item"].includes(yn)) ||
+            (xn === "ordered sub list" && ["indented code", "empty ordered sub item"].includes(yn));
+          // The same for the sub list that X is an item of.
+          const yIsInSubList = ["indented code", "sub list", "empty sub item"].includes(yn);
+          add("two blocks of one item", M + item(mark, [...x, "", ...y]), !oneBlock && !yIsInX);
+          add(
+            "a block in a sub item, then a block of the item",
+            M + item(mark, ["a", ...lines(item("- ", x)), "", ...y]),
+            !yIsInSubList,
+          );
+          add("two blocks of a sub item", M + item(mark, ["a", ...lines(item("- ", [...x, "", ...y]))]), false);
+        }
+        add("two items", item(mark, x) + "\n" + M, true);
+        add("two items", M + "\n" + item(mark, x), true);
+        add("the list ends", M + item(mark, x) + "\nafter\n", false);
+        add("the list is in a block quote", quote(lines(M + item(mark, [...x, "", "y"]))).join("\n") + "\n", true);
+        add("the blank line is in a block quote in the item", M + item(mark, quote([...x, "", "y"])), false);
+      }
+      add("two items", M + "\n" + mark.trimEnd() + "\n", true);
+      add("two items", mark.trimEnd() + "\n\n" + M, true);
+      add("the blank line is in a leaf block", M + item(mark, ["    x", "", "    y"]), false);
+      add("the blank line is in a leaf block", M + item(mark, ["```", "x", "", "y", "```"]), false);
+      add("the blank line is in a leaf block", M + item(mark, ["<pre>", "x", "", "y", "</pre>"]), false);
+      add("the blank line is in a leaf block", item(mark, ["```", "x", ""]) + M, false);
+      add("the blank line is in a leaf block", M + item(mark, ["    x", "", "    y", "", "z"]), true);
+      for (const x of Object.values(inQuoteX)) {
+        const q = quote(x);
+        const inItem = M + item(mark, [...q, ">"]) + item(mark, ["c"]);
+        add("`>` line, then the next item", inItem, false);
+        add("`>` line, then a paragraph of the item", M + item(mark, [...q, ">", "y"]), false);
+        add("`>` line in the item of M, then the next item", item(mark, ["M", ...q, ">"]) + item(mark, ["c"]), false);
+        add("`>` line, all of it in a block quote", quote(lines(inItem)).join("\n") + "\n", false);
+        add("`> >` line, then the next item", M + item(mark, [...quote(q), "> >"]) + item(mark, ["c"]), false);
+      }
+    }
+
+    test.each(Object.entries(shapes))("%s", (_, cases) => {
+      const wrong = cases.filter(([markdown, loose]) => Markdown.html(markdown).includes("<p>M</p>") !== loose);
+      expect(wrong).toEqual([]);
+    });
   });
 });
 
@@ -2172,3 +2878,62 @@ test("a line does not look through the block quotes and list items that are open
   expect(Number(stdout)).toBeLessThan(15);
   expect(exitCode).toBe(0);
 }, 90_000);
+
+describe("permissive autolinks between emphasis delimiters", () => {
+  const opts = { autolinks: true };
+
+  // https://github.com/oven-sh/bun/issues/43980
+  test.each([
+    [
+      "**https://example.com/path/to/page**",
+      '<p><strong><a href="https://example.com/path/to/page">https://example.com/path/to/page</a></strong></p>\n',
+    ],
+    ["*see http://x.yz/a*.", '<p><em>see <a href="http://x.yz/a">http://x.yz/a</a></em>.</p>\n'],
+    [
+      "**See https://example.com/path**...",
+      '<p><strong>See <a href="https://example.com/path">https://example.com/path</a></strong>...</p>\n',
+    ],
+    ["~~old www.example.com/a~~", '<p><del>old <a href="http://www.example.com/a">www.example.com/a</a></del></p>\n'],
+    ["***http://x.yz/a***", '<p><em><strong><a href="http://x.yz/a">http://x.yz/a</a></strong></em></p>\n'],
+    ["**a *http://x.yz/b***", '<p><strong>a <em><a href="http://x.yz/b">http://x.yz/b</a></em></strong></p>\n'],
+    ["http://x.yz/a*b c*", '<p><a href="http://x.yz/a">http://x.yz/a</a><em>b c</em></p>\n'],
+    ["http://a.bc/_x_*c d*", '<p><a href="http://a.bc/">http://a.bc/</a><em>x</em><em>c d</em></p>\n'],
+    // Both halves of the pair are in the link.
+    [
+      "https://example.com/src/__tests__/a.js",
+      '<p><a href="https://example.com/src/__tests__/a.js">https://example.com/src/__tests__/a.js</a></p>\n',
+    ],
+    [
+      "**https://example.com/__init__.py**",
+      '<p><strong><a href="https://example.com/__init__.py">https://example.com/__init__.py</a></strong></p>\n',
+    ],
+  ])("%j", (input, expected) => {
+    expect(Markdown.html(input, opts)).toBe(expected);
+  });
+
+  test("render() returns the text of every paragraph", () => {
+    expect(Markdown.render("**https://example.com/page**\n\nSecond.", {}, opts)).toBe(
+      "https://example.com/pageSecond.",
+    );
+  });
+
+  test("every mix of delimiters around and in a link gives balanced tags", () => {
+    const links = ["a@b.co", "http://a.bc/d*e", "www.a.bc/_d_/~e", "www.a.bc/d.", "a@b._c_.de", "http://a.bc/_x_*c"];
+    const delimiters = ["", "*", "**", "_", "~~", "***"];
+    for (const link of links) {
+      for (const before of delimiters) {
+        for (const after of delimiters) {
+          for (const rest of ["", " x*", "y", "** z"]) {
+            const input = `x ${before}${link}${after}${rest}`;
+            const open: string[] = [];
+            for (const [, slash, name] of Markdown.html(input, opts).matchAll(/<(\/?)([a-z]+)[^>]*>/g)) {
+              if (!slash) open.push(name);
+              else expect({ input, closes: name }).toEqual({ input, closes: open.pop() });
+            }
+            expect({ input, open }).toEqual({ input, open: [] });
+          }
+        }
+      }
+    }
+  });
+});

@@ -497,6 +497,18 @@ const cases = {
     );
   },
 
+  spreadBehindNumbersTakesNoObjectForOne() {
+    const object = {};
+    const source = hidden([object, ...range(400)]);
+    source[0] = 0;
+    const heads = hidden([[0.5], [1]]);
+    const spread = i => {
+      const last = opaque([...heads[i & 1], ...source]).at(-1);
+      check(last === 7 || last === 399 || last === object, last);
+    };
+    race(i => void (source[400] = i & 1 ? 7 : object), spread, spread);
+  },
+
   arrayIteratorGivesEachOnce: () => shareIterator(list => list.values()),
   viewIteratorGivesEachOnce: () => shareIterator(list => new Int32Array(list).values()),
   setIteratorGivesEachOnce: () => shareIterator(list => new Set(list).values()),

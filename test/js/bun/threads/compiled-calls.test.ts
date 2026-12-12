@@ -53,6 +53,7 @@ describe.each([
     "destructuringSeesNoHalfConvertedList",
     "spreadTakesSetAtOneMoment",
     "pushOfSpreadLosesNothing",
+    "spreadBehindNumbersTakesNoObjectForOne",
     "arrayIteratorGivesEachOnce",
     "viewIteratorGivesEachOnce",
     "setIteratorGivesEachOnce",

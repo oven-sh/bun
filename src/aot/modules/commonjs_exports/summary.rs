@@ -10,7 +10,7 @@ use crate::builtins::resolve::{
 use crate::known_helpers::Quiet;
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{InnerModule, ModuleRef};
+use crate::modules::{InnerModule, ModuleRef, parent_of_pattern};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, Bound, CodeUnit, CommonJsVariable, FnOwner,
@@ -764,6 +764,13 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             let parent = match node {
                 TextNode::Expression(expression) => bound.parent_of_expr(expression),
                 TextNode::Statement(statement) => bound.parent_of_stmt(statement),
+            };
+            let parent = match parent {
+                Parent::PatPropDefault(property) | Parent::PatKey(property) => {
+                    parent_of_pattern(bound, hir[property].value)
+                }
+                Parent::PatElemDefault(element) => parent_of_pattern(bound, hir[element].pat),
+                _ => parent,
             };
             let function = match parent {
                 Parent::Expr(user) => {

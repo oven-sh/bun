@@ -4,7 +4,6 @@ const {
   validateStringWithoutNullBytes,
   validateBuffer,
   validateFunction,
-  validateObject,
 } = require("internal/validators");
 
 const StringPrototypeSplit: (this: string, separator: string | RegExp, limit?: number) => string[] =
@@ -570,9 +569,22 @@ function isValidPskIdentityHint(hint: string) {
   return !StringPrototypeIncludes.$call(hint, "\0") && Buffer.byteLength(hint) <= kMaxPskIdentityBytes;
 }
 
-// A type error prints the strings it is given, and this one can be a key.
+// A type error prints a value that it has no class name for, and this one can be a key. Returns a blank of the same type.
 function maskPsk(value: unknown) {
-  return typeof value === "string" ? "..." : value;
+  switch (typeof value) {
+    case "string":
+      return "...";
+    case "number":
+      return 0;
+    case "bigint":
+      return 0n;
+    case "symbol":
+      return Symbol();
+    case "object":
+      return value === null || value.constructor ? value : { __proto__: null };
+    default:
+      return value;
+  }
 }
 
 function validatePsk(psk: ArrayBufferView) {
@@ -587,7 +599,7 @@ function validatePsk(psk: ArrayBufferView) {
 
 function readPskOptions(options: Record<string, any>, isTLSServer: boolean): $Node.PskOptions | undefined {
   const callback = options.pskCallback;
-  if (callback) validateFunction(callback, isTLSServer ? "options.pskCallback" : "pskCallback");
+  if (callback) validateFunction(maskPsk(callback), isTLSServer ? "options.pskCallback" : "pskCallback");
   else if (!isTLSServer) return;
   const identityHint = options.pskIdentityHint || "";
   validateString(identityHint, "options.pskIdentityHint");
@@ -612,7 +624,7 @@ function askPskCallback(
   }
   const ret = callback.$call(socket, peerName);
   if (ret == null) return;
-  validateObject(maskPsk(ret), "ret");
+  if (typeof ret !== "object" || $isArray(ret)) throw $ERR_INVALID_ARG_TYPE("ret", "object", maskPsk(ret));
   const { psk, identity } = ret;
   validatePsk(psk);
   validatePskIdentity(identity);

@@ -65,8 +65,10 @@ export const hidden = class {
 export const made = new hidden();
 `,
   };
+  // TypeScript 7.0.2 prints TS4094 for `hidden` and for `made` beside the error of types. Under `noEmit`, TypeScript
+  // 7.1 prints the errors of declarations once there are no other errors.
   expect(await check(files, threads)).toEqual({
-    errors: ["a.ts 1 TS2322", "a.ts 2 TS4094", "b.ts 2 TS4094"],
+    errors: ["a.ts 1 TS2322"],
     exitCode: 1,
   });
 });

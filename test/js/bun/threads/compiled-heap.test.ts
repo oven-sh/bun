@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isArm64, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 let dir: ReturnType<typeof tempDir>;
@@ -77,17 +78,20 @@ test.concurrent.each([
   [10, ""],
   [4, "--smol"],
 ])("each of four threads adds at most %d MB to eden %s", async (megabytes, BUN_OPTIONS) => {
-  const { stdout, stderr, exitCode } = await run([executable, "garbage"], { BUN_JSC_logGC: "1", BUN_OPTIONS });
+  // The scheduler for fewer than four cores does not log the size.
+  const env = { BUN_JSC_logGC: "1", BUN_JSC_useStochasticMutatorScheduler: "1", BUN_OPTIONS };
+  const { stdout, stderr, exitCode } = await run([executable, "garbage"], env);
   expect(stdout).toBe("[0,0,0,0]");
   const edens = Array.from(stderr.matchAll(/ca=(\d+)/g), match => Number(match[1]) / 1024).sort((a, b) => a - b);
   // A collection can start an eighth late, and later than that if a thread has no core.
-  expect(edens[edens.length >> 1]).toBeLessThan(4 * megabytes * 1.25);
+  expect(edens[edens.length >> 1], dependsOnLoad).toBeLessThan(4 * megabytes * 1.25);
   expect(exitCode).toBe(0);
 });
 
 test.concurrent("threads may allocate less during marking if most of their first cycle has survived", async () => {
   async function headroomAfter(name: string) {
-    const env = { BUN_JSC_logGC: "1", WTF_numberOfProcessorCores: "8" };
+    // With an inherited --smol the threads would fill eden.
+    const env = { BUN_JSC_logGC: "1", WTF_numberOfProcessorCores: "8", BUN_OPTIONS: "" };
     const { stdout, stderr, exitCode } = await run([executable, name], env);
     const [, beforeEden, afterEden] = stderr.split(/threads start|second collection/);
     // Nothing but the first of the two collects while the threads allocate.

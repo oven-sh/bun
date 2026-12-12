@@ -1,4 +1,5 @@
 use std::cell::OnceCell;
+use std::mem::take;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
@@ -11,14 +12,14 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue, MadeByCall};
 use bun_sema::hir::{
-    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, MemberKey, PatKind,
-    PropId, PropKey, PropKind, Span, StmtKind,
+    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, PatKind, PropId,
+    PropKey, PropKind, Span, StmtKind,
 };
 use bun_sema::import_sites::{
     ExportedNames, ImportSite, ImportSiteKind, ImportSpecifier,
     ends_in_call_that_reads_frame_of_caller, find_names_exported_for, find_parameter_named,
-    find_values_of_parameter, find_values_passed_for, find_written_arms,
-    gives_first_argument_to_own_require, is_name_read_by_transpiler, is_name_written_out,
+    find_values_of_parameter, find_written_arms, gives_first_argument_to_own_require,
+    is_name_read_by_transpiler, is_name_written_out,
 };
 use bun_sema::program::{CodeAnswer, CodeView, FileId, Files};
 use bun_sema::resolve::{
@@ -28,6 +29,7 @@ use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use smallvec::{SmallVec, smallvec};
 
 use super::entry_points::is_relative_path;
+use super::held_requires::find_names_for_held_requires;
 use super::scan::{ContentsScan, ScanInput};
 use super::worker_entries::is_url_with_code;
 use crate::builtins::{BuiltinId, KeyOfModuleCache, ResolvedBuiltins, RuntimeModule, table};
@@ -574,7 +576,7 @@ fn names_data_missing_at_build(
                 && (input.is_data)(atoms.bytes(text)))
 }
 
-fn constant_text(request: &FinishedFile<'_, '_>, expression: ExprId) -> Option<Atom> {
+pub(super) fn constant_text(request: &FinishedFile<'_, '_>, expression: ExprId) -> Option<Atom> {
     match request.analysis.decisions.constant(request.hir, expression) {
         FoldedValue::Constant(Constant::String(text))
         | FoldedValue::ConstantOutsideDeadZone(Constant::String(text)) => Some(text),
@@ -1406,66 +1408,14 @@ impl ContentsScan<'_, '_> {
         }
     }
 
-    /// `held.load("./a.js")` in a file that writes `held.load = require`, and calls of a parameter that gets `require`.
-    fn look_at_calls_of_held_require(&mut self) {
-        let request = self.request;
-        let (hir, bound, atoms) = (request.hir, request.bound, request.atoms);
-        let decisions = &request.analysis.decisions;
-        let mut properties: SmallVec<[Atom; 2]> = SmallVec::new();
-        let mut is_handed_on = false;
-        for mention in (0..hir.exprs.len() as u32).map(ExprId) {
-            if !is_own_require(hir, bound, mention) || decisions.is_dead_expr(mention) {
-                continue;
-            }
-            push_properties_that_hold(hir, bound, mention, &mut properties);
-            is_handed_on |= match bound.parent_of_expr(mention) {
-                Parent::Expr(above) => {
-                    matches!(hir[above].kind, ExprKind::Call(call) if hir[call].callee != mention)
-                }
-                _ => false,
-            };
-        }
-        if properties.is_empty() && !is_handed_on {
-            return;
-        }
-        let written_names = &self.written_names;
-        let find_written = |name: Atom| find_identifiers_written(hir, written_names, name);
-        for expression in (0..hir.exprs.len() as u32).map(ExprId) {
-            let ExprKind::Call(call) = hir[expression].kind else {
-                continue;
-            };
-            let Some(argument) = hir.ids(hir[call].args).next() else {
-                continue;
-            };
-            let Some(text) = constant_text(request, hir.skip_type_assertions(argument)) else {
-                continue;
-            };
-            if !is_relative_path(atoms.bytes(text)) || decisions.is_dead_expr(expression) {
-                continue;
-            }
-            let callee = hir.skip_type_assertions(hir[call].callee);
-            let calls_require = match hir.member_key(callee) {
-                Some((_, MemberKey::Name(name))) => properties.contains(&name),
-                Some(_) => false,
-                None => {
-                    is_handed_on
-                        && matches!(hir[callee].kind, ExprKind::Ident(_))
-                        && find_values_passed_for(hir, bound, decisions, callee, &find_written)
-                            .is_some_and(|values| {
-                                values.iter().any(|&it| is_own_require(hir, bound, it))
-                            })
-                }
-            };
-            let names = &mut self.found.names.names_for_held_require;
-            if calls_require && !names.contains(&text) {
-                names.push(text);
-            }
-        }
-    }
-
     pub(super) fn finish_names(&mut self) {
         self.look_at_mentions_of_functions_that_load();
-        self.look_at_calls_of_held_require();
+        let held = find_names_for_held_requires(
+            self.request,
+            take(&mut self.mentions_of_require),
+            self.reads_create_require,
+        );
+        self.found.names.names_for_held_require.extend(held);
         let (request, builtins, input) = (self.request, self.builtins, self.input);
         let atoms = request.atoms;
         let names = &mut self.found.names;

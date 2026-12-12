@@ -751,7 +751,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .or_else(|| self.lower_assignment_of_literals(call, site, tail)),
             Some(_) => None,
             None => self
-                .lower_call_of_assign_helper(call, site)
+                .lower_call_that_may_assign(call, site, tail)
                 .or_else(|| self.lower_construct_by_arguments(call, site))
                 .or_else(|| self.lower_definition_through_variable(call, site))
                 .or_else(|| self.try_lower_method_call(call, site, tail)),

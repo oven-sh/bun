@@ -3802,7 +3802,8 @@ declare module "bun" {
      * `index.js` and `index.d.ts`. `"compilerOptions"` in the `package.json` says how strict they
      * are. Without it they are checked as `strict`. The `.aot.ts` files are experimental.
      *
-     * The files are in `outputs` with `kind: "asset"`. They are written to `outdir` if there is one.
+     * The files are in `outputs` with `kind: "declaration"` or `kind: "aot-source"`.
+     * They are written to `outdir` if there is one.
      * Can't be used with `compile`.
      *
      * @default false
@@ -4857,7 +4858,7 @@ declare module "bun" {
     path: string;
     loader: Loader;
     hash: string | null;
-    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
+    kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode" | "declaration" | "aot-source";
     sourcemap: BuildArtifact | null;
   }
 

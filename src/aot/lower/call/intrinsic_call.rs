@@ -5,7 +5,7 @@ use smallvec::{SmallVec, smallvec};
 use super::intrinsic::{
     IntrinsicCall, Lowered, Misuse, get_named_arguments, has_spread, lower_named_arguments,
 };
-use super::{Arguments, CallOptions, Callee, emit_call};
+use super::{Arguments, CallOptions, Callee, Inlining, emit_call};
 use crate::builtins::PromiseStatus;
 use crate::builtins::id::{BuiltinId, BuiltinName, RuntimeFunction};
 use crate::builtins::table::{self, Conversion, ErrorKind};
@@ -67,7 +67,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let apply = self.emit_builtin_itself(BuiltinId::FunctionPrototypeApply);
         let callee = Callee::without_key(apply, Some(function), None);
         let options = CallOptions {
-            is_done_in_place: true,
+            inlining: Inlining::InPlace,
             ..site.options
         };
         let site = IntrinsicCall { options, ..site };

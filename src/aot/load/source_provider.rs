@@ -68,11 +68,17 @@ pub struct LoadRequest<'a> {
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SourceOrigin {
+    File,
+    Plugin,
+}
+
 pub enum Loaded {
     Source {
         contents: Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
         /// Where its imports resolve from, if an onLoad plugin named a directory.
         resolve_dir: Option<Box<[u8]>>,
     },
@@ -86,7 +92,7 @@ impl Loaded {
             Some(contents) => Loaded::Source {
                 contents,
                 loader: default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
                 resolve_dir: None,
             },
             None => Loaded::NotFound,

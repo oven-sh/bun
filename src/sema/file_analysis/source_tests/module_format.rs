@@ -1187,7 +1187,10 @@ fn last_call_argument(s: &Analyzed<'_>) -> ExprId {
 }
 
 fn strict_flags(hir: &File<'_>) -> Vec<bool> {
-    hir.fns.iter().map(|function| function.is_strict).collect()
+    hir.fns
+        .iter()
+        .map(|function| function.is_strict())
+        .collect()
 }
 
 fn analyzed_with_main(
@@ -1766,18 +1769,18 @@ fn default_module_becomes_strict() {
     analyzed("a.js", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, Esm);
-        assert!(s.hir.is_strict);
-        assert!(!s.hir.is_strict_by_syntax);
-        assert!(s.hir[f].is_strict);
-        assert!(!s.hir[f].is_strict_by_syntax);
+        assert!(s.hir.is_strict());
+        assert_ne!(s.hir.strictness, Strictness::BySyntax);
+        assert!(s.hir[f].is_strict());
+        assert_ne!(s.hir[f].strictness, Strictness::BySyntax);
         assert!(s.bound.runtime.annex_b_functions().is_empty());
         assert_eq!(s.binding("f", 0), Binding::Free);
     });
     analyzed("a.cjs", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, CommonJs);
-        assert!(!s.hir.is_strict);
-        assert!(!s.hir[f].is_strict);
+        assert!(!s.hir.is_strict());
+        assert!(!s.hir[f].is_strict());
         assert_eq!(s.bound.runtime.annex_b_functions().len(), 1);
     });
 }
@@ -2126,20 +2129,20 @@ fn macro_results_change_format() {
         let g = w.function(&hir, "g");
         assert_eq!(first.pending_macro_calls, [call]);
         assert_eq!(first.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
         assert_eq!(first.import_sites.len(), 2);
 
         let results = [(call, w.host_data(&Data::Boolean(false)))];
         let (_, second) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert!(second.pending_macro_calls.is_empty());
         assert_eq!(second.module_format, Esm);
-        assert!(hir[g].is_strict);
+        assert!(hir[g].is_strict());
         assert_eq!(second.import_sites.len(), 1);
 
         let results = [(call, w.host_data(&Data::Boolean(true)))];
         let (_, third) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert_eq!(third.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
     });
 }
 

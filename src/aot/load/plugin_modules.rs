@@ -1,7 +1,8 @@
 use crate::diagnostics::LoadMessages;
 use crate::load::loaders::reads_raw_bytes;
 use crate::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceProvider,
+    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
+    SourceProvider,
 };
 use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
@@ -55,12 +56,17 @@ enum ModuleLoad {
     Failed,
 }
 
+pub(crate) enum StoredText {
+    OnDisk,
+    OfPlugin(Cow<'static, [u8]>),
+    OfBuild(Cow<'static, [u8]>),
+}
+
 pub(crate) struct StoredModule {
     pub loader: Loader,
-    pub is_from_plugin: bool,
     /// Where its imports resolve from, if an onLoad plugin named a directory.
     resolve_dir: Option<Box<[u8]>>,
-    contents: Option<Cow<'static, [u8]>>,
+    pub text: StoredText,
 }
 
 impl StoredModule {
@@ -68,14 +74,16 @@ impl StoredModule {
     fn new(
         contents: &Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
         resolve_dir: Option<Box<[u8]>>,
     ) -> StoredModule {
         StoredModule {
             loader,
-            is_from_plugin,
             resolve_dir,
-            contents: is_from_plugin.then(|| contents.clone()),
+            text: match origin {
+                SourceOrigin::File => StoredText::OnDisk,
+                SourceOrigin::Plugin => StoredText::OfPlugin(contents.clone()),
+            },
         }
     }
 }
@@ -125,9 +133,9 @@ impl<'a> PluginModules<'a> {
         messages: &'a LoadMessages,
         in_memory_files: &'a [(Vec<u8>, Vec<u8>)],
     ) -> PluginModules<'a> {
-        let is_case_sensitive = disk.is_case_sensitive();
+        let case_sensitivity = disk.case_sensitivity();
         let in_memory_files = in_memory_files.iter().map(|(path, contents)| {
-            let path = to_path(&from_native(path), is_case_sensitive).into_owned();
+            let path = to_path(&from_native(path), case_sensitivity).into_owned();
             (path, contents.as_slice())
         });
         PluginModules {
@@ -180,7 +188,8 @@ impl<'a> PluginModules<'a> {
             let provider_request = ResolveRequest {
                 specifier: request.specifier,
                 importer: self.module_name(request.importer),
-                is_importer_from_plugin: importer.is_some_and(|importer| importer.is_from_plugin),
+                is_importer_from_plugin: importer
+                    .is_some_and(|importer| matches!(importer.text, StoredText::OfPlugin(_))),
                 resolve_dir: importer.and_then(|importer| importer.resolve_dir.as_deref()),
                 kind: import_kind(request.kind, request.form),
             };
@@ -219,9 +228,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(DATABASE_NAMESPACE, &name);
         let module = StoredModule {
             loader: Loader::Sqlite,
-            is_from_plugin: false,
             resolve_dir: None,
-            contents: Some(Cow::Borrowed(b"")),
+            text: StoredText::OfBuild(Cow::Borrowed(b"")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -238,9 +246,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(FOLDER_OF_DATABASE_NAMESPACE, name);
         let module = StoredModule {
             loader: Loader::Js,
-            is_from_plugin: true,
             resolve_dir: None,
-            contents: Some(Cow::Borrowed(b"module.exports = process.cwd();\n")),
+            text: StoredText::OfPlugin(Cow::Borrowed(b"module.exports = process.cwd();\n")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -257,9 +264,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(ENTRY_TEXT_NAMESPACE, &place);
         let module = StoredModule {
             loader: text.loader,
-            is_from_plugin: false,
             resolve_dir: None,
-            contents: Some(Cow::Owned(text.contents.clone())),
+            text: StoredText::OfBuild(Cow::Owned(text.contents.clone())),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -320,13 +326,13 @@ impl<'a> PluginModules<'a> {
                 Ok(Loaded::Source {
                     contents,
                     loader,
-                    is_from_plugin,
+                    origin,
                     resolve_dir,
                 }) => {
-                    if is_from_plugin {
+                    if origin == SourceOrigin::Plugin {
                         bun_sema_driver::did_read_source(contents.len());
                     }
-                    let stored = StoredModule::new(&contents, loader, is_from_plugin, resolve_dir);
+                    let stored = StoredModule::new(&contents, loader, origin, resolve_dir);
                     first_text = Some(contents);
                     ModuleLoad::Loaded(stored)
                 }
@@ -380,16 +386,11 @@ impl<'a> PluginModules<'a> {
                 Ok(Loaded::Source {
                     contents,
                     loader,
-                    is_from_plugin,
+                    origin,
                     resolve_dir,
                 }) => {
                     cell.get_or_init(|| {
-                        Some(StoredModule::new(
-                            &contents,
-                            loader,
-                            is_from_plugin,
-                            resolve_dir,
-                        ))
+                        Some(StoredModule::new(&contents, loader, origin, resolve_dir))
                     });
                     reads.texts.push((host_path.clone(), contents));
                 }
@@ -491,9 +492,11 @@ impl<'a> PluginModules<'a> {
     }
 
     fn read_again(&self, module: &StoredModule, path: &[u8], default_loader: Loader) -> ModuleText {
-        let text = match &module.contents {
-            Some(contents) => Some(contents.clone()),
-            None => self.read_file(path, default_loader),
+        let text = match &module.text {
+            StoredText::OfPlugin(contents) | StoredText::OfBuild(contents) => {
+                Some(contents.clone())
+            }
+            StoredText::OnDisk => self.read_file(path, default_loader),
         };
         text.map_or(ModuleText::Missing, ModuleText::Text)
     }
@@ -505,7 +508,7 @@ impl<'a> PluginModules<'a> {
         if loader.is_javascript_like() {
             return self.disk.read(path);
         }
-        let in_memory_path = to_path(path, self.disk.is_case_sensitive());
+        let in_memory_path = to_path(path, self.disk.case_sensitivity());
         let bytes = match self.in_memory_files.get(&*in_memory_path) {
             Some(contents) => contents.to_vec(),
             None => read_file_bytes(path)?,

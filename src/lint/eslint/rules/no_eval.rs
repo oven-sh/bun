@@ -100,17 +100,17 @@ impl NoEval {
         if !is_member(member, "eval") {
             return;
         }
-        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint);
-        if is_oxlint {
+        let (file, tool) = (cx.file(), cx.language().tool());
+        if tool == Tool::Oxlint {
             let is_module = || utils::oxlint::source_type(file) == SourceType::Module;
             // For oxc parentheses are nodes, so `(this).eval` isn't a property of `this`.
             if *cx.state.is_module.get_or_insert_with(is_module) || e.is_parenthesized() {
                 return;
             }
         }
-        let is_strict = |scope: Scope<'a>| match is_oxlint {
-            true => scope.chain().any(utils::oxlint::makes_strict),
-            false => scope.is_strict(),
+        let is_strict = |scope: Scope<'a>| match tool {
+            Tool::Oxlint => scope.chain().any(utils::oxlint::makes_strict),
+            Tool::Eslint => scope.is_strict(),
         };
         let Known { at, in_function, bindings, .. } = &mut cx.state;
         let is_global_object = at.find(Node::Expr(e), |child, ancestor| match ancestor {
@@ -118,19 +118,19 @@ impl NoEval {
                 // oxlint decides whether a function is a constructor from its own name only, and only recognizes ASCII
                 // capitals.
                 let is_ascii = |it: Ident<'a>| it.bytes().first().is_some_and(u8::is_ascii);
-                let cap_is_constructor = !is_oxlint || func.name().is_some_and(is_ascii);
+                let cap_is_constructor = tool == Tool::Eslint || func.name().is_some_and(is_ascii);
                 !func.scope().is_none_or(is_strict)
                     && ast_utils::is_default_this_binding_with(func, cap_is_constructor, bindings)
             })),
             // In a field initializer, `this` is the instance or the class.
             Node::Member(field)
                 if field.kind() == MemberKind::Property
-                    && (is_oxlint || !field.flags().contains(Flags::ACCESSOR))
+                    && (tool == Tool::Oxlint || !field.flags().contains(Flags::ACCESSOR))
                     && field.init().map(Node::Expr) == Some(child) =>
             {
                 Some(false)
             }
-            Node::Stmt(namespace) if is_oxlint && namespace.tag() == StmtTag::Module => Some(false),
+            Node::Stmt(namespace) if tool == Tool::Oxlint && namespace.tag() == StmtTag::Module => Some(false),
             _ => None,
         });
         if let Some(is_global_object) = is_global_object {
@@ -140,7 +140,7 @@ impl NoEval {
             return;
         }
         // For oxlint `this` is the global object at the top of a script or CommonJS file, even below `"use strict"`.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             Self::report_member(member, cx);
             return;
         }

@@ -113,10 +113,23 @@ impl LinkForm {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum LastLink {
+    Name,
+    /// At or below the end of a path whose calls are dropped.
+    DroppedName,
+    Index,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct PathState {
     pub(super) node: Option<u32>,
     pub(super) has_optional_link: bool,
-    pub(super) ends_with_index: bool,
-    pub(super) is_dropped: bool,
+    pub(super) last_link: LastLink,
     pub(super) has_dynamic_root: bool,
+}
+
+impl PathState {
+    pub(super) fn is_dropped(self) -> bool {
+        self.last_link == LastLink::DroppedName
+    }
 }

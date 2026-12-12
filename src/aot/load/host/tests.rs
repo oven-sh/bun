@@ -25,7 +25,7 @@ use crate::load::host_platform;
 use crate::load::runtime_modules::HOST_VALUE_MODULE;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    WithoutServices,
+    SourceOrigin, WithoutServices,
 };
 use crate::options::{LoadOptions, PathOptions, RemovableOptions};
 
@@ -119,7 +119,7 @@ impl SourceProvider for ScriptedProvider {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(text),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
             resolve_dir: None,
         })
     }
@@ -132,7 +132,7 @@ impl SourceProvider for ScriptedProvider {
         let from_plugin = |text: &'static [u8], loader: Loader| Loaded::Source {
             contents: Cow::Borrowed(text),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
             resolve_dir: None,
         };
         let answers = [

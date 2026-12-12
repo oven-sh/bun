@@ -149,7 +149,7 @@ pub(super) fn normalize_uses(
                 && context.is_module_level_scope[context.declaring_scope(symbol).idx()]
         };
         let (variables, others): (Vec<SymbolId>, Vec<SymbolId>) = bound
-            .ids(eval.file_symbols)
+            .ids(eval.names_of_file())
             .partition(is_variable_of_module);
         let mut is_body_met = vec![false; walk.functions.len()];
         let mut uses_of_names: Vec<(WalkedFunctionId, BindingRef)> = Vec::new();

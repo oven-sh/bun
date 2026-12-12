@@ -5,6 +5,7 @@ use bun_core::ZBox;
 use bun_collections::StringHashMap;
 use bun_core::strings;
 use bun_ptr::{AnyRefCounted, RefPtr};
+use bun_uws::TlsRole;
 use bun_uws_sys as uws;
 use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
@@ -1253,7 +1254,8 @@ impl ServerConfig {
             if tls.js_type().is_array() {
                 let mut value_iter = tls.array_iterator(global)?;
                 while let Some(item) = value_iter.next()? {
-                    let Some(ssl_config) = ParsedTls::from_js(vm, global, item, true)?.or_none()
+                    let Some(ssl_config) =
+                        ParsedTls::from_js(vm, global, item, TlsRole::Server)?.or_none()
                     else {
                         // Backwards-compatibility; we ignored empty tls objects.
                         continue;
@@ -1274,7 +1276,9 @@ impl ServerConfig {
             {
                 // Only node:http passes a `secureContext`, so no other server reads the key.
                 args.tls = ServerTls::Context(ctx);
-            } else if let Some(ssl_config) = ParsedTls::from_js(vm, global, tls, true)?.or_none() {
+            } else if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, tls, TlsRole::Server)?.or_none()
+            {
                 args.tls = from_options(ssl_config);
             }
         }
@@ -1282,7 +1286,9 @@ impl ServerConfig {
         // @compatibility Bun v0.x - v0.2.1
         // this used to be top-level, now it's "tls" object
         if !args.tls.is_on() {
-            if let Some(ssl_config) = ParsedTls::from_js(vm, global, arg, true)?.or_none() {
+            if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, arg, TlsRole::Server)?.or_none()
+            {
                 args.tls = from_options(ssl_config);
             }
         }

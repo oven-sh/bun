@@ -1,7 +1,7 @@
 //! Debug output for the tests, which compare it with Prettier's attachments.
 
 use super::surrounding_nodes::AttachContext;
-use super::{Marker, Options, Owner, Placement, attach};
+use super::{IgnoreEffect, Marker, Options, Owner, Placement, attach};
 use crate::js::ast_nodes::AST_KIND_NAMES;
 use bun_lint::ast::comments::NodeOrName;
 use bun_lint::ast::{File, Node};
@@ -43,9 +43,9 @@ pub(crate) fn list<'a>(
             Marker::Extends => "extends",
             Marker::Mixins => "mixins",
         };
-        let unignore = match attachment.is_unignored {
-            true => " unignore",
-            false => "",
+        let unignore = match attachment.ignore {
+            IgnoreEffect::Unignored => " unignore",
+            IgnoreEffect::None | IgnoreEffect::IgnoresOwner => "",
         };
         let mut line = Vec::new();
         let _ = write!(

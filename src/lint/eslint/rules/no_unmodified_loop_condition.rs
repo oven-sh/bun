@@ -46,7 +46,7 @@ struct Condition<'a> {
 
 /// Memos for finding a node's enclosing function.
 struct Functions<'a> {
-    is_oxlint: bool,
+    tool: Tool,
     nearest: AncestorMemo<'a, Func<'a>>,
     /// The function declaration enclosing a node.
     declarations: AncestorMemo<'a, Func<'a>>,
@@ -56,7 +56,7 @@ impl<'a> Functions<'a> {
     /// Returns an ID for the function that `node` is in, or 0 outside a function. oxlint doesn't count code in a
     /// function nested in a loop as part of the loop. A static block isn't a function. Always 0 for ESLint.
     fn enclosing_id(&mut self, node: Node<'a>) -> u32 {
-        if !self.is_oxlint {
+        if self.tool == Tool::Eslint {
             return 0;
         }
         let is_function = |it: &Func<'a>| it.kind() != FnKind::StaticBlock;
@@ -97,7 +97,7 @@ fn is_invocation(reference: &Reference) -> bool {
 
 impl<'a> Modifiers<'a> {
     fn new(references: &mut dyn Iterator<Item = Reference<'a>>, functions: &mut Functions<'a>) -> Self {
-        let all: Vec<Reference<'a>> = references.filter(|it| is_write_reference(*it, functions.is_oxlint)).collect();
+        let all: Vec<Reference<'a>> = references.filter(|it| is_write_reference(*it, functions.tool)).collect();
         Modifiers {
             writes: functions.sorted(&all),
             all,
@@ -119,7 +119,8 @@ impl<'a> Modifiers<'a> {
                     && seen.insert(variable)
                 {
                     // oxlint requires the function to be called.
-                    calls.extend(variable.references().filter(|it| !functions.is_oxlint || is_invocation(it)));
+                    calls
+                        .extend(variable.references().filter(|it| functions.tool == Tool::Eslint || is_invocation(it)));
                 }
             }
             functions.sorted(&calls)
@@ -163,14 +164,14 @@ pub struct State<'a> {
     tests: Vec<Span>,
     /// Caches `has_dynamic_expressions`.
     is_dynamic: IdMap<Expr<'a>, bool>,
-    is_oxlint: bool,
+    tool: Tool,
 }
 
 /// ESLint's `isWriteReference`. Only a `var`'s initializer counts, because it runs again in each iteration of an
 /// enclosing loop. In oxc, a declaration's initializer doesn't create a reference.
-fn is_write_reference(reference: Reference, is_oxlint: bool) -> bool {
+fn is_write_reference(reference: Reference, tool: Tool) -> bool {
     if reference.is_init() {
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             return false;
         }
         let first = reference.symbol().and_then(|it| it.declarations().next());
@@ -203,13 +204,13 @@ fn oxlint_looks_through(node: Node) -> bool {
 }
 
 /// ESLint's `hasDynamicExpressions`.
-fn has_dynamic_expressions(root: Expr, is_oxlint: bool) -> bool {
+fn has_dynamic_expressions(root: Expr, tool: Tool) -> bool {
     let mut stack = vec![Node::Expr(root)];
     while let Some(node) = stack.pop() {
         match utils::estree_type_name(node) {
             "CallExpression" | "MemberExpression" | "NewExpression" | "TaggedTemplateExpression"
             | "YieldExpression"
-                if !(is_oxlint && oxlint_looks_through(node)) =>
+                if !(tool == Tool::Oxlint && oxlint_looks_through(node)) =>
             {
                 return true;
             }
@@ -222,11 +223,11 @@ fn has_dynamic_expressions(root: Expr, is_oxlint: bool) -> bool {
 
 impl NoUnmodifiedLoopCondition {
     /// Walks up from `node`. `child` is the child the walk came from.
-    fn look_above<'a>(&self, mut child: Node<'a>, mut node: Node<'a>, is_oxlint: bool) -> Above<'a> {
+    fn look_above<'a>(&self, mut child: Node<'a>, mut node: Node<'a>, tool: Tool) -> Above<'a> {
         let (mut group, mut is_in_conditional) = (None, false);
         loop {
             let node_type = utils::estree_type_name(node);
-            let is_end = is_sentinel(node_type) && !(is_oxlint && oxlint_looks_through(node));
+            let is_end = is_sentinel(node_type) && !(tool == Tool::Oxlint && oxlint_looks_through(node));
             if is_end || matches!(node, Node::File(_)) {
                 let statement = node.as_stmt().filter(|it| {
                     let test = match it.kind() {
@@ -259,7 +260,7 @@ impl NoUnmodifiedLoopCondition {
         functions: &mut Functions<'a>,
     ) -> Option<Condition<'a>> {
         // oxlint ignores references in types.
-        if reference.is_init() || state.is_oxlint && !reference.is_value() {
+        if reference.is_init() || state.tool == Tool::Oxlint && !reference.is_value() {
             return None;
         }
         let child = reference.node();
@@ -268,15 +269,15 @@ impl NoUnmodifiedLoopCondition {
             // The name is part of this node.
             _ => child,
         };
-        let Above { statement, group, is_in_conditional } = self.look_above(child, node, state.is_oxlint);
+        let Above { statement, group, is_in_conditional } = self.look_above(child, node, state.tool);
         let statement = statement?;
         // Only the outermost group needs checking: anything dynamic in an inner group is also inside the outer one.
-        let is_oxlint = state.is_oxlint;
+        let tool = state.tool;
         let is_dynamic = group
-            .is_some_and(|it| *state.is_dynamic.get_or_insert_with(it, || has_dynamic_expressions(it, is_oxlint)));
+            .is_some_and(|it| *state.is_dynamic.get_or_insert_with(it, || has_dynamic_expressions(it, tool)));
         if is_dynamic
             // An undefined name isn't a variable. For oxlint the file has to declare it.
-            || reference.symbol().is_none() && (is_oxlint || reference.global().is_none())
+            || reference.symbol().is_none() && (tool == Tool::Oxlint || reference.global().is_none())
         {
             return None;
         }
@@ -308,7 +309,7 @@ impl Rule for NoUnmodifiedLoopCondition {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        Some(State { is_oxlint: file.language().is_oxlint, ..State::default() })
+        Some(State { tool: file.language().tool(), ..State::default() })
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
@@ -328,9 +329,9 @@ impl Rule for NoUnmodifiedLoopCondition {
         utils::sort::sort_unstable_by_key(&mut spans, |it| it.start);
         // Only references in a loop's test matter.
         let mut conditions: Vec<Condition<'a>> = Vec::new();
-        let is_oxlint = cx.state.is_oxlint;
+        let tool = cx.state.tool;
         let mut functions =
-            Functions { is_oxlint, nearest: AncestorMemo::default(), declarations: AncestorMemo::default() };
+            Functions { tool, nearest: AncestorMemo::default(), declarations: AncestorMemo::default() };
         // A test can be nested in another, so skip the part already visited.
         let mut end = 0u32;
         for test in spans {
@@ -363,7 +364,7 @@ impl Rule for NoUnmodifiedLoopCondition {
         }
         // A group is fine if anything in it is modified.
         conditions.retain(|it| !it.is_modified && !it.group.is_some_and(|it| modified_groups.contains(it)));
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             // oxlint reports a variable once per loop: at a reference outside any group if there is one, otherwise at
             // the first.
             let variable_in_loop = |it: &Condition<'a>| (it.inside.start, it.reference.symbol().map(Symbol::key));

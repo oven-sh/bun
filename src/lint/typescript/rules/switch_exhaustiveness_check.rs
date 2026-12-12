@@ -31,10 +31,10 @@ const SWITCH_IS_NOT_EXHAUSTIVE: &Message = &Message::new(
     "Switch is not exhaustive. Cases not matched: {{missingBranches}}",
 );
 
-fn type_to_string(ty: Type, is_oxlint: bool) -> Vec<u8> {
+fn type_to_string(ty: Type, tool: Tool) -> Vec<u8> {
     let mut flags = TypeFormatFlags::DEFAULT;
     // tsgolint prints with `typeToString`'s default flags.
-    if !is_oxlint {
+    if tool == Tool::Eslint {
         flags |= TypeFormatFlags::USE_FULLY_QUALIFIED_TYPE;
     }
     ty.to_text_with(None, flags)
@@ -149,27 +149,27 @@ impl SwitchExhaustivenessCheck {
         cases: List<'a, Case<'a>>,
         file: &'a File<'a>,
     ) -> Option<Span> {
-        let is_oxlint = file.language().is_oxlint;
+        let tool = file.language().tool();
         let mut comments = file.comments_after(cases.last()?);
         // tsgolint uses the first comment that matches. typescript-eslint only tests the last one.
-        let default_case_comment = match is_oxlint {
-            true => comments.find(|&comment| self.is_default_case_comment(comment, is_oxlint)),
-            false => comments
+        let default_case_comment = match tool {
+            Tool::Oxlint => comments.find(|&comment| self.is_default_case_comment(comment, tool)),
+            Tool::Eslint => comments
                 .next_back()
-                .filter(|&comment| self.is_default_case_comment(comment, is_oxlint)),
+                .filter(|&comment| self.is_default_case_comment(comment, tool)),
         }?;
         Some(default_case_comment.span())
     }
 
-    fn is_default_case_comment(&self, comment: Token<'_>, is_oxlint: bool) -> bool {
+    fn is_default_case_comment(&self, comment: Token<'_>, tool: Tool) -> bool {
         let value = comment.comment_value();
         // tsgolint trims what Go's `strings.TrimSpace` trims.
-        let value = match is_oxlint {
-            true => strings::trim_unicode_whitespace(value),
-            false => strings::trim_js_whitespace(value),
+        let value = match tool {
+            Tool::Oxlint => strings::trim_unicode_whitespace(value),
+            Tool::Eslint => strings::trim_js_whitespace(value),
         };
         let comment_reg_exp = match &self.default_case_comment_pattern {
-            None if is_oxlint => &self.default_case_comment_pattern_annex_b,
+            None if tool == Tool::Oxlint => &self.default_case_comment_pattern_annex_b,
             pattern => pattern,
         };
         match comment_reg_exp {
@@ -227,11 +227,11 @@ impl SwitchExhaustivenessCheck {
             None => self.get_comment_default_case(cases, cx.file()),
         };
 
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // tsgolint's node is the parenthesized expression.
-        let report_discriminant = || match is_oxlint {
-            true => cx.report(discriminant.outer_span(), SWITCH_IS_NOT_EXHAUSTIVE),
-            false => cx.report(discriminant, SWITCH_IS_NOT_EXHAUSTIVE),
+        let report_discriminant = || match tool {
+            Tool::Oxlint => cx.report(discriminant.outer_span(), SWITCH_IS_NOT_EXHAUSTIVE),
+            Tool::Eslint => cx.report(discriminant, SWITCH_IS_NOT_EXHAUSTIVE),
         };
 
         // `checkSwitchExhaustive`
@@ -240,10 +240,10 @@ impl SwitchExhaustivenessCheck {
         {
             let mut missing: Vec<(Type<'a>, Vec<u8>)> = missing_literal_branch_types
                 .iter()
-                .map(|&it| (it, type_to_string(it, is_oxlint)))
+                .map(|&it| (it, type_to_string(it, tool)))
                 .collect();
             // tsgolint keeps the union's order.
-            if !is_oxlint {
+            if tool == Tool::Eslint {
                 utils::sort::sort_by(&mut missing, |a, b| strings::locale_compare(&a.1, &b.1));
             }
 

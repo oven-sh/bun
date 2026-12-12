@@ -6,12 +6,14 @@ use bun_sema::check::services::{
     Child, NodeRef, Services, SymbolFlags, SymbolOp, SymbolRef, SymbolTable, TypeFlags,
     TypeFormatFlags,
 };
-use bun_sema::check::spans::{compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{
+    LanguageVariant, compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end,
+};
 use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, Dialect, ScriptKind};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -204,7 +206,7 @@ impl<'a, 's> Syntax<'a, 's> {
     }
 
     fn token_end(&self, at: u32) -> u32 {
-        token_end(self.text, at as usize, false) as u32
+        token_end(self.text, at as usize, LanguageVariant::Standard) as u32
     }
 
     fn parentheses(&self, expr: ExprId) -> &'a [(ExprId, u32, u32)] {
@@ -4849,7 +4851,7 @@ pub fn build_typed_files(
                 bun_sema::resolve::get_relative_path_from_directory(
                     &folder_of(source),
                     &typed_path,
-                    true,
+                    CaseSensitivity::Sensitive,
                 )
             });
             if let (Some(source), Some(from_source)) = (

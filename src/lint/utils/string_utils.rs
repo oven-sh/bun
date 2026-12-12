@@ -39,6 +39,14 @@ pub struct Graphemes<'t> {
     text: &'t [u8],
 }
 
+/// Whether a text ends `\p{InCB=Consonant} [\p{InCB=Extend}\p{InCB=Linker}]*`, and whether that has a linker.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Conjunct {
+    Outside,
+    AfterConsonant,
+    AfterLinker,
+}
+
 impl<'t> Iterator for Graphemes<'t> {
     type Item = &'t [u8];
 
@@ -51,9 +59,10 @@ impl<'t> Iterator for Graphemes<'t> {
         let mut previous = Class::of(first);
         // `previous` ends `\p{Extended_Pictographic} Extend*`, or that and a `ZWJ`.
         let mut is_after_pictographic = previous == Pictographic;
-        // `previous` ends `\p{InCB=Consonant} [\p{InCB=Extend}\p{InCB=Linker}]*`, and whether that
-        // has a linker.
-        let (mut is_after_consonant, mut has_linker) = (previous == Consonant, false);
+        let mut conjunct = match previous {
+            Consonant => Conjunct::AfterConsonant,
+            _ => Conjunct::Outside,
+        };
         // A cluster starts with an even number of regional indicators before it.
         let mut is_second_regional_indicator = false;
         loop {
@@ -67,7 +76,7 @@ impl<'t> Iterator for Graphemes<'t> {
                 (Cr | Lf | Control, _) | (_, Cr | Lf | Control) => false,
                 (L, L | V | Lv | Lvt) | (Lv | V, V | T) | (Lvt | T, T) => true,
                 (_, Extend | ExtendConjunct | Linker | Zwj | SpacingMark) | (Prepend, _) => true,
-                (_, Consonant) if is_after_consonant && has_linker => true,
+                (_, Consonant) if conjunct == Conjunct::AfterLinker => true,
                 (Zwj, Pictographic) if is_after_pictographic => true,
                 (RegionalIndicator, RegionalIndicator) => !is_second_regional_indicator,
                 _ => false,
@@ -80,12 +89,12 @@ impl<'t> Iterator for Graphemes<'t> {
                 Extend | ExtendConjunct | Linker | Zwj => is_after_pictographic && previous != Zwj,
                 _ => false,
             };
-            match next {
-                Consonant => (is_after_consonant, has_linker) = (true, false),
-                Linker => has_linker = true,
-                ExtendConjunct | Zwj => {}
-                _ => is_after_consonant = false,
-            }
+            conjunct = match next {
+                Consonant => Conjunct::AfterConsonant,
+                Linker if conjunct != Conjunct::Outside => Conjunct::AfterLinker,
+                ExtendConjunct | Zwj => conjunct,
+                _ => Conjunct::Outside,
+            };
             is_second_regional_indicator =
                 previous == RegionalIndicator && next == RegionalIndicator;
             previous = next;

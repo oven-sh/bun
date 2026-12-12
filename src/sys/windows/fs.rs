@@ -299,10 +299,7 @@ fn read_with(
 ) -> Maybe<usize> {
     let result = loop {
         let result = position.run_request(fd, |handle, offset| {
-            let context = sync_io::Context {
-                is_synchronous: false,
-                interrupt,
-            };
+            let context = sync_io::Context::MayBeOverlapped(interrupt);
             sync_io::readv(handle, vecs, offset, context)
         });
         match result {
@@ -328,10 +325,7 @@ fn write_with(
     interrupt: Option<&Interrupt>,
 ) -> Maybe<usize> {
     let result = position.run_request(fd, |handle, offset| {
-        let context = sync_io::Context {
-            is_synchronous: false,
-            interrupt,
-        };
+        let context = sync_io::Context::MayBeOverlapped(interrupt);
         sync_io::writev(handle, vecs, offset, context)
     });
     let result = match result {

@@ -1,5 +1,5 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg};
 use bun_ptr::detach_lifetime;
@@ -478,7 +478,7 @@ fn loaded_from_value(
         LoadValue::Success(success) => Ok(Loaded::Source {
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
             resolve_dir: (!success.resolve_dir.is_empty()).then_some(success.resolve_dir),
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
@@ -542,7 +542,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false, .. })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File, .. })
                 if &**contents == b"from file"
         )
     }
@@ -696,7 +696,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true, .. })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin, .. })
                 if &*contents == b"from plugin"
         ));
     }

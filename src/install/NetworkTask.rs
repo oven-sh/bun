@@ -10,13 +10,15 @@ use bun_http::{
     self as http, AsyncHTTP, HTTPClientResult, HTTPClientResultCallback, HTTPVerboseLevel,
     HeaderBuilder, async_http::Options as AsyncHTTPOptions,
 };
+use bun_install_types::resolver_hooks::Requirement;
 use bun_ptr::Unique;
 use bun_url::{PercentEncoding, URL};
 use std::io::Write as _;
 
 use crate::extract_tarball;
-use crate::npm::{self as npm, PackageManifest};
+use crate::npm::{self as npm, ManifestFormat, PackageManifest};
 use crate::package_manager::INBOX;
+use crate::tarball_stream::BodyProgress;
 use crate::{ExtractTarball, PackageManager, TarballStream, Task};
 
 struct FilenameStoreAppender<'a>(&'a FilenameStore);
@@ -82,7 +84,7 @@ pub enum Callback {
     PackageManifest {
         loaded_manifest: Option<PackageManifest>,
         name: strings::StringOrTinyString,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
         registry: npm::registry::ManifestCacheKey,
     },
     Extract(ExtractTarball),
@@ -91,7 +93,7 @@ pub enum Callback {
 
 #[derive(Default, Clone, Copy)]
 pub struct DedupeMapEntry {
-    pub(crate) is_required: bool,
+    pub(crate) requirement: Requirement,
     /// Set once the download/extract for this task id has terminally failed so a
     /// later `enqueue_download` can observe the failure instead of
     /// re-scheduling the entire network task (and its retry cycle) a second time.
@@ -140,8 +142,8 @@ impl NetworkTask {
     ) {
         // `this` is the NetworkTask erased into the callback ctx in
         // `get_completion_callback`; the HTTP thread is the sole writer for
-        // this call. It stays a raw receiver: both exits below (`on_chunk(..,
-        // true, ..)` and the queue push) hand `this` to another thread, so no
+        // this call. It stays a raw receiver: both exits below (the last
+        // `on_chunk` and the queue push) hand `this` to another thread, so no
         // `&mut NetworkTask` may outlive them and every pointer handed off is
         // derived from the raw `this`.
         if finished.is_some() {
@@ -218,7 +220,7 @@ impl NetworkTask {
                         unsafe { (*this).streaming_committed = true };
                         // SAFETY: `stream` is the live heap-allocated
                         // `TarballStream` owned by this task.
-                        unsafe { TarballStream::on_chunk(stream, chunk, false, None) };
+                        unsafe { TarballStream::on_chunk(stream, chunk, BodyProgress::More) };
                     }
                     return;
                 }
@@ -236,12 +238,14 @@ impl NetworkTask {
                         TarballStream::on_chunk(
                             stream,
                             chunk,
-                            true,
-                            result.fail.map(crate::Error::from),
+                            match result.fail {
+                                None => BodyProgress::Complete,
+                                Some(err) => BodyProgress::Failed(err.into()),
+                            },
                         )
                     };
                     // Do NOT touch `this` — or anything it owns — after
-                    // this point: `on_chunk(…, true, …)` sets `closed` and
+                    // this point: the last `on_chunk` sets `closed` and
                     // schedules a drain that may reach `finish()` on a
                     // worker thread before we return here. `finish()`
                     // frees `response_buffer`, publishes the extract Task
@@ -386,13 +390,16 @@ impl bun_core::output::ErrName for ForManifestError {
 
 pub(crate) fn add_error_or_warning(
     log: &bun_ast::Log,
-    is_error: bool,
+    requirement: Requirement,
     message: core::fmt::Arguments<'_>,
 ) {
-    if is_error {
-        log.add_error_fmt(None, bun_ast::Loc::EMPTY, message);
-    } else {
-        log.add_warning_fmt(None, bun_ast::Loc::EMPTY, message);
+    match requirement {
+        Requirement::Required => {
+            log.add_error_fmt(None, bun_ast::Loc::EMPTY, message);
+        }
+        Requirement::Optional => {
+            log.add_warning_fmt(None, bun_ast::Loc::EMPTY, message);
+        }
     }
 }
 
@@ -411,7 +418,7 @@ impl NetworkTask {
         name: &[u8],
         scope: &npm::registry::Scope,
         loaded_manifest: Option<&PackageManifest>,
-        is_optional: bool,
+        requirement: Requirement,
         needs_extended: bool,
     ) -> Result<(), ForManifestError> {
         let request = self.manifest_request(
@@ -419,8 +426,12 @@ impl NetworkTask {
             name,
             scope,
             loaded_manifest,
-            is_optional,
-            needs_extended || npm::name_suggests_libc(name),
+            requirement,
+            if needs_extended || npm::name_suggests_libc(name) {
+                ManifestFormat::Extended
+            } else {
+                ManifestFormat::Abbreviated
+            },
         )?;
         self.http = Some(request);
         Ok(())
@@ -431,7 +442,7 @@ impl NetworkTask {
         &mut self,
         pm: &PackageManager,
         scope: &npm::registry::Scope,
-        is_optional: bool,
+        requirement: Requirement,
     ) -> Result<(), ForManifestError> {
         let Callback::PackageManifest {
             name,
@@ -451,8 +462,8 @@ impl NetworkTask {
             name.slice(),
             scope,
             loaded_manifest.as_ref(),
-            is_optional,
-            false,
+            requirement,
+            ManifestFormat::Abbreviated,
         )?;
         self.http = Some(request);
         Ok(())
@@ -464,8 +475,8 @@ impl NetworkTask {
         name: &[u8],
         scope: &npm::registry::Scope,
         loaded_manifest: Option<&PackageManifest>,
-        is_optional: bool,
-        needs_extended: bool,
+        requirement: Requirement,
+        format: ManifestFormat,
     ) -> Result<Box<AsyncHTTP<'static>>, ForManifestError> {
         let log = pm.log;
 
@@ -511,7 +522,7 @@ impl NetworkTask {
             if tmp.tag() == bun_core::Tag::Dead {
                 add_error_or_warning(
                     log,
-                    !is_optional,
+                    requirement,
                     format_args!(
                         "Failed to join registry {} and package {} URLs",
                         quote(&redacted_url(scope.url.href())),
@@ -527,7 +538,7 @@ impl NetworkTask {
             if !(tmp.starts_with_ascii(b"https://") || tmp.starts_with_ascii(b"http://")) {
                 add_error_or_warning(
                     log,
-                    !is_optional,
+                    requirement,
                     format_args!(
                         "Registry URL must be http:// or https://\nReceived: {}",
                         quote(&redacted_url(&url_bytes))
@@ -550,7 +561,7 @@ impl NetworkTask {
                 {
                     add_error_or_warning(
                         log,
-                        !is_optional,
+                        requirement,
                         format_args!(
                             "invalid package name {}: manifest URL {} is not on registry {}",
                             quote(name),
@@ -568,7 +579,9 @@ impl NetworkTask {
         let mut last_modified: &[u8] = b"";
         let mut etag: &[u8] = b"";
         if let Some(manifest) = loaded_manifest {
-            if (needs_extended && manifest.pkg.has_extended_manifest()) || !needs_extended {
+            if (format == ManifestFormat::Extended && manifest.pkg.has_extended_manifest())
+                || format == ManifestFormat::Abbreviated
+            {
                 last_modified = manifest.pkg.last_modified.slice(&manifest.string_buf);
                 etag = manifest.pkg.etag.slice(&manifest.string_buf);
             }
@@ -587,10 +600,9 @@ impl NetworkTask {
         }
 
         let headers_buf: &'static [u8] = if header_builder.header_count > 0 {
-            let accept_header = if needs_extended {
-                ACCEPT_HEADER_VALUE_EXTENDED
-            } else {
-                ACCEPT_HEADER_VALUE
+            let accept_header = match format {
+                ManifestFormat::Extended => ACCEPT_HEADER_VALUE_EXTENDED,
+                ManifestFormat::Abbreviated => ACCEPT_HEADER_VALUE,
             };
             header_builder.count("Accept", accept_header);
             let trailing_last_modified = !last_modified.is_empty() && !etag.is_empty();
@@ -623,10 +635,9 @@ impl NetworkTask {
             // SAFETY: same invariant as `last_modified` above.
             unsafe { bun_ptr::detach_lifetime(&*self.header_buf) }
         } else {
-            let header_buf: &'static str = if needs_extended {
-                EXTENDED_HEADERS_BUF
-            } else {
-                DEFAULT_HEADERS_BUF
+            let header_buf: &'static str = match format {
+                ManifestFormat::Extended => EXTENDED_HEADERS_BUF,
+                ManifestFormat::Abbreviated => DEFAULT_HEADERS_BUF,
             };
             header_builder.entries.append(http::headers::Entry {
                 name: http::headers::api::StringPointer {
@@ -674,7 +685,7 @@ impl NetworkTask {
         self.callback = Callback::PackageManifest {
             name: stored_string(name),
             loaded_manifest: loaded_manifest.cloned(),
-            is_extended_manifest: needs_extended,
+            format,
             registry: scope.manifest_cache_key(),
         };
 

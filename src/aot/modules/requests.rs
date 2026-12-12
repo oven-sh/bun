@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule};
+use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule, StarExport};
 use super::exports::ExportTables;
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, NumberedFailures, PendingFailure, SitePart,
@@ -1116,13 +1116,17 @@ pub(super) fn finish_requests(
                 && (!mocked_modules.contains(&ModuleRef::File(file)) || reaches_another_mock()));
         let finish_request = |draft: &RequestDraft| ModuleRequest {
             phase: draft.phase,
-            is_star_export: draft.is_star_export,
+            star_export: if !draft.is_star_export {
+                StarExport::None
+            } else if follows_every_star || tables.has_dynamic_names(draft.target) {
+                StarExport::Dynamic
+            } else {
+                StarExport::Static
+            },
             star_place: match is_any_mock_named {
                 true => draft.star_place,
                 false => NO_STAR_PLACE,
             },
-            is_dynamic_star_export: draft.is_star_export
-                && (follows_every_star || tables.has_dynamic_names(draft.target)),
             ..ModuleRequest::import(draft.target)
         };
         match scans.find(file) {

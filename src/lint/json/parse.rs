@@ -7,7 +7,9 @@ use bun_alloc::Arena;
 use bun_core::strings;
 use bun_lint::languages::{Comment, LineBreaks, SyntaxError};
 use bun_lint::span::Span;
-use bun_parsers::json5::{Error, SourceToken as Token, SourceTokenKind as Kind, SourceTokens};
+use bun_parsers::json5::{
+    Dialect, Error, SourceToken as Token, SourceTokenKind as Kind, SourceTokens,
+};
 
 /// A syntax error: its offset and its message. `JSON5` in the message is a placeholder for the name of the language.
 type ParseError = (usize, &'static [u8]);
@@ -107,6 +109,13 @@ enum State<'a> {
     AfterValue,
 }
 
+/// What an open node is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Array,
+    Object,
+}
+
 fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), ParseError> {
     let (is_json5, end) = (options.mode == Mode::Json5, reader.text.len());
     // The objects and arrays that aren't closed yet.
@@ -190,11 +199,14 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                         None => Ok(()),
                     };
                 };
-                let is_object = tree.is_object(container);
-                let closing = if is_object {
-                    Kind::RightBrace
+                let enclosing = if tree.is_object(container) {
+                    Container::Object
                 } else {
-                    Kind::RightBracket
+                    Container::Array
+                };
+                let closing = match enclosing {
+                    Container::Object => Kind::RightBrace,
+                    Container::Array => Kind::RightBracket,
                 };
                 match reader.next()? {
                     Some(token) if token.kind == closing => tree.close(&mut open, &token),
@@ -208,10 +220,10 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                             }
                             tree.close(&mut open, &token)
                         }
-                        token if is_object => State::Member(token),
+                        token if enclosing == Container::Object => State::Member(token),
                         token => State::Value(token),
                     },
-                    None if is_object => {
+                    None if enclosing == Container::Object => {
                         return Err(parse_error(Error::UnterminatedObject { pos: end }));
                     }
                     None => return Err(parse_error(Error::UnterminatedArray { pos: end })),
@@ -220,10 +232,10 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                     }) => {
                         let starts_value =
                             !matches!(kind, Kind::Colon | Kind::RightBrace | Kind::RightBracket);
-                        return Err(parse_error(match (starts_value, is_object) {
+                        return Err(parse_error(match (starts_value, enclosing) {
                             (true, _) => Error::ExpectedComma { pos },
-                            (false, true) => Error::ExpectedClosingBrace { pos },
-                            (false, false) => Error::ExpectedClosingBracket { pos },
+                            (false, Container::Object) => Error::ExpectedClosingBrace { pos },
+                            (false, Container::Array) => Error::ExpectedClosingBracket { pos },
                         }));
                     }
                 }
@@ -269,7 +281,11 @@ impl Tree {
 pub(crate) fn parse(text: &[u8], options: Options) -> Result<(Tree, Vec<Comment>), SyntaxError> {
     let memory = Arena::new();
     let mut tree = Tree::default();
-    let result = match SourceTokens::new(text, &memory, options.mode == Mode::Jsonc) {
+    let dialect = match options.mode {
+        Mode::Jsonc => Dialect::Jsonc,
+        Mode::Json | Mode::Json5 => Dialect::Json5,
+    };
+    let result = match SourceTokens::new(text, &memory, dialect) {
         Some(tokens) => {
             let mut reader = Reader {
                 text,

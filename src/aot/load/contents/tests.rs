@@ -31,7 +31,7 @@ use crate::ir::run_serially;
 use crate::load::ProjectId;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::sources::parsed_source;
 use crate::module_keys::name_of_text;
@@ -168,7 +168,7 @@ impl SourceProvider for EmbedsWhatPluginMakes {
             true => Ok(Loaded::Source {
                 contents: Cow::Borrowed(TEXT_MADE_BY_PLUGIN),
                 loader: Loader::File,
-                is_from_plugin: true,
+                origin: SourceOrigin::Plugin,
                 resolve_dir: None,
             }),
             false => EmbedsFiles.load(request, log),
@@ -276,7 +276,9 @@ fn describe_starts(files: &Files<'_>, name: &str, are_given_to_constructor: bool
     let file = file_named(files, name);
     let starts = contents_of(files, name).worker_starts.iter();
     starts
-        .filter(|start| (start.place == PlaceOfName::Constructor) == are_given_to_constructor)
+        .filter(|start| {
+            matches!(start.place, PlaceOfName::Constructor { .. }) == are_given_to_constructor
+        })
         .map(|start| describe_start(files, file, start))
         .collect()
 }
@@ -596,7 +598,7 @@ fn file_whose_copy_a_worker_starts_from_is_compiled() {
         let site = files.analysis(main).import_sites[site as usize];
         assert!(matches!(site.kind, ImportSiteKind::Import(_)));
         assert_eq!(describe_name(files, main, &site.specifier), "./w.ts");
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         let [found] = &loaded.contents.found_entry_points[..] else {
             panic!("one file is found");
         };
@@ -1035,7 +1037,7 @@ fn worker_start_with_an_unknown_name_is_recorded() {
         let [start] = contents_of(files_of(loaded), "main.ts").worker_starts[..] else {
             panic!("the file has one start");
         };
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         assert_eq!(start.name, ImportSpecifier::Unknown);
         assert!(loaded.contents.found_entry_points.is_empty());
     });

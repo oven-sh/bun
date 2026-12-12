@@ -145,7 +145,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Vec::new();
         }
         let constructor = bound.declared_symbol(Decl::Fn(function)).some();
-        let names_on_prototype = match stores.iter().any(|store| is_under_computed_key(hir, store)) {
+        let names_on_prototype = match stores.iter().any(|store| is_under_computed_key(hir, store))
+        {
             true => self.symbols_stored_on_prototype(file, constructor),
             false => FxHashSet::default(),
         };

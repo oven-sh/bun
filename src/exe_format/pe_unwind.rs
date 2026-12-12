@@ -9,7 +9,7 @@ use crate::image::Architecture;
 use crate::pe::{DataDirectory, Error, PEFile, SectionHeader, align_up_u32, is_payload_section};
 use crate::pe_ranges::{
     AMD64_FUNCTION_ENTRY_SIZE, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
-    effective_virtual_size, find_directory, find_file_range, find_function_table,
+    effective_virtual_size, find_directory, find_file_range, find_function_table, is_hole,
     make_room_behind_section, read_headers, widen_address_range,
 };
 use crate::write_struct;
@@ -17,8 +17,8 @@ use crate::write_struct;
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
 pub(crate) const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
 
-/// Where the rows end shortly in front of the end of their section in the file, but not of their last page in memory, the
-/// sections behind move back in the file.
+/// Where the rows end shortly in front of the end of their section in the file, but have room in memory, the sections behind
+/// move back in the file.
 pub(crate) fn make_room_for_row(file: &mut PEFile, free_slots: usize) -> Result<(), Error> {
     let headers = read_headers(&file.data)?;
     let Some((directory, _)) = find_table(&headers) else {
@@ -32,7 +32,7 @@ pub(crate) fn make_room_for_row(file: &mut PEFile, free_slots: usize) -> Result<
     let Some(end) = used.checked_add(AMD64_FUNCTION_ENTRY_SIZE as u32) else {
         return Ok(());
     };
-    let ends_in_memory = align_up_u32(used, headers.optional.section_alignment)?;
+    let ends_in_memory = largest_virtual_size(&headers, section)?;
     if used > 0 && end > header.size_of_raw_data && end <= ends_in_memory {
         // A file that can't be laid anew is as it was, and the rows are copied.
         let _ = make_room_behind_section(file, section, free_slots);
@@ -216,6 +216,14 @@ fn find_table(headers: &Headers) -> Option<(DataDirectory, Range<usize>)> {
     (table.architecture == Architecture::X86_64).then_some((directory, table.file_range))
 }
 
+/// The pages of the section, and all but one of the hole that --trim has left behind it: no section may be empty.
+fn largest_virtual_size(headers: &Headers, section: usize) -> Result<u32, Error> {
+    let page = headers.optional.section_alignment;
+    let pages = align_up_u32(effective_virtual_size(&headers.sections[section]), page)?;
+    let hole = (headers.sections.get(section + 1)).filter(|next| is_hole(next));
+    Ok(pages.saturating_add(hole.map_or(0, |hole| hole.virtual_size.saturating_sub(page))))
+}
+
 fn has_room(
     image: &[u8],
     headers: &Headers,
@@ -224,7 +232,7 @@ fn has_room(
 ) -> Result<bool, Error> {
     let header = &headers.sections[section];
     let used = effective_virtual_size(header);
-    let pages = align_up_u32(used, headers.optional.section_alignment)?;
+    let pages = largest_virtual_size(headers, section)?;
     let room = pages.min(header.size_of_raw_data).saturating_sub(used);
     let is_free = image
         .get(table_end..table_end + AMD64_FUNCTION_ENTRY_SIZE)
@@ -262,6 +270,17 @@ fn resize_table(image: &mut [u8], headers: &mut Headers, section: usize, size: u
     let header_offset =
         headers.layout.section_headers_offset + section * size_of::<SectionHeader>();
     write_struct(&mut image[header_offset..], header);
+    // Windows loads no image with a gap between two sections.
+    let pages = effective_virtual_size(header).next_multiple_of(headers.optional.section_alignment);
+    let end = header.virtual_address + pages;
+    if let Some(hole) = (headers.sections.get_mut(section + 1)).filter(|next| is_hole(next)) {
+        hole.virtual_size = (hole.virtual_address + hole.virtual_size).saturating_sub(end);
+        hole.virtual_address = end;
+        write_struct(
+            &mut image[header_offset + size_of::<SectionHeader>()..],
+            hole,
+        );
+    }
     let directory = DataDirectory {
         virtual_address,
         size,

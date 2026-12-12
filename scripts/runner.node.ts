@@ -793,6 +793,8 @@ const runsAsNode = new Set([
   "parallel/test-runner-no-isolation.mjs",
   "parallel/test-runner-string-to-regexp.js",
   "parallel/test-runner-tag-filter-cli.mjs",
+  "parallel/test-snapshot-warning.js",
+  "parallel/test-snapshot-worker.js",
   "parallel/test-source-map-enable.js",
   "parallel/test-sqlite-authz.js",
   "parallel/test-sqlite-config.js",
@@ -1756,6 +1758,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       if (!ok) console.warn("napi prebuild failed; each do.test.ts builds its own addon:", error);
     }
   };
+
+  // TypeScript writes the line ends of the system. Node.js checks the expected output out with those, this repository with LF.
+  if (isWindows && tests.some(t => t.endsWith("test-snapshot-typescript.js"))) {
+    const expected = join(testsPath, "js/node/test/fixtures/snapshot/ts-example.js");
+    const text = readFileSync(expected, "utf8");
+    writeFileSync(expected, text.replace(/\r?\n/g, "\r\n"));
+    process.once("exit", () => writeFileSync(expected, text));
+  }
 
   let helpersOfNodeError: string | undefined;
   if (!isWindows && tests.some(t => needsHelpersOfNode.test(t))) {

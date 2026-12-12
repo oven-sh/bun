@@ -598,6 +598,30 @@ pub(crate) mod internal_bindings {
         Timespec::now(TimespecMockMode::ForceRealTime).ms() as f64
     }
 
+    pub(crate) fn timer_delay(timer: &TimeoutObject) -> u32 {
+        timer.delay()
+    }
+
+    pub(crate) fn timer_repeats(timer: &TimeoutObject) -> bool {
+        timer.repeats()
+    }
+
+    pub(crate) fn timer_was_cleared(timer: &TimeoutObject) -> bool {
+        timer.is_cleared()
+    }
+
+    pub(crate) fn mark_as_fired(timer: &TimeoutObject) {
+        timer.mark_as_fired();
+    }
+
+    pub(crate) fn first_timer_id() -> u64 {
+        crate::timer::FIRST_ID.get()
+    }
+
+    pub(crate) fn replace_next_timer_id(id: u64) -> u64 {
+        timer_all().last_id.replace(id)
+    }
+
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.
     pub(crate) fn set_next_timer_id<'a>(
         heap: &JsHeap<'a>,

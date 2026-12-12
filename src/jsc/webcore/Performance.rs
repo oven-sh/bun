@@ -18,7 +18,7 @@ use super::performance_observer::{self as observer, PerformanceObserver};
 use super::performance_resource_timing::{FetchTimes, Marked};
 use super::transfer_list::type_error;
 use crate::bindgen::{
-    Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, StrongWrapper,
+    Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, StrongWrapper, to_js,
 };
 use crate::bun_string_jsc::{ErrorKind, error_instance};
 use crate::generated_bindgen::event::EventName;
@@ -430,6 +430,27 @@ impl Performance {
 
     pub(crate) fn create_for_realm<'a>(heap: &JsHeap<'a>) -> Object<'a> {
         js::create(heap, EventTarget::in_realm(heap), Self::default())
+    }
+
+    pub(crate) fn marks_and_measures<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let (marks, measures) = (self.marks.borrow(), self.measures.borrow());
+        let entries = merge(marks.entries(None), measures.entries(None));
+        Ok(PerformanceEntry::create_array(this.realm(heap), entries)?.as_value())
+    }
+
+    pub(crate) fn observers<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let observers = self.observers.borrow();
+        let objects = (observers.iter())
+            .filter_map(|(_, it)| EventTarget::kept(this.base(), heap, it.object));
+        Ok(heap.create_array(objects, to_js::any)?.as_value())
     }
 
     pub(crate) fn memory_cost(&self) -> usize {

@@ -31,6 +31,7 @@ JSC::JSUint8Array* createCachedDataBuffer(JSGlobalObject* globalObject, std::spa
 // Returns null unless `cachedData` is intact output from createCachedDataBuffer().
 // Copies the bytecode because a decoded code block keeps reading it after decodeCodeBlock() returns.
 RefPtr<JSC::CachedBytecode> unwrapCachedData(std::span<const uint8_t> cachedData);
+Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_t>);
 String stringifyAnonymousFunction(JSGlobalObject* globalObject, const ArgList& args, ThrowScope& scope, int* outOffset);
 JSC::EncodedJSValue createCachedData(JSGlobalObject* globalObject, const JSC::SourceCode& source);
 bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Exception> exception, ThrowScope& throwScope);
@@ -49,6 +50,7 @@ TextPosition providerStartPosition(OrdinalNumber lineOffset, OrdinalNumber colum
 void getNodeVMContextOptions(JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSValue optionsArg, NodeVMContextOptions& outOptions, const JSC::Identifier& codeGenerationKey, JSValue* importer);
 NodeVMGlobalObject* getGlobalObjectFromContext(JSGlobalObject* globalObject, JSValue contextValue, bool canThrow);
 JSC::EncodedJSValue INVALID_ARG_VALUE_VM_VARIATION(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::ASCIILiteral name, JSC::JSValue value);
+Ref<JSC::SourceProvider> createCompiledFunctionSourceProvider(const String& source, const SourceOrigin&, String&& url, const TextPosition&);
 // For vm.compileFunction we need to return an anonymous function expression. This code is adapted from/inspired by JSC::constructFunction, which is used for function declarations.
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope);
 JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin);

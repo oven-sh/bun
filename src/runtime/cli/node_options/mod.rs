@@ -1125,6 +1125,14 @@ pub(crate) fn needs_watch_mode_of_node() -> bool {
     })
 }
 
+/// One in `NODE_OPTIONS` is for the `node` that `bun <script>` starts.
+pub(crate) fn is_snapshot_blob_for_this_process() -> bool {
+    removable_body!(NodeOptions, ReturnDefault, {
+        let count = |options: Options<'_>| options.list("--snapshot-blob").count();
+        is_node() || count(process()) > count(Options(preset()))
+    })
+}
+
 /// Reports what Node refuses among the flags that Bun's own parser skipped.
 #[cold]
 #[inline(never)]

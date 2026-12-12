@@ -51,6 +51,14 @@ export const Timeout = b.class({
   },
 });
 
+// For a timer that a startup snapshot saves and restores.
+export const timerDelay = b.fn({ args: { timer: Timeout }, returns: b.u32 });
+export const timerRepeats = b.fn({ args: { timer: Timeout }, returns: b.bool });
+export const timerWasCleared = b.fn({ args: { timer: Timeout }, returns: b.bool });
+export const markAsFired = b.fn({ args: { timer: Timeout } });
+export const firstTimerId = b.fn({ returns: b.u64 });
+export const replaceNextTimerId = b.fn({ args: { id: b.u64 }, returns: b.u64 });
+
 export const Immediate = b.class({
   rustPath: "crate::timer::ImmediateObject",
   refCounted: true,

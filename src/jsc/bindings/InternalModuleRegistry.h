@@ -43,6 +43,10 @@ public:
     static InternalModuleRegistry* create(VM& vm, Structure* structure);
     static Structure* createStructure(VM& vm, JSGlobalObject* globalObject);
 
+    // It makes the same scopes as the code that loading the module from its text generates.
+    static RefPtr<JSC::CachedBytecode> generateBytecode(JSC::VM&, uint32_t id, JSC::SourceCode&);
+    static String nameOf(uint32_t id);
+
     static JSC_DECLARE_HOST_FUNCTION(jsCreateInternalModuleById);
 
 private:

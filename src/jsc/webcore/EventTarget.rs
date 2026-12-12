@@ -79,6 +79,7 @@ pub enum Change<'a> {
 }
 
 bitflags::bitflags! {
+    /// StartupSnapshotFormat.h names some of these bits.
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct Flags: u8 {
         const CAPTURE = 1 << 0;
@@ -94,12 +95,16 @@ bitflags::bitflags! {
     }
 }
 
+// `onceFlag`, `weakFlag` and `prependFlag` of StartupSnapshotFormat.h.
+const _: () = assert!(Flags::ONCE.bits() == 4 && Flags::WEAK.bits() == 32);
+const _: () = assert!(Flags::all().bits() & 128 == 0);
+
 struct Listener {
     /// The address of the callback. That of a `WEAK` one can be another object's until `remove_collected`.
     callback: NonZeroUsize,
     slot: Slot,
     flags: Flags,
-    _removal: Option<ListenerRemoval>,
+    removal: Option<ListenerRemoval>,
 }
 
 struct Group {
@@ -407,7 +412,7 @@ impl EventTarget {
             callback: address,
             slot,
             flags,
-            _removal: signal.map(|it| it.remove_listener_when_aborted(heap, this, id)),
+            removal: signal.map(|it| it.remove_listener_when_aborted(heap, this, id)),
         };
         if flags.contains(Flags::CAPTURE) {
             listeners.has_had_capture.set(true);
@@ -787,16 +792,65 @@ impl EventTarget {
         Ok(Self::dispatch(this, cx, event.base())?)
     }
 
+    fn of<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Option<Target<'a>> {
+        match heap.realm_of_global_object(value) {
+            Some(realm) => Some(GlobalScope::target(realm)),
+            None => value.as_wrapper(),
+        }
+    }
+
+    pub(crate) fn listeners_for_snapshot<'a>(
+        heap: &JsHeap<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let Some(this) = Self::of(heap, value) else {
+            return Ok(JsLocal::UNDEFINED);
+        };
+        let target = this.payload_guard();
+        target.remove_collected(this, heap);
+        let mut listeners = Vec::new();
+        for group in target.listeners().groups.borrow().iter() {
+            listeners.extend(group.listeners.iter().map(|(_, it)| {
+                let signal = it.removal.as_ref().and_then(ListenerRemoval::signal);
+                (group.kind.clone(), it.slot, it.flags, signal)
+            }));
+        }
+        let listeners = heap.create_array(listeners, |heap, (kind, slot, flags, signal)| {
+            let parts = [
+                to_js::string(heap, bun_core::String::from_wtf(kind))?,
+                Self::callback(this, heap, slot, flags).map_or(JsLocal::NULL, JsLocal::as_value),
+                JsLocal::int32(flags.bits().into()),
+                signal.map_or(Ok(JsLocal::UNDEFINED), |it| {
+                    to_js::any(heap, it.object_in(heap))
+                })?,
+            ];
+            Ok(heap.create_array(parts, to_js::any)?.as_value())
+        })?;
+        Ok(listeners.as_value())
+    }
+
+    pub(crate) fn add_listener_of_snapshot<'a>(
+        cx: &mut JsScope<'a>,
+        target: JsLocal<'a>,
+        kind: JsLocal<'a>,
+        callback: JsLocal<'a>,
+        flags: u8,
+        signal: JsLocal<'a>,
+    ) -> Result<'a, ()> {
+        let (kind, heap) = (kind.to_atom_string(cx)?, &cx.heap);
+        let (Some(this), Some(callback)) = (Self::of(heap, target), callback.downcast()) else {
+            return Ok(());
+        };
+        let flags = Flags::from_bits_truncate(flags) - Flags::WEAK;
+        (this.payload_guard()).add(this, heap, kind, callback, flags, signal.as_wrapper(), None)
+    }
+
     pub(crate) fn listeners_for_inspector<'a>(
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let this = match heap.realm_of_global_object(value) {
-            Some(realm) => GlobalScope::target(realm),
-            None => match value.as_wrapper::<Self>() {
-                Some(this) => this,
-                None => return Ok(JsLocal::UNDEFINED),
-            },
+        let Some(this) = Self::of(heap, value) else {
+            return Ok(JsLocal::UNDEFINED);
         };
         let target = this.payload_guard();
         target.remove_collected(this, heap);

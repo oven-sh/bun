@@ -78,6 +78,13 @@ export const EventTarget = b.class({
   calledFromCpp: {
     /** `undefined` if `value` is no event target, `null` if it has no listener. */
     listenersForInspector: { static: true, args: { value: b.any }, returns: b.any, capability: "heap", throws: true },
+    /** `[type, callback, flags, signal]` for each listener of a target or a global object. */
+    listenersForSnapshot: { static: true, args: { target: b.any }, returns: b.any, capability: "heap", throws: true },
+    addListenerOfSnapshot: {
+      static: true,
+      args: { target: b.any, type: b.any, callback: b.any, flags: b.u8, signal: b.any },
+      ...js,
+    },
     /** A boolean. */
     hasListenersFor: { args: { type: b.any }, returns: b.any, ...js },
     fireMessageEvent: { args: { type: b.any, data: b.any }, passThis: true, ...js },
@@ -128,6 +135,8 @@ export const AbortSignal = b.class({
     addAbortAlgorithm: { args: { algorithm: b.any }, returns: b.any, capability: "heap", throws: true, passThis: true },
     removeAbortAlgorithm: { args: { id: b.f64 }, capability: "heap", passThis: true },
     countDependents: { returns: b.u32 },
+    /** An array, if `AbortSignal.any()` has made it. */
+    sources: { returns: b.any, capability: "heap", throws: true },
   },
   calledFromRust: {
     /** Node.js keeps the set of dependent signals under a symbol of the source signal. */
@@ -178,6 +187,8 @@ export const getMaxListeners = b.fn({
 });
 /** Without a target it sets the default. */
 export const setMaxListeners = b.fn({
+  // A startup snapshot knows it by this name.
+  name: "setMaxListenersOfEventTarget",
   args: { target: b.any, count: b.f64 },
   uses: { target: table.inspected },
   writes: ["ExternalState"],

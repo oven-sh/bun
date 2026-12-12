@@ -1610,6 +1610,47 @@ fn table_without_room_for_a_row_is_copied() {
 }
 
 #[test]
+fn row_takes_a_page_of_the_hole_behind_a_trimmed_table() {
+    let payload = [7u8; 4001];
+    let original = toy_with_functions(Architecture::X86_64, &toy_functions()[..2000]);
+    let keep_rows = |template: &[u8], rows: u32| {
+        let rest = cut(TEXT_ADDRESS + rows * FUNCTION_SIZE, RDATA_ADDRESS);
+        let mut trimmed = template.to_vec();
+        remove_ranges(&mut trimmed, &[], &[fill(rest)]).unwrap();
+        trimmed
+    };
+    // 4, 8 and 0 bytes are left in the last page.
+    for rows in [341, 682, 1024] {
+        let trimmed = keep_rows(&original, rows);
+        let before = exception_directory(&trimmed);
+        let written = with_code(&trimmed, &payload, Some(1000..3000));
+        let without_row = with_code(&trimmed, &payload, None);
+        assert_eq!(written.len() - without_row.len(), FILE_ALIGNMENT as usize);
+        let directory = exception_directory(&written);
+        assert_eq!(directory.start, before.start);
+        assert_eq!(directory.len(), before.len() + u64::from(UNWIND_ROW_SIZE));
+        assert!(read_addresses(&written, before) == read_addresses(&trimmed, before));
+        assert!(crate::pe_unwind::PayloadRow::find(&written).is_some());
+
+        assert!(with_code(&written, &payload, Some(1000..3000)) == written);
+        let template_again = with_code(&written, b"no code", None);
+        assert_eq!(exception_directory(&template_again), before);
+        assert_eq!(hole_addresses(&template_again), hole_addresses(&trimmed));
+
+        // Only the row of a template's payload reaches into the last page.
+        let template = with_code(&keep_rows(&original, 1800), &payload, Some(0..1));
+        let trimmed_template = keep_rows(&template, rows);
+        assert!(with_code(&trimmed_template, &payload, Some(1000..3000)) == written);
+    }
+
+    // A hole of one page stays.
+    let trimmed = keep_rows(&original, 1706);
+    let written = with_code(&trimmed, &payload, Some(1000..3000));
+    assert_eq!(hole_addresses(&written), hole_addresses(&trimmed));
+    assert!(crate::pe_unwind::PayloadRow::find(&written).is_some());
+}
+
+#[test]
 fn image_without_a_table_for_x64_is_written_as_without_code() {
     let payload = [7u8; 4001];
     let no_directory = {

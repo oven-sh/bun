@@ -162,7 +162,7 @@ bool extractCachedData(JSValue cachedDataValue, WTF::Vector<uint8_t>& outCachedD
     return true;
 }
 
-static Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_t> bytes)
+Ref<JSC::CachedBytecode> createOwnedCachedBytecode(std::span<const uint8_t> bytes)
 {
     // UnlinkedFunctionExecutable's Decoder constructor (CachedTypes.cpp) keeps the Decoder and a
     // payload offset, and decodes the body on the function's first call, borrowed payload or not.
@@ -219,6 +219,11 @@ public:
 private:
     using StringSourceProvider::StringSourceProvider;
 };
+
+Ref<JSC::SourceProvider> createCompiledFunctionSourceProvider(const String& source, const SourceOrigin& origin, String&& url, const TextPosition& position)
+{
+    return CompiledFunctionSourceProvider::create(source, origin, WTF::move(url), JSC::SourceTaintedOrigin::Untainted, position);
+}
 
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope)
 {
@@ -1731,10 +1736,16 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         }
     }
 
-    options.parsingContext->setGlobalScopeExtension(functionScope);
+    JSGlobalObject* parsingContext = options.parsingContext;
+    JSScope* outerExtension = parsingContext->globalScopeExtension();
+    parsingContext->setGlobalScopeExtension(functionScope);
 
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);
+    if (outerExtension)
+        parsingContext->setGlobalScopeExtension(outerExtension);
+    else
+        parsingContext->clearGlobalScopeExtension();
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!function) {

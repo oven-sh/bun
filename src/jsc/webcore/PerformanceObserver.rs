@@ -247,6 +247,14 @@ impl PerformanceObserver {
         PerformanceEntry::create_array(this.realm(heap), &self.queued.take())
     }
 
+    pub(crate) fn observed_types(&self) -> u8 {
+        self.observed.get().0
+    }
+
+    pub(crate) fn is_type_observer(&self) -> bool {
+        self.is_type_observer.get()
+    }
+
     pub(crate) fn get_supported_entry_types<'a>(
         heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {

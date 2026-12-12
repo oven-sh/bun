@@ -376,10 +376,14 @@ pub(crate) struct All {
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
+/// The timers of a startup snapshot keep the ids below, on the main thread only.
+#[thread_local]
+pub(crate) static FIRST_ID: Cell<u64> = Cell::new(1);
+
 impl All {
     pub(crate) fn init() -> Self {
         Self {
-            last_id: Cell::new(1),
+            last_id: Cell::new(FIRST_ID.get()),
             first_id_of_hot_run: Cell::new(0),
             thread_id: std::thread::current().id(),
             timers: TimerHeap::default(),

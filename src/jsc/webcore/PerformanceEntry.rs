@@ -361,6 +361,17 @@ impl PerformanceMark {
 pub struct PerformanceMeasure;
 
 impl PerformanceMeasure {
+    pub(crate) fn create_unbuffered<'a>(
+        cx: &mut JsScope<'a>,
+        name: Name<'a>,
+        start: f64,
+        end: f64,
+        detail: JsLocal<'a>,
+    ) -> Result<'a, Object<'a>> {
+        let entry = PerformanceEntry::new_measure(cx, name, start, end, detail)?;
+        Ok(PerformanceEntry::create_first_object(entry, &cx.heap, name))
+    }
+
     pub(crate) fn get_detail<'a>(
         &self,
         this: JsWrapper<'a, Self>,

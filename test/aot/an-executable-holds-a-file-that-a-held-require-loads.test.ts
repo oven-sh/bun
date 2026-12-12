@@ -17,12 +17,26 @@ const forms: [what: string, text: string][] = [
   ["a parameter", `function f(load) { return load("./part.cjs").name; }\nconsole.log(f(require));`],
 ];
 
+const parts: [what: string, text: string][] = [
+  ["writes a name", `exports.name = "part";`],
+  ["mentions the global object", `globalThis.seen = 1;\nexports.name = "part";`],
+  ["reads the environment", `exports.home = process.env.HOME;\nexports.name = "part";`],
+  ["holds a handler", `try {\n  null.x;\n} catch {\n  exports.name = "part";\n}`],
+  ["has an async function", `exports.later = async () => 1;\nexports.name = "part";`],
+  ["loads a built-in module", `exports.path = require("node:path");\nexports.name = "part";`],
+  ["loads a file by an unknown name", `exports.load = name => require(name);\nexports.name = "part";`],
+];
+
 (unsupported ? describe.skip : describe)("an executable holds a file that a held require loads", () => {
-  for (const [what, text] of forms) {
+  const cases = [
+    ...forms.map(([what, text]) => [what, text, parts[0][1]]),
+    ...parts.slice(1).map(([what, part]) => [`a file that ${what}`, forms[0][1], part]),
+  ];
+  for (const [what, text, part] of cases) {
     test.concurrent(what, async () => {
       using dir = tempDir("aot-held-require", {
         "main.cjs": `${text}\n`,
-        "part.cjs": `exports.name = "part";\n`,
+        "part.cjs": `${part}\n`,
       });
       using elsewhere = tempDir("aot-held-require-elsewhere", {});
       const executable = join(String(elsewhere), isWindows ? "x.exe" : "x");

@@ -45,6 +45,12 @@ console.log(when.toLocaleString("de", { timeZone: "UTC", dateStyle: "full", time
 console.log(new Intl.DateTimeFormat("de", { timeZone: "Europe/Berlin", weekday: "long", month: "long", timeZoneName: "long" }).format(when));
 console.log(new Intl.NumberFormat("de").format(1234.5), new Intl.PluralRules("de").select(1), ["z", "ä"].sort(new Intl.Collator("de").compare).join());
 console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));`,
+  // ICU replaces each by a language that the command line doesn't name.
+  "aliases.ts": `
+for (const tag of ["sh", "tl", "iw", "in", "mo"]) {
+  console.log(tag, new Intl.DateTimeFormat(tag, { timeZone: "UTC", dateStyle: "full", timeStyle: "full" }).format(0));
+  console.log(new Intl.NumberFormat(tag).format(1234.5), ["z", "ä"].sort(new Intl.Collator(tag).compare).join());
+}`,
   // The locale comes with the command line: of a locale that the build can read, --aot makes the pattern itself, and the program asks for no data.
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };
@@ -86,6 +92,17 @@ console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFo
         expect(answers).toEqual(hosts.map(host => ({ host, ...expected })));
       },
     );
+
+    test.skipIf(flags.length > 0 && !!unsupported)(`${how}: an alias keeps the language it stands for`, async () => {
+      using dir = tempDir("compile-trim-locales-aliases", programs);
+      const folder = String(dir);
+      const trim = [...withoutDebugInformation, "--trim", "--trim-locales=sh,tl,iw,in,mo"];
+      const build = ["build", "--compile", ...flags, ...trim, "aliases.ts", "--outfile", "aliases"];
+      expect(await run([bunExe(), ...build], folder)).toMatchObject({ exitCode: 0 });
+      const expected = await run([bunExe(), "aliases.ts"], folder);
+      expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await run([join(folder, "aliases")], folder, bunEnv)).toEqual(expected);
+    });
 
     test.skipIf(isMacOS || (flags.length > 0 && !!unsupported))(
       `${how}: a locale that was removed ends the process, whatever the locale of the host`,

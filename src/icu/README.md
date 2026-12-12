@@ -25,8 +25,10 @@ WebKit without `BUN_ICU_ROOT`.
 
 A `static_assert` in `bun_icu_decompress.cpp` fails.
 
-1. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. To get such a Bun, link
-   ICU's `code` libraries (`scripts/build/deps/webkit.ts`) and set `--cfg=bun_system_icu` (`scripts/build/rust.ts`).
+1. Record `test/js/web/intl/intl-golden` with the new ICU4C, and set `version` in its `observe.ts`. The files in
+   `differences/` there have what differs on purpose: find those results again with the new `src/icu`. To get such a
+   Bun, link ICU's `code` libraries (`scripts/build/deps/webkit.ts`) and set `--cfg=bun_system_icu`
+   (`scripts/build/rust.ts`).
 2. Port the changes of the files named in the `ICU4C:` comments, tables included, and copy `data/`.
 3. Set the version in the `static_assert`, `capi/uversion.rs`, `lib.rs`, the licence pages, and the names of the symbols
    and items (`git grep -E '_79|icudt79' src/icu test/js/web/intl`).

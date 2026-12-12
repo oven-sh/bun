@@ -48,7 +48,7 @@ pub(crate) fn uloc_get_character_orientation(locale_id: &[u8]) -> Result<ULayout
     }
 }
 
-/// Returns what replaces a deprecated code in the linked data. `kind` is "language" or "territory".
+/// Returns what replaces a deprecated code in the linked data. `kind` is "language", "script", "territory", "variant" or "subdivision".
 pub(crate) fn find_replacement(kind: &[u8], code: &[u8]) -> Option<SmallChars> {
     let mut value = ures_open_direct(None, b"metadata").ok()?.get_value();
     for key in [b"alias", kind, code, b"replacement"] {

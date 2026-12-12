@@ -16,6 +16,7 @@ mod dictionarydata;
 pub(crate) mod emojiprops;
 mod filteredbrk;
 mod localefallback_data;
+pub(crate) mod localias;
 pub(crate) mod locavailable;
 pub(crate) mod locdspnm;
 pub(crate) mod locid;

@@ -4857,4 +4857,173 @@ describe("bundler", () => {
     stdout: "a",
     expected: `import("./x-`,
   });
+
+  // ── Reads that are easy to miss ───────────────────────────────────────
+  // `--aot` has an analysis of its own. test/aot/transpiler-parity-cases.ts
+  // runs this file against it.
+
+  function itReads(name: string, files: Record<string, string>, stdout: string) {
+    itBundled(`dynamic_import_dce/Reads${name}`, {
+      files: {
+        ...files,
+        "/x.ts": /* ts */ `
+          export const a = "a";
+          export function b() { return "b"; }
+          export function ofThis<T>(this: any) { return this.a; }
+        `,
+      },
+      target: "bun",
+      run: { stdout },
+    });
+  }
+
+  itReads(
+    "FunctionExportedByNamespace",
+    {
+      "/entry.ts": /* ts */ `
+        namespace N { export function load() { return import("./x"); } }
+        namespace N { export const a = load().then(ns => ns.a); }
+        console.log(await N.a, (await N.load()).b());
+        export {};
+      `,
+    },
+    "a b",
+  );
+
+  itReads(
+    "ParameterProperty",
+    {
+      "/entry.ts": /* ts */ `
+        import * as x from "./x";
+        class Base {}
+        class Derived extends Base {
+          constructor(public ns?: typeof x, readonly loading?: Promise<typeof x>) {
+            ns ??= x;
+            loading ??= import("./x");
+            super();
+          }
+        }
+        const made = new Derived();
+        console.log((await made.loading)!.a, made.ns!.b());
+      `,
+    },
+    "a b",
+  );
+
+  itReads(
+    "PatternOfVarThatWasNeverAssigned",
+    {
+      "/entry.js": /* js */ `
+        async function read(loads) {
+          if (loads) { var ns = await import("./joins.js"); }
+          const { joined } = ns;
+          return joined();
+        }
+        console.log(await read(false).catch(error => error.name), await read(true));
+      `,
+      "/joins.js": /* js */ `
+        import { posix } from "node:path";
+        export function joined() { return posix.join("a", "b"); }
+      `,
+    },
+    "TypeError a/b",
+  );
+
+  for (const [how, replace] of Object.entries({
+    Member: `globalThis.Promise = Other`,
+    Name: `Promise = Other`,
+    Alias: `const root = globalThis; root["Promise"] = Other`,
+    Parameter: `(root => { root.Promise = Other; })(globalThis)`,
+    DefineProperty: `Object.defineProperty(globalThis, "Promise", { value: Other })`,
+    Assign: `Object.assign(globalThis, { Promise: Other })`,
+  })) {
+    itReads(
+      `AllOfPromiseReplacedBy${how}`,
+      {
+        "/entry.js": /* js */ `
+          class Other extends Promise { static all() { return [{ a: "other" }]; } }
+          ${replace};
+          const [{ a }] = await Promise.all([import("./x")]);
+          console.log(a);
+        `,
+      },
+      "other",
+    );
+  }
+
+  itReads(
+    "ThisOfInstantiationExpression",
+    {
+      "/entry.ts": /* ts */ `
+        let ns;
+        ns = await import("./x");
+        console.log((ns.ofThis<number>)());
+        export {};
+      `,
+    },
+    "a",
+  );
+
+  itReads(
+    "ResultOfCallbackOfAnotherThen",
+    {
+      "/entry.js": /* js */ `
+        let ns;
+        const thenable = { then(callback) { console.log(callback().b()); } };
+        for (const isOwn of [false, true]) await (isOwn ? thenable : import("./x")).then(loaded => (ns ??= loaded));
+      `,
+    },
+    "b",
+  );
+
+  itReads(
+    "VarThatInitializesCatchParameter",
+    {
+      "/entry.js": /* js */ `
+        try { throw 0; } catch (common) { var common = require("./common.cjs"); console.log(common.c); }
+        try { throw 0; } catch (ns) { var ns = require("./x"); console.log(ns.a); }
+      `,
+      "/common.cjs": `exports.c = "c";`,
+    },
+    "c\na",
+  );
+
+  itReads(
+    "StoreThroughVarThatInitializesCatchParameter",
+    {
+      "/entry.js": /* js */ `
+        try { throw 0; } catch (common) { var common = require("./common.cjs"); common.c = "stored"; }
+        console.log(require("./common.cjs").read());
+      `,
+      "/common.cjs": `exports.c = "c"; exports.read = () => exports.c;`,
+    },
+    "stored",
+  );
+
+  for (const [how, specifier] of Object.entries({
+    Name: `"./y.js"`,
+    Choice: `process.argv.length > 99 ? "./x.ts" : "./y.js"`,
+  })) {
+    itReads(
+      `TypeChosenAtRunTimeBeside${how}`,
+      {
+        "/entry.js": /* js */ `
+          import { c } from "./y.js" with { type: "js" };
+          const type = process.argv[99] ?? "js";
+          console.log(c, (await import(${specifier}, { with: { type } })).d);
+        `,
+        "/y.js": `export const c = "c"; export const d = "d";`,
+      },
+      "c d",
+    );
+  }
+
+  itReads(
+    "ChoiceWithEmptyOptions",
+    {
+      "/entry.js": `console.log((await import(process.argv.length > 99 ? "./y.js" : "./x.ts", {})).a);`,
+      "/y.js": `export const a = "y";`,
+    },
+    "a",
+  );
 });

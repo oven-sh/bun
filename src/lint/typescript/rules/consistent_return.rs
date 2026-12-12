@@ -54,7 +54,7 @@ fn has_function_flags_async(func: Func<'_>) -> bool {
 
 fn is_return_void_or_thenable_void(func: Func<'_>) -> bool {
     let ts_node = func.ts_node();
-    let is_oxlint = func.file().language().is_oxlint;
+    let is_oxlint = func.file().language().is_oxlint();
     let is_async = if is_oxlint { has_function_flags_async(func) } else { func.is_async() };
     func.type_at_location().get_call_signatures().iter().any(|signature| {
         let return_type = signature.get_return_type();
@@ -183,7 +183,7 @@ impl Rule for ConsistentReturn {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        if file.language().is_oxlint { On::new().funcs() } else { On::new().funcs().finish() }
+        if file.language().is_oxlint() { On::new().funcs() } else { On::new().funcs().finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
@@ -194,7 +194,7 @@ impl Rule for ConsistentReturn {
     }
 
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             self.check_as_tsgolint(func, cx);
             return;
         }

@@ -111,6 +111,7 @@ pub struct InstructionId(pub u32);
 /// This was previously called InstructionId in the TypeScript compiler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EvaluationOrder(pub u32);
+bun_sort::id_key! { EvaluationOrder, |it| it.0, |number| EvaluationOrder(number); }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeclarationId(pub u32);

@@ -9,6 +9,7 @@ use bun_jsc::{
     self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc as _,
 };
 use bun_uws as uws;
+use bun_uws_sys::SniAnswer;
 
 use crate::api::bun_x509 as X509;
 
@@ -225,7 +226,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return Ok(JSValue::UNDEFINED);
         };
-        match boringssl::SSL_get_certificate(ssl) {
+        match ffi::us_ssl_get_certificate(ssl) {
             Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
@@ -393,7 +394,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return Ok(JSValue::UNDEFINED);
         };
-        match boringssl::SSL_get_certificate(ssl) {
+        match ffi::us_ssl_get_certificate(ssl) {
             Some(cert) => X509::to_js(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
@@ -598,7 +599,7 @@ impl Members<'_> {
     /// `tlsSocket.setKeyCert(secureContext)` - serve this connection's identity
     /// from the given context: SSL_set_SSL_CTX swaps the cert/key/chain used for
     /// the rest of the handshake (Node calls it from ALPNCallback / SNICallback).
-    /// A server keeps its SSL_CTX and only takes the identity and the CAs (`us_ssl_set_key_cert`).
+    /// A server keeps its SSL_CTX and only takes the identities and the CAs (`us_ssl_set_key_cert`).
     fn set_key_cert(&self, cx: &mut JsScope<'_>, context: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
         if self.tls_socket().is_detached() {
@@ -862,10 +863,12 @@ impl Members<'_> {
 
     /// Resumes the handshake that an asynchronous SNICallback suspended. `None` keeps the listener's context.
     fn resume_sni(&self, _: &mut JsScope<'_>, context: Option<&SecureContext>, is_error: bool) {
-        let ctx = context
-            .filter(|_| !is_error)
-            .map(|context| context.ctx.clone());
-        self.tls_socket().sni_resolve(ctx, is_error);
+        let answer = match (is_error, context) {
+            (true, _) => SniAnswer::Abort,
+            (false, Some(context)) => SniAnswer::Context(context.ctx.clone()),
+            (false, None) => SniAnswer::DefaultContext,
+        };
+        self.tls_socket().sni_resolve(answer);
     }
 }
 

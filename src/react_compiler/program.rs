@@ -7,7 +7,7 @@
 //!
 //! The compiler is invoked **per-function, post-visit** from the parser's
 //! statement visitor (S::Function / S::Local / S::ExportDefault arms), after
-//! `visit_stmts(body)` has consumed every `scopes_in_order` entry for that
+//! `visit_stmts(body)` has opened every scope of that
 //! body and resolved all identifier refs. JSX has been lowered to
 //! `E::Call { was_jsx_element: true }`. The compiled body replaces the
 //! original in place; a final `finish()` call emits the runtime import and
@@ -25,8 +25,8 @@ use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
-    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Scope, Stmt, StoreSlice, Symbol,
-    b, flags,
+    self as ast, Expr, G, ImportKind, ImportRecord, Loc, Ref, S, Stmt, StoreSlice, Symbol, b,
+    flags, scope::Members,
 };
 
 use crate::ReactCompilerOptions;
@@ -59,8 +59,9 @@ pub enum JsxImportKind {
 /// getters and finishes (returning an owned `HirFunction`) before codegen
 /// takes any `&mut self`, so the two never overlap.
 pub trait Host {
-    fn symbols(&self) -> &[Symbol];
-    fn module_scope(&self) -> &Scope;
+    fn symbols(&self) -> &[Symbol<'_>];
+    fn module_members(&self) -> &Members<'_>;
+    fn module_generated(&self) -> &[Ref];
     fn import_records(&self) -> &[ImportRecord<'_>];
 
     /// The operand of each `x as T` with the cast, in the order of the operands. The parser drops casts.
@@ -93,7 +94,7 @@ pub trait Host {
     fn is_module_level(&self, ref_: Ref) -> bool {
         self.symbols()
             .get(ref_.inner_index() as usize)
-            .and_then(|sym| self.module_scope().members.get(sym.original_name.slice()))
+            .and_then(|sym| self.module_members().get(sym.original_name))
             .is_some_and(|member| member.ref_ == ref_)
     }
     fn source(&self) -> &[u8];
@@ -104,9 +105,9 @@ pub trait Host {
     /// name lookup; kept for the few `SourceContentsSlice` refs codegen mints.
     fn ref_name(&self, ref_: Ref) -> &[u8];
 
-    /// The `Scope` created at `loc`, if any. Unused post-visit (refs are
+    /// The members of the scope at `loc`, if any. Unused post-visit (refs are
     /// already resolved); always returning `None` is correct.
-    fn scope_for_loc(&self, loc: bun_ast::Loc) -> Option<&Scope>;
+    fn members_for_loc(&self, loc: bun_ast::Loc) -> Option<&Members<'_>>;
 
     /// `Ref` for a JSX runtime symbol (jsx/jsxs/jsxDEV/Fragment/createElement),
     /// declaring it on the parser's `jsx_imports` table on first use so the
@@ -229,7 +230,7 @@ pub fn collect_import_bindings(
         let local_name = |ref_: Ref| -> Option<crate::hir::StoreStr> {
             symbols
                 .get(ref_.inner_index() as usize)
-                .map(|sym| sym.original_name)
+                .map(|sym| sym.original_name.into())
         };
         if !import.star_name_loc.is_empty() {
             if let Some(name) = local_name(import.namespace_ref) {

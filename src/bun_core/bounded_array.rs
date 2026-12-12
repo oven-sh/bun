@@ -200,7 +200,7 @@ impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
         let old_len = self.len;
         let new_len: usize = old_len + items.len();
         self.len = Length::try_from(new_len).expect("int cast");
-        self.slice()[old_len..][..items.len()].copy_from_slice(items);
+        self.buffer[old_len..new_len].write_copy_of_slice(items);
     }
 }
 

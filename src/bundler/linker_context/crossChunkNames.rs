@@ -12,6 +12,7 @@
 use crate::mal_prelude::*;
 use bun_ast::Ref;
 use bun_collections::StringHashMap;
+use bun_sort::SortByNumber;
 
 use crate::bun_renamer as renamer;
 use crate::bun_renamer::ChunkRenamer;
@@ -78,13 +79,7 @@ pub(crate) fn assign_unminified(
     let mut buf: Vec<u8> = Vec::new();
     c.cross_chunk_names.reserve(refs.len());
     for ref_ in refs {
-        let original = c
-            .graph
-            .symbols
-            .get_const(ref_)
-            .unwrap()
-            .original_name
-            .slice();
+        let original = c.graph.symbols.get_const(ref_).unwrap().original_name;
         let base = bun_core::MutableString::ensure_valid_identifier(original)?;
         let mut name: &[u8] = &base;
         // `used[base]` remembers the last suffix handed out for `base`, so a
@@ -178,7 +173,7 @@ pub(crate) fn assign_minified(
             }
         }
     }
-    order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    order.sort_by_number(|it| (core::cmp::Reverse(it.0), it.1));
 
     // One name sequence for the bundle, tuned to its overall character mix.
     let mut freq = bun_ast::CharFreq { freqs: [0i32; 64] };

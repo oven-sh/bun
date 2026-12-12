@@ -70,6 +70,10 @@
 
 #include <wtf/Platform.h>
 
+#if !ENABLE(AOT)
+#error "Bun needs a JavaScriptCore with the ahead-of-time compiler. A prebuilt one without it is from a WebKit commit from before every tarball had it"
+#endif
+
 #ifdef __cplusplus
 #if OS(LINUX)
 #include <limits>
@@ -82,7 +86,6 @@
 #include <wtf/Ref.h>
 #include <wtf/ThreadSafeRefCounted.h>
 #include "RemovableFeatures.h"
-#include "BunWithoutAOT.h"
 #endif
 
 #define ENABLE_WEB_CRYPTO 1

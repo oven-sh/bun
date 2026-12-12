@@ -11,6 +11,7 @@ use crate::language::{Parser, SourceType};
 use crate::runner::in_walk_order;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, Parent, kind_counts};
 use bun_sema::hir::{self, FnKind, StmtKind, TypeNodeKind, VarKind};
+use bun_sort::SortByNumber;
 use std::cell::OnceCell;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -139,15 +140,28 @@ fn rank_of(kind: ScopeKind, block: Block) -> u8 {
     }
 }
 
-/// True if the file is analyzed the way `eslint-scope` does it. Otherwise it's analyzed like
-/// `@typescript-eslint/scope-manager`, which is what oxlint gives its JavaScript plugins for every
-/// file.
-#[inline]
-pub(crate) fn is_javascript_mode(file: &File) -> bool {
-    let language = file.language();
-    file.is_javascript()
-        && language.parser != Parser::TypeScript
-        && (!language.is_oxlint || file.has_oxc_scopes())
+/// Whose analysis a file gets.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ScopeManager {
+    /// `eslint-scope`
+    EslintScope,
+    /// `@typescript-eslint/scope-manager`, which is what oxlint gives its JavaScript plugins for
+    /// every file.
+    TypescriptEslint,
+}
+
+impl ScopeManager {
+    #[inline]
+    pub(crate) fn of(file: &File) -> ScopeManager {
+        let language = file.language();
+        match file.is_javascript()
+            && language.parser != Parser::TypeScript
+            && (!language.is_oxlint() || file.has_oxc_scopes())
+        {
+            true => ScopeManager::EslintScope,
+            false => ScopeManager::TypescriptEslint,
+        }
+    }
 }
 
 /// ESLint's `scopeManager.isGlobalReturn()`.
@@ -260,7 +274,8 @@ impl ScopeTree {
         });
 
         let language = file.language();
-        let supports_strict = !is_javascript_mode(file) || language.ecma_version >= 5;
+        let supports_strict =
+            ScopeManager::of(file) == ScopeManager::TypescriptEslint || language.ecma_version >= 5;
         let mut tree = ScopeTree {
             scopes: Vec::with_capacity(protos.len()),
             scope_of_fn: vec![NONE; file.hir.fns.len()],
@@ -370,7 +385,7 @@ impl ScopeTree {
         }
         tree.zones = zones;
         // ESLint's `Referencer.Program`
-        if is_javascript_mode(file)
+        if ScopeManager::of(file) == ScopeManager::EslintScope
             && language.implied_strict
             && supports_strict
             && let Some(innermost) = tree.scopes.iter().rposition(|it| it.block == Block::File)
@@ -477,7 +492,7 @@ impl ScopeTree {
         let ends = self.zone_ends.get_or_init(|| {
             let zones = self.zones.iter();
             let mut ends: Vec<(u32, u32)> = zones.map(|it| (it.start, it.end)).collect();
-            ends.sort_unstable();
+            ends.sort_numbers();
             let mut last = 0;
             for it in &mut ends {
                 last = last.max(it.1);
@@ -606,7 +621,7 @@ impl Cursor<'_> {
 /// Lists all of the file's scopes, and the parts of their nodes that are outside them.
 struct Collector<'f, 'a> {
     file: &'f File<'a>,
-    is_javascript: bool,
+    manager: ScopeManager,
     /// Before ES2015 only functions, `catch` and `with` create scopes.
     has_block_scopes: bool,
     protos: Vec<Proto>,
@@ -622,11 +637,12 @@ impl<'f, 'a> Collector<'f, 'a> {
     #[inline(never)]
     fn run(file: &'f File<'a>) -> Collector<'f, 'a> {
         let hir = &file.hir;
-        let is_javascript = is_javascript_mode(file);
+        let manager = ScopeManager::of(file);
         let mut all = Collector {
             file,
-            is_javascript,
-            has_block_scopes: !is_javascript || file.language().ecma_version >= 2015,
+            manager,
+            has_block_scopes: manager == ScopeManager::TypescriptEslint
+                || file.language().ecma_version >= 2015,
             protos: Vec::with_capacity(hir.fns.len() * 2 + hir.classes.len() + 8),
             zones: Vec::new(),
             namespace_exports: Vec::new(),
@@ -653,7 +669,7 @@ impl<'f, 'a> Collector<'f, 'a> {
     /// `TypeVisitor.TSImportType` visits the type arguments and nothing else. `PatternVisitor.TSTypeAnnotation` visits nothing.
     fn remove_unvisited(&mut self) {
         let hir = &self.file.hir;
-        if self.is_javascript || self.file.has_oxc_scopes() {
+        if self.manager == ScopeManager::EslintScope || self.file.has_oxc_scopes() {
             self.unvisited.clear();
             return;
         }
@@ -695,7 +711,7 @@ impl<'f, 'a> Collector<'f, 'a> {
         (0..hir.fns.len()).for_each(|i| self.function(i));
         (0..hir.classes.len()).for_each(|i| self.class(i));
         (0..hir.members.len()).for_each(|i| self.member(i));
-        if self.is_javascript {
+        if self.manager == ScopeManager::EslintScope {
             return;
         }
         // Few files have a type that creates a scope, and the binder has counted them.
@@ -817,7 +833,8 @@ impl<'f, 'a> Collector<'f, 'a> {
         let (Some(func), Some(kind)) = (hir.fns.get(i), kind_of_function(file, i)) else {
             return;
         };
-        if self.is_synthetic(func.start) || (self.is_javascript && kind == ScopeKind::FunctionType)
+        if self.is_synthetic(func.start)
+            || (self.manager == ScopeManager::EslintScope && kind == ScopeKind::FunctionType)
         {
             return;
         }

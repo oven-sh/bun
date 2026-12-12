@@ -19,6 +19,7 @@ use crate::ir::{
 use crate::statistics::{Stage, StepClock};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::mem::take;
 use std::sync::{Arc, OnceLock};
 
@@ -76,7 +77,7 @@ fn program_id_of_record<I: Id>(ids: &[Option<I>], number_in_tables: I) -> I {
 fn program_ids_above<I: Id>(edges: &SupertypeEdges, merged: u32, ids: &[Option<I>]) -> Vec<I> {
     let above = edges.of(merged).iter();
     let mut ids: Vec<I> = above.filter_map(|&above| ids[above as usize]).collect();
-    ids.sort_unstable();
+    ids.sort_numbers();
     ids
 }
 
@@ -212,7 +213,7 @@ impl RecordMover<'_> {
         output.expected_results = take(&mut unit.records.expected_results);
         for (id, expected) in &mut output.expected_results {
             expected.remap_ids(&map);
-            expected.layouts.sort_unstable();
+            expected.layouts.sort_numbers();
             *id = program_id_of_record(&ids.expected_results, *id);
         }
         output.declared_records = take(&mut unit.records.declared_records);
@@ -225,7 +226,7 @@ impl RecordMover<'_> {
                 let in_program = map.property_keys.get(name.index()).copied().flatten();
                 in_program.map(|key| *name = key).is_some()
             });
-            declared.names.sort_unstable();
+            declared.names.sort_numbers();
             has_every_name
         });
         output.module_instances = take(&mut unit.records.module_instances);
@@ -537,15 +538,15 @@ pub(super) fn move_records(
         },
     );
     mover.add_variables_without_unit(&variables, synthetic_exports);
-    declared_records.sort_unstable_by(|one, other| {
+    declared_records.shared_sort_by(|one, other| {
         let place = |it: &DeclaredRecord| (it.module, it.position, it.parameter);
         place(one)
             .cmp(&place(other))
             .then_with(|| one.names.cmp(&other.names))
     });
     declared_records.dedup();
-    module_instances.sort_unstable_by_key(|it: &ModuleInstance| it.module);
-    module_links.sort_by_key(|it: &ModuleLink| it.module);
+    module_instances.sort_by_number(|it: &ModuleInstance| it.module);
+    module_links.sort_by_number(|it: &ModuleLink| it.module);
     retain_links_with_rest(&mut module_links);
     ProgramTables {
         functions: function_lists,

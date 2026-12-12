@@ -22,7 +22,7 @@ pub mod socket;
 pub mod stream;
 
 pub use self::context::Context;
-pub use self::driver::{Driver, PassPoint, Udp};
+pub use self::driver::{Driver, OwnedDriver, PassPoint, Udp};
 pub use self::pending_connect::OwnedPendingConnect;
 pub use self::socket::Socket;
 pub use self::stream::Stream;

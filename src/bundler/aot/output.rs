@@ -5,6 +5,7 @@ use crate::output_file::{IndexOptional, Options, OptionsData};
 use bun_aot::Compilation;
 use bun_aot::compile::{EntryPointPaths, ProgramSummary};
 use bun_ast::Loader;
+use bun_core::env::OperatingSystem;
 use bun_paths::portable;
 use bun_resolver::compiled_program::name_in_plain_executable;
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -78,7 +79,8 @@ impl EntryPointNames<'_> {
 
 impl AotEntryPoint {
     /// The path of an entry point has the separators of the host, `C:\a\b.ts`. That of an embedded file is as the compiler writes it, `C:/a/b.ts`.
-    pub fn is_source_of(&self, embedded: &OutputFile, is_windows: bool) -> bool {
+    pub fn is_source_of(&self, embedded: &OutputFile, host: OperatingSystem) -> bool {
+        let is_windows = host == OperatingSystem::Windows;
         let is_same = |(&left, &right): (&u8, &u8)| {
             left == right || (is_windows && portable::is_sep(left) && portable::is_sep(right))
         };
@@ -103,6 +105,7 @@ pub(crate) fn finish_build(
         levels_above_root,
         holds_source_paths,
         program_files: _,
+        prefixed_forms: _,
         names_added_to_builtins,
     } = compilation;
     let ProgramSummary {
@@ -396,19 +399,20 @@ mod tests {
 
     #[test]
     fn entry_point_is_the_source_of_its_embedded_copy() {
+        use OperatingSystem::{Linux, Windows};
         let entry_point = |source_path: &[u8]| AotEntryPoint {
             source_path: source_path.to_vec(),
             module_path: Vec::new(),
         };
         let copy = |source_path: &[u8]| create_entry_file(b"worker-1a2b.js", source_path, 0);
         let on_windows = entry_point(b"C:\\project\\worker.js");
-        assert!(on_windows.is_source_of(&copy(b"C:/project/worker.js"), true));
-        assert!(on_windows.is_source_of(&copy(b"C:\\project\\worker.js"), true));
-        assert!(!on_windows.is_source_of(&copy(b"C:/project/other.js"), true));
-        assert!(!on_windows.is_source_of(&copy(b"C:/project/worker.jsx"), true));
+        assert!(on_windows.is_source_of(&copy(b"C:/project/worker.js"), Windows));
+        assert!(on_windows.is_source_of(&copy(b"C:\\project\\worker.js"), Windows));
+        assert!(!on_windows.is_source_of(&copy(b"C:/project/other.js"), Windows));
+        assert!(!on_windows.is_source_of(&copy(b"C:/project/worker.jsx"), Windows));
         let elsewhere = entry_point(b"/project/a\\b.js");
-        assert!(elsewhere.is_source_of(&copy(b"/project/a\\b.js"), false));
-        assert!(!elsewhere.is_source_of(&copy(b"/project/a/b.js"), false));
+        assert!(elsewhere.is_source_of(&copy(b"/project/a\\b.js"), Linux));
+        assert!(!elsewhere.is_source_of(&copy(b"/project/a/b.js"), Linux));
     }
 
     #[test]

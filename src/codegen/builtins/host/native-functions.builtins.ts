@@ -164,7 +164,6 @@ const answersOfNativeFunctions: readonly (readonly [b.BuiltinPath, b.TableType])
   [cpp("JSInspectorProfiler.cpp", "jsFunction_startPreciseCoverage"), b.undefined],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler"), b.string],
   [cpp("JSInspectorProfiler.cpp", "jsFunction_stopPreciseCoverage"), b.undefined],
-  [cpp("Worker.cpp", "jsFunctionPostMessage"), b.undefined],
 ];
 
 export default b.declarations(
@@ -323,14 +322,6 @@ export default b.declarations(
       processIfReachable: [b.retained],
     },
     marks: ["LaysOperandAbovePrototype"],
-    implementation: b.hostCall,
-  }),
-  b.static(cpp("JSEventTarget.cpp", "jsEventTargetGetEventListenersCount"), {
-    ...operandCodeOnly,
-    args: { target: b.any.optional, type: b.any.optional },
-    returns: b.union(b.f64, b.undefined),
-    uses: { target: b.inspected, type: converted },
-    reads: externalState,
     implementation: b.hostCall,
   }),
   b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled"), {

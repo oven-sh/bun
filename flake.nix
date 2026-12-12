@@ -38,7 +38,6 @@
         packages = [
           # Core build tools
           pkgs.cmake # Expected: 3.30+ on nixos-unstable as of 2025-10
-          pkgs.ninja
           pkgs.pkg-config
           pkgs.ccache
 

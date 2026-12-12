@@ -1,5 +1,6 @@
 mod function;
 mod function_table;
+mod private_names;
 mod shown_names;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use bun_sema::program::{CompiledModule, FileId, FileRole, Files};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::function_table::FunctionTable;
+pub(crate) use self::shown_names::MARK_OF_MINIFIED_NAME;
 use self::shown_names::ShownNames;
 use super::class::{ClassState, find_fields_under_signed_members};
 use super::counted_places::CountedPlaces;
@@ -128,7 +130,9 @@ pub struct LoweringOptions {
     pub reparses_function_sources: bool,
     pub removable: RemovableOptions,
     pub minifies_identifiers: bool,
+    pub minifies_whitespace: bool,
     pub obfuscates: bool,
+    pub lists_names_in_map: bool,
     pub counts_executions: bool,
     pub runs_tests: bool,
     pub divides_small_files: bool,
@@ -376,7 +380,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         let invalid_regexp_literals_left_out = shared.map_or_else(Arc::default, |shared| {
             Arc::clone(&shared.invalid_regexp_literals_left_out)
         });
-        task.begin_file_of(file_inputs.source == SourceKind::Program);
+        task.begin_file_of(file_inputs.source.dialect());
         let fragment = FragmentBuilder::new(file, task);
         task.layout_places.begin_file();
         task.function_places.begin_file();

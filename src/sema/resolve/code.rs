@@ -215,25 +215,25 @@ impl<'h> Resolver<'h> {
         code: &'h CodeOptions,
     ) -> Resolver<'h> {
         let caches = Caches {
-            manifest_texts: Some(Memo::new(false)),
-            ..Caches::new(false)
+            manifest_texts: Some(Memo::new(MemoKind::Sharded)),
+            ..Caches::new(MemoKind::Sharded)
         };
         let state = CodeState {
             host,
             options: code,
-            resolutions: Memo::new(false),
-            manifests: Memo::new(false),
-            named_manifests: Memo::new(false),
-            aot_package_directories: Memo::new(false),
-            package_module_types: Memo::new(false),
+            resolutions: Memo::new(MemoKind::Sharded),
+            manifests: Memo::new(MemoKind::Sharded),
+            named_manifests: Memo::new(MemoKind::Sharded),
+            aot_package_directories: Memo::new(MemoKind::Sharded),
+            package_module_types: Memo::new(MemoKind::Sharded),
             required_files: Default::default(),
             files_found_with_side_effects: Default::default(),
-            configs: ConfigCaches::new(false),
+            configs: ConfigCaches::new(MemoKind::Sharded),
         };
         Resolver {
             caches: std::sync::Arc::new(caches),
             code: Some(Box::new(state)),
-            ..Self::with_tables(session, host, options, false)
+            ..Self::with_tables(session, host, options, MemoKind::Sharded)
         }
     }
 

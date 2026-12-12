@@ -1,7 +1,7 @@
 use crate::atom::Atom;
 use crate::bind::PatParent;
 use crate::check::mapped::AccessNode;
-use crate::check::shape::{Access, Found};
+use crate::check::shape::{Access, Found, FoundProperty};
 use crate::check::{Checker, Program, root_declaration};
 use crate::fold::{Constant, FoldedValue};
 use crate::hir::{ExprId, PatId, StmtId, VarKind};
@@ -21,6 +21,28 @@ impl Program<'_> {
     }
 }
 
+impl<'p> Checker<'p, '_> {
+    pub(in crate::check) fn property_type_in(
+        &mut self,
+        file: FileId,
+        left_type: TypeId,
+        apparent_type: TypeId,
+        name: Atom,
+        access: Access,
+    ) -> Option<FoundProperty<'p>> {
+        let mut found = self.property_type(left_type, apparent_type, name, access)?;
+        let of_program = self.files.options.no_unchecked_indexed_access;
+        let of_file = self.module_options(file).no_unchecked_indexed_access;
+        if found.how == Found::ByIndex && access == Access::Read && of_file != of_program {
+            found.ty = match of_file {
+                true => self.with_missing(found.ty),
+                false => self.filter(found.ty, |_, member| member != TypeId::MISSING),
+            };
+        }
+        Some(found)
+    }
+}
+
 impl Checker<'_, '_> {
     pub(in crate::check) fn keeps_unique_symbol(&self, name: Option<(FileId, PatId)>) -> bool {
         let Some((file, pattern)) = name else {
@@ -31,6 +53,23 @@ impl Checker<'_, '_> {
         };
         self.p.is_in_compile_build(file)
             && matches!(self.hir(file)[declaration].kind, VarKind::Const)
+    }
+
+    /// For TypeScript such a constant is a `symbol`, which gives an object literal with that key an index signature.
+    pub(in crate::check) fn may_have_symbol_index_signature(
+        &mut self,
+        object: TypeId,
+        key: TypeId,
+    ) -> bool {
+        if !self.files().is_compile_build() || key != TypeId::ANY && key != TypeId::SYMBOL {
+            return false;
+        }
+        let atoms = self.atoms();
+        let Some(members) = self.members(object) else {
+            return false;
+        };
+        let mut properties = members.shape().props.iter();
+        properties.any(|property| atoms.is_symbol_name(property.name))
     }
 }
 
@@ -57,29 +96,6 @@ impl<'s> Checker<'_, 's> {
             }
         };
         self.module_options(file).no_unchecked_indexed_access
-    }
-
-    pub(in crate::check) fn property_type_in(
-        &mut self,
-        file: FileId,
-        left_type: TypeId,
-        apparent_type: TypeId,
-        name: Atom,
-        access: Access,
-    ) -> Option<(TypeId, Found)> {
-        let found = self.property_type(left_type, apparent_type, name, access);
-        let of_program = self.files.options.no_unchecked_indexed_access;
-        let of_file = self.module_options(file).no_unchecked_indexed_access;
-        match found {
-            Some((ty, Found::ByIndex)) if access == Access::Read && of_file != of_program => {
-                let ty = match of_file {
-                    true => self.with_missing(ty),
-                    false => self.filter(ty, |_, member| member != TypeId::MISSING),
-                };
-                Some((ty, Found::ByIndex))
-            }
-            found => found,
-        }
     }
 
     #[inline]

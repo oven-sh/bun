@@ -31,7 +31,6 @@ pub struct UpdateRequest {
     /// invariant; see `version_buf()`).
     pub(crate) version_buf: bun_ptr::RawSlice<u8>,
     pub(crate) package_id: PackageID,
-    pub(crate) is_aliased: bool,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
@@ -47,7 +46,6 @@ impl Default for UpdateRequest {
             version: dependency::Version::default(),
             version_buf: bun_ptr::RawSlice::EMPTY,
             package_id: INVALID_PACKAGE_ID,
-            is_aliased: false,
             failed: false,
             e_string: None,
         }
@@ -91,6 +89,11 @@ impl UpdateRequest {
     }
 
     #[inline]
+    pub(crate) fn is_aliased(&self) -> bool {
+        !self.name.is_empty()
+    }
+
+    #[inline]
     pub(crate) fn matches(&self, dependency: &Dependency, string_buf: &[u8]) -> bool {
         self.name_hash
             == if self.name.is_empty() {
@@ -113,7 +116,7 @@ impl UpdateRequest {
     }
 
     pub(crate) fn get_name(&self) -> &[u8] {
-        if self.is_aliased {
+        if self.is_aliased() {
             self.name
         } else {
             self.version.literal.slice(self.version_buf())
@@ -135,7 +138,7 @@ impl UpdateRequest {
     /// `self` needs to be a pointer! If `self` is a copy and the name returned from
     /// resolved_name is inlined, you will return a pointer to stack memory.
     pub(crate) fn get_resolved_name<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
-        if self.is_aliased {
+        if self.is_aliased() {
             self.name
         } else if let Some(name) = self.get_name_in_lockfile(lockfile) {
             name
@@ -148,7 +151,7 @@ impl UpdateRequest {
 
     pub fn parse<'a>(
         pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -158,7 +161,7 @@ impl UpdateRequest {
     }
     pub fn parse_with_error<'a>(
         mut pm: Option<&mut PackageManager>,
-        log: &mut Log,
+        log: &Log,
         positionals: &[&[u8]],
         update_requests: &'a mut Array,
         subcommand: Subcommand,
@@ -217,7 +220,7 @@ impl UpdateRequest {
                 value,
                 None,
                 &SlicedString::init(input, value),
-                Some(&mut *log),
+                Some(log),
                 pm.as_deref_mut(),
             )
             .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
@@ -233,7 +236,7 @@ impl UpdateRequest {
                     input,
                     None,
                     &SlicedString::init(input, input),
-                    Some(&mut *log),
+                    Some(log),
                     pm.as_deref_mut(),
                 )
                 .filter(|ver| {
@@ -262,7 +265,6 @@ impl UpdateRequest {
                 ..UpdateRequest::default()
             };
             if let Some(name) = alias {
-                request.is_aliased = true;
                 request.name = anchor_cli_bytes(name.to_vec().into_boxed_slice());
                 request.name_hash = StringBuilder::string_hash(name);
             } else {
@@ -283,7 +285,7 @@ impl UpdateRequest {
 }
 
 #[cold]
-fn unrecognised_format(log: &mut Log, positional: &[u8], fatal: bool) -> crate::Error {
+fn unrecognised_format(log: &Log, positional: &[u8], fatal: bool) -> crate::Error {
     let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
     if fatal {
         Output::err_generic(

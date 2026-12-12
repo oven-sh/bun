@@ -246,11 +246,17 @@ pub(crate) enum Staging {
 
 /// A `flock` on the root `node_modules`. It also covers the workspaces' `node_modules`.
 pub(crate) struct StagingLock {
-    pub(crate) mode: Staging,
-    /// True if another install holds the lock. If this is false and the install is `Unlocked`,
-    /// directories can't be locked here (Windows, NFS).
-    pub(crate) is_busy: bool,
+    state: LockState,
     _node_modules: Option<Dir>,
+}
+
+/// The number is the seed of [`Staging::Unlocked`].
+enum LockState {
+    Held,
+    /// Another install holds the lock.
+    Busy(u64),
+    /// Directories can't be locked here (Windows, NFS).
+    Unavailable(u64),
 }
 
 impl StagingLock {
@@ -265,14 +271,24 @@ impl StagingLock {
             .as_ref()
             .and_then(|dir| sys::flock(dir.fd(), sys::FileLockMode::Exclusive, true).ok());
         StagingLock {
-            mode: if locked == Some(true) {
-                Staging::Locked
-            } else {
-                Staging::Unlocked(bun_core::fast_random())
+            state: match locked {
+                Some(true) => LockState::Held,
+                Some(false) => LockState::Busy(bun_core::fast_random()),
+                None => LockState::Unavailable(bun_core::fast_random()),
             },
-            is_busy: locked == Some(false),
             _node_modules: node_modules,
         }
+    }
+
+    pub(crate) fn mode(&self) -> Staging {
+        match self.state {
+            LockState::Held => Staging::Locked,
+            LockState::Busy(seed) | LockState::Unavailable(seed) => Staging::Unlocked(seed),
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.state, LockState::Busy(_))
     }
 }
 
@@ -1160,11 +1176,11 @@ impl<'a> PackageInstall<'a> {
             return None;
         }
 
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         initialize_store();
 
-        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &mut log);
+        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &log);
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }

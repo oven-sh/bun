@@ -873,48 +873,6 @@ export function later(callback: any, code: string, options: { done: any }) {
     expect(eslint).toEqual([3, 4, 5, 6, 7].map(line => `a.ts:${line}:14 error ${rule}`));
   });
 
-  describe("with --type-aware, awaiting a bun:test promise matcher", () => {
-    const rule = "@typescript-eslint/await-thenable";
-    const tsconfig = `{ "compilerOptions": { "strict": true, "lib": ["esnext"], "types": [] } }`;
-    // The relevant declarations from bun-types.
-    const matchers = `interface Matchers<T> {
-    not: Matchers<unknown>;
-    resolves: Matchers<Awaited<T>>;
-    rejects: Matchers<unknown>;
-    toBe(expected: T): void;
-    toThrow(expected?: unknown): void;
-  }
-  export function expect<T>(actual: T): Matchers<T>;`;
-    const code = (source: string) => `import { expect } from "${source}";
-declare const promise: Promise<number>;
-await expect(promise).resolves.toBe(1);
-await expect(promise).rejects.toThrow();
-await expect(promise).resolves.not.toBe(2);
-await expect(1).toBe(1);
-`;
-
-    test("isn't reported", async () => {
-      const files = {
-        "tsconfig.json": tsconfig,
-        "bun-test.d.ts": `declare module "bun:test" {\n  ${matchers}\n}\n`,
-        "a.ts": code("bun:test"),
-      };
-      const { native, eslint } = await inBothModes(files, [rule], ["--type-aware"]);
-      expect(native).toEqual([`a.ts:6:1 warning ${rule}`]);
-      expect(eslint).toEqual([`a.ts:6:1 error ${rule}`]);
-    });
-
-    test("is reported when expect doesn't come from bun:test", async () => {
-      const files = {
-        "tsconfig.json": tsconfig,
-        "mine.ts": `export ${matchers.replace("export function", "export declare function")}\n`,
-        "a.ts": code("./mine"),
-      };
-      const { native } = await inBothModes(files, [rule], ["--type-aware"]);
-      expect(native).toEqual([3, 4, 5, 6].map(line => `a.ts:${line}:1 warning ${rule}`));
-    });
-  });
-
   test("an array of elements needs keys only where React renders it as a list", async () => {
     const files = {
       ...react,

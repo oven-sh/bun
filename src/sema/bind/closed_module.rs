@@ -1,7 +1,7 @@
 use crate::atom::Atom;
 use crate::hir::{File, FileKind, ImportEqualsTarget, ModuleName, StmtKind};
 use crate::util::FxHashSet;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub fn specifiers_of_closed_module(file: &File) -> Option<Vec<Atom>> {
     let is_typescript = matches!(file.kind, FileKind::Ts | FileKind::Tsx) && !file.is_js;

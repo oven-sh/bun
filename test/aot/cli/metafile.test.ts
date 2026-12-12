@@ -56,7 +56,7 @@ console.log(
   "settings.json": `{ "count": 21, "unused": "x" }\n`,
   "note.txt": "a note\n",
   "lib/twice.ts": `export function twice(n: number): number {\n  return n * 2;\n}\n`,
-  "lib/names.ts": `export const first = "first";\nexport const second = "second";\n`,
+  "lib/names.ts": `export const first = "first";\nexport const second = "second";\nexport const Ａ = 1;\nexport const 𠮷 = 2;\n`,
   "lib/old.cjs": `exports.name = "old";\nexports.separator = require("node:path").sep;\n`,
   "lib/late.ts": `import { twice } from "./twice";\nexport function late(): string {\n  return "late" + twice(1);\n}\n`,
   "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "type": "module", "main": "./index.js", "sideEffects": false }\n`,
@@ -148,7 +148,8 @@ describe.concurrent("--metafile with --aot", () => {
           inlinedStrings: expect.any(Array),
           entryPoint: "main.ts",
         });
-        expect(output.exports).toEqual(["first", "second"]);
+        // By UTF-16 code units: as UTF-8, "𠮷" is after "Ａ".
+        expect(output.exports).toEqual(["first", "second", "𠮷", "Ａ"]);
         const codeBytes = Object.values(output.inputs).map(it => it.bytesInOutput);
         expect(output.inputs["main.ts"].bytesInOutput).toBeGreaterThan(0);
         expect(output.inputs["lib/late.ts"].bytesInOutput).toBeGreaterThan(0);
@@ -226,6 +227,127 @@ console.log(typeof marked, typeof test, typeof missing, chosen.name, import.meta
           "require-call chosen/a.ts  ./chosen/a.ts",
           "require-call chosen/b.ts  ./chosen/b.ts",
           "require-resolve resolved.ts  ./resolved.ts",
+        ]);
+      }),
+    buildLimit,
+  );
+
+  // A parser makes objects with the members of the type that is written over what it returns.
+  test(
+    "lists a file that is read for its types alone if names out of it are in the executable",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-types", {
+          "main.ts": `import type { Reply } from "kit";
+import type { Answer } from "./answer";
+import type { Other } from "./other";
+function count(other: Other): number {
+  return other.count ?? 0;
+}
+const answer = JSON.parse(process.argv[2] ?? '{"id":1}') as Answer;
+const replies = JSON.parse(process.argv[3] ?? '[{"ok":true}]') as Reply[];
+console.log(answer.id, replies[0].ok, count({ count: 2 }));
+`,
+          "answer.ts": `import type { Column } from "./column";
+export interface Answer extends Record<Column, string> {
+  id: number;
+  okapi?: { tapir: number };
+}
+`,
+          "column.ts": `export type Column = "serval" | "caracal";\n`,
+          "other.ts": `export interface Other {\n  count?: number;\n  quokka?: string;\n}\n`,
+          "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+          "node_modules/kit/index.d.ts": `export * from "./reply";\n`,
+          "node_modules/kit/reply.d.ts": `export interface Reply {\n  ok: boolean;\n  binturong: string;\n}\n`,
+        });
+        const folder = String(dir);
+        built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.ts", "--outfile", "app"));
+        const file = readFileSync(executable(folder, "app"));
+        const names = ["okapi", "tapir", "serval", "caracal", "binturong", "quokka"];
+        expect(names.filter(name => file.includes(name))).toEqual(names.slice(0, -1));
+
+        const { inputs, outputs } = read(join(folder, "meta.json"));
+        const listed = ["answer.ts", "column.ts", "main.ts", "node_modules/kit/reply.d.ts"];
+        expect(Object.keys(inputs).sort()).toEqual(listed);
+        expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
+        expect(inputs["column.ts"]).toEqual({ bytes: 43, imports: [] });
+
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "1 true 2\n", exitCode: 0 });
+      }),
+    buildLimit,
+  );
+
+  test(
+    "lists the files of an HTML page that the build without --aot lists",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-files-of-a-page", {
+          "main.ts": `import page from "./page.html";
+import { shared } from "./shared";
+import second from "./second.html";
+console.log(typeof page, typeof second, shared(1));
+`,
+          "shared.ts": `import { deep } from "./deep";\nexport function shared(n: number) {\n  return deep(n) + 1;\n}\n`,
+          "deep.ts": `export function deep(n: number) {\n  return n * 2;\n}\n`,
+          "page.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"><script type="module" src="./app.ts"></script></head><body><img src="./logo.svg"></body></html>\n`,
+          "second.html": `<!doctype html><html><head><script type="module" src="./app.ts"></script></head><body></body></html>\n`,
+          "style.css": `@import "./base.css";\nbody {\n  background: url("./large.png");\n}\n`,
+          "base.css": `p {\n  color: red;\n}\n`,
+          "large.png": Buffer.alloc(200_000, "png").toString(),
+          "logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>\n`,
+          "app.ts": `import { helper } from "./client/helper";
+import settings from "./settings.json";
+import { shared } from "./shared";
+console.log(shared(2), helper(), settings.count);
+import("./client/late").then(it => it.late());
+`,
+          "settings.json": program["settings.json"],
+          "client/helper.ts": `export function helper() {\n  return 1;\n}\n`,
+          "client/late.ts": `export function late() {\n  console.log("late");\n}\n`,
+        });
+        const folder = String(dir);
+        const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
+        built(await build("--metafile=plain.json", "--outfile", "plain/app"));
+        built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
+        const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
+        const imports = ({ inputs }: Metafile) =>
+          Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path, it.imports.map(line).sort()]));
+        expect(imports(aot)).toEqual(imports(plain));
+        expect(Object.keys(aot.inputs)).toContain("client/late.ts");
+        // The bundler says 0 for a file that it copies.
+        expect(aot.inputs["large.png"]).toEqual({ bytes: 200_000, imports: [] });
+        const copied = ["large.png", "logo.svg"];
+        for (const [path, { bytes, format }] of Object.entries(aot.inputs)) {
+          const expected = plain.inputs[path];
+          expect({ path, format }).toEqual({ path, format: expected.format });
+          if (!copied.includes(path)) expect({ path, bytes }).toEqual({ path, bytes: expected.bytes });
+        }
+        const [output] = Object.values(aot.outputs);
+        expect(Object.keys(output.inputs).sort()).toEqual(Object.keys(aot.inputs).sort());
+        for (const path of ["app.ts", "base.css", "client/helper.ts", "client/late.ts", "style.css"]) {
+          expect({ path, hasBytes: output.inputs[path].bytesInOutput > 0 }).toEqual({ path, hasBytes: true });
+        }
+        expect(walk(aot, ["main.ts"])).toEqual(Object.keys(aot.inputs).sort());
+      }),
+    buildLimit,
+  );
+
+  test(
+    "--splitting: an import() of an HTML page names its file",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-split-page", {
+          "main.ts": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+          "page.html": `<script type="module" src="./app.ts"></script>\n`,
+          "app.ts": `import("./late").then(it => console.log(it.late));\n`,
+          "late.ts": `export const late = 1;\n`,
+        });
+        const folder = String(dir);
+        const flags = ["--compile", "--aot", "--splitting", "--metafile=aot.json"];
+        built(await bun(folder, "build", ...flags, "--outfile", "app", "main.ts"));
+        expect(read(join(folder, "aot.json")).inputs["app.ts"].imports).toEqual([
+          { path: "late.ts", kind: "dynamic-import", original: "./late" },
         ]);
       }),
     buildLimit,

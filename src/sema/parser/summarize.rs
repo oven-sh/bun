@@ -8,11 +8,12 @@ pub use compile::{
     CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
 };
 
-use crate::{Options, Part, Rejection, Scratch};
+use crate::parser::{FirstParseStage, ReparsePlace};
+use crate::{ErrorOrder, Language, Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{
-    Diagnostic, DiagnosticKind, ExprKind, File, FileBuilder, FileKind, Stmt, StmtKind, rare,
+    Diagnostic, DiagnosticKind, ExprKind, File, FileBuilder, FileKind, Stmt, StmtId, StmtKind, rare,
 };
 use bun_sema::resolve::{Dialect, ScriptKind};
 use bun_sema::session::Session;
@@ -95,6 +96,8 @@ struct ParseSettings<'a> {
     jsdoc: JsDoc,
     /// `Options::attach_comments`
     attach_comments: bool,
+    /// `Options::is_before_typescript_7_1`
+    is_before_typescript_7_1: bool,
     /// `Options::compiles`
     compiles: bool,
     /// `Options::reads_as_bun_run`
@@ -107,6 +110,8 @@ struct ParseSettings<'a> {
     skips_function_blocks: bool,
     /// `Options::reads_module_statements_alone`
     reads_module_statements_alone: bool,
+    /// `Options::end_of_head`
+    end_of_head: Option<u32>,
     /// `Options::drops_comments`
     drops_comments: bool,
     /// `Options::may_use_helpers`
@@ -169,7 +174,7 @@ fn parse_file(
     };
     // oxc treats it as a script no matter what's in it, and recovers from the error about a
     // top-level `await` expression.
-    let is_script_by_name = how.dialect.oxc && is_named([b".cjs", b".cts"]);
+    let is_script_by_name = how.dialect.is_oxc() && is_named([b".cjs", b".cts"]);
     if is_script_by_name && !how.dialect.script {
         return parse_file_as(scratch, as_script, text, atoms, false);
     }
@@ -178,7 +183,7 @@ fn parse_file(
     let (was_rejected, html_opens) = (is_rejected(&file), scratch.html_opens);
     let has_only_ambiguous_awaits = scratch.has_only_ambiguous_awaits;
     let may_be_script = html_opens.first.is_some() || has_only_ambiguous_awaits;
-    if how.dialect.module_or_script && !how.dialect.oxc && !how.dialect.script {
+    if how.dialect.module_or_script && !how.dialect.is_oxc() && !how.dialect.script {
         let is_module = file.has_module_syntax || file.rare_syntax & rare::IMPORT_META != 0;
         let is_same_in_a_script = match was_rejected {
             true => !may_parse_differently_as_script(text),
@@ -195,7 +200,7 @@ fn parse_file(
         scratch.recycle(script);
         return parse_file_as(scratch, how, text, atoms, false);
     }
-    if !how.dialect.oxc || how.dialect.script || !was_rejected && !may_be_script {
+    if !how.dialect.is_oxc() || how.dialect.script || !was_rejected && !may_be_script {
         return file;
     }
     // For oxc a file is a script unless something in it makes it a module. Only the constructs
@@ -258,7 +263,6 @@ fn parse_file_as(
     rejects_top_level_await: bool,
 ) -> Box<FileBuilder> {
     let ParseSettings { dialect, path, .. } = how;
-    let by_name = how.script_kind.is_none();
     let script_kind = how.script_kind.or_else(|| ScriptKind::from_file_name(path));
     let is_js = script_kind.is_some_and(ScriptKind::is_javascript);
     let is_json = is_json(path, how.script_kind);
@@ -267,16 +271,21 @@ fn parse_file_as(
         true => !dialect.script,
         false => how.every_file_is_a_module,
     };
+    let is_declaration_file =
+        how.script_kind.is_none() && bun_sema::resolve::is_declaration_file_name(path);
     let options = Options {
-        is_declaration_file: by_name && bun_sema::resolve::is_declaration_file_name(path),
-        is_jsx: is_js || is_json || script_kind == Some(ScriptKind::Tsx),
-        is_javascript: is_js || is_json,
-        is_json,
+        language: match script_kind {
+            _ if is_json => Language::Json,
+            _ if is_declaration_file => Language::Declaration,
+            Some(ScriptKind::Js | ScriptKind::Jsx) => Language::Jsx,
+            Some(ScriptKind::Tsx) => Language::Tsx,
+            Some(ScriptKind::Ts) | None => Language::Ts,
+        },
         // `flow-parser` treats `await` as a name outside an async function, even in a module.
         await_is_a_name: is_json
-            || (is_ecmascript || dialect.oxc) && dialect.script
-            || is_ecmascript && dialect.flow && !dialect.babel,
-        is_module_or_script: dialect.oxc
+            || (is_ecmascript || dialect.is_oxc()) && dialect.script
+            || is_ecmascript && dialect.flow && !dialect.is_babel(),
+        is_module_or_script: dialect.is_oxc()
             && !dialect.script
             && ![&b".mjs"[..], b".mts"].iter().any(|it| path.ends_with(it)),
         recovers: false,
@@ -284,6 +293,7 @@ fn parse_file_as(
         dialect,
         part: None,
         attach_comments: how.attach_comments,
+        is_before_typescript_7_1: how.is_before_typescript_7_1,
         compiles: how.compiles,
         reads_as_bun_run: how.reads_as_bun_run,
         accepts_legacy_octal: how.compiles
@@ -293,6 +303,7 @@ fn parse_file_as(
         ignores_pure_comments: how.ignores_pure_comments,
         skips_function_blocks: how.skips_function_blocks,
         reads_module_statements_alone: how.reads_module_statements_alone,
+        end_of_head: how.end_of_head,
         drops_comments: how.drops_comments,
         may_use_helpers: how.may_use_helpers,
     };
@@ -303,6 +314,43 @@ fn parse_file_as(
     // The language reads `await` as a name at the top of a CommonJS file. A file that has the operator there and no such name keeps it.
     let may_name_await = how.compiles && is_js && path.ends_with(b".cjs");
     let attempt = |mut options: Options, scratch: &mut Scratch| {
+        // `parseSourceFileWorker`
+        let may_follow_first_parse = |options: &Options| {
+            !rejects_top_level_await
+                && dialect == Dialect::default()
+                && !how.compiles
+                && !how.reads_as_bun_run
+                && options.language != Language::Declaration
+                && !options.await_is_a_name
+        };
+        if options.recovers
+            && may_follow_first_parse(&options)
+            && bun_core::strings::contains(text, b"await")
+        {
+            let outside_await_context = Options {
+                await_is_a_name: true,
+                ..options
+            };
+            scratch.first_parse.stage = FirstParseStage::Recorded;
+            let first = once(outside_await_context, scratch);
+            scratch.first_parse = Default::default();
+            let first = first.map_err(|it| (it.why, it.at, it.after))?.file;
+            let is_module = every_file_is_a_module
+                || first.has_module_syntax
+                || ([&b".mts"[..], b".cts", b".mjs", b".cjs"].iter()).any(|e| path.ends_with(e))
+                || (first.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportMeta));
+            // `reparseTopLevelAwait` parses the statements that have an `await` as a name.
+            let has_await_identifier = !scratch.recorded_first_parse.spans.is_empty();
+            if !is_module || !has_await_identifier {
+                return Ok(first);
+            }
+            scratch.recycle(first);
+            scratch.first_parse = std::mem::take(&mut scratch.recorded_first_parse);
+            scratch.first_parse.stage = FirstParseStage::Reparsed(ReparsePlace::BetweenSpans);
+            let second = once(options, scratch);
+            scratch.first_parse = Default::default();
+            return (second.map(|it| it.file)).map_err(|it| (it.why, it.at, it.after));
+        }
         let with_operator = once(options, scratch);
         if may_name_await && (with_operator.as_ref()).map_or(true, |it| it.names_await_at_top_level)
         {
@@ -323,6 +371,25 @@ fn parse_file_as(
         if rejects_top_level_await && first.has_top_level_await {
             scratch.recycle(first.file);
             return Err((Rejection::Reported, 0, 0));
+        }
+        // `reparseTopLevelAwait` can reparse these statements together with another one that has an `await`.
+        if first.has_top_level_await && may_follow_first_parse(&options) {
+            let file = &first.file;
+            let names_await = |(start, end): (u32, u32)| {
+                let text = text.get(start as usize..end as usize);
+                bun_core::strings::contains(text.unwrap_or_default(), b"await")
+            };
+            let range = |it: StmtId| file.stmts.get(it.idx()).map(|it| (it.start, it.loc.end));
+            let modules = file.modules.iter().filter_map(|it| range(it.stmt));
+            let aliases = file.import_equals.iter().filter_map(|it| range(it.stmt));
+            let clauses = file
+                .imports
+                .iter()
+                .map(|it| (it.clause_start, it.clause_end));
+            if modules.chain(aliases).chain(clauses).any(names_await) {
+                scratch.recycle(first.file);
+                return Err((Rejection::Unsupported, 0, 0));
+            }
         }
         // `parseSourceFileWorker`: only a file with an `ExternalModuleIndicator` has an [Await]
         // context at its top level.
@@ -347,7 +414,7 @@ fn parse_file_as(
     let is_flow = dialect.flow && is_js;
     let parsed = attempt(options, scratch).or_else(|rejection| {
         // The caller parses the file whole.
-        if how.skips_function_blocks {
+        if how.skips_function_blocks || how.end_of_head.is_some() {
             return Err(rejection);
         }
         COUNTS.refused[rejection.0 as usize].fetch_add(1, Relaxed);
@@ -401,8 +468,12 @@ fn parse_file_as(
         // Nothing looks at the file any further. Its first error is the only thing reported.
         Err((why, at, _)) => {
             let is_too_deep = why == Rejection::TooDeep;
-            let is_first_in_text = dialect == Dialect::default();
-            let error = match scratch.error_before_rejection(is_first_in_text, text.len()) {
+            let order = if dialect == Dialect::default() {
+                ErrorOrder::Text
+            } else {
+                ErrorOrder::Reported
+            };
+            let error = match scratch.error_before_rejection(order, text.len()) {
                 Some(error) => error.clone(),
                 None => Diagnostic::new(DiagnosticKind::Parse, (at, 0), 1128, &[]),
             };
@@ -466,15 +537,17 @@ pub fn summarize<'s>(
     atoms: &Interner<'s>,
     experimental_decorators: bool,
     every_file_is_a_module: bool,
+    is_before_typescript_7_1: bool,
     reads_as_bun_run: bool,
 ) -> File<'s> {
     let flags = [
         experimental_decorators,
         every_file_is_a_module,
+        is_before_typescript_7_1,
         reads_as_bun_run,
         false,
     ];
-    summarize_for_checker(arena, path, script_kind, text, atoms, flags)
+    summarize_for_checker(arena, path, script_kind, text, atoms, flags, None)
 }
 
 /// [`summarize`] without `hir::File::comments`.
@@ -486,15 +559,58 @@ pub fn summarize_without_comments<'s>(
     atoms: &Interner<'s>,
     experimental_decorators: bool,
     every_file_is_a_module: bool,
+    is_before_typescript_7_1: bool,
     reads_as_bun_run: bool,
 ) -> File<'s> {
     let flags = [
         experimental_decorators,
         every_file_is_a_module,
+        is_before_typescript_7_1,
         reads_as_bun_run,
         true,
     ];
-    summarize_for_checker(arena, path, script_kind, text, atoms, flags)
+    summarize_for_checker(arena, path, script_kind, text, atoms, flags, None)
+}
+
+/// [`summarize_without_comments`] up to the last statement that can name another file or declare something global.
+/// `None` if that's not worth it, or the file isn't a TypeScript source, or there's an error.
+pub fn summarize_head<'s>(
+    arena: &'s Arena,
+    path: &[u8],
+    script_kind: Option<ScriptKind>,
+    text: &[u8],
+    atoms: &Interner<'s>,
+    experimental_decorators: bool,
+    every_file_is_a_module: bool,
+    reads_as_bun_run: bool,
+) -> Option<File<'s>> {
+    if !is_typescript_source(path, script_kind) {
+        return None;
+    }
+    let head = crate::head::find_head(text)?;
+    let is_before_typescript_7_1 = false;
+    let flags = [
+        experimental_decorators,
+        every_file_is_a_module,
+        is_before_typescript_7_1,
+        reads_as_bun_run,
+        true,
+    ];
+    let (part, end) = (&text[..head.end], Some(head.last_word as u32));
+    let mut file = summarize_for_checker(arena, path, script_kind, part, atoms, flags, end);
+    file.source_len = u32::try_from(text.len()).ok()?;
+    (is_sound(&file) && file.rare_syntax & bun_sema::hir::rare::LEFT_OUT != 0).then_some(file)
+}
+
+fn is_typescript_source(path: &[u8], script_kind: Option<ScriptKind>) -> bool {
+    let kind = script_kind.or_else(|| ScriptKind::from_file_name(path));
+    kind.is_some_and(|kind| !kind.is_javascript())
+        && !is_json(path, script_kind)
+        && !bun_sema::resolve::is_declaration_file_name(path)
+}
+
+fn is_sound(file: &File<'_>) -> bool {
+    !file.has_errors && !file.has_parse_diagnostics && !file.has_parse_or_grammar_diagnostics()
 }
 
 fn summarize_for_checker<'s>(
@@ -506,9 +622,11 @@ fn summarize_for_checker<'s>(
     [
         experimental_decorators,
         every_file_is_a_module,
+        is_before_typescript_7_1,
         reads_as_bun_run,
         drops_comments,
-    ]: [bool; 4],
+    ]: [bool; 5],
+    end_of_head: Option<u32>,
 ) -> File<'s> {
     let how = ParseSettings {
         dialect: Dialect::default(),
@@ -518,12 +636,14 @@ fn summarize_for_checker<'s>(
         every_file_is_a_module,
         jsdoc: JsDoc::Read,
         attach_comments: false,
+        is_before_typescript_7_1,
         compiles: false,
         reads_as_bun_run,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head,
         drops_comments,
         may_use_helpers: true,
     };
@@ -541,11 +661,7 @@ pub fn summarize_top_level<'s>(
     every_file_is_a_module: bool,
     reads_as_bun_run: bool,
 ) -> Option<File<'s>> {
-    let kind = script_kind.or_else(|| ScriptKind::from_file_name(path))?;
-    if kind.is_javascript()
-        || is_json(path, script_kind)
-        || bun_sema::resolve::is_declaration_file_name(path)
-    {
+    if !is_typescript_source(path, script_kind) {
         return None;
     }
     let how = ParseSettings {
@@ -556,12 +672,14 @@ pub fn summarize_top_level<'s>(
         every_file_is_a_module,
         jsdoc: JsDoc::Read,
         attach_comments: false,
+        is_before_typescript_7_1: false,
         compiles: false,
         reads_as_bun_run,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
         skips_function_blocks: true,
         reads_module_statements_alone: true,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };
@@ -569,9 +687,7 @@ pub fn summarize_top_level<'s>(
         let scratch = all[0].get_or_insert_default();
         parse_into_arena(scratch, how, (arena, atoms.session()), text, atoms)
     });
-    let is_sound =
-        !file.has_errors && !file.has_parse_diagnostics && !file.has_parse_or_grammar_diagnostics();
-    is_sound.then_some(file)
+    is_sound(&file).then_some(file)
 }
 
 /// [`summarize`] for a tool that follows a parser other than `tsc`'s and doesn't read types from JSDoc comments.
@@ -617,12 +733,14 @@ pub fn summarize_in<'s>(
         every_file_is_a_module,
         jsdoc: JsDoc::Ignored,
         attach_comments: false,
+        is_before_typescript_7_1: false,
         compiles: false,
         reads_as_bun_run: false,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };
@@ -684,7 +802,7 @@ pub fn with_summary<R>(
                 then(*file, atoms)
             }
             Summary::InPlace(file) => {
-                let mut file = file.lend(arena, session);
+                let mut file = file.lend(arena);
                 file.finish_nodes();
                 file.text = std::borrow::Cow::Borrowed(text);
                 then(file, atoms)
@@ -714,32 +832,48 @@ pub fn with_summary_in_place<'s, R>(
         every_file_is_a_module,
         jsdoc: JsDoc::Ignored,
         attach_comments,
+        is_before_typescript_7_1: false,
         compiles: false,
         reads_as_bun_run: false,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     };
+    let (mut then, mut result) = (Some(then), None);
+    summarize_in_place(how, memory, text, atoms, &mut |summary, atoms| {
+        result = then.take().map(|then| then(summary, atoms));
+    });
+    result.expect("`summarize_in_place` calls `then`")
+}
+
+/// Calls `then` once.
+fn summarize_in_place<'s>(
+    how: ParseSettings,
+    memory: (&'s Arena, &'s Session),
+    text: &[u8],
+    atoms: &dyn Intern,
+    then: &mut dyn FnMut(Summary<'_, 's>, &dyn Intern),
+) {
     // `then` may parse another text.
     let mut scratch = take_scratch();
     // JSON is validated once it's in the arena.
-    if is_json(path, script_kind) {
+    if is_json(how.path, how.script_kind) {
         let file = parse_into_arena(&mut scratch, how, memory, text, atoms);
         return_scratch(scratch);
         return then(Summary::InArena(Box::new(file)), atoms);
     }
     let mut file = parse_file(&mut scratch, how, text, None);
-    let result = then(Summary::InPlace(&mut file), &scratch.atoms(text));
+    then(Summary::InPlace(&mut file), &scratch.atoms(text));
     // Don't keep a very large file's capacity around for every later file.
     if text.len() >= 4 << 20 {
         *file = FileBuilder::default();
     }
     scratch.recycle(file);
     return_scratch(scratch);
-    result
 }
 
 /// Why a part can't be parsed.
@@ -792,7 +926,11 @@ impl<'t> Parts<'t> {
     ) -> Result<R, PartError> {
         let (text, scratch) = (self.text, self.scratch.get_or_insert_default());
         let options = |from: u32, until: u32| Options {
-            is_javascript,
+            language: if is_javascript {
+                Language::Js
+            } else {
+                Language::Ts
+            },
             dialect,
             part: Some(Part {
                 from,

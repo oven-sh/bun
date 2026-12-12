@@ -5,6 +5,7 @@ use crate::hir::{
     StmtKind,
 };
 use crate::util::PositionSet;
+use bun_sort::SortByNumber;
 use std::ops::ControlFlow;
 
 fn visit_this_of_file(
@@ -130,7 +131,7 @@ impl ThisPositions {
         let all = hir.exprs.iter();
         let taking = all.filter(|expr| takes_this(expr, jsx_takes_this));
         let mut positions: Vec<u32> = taking.map(|expr| expr.pos).collect();
-        positions.sort_unstable();
+        positions.sort_numbers();
         ThisPositions {
             positions: positions.into_boxed_slice(),
             jsx_takes_this,

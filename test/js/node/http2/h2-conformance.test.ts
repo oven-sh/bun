@@ -5713,7 +5713,8 @@ describe("stream-reset floods (CVE-2023-44487 rapid reset, CVE-2025-8671 MadeYou
     // Every stream here is older than the GOAWAY. The exemption is for the peer's own resets only.
     const { server, state } = respondingServer();
     await withClient(server, async c => {
-      const ids = Array.from({ length: 1300 }, (_, i) => 1 + 2 * i);
+      // The resets fit in a segment of 16 KB. A close over one that is not read drops the GOAWAY.
+      const ids = Array.from({ length: 1200 }, (_, i) => 1 + 2 * i);
       c.send(Buffer.concat(ids.map(upload)));
       await serverGoaway(c);
       c.send(Buffer.concat(ids.map(madeYouReset["WINDOW_UPDATE with a 0 increment"])));
@@ -5765,9 +5766,15 @@ describe("the last stream id of a server's GOAWAY (RFC 9113 §6.8)", () => {
 
   test("20,000 requests above it end the session", async () => {
     using ctx = await serve({}, stream => stream.session!.goaway());
-    ctx.c.send(Buffer.concat(Array.from({ length: 20_001 }, (_, i) => request(1 + 2 * i))));
     const isCalm = (f: Frame) => f.type === FrameType.GOAWAY && goawayErrorCode(f) === ErrorCode.ENHANCE_YOUR_CALM;
-    expect((await ctx.c.waitFor(isCalm, 20_000)).payload.readUInt32BE(0)).toBe(1);
+    // A segment at a time. A close over one that is not read drops the GOAWAY.
+    for (let sent = 0; sent <= 20_000 && !ctx.c.frames.some(isCalm); sent += 500) {
+      const ping = Buffer.from(String(sent).padStart(8));
+      const requests = Array.from({ length: 500 }, (_, i) => request(1 + 2 * (sent + i)));
+      ctx.c.send(Buffer.concat([...requests, encodeFrame(FrameType.PING, 0, 0, ping)]));
+      await ctx.c.waitFor(f => isCalm(f) || (f.type === FrameType.PING && f.payload.equals(ping)), 20_000);
+    }
+    expect(ctx.c.frames.find(isCalm)?.payload.readUInt32BE(0)).toBe(1);
   }, 30_000);
 
   test("requests below it are served", async () => {

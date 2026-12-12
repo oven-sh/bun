@@ -644,14 +644,10 @@ pub fn is_valid_hostname(name: &[u8]) -> bool {
 /// UTS #46 ToASCII. `None` if `name` is already ASCII or does not convert to a valid host name.
 #[cfg(windows)]
 pub fn to_ascii(name: &[u8]) -> Option<Vec<u8>> {
-    unsafe extern "C" {
-        /// Empty when `domain` does not convert.
-        safe fn Bun__idnaToASCII(domain: &BunString) -> BunString;
-    }
     if name.len() > AddrInfoList::MAX_NAME_LEN || bun_core::strings::is_all_ascii(name) {
         return None;
     }
-    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(name)).to_owned_slice();
+    let ascii = bun_core::idna::utf8_to_ascii(name)?;
     let is_dns_name =
         bun_core::ip_address::to_ip_address(&ascii).is_none() && !has_numeric_last_label(&ascii);
     (is_dns_name && is_valid_hostname(&ascii)).then_some(ascii)
@@ -665,30 +661,5 @@ fn has_numeric_last_label(name: &[u8]) -> bool {
     match &name[last_dot.map_or(0, |dot| dot + 1)..] {
         [b'0', b'x', digits @ ..] => digits.iter().all(u8::is_ascii_hexdigit),
         digits => digits.iter().all(u8::is_ascii_digit),
-    }
-}
-
-/// The process-wide DNS
-/// cache lives in `bun_runtime` (it owns the resolver backends + JSC
-/// stat counters). `bun_install` reaches it via a link-time extern
-/// rather than a `bun_runtime` crate dep, which would cycle.
-pub mod internal {
-    use core::ffi::c_void;
-
-    unsafe extern "Rust" {
-        /// `bun.dns.internal.prefetch` — kick off an async DNS resolution for
-        /// `(hostname, port)` so the result is cached by the time the connect
-        /// path needs it. The resolver/event-loop machinery lives in
-        /// `bun_runtime::dns_jsc::internal::prefetch`; lower-tier crates
-        /// (`bun_install`) reach it via this link-time extern to avoid a crate
-        /// cycle. Defined `#[no_mangle]` in `bun_runtime::dns_jsc`.
-        fn __bun_dns_prefetch(loop_: *const c_void, hostname: &[u8], port: u16);
-    }
-
-    #[inline]
-    pub fn prefetch<L>(loop_: *const L, hostname: &[u8], port: u16) {
-        // SAFETY: link-time extern of this signature. The macOS body dereferences
-        // `loop_`, for which the one caller passes its live uws loop.
-        unsafe { __bun_dns_prefetch(loop_.cast::<c_void>(), hostname, port) }
     }
 }

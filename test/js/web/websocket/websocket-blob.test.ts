@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, jest, test } from "bun:test";
 import { tempDir } from "harness";
 import path from "node:path";
@@ -474,4 +475,47 @@ test("WebSocket client sends a value that holds no Blob as a string", async () =
     ]),
     "text:done",
   ]);
+});
+
+test("WebSocket client receives a Blob that is no File", async () => {
+  await using server = Bun.serve({
+    port: 0,
+    fetch: (request, server) => void server.upgrade(request),
+    websocket: {
+      open: ws => void ws.send(new Uint8Array([1, 2, 3])),
+      message() {},
+    },
+  });
+  const ws = new WebSocket(server.url);
+  ws.binaryType = "blob";
+  const { data } = await new Promise<MessageEvent>((resolve, reject) => {
+    ws.onmessage = resolve;
+    ws.onclose = ws.onerror = reject;
+  });
+  ws.close();
+  expect(data).toBeInstanceOf(Blob);
+  expect(data).not.toBeInstanceOf(File);
+  expect(structuredClone(data)).not.toBeInstanceOf(File);
+  expect(await data.bytes()).toEqual(new Uint8Array([1, 2, 3]));
+});
+
+test("no event is made of a message that nobody listens to", async () => {
+  const data = new Uint8Array(1);
+  using server = Bun.serve({
+    port: 0,
+    fetch: (request, server) => void server.upgrade(request),
+    websocket: {
+      open(ws) {
+        for (let i = 0; i < 1000; i++) ws.send(data);
+        ws.close();
+      },
+      message() {},
+    },
+  });
+  const count = () => heapStats().objectTypeCounts.MessageEvent ?? 0;
+  const before = count();
+  const ws = new WebSocket(server.url.href.replace("http", "ws"));
+  ws.binaryType = "blob";
+  await new Promise(resolve => (ws.onclose = resolve));
+  expect(count() - before).toBeLessThan(10);
 });

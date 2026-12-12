@@ -45,7 +45,6 @@ import {
   plainLink,
   pointerRelocationType,
   printfLibrary,
-  readPe,
   recordRelocationTypes,
   rustc,
   sources,
@@ -58,6 +57,7 @@ import {
   type LinkOptions,
   type Machine,
 } from "./link-coff-support.ts";
+import { readPe } from "./pe-file.ts";
 import {
   buildGuardCrate,
   builtinEnteringOtherObjects,

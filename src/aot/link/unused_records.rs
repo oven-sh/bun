@@ -94,6 +94,27 @@ fn find_written_keys(layouts: &[Layout], input: &UseInput<'_>) -> Vec<AtomicBool
     is_written
 }
 
+/// Nothing else that the executable holds spells a key which only a parser writes and nobody reads.
+fn add_keys_written_by_parsers(is_written: &[AtomicBool], input: &UseInput<'_>) {
+    let is_read = unmarked(input.property_keys.len());
+    input.for_each_unit(&|unit, ids| {
+        for &key in &unit.read_keys {
+            if let Some(id) = ids.property_keys[key.index()] {
+                set_mark(&is_read[id.index()]);
+            }
+        }
+    });
+    input.for_each_unit(&|unit, ids| {
+        for &key in &unit.keys_written_by_parsers {
+            if let Some(id) = ids.property_keys[key.index()]
+                && is_read[id.index()].load(Ordering::Relaxed)
+            {
+                set_mark(&is_written[id.index()]);
+            }
+        }
+    });
+}
+
 fn find_keys_read_and_laid_by_no_descriptor(input: &UseInput<'_>) -> Vec<AtomicBool> {
     let is_read = unmarked(input.property_keys.len());
     let is_laid = unmarked(input.property_keys.len());
@@ -127,6 +148,7 @@ fn is_stored_by_native_code(input: &UseInput<'_>, key: PropertyKeyId) -> bool {
 pub(super) fn mark_unused_records(layouts: &mut [Layout], input: &UseInput<'_>) {
     let is_allocated = find_allocated_layouts(input);
     let is_written = find_written_keys(layouts, input);
+    add_keys_written_by_parsers(&is_written, input);
     let is_read = find_keys_read_and_laid_by_no_descriptor(input);
     input.for_each_layout(layouts, &is_allocated, &|layout, is_allocated| {
         if !is_plain_record(layout) {

@@ -312,8 +312,6 @@ describe("yield", async () => {
         });
       });
 
-      // A ShellPromise starts when `then` is called. `expect().rejects` does
-      // not call it, so await the promise here.
       async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
         try {
           await promise;

@@ -8,6 +8,7 @@
 import type { Dependency, DirectBuild } from "../source.ts";
 
 const LSQPACK_COMMIT = "91567706c41c0d97ab8dc576873ecd472d7869fa";
+const LSQPACK_SHA256 = "10c1209fc1ed2c9b31a7e16ee34a62637ad906c8018e5a7cec9dbdcd6f3e73dd";
 
 /**
  * The width of `name_len` and `val_len` in `struct lsxpack_header`, which
@@ -27,6 +28,7 @@ export const lsqpack: Dependency = {
     kind: "github-archive",
     repo: "litespeedtech/ls-qpack",
     commit: LSQPACK_COMMIT,
+    sha256: LSQPACK_SHA256,
   }),
 
   patches: [

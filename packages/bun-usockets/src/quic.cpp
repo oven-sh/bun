@@ -119,7 +119,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* serverName -> SSL_CTX*, in the tree TCP listeners use (crypto/sni_tree.h). */
     std::unique_ptr<sni_node<us_ssl_ctx_ptr>> sni;
     int closing;
-    /* us_quic_socket_context_shutdown ran while the driver was processing. */
+    /* us_quic_socket_context_shutdown left the rest to the next pass. */
     int shutdown_pending;
     /* us_quic_listen_socket_close ran, or the last UDP fd closed under live conns, while the driver was processing. */
     int abort_pending;
@@ -127,6 +127,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* lsquic only advertises es_max_header_list_size. This is what us_quic_hsi_process enforces. */
     unsigned int max_header_set_size;
     unsigned int conn_count;
+    unsigned int stream_count;
     unsigned int conn_ext_size;
     unsigned int stream_ext_size;
     /* Client only: shared UDP endpoint for all outbound conns on this loop. */
@@ -146,7 +147,8 @@ struct us_quic_socket_context_s : us_allocated_t {
     void (*on_stream_writable)(us_quic_stream_t *);
     void (*on_stream_close)(us_quic_stream_t *);
 
-    char read_buf[US_QUIC_READ_BUF];
+    /* What peers send: not in this block, behind the functions above (us_malloc_bytes). */
+    us_unique_ptr<char, us_free> read_buf;
     /* ext follows */
 };
 
@@ -615,7 +617,7 @@ static struct lsxpack_header *us_quic_hsi_prepare(void *hset_p, struct lsxpack_h
     if (need > h->cap) {
         size_t ncap = h->cap ? h->cap : 512;
         while (ncap < need) ncap *= 2;
-        if (!us_grow(h->buf, ncap)) return NULL;
+        if (!us_grow_bytes(h->buf, ncap)) return NULL;
         h->cap = (unsigned int) ncap;
     }
     /* The whole buffer, so that lsqpack doesn't come back for every few bytes. */
@@ -768,6 +770,7 @@ static lsquic_stream_ctx_t *us_quic_on_new_stream(void *if_ctx, lsquic_stream_t 
     if (!s) { lsquic_stream_close(stream); return NULL; }
     s->stream = stream;
     s->ctx = ctx;
+    ctx->stream_count++;
     ctx->driver->called_owner = 1;
     if (ctx->on_stream_open) ctx->on_stream_open(s.get(), ctx->is_client);
     lsquic_stream_wantread(stream, 1);
@@ -795,9 +798,9 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     do {
         /* lsquic queues each HEADERS block (1xx, the final response, trailers). Until it's claimed, a read fails and sets no errno. */
         if ((delivered = us_quic_deliver_hset(stream, s)) < 0) return;
-        r = lsquic_stream_read(stream, ctx->read_buf, US_QUIC_READ_BUF);
+        r = lsquic_stream_read(stream, ctx->read_buf.get(), US_QUIC_READ_BUF);
         if (r > 0 && ctx->on_stream_data)
-            ctx->on_stream_data(s, ctx->read_buf, (unsigned int) r, 0);
+            ctx->on_stream_data(s, ctx->read_buf.get(), (unsigned int) r, 0);
         if (!s->stream) return;
     } while (r > 0 || delivered);
     if (r == 0 && !s->fin_delivered) {
@@ -807,7 +810,7 @@ static void us_quic_on_read(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
         s->fin_delivered = 1;
         lsquic_stream_wantread(stream, 0);
         lsquic_stream_shutdown(stream, 0);
-        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf, 0, 1);
+        if (ctx->on_stream_data) ctx->on_stream_data(s, ctx->read_buf.get(), 0, 1);
     } else if (r < 0 && errno == ECONNRESET) {
         /* lsquic resets a request above the id of a GOAWAY without on_reset,
          * and calls on_read on every tick until the stream is closed. */
@@ -835,6 +838,7 @@ static void us_quic_on_close(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     (void) stream;
     std::unique_ptr<us_quic_stream_t> s{(us_quic_stream_t *) h};
     if (!s) return;
+    s->ctx->stream_count--;
     s->ctx->driver->called_owner = 1;
     if (s->ctx->on_stream_close) s->ctx->on_stream_close(s.get());
     s->stream = NULL;
@@ -969,6 +973,8 @@ static us_quic_socket_context_t *us_quic_context_create(struct us_loop_t *loop, 
 {
     auto ctx = us_quic_new<us_quic_socket_context_t>(ext_size);
     if (!ctx) return NULL;
+    ctx->read_buf.reset((char *) us_malloc_bytes(US_QUIC_READ_BUF));
+    if (!ctx->read_buf) return NULL;
     us_quic_driver_t *d = us_quic_driver_create(loop, us_quic_context_pass, ctx.get());
     d->ssl_ctx = ssl.get();
     d->on_leave = us_quic_after_engine_call;
@@ -1052,9 +1058,10 @@ static void us_quic_socket_context_finish_shutdown(us_quic_socket_context_t *ctx
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx) {
     if (!ctx || ctx->closing) return;
     ctx->closing = 1;
-    /* stop() from a request handler, or from a microtask it resolved. */
-    if (ctx->driver->processing) {
+    /* A pass calls the handlers of the open streams. With none open, the port is free when this returns. */
+    if (ctx->driver->processing || ctx->stream_count) {
         ctx->shutdown_pending = 1;
+        ctx->driver->pending = 1;
         return;
     }
     us_quic_socket_context_finish_shutdown(ctx);
@@ -1333,7 +1340,7 @@ int us_quic_stream_send_headers(us_quic_stream_t *s,
         total += headers[i].name_len + headers[i].value_len;
 
     char stackbuf[1024];
-    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc(total)};
+    us_unique_ptr<char, us_free> heapbuf{total <= sizeof(stackbuf) ? NULL : (char *) us_malloc_bytes(total)};
     char *buf = total <= sizeof(stackbuf) ? stackbuf : heapbuf.get();
     struct lsxpack_header stackh[32];
     us_unique_ptr<struct lsxpack_header, us_free> heaph{
@@ -1537,9 +1544,11 @@ us_quic_socket_context_t *us_create_quic_client_context(
 static us_quic_udp_t *us_quic_client_endpoint(us_quic_socket_context_t *ctx) {
     if (ctx->client_udp) return ctx->client_udp;
     int err = 0;
-    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, 0, &err, us_quic_udp_on_data, NULL);
+    /* Windows lets another socket bind one address of a wildcard's port, and take what is sent there. */
+    const int flags = LIBUS_LISTEN_EXCLUSIVE_PORT;
+    ctx->client_udp = us_quic_udp_create(ctx->driver, "::", 0, flags, &err, us_quic_udp_on_data, NULL);
     if (!ctx->client_udp)
-        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, 0, &err, us_quic_udp_on_data, NULL);
+        ctx->client_udp = us_quic_udp_create(ctx->driver, "0.0.0.0", 0, flags, &err, us_quic_udp_on_data, NULL);
     return ctx->client_udp;
 }
 

@@ -97,7 +97,7 @@ pub fn peek_available(handle: HANDLE) -> Result<Option<usize>, NTSTATUS> {
 
 /// For a [`Kind::Synchronous`] pipe. Appends up to `max_len` bytes within the capacity of `buffer`. A zero-length read waits for data without consuming it.
 pub fn read(handle: HANDLE, buffer: &mut Vec<u8>, max_len: usize) -> Result<NTSTATUS, NTSTATUS> {
-    append(handle, buffer, max_len, None, Context::SYNCHRONOUS)
+    append(handle, buffer, max_len, None, Context::Synchronous)
 }
 
 /// [`read`] for any device. An overlapped device rejects a request without an offset.
@@ -108,10 +108,7 @@ pub fn read_device(
     offset: Option<i64>,
     interrupt: &Interrupt,
 ) -> Result<NTSTATUS, NTSTATUS> {
-    let context = Context {
-        is_synchronous: false,
-        interrupt: Some(interrupt),
-    };
+    let context = Context::MayBeOverlapped(Some(interrupt));
     append(handle, buffer, max_len, offset, context)
 }
 
@@ -151,7 +148,7 @@ fn append(
 /// For a [`Kind::Synchronous`] pipe. The write may be short.
 pub fn write(handle: HANDLE, bytes: &[u8]) -> Result<usize, NTSTATUS> {
     let len = bytes.len().min(crate::MAX_COUNT);
-    let context = Context::SYNCHRONOUS;
+    let context = Context::Synchronous;
     // SAFETY: `bytes` is readable for `len` bytes.
     let (status, written) =
         unsafe { sync_io::write(handle, bytes.as_ptr(), len as DWORD, ptr::null(), context) };

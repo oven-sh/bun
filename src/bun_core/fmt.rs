@@ -1,5 +1,6 @@
 //! Formatter newtypes and Display impls.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::fmt::{self, Display, Formatter, Write as _};
 
@@ -148,7 +149,6 @@ pub struct Table<
 > {
     pub(crate) column_names: &'a [&'a [u8]],
     pub(crate) column_inside_lengths: &'a [usize],
-    pub(crate) column_color: &'static str,
 }
 
 impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
@@ -156,15 +156,10 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
         enable_ansi_colors: C,
     };
 
-    pub fn init(
-        column_names: &'a [&'a [u8]],
-        column_inside_lengths: &'a [usize],
-        column_color: &'static str,
-    ) -> Self {
+    pub fn init(column_names: &'a [&'a [u8]], column_inside_lengths: &'a [usize]) -> Self {
         Self {
             column_names,
             column_inside_lengths,
-            column_color,
         }
     }
 
@@ -221,11 +216,7 @@ impl<'a, const L: usize, const R: usize, const C: bool> Table<'a, L, R, C> {
             for _ in 0..L {
                 crate::pretty!(" ");
             }
-            Output::pretty(format_args!(
-                "<b><{}>{}<r>",
-                self.column_color,
-                bstr::BStr::new(self.column_names[i]),
-            ));
+            crate::pretty!("<b><blue>{}<r>", bstr::BStr::new(self.column_names[i]));
             for _ in self.column_names[i].len()..(column_inside_length + R) {
                 crate::pretty!(" ");
             }
@@ -720,7 +711,7 @@ impl fmt::Display for Raw<'_> {
 }
 
 // Canonical `SliceCursor` / `buf_print` / `buf_print_len` live in T0
-// `bun_alloc` so that crate can use them too; re-exported here for the
+// `bun_alloc`; re-exported here for the
 // `bun_core::fmt::` callers and extended with an `io::Write` face so the same
 // struct also serves as a fixed-buffer write sink for write-only sites.
 pub use bun_alloc::{SliceCursor, buf_print, buf_print_len};
@@ -1240,12 +1231,12 @@ impl Display for URLFormatter<'_> {
                 // Without a leading `/`, the URL parser reads the first segment as the host.
                 let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
                 f.write_str("unix://")?;
-                write_socket_path(f, &path[..host_len], true)?;
-                return write_socket_path(f, &path[host_len..], false);
+                write_socket_path(f, &path[..host_len], UrlPart::Host)?;
+                return write_socket_path(f, &path[host_len..], UrlPart::Path);
             }
             URLProto::Abstract => {
                 f.write_str("abstract://")?;
-                write_socket_path(f, self.hostname.unwrap_or(b""), true)?;
+                write_socket_path(f, self.hostname.unwrap_or(b""), UrlPart::Host)?;
                 return f.write_str("/");
             }
         }
@@ -1273,15 +1264,21 @@ impl Display for URLFormatter<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    Path,
+    Host,
+}
+
 /// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
-fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt::Result {
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt::Result {
     for &b in bytes {
         let encode = match b {
             0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
             // Forbidden host code points.
-            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => is_host,
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => part == UrlPart::Host,
             // The rest of the path percent-encode set.
-            b'"' | b'`' | b'{' | b'}' => !is_host,
+            b'"' | b'`' | b'{' | b'}' => part == UrlPart::Path,
             _ => false,
         };
         if encode {
@@ -2877,10 +2874,11 @@ pub const fn hex_digit_value_u32(c: u32) -> Option<u8> {
 /// `Result`, `.unwrap()` when pre-validated, `?` in `Option` context.
 #[inline]
 pub const fn hex_pair_value(hi: u8, lo: u8) -> Option<u8> {
-    match (hex_digit_value(hi), hex_digit_value(lo)) {
-        (Some(h), Some(l)) => Some((h << 4) | l),
-        _ => None,
+    let (h, l) = (HEX_DECODE_TABLE[hi as usize], HEX_DECODE_TABLE[lo as usize]);
+    if (h | l) == HEX_INVALID {
+        return None;
     }
+    Some((h << 4) | l)
 }
 
 /// Parse exactly 4 ASCII hex digits from `input[..4]` into a `u16`.
@@ -3866,7 +3864,7 @@ impl ContentHash {
     pub fn widen_to_distinguish(names: &mut [ContentHash]) -> bool {
         let mut order: Vec<usize> = (0..names.len()).collect();
         // Only equal-width names can print the same; sorting by width first keeps them adjacent.
-        order.sort_unstable_by_key(|&i| (names[i].len(), names[i].bytes()));
+        order.shared_sort_by_key(|&i| (names[i].len(), names[i].bytes()));
         let mut widened = false;
         for pair in order.windows(2) {
             let (a, b) = (names[pair[0]], names[pair[1]]);

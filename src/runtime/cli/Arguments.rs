@@ -133,7 +133,7 @@ macro_rules! maybe_debug_params {
     };
 }
 
-const BASE_PARAMS_: &[ParamType] = concat_params!(
+pub(crate) const BASE_PARAMS_: &[ParamType] = concat_params!(
     maybe_debug_params!(),
     &[
         parse_param!(
@@ -224,7 +224,10 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
         "--check                           Type check before running. Nothing runs if there are type errors. Alone: <b>bun check<r>"
     ),
     parse_param!(
-        "--aot                             Check the program like bun compile does, then run it with built-in objects read-only. <b>bun test<r> compiles it and runs the compiled code"
+        "--runExternalCode                 With --check: run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
+    ),
+    parse_param!(
+        "--aot                             (EXPERIMENTAL) Check the program like bun compile does, then run it with built-in objects read-only. <b>bun test<r> compiles it and runs the compiled code"
     ),
     parse_param!(
         "--aot-allow-code-from-disk        With --aot: let import() and require() load code from disk that wasn't compiled. The build takes longer"
@@ -444,6 +447,8 @@ pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"disallow-code-generation-from-strings");
+pub(crate) const BUNDLED_CA_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"use-bundled-ca");
 pub(crate) const INSTALL_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"install");
 /// These need `Feature::HotReload` besides what their rows say.
 pub(crate) const HOT_RELOAD_PARAMS: [usize; 2] = [
@@ -472,6 +477,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"hot"), RuntimeCode),
         (Long(b"no-clear-screen"), Nothing),
         (Long(b"check"), Nothing),
+        (Long(b"runExternalCode"), Nothing),
         (Long(b"aot"), Nothing),
         (
             Long(b"aot-allow-code-from-disk"),
@@ -669,7 +675,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
         parse_param!(
-            "--compile                        Generate a standalone Bun executable containing your bundled code. Implies --production"
+            "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
         parse_param!(
             "--compile-exec-argv <STR>       Prepend arguments to the standalone executable's execArgv"
@@ -711,7 +717,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--asset <STR>...                 Embed a file or directory into the compiled executable, preserving its relative path (requires --compile)"
         ),
         parse_param!(
-            "--aot                            Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
+            "--aot                            (EXPERIMENTAL) Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
         ),
         parse_param!(
             "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations"
@@ -726,7 +732,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"
         ),
         parse_param!(
-            "--trim                           Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile"
+            "--trim                           (EXPERIMENTAL) Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile"
         ),
         parse_param!(
             "--trim-locales <STR>...          Keep only these locales, such as en,de-AT. Implies --trim"
@@ -741,7 +747,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--aot-allow-code-from-disk       With --aot: let import(), require() and new Worker() load code that isn't in the executable from disk at run time. Makes it larger and slower"
         ),
         parse_param!(
-            "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, ignore-told-ranges. Runs slower"
+            "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower"
         ),
         parse_param!(
             "--disallow-code-generation-from-strings <STR>?  In the executable, eval() and new Function() throw an EvalError. \"strict\" also blocks every other way to run code from a string. Requires --compile"
@@ -810,7 +816,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--no-split-require               With --splitting and --target bun: keep a require()'d ESM file in the calling chunk instead of emitting a chunk loaded at the call"
         ),
         parse_param!(
-            "--no-module-preload              With --splitting and --target browser: don't emit <link rel=modulepreload> for the chunks an entry or import() loads"
+            "--no-module-preload              With --splitting and --target browser: don't emit \\<link rel=modulepreload\\> for the chunks an entry or import() loads"
         ),
         parse_param!(
             "--min-chunk-size <INT>           With --splitting, also fold side-effect-free chunks smaller than this many source bytes into a chunk more entry points load. Default: 0 (off); 16384 is a good value for browser builds"
@@ -848,6 +854,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!("--no-bundle                      Transpile file only, do not bundle"),
         parse_param!(
             "--check                          Type check the entry points and what they import. Nothing is bundled if there are type errors"
+        ),
+        parse_param!(
+            "--runExternalCode                With --check: run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
         ),
         parse_param!(
             "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
@@ -1303,7 +1312,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         ctx.no_exit_on_error = args.flag(b"--no-exit-on-error");
         // Set before bunfig.toml is loaded so that `--silent` hides the warning about an unreadable
         // bunfig.toml. It is set again below so that the flag overrides `run.silent`.
-        ctx.debug.silent = args.flag(b"--silent");
+        ctx.args.silent = args.flag(b"--silent");
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
             if !elide_lines.is_empty() {
@@ -1409,8 +1418,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     });
 
     opts.main_fields = slice_to_owned(args.options(b"--main-fields"));
-    // we never actually supported inject.
-    // opts.inject = args.options(b"--inject");
     opts.env_files = slice_to_owned(args.options(b"--env-file"));
     opts.extension_order = slice_to_owned(args.options(b"--extension-order"));
 
@@ -1426,6 +1433,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     ctx.passthrough = slice_to_owned(args.remaining());
+    ctx.runs_external_code = args.flag(b"--runExternalCode")
+        && super::check_command::is_allowed_to_run_code(
+            bun_core::argv().as_slice().get(1..).unwrap_or_default(),
+            ctx.passthrough.len(),
+        );
+    super::check_command::set_command_runs_external_code(ctx.runs_external_code);
 
     if matches!(
         cmd,
@@ -1678,7 +1691,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 }
             };
             // Treat depth=0 as maxInt(u16) for infinite depth
-            ctx.runtime_options.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
+            opts.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
         }
 
         if let Some(order) = args.option(b"--dns-result-order") {
@@ -1971,7 +1984,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
         if args.flag(b"--silent") {
-            ctx.debug.silent = true;
+            opts.silent = true;
         }
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
@@ -2085,11 +2098,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             api::MessageLevel::Warn => bun_ast::Level::Warn,
             _ => bun_ast::Level::Err,
         });
-        // SAFETY: `ctx.log` is the CLI log, owned by the caller and not yet
-        // shared with another thread.
-        unsafe {
-            (*ctx.log).level = bun_ast::DEFAULT_LOG_LEVEL.load();
-        }
+        ctx.log.level.set(bun_ast::DEFAULT_LOG_LEVEL.load());
     }
 
     if args.flag(b"--no-macros") {
@@ -2306,23 +2315,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(name_pattern) = args.option(b"--test-name-pattern") {
         ctx.test_options.test_filter_pattern = Some(name_pattern.into());
-        let regex = match RegularExpression::init(
+        let Some(regex) = RegularExpression::init(
             &bun_core::StringView::from_bytes(name_pattern),
             RegexFlags::None,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
-                    bun_core::fmt::QuotedFormatter { text: name_pattern },
-                );
-                Global::exit(1);
-            }
+        ) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
+                bun_core::fmt::QuotedFormatter { text: name_pattern },
+            );
+            Global::exit(1);
         };
-        // The compiled regex lives in `bun_jsc::RegularExpression` (T6); the
-        // T3 `TestOptions` field is type-erased to `NonNull<()>` to break the
-        // back-edge. High tier owns construction/destruction.
-        ctx.test_options.test_filter_regex = Some(regex.cast::<()>());
+        ctx.test_options.test_filter_regex = Some(regex.leak());
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());
@@ -2525,6 +2528,7 @@ fn parse_build_command_options(
             ("--trim", args.flag(b"--trim")),
             ("--bytecode", args.flag(b"--bytecode")),
             ("--app", args.flag(b"--app")),
+            ("--no-bundle", args.flag(b"--no-bundle")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
@@ -2567,6 +2571,9 @@ fn parse_build_command_options(
         ctx.bundler_options.outdir = cli::compile_command::DEFAULT_LIBRARY_OUTDIR.into();
         ctx.bundler_options.env_behavior = options::EnvBehavior::LoadAllWithoutInlining;
         opts.target = Some(api::Target::Node);
+    }
+    if cmd == CommandTag::CompileCommand || args.flag(b"--aot") {
+        compile_options::reject_unknown_compile_flags(cmd, unknown_long_flags);
     }
     ctx.bundler_options.library = library;
     ctx.bundler_options.dts = library || args.flag(b"--dts");
@@ -2810,7 +2817,10 @@ fn parse_build_command_options(
             }
             _ => {
                 Output::err_generic(
-                    "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1"
+                    ),
                     format_args!("{}", BStr::new(jit_policy)),
                 );
                 Global::exit(1);

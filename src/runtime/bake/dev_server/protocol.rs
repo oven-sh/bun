@@ -1,5 +1,5 @@
 //! The HMR wire protocol: message ids sent and received over the dev server WebSocket.
-//! `src/codegen/bake-codegen.ts` reads these enums to generate the client-side copies.
+//! `src/codegen/bake-protocol.ts` reads these enums to generate the client-side copies.
 
 use super::*;
 

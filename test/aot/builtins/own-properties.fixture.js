@@ -90,8 +90,6 @@ const hiddenObjects = new Map([
   ["%AsyncIterator%.prototype", getPrototypeOf(asyncGeneratorPrototype)],
   ["%BunRequest%.prototype", await findPrototypeOfRoutedRequests()],
   ["%CookieMapIterator%.prototype", getPrototypeOf(new Bun.CookieMap()[Symbol.iterator]())],
-  ["%DebugHTTPSServer%.prototype", await findPrototypeOfServers({ development: true, tls })],
-  ["%DebugHTTPServer%.prototype", await findPrototypeOfServers({ development: true })],
   ["%EventEmitter%.prototype", getPrototypeOf(process)],
   // In front of bun:ffi, which takes `callback` away when it is loaded.
   ["%FFICallback%.prototype", prototypeOfCallbacksOfFFI()],

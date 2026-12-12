@@ -2,7 +2,7 @@ use super::canonical::{CanonicalFunction, CanonicalInput, OuterName, canonical_f
 use super::quiet::{
     Quiet, is_absent_from_object_prototype, is_global_name, is_in_statement_of_file, plain_member,
 };
-use super::table::{Table, TableEntry, signature_of};
+use super::table::{Signatures, Table, TableEntry, signature_of};
 use super::{Helper, Reference, Shape, find_by_key};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -159,8 +159,8 @@ enum Verdict {
     Rejected,
 }
 
-struct Matched {
-    entry: &'static TableEntry,
+struct Matched<'a> {
+    entry: &'a TableEntry,
     canonical: CanonicalFunction,
     references: Vec<KnownReference>,
     verdict: Verdict,
@@ -176,8 +176,7 @@ struct Definition {
 
 struct Finder<'a, 's> {
     file: &'a FindInput<'a, 's>,
-    is_es_module: bool,
-    matched: FxHashMap<FnId, Matched>,
+    matched: FxHashMap<FnId, Matched<'a>>,
     bindings: FxHashMap<SymbolId, BindingValues>,
     end_of_head: OnceCell<u32>,
     end_of_silent_head: OnceCell<u32>,
@@ -213,16 +212,42 @@ pub(super) fn find_global(path: &[&str]) -> Option<BuiltinId> {
     Some(builtin)
 }
 
+/// The functions with the signature of a published function.
+pub(super) fn find_candidates(hir: &hir::File<'_>, signatures: &Signatures) -> Vec<FnId> {
+    let mut candidates = Vec::new();
+    for function in (0..hir.fns.len() as u32).map(FnId) {
+        if !matches!(hir[function].body, FnBody::None)
+            && signatures.note(signature_of(hir, function))
+        {
+            candidates.push(function);
+        }
+    }
+    candidates
+}
+
+pub(super) fn find_candidates_in_file(
+    files: &Files<'_>,
+    file: FileId,
+    signatures: &Signatures,
+) -> Vec<FnId> {
+    match parsed_source(files, file) {
+        Some(_) if files.compiled(file).is_some() => find_candidates(files.hir(file), signatures),
+        _ => Vec::new(),
+    }
+}
+
 pub(super) fn find_in_file(
     files: &Files<'_>,
     file: FileId,
+    table: &Table,
+    candidates: &[FnId],
     names_added_to_builtins: &[(BuiltinId, Atom)],
     is_held_early: &dyn Fn() -> bool,
 ) -> FileHelpers {
     let (Some(compiled), Some(source)) = (files.compiled(file), parsed_source(files, file)) else {
         return FileHelpers::default();
     };
-    find(&FindInput {
+    let input = FindInput {
         atoms: &files.atoms,
         hir: files.hir(file),
         bound: files.bound(file),
@@ -232,20 +257,20 @@ pub(super) fn find_in_file(
         module_format: compiled.analysis.module_format,
         names_added_to_builtins,
         is_held_early,
-    })
+    };
+    find(&input, table, candidates)
 }
 
-pub(super) fn find(input: &FindInput<'_, '_>) -> FileHelpers {
+pub(super) fn find(input: &FindInput<'_, '_>, table: &Table, candidates: &[FnId]) -> FileHelpers {
     let mut finder = Finder {
         file: input,
-        is_es_module: input.module_format == ModuleFormat::Esm,
         matched: FxHashMap::default(),
         bindings: FxHashMap::default(),
         end_of_head: OnceCell::new(),
         end_of_silent_head: OnceCell::new(),
         may_start_early: OnceCell::new(),
     };
-    let functions = finder.match_functions();
+    let functions = finder.match_functions(table, candidates);
     if functions.is_empty() {
         return FileHelpers::default();
     }
@@ -285,8 +310,7 @@ impl<'a, 's> Finder<'a, 's> {
         }
     }
 
-    fn match_functions(&mut self) -> Vec<FnId> {
-        let table = Table::get();
+    fn match_functions(&mut self, table: &'a Table, candidates: &[FnId]) -> Vec<FnId> {
         let mut functions = Vec::new();
         let input = CanonicalInput {
             file: self.file,
@@ -294,13 +318,8 @@ impl<'a, 's> Finder<'a, 's> {
             is_outer_name: &|_| false,
             known: Some(&table.functions),
         };
-        for function in (0..self.file.hir.fns.len() as u32).map(FnId) {
-            if matches!(self.file.hir[function].body, FnBody::None)
-                || !table
-                    .signatures
-                    .contains(&signature_of(self.file.hir, function))
-                || self.file.decisions.is_dead_function(function)
-            {
+        for &function in candidates {
+            if self.file.decisions.is_dead_function(function) {
                 continue;
             }
             let Some(canonical) = canonical_function(&input, function) else {
@@ -561,7 +580,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn is_undefined_this(&self, expression: ExprId) -> bool {
-        self.is_es_module
+        self.file.module_format == ModuleFormat::Esm
             && matches!(self.file.hir[expression].kind, ExprKind::This)
             && is_in_statement_of_file(self.file.bound, expression)
     }
@@ -579,7 +598,9 @@ impl<'a, 's> Finder<'a, 's> {
 
     fn may_start_early(&self) -> bool {
         *self.may_start_early.get_or_init(|| {
-            self.is_es_module && self.exports_function_declaration() && (self.file.is_held_early)()
+            self.file.module_format == ModuleFormat::Esm
+                && self.exports_function_declaration()
+                && (self.file.is_held_early)()
         })
     }
 
@@ -647,7 +668,7 @@ impl<'a, 's> Finder<'a, 's> {
     }
 
     fn reads_untouched_exports(&self, this: ExprId, member: ExprId) -> bool {
-        if self.is_es_module {
+        if self.file.module_format == ModuleFormat::Esm {
             return false;
         }
         let (hir, quiet) = (self.file.hir, self.quiet());

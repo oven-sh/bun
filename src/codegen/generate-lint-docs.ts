@@ -6,17 +6,12 @@
 //
 // The pages are sorted by `<plugin>/<rule>`. `src/lint/driver/explain.rs` reads the file: `bun lint --rules` the
 // descriptions, `bun lint --explain <rule>` a page.
-//
-// usage: bun generate-lint-docs.ts <docs/lint/rules> <pages>
 import { readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import { readdirRecursive, writeIfNotChanged } from "./helpers.ts";
+import { readOptions, writeOutputs } from "./generator.ts";
+import { readdirRecursive } from "./helpers.ts";
 
-const [root, pagesPath] = process.argv.slice(2);
-if (!root || !pagesPath) {
-  console.error("usage: generate-lint-docs.ts <docs/lint/rules> <pages>");
-  process.exit(1);
-}
+const { rules: root, output } = readOptions({ rules: "path", output: "path" });
 
 /** Returns the value of `key` in `frontmatter`. A value is one line, with or without double quotes. */
 function field(frontmatter: string, key: string): string {
@@ -73,4 +68,4 @@ for (const name of names) {
   const body = forTerminal(text.slice(frontmatter?.[0].length ?? 0)).replaceAll("\0", "");
   pages += `\0${name}\n${description}\n\n${body.trim()}\n`;
 }
-writeIfNotChanged(pagesPath, pages);
+writeOutputs(new Map([[output, pages]]));

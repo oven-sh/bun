@@ -1214,7 +1214,6 @@ pub mod io {
     use core::cell::Cell;
 
     use crate::Fd;
-    use crate::output::output_sink;
 
     /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
     pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
@@ -1253,7 +1252,7 @@ pub mod io {
                 self.flush()?;
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
-                    let _ = output_sink().write_all_quiet(self.fd.get(), bytes);
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
                     return Ok(());
                 }
                 spare = &self.buf;
@@ -1267,11 +1266,11 @@ pub mod io {
         pub fn flush(&self) -> crate::CrateResult<()> {
             let pos = self.pos.get();
             if pos > 0 {
-                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the sink
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
                 // does not print, so nothing writes to `buf` while this is live.
                 let buffered =
                     unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
-                let _ = output_sink().write_all_quiet(self.fd.get(), buffered);
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
             Ok(())
@@ -1455,7 +1454,7 @@ pub mod io {
         }
     }
 
-    impl<'a> Write for bun_alloc::BabyVec<'a, u8> {
+    impl<'a> Write for bun_alloc::ArenaVec<'a, u8> {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
             self.extend_from_slice(buf);
@@ -2472,6 +2471,20 @@ pub mod time {
     // s
     pub const S_PER_DAY: u32 = 86_400;
 
+    /// Howard Hinnant's `civil_from_days`: (year, month from 1, day from 1) of a number of days since 1970-01-01.
+    pub fn civil_from_days(z: i64) -> (i32, u8, u8) {
+        let z = z + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u32; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+        let mp = (5 * doy + 2) / 153; // [0, 11]
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8; // [1, 12]
+        ((y + (m <= 2) as i64) as i32, m, d)
+    }
+
     /// Wall-clock nanoseconds since the Unix epoch.
     #[inline]
     pub fn nano_timestamp() -> i128 {
@@ -2628,8 +2641,7 @@ macro_rules! __runtime_embed_impl {
 /// `bun.schema.api.StringPointer` — `(offset, length)` span into an external
 /// buffer. Canonical definition; re-exported by `bun_string`, `bun_http_types`,
 /// and `bun_url` (formerly each had a structurally-identical copy). Layout MUST
-/// match `extern struct { offset: u32, length: u32 }` — C++ (`WebCore::FetchHeaders`)
-/// and on-disk formats (lockfile, npm manifest cache) read it directly.
+/// match `extern struct { offset: u32, length: u32 }` — on-disk formats (lockfile, npm manifest cache) read it directly.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct StringPointer {
@@ -3054,6 +3066,7 @@ pub mod hash {
 pub mod base64 {
     use crate::vec::BorrowedBuf;
     use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
 
     /// Max encoded length for `source.len()` input bytes (standard alphabet,
     /// padded). Port of `bun.base64.encodeLen`.
@@ -3066,7 +3079,7 @@ pub mod base64 {
     /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
     pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
         let mut dest = BorrowedBuf::from(dest);
-        simdutf::base64::encode(source, dest.unfilled(), false);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
         dest.len()
     }
 
@@ -3392,6 +3405,14 @@ impl Iterator for ArgvIter {
 #[inline]
 pub fn argv() -> Argv {
     Argv(argv_view())
+}
+
+/// Empty until the first `argv()` has returned. For the crash handler, which may have interrupted that call.
+pub fn argv_if_initialized() -> Argv {
+    match ARGV.load(core::sync::atomic::Ordering::Acquire).is_null() {
+        true => Argv(&[]),
+        false => argv(),
+    }
 }
 
 // ─── BUN_OPTIONS argv injection ──────────────────────────────────────────────
@@ -3757,7 +3778,7 @@ pub fn maybe_handle_panic_during_process_reload() {
     if is_process_reload_in_progress_on_another_thread() {
         crate::output::flush();
         #[cfg(debug_assertions)]
-        crate::output::debug_warn("panic() called during process reload, ignoring\n");
+        crate::debug_warn!("panic() called during process reload, ignoring");
         park_until_reloaded();
     }
 }
@@ -3869,9 +3890,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         crate::err_generic!(
             "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
             bstr::BStr::new(exec_path.as_bytes()),
-            crate::ErrnoNames::SYS
-                .name(errno)
-                .unwrap_or("unknown error"),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
         if may_return {
             return;

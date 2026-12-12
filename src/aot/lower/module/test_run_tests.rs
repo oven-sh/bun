@@ -1,5 +1,5 @@
 use super::test_run_ways::{
-    AskedBy, KeptBetweenWays, Step, find_file_that_asks_mock, find_way_of_read,
+    AskedBy, KeptBetweenWays, NamespaceAsked, Step, find_file_that_asks_mock, find_way_of_read,
     find_way_to_declaration, has_station,
 };
 use crate::compile::link_program;
@@ -59,15 +59,14 @@ fn describe(input: &BindInput<'_, '_>, steps: &[Step]) -> Vec<String> {
         Step::ModuleWithoutTable {
             module,
             name,
-            is_behind_its_mock,
-            ..
+            asked,
         } => {
             let file = match module {
                 ModuleRef::File(file) => name_of(input, file),
                 other => format!("{other:?}"),
             };
             let name = String::from_utf8_lossy(input.files.atoms.bytes(name)).into_owned();
-            match is_behind_its_mock {
+            match asked == NamespaceAsked::BehindItsMock {
                 true => format!("{file} itself may have {name}"),
                 false => format!("{file} may have {name}"),
             }
@@ -355,12 +354,12 @@ fn find_stations(mocked: &[&str], rest: &str, others: &[(&str, &str)]) -> Vec<St
             .parse()
             .ok()?;
         let path = program.strings.get(program.modules[module].path);
-        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+        let name = bun_core::strings::after_last_char(path, b'/');
         Some(String::from_utf8_lossy(name).into_owned())
     };
     let name_of = |module: ModuleId| {
         let path = program.strings.get(program.modules[module.index()].path);
-        let name = path.rsplit(|&byte| byte == b'/').next().unwrap_or(path);
+        let name = bun_core::strings::after_last_char(path, b'/');
         String::from_utf8_lossy(name).into_owned()
     };
     let number = |line: &str, field: &str| -> Option<usize> {

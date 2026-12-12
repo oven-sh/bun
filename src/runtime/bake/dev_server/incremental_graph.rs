@@ -578,6 +578,13 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     }
 }
 
+/// The server graph that a chunk was bundled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerGraph {
+    Rsc,
+    Ssr,
+}
+
 impl DevServer {
     /// The code is kept in `current_chunk_code` until `reset`.
     pub(crate) fn receive_server_chunk(
@@ -585,7 +592,7 @@ impl DevServer {
         ctx: &mut HotUpdateContext<'_>,
         index: bun_ast::Index,
         content: ReceiveChunkContent,
-        is_ssr_graph: bool,
+        server_graph: ServerGraph,
     ) -> Result<(), crate::Error> {
         self.graph_safety_lock.assert_locked();
         let graph = &mut self.graphs.server;
@@ -602,8 +609,8 @@ impl DevServer {
             *f = File {
                 kind: new_kind,
                 failed: false,
-                is_rsc: !is_ssr_graph,
-                is_ssr: is_ssr_graph,
+                is_rsc: server_graph == ServerGraph::Rsc,
+                is_ssr: server_graph == ServerGraph::Ssr,
                 is_client_component_boundary: scb,
                 is_route: false,
                 ..Default::default()
@@ -613,10 +620,9 @@ impl DevServer {
             }
         } else {
             f.kind = new_kind;
-            if is_ssr_graph {
-                f.is_ssr = true;
-            } else {
-                f.is_rsc = true;
+            match server_graph {
+                ServerGraph::Ssr => f.is_ssr = true,
+                ServerGraph::Rsc => f.is_rsc = true,
             }
 
             if core::mem::take(&mut f.failed) {
@@ -631,7 +637,9 @@ impl DevServer {
             if scb {
                 f.is_client_component_boundary = true;
                 result.client_components_added.push(file_index);
-            } else if !is_ssr_graph && core::mem::take(&mut f.is_client_component_boundary) {
+            } else if server_graph == ServerGraph::Rsc
+                && core::mem::take(&mut f.is_client_component_boundary)
+            {
                 result.client_components_removed.push(file_index);
                 let key = &graph.bundled_files.keys()[file_index.get() as usize];
                 let client = &mut self.graphs.client;
@@ -1552,14 +1560,13 @@ impl Graphs {
                 Side::Client => &self.client.bundled_files.keys()[idx],
             };
             let owner_display_name = relative_path(&self.root, &mut buf, key);
-            SerializedFailure::init_from_log(
-                match SIDE {
-                    Side::Server => serialized_failure::Owner::Server(FileIndex::init(idx as u32)),
-                    Side::Client => serialized_failure::Owner::Client(FileIndex::init(idx as u32)),
-                },
-                owner_display_name,
-                &log.msgs,
-            )?
+            let owner = match SIDE {
+                Side::Server => serialized_failure::Owner::Server(FileIndex::init(idx as u32)),
+                Side::Client => serialized_failure::Owner::Client(FileIndex::init(idx as u32)),
+            };
+            (log.msgs).with_taken(|msgs| {
+                SerializedFailure::init_from_log(owner, owner_display_name, msgs)
+            })?
         };
         let fail_gop = self.bundling_failures.get_or_put(fail_owner)?;
         self.incremental_result.failures_added.push(failure.clone());

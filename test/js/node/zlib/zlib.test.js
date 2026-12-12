@@ -3,7 +3,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
 import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
-import { randomFillSync } from "node:crypto";
+import { randomFillSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { resolve } from "node:path";
@@ -1978,28 +1978,17 @@ describe("a whole buffer at once", () => {
 });
 
 it("does not do long work for short input in write()", async () => {
-  const text = Buffer.alloc(1 << 20, "ab");
-  const bomb = zlib.brotliCompressSync(text, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } });
-  const isDoneAtOnce = async (engine, flush, input) => {
-    // Another thread may be done by then too, but not every time.
-    let isDone = true;
-    for (let i = 0; i < 100 && isDone; i++) {
-      const [stream, out] = [engine(), Buffer.alloc(1024)];
-      stream._outBuffer = out;
-      stream._processChunk(input, flush, () => {});
-      isDone = out[0] !== 0;
-      await once(stream, "data");
-      stream.destroy();
-    }
-    return isDone;
-  };
-  const chunkSize = 1024;
-  expect({
-    short: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, zlib.brotliCompressSync("short")),
-    bomb: await isDoneAtOnce(() => zlib.createBrotliDecompress({ chunkSize }), 0, bomb),
-    brotli: await isDoneAtOnce(() => zlib.createBrotliCompress({ chunkSize, dictionary: text }), 2, Buffer.from("a")),
-    zstd: await isDoneAtOnce(() => zlib.createZstdCompress({ chunkSize, dictionary: text }), 2, Buffer.alloc(0)),
-  }).toEqual({ short: true, bomb: false, brotli: false, zstd: false });
+  using dir = tempDir("zlib-inline-write", {});
+  const pipes = ["a", "b"].map(name => resolve(isWindows ? `\\\\.\\pipe\\${randomUUID()}` : String(dir), name));
+  if (!isWindows) for (const pipe of pipes) mkfifo(pipe);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), resolve(import.meta.dir, "zlib-inline-write-fixture.js"), ...pipes],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ short: true, bomb: false, brotli: false, zstd: false });
+  expect(exitCode).toBe(0);
 });
 
 it("streams that stay open do not pile up the memory that calls pass on to each other", async () => {
@@ -2208,19 +2197,21 @@ it.skipIf(isWindows)("streams leave nothing but long work to the thread pool", a
   async function fixture() {
     const [fs, zlib] = [require("node:fs"), require("node:zlib")];
     const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => (i * i) % 9973).join());
+    // The threads are stuck writing. On macOS a read() that starts as the last writer closes never returns.
+    const moreThanFits = Buffer.alloc(2 << 20);
     // One letter for each write: whether it got done while all threads were stuck.
     async function where(stream, chunks, undo, expected) {
       let [log, output] = ["", []];
       stream.on("data", chunk => output.push(chunk));
       for (const chunk of chunks) {
-        const stuck = ["a", "b"].map(fifo => fs.promises.readFile(fifo));
-        const writers = ["a", "b"].map(fifo => fs.openSync(fifo, "w"));
+        const stuck = ["a", "b"].map(fifo => fs.promises.writeFile(fifo, moreThanFits));
+        const readers = ["a", "b"].map(fifo => fs.openSync(fifo, "r"));
         let isDone = false;
         const written = new Promise(resolve => stream.write(chunk, resolve)).then(() => (isDone = true));
         for (let i = 0; i < 8; i++) await new Promise(setImmediate);
         log += isDone ? "." : "T";
-        writers.forEach(fd => fs.closeSync(fd));
-        await Promise.all([...stuck, written]);
+        readers.forEach(fd => fs.closeSync(fd));
+        await Promise.all([Promise.allSettled(stuck), written]);
       }
       await new Promise(resolve => stream.on("end", resolve).end());
       console.log(stream.constructor.name, log, undo(Buffer.concat(output)).equals(expected));

@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use bun_sema::atom::{Atom, known, written_name};
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{CommonJsVariable, Parent};
 use bun_sema::fold::Decision;
 use bun_sema::hir::{BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, MemberKey, NodeData};
@@ -172,8 +172,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let base = self.lower_member_base(access, object, exit);
             return Callee::without_key(self.emit_private_get(base, access), Some(base), name);
         }
+        let is_given_namespace = self.file.passes_namespace_to(access);
+        if is_given_namespace && self.file.is_awaited_import(object) {
+            return self.lower_ordinary_member_callee(access, exit, name);
+        }
         if let Some(function) = self.lower_namespace_member(access) {
-            let this = self.lower_namespace_receiver(object);
+            let this = match is_given_namespace {
+                true => self.lower_namespace_receiver(object),
+                false => self.builder.undefined(),
+            };
             return Callee::without_key(function, Some(this), name);
         }
         if let Some((function, this)) = self.lower_member_behind_getters(access) {
@@ -342,8 +349,8 @@ impl FileLowering<'_, '_, '_, '_> {
         match hir.member_key(inner) {
             Some((_, MemberKey::Name(name))) => Some(self.intern_atom(name)),
             Some((_, MemberKey::PrivateName(name))) => {
-                let text = written_name(self.queries.atom_bytes(name));
-                Some(self.intern_bytes(text))
+                let text = self.name_shown_at(inner, name);
+                Some(self.intern_bytes(&text))
             }
             Some((_, MemberKey::Computed(_))) | None => None,
         }
@@ -377,6 +384,9 @@ impl FileLowering<'_, '_, '_, '_> {
             path.extend_from_slice(written);
             return path.len() <= LONGEST_PATH;
         }
+        if self.append_short_name_of_export(inner, path) {
+            return path.len() <= LONGEST_PATH;
+        }
         let wraps = match hir[inner].kind {
             ExprKind::Dot { chain, .. } | ExprKind::Index { chain, .. } => {
                 is_link_in_brackets(chain, has_parent_outside_chain)
@@ -408,10 +418,11 @@ impl FileLowering<'_, '_, '_, '_> {
                 if !self.append_written_path(obj, chain == Chain::No, path) {
                     return false;
                 }
+                let shown = self.name_shown_at(inner, name);
                 let name = self.queries.atom_bytes(name);
                 if hir.is_name_resolved_by_transpiler(inner, name) {
                     path.extend_from_slice(if chain == Chain::Start { b"?." } else { b"." });
-                    append_printed_name(written_name(name), path);
+                    append_printed_name(&shown, path);
                 } else {
                     path.extend_from_slice(if chain == Chain::Start { b"?.[" } else { b"[" });
                     append_printed_string(name, path);

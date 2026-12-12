@@ -505,4 +505,33 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     expect(body.byteLength).toBe(total);
     expect(detachedAfterSecondWrite).toBe(true);
   });
+
+  test.each([
+    ["end()", "transfer()"],
+    ["end()", "structuredClone()"],
+    ["write()", "transfer()"],
+    ["write()", "structuredClone()"],
+  ])("a Buffer given to %s behind an earlier pipelined response outlives %s", async (method, transfer) => {
+    const size = 64 * 1024;
+    let first: http.ServerResponse;
+    await using server = http.createServer((req, res) => {
+      if (req.url === "/first") return void (first = res);
+      // It has no ArrayBuffer until `.buffer` is read.
+      const payload = Buffer.alloc(size, "a");
+      res.setHeader("Content-Length", size);
+      if (method === "end()") res.end(payload);
+      else (res.write(payload), res.end());
+      const moved =
+        transfer === "transfer()"
+          ? payload.buffer.transfer()
+          : structuredClone(payload.buffer, { transfer: [payload.buffer] });
+      new Uint8Array(moved).fill(0x62);
+      first.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    client.write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const received = Buffer.concat(await client.toArray());
+    expect(sha1(received.subarray(-size))).toBe(sha1(Buffer.alloc(size, "a")));
+  });
 });

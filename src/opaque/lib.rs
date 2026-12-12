@@ -6,14 +6,14 @@
 //! ```ignore
 //! #[repr(C)]
 //! pub struct Foo {
-//!     _p: ::core::cell::UnsafeCell<[u8; 0]>,
+//!     _p: ::core::cell::UnsafeCell<[usize; 0]>,
 //!     _m: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
 //! }
 //! ```
 //!
 //! which buys, in one shot:
 //!
-//! * `UnsafeCell<[u8; 0]>` → the type is **`!Freeze`**, so a `&Foo` does
+//! * `UnsafeCell<[usize; 0]>` → the type is **`!Freeze`**, so a `&Foo` does
 //!   *not* assert immutability of the (foreign-owned) pointee. The C side
 //!   routinely mutates through both `const T*` and `T*`; without `UnsafeCell`,
 //!   deriving a `*mut` from `&Foo` and letting FFI write through it is UB
@@ -26,16 +26,14 @@
 //!   `unsafe impl Send/Sync for Foo {}` next to the macro call.
 //! * `PhantomPinned` → **`!Unpin`**: the foreign object's address is its
 //!   identity; it must never be moved by Rust.
-//! * `[u8; 0]` → zero-sized, align-1, so `&Foo` carries no
-//!   `dereferenceable(N)` obligation (N = 0) and a non-null `*mut Foo` is
-//!   always valid to reborrow.
+//! * `[usize; 0]` → zero-sized, and pointer-aligned so that LLVM can remove checks of a pointer's low tag bits.
 #![no_std]
 
 /// Declare one or more opaque FFI handle types. See the [crate] docs for the
 /// auto-trait / ABI rationale.
 ///
 /// ```ignore
-/// bun_opaque::opaque_ffi! {
+/// bun_opaque::opaque_handle! {
 ///     pub struct Foo;
 /// }
 /// ```
@@ -43,48 +41,7 @@
 /// Every generated type gets an `as_mut_ptr(&self) -> *mut Self` accessor that
 /// derives an interior-mutable FFI pointer from a shared borrow; prefer it over
 /// reaching into `_p` directly.
-#[macro_export]
-macro_rules! opaque_ffi {
-    ($( $(#[$m:meta])* $v:vis struct $name:ident; )+) => {$(
-        $(#[$m])*
-        #[repr(C)]
-        $v struct $name {
-            _p: ::core::cell::UnsafeCell<[u8; 0]>,
-            _m: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
-        }
-        impl $name {
-            /// Safe `*const Self → &Self` for an opaque ZST handle. See
-            /// [`bun_opaque::opaque_deref`](crate::opaque_deref) for the
-            /// soundness proof; panics on null.
-            #[inline(always)]
-            pub fn opaque_ref<'a>(p: *const Self) -> &'a Self {
-                $crate::opaque_deref(p)
-            }
-            /// Safe `*mut Self → &mut Self` for an opaque ZST handle. See
-            /// [`bun_opaque::opaque_deref_mut`](crate::opaque_deref_mut) for
-            /// the soundness proof; panics on null.
-            #[inline(always)]
-            pub fn opaque_mut<'a>(p: *mut Self) -> &'a mut Self {
-                $crate::opaque_deref_mut(p)
-            }
-            /// `&self → *mut Self` for FFI calls that take a non-const handle.
-            ///
-            /// Sound because `_p: UnsafeCell<_>` sits at offset 0 of this
-            /// `#[repr(C)]` ZST, so `UnsafeCell::get()` yields `self`'s own
-            /// address with **write** provenance from a shared borrow — the
-            /// sanctioned interior-mutability route, vs. the UB-under-Stacked-
-            /// Borrows `&T as *const T as *mut T` cast. The C/C++ side may
-            /// freely mutate the real allocation through the returned pointer;
-            /// `&Self` covers zero Rust-visible bytes so cannot alias it.
-            #[inline(always)]
-            pub fn as_mut_ptr(&self) -> *mut Self {
-                self._p.get().cast::<Self>()
-            }
-        }
-    )+};
-}
-
-/// [`opaque_ffi!`] without the constructors, and pointer-aligned so that [`opaque_deref`] rejects it too.
+/// A `&Foo` implies a live object, so this crate has no safe way to create one from a raw pointer.
 #[macro_export]
 macro_rules! opaque_handle {
     ($( $(#[$m:meta])* $v:vis struct $name:ident; )+) => {$(
@@ -95,6 +52,15 @@ macro_rules! opaque_handle {
             _m: ::core::marker::PhantomData<(*mut u8, ::core::marker::PhantomPinned)>,
         }
         impl $name {
+            /// `&self → *mut Self` for FFI calls that take a non-const handle.
+            ///
+            /// Sound because `_p: UnsafeCell<_>` sits at offset 0 of this
+            /// `#[repr(C)]` ZST, so `UnsafeCell::get()` yields `self`'s own
+            /// address with **write** provenance from a shared borrow — the
+            /// sanctioned interior-mutability route, vs. the UB-under-Stacked-
+            /// Borrows `&T as *const T as *mut T` cast. The C/C++ side may
+            /// freely mutate the real allocation through the returned pointer;
+            /// `&Self` covers zero Rust-visible bytes so cannot alias it.
             #[inline(always)]
             pub fn as_mut_ptr(&self) -> *mut Self {
                 self._p.get().cast::<Self>()
@@ -230,70 +196,6 @@ macro_rules! assert_ffi_discr {
     };
 }
 
-/// Safe `*const T → &T` for a `#[repr(C)]` zero-sized, align-1 opaque FFI
-/// handle (the body emitted by [`opaque_ffi!`]).
-///
-/// Soundness: a ZST occupies zero bytes, so dereferencing reads/writes
-/// nothing — `dereferenceable(0)` is satisfied by **any** non-null, well-
-/// aligned address, and align-1 makes every address well-aligned. The
-/// `UnsafeCell<[u8; 0]>` body makes the type `!Freeze`, so `&T` carries no
-/// `readonly`/`noalias` and the C/C++ owner may freely mutate the real object
-/// behind the pointer without violating Rust's aliasing model. The only
-/// remaining validity invariant for a reference is *non-null*, which is
-/// `assert!`ed (not `debug_assert!`ed — this is a safe fn reachable from safe
-/// code with arbitrary raw pointers, so null must panic, never UB).
-///
-/// Both the ZST and align-1 requirements are enforced at *compile time* via
-/// `const { assert! }`, so a non-opaque `T` is a build error at the
-/// monomorphisation site rather than runtime UB.
-///
-/// This is the single audited `unsafe` that backs every
-/// `Type::opaque_ref(ptr)` call generated by the macro (S008).
-#[inline(always)]
-pub fn opaque_deref<'a, T>(p: *const T) -> &'a T {
-    const {
-        assert!(
-            ::core::mem::size_of::<T>() == 0,
-            "opaque_deref: T must be a ZST"
-        )
-    };
-    const {
-        assert!(
-            ::core::mem::align_of::<T>() == 1,
-            "opaque_deref: T must be align-1"
-        )
-    };
-    let p = ::core::ptr::NonNull::new(p.cast_mut()).unwrap_or_else(|| null_handle());
-    // SAFETY: per the const-asserts above `T` is size-0 align-1, so any
-    // non-null `p` (established above) is dereferenceable
-    // for zero bytes and the resulting `&T` covers no memory → cannot alias
-    // any Rust-visible bytes.
-    unsafe { p.as_ref() }
-}
-
-/// Safe `*mut T → &mut T` for a `#[repr(C)]` zero-sized, align-1 opaque FFI
-/// handle. See [`opaque_deref`] for the full soundness argument; the `&mut`
-/// case additionally relies on the ZST property to discharge `noalias` (a
-/// mutable borrow of zero bytes cannot overlap any other borrow).
-#[inline(always)]
-pub fn opaque_deref_mut<'a, T>(p: *mut T) -> &'a mut T {
-    const {
-        assert!(
-            ::core::mem::size_of::<T>() == 0,
-            "opaque_deref_mut: T must be a ZST"
-        )
-    };
-    const {
-        assert!(
-            ::core::mem::align_of::<T>() == 1,
-            "opaque_deref_mut: T must be align-1"
-        )
-    };
-    let p = ::core::ptr::NonNull::new(p).unwrap_or_else(|| null_handle());
-    // SAFETY: non-null established above. See `opaque_deref`; zero-byte `&mut` cannot alias.
-    unsafe { &mut *p.as_ptr() }
-}
-
 /// `core`-only FFI slice/string primitives shared between `bun_core::ffi` and
 /// the freestanding `bun_shim_impl` PE. Lives here (not `bun_core`) because
 /// `bun_core` carries `#[no_mangle]` C-ABI exports that become unsatisfiable
@@ -379,13 +281,4 @@ pub mod ffi {
             unsafe { core::slice::from_raw_parts_mut(ptr, len) }
         }
     }
-}
-
-/// One shared, argument-free panic for the null checks above: thousands of
-/// call sites inline `opaque_deref`, and a `#[track_caller]` `expect` would
-/// give each its own message/location setup.
-#[cold]
-#[inline(never)]
-fn null_handle() -> ! {
-    panic!("opaque_deref: null FFI handle");
 }

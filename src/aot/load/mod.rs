@@ -1,5 +1,6 @@
 pub(crate) mod asked_by_test_runner;
 pub(crate) mod builtin_uses;
+mod bun_run_parser;
 pub(crate) mod bundled_commonjs;
 pub(crate) mod compiler_declarations;
 pub(crate) mod contents;

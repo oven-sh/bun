@@ -1,6 +1,6 @@
 use super::inputs::{
-    DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LinkForm, PathInPlace, PathState,
-    StoredByMocks, TrieNode,
+    DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LastLink, LinkForm, PathInPlace,
+    PathState, StoredByMocks, TrieNode,
 };
 use super::{Constant, slice_in};
 use crate::atom::Atom;
@@ -107,8 +107,10 @@ impl<'s> FoldInputs<'s> {
         Some(PathState {
             node: Some(node),
             has_optional_link: false,
-            ends_with_index: false,
-            is_dropped: self.nodes[node as usize].ends_dropped_path,
+            last_link: match self.nodes[node as usize].ends_dropped_path {
+                true => LastLink::DroppedName,
+                false => LastLink::Name,
+            },
             has_dynamic_root: false,
         })
     }
@@ -117,15 +119,19 @@ impl<'s> FoldInputs<'s> {
         let parent = state.node;
         let node = parent.and_then(|parent| find_node(self.nodes[parent as usize].edges, name));
         let has_optional_link = state.has_optional_link || form.is_in_optional_chain;
-        let ends_with_index = form.is_index && !self.has_names_for_brackets;
         let ends_dropped_path = !has_optional_link
             && node.is_some_and(|node| self.nodes[node as usize].ends_dropped_path);
-        let is_dropped = !ends_with_index && (state.is_dropped || ends_dropped_path);
-        (node.is_some() || is_dropped).then_some(PathState {
+        let last_link = if form.is_index && !self.has_names_for_brackets {
+            LastLink::Index
+        } else if state.is_dropped() || ends_dropped_path {
+            LastLink::DroppedName
+        } else {
+            LastLink::Name
+        };
+        (node.is_some() || last_link == LastLink::DroppedName).then_some(PathState {
             node,
             has_optional_link,
-            ends_with_index,
-            is_dropped,
+            last_link,
             has_dynamic_root: state.has_dynamic_root,
         })
     }
@@ -137,7 +143,8 @@ impl<'s> FoldInputs<'s> {
             value,
             DefineValue::RuntimeValue(_) | DefineValue::RuntimeConstant(_)
         );
-        if (state.has_optional_link || state.ends_with_index) && !is_there_in_every_run {
+        if (state.has_optional_link || state.last_link == LastLink::Index) && !is_there_in_every_run
+        {
             return None;
         }
         match value {

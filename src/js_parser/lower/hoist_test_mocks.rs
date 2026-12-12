@@ -3,6 +3,7 @@
 
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::Data as ExprData;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Ref, S, Stmt};
 use bun_collections::VecExt;
@@ -59,7 +60,7 @@ pub(crate) fn drop_namespace_of_lowered_callee(
     is_lowered
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Picks the transpiler cache key, so `bun test` and `bun run` have to compute the same answer.
     pub(crate) fn uses_test_api(&self) -> bool {
         self.has_hoisted_mock_stmt
@@ -89,7 +90,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     /// Vitest finishes running each import before it starts the next. Static imports are all linked before any of them
     /// runs, and once a module is linked the only way to mock it is to overwrite its exports.
     fn runs_imports_in_turn(&self, stmts: &[Stmt]) -> bool {
-        self.options.features.is_test_entry_point
+        self.options.features.test_role == TestRunRole::EntryPoint
             && self.has_globals_of_vitest()
             && stmts
                 .iter()
@@ -237,7 +238,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     #[optimize(size)]
     pub(crate) fn plan_mock_hoisting(&mut self, stmts: &[Stmt]) -> Option<&'a [MockHoistOrder]> {
         self.has_hoisted_mock_stmt = stmts.iter().any(|stmt| self.is_hoisted_mock_stmt(stmt));
-        if !self.options.features.inject_jest_globals
+        if !self.options.features.test_role.injects_globals()
             || !(self.has_hoisted_mock_stmt || self.runs_imports_in_turn(stmts))
         {
             return None;
@@ -300,16 +301,14 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         if import.star_name_loc.is_empty() && bindings().next().is_some() {
             self.temp_ref_count += 1;
             let namespace = &mut self.symbols[import.namespace_ref.inner_index() as usize];
-            namespace.original_name = js_ast::StoreStr::new(
-                bun_alloc::arena_format!(
-                    in self.arena,
-                    "{}${}",
-                    bstr::BStr::new(namespace.original_name.slice()),
-                    self.temp_ref_count
-                )
-                .into_bump_str()
-                .as_bytes(),
-            );
+            namespace.original_name = bun_alloc::arena_format!(
+                in self.arena,
+                "{}${}",
+                bstr::BStr::new(namespace.original_name),
+                self.temp_ref_count
+            )
+            .into_bump_str()
+            .as_bytes();
         }
         for (ref_, alias) in bindings() {
             self.symbols[ref_.inner_index() as usize].namespace_alias =
@@ -428,7 +427,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     /// Splits `return vi.importActual("./a")` into `const value = vi.importActual("./a"); return value`. Returns the first statement.
     pub(crate) fn keep_frame_for_returned_call(&mut self, returned: &mut Expr) -> Option<Stmt> {
         if self.is_control_flow_dead
-            || !self.options.features.inject_jest_globals
+            || !self.options.features.test_role.injects_globals()
             || !returned.any_in_tail_position(&mut |last| {
                 matches!(&last.data, ExprData::ECall(call) if self.reads_frame_of_caller(call))
             })

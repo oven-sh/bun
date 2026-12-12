@@ -745,8 +745,7 @@ impl CreateCommand {
                     package_json_contents.list.as_slice(),
                 );
 
-                // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-                let log: &mut bun_ast::Log = unsafe { ctx.log_mut() };
+                let log = ctx.log;
                 let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
                 let parsed = match JSON::parse_package_json_utf8_with_opts(
                     JSON::JSONOptions {
@@ -759,7 +758,7 @@ impl CreateCommand {
                 ) {
                     Ok(r) => r,
                     Err(_) => {
-                        if log.errors > 0 {
+                        if log.has_errors() {
                             let _ = log.print(Output::error_writer());
                         }
                         break 'process_package_json;
@@ -772,7 +771,7 @@ impl CreateCommand {
                     break 'process_package_json;
                 }
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
 
                     break 'process_package_json;
@@ -1495,18 +1494,15 @@ impl Example {
             repository = &repository[0..i];
         }
 
-        let name = format_args!(
+        let mut name = Vec::new();
+        let _ = bun_core::write_pretty!(
+            name,
+            Output::enable_ansi_colors_stderr(),
             "<d>[github] <b>GET<r> <blue>{}/{}<r>",
             bstr::BStr::new(owner),
-            bstr::BStr::new(repository),
+            bstr::BStr::new(repository)
         );
-        refresher
-            .root()
-            .set_name(&if Output::enable_ansi_colors_stdout() {
-                Output::pretty_fmt::<true>(name)
-            } else {
-                Output::pretty_fmt::<false>(name)
-            });
+        refresher.root().set_name(&name);
         refresher.refresh();
 
         let mut github_api_domain: &[u8] = b"api.github.com";
@@ -1560,7 +1556,6 @@ impl Example {
             })?;
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
         let mut mutable = MutableString::default();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1569,7 +1564,6 @@ impl Example {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1642,17 +1636,12 @@ impl Example {
             &url_buf[..written]
         });
 
-        let mut http_proxy: Option<URL<'static>> = env_loader
-            .get_http_proxy_for(&api_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         let mut async_http = HTTP::AsyncHTTP::init_sync(
             HTTP::Method::GET,
             api_url,
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1674,8 +1663,7 @@ impl Example {
         refresher.refresh();
         bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(b"package.json", mutable.list.as_slice());
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
         let expr = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
@@ -1683,7 +1671,7 @@ impl Example {
                 refresher.end();
                 refresher.refresh();
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
                     bun_core::pretty_errorln!(
@@ -1695,7 +1683,7 @@ impl Example {
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             refresher.end();
             refresher.refresh();
 
@@ -1726,10 +1714,6 @@ impl Example {
 
         let parsed_tarball_url = URL::parse(tarball_url);
 
-        http_proxy = env_loader
-            .get_http_proxy_for(&parsed_tarball_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         refresher.maybe_refresh();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1738,7 +1722,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1770,8 +1753,6 @@ impl Example {
         progress: Option<&mut Progress>,
     ) -> crate::Result<Vec<Example>> {
         let url = URL::parse(Self::EXAMPLES_URL);
-        let http_proxy = env_loader.get_http_proxy_for(&url);
-
         // Never freed because the returned `Example` names borrow from the body.
         let mutable: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::default());
@@ -1786,7 +1767,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1827,12 +1807,11 @@ impl Example {
         let source = bun_ast::Source::init_path_string(b"examples.json", mutable.list.as_slice());
         // Process-lifetime: the examples borrow from it.
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let examples_object = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
             Err(err) => {
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
                     bun_core::pretty_errorln!(
@@ -1844,7 +1823,7 @@ impl Example {
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             let _ = log.print(Output::error_writer());
             Global::exit(1);
         }

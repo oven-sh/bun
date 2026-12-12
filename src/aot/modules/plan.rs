@@ -27,12 +27,12 @@ use bun_ast::Loader;
 use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
 use bun_sema::components::strongly_connected_components;
-use bun_sema::hir::{ExprId, FnId, ImportEqualsId, StmtId};
+use bun_sema::hir::{ExprId, FnId, ImportEqualsId, PatId, StmtId};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -199,7 +199,7 @@ fn find_ways(
         let leads_to_ring = is_ring || imported().any(|it| ways[it.idx()].leads_to_ring);
         for &file in ring {
             let mut distinct = by_importer[file].clone();
-            distinct.sort_unstable();
+            distinct.sort_numbers();
             distinct.dedup();
             let way = &mut ways[file];
             way.targets_below = below;
@@ -675,6 +675,13 @@ fn find_files_that_lead_to(
     leads_there
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PlanStage {
+    Open,
+    HoldersSettled,
+    Finished,
+}
+
 pub(super) struct Plan {
     order: OrderParts,
     inner_callbacks: Vec<FnId>,
@@ -722,6 +729,7 @@ pub(super) struct Plan {
     may_be_reevaluated: Vec<bool>,
     has_es_module_that_runs_again: Vec<bool>,
     replaced_variables: Vec<Sym>,
+    functions_given_namespaces: Option<Vec<Sym>>,
     makers_of_imported_requires: Vec<FileId>,
     erased_statements: Vec<(FileId, StmtId)>,
     pub named_members: FxHashMap<(ModuleRef, Atom), NamedMember<ImportBinding>>,
@@ -730,14 +738,13 @@ pub(super) struct Plan {
     final_requests: Vec<ModuleRequest>,
     final_ranges: FxHashMap<ModuleRef, Range<u32>>,
     final_checks: FxHashMap<FileId, Vec<(SyntheticExportId, ModuleFailureId)>>,
-    pub is_finished: bool,
-    pub(super) are_holders_settled: bool,
+    pub(super) stage: PlanStage,
     pub(super) test_run: crate::test_runs::TestRunPlan,
 }
 
 impl Plan {
     pub(super) fn new(order: OrderParts, mut erased_statements: Vec<(FileId, StmtId)>) -> Plan {
-        erased_statements.sort_unstable();
+        erased_statements.sort_numbers();
         let inner_modules = order.numbers.inner_modules().iter();
         Plan {
             inner_callbacks: inner_modules.map(|inner| inner.1).collect(),
@@ -772,7 +779,7 @@ impl Plan {
             is_imported_with_other_extension: vec![false; order.numbers.len()],
             is_imported_as_directory: vec![false; order.numbers.len()],
             may_evict_every_module: false,
-            named_by_copies: NamedByCopies::default(),
+            named_by_copies: NamedByCopies::Files(Vec::new()),
             reaches_entries_of_cache: None,
             library_modules_stored_in_cache: Vec::new(),
             asks_loader_functions: false,
@@ -783,6 +790,7 @@ impl Plan {
             may_be_reevaluated: vec![false; order.numbers.len()],
             has_es_module_that_runs_again: vec![false; order.numbers.len()],
             replaced_variables: Vec::new(),
+            functions_given_namespaces: None,
             makers_of_imported_requires: Vec::new(),
             order,
             erased_statements,
@@ -792,15 +800,13 @@ impl Plan {
             final_requests: Vec::new(),
             final_ranges: FxHashMap::default(),
             final_checks: FxHashMap::default(),
-            is_finished: false,
-            are_holders_settled: false,
+            stage: PlanStage::Open,
             test_run: crate::test_runs::TestRunPlan::default(),
         }
     }
 
     pub(super) fn reopen(&mut self) {
-        self.is_finished = false;
-        self.are_holders_settled = false;
+        self.stage = PlanStage::Open;
     }
 
     fn has(&self, set: &[bool], module: ModuleRef) -> bool {
@@ -926,13 +932,13 @@ impl Plan {
     }
 
     pub(super) fn set_replaced_variables(&mut self, mut variables: Vec<Sym>) {
-        variables.sort_unstable();
+        variables.sort_numbers();
         variables.dedup();
         self.replaced_variables = variables;
     }
 
     pub(super) fn set_makers_of_imported_requires(&mut self, mut makers: Vec<FileId>) {
-        makers.sort_unstable();
+        makers.sort_numbers();
         makers.dedup();
         self.makers_of_imported_requires = makers;
     }
@@ -1113,6 +1119,21 @@ impl ModuleGraph {
         self.holder(file, symbol).is_some().then_some(module)
     }
 
+    /// Sorted. `names.name` with `const names = await import("./module")`, where the name is a variable of the module.
+    pub fn members_of_import_calls(&self, file: FileId) -> &[ExprId] {
+        &self.row(file).members_of_import_calls
+    }
+
+    /// A file that an `import()` of `file` loads, and the file that declares a variable which is read off the result.
+    pub fn owners_behind_import_calls(&self, file: FileId) -> &[(FileId, FileId)] {
+        (self.find_row(file)).map_or(&[], |row| &row.owners_behind_import_calls)
+    }
+
+    /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
+    pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
+        find(&self.row(file).patterns_of_import_calls, pattern)
+    }
+
     pub fn destructured_holders(
         &self,
         file: FileId,
@@ -1199,7 +1220,7 @@ impl ModuleGraph {
             };
         };
         let accessed = find(&row.accessed, access)?;
-        self.finish_member(accessed.module, binding, accessed.is_imported)
+        self.finish_member(accessed.module, binding, accessed.request_kind)
     }
 
     pub fn member_behind_getters(
@@ -1209,7 +1230,7 @@ impl ModuleGraph {
     ) -> Option<MemberBehindGetters> {
         let accessed = find(&self.row(file).accessed, access)?;
         let (mut module, mut name) = (accessed.module, accessed.name);
-        if accessed.is_imported
+        if accessed.request_kind == ModuleRequestKind::Import
             || self.shape(module) != Shape::Value
             || !self.runs_body_once(ModuleRef::File(file))
         {
@@ -1228,11 +1249,11 @@ impl ModuleGraph {
             }
             let getter = self.commonjs().read_getter(module, name)?;
             let (source, name_there) = match getter.target {
-                AliasTarget::Binding(symbol) => {
+                AliasTarget::Binding { symbol, .. } => {
                     let member = Member::Binding(symbol);
                     return Some(MemberBehindGetters { holders, member });
                 }
-                AliasTarget::Member { module, name } => (module, name),
+                AliasTarget::Member { module, name, .. } => (module, name),
             };
             holders.push(Sym {
                 file,
@@ -1285,7 +1306,9 @@ impl ModuleGraph {
     pub fn member_named(&self, module: ModuleRef, name: Atom) -> Option<Member> {
         match self.plan.named_members.get(&(module, name)) {
             Some(&NamedMember::Fixed(member)) => Some(self.finish_fixed_member(module, member)),
-            Some(&NamedMember::Binding(binding)) => self.finish_member(module, binding, false),
+            Some(&NamedMember::Binding(binding)) => {
+                self.finish_member(module, binding, ModuleRequestKind::Require)
+            }
             None => {
                 let variable = self.variable_of(module, name)?;
                 Some(self.commonjs().required_member(module, variable))
@@ -1320,7 +1343,7 @@ impl ModuleGraph {
         &self,
         accessed: ModuleRef,
         binding: ImportBinding,
-        is_imported: bool,
+        request_kind: ModuleRequestKind,
     ) -> Option<Member> {
         let is_es_module = match self.shape(accessed) {
             Shape::EsModule => true,
@@ -1335,9 +1358,9 @@ impl ModuleGraph {
                 }
             }
             ImportBinding::Synthetic(_) if is_es_module => None,
-            ImportBinding::Synthetic(variable) => Some(match is_imported {
-                true => self.commonjs().imported_member(variable),
-                false => self.commonjs().required_member(accessed, variable),
+            ImportBinding::Synthetic(variable) => Some(match request_kind {
+                ModuleRequestKind::Import => self.commonjs().imported_member(variable),
+                ModuleRequestKind::Require => self.commonjs().required_member(accessed, variable),
             }),
             _ => None,
         }
@@ -1775,6 +1798,16 @@ impl ModuleGraph {
         self.plan.computed_names_ask_loader_functions
     }
 
+    /// The functions, sorted, that get the object of their module where they are called off it. No others do.
+    pub fn set_functions_given_namespaces(&mut self, functions: Vec<Sym>) {
+        self.plan.functions_given_namespaces = Some(functions);
+    }
+
+    pub fn is_given_namespace(&self, function: Sym) -> bool {
+        let given = self.plan.functions_given_namespaces.as_ref();
+        given.is_none_or(|given| given.binary_search(&function).is_ok())
+    }
+
     pub fn set_computed_names_ask_loader_functions(&mut self) {
         self.plan.computed_names_ask_loader_functions = true;
     }
@@ -1816,7 +1849,7 @@ impl ModuleGraph {
     }
 
     pub fn finish_plan(&mut self, in_parallel: InParallel<'_>) {
-        if self.plan.is_finished {
+        if self.plan.stage == PlanStage::Finished {
             return;
         }
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1838,7 +1871,7 @@ impl ModuleGraph {
             || self.plan.exposes_global_object.contains(&true)
             || self.plan.may_mock_every_module
             || self.plan.may_be_mocked.contains(&true);
-        self.plan.is_finished = true;
+        self.plan.stage = PlanStage::Finished;
     }
 
     pub(super) fn settle_holders(&mut self) {
@@ -1853,7 +1886,7 @@ impl ModuleGraph {
         for (holder, needs_object) in holders.zip(needs_object) {
             holder.is_needed_as_value |= needs_object;
         }
-        self.plan.are_holders_settled = true;
+        self.plan.stage = self.plan.stage.max(PlanStage::HoldersSettled);
     }
 
     fn settle_checks(
@@ -1926,7 +1959,7 @@ impl ModuleGraph {
 
     pub fn find_check_of_copy_that_nothing_stores(&self) -> Option<(FileId, ModuleRef)> {
         let mut roots: Vec<FileId> = self.plan.final_checks.keys().copied().collect();
-        roots.sort_unstable();
+        roots.sort_numbers();
         roots.retain(|&root| !self.is_loaded_by_loader(ModuleRef::File(root)));
         roots.into_iter().find_map(|root| {
             let requests = self.requests_of(ModuleRef::File(root)).iter();
@@ -1949,7 +1982,7 @@ impl ModuleGraph {
         let ModuleRef::File(target) = request.target else {
             return None;
         };
-        let is_followed = request.kind == ModuleRequestKind::Import
+        let is_followed = request.kind() == ModuleRequestKind::Import
             && (self.is_code_of_program(request.target)
                 || self.plan.order.makes_values_at_load[target.idx()])
             && (!self.is_left_out(request.target) || self.is_placeholder(target));
@@ -2103,7 +2136,7 @@ impl ModuleGraph {
         };
         let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
         let mut walks: Vec<(FileId, bool)> = prefixes.iter().filter_map(Prefix::walk).collect();
-        walks.sort_unstable();
+        walks.sort_numbers();
         walks.dedup();
         let parts: Vec<&[(FileId, bool)]> = walks
             .chunks(walks.len().div_ceil(MOST_PARTS).max(16))
@@ -2175,12 +2208,12 @@ impl ModuleGraph {
             }
             let written = self.requests(file);
             let has_facade = |request: &ModuleRequest| {
-                request.kind == ModuleRequestKind::Import && self.facade(request.target).is_some()
+                request.kind() == ModuleRequestKind::Import && self.facade(request.target).is_some()
             };
             if requests.len() == start && !written.iter().any(has_facade) {
                 continue;
             }
-            requests.extend(written.iter().map(|&written| match written.kind {
+            requests.extend(written.iter().map(|&written| match written.kind() {
                 ModuleRequestKind::Import => ModuleRequest {
                     target: self.facade(written.target).unwrap_or(written.target),
                     ..written

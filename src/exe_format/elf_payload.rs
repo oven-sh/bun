@@ -785,7 +785,7 @@ mod tests {
     use bun_core::slice_to_nul;
 
     use super::*;
-    use crate::cut_model::{CutCapacity, RemovableBytes};
+    use crate::cut_model::{Contents, CutCapacity, RemovableBytes};
     use crate::elf_ranges::tests::{HEADERS_WITH_ONE_CUT, limit_header_room, toy_elf};
     use crate::elf_ranges::{cut_model, remove_ranges, reserve_payload_segments};
     use crate::image::{AddressRange, Architecture, ImageEditor, ImageError};
@@ -868,7 +868,7 @@ mod tests {
 
     fn remove(elf: &mut Vec<u8>, cut: AddressRange) -> AddressRange {
         let mut editor = ImageEditor::open(elf).unwrap();
-        editor.remove_ranges(&[cut]).unwrap();
+        editor.remove_ranges(&[cut], &[]).unwrap();
         cut
     }
 
@@ -1254,7 +1254,7 @@ mod tests {
 
                 let removable = [beside, apart].map(|range| RemovableBytes {
                     range,
-                    is_code: true,
+                    contents: Contents::Code,
                     can_be_cut: true,
                     can_be_filled: true,
                 });

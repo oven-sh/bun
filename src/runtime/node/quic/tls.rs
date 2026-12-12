@@ -5,9 +5,10 @@ use bun_boringssl_sys as ssl;
 use bun_core::SensitiveCString;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 pub(super) struct TlsConfig {
-    pub is_server: bool,
+    pub role: TlsRole,
     pub alpn: Vec<u8>,
     /// Ends with a NUL.
     pub servername: Vec<u8>,
@@ -108,20 +109,19 @@ fn tls13_policy_for_ciphers(ciphers: &[u8]) -> Option<c_int> {
 }
 
 impl TlsConfig {
-    pub(super) fn from_js(
-        global: &JSGlobalObject,
-        tls: JSValue,
-        is_server: bool,
-    ) -> JsResult<Self> {
+    pub(super) fn from_js(global: &JSGlobalObject, tls: JSValue, role: TlsRole) -> JsResult<Self> {
         let mut given = bun_http::ssl_config::Builder::default();
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
         {
-            given.ca = Some(c_strings(&collect_pem(global, v)?).collect());
+            let certificates = collect_pem(global, v)?;
+            given.ca = Some(bun_http::ssl_config::CertificateList::new(
+                certificates.iter().map(Vec::as_slice),
+            ));
         }
-        let trust = global.bun_vm().tls_config(given, is_server);
+        let trust = global.bun_vm().tls_config(given, role);
         let mut config = TlsConfig {
-            is_server,
+            role,
             alpn: Vec::new(),
             // As in Node: https://github.com/nodejs/node/blob/v26.5.0/src/quic/tlscontext.h#L182
             servername: b"localhost\0".to_vec(),
@@ -249,7 +249,7 @@ fn client_session_id_context(
 /// Returns the session of the lsquic conn that owns `ssl`, which must be live.
 unsafe fn session_of<'a>(ssl: *const ssl::SSL) -> Option<&'a super::session::QuicSession> {
     // SAFETY: lsquic keeps the SSL -> conn link for as long as the SSL lives.
-    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) }?;
+    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl) }?;
     let ctx = bun_lsquic_sys::lsquic_conn_get_ctx(conn);
     // SAFETY: the ctx of a conn is null or its session (`NqVtable`).
     unsafe { ctx.cast::<super::session::QuicSession>().as_ref() }
@@ -332,7 +332,7 @@ impl TlsContext {
             ..Default::default()
         };
         let session_id_context =
-            (!config.is_server).then(|| client_session_id_context(&options, config));
+            (config.role == TlsRole::Client).then(|| client_session_id_context(&options, config));
         let built = match &session_id_context {
             Some(id) => options.create_ssl_context_with_digest(id, &mut err),
             None => options.create_ssl_context(&mut err),
@@ -373,7 +373,7 @@ impl TlsContext {
             if config.keylog {
                 ssl::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
-            if config.is_server {
+            if config.role == TlsRole::Server {
                 ssl::SSL_CTX_set_select_certificate_cb(ctx, Some(client_hello_cb));
                 if config.verify_client {
                     // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
@@ -454,9 +454,9 @@ impl TlsContext {
     }
 }
 
-pub(super) fn negotiated_alpn(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
-    let alpn = ssl.alpn_selected();
-    (!alpn.is_empty()).then(|| alpn.to_vec())
+pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    let alpn = ssl.alpn_selected_to_vec();
+    (!alpn.is_empty()).then_some(alpn)
 }
 
 unsafe extern "C" {
@@ -508,9 +508,8 @@ pub(super) fn ephemeral_key_info(
 }
 
 pub(super) fn local_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
-    // The context parses its leaf once, but `SSL_get_certificate` parses a copy for each SSL.
-    // SAFETY: returns a borrowed X509 owned by `ssl`'s context.
-    let cert = unsafe { ssl::SSL_CTX_get0_certificate(ssl::SSL_get_SSL_CTX(ssl)).as_ref() }?;
+    // SAFETY: `SSL` is zero-sized, and the certificate is encoded before another call can change `ssl`.
+    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(unsafe { &mut *ssl.as_mut_ptr() })?;
     Some(cert.to_der()?.to_vec())
 }
 

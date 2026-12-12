@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
 use bun_bundler::options::ModuleType;
@@ -29,7 +30,7 @@ use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
-use crate::resolved_source::PrintedAst;
+use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use crate::saved_source_map::SavedSourceMap;
@@ -558,10 +559,10 @@ impl TranspilerJob {
 
         let mut cache = RuntimeTranspilerCache::default();
 
-        let mut log = bun_ast::Log::init();
-        let mut log_clone_guard = scopeguard::guard((&mut this.log, &mut log), |(dst, src)| {
+        let log = bun_ast::Log::init();
+        let _log_clone_guard = scopeguard::guard(&mut this.log, |dst| {
             *dst = bun_ast::Log::init();
-            src.append_to(dst);
+            log.append_to(dst);
         });
 
         // The whole Transpiler is copied by value here.
@@ -572,13 +573,13 @@ impl TranspilerJob {
         // outlives this stack frame; `vm.transpiler` is not concurrently mutated.
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
+        // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.
         let mut transpiler_storage =
             core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
         transpiler.set_arena(&arena);
-        transpiler.set_log(&raw mut *log_clone_guard.1);
-        // Note: the resolver already shares opts with the parent
-        // Transpiler via raw pointer; set_arena/set_log keep them in sync.
+        transpiler.resolver.log = &log;
+        transpiler.resolver.package_manager_log = None;
 
         let hash = Watcher::get_hash(path.text);
 
@@ -605,8 +606,10 @@ impl TranspilerJob {
             _ => ModuleType::Unknown,
         };
 
+        let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena: &arena,
+            log: &log,
             path,
             loader,
             dirname_fd: Fd::INVALID,
@@ -619,11 +622,14 @@ impl TranspilerJob {
             experimental_decorators: transpiler.options.experimental_decorators,
             use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
             virtual_source: None,
+            data_url_body: Some(&mut data_url_body),
             replace_exports: Default::default(),
             dont_bundle_twice: true,
             allow_commonjs: true,
-            inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
-            is_test_entry_point: false,
+            test_role: match transpiler.options.rewrite_jest_for_tests {
+                true => TestRunRole::Import,
+                false => TestRunRole::None,
+            },
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main
@@ -656,8 +662,7 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
-        let parse_result = transpiler
-            .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None);
+        let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
         if let Some(watcher) = &transpiler.resolver.watcher
             && input_file.is_some()
@@ -668,7 +673,8 @@ impl TranspilerJob {
             let _ = watcher.add_file(input_file, path.text, hash);
         }
 
-        let Some(mut parse_result) = parse_result else {
+        // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
+        let Some(mut parse_result) = ({ parse_result }) else {
             this.parse_error = Some(crate::CrateError::ParseError);
             return;
         };
@@ -742,7 +748,9 @@ impl TranspilerJob {
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.
-                if replacement.node_builtin && import_record.kind == bun_ast::ImportKind::Dynamic {
+                if replacement.is_node_builtin()
+                    && import_record.kind == bun_ast::ImportKind::Dynamic
+                {
                     continue;
                 }
                 import_record.path.text = replacement.path.as_bytes();
@@ -777,10 +785,10 @@ impl TranspilerJob {
         }
 
         let printed_ast = PrintedAst::new(&parse_result.ast);
-        let is_commonjs_module = printed_ast.is_commonjs_module;
+        let system = printed_ast.system;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
-                && !is_commonjs_module
+                && system == ModuleSystem::Esm
                 && loader.is_java_script_like()
             {
                 Some(analyze_transpiled_module::ModuleInfo::create(
@@ -816,6 +824,7 @@ impl TranspilerJob {
                 module_info.as_deref_mut(),
             )
         };
+        drop(data_url_body);
         if let Err(err) = print_result {
             drop(module_info);
             this.parse_error = Some(err.into());

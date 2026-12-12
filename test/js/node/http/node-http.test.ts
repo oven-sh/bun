@@ -47,6 +47,7 @@ import { connect as tlsConnect } from "node:tls";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import tunnel from "tunnel";
+import { reservedPort } from "../../../_util/reserved-port";
 import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
@@ -473,10 +474,10 @@ describe("node:http", () => {
       const server = createServer();
       try {
         const controller = new AbortController();
+        const port = await reservedPort();
         await new Promise<void>(resolve =>
-          server.listen({ port: 0, host: "127.0.0.1", signal: controller.signal }, resolve),
+          server.listen({ port, host: "127.0.0.1", signal: controller.signal }, resolve),
         );
-        const { port } = server.address() as AddressInfo;
         const closed = once(server, "close");
 
         controller.abort();
@@ -568,7 +569,16 @@ describe("node:http", () => {
       expect((server1.address() as AddressInfo).port).not.toBe((server2.address() as AddressInfo).port);
     });
 
-    // Node reports ENOTSUP for reusePort on Windows.
+    // Node reports ENOTSUP there.
+    it.if(isWindows)("listen({ reusePort: true }) keeps the port to itself on Windows", async () => {
+      await using first = createServer();
+      const second = createServer();
+      await once(first.listen({ port: 0, host: "127.0.0.1", reusePort: true }), "listening");
+      const { port } = first.address() as AddressInfo;
+      const [err] = await once(second.listen({ port, host: "127.0.0.1", reusePort: true }), "error");
+      expect(err.code).toBe("EADDRINUSE");
+    });
+
     it.skipIf(isWindows)("listen({ reusePort: true }) lets two servers share a port", async () => {
       await using first = createServer();
       await using second = createServer();

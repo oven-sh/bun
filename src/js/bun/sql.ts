@@ -1,3 +1,4 @@
+import type { DefinedOptions } from "internal/sql/options";
 import type { PooledConnection as ServerConnection } from "internal/sql/pool";
 import type { BaseQueryHandle } from "internal/sql/query";
 import type { DatabaseAdapter, TransactionCommands } from "internal/sql/shared";
@@ -43,7 +44,7 @@ const arraySlice = Array.prototype.slice;
 
 function noop() {}
 
-function adapterFromOptions(options: Bun.SQL.__internal.DefinedOptions): Pool {
+function adapterFromOptions(options: DefinedOptions): Pool {
   switch (options.adapter) {
     case "postgres":
       return new PostgresAdapter(options);
@@ -67,7 +68,7 @@ interface Target {
 class Client implements Target {
   client: Client = this;
   pool: Pool;
-  options: Bun.SQL.__internal.DefinedOptions;
+  options: DefinedOptions;
   flags: number;
   handler: QueryHandler = dispatchToPool.bind(this);
   reserve = reserve.bind(this);
@@ -75,7 +76,7 @@ class Client implements Target {
   array = array.bind(this);
   json = json.bind(this);
 
-  constructor(pool: Pool, options: Bun.SQL.__internal.DefinedOptions & { bigint?: boolean }) {
+  constructor(pool: Pool, options: DefinedOptions & { bigint?: boolean }) {
     this.pool = pool;
     this.options = options;
     this.flags = options.bigint ? SQLQueryFlags.bigint : SQLQueryFlags.none;
@@ -88,7 +89,7 @@ const enum Kind {
   savepoint,
 }
 
-/// Never references its handle: a FinalizationRegistry releases a reservation whose handle was dropped.
+/// Only a query that runs references its handle: a FinalizationRegistry releases a reservation whose handle was dropped.
 class Scope implements Target {
   client: Client;
   pool: Pool;
@@ -274,6 +275,12 @@ function dispatch(this: Scope, query: Query, handle: QueryHandle) {
     return query.reject(refusal(this));
   }
   start(this, query, handle);
+}
+
+/// A statement of the caller on a reservation. It is bound to the handle, so a query keeps the handle until it settles:
+/// a COPY stream whose reservation is dropped goes on.
+function dispatchToReservation(this: Scope, _reserved: Bun.ReservedSQL, query: Query, handle: QueryHandle) {
+  dispatch.$call(this, query, handle);
 }
 
 /// BEGIN, and what follows the first statement of the end.
@@ -987,14 +994,20 @@ function flushScope(this: Scope) {
 const handleName = { __proto__: null, value: "sql", configurable: true };
 
 function makeHandle(target: Client | Scope) {
-  const client = target.client;
-  const handle: any = tag.bind(target);
+  const { client, pool, flags } = target;
+  const isReservation = target instanceof Scope && target.kind === Kind.reservation;
+  // Not the scope itself, which does not reference its handle.
+  const queries: Target = isReservation ? { client, pool, flags, handler: target.handler } : target;
+  const handle: any = tag.bind(queries);
+  if (isReservation) {
+    queries.handler = dispatchToReservation.bind(target, handle);
+  }
   defineProperty(handle, "name", handleName);
-  handle.unsafe = unsafe.bind(target);
-  handle.file = file.bind(target);
-  handle.notify = notify.bind(target);
-  handle.commitDistributed = finishDistributed.bind(target, true);
-  handle.rollbackDistributed = finishDistributed.bind(target, false);
+  handle.unsafe = unsafe.bind(queries);
+  handle.file = file.bind(queries);
+  handle.notify = notify.bind(queries);
+  handle.commitDistributed = finishDistributed.bind(queries, true);
+  handle.rollbackDistributed = finishDistributed.bind(queries, false);
   // reserve() takes another connection from the pool, whatever it is called on, as in the postgres package
   handle.reserve = client.reserve;
   handle.listen = client.listen;
@@ -1011,7 +1024,7 @@ function makeHandle(target: Client | Scope) {
   } else {
     handle.connect = connectScope.bind(target, handle);
     handle.flush = flushScope.bind(target);
-    if (target.kind === Kind.reservation) {
+    if (isReservation) {
       handle.begin = handle.transaction = begin.bind(target, false);
       handle.beginDistributed = handle.distributed = begin.bind(target, true);
       handle.close = handle.end = closeReservation.bind(target);

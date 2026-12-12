@@ -3,11 +3,6 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "build-gen": "bun build-fallbacks.ts",
-    "build": "bun run build-gen"
-  },
   "author": "",
   "license": "ISC",
   "dependencies": {

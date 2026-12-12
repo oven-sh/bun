@@ -1,5 +1,6 @@
 #pragma once
 
+#include "headers-handwritten.h"
 #include <JavaScriptCore/AOTImageText.h>
 #include <JavaScriptCore/AOTWire.h>
 #include <cstddef>
@@ -13,10 +14,7 @@ struct HostThreadPool;
 }
 }
 
-struct BunAOTBytes {
-    const uint8_t* ptr;
-    size_t len;
-};
+using BunAOTBytes = FfiSlice<uint8_t>;
 
 struct BunAOTImageFile {
     intptr_t descriptor; // A HANDLE on Windows.
@@ -60,7 +58,7 @@ extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t* buffer, siz
 
 // BunCompilers.cpp
 extern "C" bool Bun__AOT__hasCompiler();
-extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, const uint8_t* strings, size_t sizeOfStrings, const uint8_t* report, size_t sizeOfReport));
+extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, BunAOTBytes strings, BunAOTBytes report));
 
 // BunAOTHostBindings.cpp, generated
 extern "C" void Bun__AOT__registerHostBindings();

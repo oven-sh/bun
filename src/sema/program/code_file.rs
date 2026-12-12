@@ -109,9 +109,8 @@ pub(super) fn load_code_file<'s, 'r>(
         let was_script =
             is_script_for_project && !tree.hir.has_module_syntax && !imports_jsx_factory;
         mark_as_module(&mut tree.hir);
-        tree.hir.is_script_for_project = was_script && tree.hir.is_forced_module;
-        tree.hir.is_script_with_code =
-            tree.hir.is_script_for_project && tree.hir.declares_beside_code();
+        tree.hir.script_for_project =
+            (was_script && tree.hir.is_forced_module).then(|| tree.hir.script_content());
     }
     if tree.hir.text.is_empty() && tree.hir.source_len as usize == tree.text.len() {
         tree.hir.text = std::mem::take(&mut tree.text);
@@ -606,6 +605,7 @@ pub(super) fn import_meta_main(
     let (is_entry_point, count) = (context.is_entry_point(file), context.entry_point_count());
     match (is_entry_point, count) {
         _ if context.host.may_any_file_become_main_module() => None,
+        (false, _) if context.is_entry_point_by_another_loader(file) => None,
         (false, _) => Some(false),
         (true, 1) if file.path.len() != key.path.len() => None,
         // A worker that runs the entry point is not the main module.

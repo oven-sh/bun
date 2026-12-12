@@ -130,7 +130,10 @@ impl SupportsCondition<'_> {
         };
         match color {
             Ok(CssColor::Lab(lab)) => match *lab {
-                LABColor::Lab(_) | LABColor::Lch(_) => css::Features::LAB_COLORS,
+                // No browser has `lab()` without P3.
+                LABColor::Lab(_) | LABColor::Lch(_) => {
+                    css::Features::LAB_COLORS | css::Features::P3_COLORS
+                }
                 LABColor::Oklab(_) | LABColor::Oklch(_) => css::Features::OKLAB_COLORS,
             },
             Ok(CssColor::Predefined(color)) => match *color {

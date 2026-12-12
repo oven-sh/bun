@@ -187,32 +187,27 @@ Once imported, you should see something like this:
 
 ### Native heap stats
 
-Bun uses mimalloc for the other heap. To print a summary of non-JavaScript memory usage, call `Bun.unsafe.mimallocDump()`.
+Bun uses its own allocator for the other heap. To print a summary of non-JavaScript memory usage, call `Bun.unsafe.mimallocDump()`.
 
 ```ts
 Bun.unsafe.mimallocDump();
 ```
 
 ```txt
-heap stats:    peak      total      freed    current       unit      count
-  reserved:   64.0 MiB   64.0 MiB      0       64.0 MiB                        not all freed!
- committed:   64.0 MiB   64.0 MiB      0       64.0 MiB                        not all freed!
-     reset:      0          0          0          0                            ok
-   touched:  128.5 KiB  128.5 KiB    5.4 MiB   -5.3 MiB                        ok
-  segments:      1          1          0          1                            not all freed!
--abandoned:      0          0          0          0                            ok
-   -cached:      0          0          0          0                            ok
-     pages:      0          0         53        -53                            ok
--abandoned:      0          0          0          0                            ok
- -extended:      0
- -noretire:      0
-     mmaps:      0
-   commits:      0
-   threads:      0          0          0          0                            ok
-  searches:     0.0 avg
-numa nodes:       1
-   elapsed:       0.068 s
-   process: user: 0.061 s, system: 0.014 s, faults: 0, rss: 57.4 MiB, commit: 64.0 MiB
+      blocks of size           peak          total        current
+                   8            620            670            620
+                  16            231            279            231
+                  32           2308           2406           2308
+...
+                huge              1              1              1
+
+           allocated        2748928        2917344        2748928
+       malloc_normal        2159104        2327520        2159104
+         malloc_huge         589824         589824         589824
+           committed        6946816        6946816        6946816
+            reserved     1074798592     1074798592     1074798592
+               pages             56             65             56
+...
 ```
 
 ## CPU profiling

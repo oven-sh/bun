@@ -12,7 +12,7 @@ fn find_builtin_name(hash: u64, bytes: &[u8]) -> Option<BuiltinName> {
     static NAMES: OnceLock<hashbrown::HashTable<BuiltinName>> = OnceLock::new();
     let hash_of_name = |&name: &BuiltinName| StringTable::hash_of(text_of_name(name));
     let names = NAMES.get_or_init(|| {
-        let mut names = hashbrown::HashTable::new();
+        let mut names = hashbrown::HashTable::with_capacity(BuiltinName::COUNT as usize);
         for name in (0..)
             .map(BuiltinName)
             .take_while(|&name| !is_symbol_name(name))

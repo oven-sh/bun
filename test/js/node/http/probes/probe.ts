@@ -178,7 +178,7 @@ async function untilEarlierClosesWereHeard() {
   await nextTurn();
 }
 
-export async function untilDestroyed(socket: Socket | undefined) {
+export async function untilDestroyed(socket: Pick<Socket, "destroyed"> | undefined) {
   if (socket) await untilEarlierClosesWereHeard();
   for (let turn = 0; socket && turn < 1000; turn++) {
     const destroyed = attempt(() => socket.destroyed);

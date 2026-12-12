@@ -209,11 +209,13 @@ static_assert(JSC::numberOfEngineRemovableFeatures == Bun::numberOfEngineRemovab
 
 describe.concurrent("command line", () => {
   test(
-    "prints the usage unless there are two arguments",
+    "prints the usage when an option is missing",
     async () => {
-      expect(await runGenerator([root])).toEqual({
+      expect(await runGenerator([`--root=${root}`])).toEqual({
         stdout: "",
-        stderr: "usage: bun src/codegen/generate-removable-features.ts <repository root> <codegen dir>\n",
+        stderr:
+          "error: --codegen-path=<path> is missing\n" +
+          "  hint: usage: generate-removable-features.ts --root=<path> --codegen-path=<path>\n",
         exitCode: 1,
       });
     },
@@ -228,7 +230,11 @@ describe.concurrent("command line", () => {
     async () => {
       using directory = tempDir("generated-features-written", featureFolder(sampleFiles));
       const codegenDir = join(String(directory), "codegen");
-      expect(await runGenerator([String(directory), codegenDir])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+      expect(await runGenerator([`--root=${directory}`, `--codegen-path=${codegenDir}`])).toEqual({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+      });
       const model = parse(sampleFiles);
       expect(readdirSync(codegenDir).sort()).toEqual([
         "BunRemovableFeatures.h",
@@ -255,7 +261,7 @@ describe.concurrent("command line", () => {
         }),
       );
       const codegenDir = join(String(directory), "codegen");
-      expect(await runGenerator([String(directory), codegenDir])).toEqual({
+      expect(await runGenerator([`--root=${directory}`, `--codegen-path=${codegenDir}`])).toEqual({
         stdout: "",
         stderr: "error: unknown feature attribute: class\n  at: src/trim/features/bun.def:2\n",
         exitCode: 1,

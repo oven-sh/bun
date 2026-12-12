@@ -17,8 +17,9 @@ pub mod options;
 pub mod report;
 pub mod statistics;
 
+pub enum LinkedSignatures {}
+
 pub use compile::{BuildFailed, Compilation, compile};
-pub use linked::signatures;
 pub use load::source_provider::{SourceProvider, WithoutServices};
 pub use opaque::Opaque;
 pub use options::Options;

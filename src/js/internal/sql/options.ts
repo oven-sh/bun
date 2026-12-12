@@ -5,11 +5,31 @@ const enum SSLMode {
   verify_ca = 3,
   verify_full = 4,
 }
-export type { SSLMode };
+export type { DefinedOptions, DefinedPostgresOrMySQLOptions, DefinedSQLiteOptions, SSLMode };
 
 type Adapter = Bun.SQL.__internal.Adapter;
 type AnyOptions = Bun.SQL.__internal.AnyOptions;
 type TLSOptions = Bun.SQL.TLSOptions;
+type Transform = import("./shared").Transform;
+
+// These are here and not in private.d.ts because every `bun build --compile --aot` reads that file and each file it
+// imports.
+/** What `parseOptions()` returns for SQLite. */
+type DefinedSQLiteOptions = Bun.SQL.__internal.Define<Bun.SQL.SQLiteOptions> & {
+  filename: string;
+  transform?: Transform;
+};
+
+/** What `parseOptions()` returns for PostgreSQL, MySQL and MariaDB. */
+type DefinedPostgresOrMySQLOptions = Bun.SQL.__internal.Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
+  sslMode: SSLMode;
+  channelBinding: Bun.SQL.__internal.ChannelBinding;
+  foundRows: boolean;
+  query: string;
+  transform?: Transform;
+};
+
+type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
 
 const ObjectDefineProperty = Object.defineProperty;
 const ObjectGetPrototypeOf = Object.getPrototypeOf;
@@ -349,7 +369,7 @@ function refuseRequiredChannelBinding(adapter: Adapter, channelBinding: unknown)
   }
 }
 
-function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): Bun.SQL.__internal.DefinedSQLiteOptions {
+function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): DefinedSQLiteOptions {
   if ("readOnly" in options) throw new TypeError('Misspelled option "readOnly" should be "readonly"');
 
   let filename = (target instanceof URL ? target.href : target || "").trim();
@@ -393,7 +413,7 @@ function parseSQLiteOptions(target: string | URL | null, options: AnyOptions): B
     filename = filename.slice(prefix.length);
   }
 
-  const sqliteOptions: Bun.SQL.__internal.DefinedSQLiteOptions = {
+  const sqliteOptions: DefinedSQLiteOptions = {
     ...options,
     adapter: "sqlite",
     filename: filename || SQLITE_MEMORY,
@@ -605,7 +625,7 @@ function secondsToMilliseconds(name: string, value: unknown): number | undefined
   return seconds * 1000;
 }
 
-function parseTransform(transform: any): import("./shared").Transform {
+function parseTransform(transform: any): Transform {
   const column = $isObject(transform) ? transform.column : undefined;
   // A function is one of SQL.toCamel ... SQL.fromKebab, which say in `column` which direction they are for.
   if (!$isObject(transform) || ($isCallable(transform) && column === undefined)) {
@@ -628,7 +648,7 @@ function parseTransform(transform: any): import("./shared").Transform {
   return { undefined: (transform as $AnyObject).undefined, column: { from: from ?? undefined, to: to ?? undefined } };
 }
 
-function inspectOptions(this: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions) {
+function inspectOptions(this: DefinedPostgresOrMySQLOptions) {
   const copy = { ...this };
   if (copy.password) copy.password = REDACTED;
   if ($isObject(copy.tls)) {
@@ -651,7 +671,7 @@ const inspectOptionsDescriptor = {
 function parseOptions(
   stringOrUrlOrOptions: Bun.SQL.Options | string | URL | undefined,
   definitelyOptionsButMaybeEmpty: Bun.SQL.Options,
-): Bun.SQL.__internal.DefinedOptions {
+): DefinedOptions {
   const [adapter, options, target, requireTLS, passedOver, whyNoTarget] = resolveTarget(
     stringOrUrlOrOptions,
     definitelyOptionsButMaybeEmpty,
@@ -880,7 +900,7 @@ function parseOptions(
     tls = tlsObject;
   }
 
-  const ret: Bun.SQL.__internal.DefinedOptions = {
+  const ret: DefinedOptions = {
     adapter,
     hostname,
     port,
@@ -939,7 +959,7 @@ function parseOptions(
 /** For the options in which nothing names a server. */
 const whyLocalhost = new WeakMap<object, string | undefined>();
 
-function describeAddress(options: Bun.SQL.__internal.DefinedPostgresOrMySQLOptions): string {
+function describeAddress(options: DefinedPostgresOrMySQLOptions): string {
   const path = $getByIdDirect(options, "path");
   if (path) return path;
   const hostname = options.hostname!;

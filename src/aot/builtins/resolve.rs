@@ -215,6 +215,14 @@ pub fn passes_every_assertion(
     true
 }
 
+/// How the members of the language that no name reaches are kept.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum LanguageMembers {
+    Held,
+    AskedOfText,
+    LeftToUnseenCode,
+}
+
 pub struct ResolveInput<'a, 's> {
     pub hir: &'a hir::File<'s>,
     pub bound: &'a Bound<'s>,
@@ -227,8 +235,7 @@ pub struct ResolveInput<'a, 's> {
     pub dialect: SourceDialect,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
-    pub holds_language: bool,
-    pub is_text_asked: bool,
+    pub language_members: LanguageMembers,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -298,6 +305,7 @@ pub struct ResolvedBuiltins {
     stores_with_module_exports: Box<[ExprId]>,
     replaced_members: Box<[BuiltinId]>,
     opened_holders: Box<[BuiltinId]>,
+    replaces_promise: bool,
     names_added: Box<[(BuiltinId, Atom)]>,
     spy_calls: Box<[SpyCall]>,
     hands_spy_on: bool,
@@ -500,6 +508,11 @@ impl ResolvedBuiltins {
 
     pub fn opened_holders(&self) -> &[BuiltinId] {
         &self.opened_holders
+    }
+
+    /// Not found in a test run.
+    pub fn replaces_promise(&self) -> bool {
+        self.replaces_promise
     }
 
     pub fn names_added(&self) -> &[(BuiltinId, Atom)] {

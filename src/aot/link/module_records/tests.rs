@@ -50,7 +50,7 @@ fn ask_walks_of(files: &[(String, String)], mocked: &[&str]) -> [Vec<String>; 2]
                 for export in graph
                     .exports(file)
                     .iter()
-                    .filter(|it| it.is_from_star_export)
+                    .filter(|it| it.origin != ExportOrigin::Own)
                 {
                     let comes_from = match export.binding {
                         ExportBinding::Variable(declared) => declared.file,
@@ -799,6 +799,9 @@ fn export_has_an_entry_where_the_object_of_the_module_is_asked_for_it() {
     let program = link_program_without_bun_modules(&[("main.js", main), library]);
     assert!(record_named(&program, "library.js").exports.is_empty());
     let main = "import * as library from './library.js';\nconsole.log(library.read);\n";
+    let program = link_program_without_bun_modules(&[("main.js", main), library]);
+    assert!(record_named(&program, "library.js").exports.is_empty());
+    let main = "import * as library from './library.js';\nconst copy = library;\nconsole.log(copy.read);\n";
     let program = link_program_without_bun_modules(&[("main.js", main), library]);
     let record = record_named(&program, "library.js");
     assert_eq!(export_names(&program, record), [b"read"]);

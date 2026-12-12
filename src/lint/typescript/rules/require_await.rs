@@ -29,11 +29,11 @@ fn is_thenable_return(statement: Stmt) -> bool {
 }
 
 /// True if `func` returns something thenable.
-fn returns_thenable(func: Func, is_oxlint: bool) -> bool {
+fn returns_thenable(func: Func, tool: Tool) -> bool {
     if func.is_arrow() {
         // typescript-eslint checks every child of the arrow function that's neither a block nor an `await`, which
         // includes the parameters. tsgolint only checks the body.
-        let has_thenable_parameter = !is_oxlint
+        let has_thenable_parameter = tool == Tool::Eslint
             && func.params().iter().any(|param| {
                 match param.default().is_none() && !param.is_rest() {
                     true => is_thenable(param.pat(), param.pat().ty()),
@@ -60,7 +60,7 @@ fn has_async_iterator(ty: Type) -> bool {
 }
 
 /// True if the generator `func` delegates to an async generator or yields something thenable.
-fn is_async_yield(func: Func, is_oxlint: bool) -> bool {
+fn is_async_yield(func: Func, tool: Tool) -> bool {
     func.yields().any(|node| {
         let Some((Some(argument), star)) = node.as_yield() else {
             return false;
@@ -71,8 +71,8 @@ fn is_async_yield(func: Func, is_oxlint: bool) -> bool {
             | ExprKind::BigInt(_)
             | ExprKind::Regex(_) => false,
             // typescript-eslint skips a `Literal`, tsgolint an `ast.IsLiteralExpression`.
-            ExprKind::True | ExprKind::False | ExprKind::Null if !is_oxlint => false,
-            ExprKind::Template(template) if is_oxlint && template.exprs().is_empty() => false,
+            ExprKind::True | ExprKind::False | ExprKind::Null if tool == Tool::Eslint => false,
+            ExprKind::Template(template) if tool == Tool::Oxlint && template.exprs().is_empty() => false,
             _ if star => has_async_iterator(argument.ty()),
             _ => is_thenable_expression(argument),
         }
@@ -153,19 +153,19 @@ impl Rule for RequireAwait {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let has_await = std::mem::take(&mut cx.state.has_await);
         for (func, has_await) in std::mem::take(&mut cx.state.candidates).into_iter().zip(has_await) {
             if has_await
-                || returns_thenable(func, is_oxlint)
-                || func.is_generator() && is_async_yield(func, is_oxlint)
+                || returns_thenable(func, tool)
+                || func.is_generator() && is_async_yield(func, tool)
             {
                 continue;
             }
             let name = get_function_name_with_kind(func, false);
-            let report_span = match cx.language().is_oxlint {
-                true => tsgolint_function_head_loc(func),
-                false => get_function_head_loc(func),
+            let report_span = match cx.language().tool() {
+                Tool::Oxlint => tsgolint_function_head_loc(func),
+                Tool::Eslint => get_function_head_loc(func),
             };
             cx.report(report_span, MISSING_AWAIT)
                 .claims(func)

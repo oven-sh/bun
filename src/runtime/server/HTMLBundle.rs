@@ -14,7 +14,7 @@ use bun_http::Headers;
 use bun_http_types::Method::Method;
 use bun_jsc::JsCell;
 use bun_ptr::{RefCount, RefPtr};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask};
 use crate::api::js_bundler::js_bundler::{self as JSBundler, Config as JSBundlerConfig};
@@ -68,7 +68,7 @@ impl HTMLBundle {
 
     /// For `Route::on_complete` and the dev server's `finalize_bundle`, when a build has no page for the file.
     pub(crate) fn no_html_page_log(&self) -> Log {
-        let mut log = Log::init();
+        let log = Log::init();
         log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
@@ -126,16 +126,14 @@ pub(crate) enum State {
     Pending,
     /// The plugin load or the `JSBundleCompletionTask` holds a [`PendingBuild`].
     Building,
-    Err(Log),
+    Err,
     Html(RefPtr<StaticRoute>),
 }
 
 impl State {
     fn memory_cost(&self) -> usize {
         match self {
-            State::Pending => 0,
-            State::Building => 0,
-            State::Err(log) => log.memory_cost(),
+            State::Pending | State::Building | State::Err => 0,
             State::Html(html) => html.memory_cost(),
         }
     }
@@ -180,7 +178,7 @@ impl Route {
     }
 
     #[inline(never)]
-    fn on_any_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, is_head: bool) {
+    fn on_any_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, is_head: bool) {
         bun_removable_features::removable_definition!(Bundler, Self::on_any_request);
 
         let Some(server) = self.server.get() else {
@@ -195,12 +193,7 @@ impl Route {
                 // but stay defensive.
                 match req {
                     AnyRequest::H1(h1) => {
-                        // S008: `uws::Request` is an `opaque_ffi!` ZST — safe deref.
-                        bun_core::handle_oom(dev.respond_for_html_bundle(
-                            &self,
-                            bun_opaque::opaque_deref_mut(h1),
-                            resp,
-                        ));
+                        bun_core::handle_oom(dev.respond_for_html_bundle(&self, h1, resp));
                     }
                     AnyRequest::H3(_) => {
                         resp.write_status(b"503 Service Unavailable");
@@ -211,7 +204,7 @@ impl Route {
             }
 
             // Simpler development workflow which rebundles on every request.
-            if matches!(self.state.get(), State::Html(_) | State::Err(_)) {
+            if matches!(self.state.get(), State::Html(_) | State::Err) {
                 self.state.set(State::Pending);
             }
         }
@@ -246,18 +239,30 @@ impl Route {
                         resp.end_without_body(true);
                         return;
                     };
+                    // An abort handler that is registered after the connection has closed is never called.
+                    if resp.is_closed() {
+                        return;
+                    }
                     let pending = PendingResponse {
                         method,
-                        resp,
+                        // SAFETY: `resp` is not closed (checked above). An abort removes `pending` from the list, and
+                        // `resume_pending_responses`, which empties the list, responds without running script.
+                        resp: unsafe { StoredResponse::new(resp) },
                         _route: self.clone(),
                         is_response_pending: Cell::new(true),
                     };
                     self.pending_responses.with_mut(|v| v.push(pending));
-                    resp.on_aborted_ref(Self::on_pending_response_aborted, &self);
+                    resp.on_aborted(
+                        |route: *mut Self, resp| {
+                            // SAFETY: `pending` owns a ref on `route` until this handler is cleared or has run.
+                            unsafe { RefPtr::init_ref(route) }.on_pending_response_aborted(resp)
+                        },
+                        self.as_ptr(),
+                    );
                     resp.suspend_timeout();
                     req.set_yield(false);
                 }
-                State::Err(_log) => {
+                State::Err => {
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_output::scoped_log!(
                             debug,
@@ -290,7 +295,7 @@ impl Route {
     fn schedule_bundle(self: &RefPtr<Self>, server: AnyServer) -> Result<(), crate::Error> {
         match server.get_or_load_plugins(ServePluginsCallback::HtmlBundleRoute(self)) {
             GetOrStartLoadResult::Err => {
-                self.state.set(State::Err(Log::init()));
+                self.state.set(State::Err);
             }
             GetOrStartLoadResult::Ready(plugins) => {
                 let plugins = plugins.map(NonNull::from);
@@ -306,15 +311,15 @@ impl Route {
     /// The build task will not deliver (the context that started it stopped, or the VM is going):
     /// what waits for the page is answered as for a failed build.
     pub(crate) fn on_build_abandoned(&self) {
-        self.state.set(State::Err(Log::init()));
+        self.state.set(State::Err);
         self.resume_pending_responses();
     }
 
     /// Production only hides the reason from the client, see `end_build_failed`.
-    fn set_build_error(&self, log: Log) {
+    fn set_build_error(&self, log: &Log) {
         let _ = log.print(bun_output::error_writer_buffered());
         bun_output::flush();
-        self.state.set(State::Err(log));
+        self.state.set(State::Err);
     }
 
     pub(crate) fn on_plugins_resolved(
@@ -364,20 +369,20 @@ impl Route {
         config.target = bun_ast::Target::Browser;
         let is_development = development.is_development();
 
-        let cli = crate::cli::Command::get();
-        if let Some(minify_identifiers) = cli.args.serve_minify_identifiers {
+        let args = vm.transpiler.get().options.cli_args();
+        if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
             config.minify.identifiers = true;
         }
 
-        if let Some(minify_whitespace) = cli.args.serve_minify_whitespace {
+        if let Some(minify_whitespace) = args.serve_minify_whitespace {
             config.minify.whitespace = minify_whitespace;
         } else if !is_development {
             config.minify.whitespace = true;
         }
 
-        if let Some(minify_syntax) = cli.args.serve_minify_syntax {
+        if let Some(minify_syntax) = args.serve_minify_syntax {
             config.minify.syntax = minify_syntax;
         } else if !is_development {
             config.minify.syntax = true;
@@ -397,7 +402,7 @@ impl Route {
         config.define.put(b"import.meta.env.SSR", b"false")?;
         config.define.put(b"import.meta.env.STATIC", b"false")?;
 
-        if let Some(define) = &cli.args.serve_define {
+        if let Some(define) = &args.serve_define {
             debug_assert_eq!(define.keys.len(), define.values.len());
             // `StringMap` exposes only put/insert (no bulk re-index);
             // profile if hot.
@@ -416,7 +421,7 @@ impl Route {
             config.jsx.development = true;
         }
         // Production defaults to no sourcemaps so original sources are not served publicly.
-        config.source_map = if let Some(mode) = cli.args.serve_sourcemap {
+        config.source_map = if let Some(mode) = args.serve_sourcemap {
             bundler_options::SourceMapOption::from_api(Some(mode))
         } else if is_development {
             bundler_options::SourceMapOption::Linked
@@ -441,7 +446,7 @@ impl Route {
             "HTMLBundleRoute(0x{:x}) plugins rejected",
             std::ptr::from_ref(self) as usize
         );
-        self.state.set(State::Err(Log::init()));
+        self.state.set(State::Err);
         self.resume_pending_responses();
         Ok(())
     }
@@ -450,7 +455,7 @@ impl Route {
     pub(crate) fn on_complete(
         &self,
         result: bun_bundler::Result<BuildResult>,
-        log: Log,
+        log: &Log,
         started_at_ns: u64,
     ) {
         let server = self.server.get().expect("server set");
@@ -494,7 +499,7 @@ impl Route {
                     output_file.output_kind == bundler_options::OutputKind::EntryPoint
                         && output_file.loader == Loader::Html
                 }) else {
-                    self.set_build_error(self.bundle.no_html_page_log());
+                    self.set_build_error(&self.bundle.no_html_page_log());
                     break 'bundle;
                 };
 
@@ -609,7 +614,7 @@ impl Route {
         // into `self.pending_responses`.
         let pending = self.pending_responses.replace(Vec::new());
         for pending_response in pending {
-            let resp = pending_response.resp;
+            let resp = pending_response.resp.get();
             let method = pending_response.method;
             if !pending_response.is_response_pending.get() {
                 // Aborted
@@ -626,7 +631,7 @@ impl Route {
                         html.clone().on(resp);
                     }
                 }
-                State::Err(_log) => Self::end_build_failed(resp),
+                State::Err => Self::end_build_failed(resp),
                 _ => {
                     resp.write_header_int(b"Content-Length", 0);
                     resp.end_without_body(true);
@@ -655,7 +660,7 @@ impl Drop for Route {
 /// Represents an in-flight response before the bundle has finished building.
 pub(crate) struct PendingResponse {
     method: Method,
-    resp: AnyResponse,
+    resp: StoredResponse,
     is_response_pending: Cell<bool>,
     /// Keeps the route alive while this response waits on it.
     _route: RefPtr<Route>,
@@ -664,9 +669,10 @@ pub(crate) struct PendingResponse {
 impl Drop for PendingResponse {
     fn drop(&mut self) {
         if self.is_response_pending.get() {
-            self.resp.clear_aborted();
-            self.resp.clear_on_writable();
-            self.resp.end_without_body(true);
+            let resp = self.resp.get();
+            resp.clear_aborted();
+            resp.clear_on_writable();
+            resp.end_without_body(true);
         }
     }
 }
@@ -679,7 +685,7 @@ impl Route {
         // `with_mut` borrow.
         let removed = self.pending_responses.with_mut(|v| {
             v.iter()
-                .position(|p| p.resp == resp)
+                .position(|p| p.resp.get() == resp)
                 .map(|index| v.remove(index))
         });
         if let Some(pending_response) = removed {

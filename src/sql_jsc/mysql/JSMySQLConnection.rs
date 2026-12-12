@@ -125,11 +125,9 @@ impl TimedConnection for JSMySQLConnection {
             State::Ready(_) => Phase::Connected,
             State::Failed => Phase::Failed,
             State::Dial => Phase::Connecting(""),
-            State::Greeting
-            | State::TlsHandshake(_)
-            | State::IdentityCheck(_)
-            | State::Verdict(_)
-            | State::PublicKey(_) => Phase::Connecting(" (during authentication)"),
+            State::Greeting | State::TlsHandshake(_) | State::Verdict(_) | State::PublicKey(_) => {
+                Phase::Connecting(" (during authentication)")
+            }
             State::SessionSetup => Phase::Connecting(" (during session setup)"),
         }
     }
@@ -880,7 +878,6 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
             return self.fail_with_js_value(v);
         }
-        self.session.with_mut(Session::on_tls_handshake);
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
             if let Err(reason) =

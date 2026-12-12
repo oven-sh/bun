@@ -260,7 +260,7 @@ fn compute_function_summaries(
             captures: start..captures.len() as u32,
         });
     }
-    summaries.sort_unstable_by_key(|summary| summary.key);
+    summaries.shared_sort_by_key(|summary| summary.key);
     debug_assert!(summaries.is_sorted_by(|first, second| first.key < second.key));
     (summaries, captures)
 }

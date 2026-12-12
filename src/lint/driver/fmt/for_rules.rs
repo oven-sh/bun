@@ -79,7 +79,7 @@ fn command_line(request: &Request, defaults: Option<&Options>) -> Result<Options
         None => options.ignore_path.take(),
     };
     if request.formatter_kind == FormatterKind::InstalledPrettier {
-        options.is_like_oxfmt = Some(false);
+        options.flavor = Some(Flavor::Prettier);
     }
     if let Some(rule_options) = request.options {
         let rule_flags = config::as_flags(rule_options).ok_or(Reason::Option)?;
@@ -108,13 +108,8 @@ impl<'e> Set<'e> {
                 return Err(Reason::Configuration);
             }
             Ok(Read {
-                ignored: Ignored::new(
-                    &options,
-                    &environment.cwd,
-                    configs.flavor,
-                    configs.is_native(),
-                )
-                .map_err(|_| Reason::Configuration)?,
+                ignored: Ignored::new(&options, &environment.cwd, configs.conventions())
+                    .map_err(|_| Reason::Configuration)?,
                 configs,
                 with_node_modules: options.with_node_modules,
                 allows_unsupported: request.formatter_kind == FormatterKind::BunFormat

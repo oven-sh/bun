@@ -2,7 +2,6 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -399,63 +398,37 @@ impl Histogram {
     }
 }
 
-/// The histograms in the structured clone messages that exist, on any thread, by what the message has in their place.
-static IN_FLIGHT: Guarded<BTreeMap<u64, InFlight>> = Guarded::new(BTreeMap::new());
-
-struct InFlight {
+/// What a structured clone message has of a histogram.
+pub(crate) struct Shared {
     state: Arc<Guarded<State>>,
     size: Arc<Size>,
     recordable: bool,
 }
 
-/// `histogram` is a `Histogram`.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Histogram__retainForStructuredClone(histogram: JSValue) -> u64 {
-    let recordable = js_RecordableHistogram::from_js(&histogram).is_some();
-    let Some(histogram) = histogram.as_class_ref::<Histogram>() else {
-        return 0;
-    };
-    let in_flight = InFlight {
-        state: histogram.share(),
-        size: Arc::clone(&histogram.size),
-        recordable,
-    };
-    // Not one that bytes from elsewhere (IPC, `v8.deserialize()`) can guess.
-    let mut id = [0; 8];
-    bun_boringssl_sys::rand_bytes(&mut id);
-    let id = u64::from_ne_bytes(id);
-    IN_FLIGHT.lock().insert(id, in_flight);
-    id
-}
-
-/// `JSValue::ZERO` if no message has this id. A message can be read many times (`BroadcastChannel`).
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Histogram__fromStructuredClone(
-    global: &JSGlobalObject,
-    id: u64,
-) -> JSValue {
-    let (histogram, recordable) = {
-        let in_flight = IN_FLIGHT.lock();
-        let Some(found) = in_flight.get(&id) else {
-            return JSValue::ZERO;
-        };
-        let histogram = Histogram {
-            counts: RefCell::new(Counts::Shared(Arc::clone(&found.state))),
-            size: Arc::clone(&found.size),
-            interval: None,
-        };
-        (histogram, found.recordable)
-    };
-    if recordable {
-        js_RecordableHistogram::create_wrapper(global, histogram).to_js()
-    } else {
-        // The clone of an `ELDHistogram` is of neither subclass.
-        histogram.into_js_wrapper(global).to_js()
+impl Shared {
+    pub(crate) fn new(histogram: &Histogram, wrapper: JSValue) -> Self {
+        Self {
+            state: histogram.share(),
+            size: Arc::clone(&histogram.size),
+            recordable: js_RecordableHistogram::from_js(&wrapper).is_some(),
+        }
     }
 }
 
-/// The message with this id is gone.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Histogram__releaseStructuredClone(id: u64) {
-    IN_FLIGHT.lock().remove(&id);
+impl bun_jsc::webcore_types::serializable::Shared for Shared {
+    fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        let histogram = Histogram {
+            counts: RefCell::new(Counts::Shared(Arc::clone(&self.state))),
+            size: Arc::clone(&self.size),
+            interval: None,
+        };
+        if self.recordable {
+            js_RecordableHistogram::create(heap, histogram)
+                .as_value()
+                .as_value()
+        } else {
+            // The clone of an `ELDHistogram` is of neither subclass.
+            histogram.into_js(heap).as_value().as_value()
+        }
+    }
 }

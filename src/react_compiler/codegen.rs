@@ -2594,7 +2594,7 @@ fn name_matches_ref(cx: &Context, key: &E::EString, value: Expr) -> bool {
     let idx = id.ref_.inner_index() as usize;
     symbols
         .get(idx)
-        .is_some_and(|s| s.original_name.slice() == key.data.slice())
+        .is_some_and(|s| s.original_name == key.data.slice())
 }
 
 fn codegen_object_property_key(

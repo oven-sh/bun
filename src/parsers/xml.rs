@@ -81,7 +81,7 @@ impl XML {
     /// that does not borrow the source) lives in `bump`.
     pub fn parse<'a>(
         source: &'a Source<'a>,
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         options: Options,
     ) -> crate::Result<Expr> {
@@ -95,7 +95,7 @@ impl XML {
     pub fn parse_utf16<'a>(
         source: &'a Source<'a>,
         units: &'a [u16],
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         mut options: Options,
     ) -> crate::Result<Expr> {
@@ -106,7 +106,7 @@ impl XML {
     fn parse_units<'a, U: Unit>(
         source: &'a Source<'a>,
         contents: &'a [U],
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         options: Options,
     ) -> crate::Result<Expr> {
@@ -821,7 +821,7 @@ struct Scanner<'a, 'log, U: Unit> {
 
     bump: &'a Bump,
     source: &'a Source<'a>,
-    log: &'log mut Log,
+    log: &'log Log,
 }
 
 impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
@@ -1416,10 +1416,9 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
     }
 
-    /// A maximal run of `NameChar`s at the cursor and whether it starts with
-    /// a `NameStartChar` (a `Name`) or not (only an `Nmtoken`); `None` if the
-    /// character at the cursor cannot start either.
-    fn scan_name_run(&mut self) -> Option<(&'a [U], bool)> {
+    /// A maximal run of `NameChar`s at the cursor, as a `Name` or an
+    /// `Nmtoken`; `None` if the character at the cursor cannot start either.
+    fn scan_name_run(&mut self) -> Option<Kind<'a, U>> {
         let start = self.pos;
         let c = self.peek();
         let (is_name, len) = if c < 0x80 {
@@ -1442,7 +1441,12 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         };
         self.pos += len;
         self.scan_name_chars();
-        Some((&self.src[start..self.pos], is_name))
+        let run = &self.src[start..self.pos];
+        Some(if is_name {
+            Kind::Name(run)
+        } else {
+            Kind::Nmtoken(run)
+        })
     }
 
     /// `Name ';'` after `&` or `%`.
@@ -2090,8 +2094,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 }
                 _ if c < 0x20 => return Err(self.err_invalid_char()),
                 _ => match self.scan_name_run() {
-                    Some((run, true)) => break (Kind::Name(run), pos),
-                    Some((run, false)) => break (Kind::Nmtoken(run), pos),
+                    Some(kind) => break (kind, pos),
                     None => {
                         let len = if c >= 0x80 {
                             self.check_non_ascii_char()?
@@ -2485,7 +2488,7 @@ impl<T: Copy> Rows<T> {
 /// until their object or array is complete (a node's rows are contiguous on
 /// the tape, so they can only be appended once all of them are known).
 struct Tape<'a> {
-    tape: core::ptr::NonNull<E::JsonTape>,
+    tape: core::ptr::NonNull<E::JsonTape<'a>>,
     bump: &'a Bump,
     props: Rows<E::PropertyJSON>,
     items: Rows<E::JsonValue>,
@@ -2497,7 +2500,7 @@ struct Tape<'a> {
 
 impl<'a> Tape<'a> {
     fn new_in(bump: &'a Bump, source_len: usize, encoding: E::StrEncoding) -> Self {
-        let alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(bump));
+        let alloc = E::TapeAlloc::Arena(bump);
         let tape = bump.alloc(E::JsonTape::empty_in(alloc));
         tape.encoding = encoding;
         // A first guess so typical documents do not regrow the tape (each
@@ -2584,7 +2587,7 @@ impl<'a> Tape<'a> {
     }
 
     fn array_of(
-        mut tape: core::ptr::NonNull<E::JsonTape>,
+        mut tape: core::ptr::NonNull<E::JsonTape<'a>>,
         items: &[E::JsonValue],
         locs: &[Loc],
         loc: Loc,
@@ -3106,6 +3109,8 @@ impl<'a, U: Unit> AttList<'a, U> {
     }
 }
 
+type AttLists<'a, U> = HashMap<&'a [U], AttList<'a, U>>;
+
 /// Up to this many attributes on one tag, duplicates are found by comparing
 /// names pairwise (`Parser::attribute_first`); beyond it, through
 /// `Parser::attribute_names`.
@@ -3127,7 +3132,6 @@ struct Parser<'a, 'log, U: Unit, S: Sink<'a, U>> {
     scanner: Scanner<'a, 'log, U>,
     /// For the content-model parser, which does recurse.
     stack_check: StackCheck,
-    attlists: HashMap<&'a [U], AttList<'a, U>>,
     /// The open elements: name and the input frame the start tag was in.
     open: Vec<(&'a [U], u32)>,
     /// The current start tag's attribute names: the first few in `first`,
@@ -3144,7 +3148,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     fn new(
         source: &'a Source<'a>,
         contents: &'a [U],
-        log: &'log mut Log,
+        log: &'log Log,
         bump: &'a Bump,
         options: Options,
         sink: S,
@@ -3193,7 +3197,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             in_dtd: false,
             stack_check: StackCheck::init(),
             sink,
-            attlists: HashMap::default(),
             open: Vec::new(),
             attribute_first: [&[]; LINEAR_ATTRIBUTE_LIMIT],
             attribute_names: HashMap::default(),
@@ -3315,12 +3318,13 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
         // prolog: Misc* (doctypedecl Misc*)?
         let mut seen_doctype = false;
+        let mut attlists = AttLists::default();
         loop {
             match self.scanner.tok.kind {
                 Kind::Comment(_) | Kind::Pi(..) => {}
                 Kind::Decl(DeclKind::Doctype) if !seen_doctype => {
                     seen_doctype = true;
-                    self.parse_doctype()?;
+                    self.parse_doctype(&mut attlists)?;
                 }
                 Kind::Decl(DeclKind::Doctype) => {
                     return Err(self.scanner.err(
@@ -3346,7 +3350,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             self.advance()?;
         }
 
-        self.parse_tree()?;
+        self.parse_tree(&attlists)?;
 
         // Misc*
         loop {
@@ -3510,7 +3514,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `doctypedecl` (§2.8 [28]); the current token is `<!DOCTYPE`. Ends on
     /// its `>`.
-    fn parse_doctype(&mut self) -> PResult<()> {
+    fn parse_doctype(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<()> {
         self.in_dtd = true;
         self.advance()?;
         self.expect_name("the document type name")?;
@@ -3525,7 +3529,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         match self.scanner.tok.kind {
             Kind::Gt => {}
             Kind::BracketOpen => {
-                self.parse_internal_subset()?;
+                self.parse_internal_subset(attlists)?;
                 self.advance()?;
                 self.expect_gt("'>' to close the document type declaration")?;
             }
@@ -3577,7 +3581,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `intSubset ::= (markupdecl | DeclSep)*` (§2.8 [28b]); the current
     /// token is `[`. Ends on the matching `]`.
-    fn parse_internal_subset(&mut self) -> PResult<()> {
+    fn parse_internal_subset(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<()> {
         loop {
             self.advance()?;
             let (pos, frame) = (self.scanner.tok.pos, self.scanner.tok.frame);
@@ -3597,7 +3601,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     continue;
                 }
                 Kind::Decl(DeclKind::Element) => self.parse_element_decl()?,
-                Kind::Decl(DeclKind::Attlist) => self.parse_attlist_decl()?,
+                Kind::Decl(DeclKind::Attlist) => self.parse_attlist_decl(attlists)?,
                 Kind::Decl(DeclKind::Entity) => self.parse_entity_decl()?,
                 Kind::Decl(DeclKind::Notation) => self.parse_notation_decl()?,
                 Kind::Decl(DeclKind::Doctype) => {
@@ -3772,7 +3776,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `AttlistDecl` (§3.3 [52]); the current token is `<!ATTLIST`. Returns
     /// the frame of its `>`.
-    fn parse_attlist_decl(&mut self) -> PResult<u32> {
+    fn parse_attlist_decl(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<u32> {
         self.advance()?;
         let element = self.expect_name("an element name after '<!ATTLIST'")?;
         self.require_spaced()?;
@@ -3849,7 +3853,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             };
 
             if self.processing_declarations() {
-                self.attlists.entry(element).or_default().declare(AttDef {
+                attlists.entry(element).or_default().declare(AttDef {
                     name,
                     cdata,
                     default,
@@ -3963,13 +3967,13 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// The root `element` (§3.1 [39]) and everything inside it; the current
     /// token is its `<Name`. Iterative: `open` is the element stack.
-    fn parse_tree(&mut self) -> PResult<()> {
-        self.open_element()?;
+    fn parse_tree(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
+        self.open_element(attlists)?;
         while let Some(&(name, frame)) = self.open.last() {
             // The common shapes straight off the index; everything else
             // through `next_content`'s tokens.
             if self.scanner.in_document() && self.scanner.idx.is_some() {
-                match self.content_step(name, frame)? {
+                match self.content_step(name, frame, attlists)? {
                     Step::Handled => continue,
                     Step::Slow => {}
                 }
@@ -3980,7 +3984,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     let loc = self.scanner.loc(self.scanner.tok.pos);
                     self.sink.text(text, loc);
                 }
-                Kind::StartTag(_) => self.open_element()?,
+                Kind::StartTag(_) => self.open_element(attlists)?,
                 Kind::EndTag(end_name) => {
                     let pos = self.scanner.tok.pos;
                     let end_frame = self.scanner.tok.frame;
@@ -4011,7 +4015,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// The start tag whose `<Name` is the current token: attributes, then
     /// push the element (or finish it, for an empty-element tag).
     #[inline]
-    fn open_element(&mut self) -> PResult<()> {
+    fn open_element(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
         let Token {
             kind: Kind::StartTag(name),
             pos,
@@ -4026,7 +4030,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         }
         let loc = self.scanner.loc(pos);
         self.sink.begin_element(name, loc);
-        let empty = self.parse_attributes(name)?;
+        let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
         } else if !self.leaf_fast(name, frame)? {
@@ -4109,7 +4113,12 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// processing instructions, line ends to normalize, errors) is `Slow`
     /// with the cursor back at the start of the run, for `next_content`.
     #[inline(always)]
-    fn content_step(&mut self, name: &'a [U], frame: u32) -> PResult<Step> {
+    fn content_step(
+        &mut self,
+        name: &'a [U],
+        frame: u32,
+        attlists: &AttLists<'a, U>,
+    ) -> PResult<Step> {
         let sc = &mut self.scanner;
         let src = sc.src;
         let start = sc.pos;
@@ -4151,7 +4160,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             frame: sc.frame_id,
             spaced: false,
         };
-        self.open_element()?;
+        self.open_element(attlists)?;
         Ok(Step::Handled)
     }
 
@@ -4160,20 +4169,15 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// their declared type (§3.3.3), declared defaults supplied (§3.3.2).
     /// Returns whether the tag was an empty-element tag.
     #[inline]
-    fn parse_attributes(&mut self, element: &'a [U]) -> PResult<bool> {
+    fn parse_attributes(&mut self, element: &'a [U], attlists: &AttLists<'a, U>) -> PResult<bool> {
         self.attribute_count = 0;
-        // The element's ATTLIST, if any. It is not modified while a start tag
-        // is read (declarations precede the root element), so a raw pointer
-        // sidesteps borrowing `self` for the whole loop.
-        let defs: Option<*const AttList<'a, U>> = if self.attlists.is_empty() {
+        let defs = if attlists.is_empty() {
             None
         } else {
-            self.attlists.get(element).map(core::ptr::from_ref)
+            attlists.get(element)
         };
-        let collapse_for = |_: &HashMap<&'a [U], AttList<'a, U>>, name: &[U]| {
-            // SAFETY: see `defs`.
-            defs.is_some_and(|d| unsafe { &*d }.get(name).is_some_and(|def| !def.cdata))
-        };
+        let collapse_for =
+            |name: &[U]| defs.is_some_and(|d| d.get(name).is_some_and(|def| !def.cdata));
         let empty = loop {
             // The common shapes straight off the bytes; anything else (and
             // so every error) goes through the token path below.
@@ -4189,7 +4193,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                                 "",
                             ));
                         }
-                        let collapse = collapse_for(&self.attlists, name);
+                        let collapse = collapse_for(name);
                         let value = self.scanner.scan_att_value(quote, collapse)?;
                         self.push_attribute(name, value);
                         continue;
@@ -4213,7 +4217,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             if self.scanner.tok.kind != Kind::Eq {
                 return Err(self.unexpected("'=' after the attribute name"));
             }
-            let collapse = collapse_for(&self.attlists, name);
+            let collapse = collapse_for(name);
             self.scanner.next(Literal::AttValue { collapse })?;
             let Kind::Literal(value) = self.scanner.tok.kind else {
                 return Err(self.unexpected("a quoted attribute value"));
@@ -4221,8 +4225,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             self.push_attribute(name, value);
         };
         if let Some(defs) = defs {
-            // SAFETY: see `defs`.
-            let defs = unsafe { &*defs };
             for def in &defs.defs {
                 if let Some(value) = def.default
                     && !self.has_attribute(def.name)

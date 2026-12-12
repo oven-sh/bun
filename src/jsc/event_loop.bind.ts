@@ -6,7 +6,6 @@ export const ActiveTasks = b.dictionary({
   activeTasks: b.usize,
   tasks: b.usize,
   immediateTasks: b.usize,
-  concurrentTasksEmpty: b.bool,
   loopActive: b.bool,
   eventLoopAlive: b.bool,
   concurrentRef: b.i32,

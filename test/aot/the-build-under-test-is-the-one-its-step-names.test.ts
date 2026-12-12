@@ -5,6 +5,7 @@ import { bunEnv, bunExe, isASAN } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { hasGuardedPages, isHardened, locksEnvironment } from "./hardened";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { namesOfSections } from "./harness/commands";
 import { unsupported } from "./harness/compiler";
 
@@ -15,12 +16,17 @@ test("it has the compiler", () => {
 });
 
 test("it is built with --hardened=on in the step that tests such a build", () => {
-  if (profile !== "hardened") return;
+  if (profile !== "hardened" && profile !== "hardened-malloc") return;
   expect({ isHardened, locksEnvironment, hasGuardedPages }).toEqual({
     isHardened: true,
-    locksEnvironment: true,
+    locksEnvironment: profile === "hardened",
     hasGuardedPages: true,
   });
+});
+
+test("it is built with --hardened-malloc=on in the step that tests such a build", () => {
+  if (profile !== "hardened-malloc") return;
+  expect(hasHardenedMalloc).toBe(true);
 });
 
 test("it is built with AddressSanitizer in the step that tests such a build", () => {

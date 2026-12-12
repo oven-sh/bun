@@ -344,6 +344,7 @@ impl Asks {
             modules_read_whole: self.modules_read_whole.into(),
             exports_read: self.exports_read.into(),
             functions: self.functions.into(),
+            receivers: Box::default(),
             lets_in_what_nobody_names: false,
             asks: AsksOfText::default(),
         }

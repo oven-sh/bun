@@ -10,7 +10,7 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(crate) fn lower_source_function(&mut self, function: FunctionId, source: FnId) {
         let returned = self.function_positions(source).returned;
         let top = self.bound.fns[source.idx()].scope;
-        let mut lowering = FunctionLowering::begin(self, function);
+        let mut lowering = FunctionLowering::begin_in_place(self, function);
         lowering.returned = returned;
         lowering.count_function(source);
         match module::library_function_form(lowering.file, source) {
@@ -29,7 +29,7 @@ impl FileLowering<'_, '_, '_, '_> {
         lowering.lower_function_body(source);
         lowering.end_self_tail_loop();
         lowering.leave_scope(top);
-        lowering.finish();
+        lowering.finish_in_place();
     }
 
     pub(crate) fn lower_left_out_function(&mut self, function: FunctionId) {

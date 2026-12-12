@@ -3,6 +3,7 @@ use super::unit::LinkUnit;
 use crate::ir::generated::{Layout, LayoutKind};
 use crate::ir::{Id, LayoutId, PropertyKeyId};
 use crate::lower::NameOfHeir;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 fn collect_names(units: &[LinkUnit], numbering: &Numbering) -> Vec<NameOfHeir> {
@@ -20,7 +21,7 @@ fn collect_names(units: &[LinkUnit], numbering: &Numbering) -> Vec<NameOfHeir> {
             })
         }));
     }
-    names.sort_unstable();
+    names.sort_numbers();
     names.dedup();
     names
 }
@@ -108,7 +109,7 @@ pub(super) fn expect_parents_by_names(
         })
         .filter_map(|of_heir| Some((classes.find_parent(of_heir)?, of_heir[0].heir)))
         .collect();
-    found.sort_unstable();
+    found.sort_numbers();
     for of_parent in found.chunk_by(|left, right| left.0 == right.0) {
         if let &[(parent, heir)] = of_parent {
             let layout = &mut layouts[heir.index()];

@@ -32,6 +32,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-mock-of-a-file-that-was-imported-as-text-alone.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-mock-of-a-hook-that-nothing-loaded.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -141,6 +145,10 @@
     "asan": 14000
   },
   "aot/import-of-a-mocked-file-that-imports-a-mocked-file.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
+  "aot/importactual-of-a-package-that-an-earlier-test-file-mocked.test.ts": {
     "default": 5000,
     "asan": 14000
   },

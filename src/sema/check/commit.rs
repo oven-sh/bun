@@ -159,6 +159,11 @@ pub(super) struct Commits<'s> {
     /// One bit per file. Set until the file's type errors have been collected. See
     /// `Checker::is_error_still_reported_in`.
     pending_checks: &'s [AtomicU32],
+    /// One bit per file. Set with `pending_checks` and never cleared, so a task reads the same answer whatever has
+    /// been committed. See `Program::is_check_registered`.
+    registered_checks: &'s [AtomicU32],
+    /// How many bits of `registered_checks` are set.
+    registered_check_count: AtomicU32,
     /// One bit per file. Set once the file is checked for good. See `Checker::is_reported_for_good`.
     checked: &'s [AtomicU32],
     /// `tables_written_immediately`
@@ -327,6 +332,8 @@ impl<'s> Commits<'s> {
             ranks_of_files: &[],
             first_with_error: &[],
             pending_checks: &[],
+            registered_checks: &[],
+            registered_check_count: AtomicU32::new(0),
             checked: &[],
             immediate_tables: tables_written_immediately(),
             totals: Default::default(),
@@ -388,6 +395,7 @@ impl<'s> Commits<'s> {
         self.ranks_of_files = ranks;
         self.first_with_error = arena.alloc_slice_fill_iter(none);
         self.pending_checks = arena.alloc_slice_fill_iter(words());
+        self.registered_checks = arena.alloc_slice_fill_iter(words());
         self.checked = arena.alloc_slice_fill_iter(words());
         self
     }
@@ -1053,8 +1061,13 @@ impl<'s> Program<'s> {
 
     /// A task is going to check `file` and report its type errors. Call before any task begins.
     pub fn set_check_pending(&self, file: FileId) {
-        if let Some(word) = self.commits.pending_checks.get(file.idx() / 32) {
-            word.fetch_or(1 << (file.0 % 32), Ordering::Relaxed);
+        let (word, bit) = (file.idx() / 32, 1 << (file.0 % 32));
+        if let Some(pending) = self.commits.pending_checks.get(word) {
+            pending.fetch_or(bit, Ordering::Relaxed);
+            let registered = &self.commits.registered_checks[word];
+            if registered.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                (self.commits.registered_check_count).fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1068,6 +1081,19 @@ impl<'s> Program<'s> {
     pub(super) fn is_check_pending(&self, file: FileId) -> bool {
         let word = self.commits.pending_checks.get(file.idx() / 32);
         word.is_some_and(|it| it.load(Ordering::Acquire) >> (file.0 % 32) & 1 != 0)
+    }
+
+    /// True if a task checks `file` and reports its type errors, before that check and after it. The type errors of
+    /// any other file are never shown, so no check has to find them itself.
+    pub(super) fn is_check_registered(&self, file: FileId) -> bool {
+        let word = self.commits.registered_checks.get(file.idx() / 32);
+        word.is_some_and(|it| it.load(Ordering::Relaxed) >> (file.0 % 32) & 1 != 0)
+    }
+
+    /// True if `is_check_registered` for a file other than `file`.
+    pub(super) fn is_other_check_registered(&self, file: Option<FileId>) -> bool {
+        let own = file.is_some_and(|it| self.is_check_registered(it));
+        self.commits.registered_check_count.load(Ordering::Relaxed) > u32::from(own)
     }
 
     /// Returns the number of the last commit that has finished storing.

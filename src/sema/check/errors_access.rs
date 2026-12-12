@@ -958,7 +958,7 @@ impl<'p> Checker<'p, '_> {
         }
         self.note_error_in(at.0);
         if self.is_reported_too_late(None, (at.0, at.1)) {
-            return self.store_nothing_in_progress();
+            return self.store_nothing_for_check_of(at.0);
         }
         let reported = self.reported.len();
         let mut callback = Reported::bare(self.span_of_token(at.0, at.1), 2339);

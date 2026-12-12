@@ -566,6 +566,7 @@ fn check_and_lint_in(
         rejected_projects,
         without_include,
     ) = bun_sema_driver::check_provided_then(&request, provided, |report| {
+        (context.timing).count_many(&context.timing.queries, report.queries as u64);
         (
             report.is_case_sensitive,
             report.unreadable,

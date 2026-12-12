@@ -473,6 +473,9 @@ pub(crate) struct Timing {
     pub(crate) without_filter: AtomicU64,
     /// Files that were linted with types. A file counts again for each pass of `--fix`.
     pub(crate) with_types: AtomicU64,
+    /// `bun_sema_driver::Report::queries` of the programs of those files: every query of their checkers, for the
+    /// check of a file and for its rules. A program counts again for each pass of `--fix`.
+    pub(crate) queries: AtomicU64,
 }
 
 impl Timing {
@@ -481,8 +484,12 @@ impl Timing {
     }
 
     pub(crate) fn count(&self, what: &AtomicU64) {
+        self.count_many(what, 1);
+    }
+
+    pub(crate) fn count_many(&self, what: &AtomicU64, many: u64) {
         if self.is_on {
-            what.fetch_add(1, Ordering::Relaxed);
+            what.fetch_add(many, Ordering::Relaxed);
         }
     }
 
@@ -2131,9 +2138,10 @@ impl Run<'_> {
         }
         let without_filter = timing.without_filter.load(Ordering::Relaxed);
         let with_types = timing.with_types.load(Ordering::Relaxed);
+        let queries = timing.queries.load(Ordering::Relaxed);
         let _ = writeln!(
             self.out.stderr,
-            "\n  linted without the name filter: {without_filter} files\n  linted with types: {with_types} files"
+            "\n  linted without the name filter: {without_filter} files\n  linted with types: {with_types} files, {queries} type checker queries"
         );
     }
 }

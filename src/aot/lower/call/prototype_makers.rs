@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingInitializer, BindingKind, CodeUnit, CommonJsVariable, FnOwner, Parent, ScopeId,
     SymbolId,
 };
-use bun_sema::check::aot::{FunctionRef, function_of_this};
+use bun_sema::check::aot::{ClassDeclaration, FunctionRef, function_of_this};
 use bun_sema::fold::FoldedValue;
 use bun_sema::hir::{
     Call, Chain, ExprId, ExprKind, FnBody, FnId, MemberKey, NodeData, PatKind, PropKey, PropKind,
@@ -1066,6 +1066,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             file: self.file.file,
             function: found.function,
         };
+        if !(self.file).makes_plain_objects(ClassDeclaration::Function(constructor)) {
+            return None;
+        }
         let layout = self.file.constructor_function_layout(constructor)?;
         let ExprKind::Ident(name) = self.file.hir[found.owner].kind else {
             return None;

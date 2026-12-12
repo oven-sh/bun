@@ -194,7 +194,8 @@ test("an object created below the prototype of a constructor function is as in p
 test("a copy of the receiver below a built-in class is as in plain Bun", async () => {
   using folder = tempDir("copies-below-a-built-in-class-", {
     "base.mjs": `export class Base extends Error {}\nexport class Plain { x = 1; }\n`,
-    "app.mjs": `import { Base, Plain } from "./base.mjs";
+    "app.mjs": `import util from "node:util";
+import { Base, Plain } from "./base.mjs";
 class Problem extends Error {
   code = 1;
   copy() { return Object.create(Object.getPrototypeOf(this)); }
@@ -215,7 +216,17 @@ class Hidden { #x = 1; static has(object) { return #x in object; } }
 class Shown extends Hidden {
   copy() { return Object.create(Object.getPrototypeOf(this)); }
 }
-for (const object of [new Problem("a"), new Missing("b"), new Imported("c"), new OfPlain(), new Rows(), new Table(), new Shown()]) {
+function Old(code) { this.code = code; }
+Old.prototype = Object.create(Problem.prototype);
+Old.prototype.constructor = Old;
+Old.prototype.copy = function () { return Object.create(Object.getPrototypeOf(this)); };
+function Older() {}
+util.inherits(Older, Old);
+Older.prototype.copy = function () { return Object.create(Older.prototype); };
+function Made() { return Reflect.construct(Table, [], Made); }
+Object.setPrototypeOf(Made.prototype, Table.prototype);
+Made.prototype.copy = function () { return Object.create(Object.getPrototypeOf(this)); };
+for (const object of [new Old(1), new Older(), new Made(), new Problem("a"), new Missing("b"), new Imported("c"), new OfPlain(), new Rows(), new Table(), new Shown()]) {
   const made = object.copy();
   console.log(made instanceof object.constructor, Object.keys(made).join(), made.code, made.x, Array.isArray(made), Hidden.has(made));
   made.code = 2;

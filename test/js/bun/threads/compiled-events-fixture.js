@@ -1,6 +1,7 @@
 // Promises, generators, ticks, emitters, streams and node:http on threads.
 // Prints the name of the case if it has passed, or a table to compare with the interpreter's. Argument: the case.
 import { AsyncLocalStorage, createHook } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
@@ -287,6 +288,22 @@ const cases = {
     const threads = await onThreads(4, () => new Promise(resolve => process.nextTick(resolve, Thread.current)));
     hook.disable();
     for (const thread of threads) check(seen.filter(each => each === thread).length, 1);
+  },
+
+  async lazyStreamHasOneOwner() {
+    const write = hash => attempt(() => hash.write("x"));
+    const [looked, written] = times(2, () => createHash("sha256"));
+    await onThreads(1, () => {
+      attempt(() => looked.destroyed);
+      check(write(written), "ConcurrentAccessError");
+    });
+    check(write(looked), true);
+    check(write(written), true);
+
+    // One that a Thread has made belongs to the first that uses it as a stream.
+    const [hashes] = await onThreads(1, () => times(500, () => createHash("sha256")));
+    const results = await onThreads(4, () => hashes.map(write));
+    hashes.forEach((_, i) => check(results.filter(each => each[i] === true).length, 1));
   },
 
   async streamsRefuseOtherThreads() {

@@ -51,6 +51,7 @@ describe.each([
     "onceFiresOnce",
     "ticksStayOnTheirThread",
     "hooksSeeTicksOfThreads",
+    "lazyStreamHasOneOwner",
     "streamsRefuseOtherThreads",
     "serversKeepTheirOwnHeaders",
   ])("%s", async name => {

@@ -1977,10 +1977,13 @@ impl<const SSL: bool> NewServer<SSL> {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
         if !self.config.get().address.is_unix()
-            && (!bake::is_allowed_host_header(req, Some(&self.config.get().address))
-                || !resp
-                    .get_remote_socket_info()
-                    .is_some_and(|address| address.is_loopback()))
+            && (!bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) || !resp
+                .get_remote_socket_info()
+                .is_some_and(|address| address.is_loopback()))
         {
             req.set_yield(true);
             return;
@@ -2232,15 +2235,18 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         let authorized = 'brk: {
-            let Some(dev_server) = self.dev_server.get().as_deref() else {
+            if self.dev_server.get().is_none() {
                 break 'brk false;
-            };
+            }
 
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
-            // attacker's hostname in `Host`. Apply the same Host allowlist as
-            // the `/_bun/*` routes before disclosing the project root path.
-            if !bake::is_allowed_dev_host(dev_server, req) {
+            // attacker's hostname in `Host`.
+            if !bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) {
                 break 'brk false;
             }
 

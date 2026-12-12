@@ -49,6 +49,10 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
+    /// The `resolveDir` that an onLoad plugin gave the importer.
+    pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
 }
 
@@ -69,6 +73,8 @@ pub enum Loaded {
         contents: Cow<'static, [u8]>,
         loader: Loader,
         is_from_plugin: bool,
+        /// Where its imports resolve from, if an onLoad plugin named a directory.
+        resolve_dir: Option<Box<[u8]>>,
     },
     Deferred,
     NotFound,
@@ -81,6 +87,7 @@ impl Loaded {
                 contents,
                 loader: default_loader,
                 is_from_plugin: false,
+                resolve_dir: None,
             },
             None => Loaded::NotFound,
         }

@@ -4,6 +4,7 @@ use core::ffi::{c_char, c_int, c_void};
 
 use bun_boringssl_sys::SSL_CTX;
 
+use crate::app::ListenError;
 use crate::{Loop, udp};
 
 bun_opaque::opaque_handle! {
@@ -49,7 +50,8 @@ unsafe extern "C" {
         host: *const c_char,
         port: c_int,
         flags: c_int,
-        err: *mut c_int,
+        error: *mut c_int,
+        dns_error: *mut c_int,
         on_data: udp::DataCb<Udp>,
         on_recv_error: udp::RecvErrorCb<Udp>,
     ) -> Option<&Udp>;
@@ -119,29 +121,31 @@ impl Driver {
         unsafe { us_quic_driver_set_ssl_ctx(self.as_mut_ptr(), ssl_ctx) }
     }
 
-    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`. `None` on failure, with the errno in `err`.
+    /// Binds a UDP socket to the NUL-terminated `host`. Its user data is the returned `Udp`.
     /// SAFETY: a callback does not use the `Udp` after the driver is closed or dropped.
     pub unsafe fn create_udp<H: Fn(&udp::WithUser<Udp>, udp::Packets<'_>) + Copy + 'static>(
         &self,
         host: *const c_char,
         port: u16,
         flags: c_int,
-        err: &mut c_int,
         _on_data: H,
         on_recv_error: udp::RecvErrorCb<Udp>,
-    ) -> Option<&Udp> {
-        // SAFETY: caller contract. `err` is a valid out-param.
-        unsafe {
+    ) -> Result<&Udp, ListenError> {
+        let mut failure = ListenError::default();
+        // SAFETY: caller contract. C writes `failure` during the call.
+        let udp = unsafe {
             us_quic_udp_create(
                 self,
                 host,
                 c_int::from(port),
                 flags,
-                err,
+                &raw mut failure.error,
+                &raw mut failure.dns_error,
                 udp::on_data::<Udp, H>,
                 on_recv_error,
             )
-        }
+        };
+        udp.ok_or(failure)
     }
 }
 

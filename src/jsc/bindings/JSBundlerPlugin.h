@@ -12,7 +12,7 @@
 #include <wtf/HashMap.h>
 
 typedef void (*JSBundlerPluginAddErrorCallback)(void*, void*, JSC::EncodedJSValue, uint8_t);
-typedef void (*JSBundlerPluginOnLoadAsyncCallback)(void*, JSC::EncodedJSValue, JSC::EncodedJSValue);
+typedef void (*JSBundlerPluginOnLoadAsyncCallback)(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
 typedef void (*JSBundlerPluginOnResolveAsyncCallback)(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
 typedef void (*JSBundlerPluginNativeOnBeforeParseCallback)(const OnBeforeParseArguments*, OnBeforeParseResult*);
 
@@ -60,6 +60,8 @@ public:
         Vector<FilterRegExp> fileNamespace = {};
         Vector<String> namespaces = {};
         Vector<Vector<FilterRegExp>> groups = {};
+        // onResolve only: the filters registered without a namespace. They match an importer in any namespace.
+        Vector<FilterRegExp> anyNamespace = {};
         BunPluginTarget target { BunPluginTargetBun };
 
         Vector<FilterRegExp>* group(const String& namespaceStr, unsigned& index)
@@ -81,6 +83,7 @@ public:
         }
 
         void append(JSC::VM& vm, JSC::RegExp* filter, String& namespaceString, unsigned& index);
+        void appendAnyNamespace(JSC::RegExp* filter);
     };
 
     struct NativePluginCallback {
@@ -129,7 +132,9 @@ public:
     };
 
 public:
-    bool anyMatchesCrossThread(JSC::VM&, Bun::OwnedString* namespaceStr, Bun::OwnedString* path, bool isOnLoad);
+    bool anyLoadMatchesCrossThread(JSC::VM&, Bun::OwnedString* namespaceStr, Bun::OwnedString* path);
+    // `importerNamespace` is empty for "file".
+    bool anyResolveMatchesCrossThread(JSC::VM&, StringView importerNamespace, Bun::OwnedString* path);
 
     // The onResolve / onLoad requests this plugin chain currently holds (handed over by the bundle thread,
     // not yet answered). A request has exactly one answer, produced on this (the JS) thread: by the plugin

@@ -1231,6 +1231,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         data.decls.truncate(new_len);
 
+        if data.kind.is_using()
+            && p.options.features.hot_module_reloading
+            && !p.options.features.lower_using
+            && p.is_in_module_scope()
+        {
+            p.alias_top_level_using(stmts, data, stmt.loc);
+            return Ok(());
+        }
+
         // Handle being exported inside a namespace
         if data.is_export && p.enclosing_namespace_arg_ref.is_some() {
             for d in data.decls.slice() {
@@ -1285,6 +1294,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 return Ok(());
+            }
+        }
+
+        // `if (x) var y = z;` has no scope of its own, so nothing relocated it.
+        if kind == S::Kind::KVar && p.is_inside_single_stmt_body {
+            for decl in data.decls.slice() {
+                if decl.value.is_some() {
+                    p.note_nested_var_assignment(&decl.binding);
+                }
             }
         }
 

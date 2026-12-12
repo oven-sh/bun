@@ -36,10 +36,9 @@ struct H3App {
     H3_METHOD(any, "*")
 #undef H3_METHOD
 
-    H3App &&listen(const std::string &host, int port, int options,
-                   MoveOnlyFunction<void(us_quic_udp_t *)> &&cb) {
-        cb(http3Context->listen(host.empty() ? nullptr : host.c_str(), port, options));
-        return std::move(*this);
+    /* A nullptr host listens on every address. See us_socket_group_listen for the out-params. */
+    us_quic_udp_t *listen(const char *host, int port, int options, int *error, int *dnsError) {
+        return http3Context->listen(host, port, options, error, dnsError);
     }
 
     void clearRoutes() {

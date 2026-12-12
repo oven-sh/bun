@@ -556,6 +556,12 @@ impl<'a> LoadHost<'a> {
 
     pub(crate) fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
         let working_directory = &self.input.options.code.working_directory;
+        if let Some(directory) = self
+            .plugins
+            .resolve_dir(self.modules_with_queries.file_behind(path))
+        {
+            return Cow::Owned(directory);
+        }
         match (self.plugins).directory_of_virtual_module(path, working_directory) {
             Some(directory) => Cow::Owned(directory),
             None => Cow::Borrowed(parent_directory(path)),
@@ -1276,7 +1282,10 @@ impl CodeHost for LoadHost<'_> {
             | CodeImportForm::Dynamic
             | CodeImportForm::ResolveOnly
             | CodeImportForm::WrittenByHost
-            | CodeImportForm::Guess => self.plugins.resolve(request),
+            | CodeImportForm::Guess => {
+                let importer_file = self.modules_with_queries.file_behind(request.importer);
+                self.plugins.resolve(request, importer_file)
+            }
         };
         match resolution {
             PluginResolution::Path(path) => return HostResolution::Path(path),

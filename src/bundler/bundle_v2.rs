@@ -96,6 +96,8 @@ pub struct BundleV2<'a> {
 
     /// The files that have import records at the onResolve plugins, by source index.
     pub(crate) records_at_plugins: ArrayHashMap<IndexInt, RecordsAtPlugins>,
+    /// The `resolveDir` that an onLoad callback returned for a module.
+    resolve_dirs_from_plugins: ArrayHashMap<IndexInt, &'a [u8]>,
 
     /// Allocations not tracked by a threadlocal heap.
     pub(crate) free_list: Vec<Box<[u8]>>,
@@ -790,7 +792,7 @@ pub mod bv2_impl {
             use core::mem::transmute;
 
             // `Plugin = opaque {}` — backed by C++ `BunPlugin`. The bundler calls
-            // `has_any_matches` / `match_on_load` / `match_on_resolve` directly
+            // `has_load_matches` / `has_resolve_matches` / `match_on_load` / `match_on_resolve` directly
             // (no JSC types needed — only `BunString` / boxed requests). The
             // JSC-aware methods (`add_plugin`, `global_object`, …) are
             // added by `bun_runtime` via the `PluginJscExt` extension trait so
@@ -801,12 +803,17 @@ pub mod bv2_impl {
                 // scalars: every pointer the C++ side reads is guaranteed valid by
                 // the type system, so there is no caller-side precondition left to
                 // discharge.
-                #[link_name = "JSBundlerPlugin__anyMatches"]
-                safe fn JSBundlerPlugin__anyMatches(
+                #[link_name = "JSBundlerPlugin__anyLoadMatches"]
+                safe fn JSBundlerPlugin__anyLoadMatches(
                     this: &Plugin,
                     namespace: &mut BunString,
                     path: &mut BunString,
-                    is_on_load: bool,
+                ) -> bool;
+                #[link_name = "JSBundlerPlugin__anyResolveMatches"]
+                safe fn JSBundlerPlugin__anyResolveMatches(
+                    this: &Plugin,
+                    importer_namespace: bun_core::ffi::FfiSlice<'_>,
+                    path: &mut BunString,
                 ) -> bool;
                 #[allow(improper_ctypes)] // C++ only hands `request` back, with its one answer.
                 #[link_name = "JSBundlerPlugin__matchOnLoad"]
@@ -825,6 +832,7 @@ pub mod bv2_impl {
                     namespace_string: &mut BunString,
                     path: &mut BunString,
                     importer: &mut BunString,
+                    resolve_dir: &mut BunString,
                     request: Box<Resolve<'_>>,
                     kind: u8,
                 );
@@ -896,22 +904,35 @@ pub mod bv2_impl {
                     )
                 }
 
-                pub(crate) fn has_any_matches(
-                    &self,
-                    path: &crate::bun_fs::Path,
-                    is_on_load: bool,
-                ) -> bool {
+                /// Whether an onLoad filter matches the module.
+                pub(crate) fn has_load_matches(&self, path: &crate::bun_fs::Path) -> bool {
                     let mut namespace_string = if path.is_file() {
                         BunString::EMPTY
                     } else {
                         BunString::clone_utf8(path.namespace)
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
-                    JSBundlerPlugin__anyMatches(
+                    JSBundlerPlugin__anyLoadMatches(self, &mut namespace_string, &mut path_string)
+                }
+
+                /// Whether an onResolve filter matches the specifier. A filter with a namespace is for the
+                /// importers in that namespace. `importer_namespace`: see `MiniImportRecord`.
+                pub(crate) fn has_resolve_matches(
+                    &self,
+                    importer_namespace: &[u8],
+                    specifier: &[u8],
+                ) -> bool {
+                    let importer_namespace: &[u8] =
+                        if bun_paths::fs::is_file_namespace(importer_namespace) {
+                            b""
+                        } else {
+                            importer_namespace
+                        };
+                    let mut path_string = BunString::clone_utf8(specifier);
+                    JSBundlerPlugin__anyResolveMatches(
                         self,
-                        &mut namespace_string,
+                        importer_namespace.into(),
                         &mut path_string,
-                        is_on_load,
                     )
                 }
 
@@ -942,19 +963,21 @@ pub mod bv2_impl {
                     let _tracer = bun_core::perf::trace("JSBundler.matchOnResolve");
                     let record = &resolve.import_record;
                     let mut namespace_string =
-                        if record.namespace.is_empty() || record.namespace == b"file" {
+                        if bun_paths::fs::is_file_namespace(record.importer_namespace) {
                             BunString::static_("file")
                         } else {
-                            BunString::clone_utf8(record.namespace)
+                            BunString::clone_utf8(record.importer_namespace)
                         };
                     let mut path_string = BunString::clone_utf8(record.specifier);
                     let mut importer_string = BunString::clone_utf8(record.source_file);
+                    let mut resolve_dir_string = BunString::clone_utf8(record.resolve_dir);
                     let kind = record.kind;
                     JSBundlerPlugin__matchOnResolve(
                         self,
                         &mut namespace_string,
                         &mut path_string,
                         &mut importer_string,
+                        &mut resolve_dir_string,
                         resolve,
                         kind as u8,
                     );
@@ -1052,16 +1075,36 @@ pub mod bv2_impl {
                 }
             }
 
+            /// The namespace of an importer as onResolve plugins are told it: `args.namespace`, and what a filter
+            /// with a namespace is compared with. It is the importer's own namespace when an onLoad plugin gave the
+            /// importer's contents. Every other importer is told as a file: a file, and a module that bun reads
+            /// itself (the runtime, a node fallback, a data: URL), whatever the name of its namespace.
+            pub(crate) fn importer_namespace_for_plugins(
+                namespace: &[u8],
+                is_loaded_by_plugin: bool,
+            ) -> &[u8] {
+                if is_loaded_by_plugin {
+                    namespace
+                } else {
+                    b"file"
+                }
+            }
+
+            /// An entry point has no importer. onResolve plugins are told this namespace for it.
+            pub(crate) const ENTRY_POINT_IMPORTER_NAMESPACE: &[u8] = b"file";
+
             /// Snapshot of an import record handed to onResolve plugins.
             pub struct MiniImportRecord<'a> {
                 pub(crate) kind: ImportKind,
                 pub source_file: &'a [u8],
-                pub(crate) namespace: &'a [u8],
+                /// The `resolveDir` that an onLoad callback returned for the importer, or empty.
+                pub(crate) resolve_dir: &'a [u8],
+                /// From `importer_namespace_for_plugins`, or `ENTRY_POINT_IMPORTER_NAMESPACE`.
+                pub(crate) importer_namespace: &'a [u8],
                 pub(crate) specifier: &'a [u8],
                 pub(crate) importer_source_index: u32,
                 /// For an entry point: the place held for it in `graph.entry_points`, or `u32::MAX`.
                 pub(crate) import_record_index: u32,
-                pub(crate) range: bun_ast::Range,
                 pub(crate) original_target: Target,
                 /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
@@ -1197,6 +1240,8 @@ pub mod bv2_impl {
             pub struct LoadSuccess {
                 pub source_code: Box<[u8]>,
                 pub loader: Loader,
+                /// Absolute. Empty if the callback did not return one.
+                pub resolve_dir: Box<[u8]>,
             }
             /// Mirrors `JSBundler.Load.Value` (`union(enum)`).
             #[derive(Default)]
@@ -2711,6 +2756,7 @@ pub mod bv2_impl {
                 thread_lock: bun_core::ThreadLock::init_locked(),
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
+                resolve_dirs_from_plugins: ArrayHashMap::new(),
                 free_list: Vec::new(),
                 unique_key: 0,
                 dynamic_import_entry_points: ArrayHashMap::new(),
@@ -4305,6 +4351,12 @@ pub mod bv2_impl {
                         return;
                     }
                     let source_index = parse_task.source_index;
+                    if !code.resolve_dir.is_empty() {
+                        let resolve_dir = this.arena().alloc_slice_copy(&code.resolve_dir);
+                        this.resolve_dirs_from_plugins
+                            .put(source_index.get(), resolve_dir)
+                            .expect("oom");
+                    }
                     // When a plugin returns a file loader, we always need to populate additional_files
                     let should_copy_for_bundling = code.loader.should_copy_for_bundling();
                     if should_copy_for_bundling {
@@ -4480,9 +4532,9 @@ pub mod bv2_impl {
             let this: &mut BundleV2 = &mut **this;
             bun_core::scoped_log!(
                 Bundle,
-                "onResolve: ({}:{}, {:?})",
-                bstr::BStr::new(resolve.import_record.namespace),
+                "onResolve: ({} from {}, {:?})",
                 bstr::BStr::new(resolve.import_record.specifier),
+                bstr::BStr::new(resolve.import_record.importer_namespace),
                 core::mem::discriminant(&resolve.value)
             );
 
@@ -4491,110 +4543,72 @@ pub mod bv2_impl {
 
             match resolve.value {
                 jsc_api::JSBundler::ResolveValue::NoMatch => {
-                    // If it's a file namespace, we should run it through the resolver like normal.
-                    //
-                    // The file could be on disk.
-                    if resolve.import_record.namespace == b"file" {
-                        if resolve.import_record.kind == ImportKind::EntryPointBuild {
-                            if this.framework.is_none() {
-                                // `Bun.build` and `bun build`: the entry point goes on as if no plugin matched it.
-                                let slot = resolve.import_record.import_record_index;
-                                match this
-                                    .enqueue_unmatched_entry_point(resolve.import_record.specifier)
-                                {
-                                    Ok(EntryPointModule::New) => {
-                                        if let Some(source_index) = this.graph.entry_points.pop() {
-                                            this.set_entry_point(slot, source_index);
-                                        }
+                    // The plugins did not name a module: the record resolves like any other. That also holds for a
+                    // record written in a module of a plugin namespace.
+                    if resolve.import_record.kind == ImportKind::EntryPointBuild {
+                        if this.framework.is_none() {
+                            // `Bun.build` and `bun build`: the entry point goes on as if no plugin matched it.
+                            let slot = resolve.import_record.import_record_index;
+                            match this
+                                .enqueue_unmatched_entry_point(resolve.import_record.specifier)
+                            {
+                                Ok(EntryPointModule::New) => {
+                                    if let Some(source_index) = this.graph.entry_points.pop() {
+                                        this.set_entry_point(slot, source_index);
                                     }
-                                    // An import made the module first. It is an entry point too.
-                                    Ok(EntryPointModule::Existing(index))
-                                        if !this
-                                            .graph
-                                            .entry_points
-                                            .iter()
-                                            .any(|entry_point| entry_point.get() == index) =>
-                                    {
-                                        this.set_existing_entry_point(slot, index);
-                                    }
-                                    _ => {}
                                 }
-                                return;
-                            }
-
-                            let target = resolve.import_record.original_target;
-                            let dot_slash = OnceCell::new();
-                            let Ok(resolved) = this
-                                .transpiler_for_target(target)
-                                .resolve_entry_point(resolve.import_record.specifier, &dot_slash)
-                            else {
-                                return;
-                            };
-                            let Ok(source_index) = this.enqueue_entry_item(
-                                &resolved,
-                                true,
-                                target,
-                                resolve.import_record.loader,
-                            ) else {
-                                return;
-                            };
-
-                            // Store the original entry point name for virtual entries that fall back to file resolution
-                            if let Some(idx) = source_index {
-                                let _ = this
-                                    .graph
-                                    .entry_point_original_names
-                                    .put(idx, resolve.import_record.specifier);
+                                // An import made the module first. It is an entry point too.
+                                Ok(EntryPointModule::Existing(index))
+                                    if !this
+                                        .graph
+                                        .entry_points
+                                        .iter()
+                                        .any(|entry_point| entry_point.get() == index) =>
+                                {
+                                    this.set_existing_entry_point(slot, index);
+                                }
+                                _ => {}
                             }
                             return;
                         }
 
-                        let scheduled = this.resolve_records_of_parsed_file(
-                            resolve.import_record.importer_source_index,
-                            resolve.import_record.original_target,
-                            &[resolve.import_record.import_record_index],
-                            PluginAnswer::Declined,
-                        );
-                        this.graph.pending_items += u32::try_from(scheduled).expect("int cast");
-                        this.record_patched_by_plugin_answer(
-                            resolve.import_record.importer_source_index,
-                        );
+                        let target = resolve.import_record.original_target;
+                        let dot_slash = OnceCell::new();
+                        let Ok(resolved) = this
+                            .transpiler_for_target(target)
+                            .resolve_entry_point(resolve.import_record.specifier, &dot_slash)
+                        else {
+                            return;
+                        };
+                        let Ok(source_index) = this.enqueue_entry_item(
+                            &resolved,
+                            true,
+                            target,
+                            resolve.import_record.loader,
+                        ) else {
+                            return;
+                        };
+
+                        // Store the original entry point name for virtual entries that fall back to file resolution
+                        if let Some(idx) = source_index {
+                            let _ = this
+                                .graph
+                                .entry_point_original_names
+                                .put(idx, resolve.import_record.specifier);
+                        }
                         return;
                     }
 
-                    let log = Self::log_for_resolution_failures_impl(
-                        &mut this.dev_server,
-                        &mut this.transpiler,
-                        resolve.import_record.source_file,
-                        resolve.import_record.original_target.bake_graph(),
+                    let scheduled = this.resolve_records_of_parsed_file(
+                        resolve.import_record.importer_source_index,
+                        resolve.import_record.original_target,
+                        &[resolve.import_record.import_record_index],
+                        PluginAnswer::Declined,
                     );
-
-                    // When it's not a file, this is an error and we should report it.
-                    //
-                    // We have no way of loading non-files.
-                    if resolve.import_record.kind == ImportKind::EntryPointBuild {
-                        let _ = log.add_error_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
-                                bun_core::fmt::quote(resolve.import_record.specifier),
-                                bun_core::fmt::quote(resolve.import_record.namespace),
-                            ),
-                        );
-                    } else {
-                        let source = &this.graph.input_files.items_source()
-                            [resolve.import_record.importer_source_index as usize];
-                        let _ = log.add_range_error_fmt(
-                            Some(source),
-                            resolve.import_record.range,
-                            format_args!(
-                                "Could not resolve {}: it is in the namespace {}, and no onResolve plugin resolved it",
-                                bun_core::fmt::quote(resolve.import_record.specifier),
-                                bun_core::fmt::quote(resolve.import_record.namespace),
-                            ),
-                        );
-                    }
+                    this.graph.pending_items += u32::try_from(scheduled).expect("int cast");
+                    this.record_patched_by_plugin_answer(
+                        resolve.import_record.importer_source_index,
+                    );
                 }
                 jsc_api::JSBundler::ResolveValue::Success(result) => {
                     let mut path = Fs::Path::init(&result.path);
@@ -5228,7 +5242,7 @@ pub mod bv2_impl {
             &mut self,
             source_index: IndexInt,
             import_record: &mut ImportRecord<'a>,
-            source_file: &'a [u8],
+            importer: &bun_paths::fs::Path<'a>,
             import_record_index: u32,
             original_target: options::Target,
             plugin_answer: &PluginAnswer,
@@ -5238,21 +5252,19 @@ pub mod bv2_impl {
                 if !matches!(plugin_answer, PluginAnswer::NotAsked) {
                     return false;
                 }
-                // `ImportRecord.path` is `bun_paths::fs::Path`; `has_any_matches`
-                // takes the structurally-identical `bun_resolver::fs::Path`. Rebuild the
-                // resolver-crate variant from the same backing slices (the FFI side
-                // only reads `.text` / `.namespace`).
-                let match_path = Fs::Path::init_with_namespace(
-                    import_record.path.text,
-                    import_record.path.namespace,
+                let importer_namespace = jsc_api::JSBundler::importer_namespace_for_plugins(
+                    importer.namespace,
+                    self.graph.input_files.items_flags()[source_index as usize]
+                        .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
                 );
-                if plugins.has_any_matches(&match_path, false) {
+                if plugins.has_resolve_matches(importer_namespace, import_record.path.text) {
                     // This is where onResolve plugins are enqueued
                     bun_core::scoped_log!(
                         Bundle,
-                        "enqueue onResolve: {}:{}",
-                        bstr::BStr::new(&import_record.path.namespace),
-                        bstr::BStr::new(&import_record.path.text)
+                        "enqueue onResolve: {} from {}:{}",
+                        bstr::BStr::new(&import_record.path.text),
+                        bstr::BStr::new(importer_namespace),
+                        bstr::BStr::new(importer.text)
                     );
                     self.increment_scan_counter();
                     import_record
@@ -5271,12 +5283,16 @@ pub mod bv2_impl {
 
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: import_record.kind,
-                        source_file,
-                        namespace: import_record.path.namespace,
+                        source_file: importer.text,
+                        resolve_dir: self
+                            .resolve_dirs_from_plugins
+                            .get(&source_index)
+                            .copied()
+                            .unwrap_or_default(),
+                        importer_namespace,
                         specifier: import_record.path.text,
                         importer_source_index: source_index,
                         import_record_index,
-                        range: import_record.range,
                         original_target,
                         loader: None,
                     });
@@ -5297,9 +5313,8 @@ pub mod bv2_impl {
             slot: Option<usize>,
         ) -> bool {
             if let Some(plugins) = self.plugins_ref() {
-                let mut temp_path = Fs::Path::init(entry_point);
-                temp_path.namespace = b"file";
-                if plugins.has_any_matches(&temp_path, false) {
+                let importer_namespace = jsc_api::JSBundler::ENTRY_POINT_IMPORTER_NAMESPACE;
+                if plugins.has_resolve_matches(importer_namespace, entry_point) {
                     bun_core::scoped_log!(
                         Bundle,
                         "Entry point '{}' plugin match",
@@ -5311,11 +5326,11 @@ pub mod bv2_impl {
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: ImportKind::EntryPointBuild,
                         source_file: b"", // No importer for entry points
-                        namespace: b"file",
+                        resolve_dir: b"",
+                        importer_namespace,
                         specifier: self.arena().alloc_slice_copy(entry_point),
                         importer_source_index: u32::MAX, // Sentinel value for entry points
                         import_record_index: slot.map_or(u32::MAX, |slot| slot as u32),
-                        range: bun_ast::Range::NONE,
                         original_target: target,
                         loader,
                     });
@@ -5334,7 +5349,7 @@ pub mod bv2_impl {
             !matches!(plugin_answer, PluginAnswer::NotAsked)
                 && self
                     .plugins_ref()
-                    .is_some_and(|plugins| plugins.has_any_matches(path, true))
+                    .is_some_and(|plugins| plugins.has_load_matches(path))
         }
 
         fn dispatch_resolve(&mut self, record: jsc_api::JSBundler::MiniImportRecord<'a>) {
@@ -5349,7 +5364,7 @@ pub mod bv2_impl {
             mut parse: Box<ParseTask<'a>>,
         ) -> Option<Box<ParseTask<'a>>> {
             if let Some(plugins) = self.plugins_ref()
-                && plugins.has_any_matches(&parse.path, true)
+                && plugins.has_load_matches(&parse.path)
             {
                 // This is where onLoad plugins are enqueued
                 bun_core::scoped_log!(
@@ -5642,7 +5657,11 @@ pub mod bv2_impl {
             let heap = self.graph.heap;
             let source = ctx.source;
             let loader = ctx.loader;
-            let source_dir = source.path.source_dir();
+            let plugin_resolve_dir = self
+                .resolve_dirs_from_plugins
+                .get(&source.index.get())
+                .copied();
+            let source_dir = plugin_resolve_dir.unwrap_or_else(|| source.path.source_dir());
             let only_records = ctx.only_records;
             debug_assert!(only_records.is_none_or(<[u32]>::is_sorted));
             let mut estimated_resolve_queue_count: usize = 0;
@@ -5806,7 +5825,7 @@ pub mod bv2_impl {
                 if self.enqueue_on_resolve_plugin_if_needed(
                     source.index.0,
                     import_record,
-                    source.path.text,
+                    &source.path,
                     i as u32,
                     ctx.target,
                     &ctx.plugin_answer,
@@ -5985,6 +6004,13 @@ pub mod bv2_impl {
                             // Only perform directory busting when hot-reloading is enabled
                             if err == _resolver::Error::ModuleNotFound {
                                 if self.bun_watcher.is_some() {
+                                    let specifier = import_record.path.text;
+                                    // The directory of the source is not where a plugin has it resolve.
+                                    let in_plugin_dir = plugin_resolve_dir
+                                        .filter(|_| specifier.starts_with(b"."))
+                                        .map(|dir| bun_paths::Path::resolve(&[dir, specifier]));
+                                    let path_on_disk =
+                                        in_plugin_dir.as_deref().map_or(specifier, |path| path);
                                     if !had_busted_dir_cache {
                                         bun_core::scoped_log!(
                                             watcher,
@@ -5998,7 +6024,7 @@ pub mod bv2_impl {
                                             .resolver
                                             .bust_dir_cache_from_specifier(
                                                 source.path.text,
-                                                import_record.path.text,
+                                                path_on_disk,
                                                 import_record.kind,
                                             )
                                         {
@@ -6011,7 +6037,7 @@ pub mod bv2_impl {
                                         dev.track_resolution_failure(
                                             source.path.text,
                                             &_resolver::path_of_specifier(
-                                                import_record.path.text,
+                                                path_on_disk,
                                                 import_record.kind,
                                             ),
                                             ctx.target.bake_graph(), // use the source file target not the altered one

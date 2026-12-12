@@ -58,15 +58,23 @@ enum ModuleLoad {
 pub(crate) struct StoredModule {
     pub loader: Loader,
     pub is_from_plugin: bool,
+    /// Where its imports resolve from, if an onLoad plugin named a directory.
+    resolve_dir: Option<Box<[u8]>>,
     contents: Option<Cow<'static, [u8]>>,
 }
 
 impl StoredModule {
     #[allow(clippy::ptr_arg)]
-    fn new(contents: &Cow<'static, [u8]>, loader: Loader, is_from_plugin: bool) -> StoredModule {
+    fn new(
+        contents: &Cow<'static, [u8]>,
+        loader: Loader,
+        is_from_plugin: bool,
+        resolve_dir: Option<Box<[u8]>>,
+    ) -> StoredModule {
         StoredModule {
             loader,
             is_from_plugin,
+            resolve_dir,
             contents: is_from_plugin.then(|| contents.clone()),
         }
     }
@@ -148,7 +156,12 @@ impl<'a> PluginModules<'a> {
         failed
     }
 
-    pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
+    /// `importer_file`: the file behind the importer, if that has a query.
+    pub(crate) fn resolve(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> PluginResolution {
         if !self.provider.has_resolve_plugins() {
             return PluginResolution::NotHandled;
         }
@@ -163,9 +176,12 @@ impl<'a> PluginModules<'a> {
             None => self.resolutions.insert_ref(key, OnceLock::new()),
         };
         let resolve = || {
+            let importer = self.loaded(importer_file);
             let provider_request = ResolveRequest {
                 specifier: request.specifier,
                 importer: self.module_name(request.importer),
+                is_importer_from_plugin: importer.is_some_and(|importer| importer.is_from_plugin),
+                resolve_dir: importer.and_then(|importer| importer.resolve_dir.as_deref()),
                 kind: import_kind(request.kind, request.form),
             };
             let provider = self.provider;
@@ -204,6 +220,7 @@ impl<'a> PluginModules<'a> {
         let module = StoredModule {
             loader: Loader::Sqlite,
             is_from_plugin: false,
+            resolve_dir: None,
             contents: Some(Cow::Borrowed(b"")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -222,6 +239,7 @@ impl<'a> PluginModules<'a> {
         let module = StoredModule {
             loader: Loader::Js,
             is_from_plugin: true,
+            resolve_dir: None,
             contents: Some(Cow::Borrowed(b"module.exports = process.cwd();\n")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -240,6 +258,7 @@ impl<'a> PluginModules<'a> {
         let module = StoredModule {
             loader: text.loader,
             is_from_plugin: false,
+            resolve_dir: None,
             contents: Some(Cow::Owned(text.contents.clone())),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
@@ -302,11 +321,12 @@ impl<'a> PluginModules<'a> {
                     contents,
                     loader,
                     is_from_plugin,
+                    resolve_dir,
                 }) => {
                     if is_from_plugin {
                         bun_sema_driver::did_read_source(contents.len());
                     }
-                    let stored = StoredModule::new(&contents, loader, is_from_plugin);
+                    let stored = StoredModule::new(&contents, loader, is_from_plugin, resolve_dir);
                     first_text = Some(contents);
                     ModuleLoad::Loaded(stored)
                 }
@@ -361,8 +381,16 @@ impl<'a> PluginModules<'a> {
                     contents,
                     loader,
                     is_from_plugin,
+                    resolve_dir,
                 }) => {
-                    cell.get_or_init(|| Some(StoredModule::new(&contents, loader, is_from_plugin)));
+                    cell.get_or_init(|| {
+                        Some(StoredModule::new(
+                            &contents,
+                            loader,
+                            is_from_plugin,
+                            resolve_dir,
+                        ))
+                    });
                     reads.texts.push((host_path.clone(), contents));
                 }
                 Ok(Loaded::NotFound) => {
@@ -424,6 +452,12 @@ impl<'a> PluginModules<'a> {
         }
         let (namespace, plugin_path) = self.virtual_modules.get_ref(path)?;
         Some((namespace.as_slice(), plugin_path.as_slice()))
+    }
+
+    /// The directory that an onLoad plugin gave the module at `path` to resolve its imports from.
+    pub(crate) fn resolve_dir(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let resolve_dir = self.loaded(path)?.resolve_dir.as_deref()?;
+        Some(from_native(resolve_dir))
     }
 
     pub(crate) fn directory_of_virtual_module(

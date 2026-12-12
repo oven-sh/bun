@@ -115,7 +115,7 @@ feature DataFileLoaders "import() and require() of JSON, TOML, YAML, text and ot
 feature Bundler "Bun.build, HTML imports and the development server"
   minimum 450000
   c-function Bun__loadBuiltinEntryPoint BunServe__onResolvePlugins BunServe__onRejectPlugins
-  cxx-function dev_server ^<*bun_runtime::bake::dev_server::(?!http::is_allowed_host_header|http::host_without_port|get_deinit_count_for_testing)
+  cxx-function dev_server ^<*bun_runtime::bake::dev_server::(?!http::is_allowed_host_header|http::has_domain_suffix|http::host_without_port|get_deinit_count_for_testing)
   cxx-function dev_server ^_R((?!Cs)\w)*Cs[0-9A-Za-z]+_11bun_runtime4bake10dev_server
   cxx-function dev_server ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::bake::dev_server::DevServer>>$
   cxx-function bake ^(<|core::ptr::drop_glue::<)bun_runtime::bake::config::(\w+::)?(Framework|SplitBundlerOptions|UserOptions)>

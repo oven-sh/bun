@@ -7119,6 +7119,10 @@ declare module "bun" {
      *
      * The default namespace is `"file"` and it can be omitted from import
      * specifiers.
+     *
+     * In `Bun.build`, `onResolve` compares this string with the namespace of
+     * the module that has the import. Without a `namespace`, the callback runs
+     * for an import from a module in any namespace.
      */
     namespace?: string;
   }
@@ -7132,6 +7136,16 @@ declare module "bun" {
      * The loader to use for this file
      */
     loader?: Loader;
+    /**
+     * The directory that imports in `contents` resolve from. A relative path is
+     * relative to `process.cwd()`.
+     *
+     * Set it for a module that is not a file on disk. The imports of a file
+     * resolve from the directory of the file by default.
+     *
+     * Only `Bun.build` and the dev server use it. `Bun.plugin` ignores it.
+     */
+    resolveDir?: string | undefined;
   }
 
   interface OnLoadResultObject {

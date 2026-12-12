@@ -74,6 +74,7 @@ diagnostic_codes! {
         CommonJsBecauseModule = 100112, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseExports = 100108, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseWith = 100110, Note, "This file is CommonJS because a \"with\" statement is used";
+        CommonJsBecauseReturn = 100115, Note, "This file is CommonJS because top-level return was used";
         TryRequireInstead = 100111, Note, "Try require({0}) instead";
         MacroInExportStar = 100113, Error, "An \"export * from\" statement cannot import a macro";
         MacroInExportFrom = 100114, Error, "An \"export {...} from\" statement cannot import a macro";

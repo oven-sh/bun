@@ -297,7 +297,7 @@ describe("bundler", () => {
       "entry.js.map": {
         files: ["../a.cjs", "../entry.js"],
         mappingsExactMatch:
-          ";;;;EAAA;AAAA,EACA,QAAO,UAAW,QAAS,GAAG;AAAA,IAAE,OAAO,OAAO;AAAA,IAAQ;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
+          ";;;;;;;;IAAA;AAAA,IACAA,QAAO,2BAAW,QAAS,GAAG;AAAA,MAAE,OAAO,OAAO;AAAA,IAAK,GAAG;AAAA;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
       },
     },
   });
@@ -323,7 +323,9 @@ describe("bundler", () => {
     },
     format: "cjs",
     onAfterBundle(api) {
-      expect(api.readFile("/out.js")).toMatch(/__esm\(\(\) => \{\n\s*"use strict";\n\s*"use other";\n\s*init_b\(\);/);
+      expect(api.readFile("/out.js")).toMatch(
+        /__esm\(\{\s*"[^"]+"\(\) \{\n\s*"use strict";\n\s*"use other";\n\s*init_b\(\);/,
+      );
     },
     run: { stdout: "b side effect\n2" },
   });
@@ -395,12 +397,12 @@ describe("bundler", () => {
             console.log(1);
           }
         }
-        // The receiver of a lowered private call is captured in a temporary of the function.
-        export class Q {
+        // The shim for a nested super() is declared in the constructor.
+        export class Q extends D {
           @dec #m() { return 1 }
-          static call(get) {
+          constructor(get) {
             "use other";
-            return get().#m();
+            get(super()).#m();
           }
         }
       `,
@@ -409,8 +411,8 @@ describe("bundler", () => {
     onAfterBundle(api) {
       const out = api.readFile("/out.js");
       expect(out).toMatch(/function make\(\) \{\n  "use other";\n  var /);
-      expect(out).toMatch(/constructor\(\) \{\n    "use other";\n    __runInitializers/);
-      expect(out).toMatch(/\(get\) \{\n    "use other";\n    var _obj/);
+      expect(out).toMatch(/constructor\(\) \{\n    "use other";\n    __helpers_\w+\(\)\.__runInitializers/);
+      expect(out).toMatch(/\(get\) \{\n    "use other";\n    var __super/);
     },
   });
 

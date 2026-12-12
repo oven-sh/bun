@@ -30,7 +30,8 @@ pub use crate::check::aot::DiagnosticClass;
 pub use expr_flags::{ExprFlags, MemberKey, TemplatePart, kind_flags};
 pub use runtime_syntax::{
     find_runtime_constructor, find_super_call_statement, find_transpiled_mark, has_runtime_member,
-    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, parameter_properties,
+    is_marked_as_commonjs, is_moved_to_file_start, is_proto_setter, may_have_static_setters,
+    parameter_properties,
 };
 pub use stretch::Stretch;
 pub(crate) use trimmable::Run;

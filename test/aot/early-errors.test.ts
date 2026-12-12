@@ -47,6 +47,28 @@ async function expectEarlyError(file: string, source: string, line: number, ...b
   return said[0];
 }
 
+describe.concurrent("an assignment to a constant", () => {
+  const source = `const one = 1;
+function inner() { const two = 2; return [two] = [3]; }
+for (const assign of [() => one++, inner, () => (one ??= 4)]) {
+  try { console.log("=>", assign()); } catch (error) { console.log("=>", error.name, one); }
+}`;
+
+  test.each(["run", "run --aot", "run --debug-aot", "test --aot"])("throws under bun %s", async command => {
+    using dir = tempDir("aot-early-errors", { "main.test.js": source });
+    const { stdout, exitCode } = await run(String(dir), ...command.split(" "), "./main.test.js");
+    expect(stdout.match(/^=> .*/gm)).toEqual(["=> TypeError 1", "=> TypeError 1", "=> 1"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["build", "build --compile --aot"])("stops bun %s", async command => {
+    using dir = tempDir("aot-early-errors", { "main.js": source });
+    const { stderr, exitCode } = await run(String(dir), ...command.split(" "), "./main.js");
+    expect(stderr.match(/Cannot assign to .(one|two). because it is a constant/g)).toHaveLength(3);
+    expect(exitCode).toBe(1);
+  });
+});
+
 describe.concurrent("an early error that only JavaScriptCore reports stops the build at the line of the source", () => {
   test("the line is that of the TypeScript source", async () => {
     const source = `interface Point {\n  x: number;\n  y: number;\n}\ntype Name = string;\nconst never: string = "never printed";\nfunction unused(point: Point, name: Name): RegExp {\n  return /(?<n>a)(?<n>b)/;\n}\nconsole.log(unused);\n`;
@@ -75,11 +97,11 @@ describe.concurrent("an early error that only JavaScriptCore reports stops the b
   test("in a module that is imported", async () => {
     using dir = tempDir("aot-early-errors", {
       "main.ts": `import { value } from "./imported";\nconsole.log("never printed", value);\n`,
-      "imported.ts": `export const value: number = 1;\n\nclass Unused { constructor() {} constructor() {} }\n`,
+      "imported.ts": `export const value: number = 1;\n\nexport const unused = /[b-a]/;\n`,
     });
     const cwd = String(dir);
     const expected = syntaxErrorOf((await run(cwd, "run", "./main.ts")).stderr);
-    expect(expected).toBe("SyntaxError: Cannot declare multiple constructors in a single class.");
+    expect(expected).toBe("SyntaxError: Invalid regular expression: range out of order in character class");
     for (const args of [
       ["run", "--debug-aot", "./main.ts"],
       ["build", "--compile", "--aot", "./main.ts", "--outfile", "app"],

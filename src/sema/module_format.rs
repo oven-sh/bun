@@ -33,6 +33,7 @@ bitflags::bitflags! {
         const MODULE = 1;
         const EXPORTS = 2;
         const WITH_STATEMENT = 4;
+        const TOP_LEVEL_RETURN = 8;
     }
 }
 

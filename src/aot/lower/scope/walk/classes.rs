@@ -26,8 +26,7 @@ impl<'s> Walker<'_, 's> {
         let scope = bound.class_scope[class.idx()];
         let inner_name = bound.inner_class_symbol(class);
         let compiled = self.input.compiled;
-        let signed = self.input.fields_under_signed_members;
-        let mut slots = class::class_slots(hir, bound, compiled, signed, class);
+        let mut slots = class::class_slots(hir, bound, compiled, class);
         slots.shared_sort_unstable();
         let source_constructor = hir[class].members.iter().find(|&member| {
             hir.runtime_member_kind(member) == MemberKind::Constructor
@@ -55,9 +54,8 @@ impl<'s> Walker<'_, 's> {
             self.record_binding_use(context, binding, false);
         }
         let get_text = || self.class_text();
-        let in_constructor = class::find_fields_evaluated_in_constructor(
-            hir, bound, compiled, signed, class, &get_text,
-        );
+        let in_constructor =
+            class::find_fields_evaluated_in_constructor(hir, bound, compiled, class, &get_text);
         self.fields_evaluated_in_constructors
             .extend(in_constructor.assigned.iter().copied());
         let function_of_field = |member: MemberId| {
@@ -71,9 +69,6 @@ impl<'s> Walker<'_, 's> {
         for &slot in &slots {
             let users = match slot {
                 ClassSlot::ClassToken => [of_instances, None],
-                ClassSlot::ComputedKey(member) if bound.is_field_assigned_behind_class(member) => {
-                    [Some(creator), None]
-                }
                 ClassSlot::ComputedKey(member) => [Some(function_of_field(member)), of_class],
                 ClassSlot::DecoratorState => [of_instances, of_class],
                 ClassSlot::ClassObject | ClassSlot::StaticField(_) => [None, of_class],
@@ -103,7 +98,10 @@ impl<'s> Walker<'_, 's> {
         }
         self.push_task(slot_initialization(scope, ClassSlot::ClassObject), context);
         self.push_members(class, &function_of_field, &slots, context);
-        self.push_initialization(inner_name, context);
+        let is_name_stored_again = bound.is_replaced_by_legacy_decorators(hir, inner_name);
+        if !is_name_stored_again {
+            self.push_initialization(inner_name, context);
+        }
         if let Some(own) = bound.own_binding_of_decorated_class(inner_name) {
             self.push_initialization(own, context);
         }
@@ -129,9 +127,6 @@ impl<'s> Walker<'_, 's> {
             }
             match node.kind {
                 MemberKind::Property if !node.flags.contains(Flags::STATIC) => {}
-                MemberKind::Property if bound.is_field_assigned_behind_class(member) => {
-                    self.push_field_assigned_behind_class(member, context);
-                }
                 MemberKind::Property => self.push_field_initializer(member, static_initializer),
                 MemberKind::StaticBlock => self.visit_function(node.func, static_initializer),
                 MemberKind::Method
@@ -142,6 +137,9 @@ impl<'s> Walker<'_, 's> {
                 | MemberKind::ConstructSignature
                 | MemberKind::IndexSignature => {}
             }
+        }
+        if is_name_stored_again {
+            self.push_initialization(inner_name, context);
         }
         if is_decorated {
             self.push_task(Task::EndDecoratedClass { first_store }, context);
@@ -231,16 +229,6 @@ impl<'s> Walker<'_, 's> {
         let context = self.enter_unit(function, scope);
         self.walk.function_of_field.push((member, function));
         self.push_expressions([initializer], context);
-    }
-
-    fn push_field_assigned_behind_class(&mut self, member: MemberId, around_class: Context) {
-        let scope = self.bound.field_initializer_scope(member);
-        let scope = scope.expect("a field that is assigned has a value");
-        debug_assert_eq!(self.lexical_owners[scope.idx()], around_class.lexical_scope);
-        self.enter_scope(scope, around_class);
-        let function = around_class.function;
-        self.walk.function_of_field.push((member, function));
-        self.push_expressions([self.hir[member].init], around_class);
     }
 
     fn add_accessor_functions(

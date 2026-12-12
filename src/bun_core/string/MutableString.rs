@@ -265,11 +265,6 @@ impl MutableString {
         core::mem::take(&mut self.list).into_boxed_slice()
     }
 
-    /// Alias of [`Self::to_owned_slice`]; the global allocator is implicit.
-    pub fn to_default_owned(&mut self) -> Box<[u8]> {
-        self.to_owned_slice()
-    }
-
     pub fn slice(&mut self) -> &mut [u8] {
         &mut self.list
     }

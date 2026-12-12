@@ -20,15 +20,14 @@
 // CHECK: PropSet {{*}}key="d"
 // CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="ListOfCall" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 // CHECK-LABEL: function {{*}}name="ListAnd" {{*}}kind=BaseConstructor
-// CHECK-NOT: Set
-// CHECK: CallDirect
-// CHECK-NOT: Set
+// CHECK-NOT: CallDirect
+// CHECK: PropSet
+// CHECK-NOT: CallDirect
 
-// `bun build` writes nothing for a list, a function, a pattern or `typeof name` that only picks the key, so it has a string in the brackets and assigns the fields.
 // The build runs the key as it is written: the name may be in its dead zone, and `typeof` may run a getter of the global object.
 declare function f(): number;
 let local = f();

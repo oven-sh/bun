@@ -2928,6 +2928,7 @@ impl VirtualMachine {
             t.resolver.package_manager_log = opts.is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
+            t.resolver.care_about_path_attributes = false;
         });
 
         // Before the global object, whose creation arms `WTFTimer`s on `RuntimeState::timer`.

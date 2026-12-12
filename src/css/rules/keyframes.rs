@@ -210,6 +210,8 @@ pub struct KeyframesRule<'bump> {
     /// The animation name.
     /// <keyframes-name> = <custom-ident> | <string>
     pub name: KeyframesName<'bump>,
+    /// Whether a CSS module scopes `name`.
+    pub(crate) is_local: bool,
     /// A list of keyframes in the animation.
     pub(crate) keyframes: ArrayList<Keyframe<'bump>>,
     /// A vendor prefix for the rule, e.g. `@-webkit-keyframes`.
@@ -220,9 +222,6 @@ pub struct KeyframesRule<'bump> {
 
 impl KeyframesRule<'_> {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         let mut first_rule = true;
 
         // VendorPrefix is `bitflags!`, so iterate the flag constants directly
@@ -249,7 +248,9 @@ impl KeyframesRule<'_> {
                 dest.write_char(b'@')?;
                 super::vendor_prefix_to_css(prefix, dest)?;
                 dest.write_str("keyframes ")?;
+                let css_module = dest.css_module.take_if(|_| !self.is_local);
                 self.name.to_css(dest)?;
+                dest.css_module = dest.css_module.take().or(css_module);
                 dest.whitespace()?;
                 dest.write_char(b'{')?;
                 dest.indent();
@@ -281,6 +282,7 @@ impl<'bump> KeyframesRule<'bump> {
     pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {
         Self {
             name: self.name.deep_clone(bump),
+            is_local: self.is_local,
             keyframes: self.keyframes.iter().map(|k| k.deep_clone(bump)).collect(),
             vendor_prefix: self.vendor_prefix,
             loc: self.loc,
@@ -350,7 +352,7 @@ const _: () = {
         ) -> Result<'bump, Self::QualifiedRule> {
             let mut options = ParserOptions::default(None);
             // Unlike lightningcss: a browser drops an invalid item and keeps the keyframe.
-            options.error_recovery = true;
+            options.error_recovery = css::css_parser::ErrorRecovery::Always;
             let declarations = DeclarationBlock::parse(input, &options)?;
             Ok(Keyframe {
                 selectors: prelude,

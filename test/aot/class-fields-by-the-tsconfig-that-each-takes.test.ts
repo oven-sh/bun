@@ -1,7 +1,6 @@
 // Whether the fields of a class are assigned or defined is "useDefineForClassFields" in tsconfig.json.
 // `bun run` takes it from the tsconfig.json in the working directory, for every file. `bun build --compile` takes it from the one nearest to each file, with --aot too.
-// A class with a field under a key that has to be computed defines its fields whatever the option says. `bun run` works out `"a" + "b"`; `bun build` doesn't unless it minifies.
-// With --aot the key is worked out where `bun run`, started in the directory of the build, would assign. So no file answers otherwise than both `bun run` and `bun build --compile`.
+// In node_modules, a class with a computed key always defines its fields.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
@@ -40,8 +39,8 @@ const projects: Record<string, Project> = {
       "lib/k.ts": file("below"),
       "lib/tsconfig.json": says(true),
     },
-    beside: { run: "below DD, entry DD", executable: "below AD, entry DD", aot: "below AD, entry DD" },
-    above: { run: "below DD, entry DD", executable: "below AD, entry DD", aot: "below AD, entry DD" },
+    beside: { run: "below DD, entry DD", executable: "below AA, entry DD", aot: "below AA, entry DD" },
+    above: { run: "below DD, entry DD", executable: "below AA, entry DD", aot: "below AA, entry DD" },
   },
   "assigned at the entry, none below": {
     entry: ".",
@@ -50,8 +49,8 @@ const projects: Record<string, Project> = {
       "lib/k.ts": file("below"),
       "tsconfig.json": says(true),
     },
-    beside: { run: "below AA, entry AA", executable: "below AD, entry AD", aot: "below AA, entry AA" },
-    above: { run: "below DD, entry DD", executable: "below AD, entry AD", aot: "below AD, entry AD" },
+    beside: { run: "below AA, entry AA", executable: "below AA, entry AA", aot: "below AA, entry AA" },
+    above: { run: "below DD, entry DD", executable: "below AA, entry AA", aot: "below AA, entry AA" },
   },
   "assigned at the entry, defined below": {
     entry: ".",
@@ -61,8 +60,8 @@ const projects: Record<string, Project> = {
       "tsconfig.json": says(true),
       "lib/tsconfig.json": says(false),
     },
-    beside: { run: "below AA, entry AA", executable: "below DD, entry AD", aot: "below DD, entry AA" },
-    above: { run: "below DD, entry DD", executable: "below DD, entry AD", aot: "below DD, entry AD" },
+    beside: { run: "below AA, entry AA", executable: "below DD, entry AA", aot: "below DD, entry AA" },
+    above: { run: "below DD, entry DD", executable: "below DD, entry AA", aot: "below DD, entry AA" },
   },
   "defined at the entry, assigned below": {
     entry: ".",
@@ -72,8 +71,8 @@ const projects: Record<string, Project> = {
       "tsconfig.json": says(false),
       "lib/tsconfig.json": says(true),
     },
-    beside: { run: "below DD, entry DD", executable: "below AD, entry DD", aot: "below AD, entry DD" },
-    above: { run: "below DD, entry DD", executable: "below AD, entry DD", aot: "below AD, entry DD" },
+    beside: { run: "below DD, entry DD", executable: "below AA, entry DD", aot: "below AA, entry DD" },
+    above: { run: "below DD, entry DD", executable: "below AA, entry DD", aot: "below AA, entry DD" },
   },
   "assigned at the root, the entry in a folder": {
     entry: "src",
@@ -82,8 +81,8 @@ const projects: Record<string, Project> = {
       "src/k.ts": file("beside"),
       "tsconfig.json": says(true),
     },
-    beside: { run: "beside DD, entry DD", executable: "beside AD, entry AD", aot: "beside AD, entry AD" },
-    above: { run: "beside AA, entry AA", executable: "beside AD, entry AD", aot: "beside AA, entry AA" },
+    beside: { run: "beside DD, entry DD", executable: "beside AA, entry AA", aot: "beside AA, entry AA" },
+    above: { run: "beside AA, entry AA", executable: "beside AA, entry AA", aot: "beside AA, entry AA" },
   },
   "none at the entry, a package says assigned": {
     entry: ".",
@@ -108,14 +107,14 @@ const projects: Record<string, Project> = {
       "node_modules/other/package.json": named("other"),
     },
     beside: {
-      run: "silent AA, defines AA, entry AA",
-      executable: "silent AD, defines DD, entry AD",
-      aot: "silent AA, defines DD, entry AA",
+      run: "silent AD, defines AD, entry AA",
+      executable: "silent AD, defines DD, entry AA",
+      aot: "silent AD, defines DD, entry AA",
     },
     above: {
       run: "silent DD, defines DD, entry DD",
-      executable: "silent AD, defines DD, entry AD",
-      aot: "silent AD, defines DD, entry AD",
+      executable: "silent AD, defines DD, entry AA",
+      aot: "silent AD, defines DD, entry AA",
     },
   },
   "assigned in the folder of the entry, a folder beside it says nothing": {
@@ -125,8 +124,8 @@ const projects: Record<string, Project> = {
       "app/tsconfig.json": says(true),
       "shared/k.ts": file("sibling"),
     },
-    beside: { run: "sibling AA, entry AA", executable: "sibling DD, entry AD", aot: "sibling DD, entry AA" },
-    above: { run: "sibling DD, entry DD", executable: "sibling DD, entry AD", aot: "sibling DD, entry AD" },
+    beside: { run: "sibling AA, entry AA", executable: "sibling DD, entry AA", aot: "sibling DD, entry AA" },
+    above: { run: "sibling DD, entry DD", executable: "sibling DD, entry AA", aot: "sibling DD, entry AA" },
   },
 };
 

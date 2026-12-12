@@ -136,11 +136,11 @@ fn code_pragma_argument(rest: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let end = lexer::end_of_run(rest, start, |c| !lexer::is_whitespace(c));
-    Some(&rest[start..end])
+    let argument = &rest[start..end];
+    Some(&argument[..line_end_pos(argument, 0)])
 }
 
-fn code_factory(argument: &[u8]) -> &[u8] {
-    let name = &argument[..line_end_pos(argument, 0)];
+fn code_factory(name: &[u8]) -> &[u8] {
     match name.iter().all(|&c| c == b'.') {
         true => b"",
         false => name,

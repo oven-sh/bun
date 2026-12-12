@@ -37,6 +37,16 @@ describe("compile --target=browser", () => {
     expect(html).not.toContain('href="');
   });
 
+  test("the data URL of an asset keeps the fragment of its import, but not the query", async () => {
+    using dir = tempDir("compile-browser-suffix", {
+      "index.html": `<script src="./app.js"></script>`,
+      "app.js": `import a from "./a.png?v=1"; import b from "./a.png?v=1#id"; console.log(a, b);`,
+      "a.png": `a`,
+    });
+    const { outputs } = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
+    expect((await outputs[0].text()).match(/(?<="data:image\/png;base64,)[^"]*/g)).toEqual(["YQ==", "YQ==#id"]);
+  });
+
   test("uses type=module on inline scripts", async () => {
     using dir = tempDir("compile-browser-module", {
       "index.html": `<!DOCTYPE html><html><body><script src="./app.js"></script></body></html>`,
@@ -95,6 +105,48 @@ console.log(x);`,
     expect(scriptCloseCount).toBe(1);
     // The escaped version should be present
     expect(html).toContain("<\\/script>");
+  });
+
+  test.each([
+    `/** @license <!-- <script> */ results.push("ran");`,
+    `/** @license <script> */ results.push("ran"); globalThis.unused?.("--> <!--");`,
+    `results.push("ran"); globalThis.unused?.("<!-- <script>");`,
+  ])("the script element ends after %s", async code => {
+    using dir = tempDir("compile-browser-open-comment", {
+      "index.html": `<!DOCTYPE html><html><body><script src="./app.js"></script></body></html>`,
+      "app.js": code,
+    });
+
+    const result = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
+    let script = "";
+    new HTMLRewriter()
+      .on("script", { text: chunk => void (script += chunk.text) })
+      .transform(await result.outputs[0].text());
+    const results: unknown[] = [];
+    new Function("results", script)(results);
+    expect(results).toEqual(["ran"]);
+    expect(script).not.toContain("</script>");
+  });
+
+  test("a tagged template with </script> keeps its raw strings", async () => {
+    using dir = tempDir("compile-browser-escape-template", {
+      "index.html": `<!DOCTYPE html><html><body><script src="./app.ts"></script></body></html>`,
+      "app.ts": [
+        "enum E { '</script>' = 1 }",
+        "const o = { tag(strings, value) { return { strings, raw: strings.raw, value, self: this === o } } };",
+        "const run = () => o.tag`</script>\\n${E['</script>']}\\u</SCRIPT>`;",
+        "results.push(JSON.stringify(run()), run().strings === run().strings);",
+      ].join("\n"),
+    });
+
+    const result = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
+    const [, script] = (await result.outputs[0].text()).match(/<script type="module">(.*?)<\/script/is)!;
+    const results: unknown[] = [];
+    new Function("results", script)(results);
+    expect(results).toEqual([
+      String.raw`{"strings":["</script>\n",null],"raw":["</script>\\n","\\u</SCRIPT>"],"value":1,"self":true}`,
+      true,
+    ]);
   });
 
   test("escapes </style> in inlined CSS", async () => {
@@ -428,6 +480,21 @@ body { color: blue; }`,
         splitting: true,
       }),
     ).toThrow();
+  });
+
+  test("CLI --compile --target=browser keeps a check for Bun", async () => {
+    using dir = tempDir("compile-browser-is-bun", {
+      "index.html": `<script type="module" src="./app.js"></script>`,
+      "app.js": `console.log(process.versions?.bun);`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--target=browser", "index.html", "--outdir=out"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+    });
+    expect(await proc.exited).toBe(0);
+    expect(await Bun.file(`${dir}/out/index.html`).text()).toContain("process.versions?.bun");
   });
 
   test("CLI --compile --target=browser produces single file", async () => {

@@ -153,7 +153,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            AsyncPrefixExpression::IsAwait => match p.fn_or_arrow_data_parse.allow_await {
+            AsyncPrefixExpression::IsAwait => match p.meaning_of_await_before_token() {
                 AwaitOrYield::ForbidAll => {
                     p.log().add_range_error(
                         Some(p.source),
@@ -272,7 +272,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 needs_async_loc: loc,
                 ..Default::default()
             };
-            let arrow_result = p.parse_arrow_body(args, &mut fn_or_arrow_data);
+            let arrow_result = p.parse_arrow_body(
+                args,
+                &mut fn_or_arrow_data,
+                flags == EFlags::AfterQuestionAndBeforeColon,
+            );
             p.pop_scope();
             return Ok(p.new_expr(arrow_result?, loc));
         }
@@ -985,6 +989,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     // Before splitting this up, this used 3 KB of stack space per call.
+    #[inline(never)]
     pub(crate) fn parse_prefix(
         &mut self,
         level: Level,
@@ -997,7 +1002,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             T::TOpenBrace => Self::pfx_t_open_brace(p, errors),
             T::TLessThan => Self::pfx_t_less_than(p, level, errors, flags),
             T::TImport => Self::pfx_t_import(p, level),
-            T::TOpenParen => Self::pfx_t_open_paren(p, level, flags),
+            T::TOpenParen => {
+                if let Some(errors) = errors {
+                    errors.invalid_parens = Some(p.lexer.loc());
+                }
+                Self::pfx_t_open_paren(p, level, flags)
+            }
             T::TPrivateIdentifier => Self::pfx_t_private_identifier(p, level),
             T::TIdentifier => Self::pfx_t_identifier(p, level, flags),
             T::TFalse => Self::pfx_t_false(p),

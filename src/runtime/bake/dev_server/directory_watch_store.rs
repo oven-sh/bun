@@ -116,7 +116,7 @@ impl DevServer {
             // Imports in CSS can resolve to relative files without './'
             // Imports in HTML can resolve to project-relative paths by
             // prefixing with '/', but that is done in HTMLScanner.
-            Loader::Css | Loader::Html => {}
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Html => {}
             // Multiple parts of DevServer rely on the fact that these
             // loaders do not depend on importing other files.
             _ => debug_assert!(false),

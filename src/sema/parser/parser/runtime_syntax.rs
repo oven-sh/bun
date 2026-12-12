@@ -190,9 +190,29 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if has_module_declaration {
             return self.f.set_strict_by_syntax();
         }
+        // `<!--` starts a comment in a script.
+        if !self.has_top_level_await {
+            self.lx.flagged.retain(|&(code, ..)| code != 1127);
+        }
         let is_strict = self.has_context(ctx::STRICT);
         self.f.is_strict = is_strict;
         self.f.is_strict_by_syntax = is_strict;
+    }
+
+    /// For a file that has been parsed to its end.
+    pub(super) fn is_strict_at(&self, pos: u32) -> bool {
+        let is_in_function = |function: &Func| match function.body {
+            FnBody::Block(body) if function.is_strict_by_syntax && function.start <= pos => {
+                let last = self.f.ids(body).last();
+                (last.and_then(|it| self.f.stmts.get(it.idx()))).is_some_and(|it| pos < it.loc.end)
+            }
+            _ => false,
+        };
+        let is_in_member = |member: &Member| (member.start..member.loc.end).contains(&pos);
+        self.f.is_strict_by_syntax
+            || self.has_top_level_await
+            || self.f.fns.iter().any(is_in_function)
+            || self.f.members.iter().any(is_in_member)
     }
 
     pub(super) fn sort_runtime_side_tables(&mut self) {

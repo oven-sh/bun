@@ -813,6 +813,12 @@ For browsers that don't support `system-ui`, Bun's CSS bundler expands it to a c
 
 The expanded stack includes system fonts for macOS/iOS, Windows, Android, and Linux, plus fallbacks for older browsers.
 
+## Syntax errors
+
+A syntax error in CSS is a warning, and Bun goes on at the next rule or declaration, as a browser does. Bun leaves out text that no browser can read, such as an unclosed string or an `@import` after other rules. It passes any other rule or declaration that it cannot parse through as written. In a CSS module that is an error instead, because Bun cannot scope the names in it. Files in `node_modules` produce no warnings.
+
+When `Bun.serve` bundles a page, a syntax error outside of `node_modules` is an error. The development server keeps the previous styles until you fix it.
+
 ## CSS Modules
 
 Bun's bundler also supports CSS modules, with the following features:
@@ -882,6 +888,29 @@ This outputs:
 
 The class names are unique to each file, so they don't collide.
 
+### Global names
+
+Use `:global` to keep a name as written, and `:local` to switch back:
+
+```css title="styles.module.css" icon="file-code"
+/* Only `.active` is global */
+.button:global(.active) {
+  color: red;
+}
+
+/* The rest of the selector is global */
+.calendar :global .month .day {
+  color: red;
+}
+
+/* Every name in the block is global */
+.spinner {
+  :global {
+    animation: spin 1s infinite;
+  }
+}
+```
+
 Importing a CSS module at runtime (`bun run`, `bun test`) gives you the same object. Server-rendered markup and component tests see the same class names the bundler emits, as long as both run from the same working directory.
 
 ### Composition
@@ -921,7 +950,7 @@ Two rules apply when using `composes`:
 **Composition Rules:**
 
 - A `composes` property must come before any regular CSS properties or declarations
-- You can only use `composes` on a simple selector with a single class name
+- You can only use `composes` on a selector that is a single class name, or on a list of such selectors
 
 </Info>
 
@@ -931,9 +960,8 @@ Two rules apply when using `composes`:
   composes: background;
 }
 
-.button,
-.button-secondary {
-  /* Invalid! `.button, .button-secondary` is not a simple selector */
+.button .icon {
+  /* Invalid! `.button .icon` is not a single class name */
   composes: background;
 }
 ```

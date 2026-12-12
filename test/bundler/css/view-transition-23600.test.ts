@@ -132,7 +132,7 @@ describe("css", () => {
     },
     outdir: "/out",
     entryPoints: ["/index.css"],
-    bundleErrors: {
+    bundleWarnings: {
       "/index.css": ["Unexpected token: ."],
     },
   });

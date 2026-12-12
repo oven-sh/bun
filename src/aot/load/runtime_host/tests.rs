@@ -41,6 +41,7 @@ impl<'s> Fixture<'_, 's> {
             directory: b"/$bun/js/node",
             kind,
             form: CodeImportForm::Static,
+            attributes: &[],
         })
     }
 

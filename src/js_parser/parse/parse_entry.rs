@@ -122,14 +122,14 @@ pub struct Parser<'a, 'log> {
 pub struct Options<'a> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
-    pub keep_names: bool,
     pub ignore_dce_annotations: bool,
     /// Keeps every directive in its original position and with its original text, and keeps
     /// `"use asm"`. The string that starts a block is kept the same way. Otherwise a directive
     /// has its string value, an escaped spelling of `"use strict"` is dropped, and the prologue
     /// of the file moves to `Ast.directives`.
     pub keep_directives: bool,
-    pub preserve_unused_imports_ts: bool,
+    pub trivia: bun_ast::trivia::TriviaOptions,
+    pub unused_import_flags: bun_options_types::tsconfig::TSUnusedImportFlags,
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
     pub features: RuntimeFeatures,
@@ -201,10 +201,10 @@ impl<'a> Options<'a> {
         Options {
             jsx: self.jsx.clone(),
             ts: self.ts,
-            keep_names: self.keep_names,
             ignore_dce_annotations: self.ignore_dce_annotations,
             keep_directives: self.keep_directives,
-            preserve_unused_imports_ts: self.preserve_unused_imports_ts,
+            trivia: self.trivia,
+            unused_import_flags: self.unused_import_flags,
             use_define_for_class_fields: self.use_define_for_class_fields,
             suppress_warnings_about_weird_code: self.suppress_warnings_about_weird_code,
             features: RuntimeFeatures {
@@ -218,6 +218,7 @@ impl<'a> Options<'a> {
                 auto_import_jsx: f.auto_import_jsx,
                 allow_runtime: f.allow_runtime,
                 inlining: f.inlining,
+                remove_unused_parts: f.remove_unused_parts,
                 inject_jest_globals: f.inject_jest_globals,
                 is_test_entry_point: f.is_test_entry_point,
                 vitest_globals: f.vitest_globals,
@@ -225,6 +226,8 @@ impl<'a> Options<'a> {
                 no_macros: f.no_macros,
                 commonjs_named_exports: f.commonjs_named_exports,
                 minify_syntax: f.minify_syntax,
+                mangle_syntax: f.mangle_syntax,
+                keep_function_text: f.keep_function_text,
                 is_library: f.is_library,
                 minify_identifiers: f.minify_identifiers,
                 minify_keep_names: f.minify_keep_names,
@@ -246,10 +249,10 @@ impl<'a> Options<'a> {
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
                 ascii_only: f.ascii_only,
+                inline_script: f.inline_script,
                 bundler_feature_flags: None,
                 define_hash: f.define_hash,
                 repl_mode: f.repl_mode,
-                jsx_optimization_inline: f.jsx_optimization_inline,
             },
             tree_shaking: self.tree_shaking,
             bundle: self.bundle,
@@ -305,6 +308,19 @@ impl<'a> Options<'a> {
         self.features.hash_for_runtime_transpiler(hasher);
     }
 
+    pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
+        // When it runs or bundles a file, Bun always removes unused imports.
+        if self.ts && self.transform_only {
+            self.unused_import_flags = config.unused_import_flags();
+        }
+        self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
+        self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
+        // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
+        self.features.standard_decorators = !self.ts
+            || !(config.experimental_decorators == Some(true)
+                || self.features.emit_decorator_metadata);
+    }
+
     pub fn runs_react_compiler(&self) -> bool {
         self.features.react_compiler.is_enabled()
     }
@@ -314,20 +330,14 @@ impl<'a> Options<'a> {
             .hash_test_features_for_runtime_transpiler(hasher);
     }
 
-    // Used to determine if `joinWithComma` should be called in `visitStmts`. We do this
-    // to avoid changing line numbers too much to make source mapping more readable
-    pub(crate) fn runtime_merge_adjacent_expression_statements(&self) -> bool {
-        self.bundle && !self.features.is_library
-    }
-
     pub fn init(jsx: options::JSX::Pragma, loader: options::Loader) -> Options<'static> {
         let mut opts = Options {
             ts: loader.is_typescript(),
             jsx,
-            keep_names: true,
             ignore_dce_annotations: false,
             keep_directives: false,
-            preserve_unused_imports_ts: false,
+            trivia: Default::default(),
+            unused_import_flags: Default::default(),
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
             features: RuntimeFeatures::default(),
@@ -393,7 +403,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         let orig_error_count = log.errors.get();
         let mut lexer = js_lexer::Lexer::init_without_reading(log, source, bump);
         // Must be set before the priming `next()` so leading comments are seen.
-        lexer.track_comments = options.features.minify_identifiers;
+        lexer.track_comments =
+            options.features.minify_identifiers || options.trivia.collects_anything();
+        lexer.legal_comments = options.trivia.legal_comments;
         lexer.track_react_suppressions = options.features.react_compiler.is_enabled();
         lexer.jsc_builtin_syntax = options.jsc_builtin_syntax;
         lexer.step();
@@ -639,7 +651,7 @@ impl<'a> JavaScriptParser<'a, '_> {
     pub(crate) fn lazy_export_ast(
         &mut self,
         expr: Expr,
-        runtime_api_call: &'static [u8],
+        helper_call: &'static [u8],
         symbols: js_ast::symbol::List<'a>,
     ) -> Result<crate::Result<'a>, Error> {
         let p = self;
@@ -668,11 +680,31 @@ impl<'a> JavaScriptParser<'a, '_> {
             lower_date_time_literals(p, &mut final_expr, &mut temporal_ref)?;
         }
 
-        // Optionally call a runtime API function to transform the expression
-        if !runtime_api_call.is_empty() {
+        // Optionally call "Global.method" or a runtime API function to transform the expression
+        if let Some((global, method)) = strings::split_once_char(helper_call, b'.') {
+            let global = p.find_symbol(expr.loc, global)?.r#ref;
+            let target = p.new_expr(E::Identifier::init(global), expr.loc);
+            let target = p.new_expr(
+                E::Dot {
+                    target,
+                    name: method.into(),
+                    name_loc: expr.loc,
+                    ..Default::default()
+                },
+                expr.loc,
+            );
+            final_expr = p.new_expr(
+                E::Call {
+                    target,
+                    args: js_ast::ExprNodeList::from_arena_slice(&[expr]),
+                    ..Default::default()
+                },
+                expr.loc,
+            );
+        } else if !helper_call.is_empty() {
             let args_slice: &mut [Expr] = p.arena.alloc_slice_fill_with(1, |_| expr);
             let args = Vec::from_arena_slice(args_slice);
-            final_expr = p.call_runtime(expr.loc, runtime_api_call, args);
+            final_expr = p.call_runtime(expr.loc, helper_call, args);
         }
 
         let ns_export_part = js_ast::Part {
@@ -885,7 +917,6 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         // Pre-sized to typical worst-case binary-expression nesting depth.
         p.binary_expression_stack = BumpVec::with_capacity_in(41, p.arena);
-        p.binary_expression_simplify_stack = BumpVec::with_capacity_in(47, p.arena);
 
         // Consume a leading hashbang comment
         let mut hashbang: &[u8] = b"";
@@ -990,6 +1021,12 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
         p.prepare_for_visit_pass()?;
+        for directive in directives {
+            p.check_for_legacy_octal_escape(directive.loc);
+        }
+        if let Some(last) = stmts.iter().rev().find_map(|it| it.data.s_expr()) {
+            p.last_call = last.value.data.e_call();
+        }
 
         if p.options.features.react_compiler.is_enabled() {
             let rc_options = bun_react_compiler::ReactCompilerOptions {
@@ -1077,6 +1114,10 @@ impl<'a, 'log> Parser<'a, 'log> {
         // This is also necessary because other code might be appended to the code
         // that we're processing and expect to be able to access top-level variables.
         p.will_wrap_module_in_try_catch_for_using = p.should_lower_using_declarations(stmts);
+        if p.will_wrap_module_in_try_catch_for_using {
+            // `exports.x = ...` only becomes an ES export as a top-level statement.
+            p.deoptimize_common_js_named_exports();
+        }
 
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this
@@ -1484,6 +1525,13 @@ impl<'a, 'log> Parser<'a, 'log> {
         // https://github.com/lodash/lodash/issues/5660
         let mut force_esm = false;
 
+        // Any other use of `module` may replace `module.exports`, which is then no longer `exports`.
+        let module_escapes = p.symbols.as_slice()[p.module_ref.inner_index() as usize]
+            .use_count_estimate
+            > p.module_exports_rewrite_count;
+        p.commonjs_module_exports_assigned_deoptimized |=
+            module_escapes && p.why_es_module().is_none();
+
         if p.should_unwrap_commonjs_to_esm() {
             if !p.imports_to_convert_from_require.as_slice().is_empty() {
                 let all_stmts = p.arena.alloc_slice_fill_with::<Stmt, _>(
@@ -1522,7 +1570,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             default_name: None,
                             items: bun_ast::StoreSlice::EMPTY,
                             is_single_line: false,
-                            phase_defer: false,
                         },
                         ns_loc,
                     );
@@ -1572,21 +1619,28 @@ impl<'a, 'log> Parser<'a, 'log> {
                             }
                         }
 
-                        if needs_decl_count > 0 || p.has_top_level_function_merged_with_var {
-                            p.symbols.as_mut_slice()[p.exports_ref.inner_index() as usize]
-                                .use_count_estimate += export_refs_len as u32;
-                            p.deoptimize_commonjs_named_exports();
-                        } else if p.symbols.as_slice()[p.module_ref.inner_index() as usize]
-                            .use_count_estimate
-                            > p.module_exports_rewrite_count
+                        let uses_arguments = p
+                            .module_scope()
+                            .members
+                            .get(b"arguments".as_slice())
+                            .is_some();
+                        if needs_decl_count > 0
+                            || p.has_top_level_function_merged_with_var
+                            // These need the wrapper
+                            || p.has_top_level_return
+                            || uses_arguments
+                            || module_escapes
                         {
-                            // `module.constructor` and other uses of `module` need the wrapper.
                             p.deoptimize_commonjs_named_exports();
                         }
                     }
                 }
 
-                if !p.commonjs_named_exports_deoptimized && p.esm_export_keyword.len == 0 {
+                if p.commonjs_named_exports_deoptimized {
+                    // They are printed as `exports.name` again
+                    p.symbols.as_mut_slice()[p.exports_ref.inner_index() as usize]
+                        .use_count_estimate += export_refs_len as u32;
+                } else if p.esm_export_keyword.len == 0 {
                     p.esm_export_keyword.loc = first_export_ref_loc;
                     p.esm_export_keyword.len = 5;
                 }
@@ -2270,7 +2324,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                         default_name: None,
                         star_name_loc: bun_ast::Loc::EMPTY,
                         is_single_line: false,
-                        phase_defer: false,
                     },
                     bun_ast::Loc::EMPTY,
                 );
@@ -2287,6 +2340,18 @@ impl<'a, 'log> Parser<'a, 'log> {
                 });
             }
         }
+
+        // An import statement can't stand in the function that wraps a CommonJS module.
+        // The dev server converts the one of the runtime by itself.
+        let (runtime_import_kind, import_kind) = if wrap_mode == WrapMode::BunCommonjs {
+            (bun_ast::ImportKind::Require, bun_ast::ImportKind::Require)
+        } else if p.options.features.hot_module_reloading
+            && exports_kind == js_ast::ExportsKind::Cjs
+        {
+            (bun_ast::ImportKind::Stmt, bun_ast::ImportKind::Require)
+        } else {
+            (bun_ast::ImportKind::Stmt, bun_ast::ImportKind::Stmt)
+        };
 
         if p.has_called_runtime {
             let mut runtime_imports: [u8; RuntimeImports::ALL.len()] =
@@ -2306,9 +2371,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 },
             );
 
-            if i > 0 && wrap_mode == WrapMode::BunCommonjs {
-                p.generate_runtime_require_stmt(&runtime_imports[0..i], &mut before)?;
-            } else if i > 0 {
+            if i > 0 {
                 let imports: Vec<(&'static [u8], js_ast::Ref)> = runtime_imports[0..i]
                     .iter()
                     .map(|&key| {
@@ -2320,7 +2383,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     RuntimeImports::NAME,
                     &imports,
                     &mut before,
-                    None,
+                    runtime_import_kind,
                     b"import_",
                     true,
                     js_ast::PartTag::Runtime,
@@ -2354,7 +2417,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     import_source,
                     &runtime_imports,
                     &mut before,
-                    None,
+                    import_kind,
                     b"",
                     false,
                     js_ast::PartTag::JsxImport,
@@ -2367,7 +2430,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     package_name,
                     &source_imports,
                     &mut before,
-                    None,
+                    import_kind,
                     b"",
                     false,
                     js_ast::PartTag::JsxImport,
@@ -2382,7 +2445,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 b"chai",
                 &chai_imports.0,
                 &mut before,
-                None,
+                import_kind,
                 b"import_",
                 false,
                 js_ast::PartTag::None,

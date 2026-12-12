@@ -1,0 +1,900 @@
+//! Minifies statements that have been visited.
+
+use super::ListManaged;
+use crate::p::P;
+use crate::parser::{StmtsKind, statement_cares_about_scope};
+use crate::scan::scan_side_effects::SideEffects;
+use bun_alloc::ArenaVecExt as _;
+use bun_ast::b::B;
+use bun_ast::expr::{Equality, StrictEql};
+use bun_ast::simplify::{
+    MAX_NESTING, binary, has_call, is_nested_too_deep, join_with_and, join_with_or, mangle_if_expr,
+    operand_of, operands_of, values_look_the_same,
+};
+use bun_ast::{Case, E, Expr, ExprData, Loc, LocRef, OpCode, S, Stmt, StmtData, StoreSlice};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaseLiveness {
+    CanMatch,
+    /// Only runs after the case before it.
+    FallThrough,
+    /// Never runs, but declares something that the other cases see.
+    Declares,
+    Dead,
+}
+
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    pub(crate) fn mangle_stmts(
+        &mut self,
+        stmts: &mut [Stmt],
+        kind: StmtsKind,
+    ) -> ListManaged<'a, Stmt> {
+        self.remove_inlined_constants(stmts);
+        self.merge_adjacent_stmts(stmts, kind, 0)
+    }
+
+    #[inline(never)]
+    fn merge_adjacent_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        kind: StmtsKind,
+        nesting: usize,
+    ) -> ListManaged<'a, Stmt> {
+        // The declaration must not be exported. We can't just check for the
+        // "export" keyword because something might do "export {id};" later on.
+        // Instead we just ignore all top-level declarations for now. That means
+        // this optimization currently only applies in nested scopes.
+        //
+        // Ignore declarations if the scope is shadowed by a direct "eval" call.
+        // The eval'd code may indirectly reference this symbol and the actual
+        // use count may be greater than 1.
+        let can_inline = !self.is_in_module_scope()
+            && !self.current_scope.contains_direct_eval
+            && !self.options.features.is_library;
+
+        let mut result = ListManaged::with_capacity_in(stmts.len(), self.arena);
+        let mut is_control_flow_dead = false;
+        let mut nestable_tail_len = None;
+        let mut rest = stmts.iter();
+        while let Some(&stmt) = rest.next() {
+            if is_control_flow_dead
+                && !SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+            {
+                // Strip unnecessary statements if the control flow is dead here
+                continue;
+            }
+
+            let mut did_inline = false;
+            while can_inline && self.inline_last_declaration(&mut result, stmt) {
+                did_inline = true;
+            }
+
+            let prev = result.last().map(|prev| prev.data);
+            match stmt.data {
+                StmtData::SEmpty(_) => continue,
+
+                StmtData::SLocal(s) => {
+                    // Merge adjacent local statements
+                    if let Some(StmtData::SLocal(mut prev)) = prev
+                        && s.can_merge_with(&prev)
+                    {
+                        prev.decls.extend_from_slice(&s.decls);
+                        continue;
+                    }
+                }
+
+                StmtData::SExpr(mut s) => {
+                    if did_inline && self.should_mangle() {
+                        let Some(value) = SideEffects::simplify_unused_expr(self, s.value) else {
+                            continue;
+                        };
+                        s.value = value;
+                    }
+
+                    // Merge adjacent expression statements
+                    if let Some(mut prev) = self.last_expr_stmt(&result) {
+                        prev.does_not_affect_tree_shaking &= s.does_not_affect_tree_shaking;
+                        prev.value = prev.value.join_with_comma(s.value);
+                        continue;
+                    }
+
+                    // "var a; a = b;" => "var a = b;"
+                    // Only "var" is hoisted, and "b" can read "a": https://github.com/oven-sh/bun/issues/2948
+                    if let Some(StmtData::SLocal(mut prev)) = prev
+                        && prev.kind == S::Kind::KVar
+                        && let [decl] = prev.decls.as_mut_slice()
+                        && decl.value.is_none()
+                        && let B::BIdentifier(binding) = decl.binding.data
+                        && let ExprData::EBinary(assign) = s.value.data
+                        && assign.op == OpCode::BinAssign
+                        && let ExprData::EIdentifier(id) = assign.left.data
+                        && binding.r#ref.eql(id.ref_)
+                    {
+                        decl.value = Some(assign.right);
+                        self.ignore_usage(id.ref_);
+                        continue;
+                    }
+                }
+
+                StmtData::SSwitch(mut s) => {
+                    _ = self.absorb_last_expr_stmt(&mut result, &mut s.test)
+                }
+
+                StmtData::SIf(mut s) => {
+                    self.absorb_last_expr_stmt(&mut result, &mut s.test);
+
+                    if self.should_mangle() && is_jump_statement(s.yes) {
+                        // "if (a) return c; if (b) return c;" => "if (a || b) return c;"
+                        if let Some(StmtData::SIf(prev)) = result.last().map(|prev| prev.data)
+                            && prev.no.is_none()
+                            && self.jump_stmts_look_the_same(prev.yes, s.yes)
+                            && !is_nested_too_deep(prev.test)
+                        {
+                            s.test = join_with_or(prev.test, s.test);
+                            result.pop();
+                        }
+
+                        // "while (x) { if (y) continue; z(); }" => "while (x) { if (!y) z(); }"
+                        // "() => { if (y) return; else z(); w(); }" => "() => { if (!y) { z(); w(); } }"
+                        // Declarations have to stay in sight of the test: "if (a()) return; function a() {}"
+                        if is_implicit_jump(s.yes, kind)
+                            && rest.len()
+                                <= *nestable_tail_len.get_or_insert_with(|| {
+                                    stmts
+                                        .iter()
+                                        .rev()
+                                        .take_while(|s| !statement_cares_about_scope(s))
+                                        .count()
+                                })
+                            && nesting < MAX_NESTING
+                            && self.stack_check.is_safe_to_recurse()
+                        {
+                            let body = bun_alloc::vec_from_iter_in(
+                                s.no.into_iter().chain(rest.copied()),
+                                self.arena,
+                            );
+                            let body = self.merge_adjacent_stmts(&body, kind, nesting + 1);
+                            let body_loc = body.first().map_or(s.yes.loc, |first| first.loc);
+                            let test = SideEffects::simplify_boolean(self, s.test.not());
+                            let yes =
+                                self.stmts_to_single_stmt(body_loc, body.into_bump_slice_mut());
+                            self.mangle_if(&mut result, stmt.loc, test, yes, None);
+                            return result;
+                        }
+
+                        // "if (a) return b; else if (c) return d; else return e;" => "if (a) return b; if (c) return d; return e;"
+                        let mut last = stmt;
+                        while let StmtData::SIf(mut s) = last.data
+                            && is_jump_statement(s.yes)
+                            && let Some(no) = s.no.take()
+                        {
+                            result.push(last);
+                            last = no;
+                        }
+                        self.append_if_or_label_body_preserving_scope(&mut result, last);
+                        is_control_flow_dead |=
+                            result.last().is_some_and(|&last| is_jump_statement(last));
+                        continue;
+                    }
+                }
+
+                StmtData::SReturn(mut s) => {
+                    // "return identity(promise)". See `has_call`.
+                    if self.inlines_after_linking()
+                        && let Some(ExprData::ECall(call)) = s.value.map(|value| value.data)
+                        && let Some(arg) = call.single_non_spread_arg()
+                        && !arg.is_primitive_literal()
+                        && !matches!(arg.data, ExprData::EObject(_))
+                    {
+                        self.keep_call(&call);
+                    }
+                    if let Some(value) = &mut s.value
+                        && let Some(prev) = self.last_expr_stmt(&result)
+                        && (!has_call(*value) || is_list_of_calls(prev.value))
+                    {
+                        self.absorb_last_expr_stmt(&mut result, value);
+                    }
+                    is_control_flow_dead = true;
+                }
+
+                StmtData::SThrow(mut s) => {
+                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = true;
+                }
+
+                StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,
+
+                StmtData::SFor(mut s) if self.should_mangle() => {
+                    self.absorb_into_for_init(&mut result, &mut s)
+                }
+
+                _ => {}
+            }
+
+            result.push(stmt);
+        }
+
+        if self.should_mangle() {
+            self.drop_trailing_jump(&mut result, kind);
+            self.merge_into_trailing_jump(&mut result);
+        }
+        result
+    }
+
+    /// "let x = fn(); return x.y();" => "return fn().y();"
+    #[inline]
+    fn inline_last_declaration(&mut self, result: &mut ListManaged<'a, Stmt>, stmt: Stmt) -> bool {
+        // Ignore "var" declarations since those have function-level scope and
+        // we may not have visited all of their uses yet by this point. We
+        // should have visited all the uses of "let" and "const" declarations
+        // by now since they are scoped to this block which we just finished
+        // visiting.
+        let Some(StmtData::SLocal(mut local)) = result.last().map(|prev| prev.data) else {
+            return false;
+        };
+        if !matches!(local.kind, S::Kind::KLet | S::Kind::KConst) || local.is_export {
+            return false;
+        }
+
+        // The binding must be an identifier that is only used once.
+        // Ignore destructuring bindings since that's not the simple case.
+        // Destructuring bindings could potentially execute side-effecting
+        // code which would invalidate reordering.
+        let Some(&last) = local.decls.last() else {
+            return false;
+        };
+        let B::BIdentifier(binding) = last.binding.data else {
+            return false;
+        };
+        let id = binding.r#ref;
+        if self.symbols[id.inner_index() as usize].use_count_estimate != 1 {
+            return false;
+        }
+
+        let replacement = match last.value {
+            Some(value) => value,
+            None if self.should_mangle() => Expr::init(E::Undefined {}, last.binding.loc),
+            None => return false,
+        };
+
+        // Try to substitute the identifier with the initializer. This will
+        // fail if something with side effects is in between the declaration
+        // and the usage.
+        if (self.must_stay_for_its_name(&replacement)
+            && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, replacement)))
+            || !self.substitute_single_use_symbol_in_stmt(stmt, id, replacement)
+        {
+            return false;
+        }
+
+        // `const ns = await import(x); return ns` — the single use just
+        // moved into `replacement`; unless it was an accounted-for read
+        // (`f(ns.a)`), the namespace escapes there.
+        if self.dynamic_import_namespace_locals.contains_key(&id)
+            && self.namespace_tracked_uses.get(&id).copied().unwrap_or(0) == 0
+        {
+            // Read as "more uses than accounted for" when finalizing.
+            self.namespace_tracked_uses.insert(id, u32::MAX);
+        }
+
+        local.decls.pop();
+        if local.decls.is_empty() {
+            result.pop();
+        }
+        true
+    }
+
+    /// The last statement, if it can be joined to the next one with a comma.
+    #[inline]
+    fn last_expr_stmt(&self, result: &[Stmt]) -> Option<bun_ast::StoreRef<S::SExpr>> {
+        match result.last()?.data {
+            StmtData::SExpr(s) if self.options.features.mangle_syntax => Some(s),
+            _ => None,
+        }
+    }
+
+    /// "a(); return b;" => "return a(), b;"
+    #[inline]
+    fn absorb_last_expr_stmt(&self, result: &mut ListManaged<'a, Stmt>, into: &mut Expr) -> bool {
+        let Some(prev) = self.last_expr_stmt(result) else {
+            return false;
+        };
+        *into = prev.value.join_with_comma(*into);
+        result.pop();
+        true
+    }
+
+    fn absorb_into_for_init(&self, result: &mut ListManaged<'a, Stmt>, s: &mut S::For) {
+        match (
+            result.last().map(|prev| prev.data),
+            s.init.map(|init| init.data),
+        ) {
+            // "a(); for (b();;) ;" => "for (a(), b();;) ;"
+            (_, Some(StmtData::SExpr(mut init))) => {
+                _ = self.absorb_last_expr_stmt(result, &mut init.value)
+            }
+            (_, None) if self.last_expr_stmt(result).is_some() => s.init = result.pop(),
+
+            // "var a; for (var b;;) ;" => "for (var a, b;;) ;"
+            (Some(StmtData::SLocal(mut prev)), init)
+                if prev.kind == S::Kind::KVar
+                    && !prev.is_export
+                    && prev.origin == S::LocalOrigin::Normal
+                    // The linker moves top-level declarations out of a module's wrapper
+                    && !(self.options.bundle && self.is_in_module_scope()) =>
+            {
+                match init {
+                    Some(StmtData::SLocal(init)) if init.kind == S::Kind::KVar => {
+                        prev.decls.extend_from_slice(&init.decls)
+                    }
+                    Some(_) => return,
+                    None => {}
+                }
+                s.init = result.pop();
+            }
+
+            _ => {}
+        }
+    }
+
+    fn jump_stmts_look_the_same(&self, left: Stmt, right: Stmt) -> bool {
+        let label = |label: Option<LocRef>| label.map(|label| label.ref_);
+        match (left.data, right.data) {
+            (StmtData::SBreak(a), StmtData::SBreak(b)) => label(a.label) == label(b.label),
+            (StmtData::SContinue(a), StmtData::SContinue(b)) => label(a.label) == label(b.label),
+            (StmtData::SReturn(a), StmtData::SReturn(b)) => match (a.value, b.value) {
+                (Some(a), Some(b)) => values_look_the_same(self, a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            },
+            (StmtData::SThrow(a), StmtData::SThrow(b)) => {
+                values_look_the_same(self, a.value, b.value)
+            }
+            _ => false,
+        }
+    }
+
+    fn drop_trailing_jump(&mut self, result: &mut ListManaged<'a, Stmt>, kind: StmtsKind) {
+        let Some(&last) = result.last() else { return };
+        if is_implicit_jump(last, kind) {
+            // "while (x) { y(); continue; }" => "while (x) { y(); }"
+            // "function f() { x(); return; }" => "function f() { x(); }"
+            result.pop();
+        } else if kind == StmtsKind::FnBody
+            && !self.fn_or_arrow_data_visit.is_async_generator
+            && let StmtData::SReturn(s) = last.data
+            && let Some(value) = s.value
+            && (matches!(value.data, ExprData::EUndefined(_))
+                || operand_of(value, OpCode::UnVoid).is_some())
+        {
+            // "function f() { return void x(); }" => "function f() { x(); }"
+            result.pop();
+            self.append_side_effects(result, last.loc, value);
+        }
+    }
+
+    /// "if (a) return b; if (c) return d; return e;" => "return a ? b : c ? d : e;"
+    /// "if (a) throw b; if (c) throw d; throw e;" => "throw a ? b : c ? d : e;"
+    fn merge_into_trailing_jump(&mut self, result: &mut ListManaged<'a, Stmt>) {
+        let Some(&last) = result.last() else {
+            return;
+        };
+        let (mut value, is_throw) = match last.data {
+            StmtData::SReturn(s) if !s.value.is_some_and(has_call) => (s.value, false),
+            StmtData::SThrow(s) => (Some(s.value), true),
+            _ => return,
+        };
+        result.pop();
+
+        let mut nesting = 0;
+        while let Some(&prev) = result.last() {
+            if let Some(value) = &mut value
+                && self.absorb_last_expr_stmt(result, value)
+            {
+                continue;
+            }
+
+            let StmtData::SIf(s) = prev.data else { break };
+            let yes = match s.yes.data {
+                StmtData::SReturn(jump) if !is_throw && !jump.value.is_some_and(has_call) => {
+                    jump.value
+                }
+                StmtData::SThrow(jump) if is_throw => Some(jump.value),
+                _ => break,
+            };
+            if s.no.is_some()
+                || nesting == MAX_NESTING
+                || (self.fn_or_arrow_data_visit.is_async_generator
+                    && (yes.is_none() || value.is_none()))
+            {
+                break;
+            }
+
+            // "if (a) return; return b;" => "return a ? void 0 : b;"
+            let yes = yes.unwrap_or_else(|| Expr::init(E::Undefined {}, s.yes.loc));
+            let no = value.unwrap_or_else(|| Expr::init(E::Undefined {}, last.loc));
+            value = Some(mangle_if_expr(self, s.test.loc, s.test, yes, no));
+            nesting += 1;
+            result.pop();
+        }
+
+        match (last.data, value) {
+            (StmtData::SReturn(mut s), _) => s.value = value,
+            (StmtData::SThrow(mut s), Some(value)) => s.value = value,
+            _ => {}
+        }
+        result.push(last);
+    }
+
+    fn append_side_effects(&mut self, stmts: &mut ListManaged<'a, Stmt>, loc: Loc, unused: Expr) {
+        if let Some(value) = SideEffects::simplify_unused_expr(self, unused) {
+            stmts.push(self.s(
+                S::SExpr {
+                    value,
+                    ..Default::default()
+                },
+                loc,
+            ));
+        }
+    }
+
+    pub(crate) fn append_if_or_label_body_preserving_scope(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        body: Stmt,
+    ) {
+        match body.data {
+            StmtData::SBlock(block) if !stmts_care_about_scope(&block.stmts) => {
+                stmts.extend_from_slice(&block.stmts)
+            }
+            _ => self.append_block_preserving_scope(stmts, body.loc, &[body]),
+        }
+    }
+
+    fn append_block_preserving_scope(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        loc: Loc,
+        body: &[Stmt],
+    ) {
+        if stmts_care_about_scope(body) {
+            stmts.push(self.stmts_to_single_stmt(loc, self.arena.alloc_slice_copy(body)));
+        } else {
+            stmts.extend_from_slice(body);
+        }
+    }
+
+    /// Appends the branch that is taken, if that is known and the other one can be dropped.
+    pub(crate) fn append_taken_branch(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        test: Expr,
+        yes: Stmt,
+        no: Option<Stmt>,
+    ) -> bool {
+        let Some(known) = SideEffects::to_boolean(self, &test.data) else {
+            return false;
+        };
+        let (live, dead) = if known.value {
+            (Some(yes), no)
+        } else {
+            (no, Some(yes))
+        };
+        if dead.is_some_and(|dead| {
+            SideEffects::should_keep_stmt_in_dead_control_flow(dead, self.arena)
+        }) {
+            return false;
+        }
+
+        if known.could_have_side_effects
+            && let Some(value) = SideEffects::simplify_unused_expr(self, test)
+        {
+            stmts.push(self.s(
+                S::SExpr {
+                    value,
+                    ..Default::default()
+                },
+                value.loc,
+            ));
+        }
+        if let Some(live) = live {
+            self.append_if_or_label_body_preserving_scope(stmts, live);
+        }
+        true
+    }
+
+    /// Appends the shortest way to write "if (test) yes; else no;".
+    #[inline(never)]
+    pub(crate) fn mangle_if(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        loc: Loc,
+        mut test: Expr,
+        mut yes: Stmt,
+        mut no: Option<Stmt>,
+    ) {
+        if self.append_taken_branch(stmts, test, yes, no) {
+            return;
+        }
+
+        // Use "1" and "0" instead of "true" and "false" to be shorter
+        if let Some(value) =
+            SideEffects::to_boolean(self, &test.data).and_then(|known| known.without_side_effects())
+        {
+            test = Expr::init(E::Number::new(f64::from(u8::from(value))), test.loc);
+        }
+
+        let negated = operand_of(test, OpCode::UnNot);
+        let expr = match (yes.data, no.map(|no| no.data), negated) {
+            (_, Some(StmtData::SExpr(no)), _) if is_nested_too_deep(no.value) => None,
+            // "if (!a) b();" => "a || b();"
+            (StmtData::SExpr(yes), None, Some(a)) => Some(join_with_or(a, yes.value)),
+            // "if (a) b();" => "a && b();"
+            (StmtData::SExpr(yes), None, None) => Some(join_with_and(test, yes.value)),
+            // "if (a) b(); else c();" => "a ? b() : c();"
+            (StmtData::SExpr(yes), Some(StmtData::SExpr(no)), _) => {
+                Some(mangle_if_expr(self, loc, test, yes.value, no.value))
+            }
+            // "if (1) {}" => ""
+            (StmtData::SEmpty(_), None, _) if self.expr_can_be_removed_if_unused(&test) => return,
+            // "if (a) {}" => "a;"
+            (StmtData::SEmpty(_), None, _) => Some(test),
+            // "if (!a) {} else b();" => "a && b();"
+            (StmtData::SEmpty(_), Some(StmtData::SExpr(no)), Some(a)) => {
+                Some(join_with_and(a, no.value))
+            }
+            // "if (a) {} else b();" => "a || b();"
+            (StmtData::SEmpty(_), Some(StmtData::SExpr(no)), None) => {
+                Some(join_with_or(test, no.value))
+            }
+            _ => None,
+        };
+        if let Some(expr) = expr {
+            return self.append_side_effects(stmts, loc, expr);
+        }
+
+        match (yes.data, no, negated) {
+            (StmtData::SExpr(_), ..) => {}
+            // "if (a) {} else throw b;" => "if (!a) throw b;"
+            (StmtData::SEmpty(_), Some(other), _) => {
+                (test, yes, no) = (negated.unwrap_or_else(|| test.not()), other, None)
+            }
+            // "if (!a) return b; else return c;" => "if (a) return c; else return b;"
+            (_, Some(other), Some(a)) => (test, yes, no) = (a, other, Some(yes)),
+            // "if (a) if (b) return c;" => "if (a && b) return c;"
+            (StmtData::SIf(inner), None, _) if inner.no.is_none() => {
+                (test, yes) = (join_with_and(test, inner.test), inner.yes)
+            }
+            _ => {}
+        }
+        let else_loc = Loc::EMPTY;
+        stmts.push(self.s(
+            S::If {
+                test,
+                yes,
+                no,
+                else_loc,
+            },
+            loc,
+        ));
+    }
+
+    #[inline(never)]
+    pub(crate) fn mangle_for(&mut self, s: &mut S::For) {
+        let body = s.body;
+        let stmts = match &body.data {
+            StmtData::SBlock(block) => block.stmts.slice(),
+            _ => core::slice::from_ref(&body),
+        };
+        let [first, rest @ ..] = stmts else { return };
+        let StmtData::SIf(branch) = first.data else {
+            return;
+        };
+
+        // The test would no longer see what the body declares
+        if stmts_care_about_scope(rest) {
+            return;
+        }
+
+        let is_break = |stmt: Stmt| matches!(stmt.data, StmtData::SBreak(s) if s.label.is_none());
+        let (test, first) = if is_break(branch.yes) {
+            // "for (; a;) if (x) break; else y();" => "for (; a && !x;) y();"
+            (
+                operand_of(branch.test, OpCode::UnNot).unwrap_or_else(|| branch.test.not()),
+                branch.no,
+            )
+        } else if branch.no.is_some_and(is_break) {
+            // "for (; a;) if (x) y(); else break;" => "for (; a && x;) y();"
+            (branch.test, Some(branch.yes))
+        } else {
+            return;
+        };
+
+        s.test = Some(s.test.map_or(test, |outer| join_with_and(outer, test)));
+        let stmts =
+            bun_alloc::vec_from_iter_in(first.into_iter().chain(rest.iter().copied()), self.arena);
+        s.body = self.stmts_to_single_stmt(body.loc, stmts.into_bump_slice_mut());
+    }
+
+    /// Whether a "case" or "catch" that cannot run is dead code, so that a bundle leaves out what it imports.
+    pub(crate) fn should_find_dead_clauses(&self) -> bool {
+        self.should_mangle()
+            || (self.options.bundle
+                && !self.options.features.is_library
+                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow)
+    }
+
+    /// Returns false if the statement has to stay.
+    #[inline(never)]
+    pub(crate) fn mangle_try(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        s: &mut S::Try,
+        has_return: bool,
+    ) -> bool {
+        if s.body.is_empty() {
+            // "try {} catch { var a }" still declares "a"
+            if s.catch.as_ref().is_some_and(|catch| {
+                SideEffects::should_keep_stmts_in_dead_control_flow(catch.body, self.arena)
+            }) {
+                return false;
+            }
+            if let Some(finally) = &s.finally {
+                self.append_block_preserving_scope(stmts, finally.loc, &finally.stmts);
+            }
+            return true;
+        }
+
+        // Without the "finally", "return f()" is a tail call, which drops the frame of the function.
+        if !has_return
+            && s.finally
+                .take_if(|finally| finally.stmts.is_empty())
+                .is_some()
+            && s.catch.is_none()
+        {
+            self.append_block_preserving_scope(stmts, s.body_loc, &s.body);
+            return true;
+        }
+        false
+    }
+
+    /// Whether "switch (test)" jumps to "case value:" when it gets that far.
+    fn case_matches(&mut self, test: Expr, case: &Case) -> Option<bool> {
+        match ExprData::eql::<_, StrictEql>(&test.data, &case.value?.data, self) {
+            Equality::Equal => Some(true),
+            Equality::NotEqual => Some(false),
+            Equality::Unknown | Equality::RequireMainAndModule => None,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn analyze_switch_cases_for_liveness(&mut self, s: &S::Switch) -> Vec<CaseLiveness> {
+        let taken = s
+            .cases
+            .iter()
+            .position(|case| self.case_matches(s.test, case) == Some(true));
+        let mut is_fall_through = false;
+        let liveness = s.cases.iter().enumerate().map(|(i, case)| {
+            let can_match = match taken {
+                Some(taken) if i > taken || case.value.is_none() => false,
+                _ => self.case_matches(s.test, case) != Some(false),
+            };
+            let is_live = can_match || is_fall_through;
+            is_fall_through = is_live && case_body_could_have_fall_through(&case.body);
+            if can_match {
+                CaseLiveness::CanMatch
+            } else if is_live {
+                CaseLiveness::FallThrough
+            } else if stmts_care_about_scope(&case.body) {
+                CaseLiveness::Declares
+            } else {
+                CaseLiveness::Dead
+            }
+        });
+        liveness.collect()
+    }
+
+    /// Leaves out the labels that a switch on a constant never jumps to.
+    fn remove_dead_cases(&mut self, s: &mut S::Switch) {
+        let mut kept: Vec<(&Case, ListManaged<'a, Stmt>)> = Vec::new();
+        for (case, liveness) in s
+            .cases
+            .slice()
+            .iter()
+            .zip(self.analyze_switch_cases_for_liveness(s))
+        {
+            match (liveness, kept.last_mut()) {
+                (CaseLiveness::FallThrough, Some((_, live))) => live.extend_from_slice(&case.body),
+                (CaseLiveness::Dead, _)
+                    if !SideEffects::should_keep_stmts_in_dead_control_flow(
+                        case.body, self.arena,
+                    ) => {}
+                _ => kept.push((
+                    case,
+                    bun_alloc::vec_from_iter_in(case.body.iter().copied(), self.arena),
+                )),
+            }
+        }
+
+        let cases = kept.into_iter().map(|(case, body)| Case {
+            body: StoreSlice::from_bump(body),
+            ..*case
+        });
+        s.cases = StoreSlice::from_bump(bun_alloc::vec_from_iter_in(cases, self.arena));
+    }
+
+    /// Returns false if the statement has to stay.
+    #[inline(never)]
+    pub(crate) fn minify_switch_stmt(
+        &mut self,
+        stmts: &mut ListManaged<'a, Stmt>,
+        loc: Loc,
+        s: &mut S::Switch,
+    ) -> bool {
+        // Only hoisted declarations are left in dead code
+        if self.is_control_flow_dead {
+            let body: Vec<Stmt> = s
+                .cases
+                .iter()
+                .flat_map(|case| case.body.slice())
+                .copied()
+                .collect();
+            self.append_block_preserving_scope(stmts, s.body_loc, &body);
+            return true;
+        }
+
+        let is_constant = |value: Expr| value.unwrap_inlined().is_primitive_literal();
+        if is_constant(s.test) {
+            self.remove_dead_cases(s);
+        }
+
+        // "switch (x) { case 0: default: y() }" => "switch (x) { default: y() }"
+        while let [.., prev, last] = s.cases.slice_mut()
+            && last.value.is_none()
+            && prev.body.is_empty()
+            && prev.value.is_some_and(is_constant)
+        {
+            core::mem::swap(prev, last);
+            s.cases.truncate(s.cases.len() - 1);
+        }
+
+        let (yes, no) = match s.cases.slice() {
+            [] => {
+                self.append_side_effects(stmts, s.test.loc, s.test);
+                return true;
+            }
+            // Each branch of an "if" is a scope of its own, and the test is in neither
+            [only] if only.value.is_none_or(is_constant) || !stmts_care_about_scope(&only.body) => {
+                (only, None)
+            }
+            [a, b]
+                if case_body_could_have_fall_through(&a.body)
+                    || stmts_care_about_scope(&a.body)
+                    || stmts_care_about_scope(&b.body) =>
+            {
+                return false;
+            }
+            [case, default] | [default, case] if default.value.is_none() => (case, Some(default)),
+            _ => return false,
+        };
+        let Some(yes_body) = self.try_to_inline_case_body(yes) else {
+            return false;
+        };
+
+        // "switch (x) { default: y() }" => "x, y()"
+        let Some(value) = yes.value else {
+            self.append_side_effects(stmts, s.test.loc, s.test);
+            self.append_if_or_label_body_preserving_scope(stmts, yes_body);
+            return true;
+        };
+
+        // "switch (x) { case y: a(); break; default: b() }" => "if (x === y) a(); else b();"
+        let no_body = match no.map(|no| self.try_to_inline_case_body(no)) {
+            Some(None) => return false,
+            body => body
+                .flatten()
+                .filter(|body| !matches!(body.data, StmtData::SEmpty(_))),
+        };
+        let test = match self.case_matches(s.test, yes) {
+            Some(value) => Expr::init(E::Boolean { value }, s.test.loc),
+            None => binary(OpCode::BinStrictEq, s.test, value),
+        };
+        self.mangle_if(stmts, loc, test, yes_body, no_body);
+        true
+    }
+
+    /// The body as a statement that means the same outside of the switch.
+    fn try_to_inline_case_body(&mut self, case: &Case) -> Option<Stmt> {
+        let stmts = self.arena.alloc_slice_copy(case_body_without_break(case)?);
+        Some(self.stmts_to_single_stmt(case.loc, stmts))
+    }
+}
+
+fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
+    let mut stmts = case.body.slice();
+    while let [only] = stmts
+        && let StmtData::SBlock(block) = only.data
+    {
+        stmts = block.stmts.slice();
+    }
+    if let [before @ .., last] = stmts
+        && matches!(last.data, StmtData::SBreak(s) if s.label.is_none())
+    {
+        stmts = before;
+    }
+
+    // Anything else could have a "break" in it
+    let can_be_inlined = stmts.iter().all(|stmt| {
+        matches!(
+            stmt.data,
+            StmtData::SComment(_)
+                | StmtData::SExpr(_)
+                | StmtData::SDebugger(_)
+                | StmtData::SContinue(_)
+                | StmtData::SReturn(_)
+                | StmtData::SThrow(_)
+                | StmtData::SLocal(_)
+        )
+    });
+    can_be_inlined.then_some(stmts)
+}
+
+/// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `has_call`.
+fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
+    let first_operand = |expr: &Expr| match expr.data {
+        ExprData::EIf(e) => Some(e.test),
+        ExprData::EBinary(e) => Some(e.left),
+        ExprData::EUnary(e) => Some(e.value),
+        ExprData::EDot(e) => Some(e.target),
+        ExprData::EIndex(e) => Some(e.target),
+        _ => None,
+    };
+    let StmtData::SReturn(s) = stmt.data else {
+        return false;
+    };
+    core::iter::successors(s.value, first_operand)
+        .skip(usize::from(!matches!(
+            function.data,
+            ExprData::EFunction(_)
+        )))
+        .any(|it| it.data.e_identifier().is_some_and(|id| id.ref_.eql(ref_)))
+}
+
+/// "a(), b()"
+fn is_list_of_calls(mut expr: Expr) -> bool {
+    while let Some((rest, last)) = operands_of(expr, OpCode::BinComma)
+        && matches!(last.data, ExprData::ECall(_))
+    {
+        expr = rest;
+    }
+    matches!(expr.data, ExprData::ECall(_))
+}
+
+fn stmts_care_about_scope(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(statement_cares_about_scope)
+}
+
+fn is_jump_statement(stmt: Stmt) -> bool {
+    matches!(
+        stmt.data,
+        StmtData::SBreak(_) | StmtData::SContinue(_) | StmtData::SReturn(_) | StmtData::SThrow(_)
+    )
+}
+
+/// Whether `stmt` goes where the end of the list does.
+fn is_implicit_jump(stmt: Stmt, kind: StmtsKind) -> bool {
+    match stmt.data {
+        StmtData::SContinue(s) => kind == StmtsKind::LoopBody && s.label.is_none(),
+        StmtData::SReturn(s) => kind == StmtsKind::FnBody && s.value.is_none(),
+        _ => false,
+    }
+}
+
+fn case_body_could_have_fall_through(mut stmts: &[Stmt]) -> bool {
+    while let Some(&last) = stmts.last() {
+        match last.data {
+            StmtData::SBlock(block) => stmts = block.stmts.slice(),
+            _ => return !is_jump_statement(last),
+        }
+    }
+    true
+}

@@ -1,4 +1,5 @@
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { tempDir } from "harness";
 import { join } from "node:path";
 import { itBundled } from "../expectBundled";
 
@@ -789,6 +790,221 @@ describe("bundler", () => {
   });
 });
 
+// https://github.com/evanw/esbuild/blob/main/internal/css_parser/css_parser_test.go
+describe("css parser", () => {
+  async function minify(entry: string, files: Record<string, string> = {}) {
+    using dir = tempDir("css-parser", { ...files, "entry.css": entry });
+    const result = await Bun.build({ entrypoints: [join(String(dir), "entry.css")], minify: true, throw: false });
+    return { css: (await result.outputs[0]?.text())?.trim(), logs: result.logs.map(log => log.message) };
+  }
+
+  function expectMinified(name: string, cases: [source: string, css: string, ...warnings: string[]][]) {
+    describe(name, () => {
+      for (const [source, css, ...logs] of cases) {
+        test.concurrent(JSON.stringify(source), async () => expect(await minify(source)).toEqual({ css, logs }));
+      }
+    });
+  }
+
+  expectMinified("at-rules", [
+    ["@tailwind base; a { @apply b c }", "@tailwind base;a{@apply b c;}"],
+    ["@unknown url(missing.png);", "@unknown url(missing.png);"],
+    ['a { @import url("missing.css") }', 'a{@import url("missing.css");}', "@import is only valid at the top level"],
+    ['@-moz-document url-prefix("") { a { top: 0px } }', "@-moz-document url-prefix(){a{top:0}}"],
+    [
+      "@-moz-document domain(a.com),url-prefix(http://a.com/1.0/),url(b) { a { top: 0px } }",
+      "@-moz-document domain(a.com),url-prefix(http://a.com/1.0/),url(b){a{top:0}}",
+    ],
+    [
+      "@font-feature-values Font One { font-display: swap; @styleset { Width: 1 2; } @swash { a: 1 } }",
+      "@font-feature-values Font One{font-display:swap;@styleset{Width:1 2}@swash{a:1}}",
+    ],
+    ["@position-try --a { top: anchor(bottom); margin: 0px 0px; }", "@position-try --a{top:anchor(bottom);margin:0}"],
+    ["@view-transition { navigation: auto; types: a b; }", "@view-transition{navigation:auto;types:a b}"],
+    ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
+  ]);
+
+  const emptySelector = "Invalid selector. Empty selector is not allowed";
+  const comment = 'Comments in CSS use "/* ... */" instead of "//"';
+  const endOfInput = "Unexpected end of input";
+  expectMinified("what every browser skips is dropped", [
+    ["a{top:0} } b{top:1px} c{top:2px}", "a{top:0}c{top:2px}", emptySelector],
+    ["a{top:0}; b{top:1px} c{top:2px}", "a{top:0}c{top:2px}", emptySelector],
+    ["// note\nb{background:url(missing.png)} c{top:2px}", "c{top:2px}", comment],
+    ["a{top:0; // note\nleft:0; color:red}", "a{color:red;top:0}", comment],
+    ["a{top:0; content:'b\ncolor:red; left:0}", "a{top:0;left:0}", 'Unexpected token: "b'],
+    ["a{top:0; background:url(a b); left:0}", "a{top:0;left:0}", "Unexpected token: url(a b)"],
+    ["a{top:0; background:url(missing.png)); left:0}", "a{top:0;left:0}", "Unexpected token: )"],
+    ["a{top:0; color red; left:0}", "a{top:0;left:0}", "Unexpected token: red"],
+    ["@media print{a{top:0} color:red} b{top:1px}", "@media print{a{top:0}}b{top:1px}", endOfInput],
+    ["@media print, a b{a{top:0}}", "@media print,not all{a{top:0}}", "Unexpected token: b"],
+    ["@page{margin 1px; size:a4}", "@page{size:a4}", "Unexpected token: 1px"],
+    ["a{top:0} :is(", "a{top:0}", endOfInput],
+    [
+      'a{} @import "missing.css"; b{top:0}',
+      "b{top:0}",
+      "@import rules must come before any other rules except @charset and @layer",
+    ],
+  ]);
+
+  expectMinified("what a browser may understand is passed through", [
+    ["a{top:0} $b  #aabbcc{top:0.0px} c{top:0}", "a{top:0}$b #aabbcc{top:0.0px}c{top:0}", emptySelector],
+    ["a{top:0; color:var(var(--a)); left:0}", "a{top:0}a{color:var(var(--a));}a{left:0}", "Unexpected token: var("],
+    ["a{@media print{$b{top:0}}}", "@media print{a{$b{top:0}}}", emptySelector],
+    ["@media screen; a{top:0}", "@media screen;a{top:0}", "Unexpected token: ;"],
+    ['@import url("missing.css" b); a{top:0}', '@import url("missing.css" b);a{top:0}', "Unexpected token: b"],
+    ['@import "missing.css" layer(); a{top:0}', '@import "missing.css" layer();a{top:0}', endOfInput],
+  ]);
+
+  test.concurrent("a rule that is passed through has its URLs resolved", async () => {
+    const files = { "a.png": "######", "d.css": "d{top:0}" };
+    expect(await minify(`$a{b:url(a.png) url("a.png" c) "a.png"} @import "d.css";`, files)).toEqual({
+      css: `d{top:0}$a{b:url("data:image/png;base64,IyMjIyMj") url("data:image/png;base64,IyMjIyMj" c) "a.png"}`,
+      logs: [emptySelector],
+    });
+  });
+
+  test.concurrent("an @import with an invalid condition never applies", async () => {
+    expect(await minify(`@import "a.css" url(b);`, { "a.css": "a{top:0}" })).toEqual({
+      css: "@media not all{a{top:0}}",
+      logs: ["Unexpected token: url(b)"],
+    });
+  });
+
+  test.concurrent.each(["} b{}", "$b{c:d", "$b{c:'d", "b", "b[", "@media", "$b{/*", "$b{c:url(d", "$b\\"])(
+    "%j ends with its file, and is no warning in node_modules",
+    async end => {
+      const files = { "node_modules/pkg/a.css": `a{top:0}${end}` };
+      expect(await minify(`@import "./node_modules/pkg/a.css" print; c{top:0}`, files)).toEqual({
+        css: "@media print{a{top:0}}c{top:0}",
+        logs: [],
+      });
+    },
+  );
+
+  for (const bundling of [true, false]) {
+    itBundled(`css/SyntaxErrorIsAWarning${bundling ? "" : "NoBundle"}`, {
+      bundling,
+      files: { "/entry.css": `a {\n  color red;\n  background: url(https://example.com/a.png);\n}` },
+      outfile: "/out.css",
+      bundleWarnings: { "/entry.css": ["Unexpected token: red"] },
+      onAfterBundle(api) {
+        api.expectFile("/out.css").toContain(`a {\n  background: url("https://example.com/a.png");\n}`);
+        expect(api.warnings["/entry.css"].map(warning => warning.line)).toEqual(["2"]);
+      },
+    });
+  }
+
+  const typeAfterNesting = 'A type selector cannot follow "&": CSS nesting does not join names like Sass does';
+  expectMinified("a type selector after &", [
+    [".a { &b { top: 0 } }", "b.a{top:0}", typeAfterNesting],
+    [".a { .c &b { top: 0 } }", ".c b.a{top:0}", typeAfterNesting],
+    [".a { > &b { top: 0 } }", ".a>b.a{top:0}", typeAfterNesting],
+    [".a { .c b& { top: 0 } }", ".c b.a{top:0}"],
+  ]);
+
+  expectMinified("the output cannot end a <style> element", [
+    ['[a="</style>"]{content:"</STYLE> </b> /style"}', '[a="<\\/style>"]{content:"<\\/STYLE> </b> /style"}'],
+    ['a{b:url("data:,</style>")}', "a{b:url(data:,<\\/style>)}"],
+    ["a{--b:</style>;--c:< / style>;--d:1/style}", "a{--b:</ style>;--c:</ style>;--d:1/style}"],
+  ]);
+
+  expectMinified("mangling rules", [
+    ["@keyframes a { from {} 50% { top: 0 } to {} } @keyframes b { to {} }", "@keyframes a{50%{top:0}}@keyframes b{}"],
+    ["@layer a { @layer b { @layer c { d { top: 0 } } } }", "@layer a.b.c{d{top:0}}"],
+    [
+      "@layer a { b {} } @layer c { @layer d {} } @layer e { @layer f, g; }",
+      "@layer a;@layer c.d;@layer e{@layer f,g;}",
+    ],
+    [
+      "@layer a { @layer { b { top: 0 } } } @layer { @layer c { d { top: 0 } } }",
+      "@layer a{@layer{b{top:0}}}@layer{@layer c{d{top:0}}}",
+    ],
+    ["a { @layer b {} }", "@layer b{}"],
+    ["@media print { a { top: 0 } @media print { b { top: 0 } } }", "@media print{a,b{top:0}}"],
+    [
+      "@media print { @media (color) { a { top: 0; @media print { left: 0 } } } }",
+      "@media print{@media (color){a{top:0;left:0}}}",
+    ],
+    ["a, b, a, .a { top: 0 }", "a,b,.a{top:0}"],
+    ["a { top: 0; & { left: 0; b { top: 1px } } }", "a{top:0;left:0}a b{top:1px}"],
+    ["a, #b { & { top: 0 } }", ":is(a,#b){top:0}"],
+    [":is() { top: 0 } a :where(), b:is() { top: 0 } :not(:is()) { top: 0 }", ":not(:is()){top:0}"],
+    [":is() { :not(&) { top: 0 } }", ":not(:is()){top:0}"],
+  ]);
+
+  expectMinified("property typos", [
+    ["a{marign-left:0}", "a{marign-left:0}", '"marign-left" is not a known CSS property. Did you mean "margin-left"?'],
+    ["a{Z-IDEX:0}", "a{Z-IDEX:0}", '"Z-IDEX" is not a known CSS property. Did you mean "z-index"?'],
+    ["a{x-index:0}", "a{x-index:0}", '"x-index" is not a known CSS property. Did you mean "z-index"?'],
+    ["a{z-index:0;--index:0;_width:0;alt:0;overflow-x:a}", "a{z-index:0;--index:0;_width:0;alt:0;overflow-x:a}"],
+    ["a{colr:hover{top:0}}", "a colr:hover{top:0}"],
+  ]);
+
+  expectMinified("all but the last copy of a rule are removed", [
+    ["@media print{a{top:0}} b{top:0} @media print{a{top:0}}", "b{top:0}@media print{a{top:0}}"],
+    ["@keyframes a{to{top:0}} @keyframes b{} @keyframes a{to{top:0}}", "@keyframes b{}@keyframes a{to{top:0}}"],
+    ["a{top:0} @page{margin:0} a{top:0}", "@page{margin:0}a{top:0}"],
+    ...[
+      "@media print{a{top:0}}b{top:0}@media screen{a{top:0}}",
+      "@layer a{c{top:0}}@layer b{c{top:1px}}@layer a{c{top:0}}",
+      "@media print{@layer a;}@layer b;@media print{@layer a;}",
+      "@unknown a;@unknown a;",
+    ].map((css): [string, string] => [css, css]),
+  ]);
+
+  test.concurrent.each([
+    [`@import "a/1.css"; @import "a/2.css";`, "b{top:1px}@font-face{src:url(A)}c{top:0}"],
+    [`@import "a/2.css"; @import "b/2.css";`, "@font-face{src:url(A)}@font-face{src:url(B)}c{top:0}"],
+    [`@import "c.css"; @import "d.css" print;`, "c{top:0}@media print{c{top:0}}"],
+    [`@import "c.css" layer(x); @import "d.css";`, "@layer x{c{top:0}}c{top:0}"],
+    [`@import "c.module.css"; @import "d.module.css";`, "@keyframes e_H{}@keyframes e_H{}c{top:0}"],
+  ])("copies of a rule in %s", async (entry, expected) => {
+    const { css, logs } = await minify(entry, {
+      "a/1.css": "@font-face{src:url(./f.ttf)} c{top:0} b{top:1px}",
+      "a/2.css": "@font-face{src:url(f.ttf)} c{top:0}",
+      "b/2.css": "@font-face{src:url(f.ttf)} c{top:0}",
+      "a/f.ttf": "A",
+      "b/f.ttf": "B",
+      "c.css": "c{top:0}",
+      "d.css": "c{top:0}",
+      "c.module.css": "@keyframes e{} c{top:0}",
+      "d.module.css": "@keyframes e{} c{top:0}",
+    });
+    const readable = css?.replace(/data:.*?,(.{4})/g, (_, data) => atob(data)).replace(/_[\w-]{6}/g, "_H");
+    expect({ css: readable, logs }).toEqual({ css: expected, logs: [] });
+  });
+
+  test.concurrent("chunks that minify to the same text each get a path", async () => {
+    using dir = tempDir("css-equal-chunks", {
+      "1.html": `<link rel="stylesheet" href="./ab.css">`,
+      "2.html": `<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./ab.css">`,
+      "3.html": `<link rel="stylesheet" href="./empty.css"><link rel="stylesheet" href="./ab.css">`,
+      "a.css": "a{top:0}",
+      "ab.css": "a{top:0}b{left:0}",
+      "empty.css": "c{}",
+    });
+    const entrypoints = ["1.html", "2.html", "3.html"].map(name => join(String(dir), name));
+    const { outputs } = await Bun.build({ entrypoints, minify: true });
+    const styles = outputs
+      .filter(output => output.path.endsWith(".html"))
+      .map(async page => {
+        const [name] = (await page.text()).match(/chunk-\w+\.css/)!;
+        return outputs.find(output => output.path.endsWith(name))?.text();
+      });
+    expect(await Promise.all(styles)).toEqual(Array(3).fill("a{top:0}b{left:0}\n"));
+  });
+
+  test.concurrent.each([
+    ["a.svg", `<svg a="#b" c="d"/>\n`, `"data:image/svg+xml,<svg a=\\"%23b\\" c=\\"d\\"/>%0A"`],
+    ["a.svg", "<svg>é</svg>", "data:image/svg+xml;base64,PHN2Zz7DqTwvc3ZnPg=="],
+    ["a.svg", "######", "data:image/svg+xml;base64,IyMjIyMj"],
+    ["a.sfnt", "x", "data:font/sfnt;base64,eA=="],
+  ])("the data URL of %s with %j", async (name, contents, url) => {
+    expect(await minify(`a{b:url(${name})}`, { [name]: contents })).toEqual({ css: `a{b:url(${url})}`, logs: [] });
+  });
+});
+
 describe("esbuild-bundler", () => {
   itBundled("css/CSSEntryPoint", {
     // GENERATED
@@ -1090,66 +1306,21 @@ a {
     },
   });
 
-  // We don't support dataurl rn
-  //   itBundled("css/DataURLImportURLInCSS", {
-  //     outfile: "/out.css",
-  //     // GENERATED
-  //     files: {
-  //       "/entry.css": /* css */ `
-  //         a {
-  //           background: url(./example.png);
-  //         }
-  //       `,
-  //       "/example.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  //     },
-  //     loader: {
-  //       ".png": "dataurl",
-  //     },
-  //     onAfterBundle(api) {
-  //       api.expectFile("/out.css").toEqualIgnoringWhitespace(/* css */ `
-  // /* entry.css */
-  // a {
-  //   background: url("data:image/png;base64,iVBORw0KGgo=");
-  // }
-  // `);
-  //     },
-  //   });
-
-  // We don't support binary loader rn
-  //   itBundled("css/BinaryImportURLInCSS", {
-
-  //     // GENERATED
-  //     files: {
-  //       "/entry.css": /* css */ `
-  //         a {
-  //           background: url(./example.png);
-  //         }
-  //       `,
-  //       "/example.png": new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  //     },
-  //     onAfterBundle(api) {
-  //       api.expectFile("/out.css").toEqualIgnoringWhitespace(/* css */ `
-  // /* entry.css */
-  // a {
-  //   background: url("data:image/png;base64,iVBORw0KGgo=");
-  // }
-  // `);
-  //     },
-  //   });
-
-  // We don't support base64 loader rn
-  // itBundled("css/Base64ImportURLInCSS", {
-
-  //   // GENERATED
-  //   files: {
-  //     "/entry.css": /* css */ `
-  //       a {
-  //         background: url(./example.png);
-  //       }
-  //     `,
-  //     "/example.png": `\x89\x50\x4E\x47\x0D\x0A\x1A\x0A`,
-  //   },
-  // });
+  for (const [name, loader, type] of [
+    ["DataURL", "dataurl", "image/png"],
+    ["Binary", "binary", "application/octet-stream"],
+    ["Base64", "base64", "image/png"],
+  ] as const) {
+    itBundled(`css/${name}ImportURLInCSS`, {
+      files: {
+        "/entry.css": `a { background: url(./example.png) }`,
+        "/example.png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      },
+      loader: { ".png": loader },
+      outfile: "/out.css",
+      onAfterBundle: api => api.expectFile("/out.css").toContain(`url("data:${type};base64,iVBORw0KGgo=")`),
+    });
+  }
 
   itBundled("css/FileImportURLInCSS", {
     files: {
@@ -1385,11 +1556,14 @@ c {
   });
   */
 
-  // itBundled("css/CSSAtImportConditionsNoBundle", {
-  //   files: {
-  //     "/entry.css": `@import "./print.css" print;`,
-  //   },
-  // });
+  itBundled("css/CSSAtImportConditionsNoBundle", {
+    files: {
+      "/entry.css": `@import "./print.css" print;`,
+    },
+    bundling: false,
+    outfile: "/out.css",
+    onAfterBundle: api => api.expectFile("/out.css").toBe(`@import "./print.css" print;\n`),
+  });
 
   itBundled("css/CSSAtImportConditionsBundleExternal", {
     files: {
@@ -2872,7 +3046,6 @@ describe("bundler", () => {
       },
       out: `@import "https://example.com/e.css" layer(y) print;@media screen{@supports (display:grid){@layer x{.b{c:d}}}}@unknown x;.a{c:d}`,
     },
-    // The "url()" has an import record of its own, ahead of the one of the "@import".
     ImportBehindAnUnknownAtRuleWithAURL: {
       files: {
         "/entry.css": /* css */ `
@@ -2884,7 +3057,7 @@ describe("bundler", () => {
         "/b.css": `.b { c: d }`,
         "/x.png": `png`,
       },
-      out: `@import "https://example.com/e.css";.b{c:d}@unknown url(data:image/png;base64,cG5n);.a{c:d}`,
+      out: `@import "https://example.com/e.css";.b{c:d}@unknown url(./x.png);.a{c:d}`,
     },
     // A block between the imports would make the ones after it invalid.
     ThreeCopiesOfAnExternalImportInAnonymousLayer: {

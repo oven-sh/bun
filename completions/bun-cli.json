@@ -4567,6 +4567,61 @@
           "multiple": false
         },
         {
+          "name": "tsconfig-raw",
+          "description": "Use this JSON in place of every tsconfig.json",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "abs-paths",
+          "description": "Use absolute paths in 'code', 'log' or 'metafile' (comma-separated)",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "line-limit",
+          "description": "Break lines soon after they reach this many bytes",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "legal-comments",
+          "description": "Where to put license comments: 'none', 'inline', 'eof', 'linked', or 'external'",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "allow-overwrite",
+          "description": "Allow output files to overwrite input files",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "tree-shaking",
+          "description": "Remove unused top-level code: \"true\" or \"false\". Defaults to \"true\" unless --no-bundle is passed",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
+          "name": "drop-labels",
+          "description": "Remove statements with these labels, e.g. --drop-labels=DEV,TEST",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "emit-dce-annotations",
           "description": "Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed.",
           "hasValue": false,

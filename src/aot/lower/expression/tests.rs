@@ -38,20 +38,26 @@ fn bun_run_simplifies_unused_expressions_at_the_places_that_the_lowering_knows()
             }
         }
     }
-    let left_of_comma_where_it_minifies = "visit_right_and_finish";
+    let left_of_comma_where_it_minifies = "fold_visited_operands";
     let test_of_conditional_with_known_answer = "e_if";
     let expression_statement = "s_expr";
-    let test_of_if_with_known_answer = "s_if";
+    let test_of_if_with_known_answer = "append_taken_branch";
+    let only_with_mangle_syntax = [
+        "fold_optional_chain",
+        "merge_adjacent_stmts",
+        "append_side_effects",
+        "fold_after_substitution",
+    ];
+    callers.retain(|caller| !only_with_mangle_syntax.contains(&caller.as_str()));
     assert_eq!(
         callers,
         [
+            test_of_if_with_known_answer,
             left_of_comma_where_it_minifies,
             left_of_comma_where_it_minifies,
             test_of_conditional_with_known_answer,
             test_of_conditional_with_known_answer,
             expression_statement,
-            test_of_if_with_known_answer,
-            test_of_if_with_known_answer,
         ]
     );
 }

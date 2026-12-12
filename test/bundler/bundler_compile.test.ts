@@ -87,6 +87,7 @@ describe("bundler", () => {
       `,
       [`/${process.platform}-${process.arch}.js`]: "module.exports = process.versions.bun;",
     },
+    bundleWarnings: { "/entry.ts": [`Suspicious assignment to defined constant "process.versions.bun"`] },
     run: { exitCode: 0 },
   });
   itBundled("compile/HelloWorldWithProcessVersionsBunAPI", {
@@ -150,6 +151,21 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/CopyLoaderAndBytes", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import copied from "./a.json" with { type: "json" };
+        import bytes from "./b.txt" with { type: "bytes" };
+        console.log(copied.a, require("./c.json").c, bytes.toHex());
+      `,
+      "/a.json": `{ "a": 1 }`,
+      "/b.txt": "b",
+      "/c.json": `{ "c": 3 }`,
+    },
+    loader: { ".json": "copy" },
+    run: { stdout: "1 3 62" },
+  });
   // `import defer * as ns from "..."` must not break bytecode generation.
   // The bundler inlines the deferred module into the entry chunk (documented
   // out-of-scope limitation — same as esbuild), so the defer semantics are
@@ -172,6 +188,7 @@ describe("bundler", () => {
           export const value = 42;
         `,
       },
+      bundleWarnings: { "/entry.ts": ["so this module is evaluated eagerly"] },
       run: {
         stdout: "dep evaluated\nbefore\nvalue: 42",
         env: {

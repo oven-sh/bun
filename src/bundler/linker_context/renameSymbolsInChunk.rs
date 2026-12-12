@@ -57,7 +57,8 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         &[]
     };
 
-    let mut reserved_names = renamer::compute_initial_reserved_names(c.options.output_format)?;
+    let mut reserved_names =
+        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names)?;
     // Under the dev server each module reserves its own names (`run_nested_rename_task`).
     if c.dev_server.is_none() {
         for &source_index in files_in_order {

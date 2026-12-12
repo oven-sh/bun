@@ -126,6 +126,7 @@ pub mod size;
 pub mod text;
 pub mod transform;
 pub mod transition;
+pub(crate) mod typos;
 pub mod ui;
 
 pub mod css_modules;

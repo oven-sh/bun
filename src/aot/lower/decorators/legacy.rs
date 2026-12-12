@@ -1,6 +1,4 @@
-use bun_sema::bind::decorator_metadata::{
-    is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
-};
+use bun_sema::bind::decorator_metadata::is_legacy_decorated_member;
 use bun_sema::hir::{self, ClassId, Flags, FnId, MemberId, MemberKind, ModifierId, Span};
 use smallvec::SmallVec;
 
@@ -8,40 +6,11 @@ use crate::builtins::id::BuiltinId;
 use crate::ir::{TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{
-    ClassElement, ClassEvaluation, ClassPlan, FieldValue, decorators_of, find_member_value,
-    has_decorators,
+    ClassEvaluation, ClassPlan, decorators_of, find_member_value, has_decorators, is_auto_accessor,
+    is_declaration_only,
 };
 
 type DecoratorList = SmallVec<[ValueId; 8]>;
-
-fn take_decorated_fields(
-    hir: &hir::File<'_>,
-    elements: &mut Vec<ClassElement>,
-) -> Vec<ClassElement> {
-    let mut assigned = Vec::new();
-    elements.retain(|element| {
-        let ClassElement::Field { member, value } = *element else {
-            return true;
-        };
-        if !is_field_moved_by_legacy_decorators(hir, member) {
-            return true;
-        }
-        match value {
-            FieldValue::Initializer => assigned.push(ClassElement::AssignedField { member }),
-            FieldValue::Undefined => {}
-            FieldValue::Decorated { .. } => {
-                unreachable!("only standard decorators plan a decorated field")
-            }
-        }
-        false
-    });
-    assigned
-}
-
-pub(in crate::lower) fn move_decorated_fields(hir: &hir::File<'_>, plan: &mut ClassPlan) {
-    plan.injected_elements = take_decorated_fields(hir, &mut plan.instance_elements);
-    plan.elements_behind_class = take_decorated_fields(hir, &mut plan.static_elements);
-}
 
 pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassId) -> bool {
     let mut members = hir[class].members.iter();
@@ -152,7 +121,9 @@ fn decorate_member(
     let is_static = node.flags.contains(Flags::STATIC);
     let target = lowering.emit_holder(evaluation.class_object, is_static);
     let key = emit_key_as_written(lowering, evaluation, member);
-    let helper = if is_method_or_accessor {
+    let has_descriptor = is_method_or_accessor
+        || (is_auto_accessor(hir, member) && !is_declaration_only(hir, member));
+    let helper = if has_descriptor {
         BuiltinId::CompilerHelpersDecorateMethod
     } else {
         BuiltinId::CompilerHelpersDecorateProperty

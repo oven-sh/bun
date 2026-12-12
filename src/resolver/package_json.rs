@@ -216,27 +216,17 @@ impl PackageJSON {
 
 #[derive(Default)]
 pub enum SideEffects {
-    /// either `package.json` is missing "sideEffects", it is true, or some
-    /// other unsupported value. Treat all files as side effects
+    /// "sideEffects" is missing or has an unsupported value.
     #[default]
     Unspecified,
-    /// "sideEffects": false
+    True,
+    /// `false` or `[]`
     False,
-    /// "sideEffects": ["file.js", "other.js"]
-    Map(SideEffectsMap),
-    /// "sideEffects": ["side_effects/*.js"]. Patterns and paths have `/` for `\`, which a glob reads as an escape.
-    Glob(GlobList),
-    /// "sideEffects": ["file.js", "side_effects/*.js"] - mixed patterns
-    Mixed(MixedPatterns),
-}
-
-type SideEffectsMap = bun_collections::HashMap<StringHashMapUnownedKey, ()>;
-
-type GlobList = Vec<glob::Prepared<Box<[u8]>>>;
-
-pub struct MixedPatterns {
-    pub(crate) exact: SideEffectsMap,
-    pub(crate) globs: GlobList,
+    /// "sideEffects": ["./file.js", "side_effects/*.js"]. Relative to the package, with `/` for `\`, which a glob reads as an escape.
+    Listed {
+        exact: bun_collections::HashMap<StringHashMapUnownedKey, ()>,
+        globs: Vec<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 /// For text where `\` is no name on any platform, even behind a leading `/`: "sideEffects", globs and URLs.
@@ -245,44 +235,64 @@ fn with_slashes(text: &[u8]) -> Cow<'_, [u8]> {
 }
 
 impl SideEffects {
-    pub(crate) fn has_side_effects(&self, path: &[u8]) -> bool {
-        match self {
-            SideEffects::Unspecified => true,
-            SideEffects::False => false,
-            SideEffects::Map(map) => map.contains_key(&StringHashMapUnownedKey::init(path)),
-            SideEffects::Glob(glob_list) => {
-                let normalized_path = with_slashes(path);
+    fn parse(json: &js_ast::Expr) -> SideEffects {
+        let js_ast::ExprData::EArrayJSON(array) = &json.data else {
+            return match json.as_bool() {
+                Some(true) => SideEffects::True,
+                Some(false) => SideEffects::False,
+                None => SideEffects::Unspecified,
+            };
+        };
 
-                for pattern in glob_list.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
-            }
-            SideEffects::Mixed(mixed) => {
-                // First check exact matches
-                if mixed
-                    .exact
-                    .contains_key(&StringHashMapUnownedKey::init(path))
-                {
-                    return true;
-                }
-                // Then check glob patterns with normalized path
-                let normalized_path = with_slashes(path);
+        let mut exact = bun_collections::HashMap::default();
+        let mut globs = Vec::new();
+        for item in array.get().items().iter().filter_map(|item| item.as_str()) {
+            // https://github.com/webpack/webpack/blob/ed175cd22f89eb9fecd0a70572a3fd0be028e77c/lib/optimize/SideEffectsFlagPlugin.js
+            let item = with_slashes(item);
+            let start: &[u8] = match strings::contains_char(&item, b'/') {
+                true => b".",
+                false => b"**",
+            };
+            let pattern: &[u8] = &Path::join(&[start, &item]).into_portable();
 
-                for pattern in mixed.globs.iter() {
-                    if pattern.r#match(&normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
+            // "./[id].js" is a glob and the name of a file.
+            let _ = exact.insert(StringHashMapUnownedKey::init(pattern), ());
+            if strings::index_of_any(pattern, b"*?[{").is_some()
+                || glob::has_extglob_prefix(pattern)
+            {
+                globs.push(glob::Prepared::new(pattern.into()));
             }
+        }
+        match exact.is_empty() {
+            true => SideEffects::False,
+            false => SideEffects::Listed { exact, globs },
         }
     }
 }
 
 impl PackageJSON {
+    /// What "sideEffects" says of the file at `path`. `None` if there is neither that nor a name:
+    /// the `{"type": "module"}` in a "dist" folder leaves it to its package.
+    pub(crate) fn side_effects_of(&self, path: &[u8]) -> Option<js_ast::SideEffects> {
+        Some(match &self.side_effects {
+            SideEffects::Unspecified if self.name.is_empty() => return None,
+            SideEffects::Unspecified | SideEffects::True => js_ast::SideEffects::HasSideEffects,
+            SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
+            SideEffects::Listed { exact, globs } => {
+                let dir = bun_paths::dirname_or_root(self.source.path.text);
+                let relative = Path::relative(dir, path);
+                let relative = with_slashes(&relative);
+                if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
+                    || globs.iter().any(|glob| glob.r#match(&relative).matches())
+                {
+                    js_ast::SideEffects::HasSideEffects
+                } else {
+                    js_ast::SideEffects::NoSideEffectsPackageJsonArray
+                }
+            }
+        })
+    }
+
     pub fn parse_macros_json(
         macros: js_ast::Expr,
         log: &bun_ast::Log,
@@ -584,20 +594,7 @@ impl PackageJSON {
 
                     // Remap all files in the browser field
                     for prop in obj.get().properties() {
-                        // Normalize the path so we can compare against it without getting
-                        // confused by "./". There is no distinction between package paths and
-                        // relative paths for these values because some tools (i.e. Browserify)
-                        // don't make such a distinction.
-                        //
-                        // This leads to weird things like a mapping for "./foo" matching an
-                        // import of "foo", but that's actually not a bug. Or arguably it's a
-                        // bug in Browserify but we have to replicate this bug because packages
-                        // do this in the wild.
-                        let key = Path::join(&[b".", &with_slashes(prop.key.slice())]);
-                        let key = match bun_paths::without_trailing_sep(&key) {
-                            b"." => b"",
-                            key => key,
-                        };
+                        let key = &crate::browser_map::normalize_key(prop.key.slice());
 
                         match &prop.value {
                             js_ast::E::JsonValue::String(str) => {
@@ -652,98 +649,8 @@ impl PackageJSON {
             }
         }
 
-        if let Some(side_effects_field) = json.get(b"sideEffects") {
-            if let Some(boolean) = side_effects_field.as_bool() {
-                if !boolean {
-                    package_json.side_effects = SideEffects::False;
-                }
-            } else if let js_ast::ExprData::EArrayJSON(e_array) = &side_effects_field.data {
-                // Handle arrays, including empty arrays
-                let items = e_array.get().items();
-                let mut map = SideEffectsMap::default();
-                let mut glob_list = GlobList::default();
-                let mut has_globs = false;
-                let mut has_exact = false;
-
-                // First pass: check if we have glob patterns and exact patterns
-                for item in items {
-                    if let Some(name) = item.as_str() {
-                        if strings::contains_char(name, b'*')
-                            || strings::contains_char(name, b'?')
-                            || strings::contains_char(name, b'[')
-                            || strings::contains_char(name, b'{')
-                            || glob::has_extglob_prefix(name)
-                        {
-                            has_globs = true;
-                        } else {
-                            has_exact = true;
-                        }
-                    }
-                }
-
-                let dir = json_source.path.name().dir_with_trailing_slash();
-                let in_package = |name: &[u8]| Path::join(&[dir, &with_slashes(name)]);
-
-                // If the array is empty, treat it as false (no side effects)
-                if !has_globs && !has_exact {
-                    package_json.side_effects = SideEffects::False;
-                } else if has_globs && has_exact {
-                    // Mixed patterns - use both exact and glob matching
-                    map.reserve(items.len());
-                    glob_list.reserve(items.len());
-
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            let pattern: &[u8] = &in_package(name);
-
-                            if strings::contains_char(name, b'*')
-                                || strings::contains_char(name, b'?')
-                                || strings::contains_char(name, b'[')
-                                || strings::contains_char(name, b'{')
-                                || glob::has_extglob_prefix(name)
-                            {
-                                glob_list.push(glob::Prepared::new(with_slashes(pattern).into()));
-                            } else {
-                                let _ = map.insert(StringHashMapUnownedKey::init(pattern), ());
-                            }
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Mixed(MixedPatterns {
-                        exact: map,
-                        globs: glob_list,
-                    });
-                } else if has_globs {
-                    // Only glob patterns
-                    glob_list.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            let pattern: &[u8] = &in_package(name);
-                            glob_list.push(glob::Prepared::new(with_slashes(pattern).into()));
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Glob(glob_list);
-                } else {
-                    // Only exact matches
-                    map.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            let _ =
-                                map.insert(StringHashMapUnownedKey::init(&in_package(name)), ());
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Map(map);
-                }
-            }
+        if let Some(side_effects) = json.get(b"sideEffects") {
+            package_json.side_effects = SideEffects::parse(&side_effects);
         }
 
         if INCLUDE_DEPENDENCIES == IncludeDependencies::Main
@@ -1591,6 +1498,13 @@ impl<'a> ESModule<'a> {
     }
 
     pub(crate) fn resolve_imports(&mut self, specifier: &[u8], imports: &Entry) -> Resolution {
+        if specifier == b"#" {
+            return Resolution {
+                status: Status::InvalidModuleSpecifier,
+                ..Default::default()
+            };
+        }
+
         if !matches!(imports.data, EntryData::Map(_)) {
             return Resolution {
                 status: Status::InvalidPackageConfiguration,
@@ -2169,6 +2083,7 @@ impl<'a> ESModule<'a> {
                         || result.status == Status::Null
                     {
                         last_exception = result.status;
+                        continue;
                     }
 
                     if result.status.is_undefined() {

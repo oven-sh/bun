@@ -90,7 +90,9 @@ bun_core::declare_scope!(cache, visible);
 /// prologue of the file first.
 /// Version 53: The name of a Node.js builtin in `import()` is printed as it is written.
 /// Version 54: `return new Error()` keeps its `new`, and `const x = f(); return x` its variable.
-const EXPECTED_VERSION: u32 = 54;
+/// Version 55: Reading a method of `import.meta.hot` does not remove the next call.
+/// Version 56: The parser and the printer follow esbuild 0.28.
+const EXPECTED_VERSION: u32 = 56;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

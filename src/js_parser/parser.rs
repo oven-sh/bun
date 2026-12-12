@@ -189,6 +189,9 @@ pub mod Runtime {
         pub allow_runtime: bool,
         pub inlining: bool,
 
+        /// `bun build --no-bundle --tree-shaking=true`
+        pub remove_unused_parts: bool,
+
         pub inject_jest_globals: bool,
         /// True for a `bun test` test file or preload, but not for the modules they import.
         pub is_test_entry_point: bool,
@@ -201,7 +204,12 @@ pub mod Runtime {
 
         pub commonjs_named_exports: bool,
 
+        /// Also on for `bun run`, so by itself it must leave code recognizable.
         pub minify_syntax: bool,
+        /// The user asked for `minify_syntax`: code can be restructured. See `P::should_mangle`.
+        pub mangle_syntax: bool,
+        /// A library reads `fn.toString()`. Branches, calls and dead code stay as `bun run` has them.
+        pub keep_function_text: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
         pub minify_identifiers: bool,
@@ -257,6 +265,10 @@ pub mod Runtime {
         /// The printer escapes everything that is not ASCII.
         pub ascii_only: bool,
 
+        /// The output goes into a `<script>`, and the printer cannot escape `</script` in a tagged
+        /// template. Not for every browser build: `fn.toString()` would depend on a helper.
+        pub inline_script: bool,
+
         /// Feature flags for dead-code elimination via `import { feature } from "bun:bundle"`
         /// When `feature("FLAG_NAME")` is called, it returns true if FLAG_NAME is in this set.
         ///
@@ -275,10 +287,6 @@ pub mod Runtime {
         /// - Wraps last expression in { value: expr } for result capture
         /// - Assigns functions to context for persistence
         pub repl_mode: bool,
-
-        // Vestigial bool stub retained until its last reader (parseJSXElement.rs)
-        // is ported to the real predicate; defaults false and is otherwise inert.
-        pub jsx_optimization_inline: bool,
     }
 
     impl Default for Features {
@@ -294,6 +302,7 @@ pub mod Runtime {
                 auto_import_jsx: false,
                 allow_runtime: true,
                 inlining: false,
+                remove_unused_parts: false,
                 inject_jest_globals: false,
                 is_test_entry_point: false,
                 vitest_globals: false,
@@ -301,6 +310,8 @@ pub mod Runtime {
                 no_macros: false,
                 commonjs_named_exports: true,
                 minify_syntax: false,
+                mangle_syntax: false,
+                keep_function_text: false,
                 is_library: false,
                 minify_identifiers: false,
                 minify_keep_names: false,
@@ -322,10 +333,10 @@ pub mod Runtime {
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
                 ascii_only: false,
+                inline_script: false,
                 bundler_feature_flags: None,
                 define_hash: None,
                 repl_mode: false,
-                jsx_optimization_inline: false,
             }
         }
     }
@@ -658,12 +669,6 @@ pub struct MacroRefData<'a> {
 
 type MacroRefs<'a> = ArrayHashMap<Ref, MacroRefData<'a>>;
 
-pub(crate) enum Substitution {
-    Success(Expr),
-    Failure(Expr),
-    Continue,
-}
-
 /// If we are currently in a hoisted child of the module scope, relocate these
 /// declarations to the top level and return an equivalent assignment statement.
 /// Make sure to check that the declaration kind is "var" before calling this.
@@ -696,7 +701,6 @@ pub struct VisitArgsOpts<'a> {
 
 #[derive(Clone, Copy)]
 pub struct VisitDeclOpts {
-    pub(crate) was_anonymous_named_expr: bool,
     pub(crate) could_be_const_value: bool,
     pub(crate) could_be_macro: bool,
 }
@@ -706,9 +710,10 @@ pub struct TransposeState {
     pub(crate) is_await_target: bool,
     pub(crate) is_then_catch_target: bool,
     pub(crate) is_require_immediately_assigned_to_decl: bool,
+    pub(crate) was_aliased_require: bool,
     pub(crate) loc: bun_ast::Loc,
-    pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
+    pub(crate) import_phase: bun_ast::ImportPhase,
 }
 
 impl Default for TransposeState {
@@ -717,127 +722,11 @@ impl Default for TransposeState {
             is_await_target: false,
             is_then_catch_target: false,
             is_require_immediately_assigned_to_decl: false,
+            was_aliased_require: false,
             loc: bun_ast::Loc::EMPTY,
-            import_loader: None,
             import_options: Expr::EMPTY,
+            import_phase: bun_ast::ImportPhase::Evaluation,
         }
-    }
-}
-
-pub(crate) enum JSXTagData {
-    Fragment,
-    Tag(Expr),
-}
-
-impl JSXTagData {
-    pub(crate) fn as_expr(&self) -> Option<ExprNodeIndex> {
-        match self {
-            JSXTagData::Tag(tag) => Some(*tag),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) struct JSXTag<'a> {
-    pub data: JSXTagData,
-    pub range: bun_ast::Range,
-    /// Empty string for fragments.
-    pub name: &'a [u8],
-}
-
-impl<'a> JSXTag<'a> {
-    pub(crate) fn parse<'log, P>(p: &mut P) -> crate::CrateResult<JSXTag<'a>>
-    where
-        P: crate::p::ParserLike<'a, 'log>,
-    {
-        use bun_core::strings;
-
-        let loc = p.lexer().loc();
-
-        // A missing tag is a fragment
-        if p.lexer().token == T::TGreaterThan {
-            return Ok(JSXTag {
-                range: bun_ast::Range { loc, len: 0 },
-                data: JSXTagData::Fragment,
-                name: b"",
-            });
-        }
-
-        // The tag is an identifier
-        let mut name: &'a [u8] = p.lexer().identifier;
-        let mut tag_range = p.lexer().range();
-        p.lexer()
-            .expect_inside_jsx_element_with_name(T::TIdentifier, b"JSX element name")?;
-
-        // Certain identifiers are strings
-        // <div
-        // <button
-        // <Hello-Button, <ns:button (any name containing '-' or ':')
-        if strings::contains_any(name, b"-:")
-            || (p.lexer().token != T::TDot && name[0] >= b'a' && name[0] <= b'z')
-        {
-            return Ok(JSXTag {
-                data: JSXTagData::Tag(p.new_expr(E::String::init(name), loc)),
-                range: tag_range,
-                name,
-            });
-        }
-
-        // Otherwise, this is an identifier
-        // <Button>
-        let ref_ = p.store_name_in_ref(name);
-        let mut tag = p.new_expr(
-            E::Identifier {
-                ref_,
-                ..Default::default()
-            },
-            loc,
-        );
-
-        // Parse a member expression chain
-        // <Button.Red>
-        while p.lexer().token == T::TDot {
-            p.lexer().next_inside_jsx_element()?;
-            let member_range = p.lexer().range();
-            let member: &'a [u8] = p.lexer().identifier;
-            p.lexer().expect_inside_jsx_element(T::TIdentifier)?;
-
-            if let Some(index) = strings::index_of_char(member, b'-') {
-                let source = p.source();
-                p.lexer().log.add_error(
-                    Some(source),
-                    bun_ast::Loc {
-                        start: member_range.loc.start + i32::try_from(index).expect("int cast"),
-                    },
-                    b"Unexpected \"-\"",
-                );
-                return Err(crate::Error::SyntaxError);
-            }
-
-            let new_name: &'a mut [u8] = p
-                .bump()
-                .alloc_slice_fill_default::<u8>(name.len() + 1 + member.len());
-            new_name[..name.len()].copy_from_slice(name);
-            new_name[name.len()] = b'.';
-            new_name[name.len() + 1..].copy_from_slice(member);
-            name = new_name;
-            tag_range.len = member_range.loc.start + member_range.len - tag_range.loc.start;
-            tag = p.new_expr(
-                E::Dot {
-                    target: tag,
-                    name: member.into(),
-                    name_loc: member_range.loc,
-                    ..Default::default()
-                },
-                loc,
-            );
-        }
-
-        Ok(JSXTag {
-            data: JSXTagData::Tag(tag),
-            range: tag_range,
-            name,
-        })
     }
 }
 
@@ -926,8 +815,6 @@ pub(crate) enum UsedAs {
     UpdateTarget,
     /// "x.a", "x[a]", but not "delete x.a"
     Object,
-    /// "x.a()", "x.a.b()"
-    ObjectOfCallTarget,
     /// "const a = x"
     Initializer,
     /// "const { a } = x"
@@ -956,21 +843,12 @@ impl UsedAs {
     /// The parent only reads, calls or assigns a property of this.
     #[inline]
     pub(crate) const fn is_object(self) -> bool {
-        matches!(
-            self,
-            Self::Object | Self::ObjectOfCallTarget | Self::DestructuredInitializer
-        )
+        matches!(self, Self::Object | Self::DestructuredInitializer)
     }
 
     #[inline]
     pub(crate) const fn is_initializer(self) -> bool {
         matches!(self, Self::Initializer | Self::DestructuredInitializer)
-    }
-
-    /// The call that `--drop` removes if this is one of its names.
-    #[inline]
-    pub(crate) const fn leads_to_call(self) -> bool {
-        matches!(self, Self::CallTarget | Self::ObjectOfCallTarget)
     }
 
     /// The use of "x" when this is the use of "[x]" or "{ a: x }".
@@ -993,6 +871,16 @@ impl From<js_ast::AssignTarget> for UsedAs {
             js_ast::AssignTarget::Update => Self::UpdateTarget,
         }
     }
+}
+
+/// What a visited expression tells its parent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExprOut {
+    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
+    /// `import.meta.hot` when HMR is off.
+    pub(crate) call_must_be_replaced_with_undefined: bool,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    pub(crate) is_defined_as_property_access: bool,
 }
 
 /// This function exists to tie all of these checks together in one place
@@ -1022,11 +910,6 @@ pub struct ExprBindingTuple {
     pub(crate) binding: Option<Binding>,
 }
 
-#[derive(Default)]
-pub struct TempRef {
-    pub(crate) r#ref: Ref,
-}
-
 pub struct ThenCatchChain {
     pub(crate) next_target: js_ast::ExprData,
     pub(crate) has_multiple_args: bool,
@@ -1039,13 +922,14 @@ pub struct ParsedPath<'a> {
     pub(crate) text: &'a [u8],
     pub(crate) is_macro: bool,
     pub(crate) import_tag: bun_ast::ImportRecordTag,
-    pub(crate) loader: Option<bun_ast::Loader>,
+    pub(crate) attributes: bun_ast::ImportAttributes<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StrictModeFeature {
     DeleteBareName,
     EvalOrArguments,
+    LegacyOctalEscape,
     ReservedWord,
     WithStatement,
 }
@@ -1158,6 +1042,8 @@ pub struct FnOrArrowDataParse {
     pub(crate) allow_super_call: bool,
     pub(crate) allow_super_property: bool,
     pub(crate) is_top_level: bool,
+    /// The top level of a `cjs` or `iife` bundle's input, where a script can name a variable `await`.
+    pub(crate) await_is_undecided: bool,
     pub(crate) is_constructor: bool,
     pub(crate) is_typescript_declare: bool,
 
@@ -1186,6 +1072,7 @@ impl Default for FnOrArrowDataParse {
             allow_super_call: false,
             allow_super_property: false,
             is_top_level: false,
+            await_is_undecided: false,
             is_constructor: false,
             is_typescript_declare: false,
             has_argument_decorators: false,
@@ -1206,7 +1093,12 @@ impl Default for FnOrArrowDataParse {
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
     pub(crate) is_inside_loop: bool,
+    /// Only up to the first "await" or "yield".
+    pub(crate) is_in_loop_head: bool,
     pub(crate) is_inside_switch: bool,
+    pub(crate) is_async_generator: bool,
+    /// Since the start of the innermost "try" statement.
+    pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside
@@ -1244,6 +1136,9 @@ pub struct DeferredErrors {
     /// These are errors for expressions
     pub(crate) invalid_expr_default_value: Option<bun_ast::Range>,
     pub(crate) invalid_expr_after_question: Option<bun_ast::Range>,
+
+    /// This is an error for arrow functions
+    pub(crate) invalid_parens: Option<bun_ast::Loc>,
 }
 
 impl DeferredErrors {
@@ -1254,6 +1149,7 @@ impl DeferredErrors {
         to.invalid_expr_after_question = self
             .invalid_expr_after_question
             .or(to.invalid_expr_after_question);
+        to.invalid_parens = self.invalid_parens.or(to.invalid_parens);
     }
 }
 
@@ -1619,7 +1515,7 @@ pub fn new_lazy_export_ast<'bump>(
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
-    runtime_api_call: &'static [u8],
+    helper_call: &'static [u8],
 ) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
     new_lazy_export_ast_impl(
         bump,
@@ -1628,7 +1524,7 @@ pub fn new_lazy_export_ast<'bump>(
         log_to_copy_into,
         expr,
         source,
-        runtime_api_call,
+        helper_call,
         js_ast::symbol::List::new_in(bump),
     )
 }
@@ -1640,7 +1536,7 @@ pub fn new_lazy_export_ast_impl<'bump>(
     log_to_copy_into: &bun_ast::Log,
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
-    runtime_api_call: &'static [u8],
+    helper_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
 ) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
     let temp_log = bun_ast::Log::init();
@@ -1648,7 +1544,7 @@ pub fn new_lazy_export_ast_impl<'bump>(
     let range = lexer.range();
     let result = JavaScriptParser::init(bump, source, define, lexer, opts).lazy_export_ast(
         expr,
-        runtime_api_call,
+        helper_call,
         symbols,
     );
     let result = match result {
@@ -1892,20 +1788,6 @@ impl BuiltInHook {
     pub(crate) fn from_bytes(id: &[u8]) -> Option<Self> {
         BUILT_IN_HOOK_MAP.get(id).copied()
     }
-}
-
-/// Equivalent of esbuild's js_ast_helpers.ToInt32
-pub(crate) fn float_to_int32(f: f64) -> i32 {
-    // Special-case non-finite numbers
-    if !f.is_finite() {
-        return 0;
-    }
-
-    // The `%` keeps the value in [0, u32::MAX], so the `as u32` cast is exact
-    // (and would saturate rather than be UB if it weren't).
-    let uint: u32 = (f.abs() % (u32::MAX as f64 + 1.0)) as u32;
-    let int: i32 = uint as i32; // bitcast (same-width int cast reinterprets bits)
-    if f < 0.0 { 0i32.wrapping_sub(int) } else { int }
 }
 
 #[derive(Clone, Copy, Default)]

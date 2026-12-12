@@ -1525,6 +1525,21 @@ var __esm = (fn, res) => function __init() {
     }
 
     #[test]
+    fn the_wrappers_that_the_bundler_writes_are_found() {
+        let body = r#"var require_a = __commonJS({ "a.js"(exports) { exports.a = 1; } });
+var require_b = __commonJSMin(function (exports) { exports.b = require_a(); });
+var init_c = __esm({ "c.js"() { require_b(); } });
+var init_d = __esmMin(() => { init_c(); });
+init_d();
+"#;
+        let main = include_str!("../../runtime.js").replace("export var", "var") + body;
+        assert_eq!(
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs"),
+            ["require_a", "require_b", "init_c!", "init_d!"]
+        );
+    }
+
+    #[test]
     fn the_helpers_behind_the_alias_of_require_are_certain() {
         let main = r#"var __getOwnPropNames = Object.getOwnPropertyNames;
 var __require = /* @__PURE__ */ ((x) => typeof require !== "undefined" ? require : typeof Proxy !== "undefined" ? new Proxy(x, {

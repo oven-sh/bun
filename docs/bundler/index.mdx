@@ -203,7 +203,7 @@ Plugins can override or extend the behavior described in this table. See [loader
 
 <Badge>Required</Badge>
 
-An array of paths corresponding to the entrypoints of your application. Bun generates one bundle per entrypoint.
+An array of paths corresponding to the entrypoints of your application. Bun generates one bundle per entrypoint. A path with a `*`, like `./src/**/*.ts`, stands for the files it matches. Only `*` and `**` are wildcards, so `[id]` is a name.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -335,6 +335,12 @@ for (const res of result.outputs) {
 
 When `outdir` is set, the `path` property on a `BuildArtifact` is the absolute path it was written to.
 
+### allowOverwrite
+
+Allows an output file to overwrite an input file. The CLI flag is `--allow-overwrite`.
+
+Without it, the build fails if `outdir` is the directory of an entrypoint and an imported stylesheet that no plugin loads would be overwritten, such as the `index.css` that `index.tsx` imports. It also fails if you give no output path at all. In every other case, Bun overwrites the input and logs a warning.
+
 ### target
 
 The intended execution environment for the bundle.
@@ -443,7 +449,7 @@ To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an im
 
 ### `jsx`
 
-Configures how JSX is compiled.
+Configures how JSX is compiled. The JSX settings of a file's `tsconfig.json`, including those it inherits through `extends`, take precedence over `"automatic"`, `"classic"`, `factory`, `fragment` and `importSource`.
 
 **Classic runtime example** (uses `factory` and `fragment`):
 
@@ -489,6 +495,25 @@ bun build ./app.tsx --outdir ./out
 ```
 
 </CodeGroup>
+
+To leave JSX in the output for another tool to compile, set `runtime` to `"preserve"`. `"jsx": "preserve"` in `tsconfig.json` does not turn this on. You cannot combine it with `compile`, `bytecode` or `reactCompiler`.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ["./app.tsx"],
+      outdir: "./out",
+      jsx: { runtime: "preserve" },
+    });
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./app.tsx --outdir ./out --jsx-runtime=preserve
+    ```
+  </Tab>
+</Tabs>
 
 ### splitting
 
@@ -714,6 +739,8 @@ console.log("123");
 
 Inlines environment variables matching the given prefix (the part before the `*` character), replacing `process.env.FOO` with the actual environment variable value. Use a prefix to inline public values, like public-facing URLs or client-side tokens, without injecting private credentials into output bundles.
 
+In a build that targets the browser, a prefix also replaces `process.env["PUBLIC_FOO"]` and `process.env?.PUBLIC_FOO`.
+
 <Tabs>
   <Tab title="JavaScript">
     ```ts title="build.ts" icon="/icons/typescript.svg"
@@ -783,11 +810,15 @@ Specifies the type of sourcemap to generate.
 | Value        | Description                                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `"none"`     | Default. No sourcemap is generated.                                                                                                                                                                                                                                                                                                                                                             |
-| `"linked"`   | A separate `*.js.map` file is created alongside each `*.js` bundle using a `//# sourceMappingURL` comment to link the two. Requires `--outdir` to be set. You can customize the base URL in this comment with `--public-path`.<br/><br/>`js<br/>// <bundled code here><br/><br/>//# sourceMappingURL=bundle.js.map<br/>`                                                                        |
+| `"linked"`   | A separate `*.js.map` file is created alongside each `*.js` bundle using a `//# sourceMappingURL` comment to link the two. Requires `--outdir` or `--outfile`. You can customize the base URL in this comment with `--public-path`.<br/><br/>`js<br/>// <bundled code here><br/><br/>//# sourceMappingURL=bundle.js.map<br/>`                                                                   |
 | `"external"` | A separate `*.js.map` file is created alongside each `*.js` bundle without inserting a `//# sourceMappingURL` comment.<br/><br/>Generated bundles contain a debug id that can be used to associate a bundle with its corresponding sourcemap. This `debugId` is added as a comment at the bottom of the file.<br/><br/>`js<br/>// <generated bundle code><br/><br/>//# debugId=<DEBUG ID><br/>` |
 | `"inline"`   | A sourcemap is generated and appended to the end of the generated bundle as a base64 payload.<br/><br/>`js<br/>// <bundled code here><br/><br/>//# sourceMappingURL=data:application/json;base64,<encoded sourcemap here><br/>`                                                                                                                                                                 |
 
 The associated `*.js.map` sourcemap is a JSON file containing an equivalent `debugId` property.
+
+A CSS bundle gets a `*.css.map` sourcemap, which maps each rule to its source.
+
+If a bundled file has a `sourceMappingURL` comment, Bun follows it, so that the generated sourcemap points to the original source. Bun reads `data:` URLs, and local files in the same package or project. In code that a plugin returns, Bun only follows `data:` URLs. Bun ignores the sourcemap of a package if any of its sources is missing, or if it is far larger than the file. For a file outside the working directory, Bun reads missing sources only from the package or folder of that file, and ignores the sourcemap if one is still missing or if that folder contains the working directory. An invalid sourcemap does not fail the build. The development server, `--compile` and `--dts` do not follow these comments or generate CSS sourcemaps.
 
 ### minify
 
@@ -921,7 +952,7 @@ To mark all imports as external, use the wildcard `*`:
 
 ### packages
 
-Controls whether package dependencies are included in the bundle. Possible values: `bundle` (default), `external`. Bun treats any import whose path does not start with `.`, `..`, or `/` as a package.
+Controls whether package dependencies are included in the bundle. Possible values: `bundle` (default), `external`. Bun treats any import whose path does not start with `.`, `..`, or `/` as a package, unless `paths` in `tsconfig.json` maps it to a file.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -938,6 +969,10 @@ Controls whether package dependencies are included in the bundle. Possible value
     ```
   </Tab>
 </Tabs>
+
+### preserveSymlinks
+
+By default the bundler follows a symlink to the real path of the file, and resolves that file's imports from there. With `preserveSymlinks: true` (`--preserve-symlinks`) it resolves them from where the link is, like the [Node.js flag](https://nodejs.org/api/cli.html#--preserve-symlinks). A file that is reached through two links is then bundled twice.
 
 ### naming
 
@@ -1199,7 +1234,11 @@ var logo = "https://cdn.example.com/logo-a7305bdef.svg";
 
 ### define
 
-A map of global identifiers to be replaced at build time. Keys of this object are identifiers or dotted property paths such as `process.env.NODE_ENV`, and values are JSON strings, identifiers, or property paths that are inlined.
+A map of global identifiers to be replaced at build time. Keys of this object are identifiers or property paths such as `process.env.NODE_ENV` or `process.env["MY-VAR"]`. Values are JSON strings, bigints, identifiers, or property paths. A path can start with `this` or `import.meta`.
+
+- The key `a.b` also matches `a["b"]` and `a?.b`. The key `this` matches only a top-level `this`.
+- Bun resolves an identifier or a path as if you had written it in place of the key, so it can refer to an import or a local variable.
+- Bun replaces the target of an assignment only with an identifier or a path, never with a constant.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -1287,9 +1326,48 @@ A footer added to the final bundle. This can be a comment block for a license or
   </Tab>
 </Tabs>
 
+### legalComments
+
+Where to put legal comments in JavaScript and CSS. A legal comment starts with `//!` or `/*!`, or contains `@license` or `@preserve`.
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ['./index.tsx'],
+      outdir: './out',
+      legalComments: 'linked',
+    })
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.tsx --outdir ./out --legal-comments=linked
+    ```
+  </Tab>
+</Tabs>
+
+| Value        | Description                                                      |
+| ------------ | ---------------------------------------------------------------- |
+| `"none"`     | Remove them.                                                     |
+| `"inline"`   | Keep them in place.                                              |
+| `"eof"`      | Move them to the end of the file, without duplicates.            |
+| `"linked"`   | Move them to a `*.LEGAL.txt` file and link to it with a comment. |
+| `"external"` | Move them to a `*.LEGAL.txt` file.                               |
+
+By default, `//!` and `/*!` comments stay in place (in CSS, only those at the top of a file). The others move to the end of the bundled code, or are removed from an executable. With `--no-bundle`, the default is `"inline"`.
+
+### lineLimit
+
+Breaks lines soon after they reach this many bytes, for tools that struggle with long lines. Lines can still be longer. The CLI flag is `--line-limit`.
+
+### absPaths
+
+Where to use absolute instead of relative paths: `"code"` for the file names in the generated code, and `"metafile"` for the inputs and outputs in the metafile. The CLI flag is `--abs-paths=code,metafile`.
+
 ### drop
 
-Removes function calls from a bundle. For example, `--drop=console` removes all calls to `console.log`. Bun also removes the arguments to dropped calls, even if they have side effects. Dropping `debugger` removes all `debugger` statements.
+Removes function calls from a bundle. For example, `--drop=console` removes all calls to `console.log`. Bun also removes the arguments to dropped calls, even if they have side effects. `console.log.bind(console)` becomes a function that does nothing. Dropping `debugger` removes all `debugger` statements.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -1304,6 +1382,31 @@ Removes function calls from a bundle. For example, `--drop=console` removes all 
   <Tab title="CLI">
     ```bash terminal icon="terminal"
     bun build ./index.tsx --outdir ./out --drop console --drop debugger
+    ```
+  </Tab>
+</Tabs>
+
+### dropLabels
+
+Removes every labeled statement that has one of these labels. What only those statements use can be tree-shaken.
+
+```ts title="index.ts" icon="/icons/typescript.svg"
+DEV: checkInvariants(); // removed
+```
+
+<Tabs>
+  <Tab title="JavaScript">
+    ```ts title="build.ts" icon="/icons/typescript.svg"
+    await Bun.build({
+      entrypoints: ["./index.ts"],
+      outdir: "./out",
+      dropLabels: ["DEV", "TEST"],
+    });
+    ```
+  </Tab>
+  <Tab title="CLI">
+    ```bash terminal icon="terminal"
+    bun build ./index.ts --outdir ./out --drop-labels=DEV,TEST
     ```
   </Tab>
 </Tabs>
@@ -1677,7 +1780,7 @@ interface BuildMetafile {
       inputs: {
         [path: string]: { bytesInOutput: number };
       };
-      imports: Array<{ path: string; kind: ImportKind }>;
+      imports: Array<{ path: string; kind: ImportKind | "file-loader" }>;
       exports: string[];
       entryPoint?: string;
       cssBundle?: string; // Associated CSS file for JS entry points
@@ -1919,7 +2022,7 @@ interface BuildConfig {
    * JSX configuration object for controlling JSX transform behavior
    */
   jsx?: {
-    runtime?: "automatic" | "classic";
+    runtime?: "automatic" | "classic" | "preserve";
     importSource?: string;
     factory?: string;
     fragment?: string;
@@ -1978,6 +2081,8 @@ interface BuildConfig {
    * annotations in libraries.
    */
   ignoreDCEAnnotations?: boolean;
+  /** Use the path of a symlink instead of the real path of its target. */
+  preserveSymlinks?: boolean;
   /**
    * Force emitting @__PURE__ annotations even if minify.whitespace is true.
    */
@@ -2030,11 +2135,20 @@ interface BuildConfig {
    * `// made with bun!`
    */
   footer?: string;
+  absPaths?: Array<"code" | "log" | "metafile">;
+  lineLimit?: number;
+  legalComments?: "none" | "inline" | "eof" | "linked" | "external";
+  allowOverwrite?: boolean;
 
   /**
    * Drop function calls to matching property accesses.
    */
   drop?: string[];
+
+  /**
+   * Remove every labeled statement that has one of these labels.
+   */
+  dropLabels?: string[];
 
   /**
    * - When set to `true`, the returned promise rejects with an AggregateError when a build failure happens.
@@ -2071,6 +2185,12 @@ interface BuildConfig {
    */
   tsconfig?: string;
 
+  /**
+   * Like `tsconfig`, but the contents of the file instead of its path.
+   * Equivalent to `--tsconfig-raw` in the CLI.
+   */
+  tsconfigRaw?: string | TSConfig;
+
   outdir?: string;
 }
 
@@ -2089,7 +2209,27 @@ interface BuildArtifact extends Blob {
 }
 
 type Loader =
-  "js" | "jsx" | "ts" | "tsx" | "css" | "json" | "jsonc" | "toml" | "yaml" | "text" | "file" | "napi" | "wasm" | "html";
+  | "js"
+  | "jsx"
+  | "ts"
+  | "tsx"
+  | "css"
+  | "json"
+  | "jsonc"
+  | "toml"
+  | "yaml"
+  | "text"
+  | "base64"
+  | "dataurl"
+  | "binary"
+  | "empty"
+  | "copy"
+  | "local-css"
+  | "global-css"
+  | "file"
+  | "napi"
+  | "wasm"
+  | "html";
 
 interface BuildOutput {
   outputs: BuildArtifact[];

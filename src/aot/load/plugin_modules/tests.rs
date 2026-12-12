@@ -140,6 +140,7 @@ fn request<'r>(specifier: &'r [u8], importer: &'r [u8]) -> CodeRequest<'r> {
         directory: b"/p",
         kind: CodeImportKind::Import,
         form: CodeImportForm::Static,
+        attributes: &[],
     }
 }
 

@@ -60,6 +60,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Result<(), Error> {
         self.parse_expr_common(level, None, flags, expr)
     }
+    // Otherwise it is copied into the handler of every operator.
+    #[inline(never)]
     pub(crate) fn parse_expr_common(
         &mut self,
         level: Level,
@@ -71,10 +73,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::StackOverflow);
         }
 
+        if self.lexer.has_pure_comment_before || self.lexer.has_no_side_effects_comment_before {
+            return self.parse_annotated_expr(level, errors, flags, expr);
+        }
+        *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
+        self.parse_suffix(expr, level, errors, flags)
+    }
+
+    #[inline(never)]
+    fn parse_annotated_expr(
+        &mut self,
+        level: Level,
+        mut errors: Option<&mut DeferredErrors>,
+        flags: EFlags,
+        expr: &mut Expr,
+    ) -> Result<(), Error> {
         let had_pure_comment_before =
             self.lexer.has_pure_comment_before && !self.options.ignore_dce_annotations;
+        let had_no_side_effects_comment_before = self.lexer.has_no_side_effects_comment_before;
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
         // `errors` is reborrowed via as_deref_mut for each call site.
+
+        if had_no_side_effects_comment_before {
+            self.attach_no_side_effects_comment(expr);
+        }
 
         // There is no formal spec for "__PURE__" comments but from reverse-
         // engineering, it looks like they apply to the next CallExpression or
@@ -96,6 +118,91 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.parse_suffix(expr, level, errors, flags)?;
         Ok(())
+    }
+
+    #[cold]
+    fn attach_no_side_effects_comment(&self, expr: &mut Expr) {
+        if self.options.ignore_dce_annotations {
+            return;
+        }
+        match &mut expr.data {
+            js_ast::expr::Data::EArrow(e) => e.flags |= Flags::Arrow::HasNoSideEffectsComment,
+            js_ast::expr::Data::EFunction(e) => {
+                e.func.flags |= Flags::Function::HasNoSideEffectsComment;
+            }
+            _ => {}
+        }
+    }
+
+    #[cold]
+    pub(crate) fn parse_stmt_after_no_side_effects_comment(
+        &mut self,
+        opts: &mut ParseStatementOptions<'a>,
+    ) -> Result<Stmt, Error> {
+        self.lexer.has_no_side_effects_comment_before = false;
+        let stmt = self.parse_stmt(opts)?;
+        self.attach_no_side_effects_comment_to_stmt(stmt);
+        Ok(stmt)
+    }
+
+    #[cold]
+    pub(crate) fn attach_no_side_effects_comment_to_stmt(&mut self, mut stmt: Stmt) {
+        if let js_ast::StmtData::SExportDefault(export) = stmt.data
+            && let js_ast::StmtOrExpr::Stmt(value) = export.value
+        {
+            stmt = value;
+        }
+        match stmt.data {
+            js_ast::StmtData::SFunction(mut s) if !self.options.ignore_dce_annotations => {
+                s.func.flags |= Flags::Function::HasNoSideEffectsComment;
+                if let Some(name) = s.func.name {
+                    self.symbols[name.ref_.inner_index() as usize]
+                        .set_call_can_be_unwrapped_if_unused(true);
+                }
+            }
+            // As in Rollup, the comment only counts for the first declaration of a "const".
+            js_ast::StmtData::SLocal(mut s) if s.kind == S::Kind::KConst => {
+                if let Some(decl) = s.decls.first_mut()
+                    && let Some(value) = &mut decl.value
+                {
+                    self.attach_no_side_effects_comment(value);
+                    if value.has_no_side_effects_comment() {
+                        self.declare_without_side_effects(decl.binding);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cold]
+    fn declare_without_side_effects(&mut self, binding: js_ast::Binding) {
+        // The binding of a "declare const" has no symbol.
+        if let js_ast::b::B::BIdentifier(id) = binding.data
+            && id.r#ref.is_symbol()
+        {
+            self.symbols[id.r#ref.inner_index() as usize].set_call_can_be_unwrapped_if_unused(true);
+        }
+    }
+
+    pub(crate) fn meaning_of_await_before_token(&mut self) -> AwaitOrYield {
+        if self.fn_or_arrow_data_parse.await_is_undecided
+            && self.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowIdent
+            && !self.is_binary_operator()
+            && self.is_start_of_expression()
+        {
+            self.decide_top_level_await();
+        }
+        self.fn_or_arrow_data_parse.allow_await
+    }
+
+    fn meaning_of_await_at_statement_start(&mut self) -> AwaitOrYield {
+        if self.fn_or_arrow_data_parse.await_is_undecided
+            && self.next_token_matches(|p| p.lexer.is_contextual_keyword(b"using"))
+        {
+            self.decide_top_level_await();
+        }
+        self.fn_or_arrow_data_parse.allow_await
     }
 
     pub(crate) fn parse_yield_expr(&mut self, loc: bun_ast::Loc) -> Result<Expr, Error> {
@@ -144,7 +251,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut extends: Option<Expr> = None;
         let mut has_decorators: bool = false;
-        let mut has_auto_accessor: bool = false;
 
         if p.lexer.token == T::TExtends {
             p.lexer.next()?;
@@ -179,6 +285,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let body_loc = p.lexer.loc();
         p.lexer.expect(T::TOpenBrace)?;
         let mut properties = BumpVec::<G::Property>::new_in(p.arena);
+        let mut has_constructor = false;
 
         // Allow "in" and private fields inside class bodies
         let old_allow_in = p.allow_in;
@@ -231,9 +338,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .insert(named_at.start, first_decorator_loc.start);
                     }
                 }
+                if property.flags.contains(Flags::Property::IsMethod)
+                    && property
+                        .flags
+                        .is_disjoint(Flags::Property::IsStatic | Flags::Property::IsComputed)
+                    && let Some(key) = property.key
+                    && key
+                        .data
+                        .as_e_string()
+                        .is_some_and(|name| name.eql_comptime(b"constructor"))
+                    && core::mem::replace(&mut has_constructor, true)
+                {
+                    p.log().add_error(
+                        Some(p.source),
+                        key.loc,
+                        b"Classes cannot contain more than one constructor",
+                    );
+                }
                 properties.push(property);
-                has_auto_accessor =
-                    has_auto_accessor || property.kind == js_ast::g::PropertyKind::AutoAccessor;
 
                 // Forbid decorators on class constructors
                 if opts.ts_decorators.len() > 0 {
@@ -270,7 +392,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
-        let has_any_decorators = has_decorators || class_opts.ts_decorators.len() > 0;
+        let has_class_decorators = !class_opts.ts_decorators.is_empty();
+        let should_lower_standard_decorators = p.options.features.standard_decorators
+            && (has_class_decorators
+                || (has_decorators && properties.iter().any(|it| !it.ts_decorators.is_empty())));
         Ok(G::Class {
             class_name: name,
             extends,
@@ -282,11 +407,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_keyword,
             body_loc,
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
-            has_decorators: has_any_decorators,
-            should_lower_standard_decorators: p.options.features.standard_decorators
-                && (has_any_decorators || has_auto_accessor),
-            assigns_fields_in_constructor: false,
-            inner_class_ref: js_ast::Ref::NONE,
+            has_decorators: has_decorators || has_class_decorators,
+            should_lower_standard_decorators,
         })
     }
 
@@ -386,34 +508,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         })
     }
 
-    pub(crate) fn parse_jsx_prop_value_identifier(
-        &mut self,
-        previous_string_with_backslash_loc: &mut bun_ast::Loc,
-    ) -> Result<Expr, Error> {
-        let p = self;
-        // Use NextInsideJSXElement() not Next() so we can parse a JSX-style string literal
-        p.lexer.next_inside_jsx_element()?;
-        if p.lexer.token == T::TStringLiteral {
-            previous_string_with_backslash_loc.start = p
-                .lexer
-                .loc()
-                .start
-                .max(p.lexer.previous_backslash_quote_in_jsx.loc.start);
-            let estr = p.lexer.to_e_string()?;
-            let expr = p.new_expr(estr, *previous_string_with_backslash_loc);
-
-            p.lexer.next_inside_jsx_element()?;
-            Ok(expr)
-        } else {
-            // Use Expect() not ExpectInsideJSXElement() so we can parse expression tokens
-            p.lexer.expect(T::TOpenBrace)?;
-            let value = p.parse_expr(Level::Lowest)?;
-
-            p.lexer.expect_inside_jsx_element(T::TCloseBrace)?;
-            Ok(value)
-        }
-    }
-
     /// This assumes that the open parenthesis has already been parsed by the caller
     pub(crate) fn parse_paren_expr(
         &mut self,
@@ -424,7 +518,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut items_list = BumpVec::<Expr>::new_in(p.arena);
         let mut errors = DeferredErrors::default();
-        let mut arrow_arg_errors = DeferredArrowArgErrors::default();
         let mut spread_range = bun_ast::Range::default();
         let mut type_colon_range = bun_ast::Range::default();
         let mut comma_after_spread = bun_ast::Loc::EMPTY;
@@ -444,7 +537,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Forbid "await" and "yield", but only for arrow functions
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
-        p.fn_or_arrow_data_parse.arrow_arg_errors = arrow_arg_errors;
+        p.fn_or_arrow_data_parse.arrow_arg_errors = DeferredArrowArgErrors::default();
         p.fn_or_arrow_data_parse.track_arrow_arg_errors = true;
 
         // Scan over the comma-separated arguments or expressions
@@ -507,6 +600,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.allow_in = old_allow_in;
 
         // Also restore "await" and "yield" expression errors
+        let mut arrow_arg_errors = p.fn_or_arrow_data_parse.arrow_arg_errors;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
 
         // Are these arguments to an arrow function?
@@ -554,6 +648,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 });
             }
 
+            if let Some(loc) = errors.invalid_parens
+                && invalid_log.is_empty()
+            {
+                invalid_log.push(crate::parser::InvalidLoc {
+                    loc,
+                    kind: crate::parser::InvalidLocTag::Parentheses,
+                });
+            }
+
             let mut arrow_data = FnOrArrowDataParse {
                 allow_await: if opts.is_async {
                     AwaitOrYield::AllowExpr
@@ -598,7 +701,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 let args_slice: &'a mut [G::Arg] = args.into_bump_slice_mut();
-                let mut arrow = p.parse_arrow_body(args_slice, &mut arrow_data)?;
+                let mut arrow = p.parse_arrow_body(
+                    args_slice,
+                    &mut arrow_data,
+                    opts.is_after_question_and_before_colon,
+                )?;
                 arrow.is_async = opts.is_async;
                 arrow.has_rest_arg = spread_range.len > 0;
                 p.pop_scope();
@@ -768,14 +875,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         ))
     }
 
-    pub(crate) fn parse_clause_alias(&mut self, _kind: &[u8]) -> Result<&'a [u8], Error> {
+    pub(crate) fn parse_clause_alias(&mut self, kind: &[u8]) -> Result<&'a [u8], Error> {
         let p = self;
         let loc = p.lexer.loc();
 
         // The alias may now be a utf-16 (not wtf-16) string (see https://github.com/tc39/ecma262/pull/2154)
         if p.lexer.token == T::TStringLiteral {
-            // Lone surrogates are replaced with U+FFFD.
-            return Ok(p.lexer.utf8_string_value()?);
+            let alias = p.lexer.to_e_string()?;
+            if !alias.is_utf8()
+                && let Some(problem) =
+                    char::decode_utf16(alias.slice16().iter().copied()).find_map(Result::err)
+            {
+                p.log().add_range_error_fmt(Some(p.source), p.lexer.range(), format_args!("This {} alias is invalid because it contains the unpaired Unicode surrogate U+{:X}", bstr::BStr::new(kind), problem.unpaired_surrogate()));
+            }
+            return Ok(alias.string(p.arena)?);
         }
 
         // The alias may be a keyword
@@ -846,7 +959,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             p.lexer.next()?;
 
-            if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before {
+            // "for (using of x)" assigns to "using", and "for (using of = x;;)" declares "of"
+            let is_for_of_target = opts.is_for_loop_init
+                && p.lexer.is_contextual_keyword(b"of")
+                && !p.next_token_matches(|p| matches!(p.lexer.token, T::TEquals | T::TColon));
+
+            if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before && !is_for_of_target {
                 if opts.lexical_decl != LexicalDecl::AllowAll {
                     p.forbid_lexical_decl(token_range.loc);
                 }
@@ -881,7 +999,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     decls: decls_slice,
                 });
             }
-        } else if p.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowExpr && raw == b"await"
+        } else if raw == b"await"
+            && p.meaning_of_await_at_statement_start() == AwaitOrYield::AllowExpr
         {
             // Handle an "await using" declaration
             if opts.is_export {
@@ -1170,11 +1289,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         // Every match arm below assigns `key` (or `return`s) before any read.
         let key: Expr;
-        let mut is_computed = false;
+        let mut flags = Flags::PROPERTY_NONE;
 
         match p.lexer.token {
             T::TDotDotDot => {
                 p.lexer.next()?;
+                p.forbid_await_or_yield_as_name(p.lexer.identifier, p.lexer.loc());
                 let ident_ref = p.store_name_in_ref(p.lexer.identifier);
                 let value = p.b(B::Identifier { r#ref: ident_ref }, p.lexer.loc());
                 p.lexer.expect(T::TIdentifier)?;
@@ -1191,6 +1311,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.lexer.next()?;
             }
             T::TStringLiteral => {
+                // Not `PreferQuotedKey`, unlike in esbuild: libraries read these names in `fn.toString()`.
                 key = p.parse_string_literal()?;
             }
             T::TBigIntegerLiteral => {
@@ -1204,7 +1325,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.lexer.next()?;
             }
             T::TOpenBracket => {
-                is_computed = true;
+                flags |= Flags::Property::IsComputed;
                 p.lexer.next()?;
                 key = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseBracket)?;
@@ -1228,6 +1349,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 );
 
                 if p.lexer.token != T::TColon && p.lexer.token != T::TOpenParen {
+                    p.forbid_await_or_yield_as_name(name, loc);
                     let ref_ = p.store_name_in_ref(name);
                     let value = p.b(B::Identifier { r#ref: ref_ }, loc);
                     let mut default_value: Option<Expr> = None;
@@ -1256,11 +1378,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         Ok(B::Property {
-            flags: if is_computed {
-                Flags::Property::IsComputed.into()
-            } else {
-                Flags::PROPERTY_NONE
-            },
+            flags,
             key,
             value,
             default_value,
@@ -1312,7 +1430,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             if p.lexer.token == T::TEquals {
                 p.lexer.next()?;
-                value = Some(p.parse_expr(Level::Comma)?);
+                let value = value.insert(p.parse_expr(Level::Comma)?);
+                if value.has_no_side_effects_comment() && kind == js_ast::symbol::Kind::Constant {
+                    p.declare_without_side_effects(local);
+                }
             }
 
             decls.push(G::Decl {
@@ -1337,7 +1458,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             text,
             is_macro: false,
             import_tag: bun_ast::ImportRecordTag::None,
-            loader: None,
+            attributes: Default::default(),
         };
 
         if p.lexer.token == T::TNoSubstitutionTemplateLiteral {
@@ -1346,112 +1467,82 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.expect(T::TStringLiteral)?;
         }
 
-        if !p.lexer.has_newline_before
-            && (
-                // Import Assertions are deprecated.
-                // Import Attributes are the new way to do this.
-                // But some code may still use "assert"
-                // We support both and treat them identically.
-                // Once Prettier & TypeScript support import attributes, we will add runtime support
-                p.lexer.is_contextual_keyword(b"assert") || p.lexer.token == T::TWith
-            )
+        if p.lexer.token == T::TWith
+            || (!p.lexer.has_newline_before && p.lexer.is_contextual_keyword(b"assert"))
         {
-            p.lexer.next()?;
-            p.lexer.expect(T::TOpenBrace)?;
-
-            #[derive(Copy, Clone, PartialEq, Eq)]
-            enum SupportedAttribute {
-                Type,
-                Embed,
-                BunBakeGraph,
-            }
-
-            let mut has_seen_embed_true = false;
-
-            while p.lexer.token != T::TCloseBrace {
-                let supported_attribute: Option<SupportedAttribute> = 'brk: {
-                    // Parse the key
-                    if p.lexer.is_identifier_or_keyword() {
-                        if p.lexer.identifier == b"type" {
-                            break 'brk Some(SupportedAttribute::Type);
-                        }
-                        if p.lexer.identifier == b"embed" {
-                            break 'brk Some(SupportedAttribute::Embed);
-                        }
-                        if p.lexer.identifier == b"bunBakeGraph" {
-                            break 'brk Some(SupportedAttribute::BunBakeGraph);
-                        }
-                    } else if p.lexer.token == T::TStringLiteral {
-                        let string_literal_text = p.lexer.utf8_string_value()?;
-                        if string_literal_text == b"type" {
-                            break 'brk Some(SupportedAttribute::Type);
-                        }
-                        if string_literal_text == b"embed" {
-                            break 'brk Some(SupportedAttribute::Embed);
-                        }
-                        if string_literal_text == b"bunBakeGraph" {
-                            break 'brk Some(SupportedAttribute::BunBakeGraph);
-                        }
-                    } else {
-                        p.lexer.expect(T::TIdentifier)?;
-                    }
-
-                    break 'brk None;
-                };
-
-                p.lexer.next()?;
-                p.lexer.expect(T::TColon)?;
-
-                p.lexer.expect(T::TStringLiteral)?;
-                let string_literal_text = p.lexer.utf8_string_value()?;
-                if let Some(attr) = supported_attribute {
-                    match attr {
-                        SupportedAttribute::Type => {
-                            let type_attr = string_literal_text;
-                            if type_attr == b"macro" {
-                                path.is_macro = true;
-                            } else if let Some(loader) = bun_ast::Loader::from_string(type_attr) {
-                                path.loader = Some(loader);
-                                if loader == bun_ast::Loader::Sqlite && has_seen_embed_true {
-                                    path.loader = Some(bun_ast::Loader::SqliteEmbedded);
-                                }
-                            } else {
-                                // unknown loader; consider erroring
-                            }
-                        }
-                        SupportedAttribute::Embed => {
-                            if string_literal_text == b"true" {
-                                has_seen_embed_true = true;
-                                if path.loader == Some(bun_ast::Loader::Sqlite) {
-                                    path.loader = Some(bun_ast::Loader::SqliteEmbedded);
-                                }
-                            }
-                        }
-                        SupportedAttribute::BunBakeGraph => {
-                            if string_literal_text == b"ssr" {
-                                path.import_tag = bun_ast::ImportRecordTag::BakeResolveToSsrGraph;
-                            } else {
-                                let r = p.lexer.range();
-                                p.lexer.add_range_error(
-                                    r,
-                                    format_args!("'bunBakeGraph' can only be set to 'ssr'"),
-                                )?;
-                            }
-                        }
-                    }
+            path.attributes = p.parse_import_attributes()?;
+            path.is_macro = path.attributes.has(b"type", b"macro");
+            if let Some(graph) = path.attributes.find(b"bunBakeGraph") {
+                if graph.value == b"ssr" {
+                    path.import_tag = bun_ast::ImportRecordTag::BakeResolveToSsrGraph;
+                } else {
+                    p.lexer.add_range_error(
+                        p.source.range_of_string(graph.value_loc),
+                        format_args!("'bunBakeGraph' can only be set to 'ssr'"),
+                    )?;
                 }
-
-                if p.lexer.token != T::TComma {
-                    break;
-                }
-
-                p.lexer.next()?;
             }
-
-            p.lexer.expect(T::TCloseBrace)?;
         }
 
         Ok(path)
+    }
+
+    #[cold]
+    fn parse_import_attributes(&mut self) -> Result<bun_ast::ImportAttributes<'a>, Error> {
+        let p = self;
+        let what = if p.lexer.token == T::TWith {
+            "attribute"
+        } else {
+            "assertion"
+        };
+        p.lexer.next()?;
+        p.lexer.expect(T::TOpenBrace)?;
+
+        let mut entries = BumpVec::new_in(p.arena);
+        let mut duplicates = bun_collections::HashMap::<&[u8], bun_ast::Range>::default();
+        while p.lexer.token != T::TCloseBrace {
+            let key_range = p.lexer.range();
+            let key = if p.lexer.is_identifier_or_keyword() {
+                p.lexer.identifier
+            } else if p.lexer.token == T::TStringLiteral {
+                p.lexer.utf8_string_value()?
+            } else {
+                p.lexer.expected(T::TIdentifier)?;
+                return Err(Error::SyntaxError);
+            };
+            if let Some(first) = duplicates.insert(key, key_range) {
+                let key = bun_core::fmt::quote(key);
+                p.log().add_range_error_fmt_with_note(
+                    Some(p.source),
+                    key_range,
+                    format_args!("Duplicate import {what} {key}"),
+                    format_args!("The first {key} was here"),
+                    first,
+                );
+            }
+            p.lexer.next()?;
+            p.lexer.expect(T::TColon)?;
+
+            if p.lexer.token == T::TStringLiteral {
+                entries.push(bun_ast::ImportAttribute {
+                    key,
+                    value: p.lexer.utf8_string_value()?,
+                    key_loc: key_range.loc,
+                    value_loc: p.lexer.loc(),
+                });
+            }
+            p.lexer.expect(T::TStringLiteral)?;
+
+            if p.lexer.token != T::TComma {
+                break;
+            }
+            p.lexer.next()?;
+        }
+
+        p.lexer.expect(T::TCloseBrace)?;
+        Ok(bun_ast::ImportAttributes {
+            entries: entries.into_bump_slice(),
+        })
     }
 
     /// What the string literal statement at `loc`, a member of a directive prologue, becomes:
@@ -1522,7 +1613,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
                 let loc = p.lexer.loc();
-                stmts.push(p.s(S::Comment { text: comment.text }, loc));
+                let text = p.comment_text(comment.loc, comment.text.slice()).into();
+                stmts.push(p.s(S::Comment { text }, loc));
             }
             p.lexer.comments_to_preserve_before.clear();
 
@@ -1650,7 +1742,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             needs_async_loc: async_range.loc,
                             ..Default::default()
                         };
-                        let arrow_body = p.parse_arrow_body(args, &mut data)?;
+                        let arrow_body = p.parse_arrow_body(
+                            args,
+                            &mut data,
+                            flags == EFlags::AfterQuestionAndBeforeColon,
+                        )?;
                         p.pop_scope();
                         return Ok(p.new_expr(arrow_body, async_range.loc));
                     }
@@ -1663,7 +1759,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // In TypeScript, "async <ident>" not followed by "=>" treats "async" as
                         // a plain identifier (e.g. "async as T"), matching tsc's two-token
                         // lookahead in isUnParenthesizedAsyncArrowFunctionWorker (TypeScript#8444).
-                        let is_arrow_fn = !Self::IS_TYPESCRIPT_ENABLED
+                        // Nor is "for await (async of x)" an arrow function.
+                        let is_arrow_fn = !(Self::IS_TYPESCRIPT_ENABLED
+                            || p.lexer.identifier == b"of")
                             || p.check_for_arrow_after_the_current_token();
 
                         if is_arrow_fn {
@@ -1688,7 +1786,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 ..Default::default()
                             };
                             // Pop the scope on the error path too.
-                            let mut arrow_body = match p.parse_arrow_body(args, &mut data) {
+                            let mut arrow_body = match p.parse_arrow_body(
+                                args,
+                                &mut data,
+                                flags == EFlags::AfterQuestionAndBeforeColon,
+                            ) {
                                 Ok(body) => body,
                                 Err(e) => {
                                     p.pop_scope();

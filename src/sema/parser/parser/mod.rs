@@ -22,7 +22,7 @@ mod skipped_blocks;
 mod stmt;
 mod ty;
 
-use crate::lexer::{Lexer, Mark};
+use crate::lexer::{IF_STRICT, Lexer, Mark};
 use crate::token::T;
 use crate::{Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
@@ -1151,6 +1151,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// Turns `Lexer::flagged` into diagnostics.
     fn report_scanner_flagged_errors(&mut self) {
         for (code, start, end) in std::mem::take(&mut self.lx.flagged) {
+            if code & IF_STRICT != 0 && !self.is_strict_at(start) {
+                continue;
+            }
+            let code = code & !IF_STRICT;
             let raw = self
                 .lx
                 .src

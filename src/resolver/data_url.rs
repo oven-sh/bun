@@ -247,7 +247,7 @@ impl<'a> DataURL<'a> {
                 break 'use_base64;
             }
 
-            if counter.len > total_base64_encode_len {
+            if counter.len >= total_base64_encode_len {
                 break 'use_base64;
             }
 

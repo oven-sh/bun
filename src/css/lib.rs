@@ -31,6 +31,7 @@ macro_rules! match_ignore_ascii_case {
 }
 
 // ─── leaf modules ─────────────────────────────────────────────────────────
+pub mod comments;
 #[path = "compat.rs"]
 pub mod compat;
 #[path = "logical.rs"]

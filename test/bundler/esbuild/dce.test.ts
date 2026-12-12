@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { dedent, itBundled } from "../expectBundled";
+import { type BundlerTestInput, dedent, itBundled } from "../expectBundled";
 
 // Tests ported from:
 // https://github.com/evanw/esbuild/blob/main/internal/bundler_tests/bundler_dce_test.go
@@ -211,6 +211,35 @@ describe("bundler", () => {
     dce: true,
     run: {
       stdout: "unused import",
+    },
+  });
+  itBundled("dce/PackageJsonSideEffectsIgnoredBareImportWarning", {
+    files: {
+      "/entry.js": /* js */ `
+        import "none"
+        import "none/style.css"
+        import "some/pure.js"
+        import "some/effect.js"
+        import { unused } from "none/unused.js"
+        import "none/used.js"
+        export * from "none/used.js"
+      `,
+      "/node_modules/none/package.json": `{ "sideEffects": false }`,
+      "/node_modules/none/index.js": `effect()`,
+      "/node_modules/none/style.css": `a { color: red }`,
+      "/node_modules/none/unused.js": `export let unused = effect()`,
+      "/node_modules/none/used.js": `export let used = effect()`,
+      "/node_modules/some/package.json": `{ "sideEffects": ["./effect.js"] }`,
+      "/node_modules/some/pure.js": `effect()`,
+      "/node_modules/some/effect.js": `import "none"; effect()`,
+    },
+    outdir: "/out",
+    backend: "cli",
+    bundleWarnings: {
+      "/entry.js": [
+        'Ignoring this import because "node_modules/none/index.js" was marked as having no side effects',
+        'Ignoring this import because "node_modules/some/pure.js" was marked as having no side effects',
+      ],
     },
   });
   itBundled("dce/PackageJsonSideEffectsFalseRemoveBareImportCommonJS", {
@@ -557,7 +586,6 @@ describe("bundler", () => {
     },
   });
   itBundled("dce/PackageJsonSideEffectsArrayKeepModuleImplicitMain", {
-    todo: true,
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import {foo} from "demo-pkg"
@@ -823,7 +851,7 @@ describe("bundler", () => {
     },
   });
   itBundled("dce/PackageJsonSideEffectsGlobNoMatches", {
-    todo: true,
+    todo: true, // The files are kept, as the package.json has no name
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import "./components/comp.js";
@@ -851,8 +879,48 @@ describe("bundler", () => {
       stdout: "component side effect\ndone",
     },
   });
+  for (const [name, dir, manifests, kept] of [
+    ["NameInAnyFolder", "pkg", { ".": { name: "pkg", sideEffects: ["a.js"] } }, "a.js lib/a.js"],
+    ["GlobInAnyFolder", "pkg", { ".": { name: "pkg", sideEffects: ["*.css.js"] } }, "lib/b.css.js"],
+    ["PathInOneFolder", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] } }, "a.js"],
+    ["GlobSyntaxInFileName", "pkg", { ".": { name: "pkg", sideEffects: ["./lib/[id].js"] } }, "lib/[id].js"],
+    ["GlobSyntaxInPackagePath", "[pkg]", { ".": { name: "pkg", sideEffects: ["./*.js"] } }, "a.js"],
+    ["NoName", "pkg", { ".": { sideEffects: false } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
+    ["FolderSaysNothing", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { type: "module" } }, "a.js"],
+    [
+      "FolderSaysTrue",
+      "node_modules/pkg",
+      { ".": { name: "pkg", sideEffects: false }, lib: { sideEffects: true } },
+      "lib/a.js lib/b.css.js lib/[id].js",
+    ],
+    [
+      "StopsAtNodeModules",
+      "node_modules/pkg",
+      { "../..": { name: "app", sideEffects: false }, ".": {} },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
+    ],
+  ] as const) {
+    const files = ["a.js", "lib/a.js", "lib/b.css.js", "lib/[id].js"];
+    itBundled(`dce/PackageJsonSideEffects${name}`, {
+      files: Object.fromEntries([
+        ["/entry.js", files.map(file => `import "./${dir}/${file}";`).join("\n")],
+        ...files.map(file => [`/${dir}/${file}`, `console.log("${file}")`]),
+        ...Object.entries(manifests).map(([at, json]) => [`/${dir}/${at}/package.json`, JSON.stringify(json)]),
+      ]),
+      run: { stdout: kept.replaceAll(" ", "\n") },
+    });
+  }
+  itBundled("dce/PackageJsonSideEffectsArrayListsModuleButNotMain", {
+    files: {
+      "/entry.js": `import "pkg"`,
+      "/node_modules/pkg/main.js": `console.log("main")`,
+      "/node_modules/pkg/module.js": `console.log("module")`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "main.js", "module": "module.js", "sideEffects": ["./module.js"] }`,
+    },
+    run: { stdout: "module" },
+  });
   itBundled("dce/PackageJsonSideEffectsNestedDirectoryRemove", {
-    todo: true,
+    todo: true, // The files are kept, as the package.json has no name
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import {foo} from "demo-pkg/a/b/c"
@@ -1390,8 +1458,85 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
+  itBundled("dce/FileWithOnlyDeadExportsIsCommonJS", {
+    files: {
+      "/entry.js": /* js */ `
+        import a, { open } from "./case"
+        import b from "./catch"
+        import c from "./argument"
+        import d from "./index"
+        import e from "./require"
+        console.log(JSON.stringify([a, typeof open, b, c, d, e]))
+        if (PLATFORM === "win32") module.exports = a
+      `,
+      "/case.js": `switch (PLATFORM) { case "win32": module.exports = require("./missing") }`,
+      "/catch.js": `try {} catch { exports.open = 1 }`,
+      "/argument.js": `switch (PLATFORM) { case "win32": Object.assign(exports, { open: 1 }) }`,
+      "/index.js": `switch (PLATFORM) { case "win32": module["exports"] = 1 }`,
+      "/require.js": `switch (PLATFORM) { case "win32": require("./missing") }`,
+    },
+    define: { PLATFORM: '"linux"' },
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("require_entry"),
+    run: { stdout: `[{},"undefined",{},{},{},{}]` },
+  });
+  itBundled("dce/MinifiedNullCheckIsRemoved", {
+    files: {
+      "/entry.js": /* js */ `
+        let a = console.log()
+        let REMOVE_1 = a === null || a === undefined
+        let REMOVE_2 = a !== null && a !== undefined ? [a] : "REMOVE"
+      `,
+    },
+    minifySyntax: true,
+    dce: true,
+  });
+  itBundled("dce/FileWithImportsAndDeadModuleUseIsESM", {
+    files: {
+      "/entry.js": /* js */ `
+        import { a } from "./await"
+        switch (PLATFORM) { case "win32": if (false && module.hot) a(); module.require("fs") }
+        console.log(a)
+      `,
+      "/await.js": `export const a = await 1`,
+    },
+    define: { PLATFORM: '"linux"' },
+    run: { stdout: "1" },
+  });
+  itBundled("dce/DeadCodeInsideEmptyTry", {
+    files: {
+      "/entry.js": /* js */ `
+        try { foo() } catch { require('./a') } finally { require('./b') }
+        try {} catch { require('./c') } finally { require('./d') }
+      `,
+      "/a.js": `console.log("a")`,
+      "/b.js": `console.log("b")`,
+      "/c.js": `TEST FAILED`,
+      "/d.js": `console.log("d")`,
+    },
+    run: { stdout: "a\nb\nd" },
+  });
+  for (const minifySyntax of [false, true]) {
+    itBundled(`dce/DeadCodeInsideUnusedCases${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          var log = [], x = 0
+          switch (x) { case 0: log.push(1); break; case 1: log.push(0) }
+          switch (1) { case 0: require('./FAIL'); break; case 1: log.push(2); break; case 1: require('./FAIL') }
+          switch (0) { case 1: require('./FAIL'); break; default: log.push(3) }
+          switch (0) { default: require('./FAIL'); break; case 0: log.push(4) }
+          switch (0) { case x: { log.push(5); break } case (() => x)(): case 0: break; case x: default: require('./FAIL') }
+          for (x of [0]) switch (1) { case 0: require('./FAIL'); continue; case 1: log.push(6); continue; case 2: require('./FAIL') }
+          switch ('b') { case 'a': require('./FAIL'); case 'b': case 'c': log.push(7); case 'd': log.push(8); break; case 'e': require('./FAIL') }
+          switch (1) { case 0: function* nine() { yield 9 } case 1: log.push(...nine()) }
+          console.log(log.join(""))
+        `,
+      },
+      minifySyntax,
+      run: { stdout: "123456789" },
+    });
+  }
   itBundled("dce/RemoveTrailingReturn", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         function foo() {
@@ -1628,6 +1773,23 @@ describe("bundler", () => {
       stdout: `{"0":"FOO","1":"BAR","FOO":0,"BAR":1}`,
     },
   });
+  itBundled("dce/TreeShakingClassComputedKeyIsTheClass", {
+    files: {
+      "/entry.js": /* js */ `
+        const dec = () => {}
+        try { class A { static [A] = 0 } } catch (e) { console.log(e.name) }
+        try { @dec class B { static [B] = 0 } } catch (e) { console.log(e.name) }
+        try { (@dec class C { [C.a.b]() {} }) } catch (e) { console.log(e.name) }
+        class D { [(globalThis.getD = () => D, 0)]() {} }
+        console.log(getD().name)
+      `,
+    },
+    backend: "cli",
+    bundleWarnings: {
+      "/entry.js": ["A", "B", "C"].map(name => `Accessing class "${name}" before initialization will throw`),
+    },
+    run: { stdout: "ReferenceError\nReferenceError\nReferenceError\nD" },
+  });
   // https://github.com/oven-sh/bun/issues/40114
   // A computed class member key that is a side-effect-free reference (a local
   // const, an import item) must not block tree-shaking of the class.
@@ -1744,7 +1906,6 @@ describe("bundler", () => {
     format: "iife",
   });
   itBundled("dce/TreeShakingNoBundleESM", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         function keep() {}
@@ -1757,6 +1918,40 @@ describe("bundler", () => {
     treeShaking: true,
     dce: true,
   });
+  itBundled("dce/TreeShakingNoBundleKeepsExports", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { basename } from "node:path"
+        function remove1() { return remove2 + basename("") }
+        const remove2 = Symbol(), one = String(1)
+        enum remove3 { a }
+        enum E { a = 2 }
+        class Base { three = 3 }
+        function four() { return 4 }
+        export function a() { return one }
+        export { E as b }
+        export class c extends Base {}
+        export var d
+        var d = four
+        export default 5
+      `,
+    },
+    bundling: false,
+    treeShaking: true,
+    dce: true,
+    runtimeFiles: {
+      "/test.js": `import e, { a, b, c, d } from "./out.js"; console.log(a(), b.a, new c().three, d(), e)`,
+    },
+    run: { file: "/test.js", stdout: "1 2 3 4 5" },
+  });
+  for (const backend of ["cli", "api"] as const) {
+    itBundled(`dce/TreeShakingFalse-${backend}`, {
+      files: { "/entry.js": `function keep() {}` },
+      treeShaking: false,
+      backend,
+      dce: true,
+    });
+  }
   itBundled("dce/TreeShakingNoBundleCJS", {
     files: {
       "/entry.js": /* js */ `
@@ -1769,7 +1964,6 @@ describe("bundler", () => {
     format: "cjs",
     treeShaking: true,
     bundling: false,
-    todo: true,
   });
   itBundled("dce/TreeShakingNoBundleIIFE", {
     files: {
@@ -1783,7 +1977,6 @@ describe("bundler", () => {
     format: "iife",
     treeShaking: true,
     bundling: false,
-    todo: true,
   });
   itBundled("dce/TreeShakingInESMWrapper", {
     files: {
@@ -2016,7 +2209,6 @@ describe("bundler", () => {
     dce: true,
   });
   itBundled("dce/RemoveUnusedImports", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import REMOVE1 from 'a'
@@ -2030,9 +2222,10 @@ describe("bundler", () => {
     onAfterBundle(api) {
       api.expectFile("/out.js").toBe(
         dedent`
-          import "a";
-          import "b";
-          import "c";
+          // entry.js
+          import"a";
+          import"b";
+          import"c";
         ` + "\n",
       );
     },
@@ -2132,6 +2325,73 @@ describe("bundler", () => {
     },
     dce: true,
   });
+  for (const [name, { remove, keep }] of Object.entries({
+    SymbolInstances: {
+      remove: ["{ *[Symbol.iterator]() {} }", "{ *[Symbol['iterator']]() {} }", "class { [Symbol['iterator']] }"],
+      keep: [
+        "{ [Symbol.iterator]: 0, [x]: 0 }",
+        "{ [Symbol.wtf]: 0 }",
+        "class { [Symbol['wtf']] }",
+        "{ [x.iterator]: 0 }",
+      ],
+    },
+    SymbolCtorCall: {
+      remove: ["Symbol()", "Symbol(undefined)", "Symbol(123n)", "Symbol('abc')", "Symbol(typeof x)"],
+      keep: ["Symbol({})", "Symbol(/./)", "Symbol(x)", "new Symbol('abc')", "Symbol(...[])", "Symbol(x() ? 'a' : 'b')"],
+    },
+    KnownCalls: {
+      remove: ["Object.create(null)", "Object.create({ a: 1 })", "RegExp.escape('a')"],
+      keep: ["Object.create(0)", "Object.create({ a: x })", "Object.create(null, null)", "RegExp.escape(0)"],
+    },
+    KnownGlobals: {
+      remove: ["[Array.fromAsync, JSON.isRawJSON, JSON.rawJSON, Map.groupBy, Math.sumPrecise, RegExp.escape]"],
+      keep: ["SharedArrayBuffer", "class extends Iterator {}"],
+    },
+    NegatedBigints: { remove: ["-1n", "[-1n]"], keep: ["+1n", "-x"] },
+    ArraySpread: { remove: ["[...[1, ...[2]]]"], keep: ["[...[x]]", "[...{}]"] },
+    IIFE: {
+      remove: ["(() => {})()", "((a, b = 1) => a)(0)", "(function () { class A {} return A })()"],
+      keep: [
+        "(() => { x() })()",
+        "(() => {})(x)",
+        "((a = x()) => {})()",
+        "(([a]) => {})()",
+        "(() => { throw 0 })()",
+        "(async () => ({ get then() { x() } }))()",
+      ],
+    },
+  })) {
+    itBundled(`dce/DCEOf${name}`, {
+      files: {
+        "/entry.js": [
+          ...remove.map((value, i) => `var remove${i} = ${value};`),
+          ...keep.map((value, i) => `var keep${i} = ${value};`),
+        ].join("\n"),
+      },
+      dce: true,
+    });
+  }
+  for (const minifySyntax of [false, true]) {
+    itBundled(`dce/LastIIFEIsTheResultOfAScript${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/arrow.js": `(() => "REMOVE")(); (() => { const links = page.links(); return { links, title: page.title } })()`,
+        "/pure.js": `(function () { return typeof page !== "undefined" })()`,
+        "/followed.ts": `(() => { return typeof run })();; function run() {} type A = 1; export {}; /*! legal */`,
+      },
+      entryPoints: ["/arrow.js", "/pure.js", "/followed.ts"],
+      outdir: "/out",
+      minifySyntax,
+      dce: true,
+      runtimeFiles: {
+        "/test.js": /* js */ `
+          globalThis.page = { links: () => 1, title: 2 }
+          for (const name of ["arrow", "pure", "followed"])
+            console.log(JSON.stringify((0, eval)(await Bun.file(import.meta.dir + "/out/" + name + ".js").text())))
+        `,
+      },
+      run: { file: "/test.js", stdout: '{"links":1,"title":2}\ntrue\n"function"' },
+    });
+  }
   itBundled("dce/DCEOfDestructuring", {
     files: {
       "/entry.js": /* js */ `
@@ -2414,7 +2674,6 @@ describe("bundler", () => {
     dceKeepMarkerCount: 14,
   });
   itBundled("dce/InlineIdentityFunctionCalls", {
-    todo: true,
     files: {
       "/identity.js": /* js */ `
         function DROP(x) { return x }
@@ -2559,13 +2818,12 @@ describe("bundler", () => {
       "/not-identity-return.js",
     ],
     dce: true,
-    minifySyntax: false,
+    minifySyntax: true,
     dceKeepMarkerCount: {
       "/out/identity-first.js": 4,
     },
   });
   itBundled("dce/InlineEmptyFunctionCalls", {
-    todo: true,
     files: {
       "/empty.js": /* js */ `
         function DROP() {}
@@ -2683,7 +2941,6 @@ describe("bundler", () => {
     },
   });
   itBundled("dce/InlineFunctionCallBehaviorChanges", {
-    todo: true,
     files: {
       // At the time of writing, using a template string here triggered a bug in bun's transpiler
       // making it impossible to run the test.
@@ -2745,13 +3002,212 @@ describe("bundler", () => {
         "  delete id_REMOVE((foo(), bar())),\n" +
         "]",
     },
-    bundling: false,
     minifySyntax: true,
-    treeShaking: true,
     dce: true,
   });
+  for (const minifySyntax of [false, true]) {
+    itBundled(`dce/FeatureTestInTry${minifySyntax ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function noop() {}
+          RegExp.escape = undefined
+          try { RegExp.escape("") } catch { console.log("call") }
+          try { (function () { return document })() } catch { console.log("iife") }
+          try { noop(document) } catch { console.log("argument") }
+          try { document } catch { console.log("read") }
+        `,
+      },
+      minifySyntax,
+      target: "bun",
+      run: { stdout: "call\niife\nargument\nread" },
+    });
+  }
+  itBundled("dce/InlineFunctionCallKeepsSemantics", {
+    files: {
+      "/entry.js": /* js */ `
+        import { id_REMOVE as id, empty_REMOVE as empty, live, setLive } from "./lib.js"
+        import { evaluated } from "./eval.js"
+        const o = { x: 1, isThis() { return this === o } }, none = o.none
+        const attempt = fn => { try { return fn() } catch (e) { return e.name } }
+        console.log(id(o.isThis)(), (empty(), o.isThis)\`\`, delete id(o.x), empty([delete id(o.x)]), o.x)
+        console.log(attempt(() => typeof id(missing)), attempt(() => id(none?.x).y), id(eval)("typeof attempt"))
+        console.log(id(none || null) ?? 1, id(-o.x) ** 2, (() => id({ o }))().o.x, new (id(attempt(() => Set)))().size)
+        for (const _ of [0]) empty()
+
+        function withDefault(a = console.log("default")) {}
+        function redeclared() {
+          function f() {}
+          var f = () => console.log("var")
+          f()
+        }
+        setLive(() => console.log("live"))
+        withDefault(), redeclared(), evaluated(), live()
+      `,
+      "/eval.js": /* js */ `
+        export function evaluated() {
+          function f() {}
+          eval("f = () => console.log('eval')")
+          f()
+        }
+      `,
+      "/lib.js": /* js */ `
+        export function id_REMOVE(x) { return x }
+        export function empty_REMOVE() {}
+        export function live() {}
+        export function setLive(fn) { live = fn }
+      `,
+    },
+    minifySyntax: true,
+    dce: true,
+    run: {
+      stdout: "false false true undefined 1\nReferenceError TypeError undefined\n1 1 1 0\ndefault\nvar\neval\nlive",
+    },
+  });
+  for (const [kind, lib, read] of [
+    ["Const", `export const a = 3, b = 6, s = "foo", t = "bar"`, "lib."],
+    ["Enum", `export enum E { a = 3, b = 6, s = "foo", t = "bar" }`, "lib.E."],
+  ]) {
+    const cases = {
+      "[+#b, -#b, ~#b, !#b]": "[6,-6,-7,!1]",
+      "[#a + #b, #a - #b, #a * #b, #b << 1, #a | #b]": "[9,-3,18,12,7]",
+      "[#a < #b, #a == #b, #s !== #t]": "[!0,!1,!0]",
+      "[#a && x, #a || x, #a ?? x, #s == 'bar' ? x : y]": "[x,3,3,y]",
+      "[#s + #t, `${#a}${#s}`, `${x}${#s}`]": '["foobar","3foo",`${x}foo`]',
+      "{ [#a]: x[#s], [#s]: x?.[#t] }": "{3:x.foo,foo:x?.bar}",
+    };
+    itBundled(`dce/CrossModuleConstantFolding${kind}Operators`, {
+      files: {
+        "/entry.ts": [`import * as lib from "./lib"`, ...Object.keys(cases).map(it => `f(${it})`), "if (!#a) g()"]
+          .join("\n")
+          .replaceAll("#", read),
+        "/lib.ts": lib,
+      },
+      minifySyntax: true,
+      minifyWhitespace: true,
+      onAfterBundle: api =>
+        api.expectFile("/out.js").toBe(
+          Object.values(cases)
+            .map(it => `f(${it});`)
+            .join("") + "\n",
+        ),
+    });
+  }
+  itBundled("dce/CrossModuleInliningKeepsAUsedFileWithSideEffectsFalse", {
+    files: {
+      "/entry.js": /* js */ `
+        import { init } from "pkg/empty.js"
+        import define from "pkg/identity.js"
+        import { loaded } from "pkg/const.js"
+        import { one_REMOVE, id_REMOVE } from "pkg/pure.js"
+        init()
+        console.log(define(loaded), id_REMOVE(one_REMOVE))
+      `,
+      "/node_modules/pkg/package.json": `{ "sideEffects": ["./polyfill.js"] }`,
+      "/node_modules/pkg/empty.js": `console.log("empty"); export function init() {}`,
+      "/node_modules/pkg/identity.js": `import "./polyfill.js"; export default function (x) { return x }`,
+      "/node_modules/pkg/polyfill.js": `console.log("polyfill")`,
+      "/node_modules/pkg/const.js": `export const loaded = true; console.log("const")`,
+      "/node_modules/pkg/pure.js": `export const one_REMOVE = 1; export function id_REMOVE(x) { return x }`,
+    },
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "empty\npolyfill\nconst\ntrue 1" },
+  });
+  for (const [name, entry, splitting] of [
+    ["Import", `import "./app.js"`, false],
+    ["Require", `require("./app.js")`, false],
+    ["Splitting", `await import("./app.js")`, true],
+  ] as const) {
+    itBundled(`dce/CrossModuleInliningKeepsTheFilesOnTheWay${name}`, {
+      files: {
+        "/entry.js": entry,
+        "/app.js": /* js */ `
+          import { id_REMOVE } from "pkg/barrel.js"
+          import { one_REMOVE } from "pkg/star.js"
+          import * as ns from "pkg/imports.js"
+          ns.empty_REMOVE()
+          console.log(id_REMOVE(one_REMOVE))
+        `,
+        "/node_modules/pkg/package.json": `{ "sideEffects": ["./setup*.js"] }`,
+        "/node_modules/pkg/barrel.js": `import "./setup1.js"; export { id_REMOVE } from "./id.js"`,
+        "/node_modules/pkg/id.js": `export function id_REMOVE(x) { return x }`,
+        "/node_modules/pkg/star.js": `export * from "./setup2.js"`,
+        "/node_modules/pkg/imports.js": `import { x } from "./setup3.js"; export function empty_REMOVE() {}`,
+        "/node_modules/pkg/setup1.js": `console.log("setup1")`,
+        "/node_modules/pkg/setup2.js": `export const one_REMOVE = 1; console.log("setup2")`,
+        "/node_modules/pkg/setup3.js": `export let x; console.log("setup3")`,
+      },
+      minifySyntax: true,
+      splitting,
+      outdir: "/out",
+      dce: !splitting,
+      run: { file: "/out/entry.js", stdout: "setup1\nsetup2\nsetup3\n1" },
+    });
+  }
+  itBundled("dce/CrossModuleInliningLoadsTheSharedChunk", {
+    files: {
+      "/a.js": `import { init } from "pkg"; init()`,
+      "/b.js": `import { init } from "pkg"; init()`,
+      "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "/node_modules/pkg/index.js": `console.log("pkg"); export function init() {}`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    minifySyntax: true,
+    run: { file: "/out/a.js", stdout: "pkg" },
+  });
+  itBundled("dce/CrossModuleInliningWithSplitting", {
+    files: {
+      "/a.js": /* js */ `
+        import { one, long, id } from "./barrel.js"
+        const ns = await import("./b.js"), { one: loaded } = await import("./lib.js")
+        console.log(JSON.stringify([{ one }, one.toFixed(1), long, [one].map(id), ns, loaded]))
+      `,
+      "/b.js": `import { one, id } from "./lib.js"; export { one }; export default id(one) + one`,
+      "/barrel.js": `export * from "./lib.js"`,
+      "/lib.js": `export const one = 1, long = "long"; export function id(x) { return x }`,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out/b.js").toContain("= 2;"),
+    run: { file: "/out/a.js", stdout: `[{"one":1},"1.0","long",[1],{"default":2,"one":1},1]` },
+  });
+  itBundled("dce/CrossModuleInliningKeepsHashConstructorComputed", {
+    files: {
+      "/entry.js": /* js */ `
+        import { HASH } from "./lib"
+        console.log(...Object.keys(new class { [HASH + "constructor"] }))
+      `,
+      "/lib.js": `export const HASH = "#"`,
+    },
+    minifySyntax: true,
+    run: { stdout: "#constructor" },
+  });
+  itBundled("dce/CrossModuleInliningDoesNotNameAFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        import { ON, identity } from "./lib"
+        const all = { a: identity(class {}), b: ON ? () => {} : null, c: ON && function () {} }
+        console.log(JSON.stringify(Object.values(all).map(it => it.name)))
+      `,
+      "/lib.js": `export const ON = true; export function identity(a) { return a }`,
+    },
+    minifySyntax: true,
+    run: { stdout: `["","",""]` },
+  });
+  itBundled("dce/CrossModuleInliningKeepsWhatDirectEvalReads", {
+    files: {
+      "/entry.js": /* js */ `
+        import { ONE, identity } from "./lib"
+        console.log(identity(ONE), eval("identity(ONE)"))
+      `,
+      "/lib.js": `export const ONE = 1; export function identity(a) { return a }`,
+    },
+    minifySyntax: true,
+    run: { stdout: "1 1" },
+  });
   itBundled("dce/InlineFunctionCallForInitDecl", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         function empty_REMOVE() {}
@@ -2764,8 +3220,24 @@ describe("bundler", () => {
     minifySyntax: true,
     dce: true,
   });
-  itBundled("dce/ConstValueInliningNoBundle", {
-    todo: true,
+  // The harness takes one entry point with `bundling: false`.
+  function itTranspiledEach(
+    id: string,
+    opts: { files: Record<string, string>; keepMarkerCounts: Record<string, number> },
+  ) {
+    for (const [file, code] of Object.entries(opts.files)) {
+      itBundled(id + file.replace("/", "-"), {
+        files: { [file]: code },
+        // Without bundling, constants are only inlined for Bun
+        target: "bun",
+        bundling: false,
+        minifySyntax: true,
+        dce: true,
+        dceKeepMarkerCount: opts.keepMarkerCounts[file],
+      });
+    }
+  }
+  itTranspiledEach("dce/ConstValueInliningNoBundle", {
     files: {
       "/top-level.js": /* js */ `
         // These should be kept because they are top-level and tree shaking is not enabled
@@ -2791,14 +3263,14 @@ describe("bundler", () => {
           const REMOVE_u = undefined
           const REMOVE_i = 1234567
           const REMOVE_f = 123.456
-          const s_keep = '' // String inlining is intentionally not supported right now
+          const REMOVE_s = ''
           console.log(
             // These are doubled to avoid the "inline const/let into next statement if used once" optimization
             REMOVE_n, REMOVE_n,
             REMOVE_u, REMOVE_u,
             REMOVE_i, REMOVE_i,
             REMOVE_f, REMOVE_f,
-            s_keep, s_keep,
+            REMOVE_s, REMOVE_s,
           )
         }
       `,
@@ -2808,14 +3280,14 @@ describe("bundler", () => {
           const REMOVE_u = undefined
           const REMOVE_i = 1234567
           const REMOVE_f = 123.456
-          const s_keep = '' // String inlining is intentionally not supported right now
+          const REMOVE_s = ''
           console.log(
             // These are doubled to avoid the "inline const/let into next statement if used once" optimization
             REMOVE_n, REMOVE_n,
             REMOVE_u, REMOVE_u,
             REMOVE_i, REMOVE_i,
             REMOVE_f, REMOVE_f,
-            s_keep, s_keep,
+            REMOVE_s, REMOVE_s,
           )
         }
         console.log(nested())
@@ -2903,31 +3375,9 @@ describe("bundler", () => {
         console.log(foo())
       `,
     },
-    entryPoints: [
-      "/top-level.js",
-      "/nested-block.js",
-      "/nested-function.js",
-      "/namespace-export.ts",
-      "/comment-before.js",
-      "/directive-before.js",
-      "/semicolon-before.js",
-      "/debugger-before.js",
-      "/type-before.ts",
-      "/exprs-before.js",
-      "/disabled-tdz.js",
-      "/backwards-reference-top-level.js",
-      "/backwards-reference-nested-function.js",
-    ],
-    minifySyntax: true,
-    dce: true,
-    dceKeepMarkerCount: {
-      "/out/top-level.js": 5,
-      "/out/nested-function.js": 3,
-      "/out/namespace-export.js": 1,
-    },
+    keepMarkerCounts: { "/top-level.js": 5, "/namespace-export.ts": 1, "/disabled-tdz.js": 2 },
   });
   itBundled("dce/ConstValueInliningBundle", {
-    todo: true,
     files: {
       "/exported-entry.js": /* js */ `
         const x_REMOVE = 1
@@ -3050,7 +3500,7 @@ describe("bundler", () => {
       "/out/re-exported-entry.js": 2,
       "/out/re-exported-2-entry.js": 2,
       "/out/re-exported-star-entry.js": 4,
-      "/out/re-exported-star-entry.js.": 4,
+      "/out/cross-module-entry.js": 3,
     },
   });
   itBundled("dce/ConstValueInliningAssign", {
@@ -3070,8 +3520,47 @@ describe("bundler", () => {
       "/const-assign.js": [`Cannot assign to "x" because it is a constant`],
     },
   });
-  itBundled("dce/ConstValueInliningDirectEval", {
-    todo: true,
+  itBundled("dce/ConstValueInliningInFirstCase", {
+    files: {
+      "/entry.js": /* js */ `
+        import { upper } from "./macro.js" with { type: "macro" }
+        switch (process.argv.length > 0) {
+          case false:
+          case true:
+            const REMOVE_text = "a", REMOVE_path = "./b.js", shared = 1
+            console.log(upper(REMOVE_text), require(REMOVE_path), shared)
+          default:
+            console.log(shared)
+        }
+      `,
+      "/macro.js": `export const upper = text => text.toUpperCase()`,
+      "/b.js": `module.exports = "b"`,
+    },
+    outfile: "/out/entry.js",
+    backend: "cli",
+    minifySyntax: true,
+    dce: true,
+    run: ["/entry.js", "/out/entry.js"].map(file => ({ file, partialStdout: "A b 1\n1" })),
+  });
+  itBundled("dce/ConstValueInliningRespectsScoping", {
+    files: {
+      "/entry.cjs": /* js */ `
+        function test(fn) {
+          try { console.log(fn()) } catch (e) { console.log(e.name) }
+        }
+        test(() => { switch (test.length) { case 0: const x = 0; case 1: return x } })
+        test(() => { const x = 0; return (function () { eval("var x = 1"); return x })() })
+        test(() => { const x = 0; return (function () { eval("var x = 2"); { return (() => x)() } })() })
+        test(() => { const x = 0; with ({ x: 3 }) return x })
+        module.exports = {}
+      `,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    minifySyntax: true,
+    run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
+  });
+  itTranspiledEach("dce/ConstValueInliningDirectEval", {
     files: {
       "/top-level-no-eval.js": /* js */ `
         const keep = 1
@@ -3106,23 +3595,12 @@ describe("bundler", () => {
         }
       `,
     },
-    entryPoints: [
-      "/top-level-no-eval.js",
-      "/top-level-eval.js",
-      "/nested-no-eval.js",
-      "/nested-eval.js",
-      "/ts-namespace-no-eval.ts",
-      "/ts-namespace-eval.ts",
-    ],
-    bundling: false,
-    minifySyntax: true,
-    dce: true,
-    dceKeepMarkerCount: {
-      "/out/top-level-no-eval.js": 1,
-      "/out/top-level-eval.js": 1,
-      "/out/nested-eval.js": 1,
-      "/out/ts-namespace-no-eval.js": 1,
-      "/out/ts-namespace-eval.js": 1,
+    keepMarkerCounts: {
+      "/top-level-no-eval.js": 1,
+      "/top-level-eval.js": 1,
+      "/nested-eval.js": 1,
+      "/ts-namespace-no-eval.ts": 1,
+      "/ts-namespace-eval.ts": 1,
     },
   });
   itBundled("dce/CrossModuleConstantFolding", {
@@ -3310,8 +3788,78 @@ describe("bundler", () => {
       { file: "/out/function3.js", stdout: "3\n3" },
     ],
   });
+  itBundled("dce/MultipleDeclarationTreeShakingExport", {
+    files: {
+      "/entry.js": `import { a, b } from "./lib.js"; console.log(a, b)`,
+      "/lib.js": `export var a, b = 1; var a = 2, b`,
+    },
+    run: { stdout: "2 1" },
+  });
+  // [declaration of `f` with # for the comment, whether its calls are pure]
+  const noSideEffectsDeclarations = [
+    ["# function f(x) { log(x) }", true],
+    ["//# __NO_SIDE_EFFECTS__\nfunction f(x) { log(x) }", false],
+    ["// @__NO_SIDE_EFFECTS__\nasync function f(x) { log(x) }", true],
+    ["/**\n * Text.\n * @__NO_SIDE_EFFECTS__\n */ export function f(x) { log(x) }", true],
+    ["export # function f(x) { log(x) }", true],
+    ["# export default function f(x) { log(x) }", true],
+    ["export default # async function f(x) { log(x) }", true],
+    ["# const f = x => log(x)", true],
+    ["# export const f = function (x) { log(x) }", true],
+    ["const g = 0, f = # async x => log(x)", true],
+    ["# const g = () => {}, f = x => log(x)", false],
+    ["# let f = x => log(x)", false],
+    ["var f = # x => log(x)", false],
+    ["# log.x; function f(x) { log(x) }", false],
+  ] as const;
+  for (const ignoreDCEAnnotations of [false, true]) {
+    const stdout = (ignore: boolean) =>
+      noSideEffectsDeclarations
+        .flatMap(([, pure], i) => (pure && !ignore ? [i, "part"] : [i, "call", "var", "part", "tag,"]))
+        .join("\n");
+    itBundled(`dce/NoSideEffectsCommentUnusedCalls${ignoreDCEAnnotations ? "IgnoreAnnotations" : ""}`, {
+      files: {
+        "/entry.js": noSideEffectsDeclarations.map((_, i) => `import "./${i}.js"`).join("\n"),
+        ...Object.fromEntries(
+          noSideEffectsDeclarations.map(([code], i) => [
+            `/${i}.js`,
+            `const log = x => console.log(String(x));
+            ${code.replace(/(?<!\/)#/, "/* #__NO_SIDE_EFFECTS__ */")};
+            f("call", log(${i}));
+            var unused = f("var");
+            f\`tag\${log("part")}\`;`,
+          ]),
+        ),
+      },
+      ignoreDCEAnnotations,
+      run: [{ stdout: stdout(ignoreDCEAnnotations) }, { file: "/entry.js", stdout: stdout(true) }],
+    });
+  }
+  itBundled("dce/NoSideEffectsComment", {
+    files: {
+      "/entry.ts": /* ts */ `
+        /* #__NO_SIDE_EFFECTS__ */ export function* a() {}
+        /* #__NO_SIDE_EFFECTS__ */ export const b = async () => {}, c = () => {}
+        /* #__NO_SIDE_EFFECTS__ */ declare function d(): void
+        /* #__NO_SIDE_EFFECTS__ */ export default function () {}
+        d(/* #__NO_SIDE_EFFECTS__ */ function () {})
+      `,
+    },
+    bundling: false,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toBe(
+        dedent`
+        // @__NO_SIDE_EFFECTS__
+        export function* a() {}
+        export const b = /* @__NO_SIDE_EFFECTS__ */ async () => {}, c = () => {};
+        // @__NO_SIDE_EFFECTS__
+        export default function entry_default() {}
+        d(/* @__NO_SIDE_EFFECTS__ */ function() {});
+      ` + "\n",
+      );
+    },
+  });
   itBundled("dce/PureCallsWithSpread", {
-    todo: true,
     files: {
       // this changes to "[...args]"
       "/entry.js": /* js */ `
@@ -3326,8 +3874,20 @@ describe("bundler", () => {
       expect([...code.matchAll(/\[\.\.\.args\]/g)]).toHaveLength(2); // spread should be preserved
     },
   });
+  itBundled("dce/PureCallsWithSpreadIterateInOrder", {
+    files: {
+      "/entry.jsx": /* js */ `
+        function* items(name) { console.log(name); }
+        /* @__PURE__ */ REMOVE(console.log("a"), ...items("b"), 1, ...items("c"));
+        /* @__PURE__ */ new REMOVE(...items("d"), /* @__PURE__ */ REMOVE(...items("e")));
+        <div>{...items("f")}</div>;
+      `,
+    },
+    jsx: { runtime: "classic" },
+    dce: true,
+    run: { stdout: "a\nb\nc\nd\ne\nf" },
+  });
   itBundled("dce/TopLevelFunctionInliningWithSpread", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         function empty1_remove() {}
@@ -3554,155 +4114,159 @@ describe("bundler", () => {
       api.expectFile("/out.js").toContain("__defProp");
     },
   });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSS", {
-  //   // TODO: css assertions. this should contain both button and menu
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg/button'
-  //       import { Menu } from 'pkg/menu'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/button.js": /* js */ `
-  //       import './button.css'
-  //       export let Button
-  //     `,
-  //     "/project/node_modules/pkg/button.css": `button { color: red }`,
-  //     "/project/node_modules/pkg/menu.js": /* js */ `
-  //       import './menu.css'
-  //       export let Menu
-  //     `,
-  //     "/project/node_modules/pkg/menu.css": `menu { color: green }`,
-  //   },
-  //   external: ["react"],
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSReExportSideEffectsFalse", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/entry.js": `export { Button } from './components'`,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //       "main": "./entry.js",
-  //       "sideEffects": false
-  //     }
-  //     `,
-  //     "/project/node_modules/pkg/components.jsx": /* jsx */ `
-  //       require('./button.css')
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/button.css": `button { color: red }`,
-  //   },
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSReExportSideEffectsFalseOnlyJS", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/entry.js": `export { Button } from './components'`,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //       "main": "./entry.js",
-  //       "sideEffects": ["*.css"]
-  //     }
-  //     `,
-  //     "/project/node_modules/pkg/components.jsx": /* jsx */ `
-  //       require('./button.css')
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/button.css": `button { color: red }`,
-  //   },
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSExportStarSideEffectsFalse", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/entry.js": `export * from './components'`,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //       "main": "./entry.js",
-  //       "sideEffects": false
-  //     }
-  //     `,
-  //     "/project/node_modules/pkg/components.jsx": /* jsx */ `
-  //       require('./button.css')
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/button.css": `button { color: red }`,
-  //   },
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSExportStarSideEffectsFalseOnlyJS", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/entry.js": `export * from './components'`,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //       "main": "./entry.js",
-  //       "sideEffects": ["*.css"]
-  //     }
-  //     `,
-  //     "/project/node_modules/pkg/components.jsx": /* jsx */ `
-  //       require('./button.css')
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/button.css": `button { color: red }`,
-  //   },
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSUnusedNestedImportSideEffectsFalse", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg/button'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //       "sideEffects": false
-  //     }
-  //     `,
-  //     "/project/node_modules/pkg/button.jsx": /* jsx */ `
-  //       import styles from './styles'
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/styles.js": /* js */ `
-  //       import './styles.css'
-  //       export default {}
-  //     `,
-  //     "/project/node_modules/pkg/styles.css": `button { color: red }`,
-  //   },
-  // });
-  // itBundled("dce/TreeShakingJSWithAssociatedCSSUnusedNestedImportSideEffectsFalseOnlyJS", {
-  //   // GENERATED
-  //   files: {
-  //     "/project/test.jsx": /* jsx */ `
-  //       import { Button } from 'pkg/button'
-  //       render(<Button/>)
-  //     `,
-  //     "/project/node_modules/pkg/package.json": /* json */ `
-  //       {
-  //         "sideEffects": ["*.css"]
-  //       }
-  //     `,
-  //     "/project/node_modules/pkg/button.jsx": /* jsx */ `
-  //       import styles from './styles'
-  //       export const Button = () => <button/>
-  //     `,
-  //     "/project/node_modules/pkg/styles.js": /* js */ `
-  //       import './styles.css'
-  //       export default {}
-  //     `,
-  //     "/project/node_modules/pkg/styles.css": `button { color: red }`,
-  //   },
-  // });
+  const keepsCSS = (...selectors: string[]): Partial<BundlerTestInput> => ({
+    external: ["react"],
+    outdir: "/out",
+    onAfterBundle: api => expect<unknown>(api.readFile("/out/test.css").match(/^\w+/gm)).toEqual(selectors),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSS", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg/button'
+        import { Menu } from 'pkg/menu'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/button.js": /* js */ `
+        import './button.css'
+        export let Button
+      `,
+      "/project/node_modules/pkg/button.css": `button { color: red }`,
+      "/project/node_modules/pkg/menu.js": /* js */ `
+        import './menu.css'
+        export let Menu
+      `,
+      "/project/node_modules/pkg/menu.css": `menu { color: green }`,
+    },
+    ...keepsCSS("button", "menu"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSReExportSideEffectsFalse", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/entry.js": `export { Button } from './components'`,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+        "main": "./entry.js",
+        "sideEffects": false
+      }
+      `,
+      "/project/node_modules/pkg/components.jsx": /* jsx */ `
+        require('./button.css')
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/button.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSReExportSideEffectsFalseOnlyJS", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/entry.js": `export { Button } from './components'`,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+        "main": "./entry.js",
+        "sideEffects": ["*.css"]
+      }
+      `,
+      "/project/node_modules/pkg/components.jsx": /* jsx */ `
+        require('./button.css')
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/button.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSExportStarSideEffectsFalse", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/entry.js": `export * from './components'`,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+        "main": "./entry.js",
+        "sideEffects": false
+      }
+      `,
+      "/project/node_modules/pkg/components.jsx": /* jsx */ `
+        require('./button.css')
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/button.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSExportStarSideEffectsFalseOnlyJS", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/entry.js": `export * from './components'`,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+        "main": "./entry.js",
+        "sideEffects": ["*.css"]
+      }
+      `,
+      "/project/node_modules/pkg/components.jsx": /* jsx */ `
+        require('./button.css')
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/button.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSUnusedNestedImportSideEffectsFalse", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg/button'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+        "sideEffects": false
+      }
+      `,
+      "/project/node_modules/pkg/button.jsx": /* jsx */ `
+        import styles from './styles'
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/styles.js": /* js */ `
+        import './styles.css'
+        export default {}
+      `,
+      "/project/node_modules/pkg/styles.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
+  itBundled("dce/TreeShakingJSWithAssociatedCSSUnusedNestedImportSideEffectsFalseOnlyJS", {
+    files: {
+      "/project/test.jsx": /* jsx */ `
+        import { Button } from 'pkg/button'
+        render(<Button/>)
+      `,
+      "/project/node_modules/pkg/package.json": /* json */ `
+        {
+          "sideEffects": ["*.css"]
+        }
+      `,
+      "/project/node_modules/pkg/button.jsx": /* jsx */ `
+        import styles from './styles'
+        export const Button = () => <button/>
+      `,
+      "/project/node_modules/pkg/styles.js": /* js */ `
+        import './styles.css'
+        export default {}
+      `,
+      "/project/node_modules/pkg/styles.css": `button { color: red }`,
+    },
+    ...keepsCSS("button"),
+  });
 });

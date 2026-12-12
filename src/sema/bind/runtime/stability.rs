@@ -231,6 +231,9 @@ impl StabilityPass<'_, '_> {
             let inner_symbols = &bound.runtime.declarations.inner_class_symbols;
             if let Some(inner) = find_symbol(inner_symbols, id) {
                 self.add(inner, Decl::Class(id));
+                if bound.is_replaced_by_legacy_decorators(hir, inner) {
+                    self.add(inner, Decl::Class(id));
+                }
                 if let Some(own) = bound.own_binding_of_decorated_class(inner) {
                     self.add(own, Decl::Class(id));
                 }

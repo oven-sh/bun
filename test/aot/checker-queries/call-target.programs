@@ -2732,7 +2732,7 @@ class C extends (o.#a) { #a }
 var f; function f() {}
 function f() {} function f() {}
 { function f() {} function f() {} }
-// Not listed: function f(a, a) {} ECMAScript allows it in sloppy mode code and bun run's parser rejects it.
+function f(a, a) {}
 //// early-errors/redeclarations.accepted.js
 // A name declared twice where that is allowed: var, a nested scope, a getter with its setter, public class members, one binding exported under two names.
 var a; var a;
@@ -2808,10 +2808,13 @@ function f() { return; }
 () => { return; };
 throw 1;
 class C { static { (() => { return; })(); } }
-//// early-errors/return-and-throw.rejected.js
-// return outside of a function, and a line break between throw and its operand.
+// ECMAScript rejects the next two. bun run starts them: the return makes the file CommonJS.
 return;
 { return; }
+//// early-errors/return-and-throw.rejected.js
+// return outside of a function, and a line break between throw and its operand.
+return; export {};
+{ return; } export {};
 class C { static { return; } }
 throw⏎1;
 //// early-errors/strict-mode.accepted.cjs
@@ -2827,7 +2830,10 @@ var let = 1;
 var public = 1, static = 2, yield = 3;
 function f(eval, arguments) {}
 var implements, interface, package, private, protected;
-// Not listed: eval = 1; arguments = 1; var await; "\01"; ECMAScript allows them in sloppy mode code and bun run's parser rejects them.
+eval = 1;
+arguments = 1;
+"\01";
+// Not listed: var await; ECMAScript allows it in sloppy mode code and bun run's parser rejects it.
 // ECMAScript rejects the next five. bun run starts them: its transpiler prints the value of a legacy octal literal or escape and of "\8".
 function f() { "use strict"; 010; }
 "use strict"; 010;

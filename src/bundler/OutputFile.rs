@@ -84,6 +84,14 @@ impl OutputFile {
     }
 }
 
+/// The umask decides the permissions of a new file.
+pub(crate) fn write(dir: Fd, path: &[u8], bytes: &[u8], is_executable: bool) -> bun_sys::Maybe<()> {
+    use bun_sys::O;
+    let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
+    let mode = if is_executable { 0o777 } else { 0o666 };
+    bun_sys::File::openat(dir, path, flags, mode)?.write_all(bytes)
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct BakeExtra {
     pub route: BakeRouteKind,
@@ -200,6 +208,18 @@ impl OutputFile {
         }
     }
 
+    /// What refers to an asset or describes it.
+    pub(crate) fn clone_without_contents(&self) -> OutputFile {
+        OutputFile {
+            src_path: self.src_path.clone(),
+            dest_path: self.dest_path.clone(),
+            value: Value::Noop,
+            referenced_css_chunks: Box::default(),
+            exports: BundleExports::default(),
+            ..*self
+        }
+    }
+
     /// `dest_path` is relative to `root_dir`.
     pub fn write_to_disk(&self, root_dir: Fd) -> Result<(), Error> {
         match &self.value {
@@ -213,13 +233,7 @@ impl OutputFile {
                     bun_sys::Dir::borrow(&root_dir).make_path(parent)?;
                 }
 
-                let _ = bun_sys::write_file(&bun_sys::WriteFileArgs {
-                    data: bun_sys::WriteFileData::Buffer { buffer: bytes },
-                    encoding: bun_sys::WriteFileEncoding::Buffer,
-                    mode: if self.is_executable { 0o755 } else { 0o644 },
-                    dirfd: root_dir,
-                    file: bun_sys::PathOrFileDescriptor::Path(&self.dest_path),
-                })?;
+                write(root_dir, &self.dest_path, bytes, self.is_executable)?;
             }
             Value::Copy(value) => {
                 self.copy_to(&value.pathname, root_dir)?;
@@ -233,7 +247,7 @@ impl OutputFile {
             dir,
             &bun_paths::Path::from(rel_path),
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
-            0o644,
+            0o666,
         )?;
         let fd_in = bun_sys::openat(
             Fd::cwd(),

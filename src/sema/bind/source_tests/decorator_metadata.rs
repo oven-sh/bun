@@ -247,7 +247,7 @@ fn members_serialize_in_js_parser_order() {
             entries_of(3),
             "[(Type, Type(Function)), (ParameterTypes, Types([])), (ReturnType, Type(Promise))]"
         );
-        assert_eq!(entries_of(4), "[]");
+        assert_eq!(entries_of(4), "[(Type, Type(String))]");
     });
 }
 
@@ -372,7 +372,7 @@ fn unserialized_globals_are_not_recorded() {
     let classes = [
         "class A { x: string; }",
         "class A { @d x: number; }",
-        "class A { @d declare x: string; }",
+        "class A { declare x: string; }",
         "class A { @d m(x: string): void; m(x: any) {} }",
         "const A = class { @d x: string; };",
     ];

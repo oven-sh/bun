@@ -85,10 +85,9 @@ const extendsFixtures: ExtendsFixture[] = [
     { "@base/a": "rebases/root/from-base/a.ts" },
   ],
   ["chain", { extends: "../inherits/tsconfig.json" }, { "@base/a": "config/from-base/a.ts" }],
-  // Unlike tsc: ".json" is not appended, a list is ignored, node_modules is not searched.
-  ["no-extension", { extends: "../config/base" }, { "@base/a": null }],
-  ["list", { extends: ["../config/base.json"] }, { "@base/a": null }],
-  ["package", { extends: "shared/tsconfig.json" }, { "@base/a": null }],
+  ["no-extension", { extends: "../config/base" }, { "@base/a": "config/from-base/a.ts" }],
+  ["list", { extends: ["../config/base.json"] }, { "@base/a": "config/from-base/a.ts" }],
+  ["package", { extends: "shared/tsconfig.json" }, { "@base/a": "node_modules/shared/from-base/a.ts" }],
   ["missing", { extends: "./none.json", compilerOptions: ownOptions }, { "@own/a": "missing/own/a.ts" }],
 ];
 
@@ -155,9 +154,7 @@ const cases: ConfigCase[] = [
     answersByImporter: Object.fromEntries(
       extendsFixtures.map(([directory, , answers]) => [`${directory}/importer.ts`, answers]),
     ),
-    decoys: ["node_modules/shared/from-base/a.ts"],
   },
-  // Unlike tsc: ${configDir} is the directory of the file that contains it, not of the file that extends it.
   // An absolute substitution of an exact key is loaded as written: "dot/." is a directory, never dot.ts.
   {
     name: "configDir",
@@ -167,10 +164,10 @@ const cases: ConfigCase[] = [
       "own/tsconfig.json": configWithOptions({ baseUrl: "${configDir}/src" }),
     },
     answersByImporter: {
-      "app/importer.ts": { "@cfg/a": "config/src/a.ts", "@cfg-dot": "config/dot/index.ts" },
+      "app/importer.ts": { "@cfg/a": "app/src/a.ts", "@cfg-dot": "app/dot/index.ts" },
       "own/importer.ts": { "b": "own/src/b.ts" },
     },
-    decoys: ["app/src/a.ts", "config/dot.ts"],
+    decoys: ["config/src/a.ts", "app/dot.ts"],
   },
   {
     name: "jsconfig.json",

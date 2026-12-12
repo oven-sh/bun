@@ -11,7 +11,7 @@ use bun_alloc as allocators;
 use bun_core::MutableString;
 use bun_sys::Fd as FD;
 
-use crate::dir_info::{DirInfo, DirInfoRef};
+use crate::dir_info::DirInfo;
 use crate::options;
 use crate::package_json::PackageJSON;
 
@@ -52,6 +52,7 @@ pub struct Result<'r> {
     pub path_pair: PathPair<'r>,
 
     pub jsx: options::jsx::Pragma,
+    pub ts_config: bun_options_types::tsconfig::TSConfig,
 
     pub package_json: Option<&'static PackageJSON>,
 
@@ -76,6 +77,7 @@ impl Default for Result<'_> {
         Self {
             path_pair: PathPair::default(),
             jsx: options::jsx::Pragma::default(),
+            ts_config: Default::default(),
             package_json: None,
             primary_side_effects_data: SideEffects::HasSideEffects,
             module_type: options::ModuleType::Unknown,
@@ -94,12 +96,6 @@ bitflags::bitflags! {
         const IS_EXTERNAL = 1 << 0;
         const REWRITE_IMPORT_PATH = 1 << 1;
         const IS_STANDALONE_MODULE = 1 << 2;
-        // This is true when the package was loaded from within the node_modules directory.
-        const IS_FROM_NODE_MODULES = 1 << 3;
-        const EMIT_DECORATOR_METADATA = 1 << 5;
-        const EXPERIMENTAL_DECORATORS = 1 << 6;
-        /// tsconfig `"useDefineForClassFields": false` was set explicitly.
-        const SET_SEMANTICS_FOR_CLASS_FIELDS = 1 << 7;
     }
 }
 
@@ -145,39 +141,6 @@ impl ResultFlags {
     pub(crate) fn is_standalone_module(self) -> bool {
         self.contains(Self::IS_STANDALONE_MODULE)
     }
-    #[inline]
-    pub(crate) fn is_from_node_modules(self) -> bool {
-        self.contains(Self::IS_FROM_NODE_MODULES)
-    }
-    #[inline]
-    pub(crate) fn set_is_from_node_modules(&mut self, v: bool) {
-        self.set(Self::IS_FROM_NODE_MODULES, v)
-    }
-    #[inline]
-    pub fn emit_decorator_metadata(self) -> bool {
-        self.contains(Self::EMIT_DECORATOR_METADATA)
-    }
-    #[inline]
-    pub(crate) fn set_emit_decorator_metadata(&mut self, v: bool) {
-        self.set(Self::EMIT_DECORATOR_METADATA, v)
-    }
-    #[inline]
-    pub fn experimental_decorators(self) -> bool {
-        self.contains(Self::EXPERIMENTAL_DECORATORS)
-    }
-    #[inline]
-    pub(crate) fn set_experimental_decorators(&mut self, v: bool) {
-        self.set(Self::EXPERIMENTAL_DECORATORS, v)
-    }
-    /// Effective `useDefineForClassFields`; `false` only when tsconfig set it to `false`.
-    #[inline]
-    pub fn use_define_for_class_fields(self) -> bool {
-        !self.contains(Self::SET_SEMANTICS_FOR_CLASS_FIELDS)
-    }
-    #[inline]
-    pub(crate) fn set_use_define_for_class_fields(&mut self, v: bool) {
-        self.set(Self::SET_SEMANTICS_FOR_CLASS_FIELDS, !v)
-    }
 }
 
 #[expect(clippy::large_enum_variant, reason = "`Success` is the common case")]
@@ -188,6 +151,13 @@ pub enum ResultUnion<'r> {
 }
 
 impl<'r> Result<'r> {
+    pub(crate) fn external(path: &'r [u8]) -> ResultUnion<'r> {
+        let mut result = Result::default();
+        result.path_pair.primary = crate::fs::Path::init(path);
+        result.flags = ResultFlags::IS_EXTERNAL;
+        ResultUnion::Success(result)
+    }
+
     pub fn path(&mut self) -> Option<&mut crate::fs::Path<'r>> {
         if !self.path_pair.primary.is_disabled {
             return Some(&mut self.path_pair.primary);
@@ -328,10 +298,7 @@ pub struct MatchResult {
     pub(crate) path_pair: PathPair<'static>,
     pub(crate) dirname_fd: FD,
     pub(crate) file_fd: FD,
-    pub(crate) is_node_module: bool,
     pub(crate) package_json: Option<&'static PackageJSON>,
-    pub(crate) dir_info: Option<DirInfoRef>,
-    pub(crate) module_type: options::ModuleType,
     pub(crate) is_external: bool,
 }
 
@@ -341,10 +308,7 @@ impl Default for MatchResult {
             path_pair: PathPair::default(),
             dirname_fd: FD::INVALID,
             file_fd: FD::INVALID,
-            is_node_module: false,
             package_json: None,
-            dir_info: None,
-            module_type: options::ModuleType::Unknown,
             is_external: false,
         }
     }

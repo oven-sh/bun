@@ -127,9 +127,9 @@ if (x || false) y;
 ```
 
 ```js Output
-if(x)y;
-if(x)y;
-if(x)y;
+x&&y;
+x&&y;
+x&&y;
 !1
 !0
 ```
@@ -147,7 +147,7 @@ let x = undefined;
 
 ```js Output
 void 0
-let x=void 0;
+let x;
 ```
 
 ### Undefined equality optimization
@@ -212,7 +212,7 @@ typeof x<'u'
 
 ### Number formatting
 
-**Mode:** `--minify-syntax`
+**Mode:** `--minify-whitespace`
 
 Formats numbers in the most compact representation.
 
@@ -222,6 +222,9 @@ Formats numbers in the most compact representation.
 1000000
 1.0
 -42.0
+0.5
+0.0001
+1000000000001
 ```
 
 ```js Output
@@ -230,6 +233,9 @@ Formats numbers in the most compact representation.
 1e6
 1
 -42
+.5
+1e-4
+0xe8d4a51001
 ```
 
 ### Arithmetic constant folding
@@ -415,7 +421,7 @@ obj["invalid-name"]
 ```js Output
 obj.property
 obj.validName
-obj["123"]
+obj[123]
 obj["invalid-name"]
 ```
 
@@ -499,20 +505,26 @@ x
 
 **Mode:** `--minify-syntax`
 
-Evaluates conditional expressions with constant conditions.
+Evaluates conditional expressions with constant conditions, and shortens the others.
 
 ```ts Input
 true ? a : b
 false ? a : b
 x ? true : false
 x ? false : true
+x ? x : y
+(x, y) => x != null ? x : y
+(x, y) => x != null ? x[y] : undefined
 ```
 
 ```js Output
 a
 b
-x ? !0 : !1
-x ? !1 : !0
+!!x
+!x
+x||y
+(x,y)=>x??y
+(x,y)=>x?.[y]
 ```
 
 ### Unary expression folding
@@ -549,7 +561,7 @@ if (!!x) y;
 ```
 
 ```js Output
-if(x)y;
+x&&y;
 !x
 ```
 
@@ -557,7 +569,7 @@ if(x)y;
 
 **Mode:** `--minify-syntax`
 
-Optimizes if statements with constant conditions.
+Removes branches that are never taken, and turns `if` statements into expressions.
 
 ```ts Input
 if (true) x;
@@ -569,8 +581,46 @@ if (x) {} else y;
 ```js Output
 x;
 // removed
-if(x)a;
-if(!x)y;
+x&&a;
+x||y;
+```
+
+### Control flow optimization
+
+**Mode:** `--minify-syntax`
+
+Merges early exits, shortens loops, and removes the parts of `switch`, `try` and labeled statements that do nothing.
+
+```ts Input
+function f(x) { if (x) return a; return b; }
+function g(x) { if (!x) return; a(); }
+while (true) { if (done()) break; step(); }
+switch ("prod") { case "dev": a(); break; case "prod": b(); }
+try { a(); } catch (error) {} finally {}
+```
+
+```js Output
+function f(x){return x?a:b}
+function g(x){x&&a()}
+for(;!done();)step();
+b();
+try{a()}catch{}
+```
+
+### Call folding
+
+**Mode:** `--minify-syntax`
+
+Folds calls of built-in methods on constants. In a bundle, a call that returns a string stays, because such calls are used to hide a path from the bundler.
+
+```ts Input
+String.fromCharCode(65)
+f(...[a, b])
+```
+
+```js Output
+"A"
+f(a,b)
 ```
 
 ### Dead code elimination
@@ -638,7 +688,7 @@ if (condition) {
 ```
 
 ```js Output
-if(condition)doSomething();
+condition&&doSomething();
 ```
 
 ### TypeScript enum inlining
@@ -656,6 +706,43 @@ const x = Color.Red;
 const x=0;
 ```
 
+### Cross-module constant inlining
+
+**Mode:** `--minify-syntax`
+
+When bundling, inlines the short constants (numbers, booleans, `null`, `undefined`, strings of up to 3 characters) at the start of a file without imports, and folds the operators around them.
+
+```ts Input
+// flags.ts
+export const DEBUG = false;
+// index.ts
+import { DEBUG } from "./flags";
+console.log(DEBUG ? "debug" : "release");
+```
+
+```js Output
+console.log("release");
+```
+
+### Empty and identity function inlining
+
+**Mode:** `--minify-syntax`
+
+When bundling, replaces calls to a function declaration that is empty or only returns its argument. A file keeps its calls to `f` if it has `return f(x)` or passes the only parameter of a function to `f`, because some libraries look for those in `fn.toString()`.
+
+```ts Input
+function noop() {}
+function identity(x) {
+  return x;
+}
+noop(first());
+console.log(identity(second()));
+```
+
+```js Output
+first();console.log(second());
+```
+
 ### Pure annotation support
 
 **Mode:** Always active
@@ -665,6 +752,20 @@ Respects `/*@__PURE__*/` annotations for tree shaking (removing unused code).
 ```ts Input
 const x = /*@__PURE__*/ expensive();
 // If x is unused...
+```
+
+```js Output
+// removed entirely
+```
+
+A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-syntax`, only calls outside of functions are marked.
+
+```ts Input
+/*@__NO_SIDE_EFFECTS__*/
+function define(options) {
+  return register(options);
+}
+const unused = define({});
 ```
 
 ```js Output
@@ -903,18 +1004,18 @@ new Array(x, y)
 [x,y]
 ```
 
-### Single property object inlining
+### Object property inlining
 
 **Mode:** `--minify-syntax`
 
-Inlines property access for objects with a single property.
+Inlines property access on an object literal.
 
 ```ts Input
-({fn: () => console.log('hi')}).fn
+({a: 1, b: 2}).a
 ```
 
 ```js Output
-() => console.log('hi')
+1
 ```
 
 ### String charCodeAt constant folding
@@ -1023,7 +1124,7 @@ console.log(1),console.log(2),console.log(3);
 
 **Mode:** `--minify-syntax`
 
-Merges expressions before return with comma operator.
+Merges expressions before return with comma operator. A `return` of a call is only merged with other calls, because some libraries look for it in `fn.toString()`.
 
 ```ts Input
 console.log(x);
@@ -1046,7 +1147,7 @@ throw new Error();
 ```
 
 ```js Output
-throw(console.log(x),new Error());
+throw console.log(x),Error();
 ```
 
 ### TypeScript enum cross-module inlining
@@ -1096,7 +1197,7 @@ Uses expression body syntax when an arrow function only returns a value.
 
 ```js Output
 () => x
-a => a + 1
+(a) => a + 1
 ```
 
 ### Object property shorthand
@@ -1166,6 +1267,21 @@ void 0;
 void 0;
 ```
 
+## Assumptions
+
+`--minify-syntax` assumes that:
+
+- Built-ins such as `String.fromCharCode` and the array iterator are not replaced.
+- Reading a global variable twice gives the same value, and reading a standard one such as `window` does not throw outside of a `try`.
+- Converting a value to a string does not assign to a variable of the code that converts it.
+- No value is `document.all`, which is loosely equal to `null`.
+
+## Libraries that read function source
+
+Elysia decides how to call a handler from its `toString()`. If it is installed in a `node_modules` folder above an entry point or in or above the working directory, Bun leaves the branches, calls and dead code in functions as `bun run` has them, and does not inline across files. The output is slightly larger, and `--keep-names` skips the default values of a destructuring pattern in a function, and a function whose only use starts a `return`. HTML entry points do not count.
+
+When it is not installed there, code that uses Elysia fails to build with `--minify-syntax` or `--keep-names`: install it in one of those folders, even if it is external. Importing only its types or `t` does not count, and neither does code that only an HTML file imports. An optional `import()` that a bundle cannot resolve is a warning.
+
 ## Keep Names
 
 To keep original function and class names for debugging while minifying identifiers, use the `--keep-names` flag:
@@ -1187,7 +1303,9 @@ await Bun.build({
 });
 ```
 
-`--keep-names` preserves the `.name` property on functions and classes while still minifying the identifiers themselves.
+`--keep-names` preserves the `.name` property on functions and classes while still minifying the identifiers themselves. It also applies without minification, when Bun renames a function or class because another file in the bundle uses the same name.
+
+Bun sets each changed name with `Object.defineProperty` or `Reflect.defineProperty`. This makes the output larger, and the call runs each time the function or class is created.
 
 ## Combined Example
 

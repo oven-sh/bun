@@ -325,11 +325,15 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
   "compilerOptions": {
     "paths": {
       "config": ["./config.ts"], // map specifier to file
-      "components/*": ["components/*"] // wildcard matching
+      "components/*": ["./components/*"] // wildcard matching
     }
   }
 }
 ```
+
+A `tsconfig.json` inherits `paths` and its other options through [`extends`](https://www.typescriptlang.org/tsconfig#extends), which takes a path, a package name, or an array of them. If a base config is missing, `bun build` warns and `bun run` continues without it. A `baseUrl` inherited from a package hides an installed package only with a TypeScript file.
+
+Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.
 
 Bun also supports [Node.js-style subpath imports](https://nodejs.org/api/packages.html#subpath-imports) in `package.json`, where mapped paths must start with `#`. TypeScript and editors resolve these too, and you can use both mechanisms together.
 
@@ -386,7 +390,7 @@ import ResizeWorker from "./resize.ts?worker";
 const worker = new ResizeWorker({ name: "resize" });
 ```
 
-These work in `bun run` and `bun test`. `bun build` doesn't resolve import paths that have a query string.
+These work in `bun run` and `bun test`. `bun build` reports an error for them. It ignores any other `?query` or `#hash` to find the file, and bundles one copy of the module for each. The development server has one module for each file, so it reports an error for a `#hash`.
 
 ---
 

@@ -559,6 +559,21 @@ fn analyze_with_host<'s>(
                 TreeChange::Unchanged => {}
             }
         }
+        let defined_this = fold.list_defined_this(&tree.hir, &bound);
+        if !fold.names_in_place().is_empty() || !defined_this.is_empty() {
+            let mut request = TransformRequest {
+                path,
+                hir: &mut tree.hir,
+                bound: &bound,
+                analysis: &analysis,
+                settings,
+                import_meta_main: file.import_meta_main,
+            };
+            let change = host.write_defined_paths(arena, atoms, &mut request, &defined_this);
+            if change != TreeChange::Unchanged {
+                continue;
+            }
+        }
         if !tree.hir.known_evaluations.is_empty()
             && !std::mem::replace(&mut are_evals_settled, true)
         {
@@ -627,6 +642,7 @@ fn resolve_macro_import(
         directory: &context.host.directory_of(importer),
         kind: CodeImportKind::Import,
         form: CodeImportForm::Macro,
+        attributes: &[],
     };
     match context.host.resolve_code(&request) {
         HostResolution::Unclaimed => {}

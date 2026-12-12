@@ -399,7 +399,10 @@ impl<'a, 's> TreeWriter<'a, 's> {
             .source_range_of(loc, NodeShape::Other)
             .unwrap_or((last, last));
         let name = self.name_of(reference);
-        self.file.expr(ExprKind::Ident(name), start, end)
+        let identifier = self.file.expr(ExprKind::Ident(name), start, end);
+        self.file
+            .add_flags(identifier, bun_sema::hir::ExprFlags::REPLACED_BY_PARSER);
+        identifier
     }
 
     pub(super) fn any_type(&mut self, position: u32) -> TypeNodeId {

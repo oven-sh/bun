@@ -362,7 +362,7 @@ torn.js required threw SyntaxError: Export named 'twice' cannot be resolved due 
 of a package threw SyntaxError: "broken-files-behind-computed-name/node_modules/pkg/configs/base.json" could not be parsed as json
 of a package, required threw SyntaxError: "broken-files-behind-computed-name/node_modules/pkg/configs/base.json" could not be parsed as json
 #### this-at-the-top-of-a-module/main.mjs
-// The language says `undefined` at the top of a module. `bun run` writes `exports` there in a file without ES module syntax, whatever its name, and `null` in a file with it: an object either way.
+// The language says `undefined` at the top of a module. `bun run` writes `exports` there in a file without ES module syntax, whatever its name.
 console.log("entry alone", typeof this);
 await import("./alone.mjs");
 await import("./typed.mts");
@@ -402,11 +402,11 @@ console.log("typed", typeof this);
 #### this-at-the-top-of-a-module/with-an-export.mjs
 export {}; console.log("with an export", typeof this);
 #### this-at-the-top-of-a-module prints
-entry alone object
+entry alone undefined
 alone object
 typed object
-beside import.meta string object
-with an export object
+beside import.meta string undefined
+with an export undefined
 tested something false object
 in an arrow object
 a package of modules object
@@ -463,9 +463,9 @@ import "./module-36.js";
 import "./module-37.js";
 import "./module-38.js";
 import "./module-39.js";
+import "./module-40.js";
 import "./script-00.js";
 import "./script-01.js";
-import "./script-02.js";
 import "./script-03.js";
 import "./script-04.js";
 import "./script-05.js";
@@ -723,6 +723,12 @@ function typeOfThis() { return typeof this; }
 let stored;
 try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
 (globalThis.kinds ??= []).push("module-39 " + typeOfThis() + " " + stored);
+#### kind-of-a-file-behind-defines/module-40.js
+if (process.env?.NODE_ENV !== "production") { require("node:path"); }
+function typeOfThis() { return typeof this; }
+let stored;
+try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
+(globalThis.kinds ??= []).push("module-40 " + typeOfThis() + " " + stored);
 #### kind-of-a-file-behind-defines/script-00.js
 if (process.env.NODE_ENV === "production") { require("node:path"); }
 function typeOfThis() { return typeof this; }
@@ -735,12 +741,6 @@ function typeOfThis() { return typeof this; }
 let stored;
 try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
 (globalThis.kinds ??= []).push("script-01 " + typeOfThis() + " " + stored);
-#### kind-of-a-file-behind-defines/script-02.js
-if (process.env?.NODE_ENV !== "production") { require("node:path"); }
-function typeOfThis() { return typeof this; }
-let stored;
-try { undeclared = 1; stored = "stored"; delete globalThis.undeclared; } catch (error) { stored = error.name; }
-(globalThis.kinds ??= []).push("script-02 " + typeOfThis() + " " + stored);
 #### kind-of-a-file-behind-defines/script-03.js
 if (globalThis.process.env.NODE_ENV !== "production") { require("node:path"); }
 function typeOfThis() { return typeof this; }
@@ -886,9 +886,9 @@ module-36 undefined ReferenceError
 module-37 undefined ReferenceError
 module-38 undefined ReferenceError
 module-39 undefined ReferenceError
+module-40 undefined ReferenceError
 script-00 object stored
 script-01 object stored
-script-02 object stored
 script-03 object stored
 script-04 object stored
 script-05 object stored

@@ -95,11 +95,6 @@ impl MemberList {
     }
 
     #[inline]
-    pub fn first(&self) -> Option<&[u8]> {
-        self.get(0)
-    }
-
-    #[inline]
     pub fn iter(&self) -> MemberListIter<'_> {
         MemberListIter { list: self, i: 0 }
     }
@@ -171,6 +166,8 @@ pub struct Pragma {
     /// - tsconfig.json's `compilerOptions.jsx` (`react-jsx` or `react-jsxdev`)
     pub development: bool,
     pub parse: bool,
+    /// Like `parse`, set just before parsing. Only a build asks for it, never a tsconfig.json.
+    pub preserve: bool,
     pub side_effects: bool,
 }
 
@@ -186,6 +183,7 @@ impl Default for Pragma {
             package_name: Cow::Borrowed(b"react"),
             development: true,
             parse: true,
+            preserve: false,
             side_effects: false,
         }
     }
@@ -208,6 +206,7 @@ impl Pragma {
         // `runtime` selects classic vs automatic emission; `development`
         // selects `jsx` vs `jsxDEV`. Both shape transpiled output.
         hasher.update(&[self.runtime as u8, self.development as u8]);
+        hasher.update(&[self.side_effects as u8]);
     }
 
     pub fn import_source(&self) -> &[u8] {

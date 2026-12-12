@@ -10,6 +10,10 @@ import { expectType } from "../utilities";
 import text from "./template.html" with { type: "text" };
 expectType(text).is<string>();
 
+import bytes, * as bytesModule from "./logo.png" with { type: "bytes" };
+expectType(bytes).is<Uint8Array<ArrayBuffer>>();
+expectType(bytesModule.default).is<Uint8Array<ArrayBuffer>>();
+
 import path from "./logo.svg" with { type: "file" };
 expectType(path).is<string>();
 

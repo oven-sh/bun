@@ -21,14 +21,15 @@ mod removed_by_bun_run;
 mod run_order;
 mod string_affixes;
 
+pub(crate) use children::push_parameter_decorators;
 pub use children::{TreeNode, push_children};
 pub use data_literals::data_value_of;
 pub(crate) use dead_code::mark_nodes_below;
 pub(crate) use evaluate::is_exact_power;
 use evaluate::{Evaluator, Value};
 pub use inputs::{
-    Define, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, PathInPlace,
-    RuntimeValueKind, StoredByMocks,
+    Define, DefineOfParser, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions,
+    NAME_OF_IMPORT_META, PathInPlace, RuntimeValueKind, StoredByMocks,
 };
 pub use known_sets::KnownSets;
 pub(crate) use known_sets::outermost_cast;
@@ -189,8 +190,6 @@ pub struct Decisions<'s> {
     is_decided: NodeBits<'s>,
     constants: &'s [FoldedConstant],
     is_constant: NodeBits<'s>,
-    strings_and_numbers_of_bun_run_alone: NodeBits<'s>,
-    strings_and_numbers_under_minify_syntax: NodeBits<'s>,
     folded_with: FoldInputs<'s>,
     specifiers: &'s [(ExprId, ImportSpecifier)],
     paths_from_own_directory: &'s [ExprId],
@@ -323,26 +322,6 @@ impl<'s> Decisions<'s> {
         }
         let found = self.find_folded_constant(expr);
         found.is_some_and(|entry| entry.is_known_to_bun_run)
-    }
-
-    pub fn is_string_or_number_in_bun_run(&self, hir: &File<'_>, expr: ExprId) -> bool {
-        match self.constant(hir, expr) {
-            FoldedValue::Constant(constant) | FoldedValue::ConstantOutsideDeadZone(constant) => {
-                matches!(constant, Constant::String(_) | Constant::Number(_))
-                    && self.is_constant_in_bun_run(hir, expr)
-            }
-            FoldedValue::Unknown => self.strings_and_numbers_of_bun_run_alone.has(expr.idx()),
-        }
-    }
-
-    pub fn is_string_or_number_under_minify_syntax(&self, hir: &File<'_>, expr: ExprId) -> bool {
-        match self.constant(hir, expr) {
-            FoldedValue::Constant(constant) | FoldedValue::ConstantOutsideDeadZone(constant) => {
-                matches!(constant, Constant::String(_) | Constant::Number(_))
-                    && self.is_constant_under_minify_syntax(hir, expr)
-            }
-            FoldedValue::Unknown => self.strings_and_numbers_under_minify_syntax.has(expr.idx()),
-        }
     }
 
     pub fn specifier(&self, argument: ExprId) -> ImportSpecifier {

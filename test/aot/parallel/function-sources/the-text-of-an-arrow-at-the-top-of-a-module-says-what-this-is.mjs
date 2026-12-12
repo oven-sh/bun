@@ -1,4 +1,4 @@
-// `this` at the top of a file is no `this` of a function: it is null in a file with import or export, as under `bun run`, and the text of an arrow says so.
+// `this` at the top of a file is no `this` of a function: it is undefined in a file with import or export, as under `bun run`, and the text of an arrow says so.
 // Until then the text held `this`, which is the global object where the text is evaluated again.
 import { basename } from "node:path";
 const again = text => (0, eval)("(" + text + ")");

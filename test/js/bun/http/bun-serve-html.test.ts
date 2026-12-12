@@ -212,7 +212,7 @@ console.log("How...dashing?");
           "let count = 0;\\n      const button = document.getElementById('counter');\\n      button.addEventListener('click', () => {\\n        count++;\\n        button.textContent = \`Click me: \${count}\`;\\n      });",
           "import './script.js';\\n      // Additional dashboard-specific code could go here\\n      console.log(\\"How...dashing?\\")"
         ],
-        "mappings": ";AACM,IAAI,QAAQ;AACZ,IAAM,SAAS,SAAS,eAAe,SAAS;AAChD,OAAO,iBAAiB,SAAS,MAAM;AAAA,EACrC;AAAA,EACA,OAAO,cAAc,aAAa;AAAA,CACnC;;;ACHD,QAAQ,IAAI,gBAAgB;",
+        "mappings": ";AACM,IAAI,QAAQ;AACZ,IAAM,SAAS,SAAS,eAAe,SAAS;AAChD,OAAO,iBAAiB,SAAS,MAAM;AAAA,EACrC;AAAA,EACA,OAAO,cAAc,aAAa;AACpC,CAAC;;;ACHD,QAAQ,IAAI,gBAAgB;",
         "debugId": "<debug-id>",
         "names": []
       }"
@@ -234,7 +234,7 @@ console.log("How...dashing?");
   {
     const css = await (await fetch(cssSrc!)).text();
     /* the order of the properties may change because we made add more handlers to DeclarationHandler which changes the order in which they are flushed, but semantically it should be the same */
-    expect(css).toMatchInlineSnapshot(`
+    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
 "/* styles.css */
 .container {
   text-align: center;
@@ -257,6 +257,7 @@ button:hover {
   color: #fff;
   background: #000;
 }
+/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   }
@@ -348,8 +349,10 @@ export default p;
     const cssResponse = await fetch(`http://${hostname}:${port}/chunk-${hash}.css`);
     expect(cssResponse.status).toBe(200);
     const css = await cssResponse.text();
+    const map = await (await fetch(`${cssResponse.url}.map`)).json();
+    expect(map.sources).toEqual(["styles.css"]);
     // the base64 encoding of "LMAO OOGA BOOGA"
-    expect(css).toMatchInlineSnapshot(`
+    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
 "/* styles.css */
 .text-file-content {
   content: url("data:text/plain;base64,TE1BTyBPT0dBIEJPT0dB");
@@ -357,6 +360,7 @@ export default p;
   white-space: pre;
   font-family: monospace;
 }
+/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   });
@@ -1730,6 +1734,28 @@ test.concurrent(
       }),
       exitCode: 0,
     });
+  },
+);
+
+test.concurrent.each(["false", "{ hmr: false }"])(
+  "a CSS syntax error outside of node_modules is reported with development: %s",
+  async development => {
+    using dir = tempDir("bun-serve-html-css-syntax-error", {
+      "own.html": `<link rel="stylesheet" href="./own.css">`,
+      "own.css": `a { color red }`,
+      "package.html": `<link rel="stylesheet" href="./node_modules/pkg/index.css">`,
+      "node_modules/pkg/index.css": `a { color blue }`,
+      "serve.ts": /*ts*/ `
+      import own from "./own.html";
+      import pkg from "./package.html";
+
+      using server = Bun.serve({ port: 0, development: ${development}, routes: { "/own": own, "/pkg": pkg } });
+      console.log((await fetch(server.url + "own")).status, (await fetch(server.url + "pkg")).status);
+    `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir);
+    expect(stderr.match(/Unexpected token: \w+/g)).toEqual(["Unexpected token: red"]);
+    expect({ stdout, exitCode }, stderr).toEqual({ stdout: "500 200", exitCode: 0 });
   },
 );
 

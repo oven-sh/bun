@@ -11,6 +11,8 @@ pub use error::{Error, Result};
 
 #[path = "Chunk.rs"]
 pub mod chunk;
+#[path = "InputSourceMap.rs"]
+pub mod input_source_map;
 #[path = "InternalSourceMap.rs"]
 pub mod internal_source_map;
 #[path = "LineOffsetTable.rs"]
@@ -19,6 +21,7 @@ pub mod line_offset_table;
 pub mod mapping;
 #[path = "ParsedSourceMap.rs"]
 pub mod parsed_source_map;
+pub mod url;
 
 pub use bun_base64::vlq;
 pub use vlq::VLQ;
@@ -37,6 +40,7 @@ unsafe impl Sync for ParsedSourceMap {}
 pub use bun_core::Ordinal;
 
 pub use chunk::Chunk;
+pub use input_source_map::InputSourceMap;
 pub use internal_source_map::InternalSourceMap;
 
 // ── leaf types that compile cleanly today ─────────────────────────────────
@@ -728,15 +732,9 @@ impl SourceMapPieces {
 
             let potential_start_of_run = current;
 
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-
-            if current < mappings.len() {
-                let c = mappings[current];
-                if c != b',' && c != b';' {
-                    current = decode_vlq_assume_valid(mappings, current).start;
-                }
+            // Skip over the original position and name, if present
+            while !matches!(mappings.get(current), None | Some(b',' | b';')) {
+                current += 1;
             }
 
             if current < mappings.len() && mappings[current] == b',' {
@@ -1087,6 +1085,24 @@ pub fn append_source_map_chunk<'a>(
     // Then append everything after that without modification.
     j.push_static(source_map);
     Ok(())
+}
+
+/// Like [`append_source_map_chunk`], for one mapping that only has a generated position.
+pub fn append_null_mapping(
+    j: &mut bun_core::string_joiner::StringJoiner<'_>,
+    prev_end_state: SourceMapState,
+    start_state: SourceMapState,
+) {
+    let mut mapping = vec![b';'; start_state.generated_line.max(0) as usize];
+    let mut column = start_state.generated_column;
+    if mapping.is_empty() {
+        column -= prev_end_state.generated_column;
+        if j.last_byte() != b';' {
+            mapping.push(b',');
+        }
+    }
+    mapping.extend_from_slice(VLQ::encode(column).slice());
+    j.push_owned(mapping.into_boxed_slice());
 }
 
 /// Always returns UTF-8.

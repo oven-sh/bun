@@ -200,7 +200,9 @@ impl Declarations<'_, '_> {
             let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
             let is_decorator =
                 |modifier: ModifierId| matches!(hir[modifier].kind, ModifierKind::Decorator(_));
-            if has_legacy_decorators || !class.modifiers.iter().any(is_decorator) {
+            let are_dropped = has_legacy_decorators
+                && matches!(self.bound.class_owner[index], ClassOwner::Expr(_));
+            if are_dropped || !class.modifiers.iter().any(is_decorator) {
                 continue;
             }
             let scope = declarations.symbol_scopes[inner.idx()];

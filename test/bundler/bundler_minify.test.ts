@@ -1,6 +1,146 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import mangleCases from "./esbuild/mangle-cases";
 import { itBundled, type BundlerTestInput } from "./expectBundled";
+
+describe("minified syntax", () => {
+  const transpiler = new Bun.Transpiler({
+    loader: "jsx",
+    target: "browser",
+    inline: true,
+    minify: { syntax: true, whitespace: true },
+    tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "h" } },
+  });
+  const minify = (code: string) => transpiler.transformSync(code).trim();
+
+  test.each(
+    Object.entries({
+      ...mangleCases,
+      Numbers: [
+        ["x = [100, 1000, 1200, 12000, 1e21, 1.5e100]", "x=[100,1e3,1200,12e3,1e21,15e99];"],
+        ["x = [0.5, -0.01, 0.001, 0.0001, 0.00012, 1.5, 5e-324]", "x=[.5,-.01,.001,1e-4,12e-5,1.5,5e-324];"],
+        ["x = [999999999999, 1000000000001, 0xffff0000ffff0000]", "x=[999999999999,0xe8d4a51001,0xffff0000ffff0000];"],
+        ["x = [2 ** 64, 1.7976931348623157e308]", "x=[18446744073709552e3,17976931348623157e292];"],
+        ["x = [0..a, 1001..a, 1000..a, 0.5.a, 1000000000001..a]", "x=[0 .a,1001 .a,1e3.a,.5.a,0xe8d4a51001.a];"],
+        ["x = a ? 0.5 : 1000 in b", "x=a?.5:1e3 in b;"],
+      ],
+      // Libraries find the parameters and the body in `fn.toString()` by the parentheses
+      ArrowParameters: [["x = [a => b(a), async (a) => b(a)]", "x=[(a)=>b(a),async(a)=>b(a)];"]],
+      OptionalChainOnNull: [
+        ["x = [undefined?.a, null?.[a].b(c), null?.(a).b]", "x=[void 0,void 0,void 0];"],
+        ["x = (a(), null)?.b.c", "x=(a(),void 0);"],
+        ["x = (null?.a).b", "x=(void 0).b;"],
+      ],
+      JSXSpread: [["x = <a b {...null} {...{ c }} {...d} />", `x=h("a",{b:!0,c,...d});`]],
+      FoldAfterInlining: [
+        ["x = () => { let dev = false; return dev ? a() : b() }", "x=()=>b();"],
+        ["x = () => { let dev = true; if (!dev) a() }", "x=()=>{};"],
+        ["x = () => { let n = 1; return a(`<${n + 2}>`) }", `x=()=>a("<3>");`],
+      ],
+      // A bookmarklet that evaluates to a string replaces the page
+      ArrowCallStays: [["(() => { a.b = 'c' })()", `(()=>{a.b="c"})();`]],
+      NoNewTailCalls: [["x = () => { try { return a() } finally {} }", "x=()=>{try{return a()}finally{}};"]],
+    }),
+  )("%s", (_, cases) => {
+    expect(cases.map(([input]) => [input, minify(input)])).toEqual(cases);
+  });
+
+  test.each([
+    "a = {}; return a != null ? (a.b?.c).d : undefined",
+    "return a != null ? (0, a.b)() : undefined",
+    "a != null && a.b(log(1)); return a == null ? undefined : /* @__PURE__ */ a.b(log(2)), 0",
+    "a = { b() { return this === a } }; return [(a != null ? a.b : undefined)(), (b ? a.b : a.b)``, (() => a.b)()()]",
+    "a = { b: 1 }; delete (a != null ? a.b : undefined); delete (b ? a.b : a.b); delete (() => a.b)(); return a",
+    "return (() => a?.b)?.().c",
+    "return [undefined]?.[0].a",
+    "return typeof (a ? unbound : unbound)",
+    "return a ? typeof unbound : typeof (0, unbound)",
+    "return 1 / (a ? 0 : -0)",
+    "with ({ get a() { return log(1) } }) return [a ? a : b, a === null || a === undefined]",
+    "with ({ Boolean: () => 1 }) return Boolean(a)",
+    "(() => eval('var a = 1'))(); return a",
+    "try { (() => document)() } catch { return 1 }",
+    "a = (() => class {})(); return a.name",
+    "a = '1'; return a + 1n === 11n",
+    "return [Boolean(...[], 0, log(1)), Boolean(...''), Number(1n), /a/ig.toString(), String.fromCharCode(233, 0xd800)]",
+    "return { ...{ a: 1, get b() { return this.a } } }",
+    "a = { get c() { b = 1 } }; const d = b; if (a) log({ ...a, d })",
+    "a = { __proto__: { c: 1 }, ...{ m() { return super.c } }, ...{ [b]() { return eval('super.c') } } }; return [a.m(), a[b]()]",
+    "return [{ ['__proto__']: 1 }, { ...{ __proto__: { a: 1 } } }.a, { '01': 1, '-0': 2, [-1]: 3, [`a-b`]: 4, ['a' + 'b']: 5 }]",
+    "let __proto__ = null; return typeof { __proto__, a: __proto__ }.toString",
+    "const c = 'a-b'; return [{ [c]: class {} }[c].name, { ['d']: () => {} }.d.name, { e: function () {}, f: 1 }.e.name]",
+    "new class { ['constructor']() { log(1) } static ['constructor'] = 1 }",
+    "return Object.keys(new class { ['#constructor'] = 1; static ['#constructor']() {} })",
+    "(async () => { ({ then: () => log(1) }).valueOf() })()",
+    "for (;;) { if (g().next().done) break; function* g() {} }",
+    "for (;;) { if (log(a = () => c) > 1) break; let c = 1; log(a()) }",
+    "a = 'b' in {} || 1; for (; log(a) < 2; );",
+    "var c = 'b' in {}, d = () => 'b' in {}; for (; log(c) < 2; ) log(d())",
+    "if (g().next().value) return; log(1); function* g() {}",
+    "switch (a) { case undefined: c = 1; break; var c } return 'c' in globalThis",
+    "switch (a) { case 1: let c; break; default: return typeof c }",
+    "switch (a) { case typeof c: let c }",
+    "for (a of [1, 2]) switch (a) { case 1: if (a) break; log(0); break; default: log(a) }",
+    "try { throw 1 } catch (c) { var c = 2 } return c",
+    "try { throw 1 } catch (c) { return eval('c') }",
+    "(function () { try { class C extends a {} } catch { log(1) } })(); return 2",
+    "try { return Boolean(class extends a {}) } catch { return false }",
+    "try { const C = class extends a {}; return C ? 'yes' : 'no' } catch { return 'no' }",
+    "if (a) x: for (;;) { if (b) break x } else log(1)",
+    "return [null?.a[(0, 'b')], undefined?.()[true && 'b'].c()]",
+    "for (const g of [async function* () { return void log(0) }, async function* () { if (!a) return; return 1 }]) g().next().then(() => log(g === b)), b = g",
+  ])("means the same: %s", async body => {
+    async function run(code: string) {
+      const log: unknown[] = [];
+      try {
+        log.push(
+          new Function(`${code}; return f`)()((value: unknown) => log.push(typeof value === "function" || value)),
+        );
+      } catch (error) {
+        log.push((error as Error).name);
+      }
+      await new Promise(setImmediate);
+      return log;
+    }
+    const code = `function f(log, a, b) { ${body} }`;
+    const expected = await run(code);
+    expect(expected).not.toContain("SyntaxError");
+    expect(await run(minify(code))).toEqual(expected);
+  });
+
+  test.each([
+    ["if (a === #) return #;", 4999],
+    ["if (a === #) return log(#);", undefined],
+    ["if (a === #) return; log(#);", undefined],
+    ["if (a === #) return 1;", 1],
+  ])("a long run of `%s` does not nest deeply", (statement, expected) => {
+    const body = Array.from({ length: 5000 }, (_, i) => statement.replaceAll("#", String(i))).join("");
+    const code = minify(`function f(log, a) { ${body} return a + 1 }`);
+    expect(code.split(/[?{]/).length).toBeLessThan(300);
+    expect(new Function(`${code}; return f`)()(() => {}, 4999)).toBe(expected);
+  });
+
+  test.each([
+    "if (a === #) return 1;",
+    "if (a === #) {} else ",
+    "if (a === #) b = 1; else ",
+    "if (!a[#]) b = #; else ",
+    "a === # ? b = 1 : ",
+  ])("a long chain of `%s` does not become one expression", link => {
+    const body = Array.from({ length: 200 }, (_, i) => link.replaceAll("#", String(i))).join("");
+    const code = minify(`function f(a, b) { ${body} b = 2; b() }`);
+    expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
+  });
+
+  test("a spread stays if it has more items than a call can have arguments", () => {
+    expect(minify(`f(...[${Buffer.alloc(2 * 65536, "0,")}])`).slice(0, 8)).toBe("f(...[0,");
+  });
+
+  test("is not what bun run does", () => {
+    const code = `function f(a) {\n  while (a)\n    if (typeof a === "string")\n      a = (() => Boolean(a ? a : 0.5))();\n  a();\n  a();\n  return;\n}\n`;
+    expect(new Bun.Transpiler({ loader: "js", target: "bun" }).transformSync(code)).toBe(code);
+  });
+});
 
 describe("bundler", () => {
   // A direct eval at the top level of a file the bundler wraps in a CommonJS
@@ -370,6 +510,173 @@ describe("bundler", () => {
     minifyIdentifiers: false, // Don't minify identifiers to make testing easier
     keepNames: true,
     target: "bun",
+  });
+  const keptNames = /* js */ `
+    const log = (...values) => console.log(values.map(value => value.name).join());
+    log(hoisted, hoisted(), function named() {}, class Named {}, new function Ctor() {}().constructor);
+    function hoisted() { "use strict"; return afterReturn; function afterReturn() {} }
+
+    const arrow = () => {}, Anonymous = class extends class {} {};
+    let assigned, or, and = 1, nullish;
+    assigned = () => {}, or ||= function () {}, and &&= class {}, nullish ??= async () => {};
+    log(arrow, Anonymous, assigned, or, and, nullish);
+
+    var [item = () => {}] = [], { shorthand = () => {}, key: value = class {} } = {};
+    log(item, shorthand, value);
+    [item = function* () {}] = [], { shorthand = class {}, key: value = () => {} } = {};
+    ((param = () => {}) => log(item, shorthand, value, param))();
+
+    class Fields { static own = { name: this.name }; #private = () => {}; public = this.#private }
+    class OwnName { static get name() { return "getter" } }
+    function once() { const single = () => {}; return single }
+    function id(x) { return x }
+    const unnamed = id(() => {});
+    { log(Fields.own, new Fields().public, OwnName, once(), unnamed, block); function block() {} }
+  `;
+  const keptNamesStdout = [
+    "hoisted,afterReturn,named,Named,Ctor",
+    "arrow,Anonymous,assigned,or,and,nullish",
+    "item,shorthand,value",
+    "item,shorthand,value,param",
+    "Fields,#private,getter,single,,block",
+  ].join("\n");
+  for (const minify of [false, true]) {
+    for (const splitting of [false, true]) {
+      itBundled(`minify/KeepNames${minify ? "Minified" : "Collisions"}${splitting ? "Splitting" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import a, { Object } from "./a.js";
+            import b from "./b.js";
+            const c = await import("./c.js");
+            console.log(a.name, b.name, c.default.name, Object.name);
+          `,
+          "/a.js": keptNames + `export default function () {} export function Object() {}`,
+          "/b.js": keptNames + `export default class {}`,
+          "/c.js": keptNames + `export default () => {}`,
+        },
+        outdir: "/out",
+        splitting,
+        target: "bun",
+        keepNames: true,
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: { file: "/out/entry.js", stdout: (keptNamesStdout + "\n").repeat(3) + "default default default Object" },
+      });
+    }
+  }
+  itBundled("minify/KeepNamesNoBundle", {
+    files: { "/entry.js": keptNames },
+    bundling: false,
+    keepNames: true,
+    minifySyntax: true,
+    minifyIdentifiers: true,
+    run: { stdout: keptNamesStdout },
+  });
+  for (const bundling of [true, false]) {
+    itBundled(`minify/KeepNamesToStringIsSelfContained${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          export var Object = null;
+          function worker() {
+            const arrow = () => {};
+            function inner() {}
+            return [arrow.name, inner.name, class Local {}.name];
+          }
+          class Processor {}
+          const elsewhere = value => new Function("return " + value)();
+          console.log(worker.name, ...elsewhere(worker)(), elsewhere(Processor).name);
+        `,
+      },
+      bundling,
+      keepNames: true,
+      minifySyntax: true,
+      minifyIdentifiers: true,
+      run: { stdout: "worker arrow inner Local Processor" },
+    });
+  }
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`minify/KeepNamesOfHoistedFunctions_${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./cycle.js";
+          console.log(Object.freeze(frozen).name, replaced.name, custom.name);
+          replaced = null;
+          const unused = [1, 2];
+          function frozen() {}
+          function replaced() {}
+          export function inCycle() {}
+          export function custom() {}
+          for (const key of [0, 1]) {
+            switch (key) {
+              default:
+                console.log(Object.freeze(inCase).name);
+              case 2:
+                function inCase() {}
+                break;
+              case 1:
+                console.log(inCase.name);
+            }
+          }
+          switch (process.pid) {
+            default:
+              console.log(inDefault.name);
+              function inDefault() {}
+          }
+        `,
+        "/cycle.js": /* js */ `
+          import { inCycle, custom } from "./entry.js";
+          console.log(Object.freeze(inCycle).name);
+          Object.defineProperty(custom, "name", { value: "mine" });
+        `,
+      },
+      format,
+      minifyIdentifiers: true,
+      minifyWhitespace: true,
+      keepNames: true,
+      run: { stdout: "inCycle\nfrozen replaced mine\ninCase\ninCase\ninDefault" },
+    });
+  }
+  itBundled("minify/KeepNamesAddsNoPluginFrame", {
+    files: {
+      "/entry.js": /* js */ `
+        function plugin() { return new Error().stack; }
+        function other() { return [plugin()]; }
+        console.log(plugin.name, other()[0].match(/at (plugin|other) /g).join().trim());
+      `,
+    },
+    target: "bun",
+    minifyIdentifiers: true,
+    keepNames: true,
+    run: { stdout: "plugin at other" },
+  });
+  itBundled("minify/KeepNamesInCycleOfOutputFiles", {
+    files: {
+      "/entry.js": /* js */ `
+        import "./cycle.js";
+        export function frozen() {}
+        function replaced() {}
+        export function replace() { replaced = null; }
+        console.log(Object.isFrozen(frozen), replaced);
+      `,
+    },
+    runtimeFiles: {
+      "/cycle.js": /* js */ `
+        import { frozen, replace } from "./out.js";
+        Object.freeze(frozen);
+        replace();
+      `,
+    },
+    external: ["*"],
+    minifyIdentifiers: true,
+    keepNames: true,
+    run: { stdout: "true null" },
+  });
+  itBundled("minify/KeepNamesAddsNothingWithoutRenaming", {
+    files: { "/entry.js": `export function f() { const g = () => {}; class C {} return [g, C, function h() {}] }` },
+    keepNames: true,
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("name"),
   });
   itBundled("minify/KeepNamesWithMinifyIdentifiers", {
     files: {
@@ -1399,8 +1706,8 @@ describe("bundler", () => {
       "e2 instanceof Error",
       'e1.message === "with new"',
       'e2.message === "without new"',
-      'typeof e1.stack === "string"',
-      'typeof e2.stack === "string"',
+      'typeof e1.stack == "string"',
+      'typeof e2.stack == "string"',
       "withNew.constructor === withoutNew.constructor",
     ],
     minifySyntax: true,
@@ -1584,14 +1891,14 @@ describe("bundler", () => {
       "JSON.stringify(a1) === JSON.stringify(a2)",
       "a1.constructor === a2.constructor",
       "sparse.length === 5",
-      "0 in sparse === !1",
+      "!(0 in sparse)",
       'JSON.stringify(sparse) === "[null,null,null,null,null]"',
       "a3.length === a4.length && a3.length === 3 && a3[0] === void 0",
       "a5.length === 5",
-      "0 in a5 === !1",
-      "typeof o1 === typeof o2",
+      "!(0 in a5)",
+      "typeof o1 == typeof o2",
       "o1.constructor === o2.constructor",
-      "typeof f1 === typeof f2",
+      "typeof f1 == typeof f2",
       "f1() === f2()",
       "r1.source === r2.source",
       "r1.flags === r2.flags",
@@ -1630,7 +1937,7 @@ describe("bundler", () => {
     onAfterBundle(api) {
       const file = api.readFile("out.js");
       expect(normalizeBunSnapshot(file)).toMatchInlineSnapshot(
-        `"console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x==="string");console.log(x==="undefined");console.log(y==="undefined");console.log(typeof x==="undefinedx");"`,
+        `"console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x<"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x>"u");console.log(typeof x=="string");console.log(x==="undefined");console.log(y==="undefined");console.log(typeof x=="undefinedx");"`,
       );
     },
   });
@@ -1731,9 +2038,9 @@ describe("bundler", () => {
     minifyIdentifiers: false,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
-      // Bare `return;` and `return undefined;` (normalized to `return;`) stay as blocks.
-      expect(code).toMatch(/bare = \(x\) => \{\s*return;?\s*\}/);
-      expect(code).toMatch(/undef = \(x\) => \{\s*return;?\s*\}/);
+      // Bare `return;` and `return undefined;` leave an empty block.
+      expect(code).toContain("bare = (x) => {}");
+      expect(code).toContain("undef = (x) => {}");
       // Function declarations are never rewritten into arrows.
       expect(code).toContain("function fn(a)");
     },
@@ -1821,11 +2128,7 @@ describe("bundler", () => {
     },
   });
 
-  // The collapse is gated on bundling, so minify-syntax alone (no bundle) must
-  // keep the block body. The runtime transpiler (`bun run`/`bun test`) forces
-  // minify-syntax on for bun targets but never bundles, so collapsing here
-  // would change `Function.prototype.toString()` output at runtime.
-  itBundled("minify/ArrowReturnNotCollapsedWhenNotBundling", {
+  itBundled("minify/ArrowReturnCollapsedWhenNotBundling", {
     files: {
       "/entry.js": /* js */ `
         export const foo = (a) => { return a + 1; };
@@ -1836,7 +2139,7 @@ describe("bundler", () => {
     minifyIdentifiers: false,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
-      expect(code).toMatch(/=>\s*\{\s*return a \+ 1;?\s*\}/);
+      expect(code).toContain("=> a + 1;");
     },
   });
 
@@ -1977,6 +2280,578 @@ describe("bundler", () => {
       `,
     },
   };
+  itBundled("minify/CallsKeepTheirThis", {
+    files: {
+      "/entry.ts": /* ts */ `
+        function kind(this: unknown, ..._: unknown[]) { return typeof this; }
+        function decorator(_: unknown, __: unknown) {}
+        const object = { kind };
+        function inlinedTag() { const tag = object.kind; return tag\`\`; }
+        class Decorated {
+          @decorator #kind = kind;
+          method() { return this.#kind(); }
+          value() { return (0, this.#kind)(); }
+        }
+        namespace Space {
+          export let member = kind;
+          export const called = [member(), member\`\`];
+        }
+        console.log(JSON.stringify({
+          inlinedTag: inlinedTag(),
+          privateMethod: new Decorated().method(),
+          privateValue: new Decorated().value(),
+          namespaceMember: Space.called,
+        }));
+      `,
+    },
+    minifySyntax: true,
+    run: {
+      stdout:
+        '{"inlinedTag":"undefined","privateMethod":"object","privateValue":"undefined","namespaceMember":["object","object"]}',
+    },
+  });
+
+  itBundled("minify/IndirectCallsAreNotMethodCalls", {
+    files: {
+      "/entry.js": /* js */ `
+        globalThis.log = { info: value => value };
+        function dropAfterInlining() { const one = Number(1); return one + (0, log.info)(1); }
+        exports.requireAfterInlining = function () { const one = Number(1); return one + (0, module.require)("./missing.cjs"); };
+        console.log("dropAfterInlining", dropAfterInlining());
+        if (import.meta.hot) globalThis.dispose = import.meta.hot.dispose;
+        (0, console.log)("afterHotMember");
+      `,
+    },
+    minifySyntax: true,
+    drop: ["log.info"],
+    target: "bun",
+    run: { stdout: "dropAfterInlining 2\nafterHotMember" },
+  });
+
+  itBundled("minify/PureIIFEIsInlinedAfterTreeShaking", {
+    files: {
+      "/entry.js": /* js */ `
+        var unused = /* @__PURE__ */ (() => a.b())();
+        var used = /* @__PURE__ */ (() => (a.b(), a.c))();
+        (/* @__PURE__ */ (() => a.b)())(used, () => /* @__PURE__ */ (() => ({ a }))());
+      `,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toBe("var used=(a.b(),a.c);(()=>a.b)()(used,()=>({a}));\n");
+    },
+  });
+
+  itBundled("minify/SameFilesAreBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        export const hidden = () => [require(String("./missing")), import((() => "./missing")())];
+        console.log(require((console.log("test"), globalThis.a) ? "./a.js" : "./b.js"), require(globalThis.a ? "./a.js" : "./a.js"));
+      `,
+      "/a.js": `module.exports = "a"`,
+      "/b.js": `module.exports = "b"`,
+    },
+    outfile: "/out/entry.js",
+    minifySyntax: true,
+    run: { stdout: "test\nb a" },
+  });
+
+  itBundled("minify/TopLevelVarOfWrappedModuleStaysOutOfLoop", {
+    files: {
+      "/entry.js": `const { a, b } = require("./esm.js"); console.log(a, b);`,
+      "/esm.js": `var a = 0; for (; a < 2; ) a++; for (var b; !b; ) b = 3; export { a, b };`,
+    },
+    minifySyntax: true,
+    treeShaking: false,
+    run: { stdout: "2 3" },
+  });
+
+  itBundled("minify/FieldsAfterSuperAfterEarlyReturn", {
+    files: {
+      "/entry.ts": /* ts */ `
+        class Derived extends Object {
+          constructor(public a: number) { if (!a) return; super(); for (; this.a < 2; ) this.a++; }
+        }
+        console.log(new Derived(1).a);
+      `,
+    },
+    minifySyntax: true,
+    run: { stdout: "2" },
+  });
+
+  // Libraries look for this pattern in `fn.toString()` to tell whether a function can return a promise.
+  for (const target of ["bun", "node", "browser"] as const) {
+    itBundled(`minify/ReturnedCallStaysInFront_${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          console.log([
+            ({ a, load }) => { if (a === undefined) return 1; return load(); },
+            ({ a, load }) => { if (typeof a === "string") return load(); return 1; },
+            ({ a, load }) => { if (a === undefined) return load(1); else return load(2); },
+            ({ a, load }) => { if (a === undefined) a = 1; return load(a); },
+            ({ a, load }) => { if (a === undefined) a = 1; load(); return load(a); },
+            ({ a, load }) => { if (a === undefined) return 1; return load() ?? a; },
+            ({ a, load }) => { if (a === undefined) return 1; return load().promise; },
+            ({ a, load }) => { if (a === undefined) return 1; return a ? load() : 2; },
+            ({ a, load }) => { if (a === undefined) return 1; return load().sql\`a\`; },
+            ({ a, load }) => !a ? load() : undefined,
+            ({ a, load }) => Boolean(a) ? undefined : load(),
+          ].map(String).filter(text => !/(?:return|=>)\\s?\\S+\\(/.test(text)));
+        `,
+      },
+      target,
+      minifySyntax: true,
+      minifyWhitespace: true,
+      run: { stdout: "[]", runtime: "node" },
+    });
+  }
+
+  itBundled("minify/FunctionTextHasNoQuotedKeysInPatterns", {
+    files: { "/entry.js": `console.log(String(({ "a": a }) => { const { "b": c } = a; return { "d": c }; }))` },
+    target: "bun",
+    minifyWhitespace: true,
+    run: { stdout: `({a})=>{const{b:c}=a;return{"d":c}}` },
+  });
+
+  itBundled("minify/FunctionTextKeepsStartOfReturn", {
+    files: {
+      "/entry.js": /* js */ `
+        import { cjs } from "./lib.cjs";
+        console.log([
+          function (a) { return (a?.b ? a.c : a.d)(); },
+          function (a) { return ("b" in a || a.c).d; },
+          function (a) { return (0, a.b)\`c()\`; },
+          function (a) { return (0, cjs)(a); },
+          function (a) { let dev = false; return dev ? a : a.b(); },
+          function (a) { const b = class {}; return !b ? a : a.b(); },
+          function (a) { const b = function () {}; return b; },
+          function (a) { return (0, () => a)().b(); },
+          function (a) { return { b: () => a }.b.call(); },
+        ].map(String).filter(text => !/return \\S+\\(/.test(text)));
+        console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
+      `,
+      "/lib.cjs": `Object.assign(module.exports, { cjs() {} })`,
+      "/node_modules/elysia/index.js": "",
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "[]\ntrue" })),
+  });
+
+  for (const [backend, installedIn] of [
+    ["cli", "/node_modules"],
+    ["api", "/node_modules/.bun/node_modules"],
+    ["api", "/app/node_modules/.pnpm/node_modules"],
+  ] as const) {
+    itBundled(`minify/FunctionTextStaysForLibrary${installedIn.replace(/\W+/g, "_")}`, {
+      files: {
+        "/app/entry.js": /* js */ `
+          import { OFF, id } from "./lib.js";
+          /* @__NO_SIDE_EFFECTS__ */ function pure(a) { return [a]; }
+          for (const fn of [
+            ({ a, ...b }) => { if (a != null) a(b); },
+            ({ a }) => !("b" in a) ? a.c() : a.d(),
+            ({ a }) => /* @__PURE__ */ (() => a)(),
+            ({ a }) => id(a).b,
+            ({ a }) => { OFF && a(); pure(a); switch (1) { case 2: return a(); } },
+            ({ a = function id() {} }) => id(a),
+          ]) console.log(String(fn).replace(/function id\\d*/, "function"));
+        `,
+        "/app/lib.js": `export const OFF = false; export function id(a) { return a; }`,
+        [installedIn + "/elysia/index.js"]: "",
+      },
+      backend,
+      target: "bun",
+      minifySyntax: true,
+      minifyWhitespace: true,
+      keepNames: true,
+      run: {
+        stdout: `
+          ({a,...b})=>{if(a!=null)a(b)}
+          ({a})=>!("b"in a)?a.c():a.d()
+          ({a})=>(()=>a)()
+          ({a})=>id(a).b
+          ({a})=>{switch(OFF&&a(),pure(a),1){case 2:return a()}}
+          ({a=function(){}})=>id(a)
+        `,
+      },
+    });
+  }
+
+  itBundled("minify/FunctionTextStaysWithoutMinifySyntax", {
+    files: {
+      "/entry.js": /* js */ `
+        /* @__NO_SIDE_EFFECTS__ */ function pure(a) { return [a]; }
+        console.log(String(({ a = (function () {}) }) => { pure(a); switch (1) { case 2: a(); } try {} catch { a(); } return pure(a); }));
+      `,
+    },
+    target: "node",
+    minifyWhitespace: true,
+    emitDCEAnnotations: true,
+    run: {
+      stdout: "({a=function(){}})=>{pure(a);switch(1){case 2:a()}try{}catch{a()}return pure(a)}",
+      runtime: "node",
+    },
+  });
+
+  itBundled("minify/FunctionTextLimitsNothingAtTopLevel", {
+    files: {
+      "/entry.js": /* js */ `
+        switch ("web") { case "native": require("missing"); }
+        const inFunctions = [a => { const { first = () => {} } = a; return first; }, function ({ second = () => {} }) {}];
+        const { third = class Named {} } = globalThis;
+        console.log(third.name, require("./lib.cjs").name, require("./lib.mjs").fifth.name, /name/.test(inFunctions));
+      `,
+      "/lib.cjs": `const { fourth = () => {} } = globalThis; module.exports = fourth;`,
+      "/lib.mjs": `export const [fifth = () => {}] = [];`,
+      "/node_modules/elysia/index.js": "",
+    },
+    target: "bun",
+    minifyIdentifiers: true,
+    keepNames: true,
+    run: { stdout: "Named fourth fifth false" },
+  });
+
+  describe.concurrent("a package that reads fn.toString() and is not installed above an entry point", () => {
+    const message = `"elysia" reads fn.toString(), but this build rewrites functions because the package is not installed above an entry point`;
+    const server = `import { Elysia } from "elysia"; new Elysia();`;
+    const unused = `import { Elysia, t } from "elysia"; export { t }; export const create = () => new Elysia();`;
+    const library = `export class Elysia {}; export default Elysia; export const t = {};`;
+    const files = {
+      "main.ts": `import "./server/app.ts";`,
+      "nested.ts": `import { Elysia } from "wrapper"; new Elysia();`,
+      "serve.ts": `import page from "./index.html"; console.log(page);`,
+      "empty.ts": ``,
+      "external.ts": server,
+      "class.ts": `import { Elysia } from "./server/app.ts"; new Elysia();`,
+      "schema.ts": `import { t } from "./server/app.ts"; console.log(t);`,
+      "namespace.ts": `import all from "./server/app.ts"; new all.Elysia();`,
+      "optional-import.ts": `try { await import("elysia"); } catch {}`,
+      "optional-require.ts": `try { require("elysia"); } catch {}`,
+      "hook.ts": `use(() => { if (first) second(); });`,
+      "index.html": `<script src="./main.ts"></script>`,
+      "server/node_modules/elysia/index.js": library,
+      "node_modules/wrapper/index.js": `module.exports = require("elysia");`,
+      "node_modules/wrapper/node_modules/elysia/index.js": library,
+    };
+
+    // In a process of its own, because the working directory counts and test/ has the package.
+    async function run(cwd: string, ...args: string[]) {
+      await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test.each([
+      [server, "main.ts", {}, "error"],
+      [server, "main.ts", { target: "bun" }, "error"],
+      [server, "main.ts", { minify: { keepNames: true } }, "error"],
+      [server, "main.ts", { minify: { whitespace: true, identifiers: true } }, undefined],
+      [server, "nested.ts", {}, "error"],
+      [server, "external.ts", { packages: "external" }, "error"],
+      [server, "index.html main.ts", {}, "error"],
+      [`import App from "elysia"; new App();`, "main.ts", {}, "error"],
+      [`import * as all from "elysia"; new all.Elysia();`, "main.ts", {}, "error"],
+      [`export * from "elysia";`, "class.ts", {}, "error"],
+      [`export { Elysia } from "elysia";`, "class.ts", {}, "error"],
+      [`import { Elysia } from "elysia"; export { Elysia };`, "class.ts", { packages: "external" }, "error"],
+      [`new (await import("elysia")).Elysia();`, "main.ts", { splitting: true }, "error"],
+      [`new (await import("elysia")).Elysia();`, "main.ts", {}, "error"],
+      [server, "main.ts server/app.ts", {}, undefined],
+      [`new (require("elysia").Elysia)();`, "main.ts", {}, "error"],
+      [`import * as all from "elysia"; export default all;`, "namespace.ts", {}, "error"],
+      [server, "optional-import.ts", {}, "warn"],
+      [server, "optional-require.ts", {}, undefined],
+      [unused, "schema.ts", {}, undefined],
+      [unused, "schema.ts", { packages: "external" }, undefined],
+      [`export * from "elysia";`, "schema.ts", {}, undefined],
+      [`export const load = () => import("elysia");`, "main.ts", { splitting: true }, undefined],
+      [server, "index.html empty.ts", {}, undefined],
+      [server, "serve.ts", { target: "bun" }, undefined],
+      [`import { Elysia } from "elysia"; let app: Elysia;`, "main.ts", {}, undefined],
+      [`import { t, type Elysia } from "elysia"; console.log(t);`, "main.ts", {}, undefined],
+    ] as const)("%s from %s with %j", async (app, entries, options, level) => {
+      using dir = tempDir("function-text", { ...files, "server/app.ts": app });
+      const config = { entrypoints: entries.split(" ").map(it => `./${it}`), minify: true, throw: false, ...options };
+      const script = `const { logs, success } = await Bun.build(${JSON.stringify(config)});
+        console.log(success, ...logs.map(log => log.level + ": " + log.message));`;
+      expect(await run(`${dir}`, "-e", script)).toEqual({
+        stdout: level ? `${level !== "error"} ${level}: ${message}\n` : "true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    const transpile = (method: string) =>
+      `await new Bun.Transpiler({ minify: true }).${method}(await Bun.file("external.ts").text())`;
+
+    test.each(
+      [
+        ["build", "--minify", "--external=elysia", "external.ts"],
+        ["build", "--minify", "--no-bundle", "external.ts"],
+        ["-p", transpile("transformSync")],
+        ["-p", transpile("transform")],
+      ].map(args => [args]),
+    )("bun %j fails", async args => {
+      using dir = tempDir("function-text", files);
+      const { stdout, stderr, exitCode } = await run(`${dir}`, ...args);
+      expect(stderr).toContain(`error: ${message}`);
+      expect(stderr).toContain(`note: Install "elysia" in or above the working directory`);
+      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+    });
+
+    test("Bun.Transpiler still scans", async () => {
+      using dir = tempDir("function-text", files);
+      const result = await run(`${dir}`, "-p", `(${transpile("scan")}).imports[0].path`);
+      expect(result).toEqual({ stdout: "elysia\n", stderr: "", exitCode: 0 });
+    });
+
+    test.each(["--external=elysia", "--no-bundle"])("it is found in the working directory with %s", async flag => {
+      using dir = tempDir("function-text", files);
+      const args = ["build", "--minify", flag, "--root=..", "--outdir=../out", "../hook.ts", "../external.ts"];
+      expect(await run(`${dir}/server`, ...args)).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await Bun.file(`${dir}/out/hook.js`).text()).toContain("if(first)second()");
+    });
+  });
+
+  itBundled("minify/FunctionTextShowsUsesOfOnlyArgument", {
+    files: {
+      "/entry.js": /* js */ `
+        import { cast, debug, wrap } from "./lib.js";
+        import { other } from "./other.js";
+        function local() {}
+        for (const fn of [
+          a => cast(a).b,
+          a => { debug(1, a); },
+          a => { local(a); },
+          ({ b }) => wrap(b),
+          a => a === null || a === undefined ? undefined : a.b,
+          (a, b) => a === null || a === undefined ? undefined : a.b,
+          other,
+        ]) console.log(String(fn), fn({ b: 1 }));
+      `,
+      "/other.js": /* js */ `
+        import { cast, debug } from "./lib.js";
+        export const other = a => { debug(1); return cast(a.b) + 1; };
+      `,
+      "/lib.js": /* js */ `
+        export function cast(x) { return x; }
+        export function wrap(x) { return x; }
+        export function debug() {}
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    minifyWhitespace: true,
+    run: {
+      stdout: `
+        (a)=>cast(a).b 1
+        (a)=>{debug(1,a)} undefined
+        (a)=>{local(a)} undefined
+        ({b})=>wrap(b) 1
+        (a)=>a==null?void 0:a.b 1
+        (a,b)=>a?.b 1
+        (a)=>a.b+1 2
+      `,
+    },
+  });
+
+  itBundled("minify/SingleUseInliningRemovesDeadBranches", {
+    files: {
+      "/entry.js": /* js */ `
+        import { feature } from "bun:bundle";
+        const cases = [
+          a => { let mode = MODE; return mode === "development" ? "REMOVE" : 1; },
+          a => { let mode = MODE; return mode !== "production" && "REMOVE"; },
+          a => { let mode = MODE; return typeof mode === "undefined" ? "REMOVE" : 2; },
+          a => { let mode = MODE; return mode + "!" == "test!" ? "REMOVE" : 3; },
+          a => { let mode = MODE; return mode.length < 5 ? "REMOVE" : 4; },
+          a => { let level = LEVEL; return +level > 1 ? "REMOVE" : 5; },
+          a => { let config = { debug: DEBUG }; return config.debug ? "REMOVE" : 6; },
+          a => { let debug = DEBUG; return a && debug ? "REMOVE" : 7; },
+          a => { let debug = a() && DEBUG; return debug ? "REMOVE" : 8; },
+          a => { let tool = feature("OFF") ? a() : null; return tool !== null ? "REMOVE" : 9; },
+        ];
+        console.log(cases.map(f => f(() => console.log("called"))).join());
+      `,
+    },
+    define: { MODE: '"production"', LEVEL: '"1"', DEBUG: "false" },
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "called\n1,false,2,3,4,5,6,7,8,9" },
+  });
+
+  itBundled("minify/InlinedImportPathUnderOperatorIsBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        let m;
+        for (const load of [
+          async a => { let path = "./a.js"; m = await import(path); },
+          async a => { let name = "b"; m = await import(\`./\${name}.js\`); },
+          async a => { let name = "c"; m = a ? await import("./" + name + ".js") : null; },
+          async a => { const path = a ? "./d.js" : "./a.js"; m = await import(path); },
+          async a => { let path = "./e.js"; const loaded = await import(path); m = loaded; },
+        ]) {
+          await load(true);
+          console.log(m.default);
+        }
+      `,
+      ...Object.fromEntries([..."abcde"].map(name => [`/${name}.js`, `export default "${name}"`])),
+    },
+    outdir: "/out",
+    minifySyntax: true,
+    run: { file: "/out/entry.js", stdout: "a\nb\nc\nd\ne" },
+  });
+
+  itBundled("minify/HiddenImportPathIsNotBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        export default [
+          async a => { let path = "./hidden.js"; return await import(path); },
+          async a => { let path = "./hidden.js"; if (a === 1) a = await import(path); },
+          async a => { let path = "./hidden.js"; if (a === 1) a = 2; else a = await import(path); },
+          async a => { let path = "./hidden.js"; switch (a) { case 1: a = await import(path); } },
+          async a => { let path = "./hidden.js"; return a() ? import(path) : null; },
+          async a => { const path = () => "./hidden.js"; a = await import(path()); },
+          async a => { const path = "./hidden.js".toString(); a = await import(path); },
+          a => { let path = "./hidden.js"; a = require(path); },
+          a => { const path = String("./hidden.js") || a; return require(path); },
+          a => { const path = \`./\${"hidden".toString()}.js\`; return require(path); },
+          a => { const path = { a: "./hidden.js", b: 1 }.a; return import(path); },
+          a => { const path = String("./hidden.js"); return require(path); },
+          a => { const path = (() => "./hidden.js")(); return require(path); },
+          a => (() => module)().require("./hidden.js"),
+          a => (() => require)()("./hidden.js"),
+        ];
+      `,
+      "/hidden.js": `console.log("REMOVE")`,
+    },
+    target: "bun",
+    minifySyntax: true,
+    dce: true,
+  });
+
+  itBundled("minify/NoBundleDoesNotInlineConstants", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        const path = "optional", list = echo([]);
+        list.push(1);
+        console.log(list.length);
+        export const load = () => import(path);
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    bundling: false,
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").toContain("import(path)"),
+    run: { stdout: "1" },
+  });
+
+  itBundled("minify/VariableComputedFromMacroCanBeAssigned", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        const early = () => (d++, e++, f++);
+        let a = Number(echo("80")), b = Boolean(echo(1)), c = echo(null)?.d;
+        let d = echo(1), { e } = echo({ e: 2 }), [f] = echo([3]);
+        const read = () => [a, b, c, d, e, f].join();
+        a++, b = !b, c ??= "c", early();
+        console.log(read());
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    minifySyntax: true,
+    run: { stdout: "81,false,c,2,3,4" },
+  });
+
+  for (const bundling of [true, false]) {
+    itBundled(`minify/AssignmentToInlinedMacroResultIsReported${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { echo } from "./macro.js" with { type: "macro" };
+          let a = echo(1);
+          a += 1;
+          switch (process.pid) { default: let b = echo(1); globalThis.read = () => b; case 0: b++; }
+          console.log(a, read());
+        `,
+        "/macro.js": `export const echo = a => a;`,
+      },
+      bundling,
+      target: "bun",
+      minifySyntax: true,
+      bundleErrors: {
+        "/entry.js": ["a", "b"].map(name => `Cannot assign to "${name}" because the result of its macro is inlined`),
+      },
+    });
+  }
+
+  itBundled("minify/NumberOfDefineWithNonASCIISpace", {
+    files: { "/entry.js": `console.log(Number(PORT), +PORT)` },
+    define: { PORT: '"80\u00a0"' },
+    minifySyntax: true,
+    run: { stdout: "80 80" },
+  });
+
+  itBundled("minify/InlinedObjectUnderOperatorMatchesDefine", {
+    files: {
+      "/entry.js": /* js */ `
+        Object.assign(process.env, { WHEN: "run" });
+        for (const f of [
+          () => { const env = process.env; return env.WHEN ?? "REMOVE"; },
+          () => { const env = process.env; const when = env.WHEN; return when || "REMOVE"; },
+          a => { const env = process.env; if (env.WHEN !== "build") a = "REMOVE"; return a; },
+          () => { const env = process.env; return env.WHEN; },
+          a => { const env = process.env; if (a !== 1) a = env.WHEN; return a; },
+        ]) console.log(f("build"));
+      `,
+    },
+    define: { "process.env.WHEN": '"build"' },
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "build\nbuild\nbuild\nrun\nrun" },
+  });
+
+  itBundled("minify/InlinedRequireUnderOperatorIsBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [
+          () => { const load = require; return load("./x.cjs").a + 1; },
+          () => { const load = require; const x = load("./x.cjs"); return x.a + 2; },
+          () => { const load = require; return load("./x.cjs").a; },
+          () => { let path = "./x.cjs"; const x = require(path); return x.a + 3; },
+          a => { const load = require; if (load("./later.cjs")) {} else a = "falsy"; return a; },
+        ]) console.log(f());
+      `,
+      "/x.cjs": `exports.a = "bundled";`,
+    },
+    runtimeFiles: { "/x.cjs": `exports.a = "run time";`, "/later.cjs": `module.exports = 0;` },
+    target: "bun",
+    minifySyntax: true,
+    run: { stdout: "bundled1\nbundled2\nrun time\nrun time3\nfalsy" },
+  });
+
+  itBundled("minify/SingleUseInliningKeepsMeaning", {
+    files: {
+      "/entry.js": /* js */ `
+        const log = [];
+        const effect = value => (log.push(value), value);
+        globalThis.v = "global";
+        function indirectEval(v) { let prefix = effect(""); return prefix + (0, eval)("v"); }
+        function typeofUnbound() { let x = unbound; return typeof x; }
+        function branch() { let y = effect("always"); let x = false; return x && y || 0; }
+        function importOptions(a) { let x = a; return [import("node:os", void (a = "after")), x]; }
+        async function hiddenImport(m) { let path = "./missing.js"; m = await import(path); return m; }
+        log.push(indirectEval("local"), branch(), importOptions("before")[1]);
+        try { typeofUnbound(); } catch (e) { log.push(e.name); }
+        hiddenImport().catch(() => console.log(log.join()));
+      `,
+    },
+    minifySyntax: true,
+    run: { stdout: ",always,global,0,before,ReferenceError" },
+  });
+
   itBundled("minify/RequireEsmWithoutInitAfterKeyword", {
     ...requireEsmAfterKeyword,
     minifyWhitespace: true,
@@ -2010,6 +2885,20 @@ describe("bundler", () => {
     minifySyntax: true,
     minifyIdentifiers: true,
     backend: "cli",
+  });
+
+  itBundled("minify/UnusedRequireEsmWithoutInit", {
+    files: {
+      "/entry.js": /* js */ `
+        function afterIf(a) { if (a) console.log("if"); require("./esm.js"); }
+        function beforeFor(a) { require("./esm.js"); for (a = 0; a < 1; a++) console.log("for"); }
+        function beforeCall() { require("./esm.js"); console.log("call"); }
+        afterIf(1), beforeFor(), beforeCall();
+      `,
+      "/esm.js": `export function get() {}`,
+    },
+    minifySyntax: true,
+    run: { stdout: "if\nfor\ncall" },
   });
 
   // https://github.com/oven-sh/bun/issues/30669
@@ -2076,6 +2965,23 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
   expect(noArgs).toContain("return 42");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+test("adding imported strings does not copy the sum for each of them", async () => {
+  async function maxRSS(count: number) {
+    using dir = tempDir("late-string-addition", {
+      "lib.ts": `export enum E { a = "${Buffer.alloc(500, "x")}" }`,
+      "entry.ts": `import { E } from "./lib"; f(${Array(count).fill("E.a").join(" + ")})`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", "--minify", "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.replace(/x+/, text => String(text.length))).toBe(`f("${count * 500}");\n`);
+    expect(exitCode).toBe(0);
+    return proc.resourceUsage()!.maxRSS;
+  }
+  const [few, many] = await Promise.all([maxRSS(2), maxRSS(3000)]);
+  // The copies would take 2.2 GB.
+  expect(many - few).toBeLessThan(500e6);
 });
 
 // `Bun.Transpiler` prints through the same path as `bun build --no-bundle`.

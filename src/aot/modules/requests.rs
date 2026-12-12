@@ -892,7 +892,7 @@ pub(crate) fn find_type_attribute(
     };
     let written = hir.import_attribute(attributes, bun_sema::atom::known::r#type);
     let written = written.map(|it| files.atoms.bytes(it));
-    written.and_then(bun_ast::Loader::from_string)
+    written.and_then(bun_ast::Loader::from_type_attribute)
 }
 
 pub(super) fn is_replaced_by_object(target: ModuleRef) -> bool {

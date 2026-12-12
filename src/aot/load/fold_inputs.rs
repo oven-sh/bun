@@ -943,7 +943,7 @@ mod tests {
                     "if (config['flat']) import('./other');",
                     sites_behind_brackets,
                 ),
-                ("tools['trace'](import('./other'));", sites_behind_brackets),
+                ("tools['trace'](import('./other'));", 0),
                 ("if (config?.flat) import('./other');", 1),
             ] {
                 assert_eq!(

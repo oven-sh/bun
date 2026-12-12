@@ -1865,6 +1865,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Yaml
         | L::Json5
         | L::Xml
+        | L::Binary
         | L::Text
         | L::Md => {
             // `bun_ast::ASTMemoryAllocator::Scope`.
@@ -2053,9 +2054,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     opened_file: Some(&mut input_file),
                     macro_remappings,
                     jsx: options.jsx.clone(),
-                    emit_decorator_metadata: options.emit_decorator_metadata,
-                    experimental_decorators: options.experimental_decorators,
-                    use_define_for_class_fields: options.use_define_for_class_fields,
+                    ts_config: options.ts_config,
                     virtual_source,
                     data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
@@ -2091,7 +2090,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Both the file-only and transpiled arms hit the same
                 // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
-                let return_file_only = disable_transpilying || loader == L::Json;
+                let return_file_only =
+                    disable_transpilying || matches!(loader, L::Json | L::Binary);
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2205,6 +2205,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     return Ok(ResolvedSource {
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
+                        ..Default::default()
+                    });
+                }
+
+                if loader == L::Binary {
+                    return Ok(ResolvedSource {
+                        jsvalue_for_export: bun_jsc::JSUint8Array::from_bytes_copy(
+                            global_object,
+                            &source.contents,
+                        )?,
+                        source_url: input_specifier.create_if_different(path.text),
+                        tag: ResolvedSourceTag::ExportDefaultOnly,
                         ..Default::default()
                     });
                 }
@@ -2667,8 +2679,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             // `export default <path string>`.
             use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-            if matches!(loader, L::Css) {
-                if bun_css::css_modules::is_module_path(path.text) {
+            if loader.is_css() || loader == L::Empty {
+                if bun_css::css_modules::is_module(loader, path.text) {
                     let exports = bun_removable_features::call_removable_or!(
                         Bundler,
                         Throw,
@@ -2683,6 +2695,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         jsc_vm,
                         global_object,
                         path.text,
+                        loader,
                         args.virtual_source,
                         args.log
                     )?;
@@ -2807,6 +2820,7 @@ fn css_module_exports(
     jsc_vm: &VirtualMachine,
     global: &JSGlobalObject,
     path_text: &[u8],
+    loader: Loader,
     virtual_source: Option<&bun_ast::Source<'_>>,
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -2816,7 +2830,7 @@ fn css_module_exports(
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, &contents) {
+    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, loader, &contents) {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),
@@ -3154,6 +3168,11 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Binary),
+        24 => Some(L::Empty),
+        25 => Some(L::Copy),
+        26 => Some(L::LocalCss),
+        27 => Some(L::GlobalCss),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3170,9 +3189,9 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = loaders
-        .get(ext)
-        .copied()
+    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+        // The bundler leaves such a file to the runtime.
+        .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));
     if result.is_none() || result == Some(Loader::Json) {
         let str = name.filename;
@@ -3255,7 +3274,7 @@ fn get_loader_and_virtual_source<'a>(
         loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
+    let attribute_loader = type_attribute_str.and_then(Loader::from_type_attribute);
     let suffix = match attribute_loader {
         Some(_) => None,
         None => options::ImportSuffix::find(query, loader),
@@ -3321,8 +3340,11 @@ fn get_loader_and_virtual_source<'a>(
                 | Loader::Yaml
                 | Loader::Xml
                 | Loader::Md
+                | Loader::Binary
                 | Loader::Text
-                | Loader::Css,
+                | Loader::Css
+                | Loader::LocalCss
+                | Loader::GlobalCss,
             ) => bun_standalone_graph::find_written_file(path.text),
             _ => bun_standalone_graph::find_written_code(path.text),
         }
@@ -3492,6 +3514,8 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,
         Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
         | Loader::File
         | Loader::Json
         | Loader::Jsonc
@@ -3501,6 +3525,9 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Text
         | Loader::Yaml
         | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
         | Loader::Xml => Loaded::Data,
     }
 }

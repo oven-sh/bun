@@ -4,6 +4,22 @@ import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
 describe("bundler", () => {
+  itBundled("html/empty-and-copy-loaders", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<link rel="stylesheet" href="./a.css"><script src="./b.cjs"></script>`,
+      "/a.css": `a { color: red }`,
+      "/b.cjs": `var   copied`,
+    },
+    loader: { ".css": "empty", ".cjs": "copy" },
+    assetNaming: "assets/[name].[ext]",
+    onAfterBundle(api) {
+      api.expectFile("out/index.html").not.toContain("<link");
+      api.expectFile("out/index.html").toContain(`<script src="./assets/b.cjs"></script>`);
+      api.expectFile("out/assets/b.cjs").toBe("var   copied");
+    },
+  });
+
   // Basic test for bundling HTML with JS and CSS
   itBundled("html/basic", {
     outdir: "out/",
@@ -932,7 +948,7 @@ body {
     },
   });
 
-  // Test that sourcemap comments are not included in HTML and CSS files
+  // Test that sourcemap comments are not included in HTML files
   itBundled("html/no-sourcemap-comments", {
     outdir: "out/",
     files: {
@@ -967,8 +983,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1016,8 +1033,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML

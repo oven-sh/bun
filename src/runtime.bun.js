@@ -5,10 +5,11 @@ export var __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== "object" && typeof value !== "function")
       throw TypeError('Object expected to be assigned to "using" declaration');
-    let dispose;
+    let dispose, inner;
     if (async) dispose = value[Symbol.asyncDispose];
-    if (dispose === void 0) dispose = value[Symbol.dispose];
+    if (dispose == null) dispose = inner = value[Symbol.dispose];
     if (typeof dispose !== "function") throw TypeError("Object not disposable");
+    if (async && inner) dispose = async () => void inner.call(value);
     stack.push([async, dispose, value]);
   } else if (async) {
     stack.push([async]);

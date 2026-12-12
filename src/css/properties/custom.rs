@@ -233,6 +233,10 @@ impl<'bump> TokenList<'bump> {
                 TokenOrValue::RawNumber(number) => number.to_css(dest)?,
                 TokenOrValue::Token(token) => match token {
                     Token::Whitespace(_) if dest.minify && self.can_omit_whitespace(i) => {}
+                    Token::Ident(name) if self.ends_closing_style_tag(i, name) => {
+                        dest.write_char(b' ')?;
+                        token.to_css(dest)?;
+                    }
                     Token::Comma => dest.delim(b',', false)?,
                     Token::Dimension(dim) => {
                         css_parser::serializer::serialize_dimension(dim.num.value, dim.unit, dest)?;
@@ -283,6 +287,15 @@ impl<'bump> TokenList<'bump> {
                     )
             }
         }
+    }
+
+    /// Whether the identifier `name` at `i` may print as the end of `</style`.
+    fn ends_closing_style_tag(&self, i: usize, name: &[u8]) -> bool {
+        let mut before = self.v[..i].iter().rev().filter(|t| !t.is_whitespace());
+        name.eq_ignore_ascii_case(b"style")
+            && ['/', '<'].into_iter().all(|delim| {
+                matches!(before.next(), Some(TokenOrValue::Token(Token::Delim(d))) if *d == delim as u32)
+            })
     }
 
     pub(crate) fn to_css_raw(&self, dest: &mut Printer) -> PrintResult<()> {

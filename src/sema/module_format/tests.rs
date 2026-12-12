@@ -450,7 +450,7 @@ fn import_statement_in_commonjs_names_evidence() {
         (&[Evidence::With], CommonJsEvidence::WITH_STATEMENT),
         (
             &[Evidence::Module, Evidence::Exports, Evidence::With],
-            CommonJsEvidence::all(),
+            CommonJsEvidence::all() - CommonJsEvidence::TOP_LEVEL_RETURN,
         ),
     ];
     for (statements, evidence) in cases {
@@ -518,10 +518,10 @@ fn top_level_await_outweighs_commonjs_evidence() {
 }
 
 #[test]
-fn top_level_return_is_no_evidence() {
+fn top_level_return_is_evidence() {
     let mut file = FileBuilder::default();
     let body = [file.stmt(StmtKind::Return(ExprId::NONE), 0)];
-    assert_eq!(analyze(file, &body).format, ModuleFormat::Esm);
+    assert_eq!(analyze(file, &body).format, ModuleFormat::CommonJs);
 }
 
 #[test]

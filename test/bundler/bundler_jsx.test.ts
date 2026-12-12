@@ -298,6 +298,81 @@ describe("bundler", () => {
       expectMinifiedRuntimeImportsNotShadowed(api.readFile("out.js"), ["jsxDEV", "Fragment"]);
     },
   });
+  itBundledDevAndProd("jsx/LastKeyWins", {
+    files: {
+      "/index.jsx": /* js */ `
+        const { key, props } = <a key="first" b key="last" />;
+        console.log(key, JSON.stringify(props));
+      `,
+      ...helpers,
+    },
+    bundleWarnings: { "/index.jsx": [`Duplicate "key" attribute in JSX element`] },
+    run: { stdout: `last {"b":true}` },
+  });
+  itBundled("jsx/WarnsAboutTyposOutsideNodeModules", {
+    backend: "cli",
+    files: {
+      "/index.tsx": `import "pkg"; console.log(<a>></a>, <a>{1}}</a>, <a b=">" b="}">&gt;{">"}</a>);`,
+      "/node_modules/pkg/index.jsx": `console.log(<a c c>></a>);`,
+    },
+    external: ["react"],
+    bundleWarnings: {
+      "/index.tsx": [
+        `The character ">" is not valid inside a JSX element. Did you mean to escape it as "{'>'}"?`,
+        `The character "}" is not valid inside a JSX element. Did you mean to escape it as "{'}'}"?`,
+        `Duplicate "b" attribute in JSX element`,
+      ],
+    },
+  });
+  test.concurrent.each([
+    ["attributes", `<a ${Buffer.alloc(1000, "b ")}/>`],
+    ["elements", `<a>${Buffer.alloc(4000, "<b c c/>")}</a>`],
+    ["texts", `<a>${Buffer.alloc(2500, "<b/>>")}</a>`],
+  ])("a file warns about typos in at most 100 %s", async (_, code) => {
+    using dir = tempDir("jsx-many-warnings", { "index.jsx": code });
+    const { logs } = await Bun.build({ entrypoints: [`${dir}/index.jsx`], external: ["react"] });
+    expect(logs.length).toBe(100);
+  });
+  itBundled("jsx/DevSelfBeforeSuper", {
+    files: {
+      "/index.jsx": /* js */ `
+        class Base {
+          constructor(...args) { console.log(...args, <base />) }
+        }
+        class Derived extends Base {
+          field = <field />;
+          constructor(parameter = <parameter />) {
+            super(parameter, <argument />, (() => <arrow />)(), function () { return <fn /> }.call([]));
+          }
+          method() { console.log(this.field, <method />) }
+        }
+        new Derived().method();
+      `,
+      "/node_modules/react/jsx-dev-runtime.js": /* js */ `
+        export const jsxDEV = (tag, props, key, isStatic, source, self) => tag + ":" + self?.constructor.name;
+      `,
+    },
+    run: {
+      stdout: `
+        parameter:undefined argument:undefined arrow:undefined fn:Array base:Derived
+        field:Derived method:Derived
+      `,
+    },
+  });
+  test.concurrent("bun run: the automatic runtime in a CommonJS module", async () => {
+    using dir = tempDir("jsx-commonjs", {
+      "index.js": `console.log(...require("./element.jsx"));`,
+      "element.jsx": `
+        "use strict";
+        module.exports = [<a />, <></>, <b {...{}} key="k" />, (function () { return this })()];
+      `,
+      "node_modules/react/index.js": `exports.createElement = tag => "createElement:" + tag;`,
+      "node_modules/react/jsx-dev-runtime.js": `export const Fragment = "F", jsxDEV = tag => "jsxDEV:" + tag;`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir) });
+    expect(await proc.stdout.text()).toBe("jsxDEV:a jsxDEV:F createElement:b undefined\n");
+    expect(await proc.exited).toBe(0);
+  });
   itBundledDevAndProd("jsx/ImportSource", {
     prodTodo: true,
     files: {
@@ -360,6 +435,23 @@ describe("bundler", () => {
         [["custom-renamed","div",{"props":123},["Hello World"]],["custom-renamed","something","null",["Fragment"]]]
       `,
     },
+  });
+  itBundled("jsx/PragmaAtEndOfLineInBlockComment", {
+    files: {
+      "/index.js": `import "./classic.jsx"; import "./automatic.jsx";`,
+      "/classic.jsx": /* js */ `
+        /**
+         * @jsxRuntime classic
+         * @jsx h
+         * @jsxFrag F
+         */
+        import { fn as h, Fragment as F } from "custom-renamed";
+        console.log(JSON.stringify(<></>));
+      `,
+      "/automatic.jsx": "/**\r\n * @jsxImportSource custom-automatic\r\n */ console.log((<a />).$$typeof);",
+      ...helpers,
+    },
+    run: { stdout: `["custom-renamed","CustomFragment",null,[]]\nSymbol(custom_jsxdev)` },
   });
   itBundledDevAndProd("jsx/PragmaMultiple", {
     todo: true,
@@ -506,6 +598,114 @@ describe("bundler", () => {
       expect(file).toContain('import * as React from "react"');
     },
   });
+  itBundled("jsx/ReactCompilerAfterDefineInOptionalChain", {
+    files: { "/index.jsx": `export const C = p => <a b={process.env?.B.trim()[0].length} c={p.c} />;` },
+    define: { "process.env.B": '"b"' },
+    external: ["react"],
+    reactCompiler: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("react/compiler-runtime");
+      api.expectFile("/out.js").toContain('"b".trim()');
+    },
+  });
+
+  describe("preserve", () => {
+    const written = [
+      `<a b c={true} d="&quot;\\" e='🙂\n f' g-h:i={(j, k)} key {...l} />`,
+      `<A.b.c>  &amp;é {x}\n  {}{...y}<></>\n</A.b.c>`,
+      `<Π\n  a="b"\n  {...c}\n>d</Π>`,
+      `(<a />).props`,
+    ]
+      .map(code => `use(${code});\n`)
+      .join("");
+    itBundled("jsx/PreservePrintsWhatIsWritten", {
+      files: {
+        "/index.tsx": Buffer.from(`import React from "react"; import T from "t"; let x: T;\n${written}`),
+        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }`,
+      },
+      bundling: false,
+      jsx: { runtime: "preserve" },
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toBe(`import React from "react";\nlet x;\n${written}`);
+      },
+    });
+
+    for (const [backend, minify, splitting] of [
+      ["api", false, false],
+      ["api", false, true],
+      ["cli", true, false],
+      ["cli", true, true],
+    ] as const) {
+      itBundled(`jsx/PreserveTagsKeepTheirMeaning-${backend}${splitting ? "-splitting" : ""}`, {
+        backend,
+        files: {
+          "/index.tsx": /* tsx */ `
+            import { lower as Upper, Kind, Short } from "./esm";
+            import * as ns from "./esm";
+            import { fromCommonJS as Required } from "./cjs.cjs";
+            enum Local { A = "Local" }
+            function inlined(props) {
+              const Inlined = "Inlined";
+              return <Inlined {props["a b"]} c-={1 < <d />} e />;
+            }
+            function hoisted() {
+              { var Hoisted = String("Hoisted"); return <Hoisted /> }
+            }
+            console.log(<Upper />, <ns.other />, <Kind.A />, <Short />, <Required />, <Local.A />, <Defined />);
+            console.log(hoisted(), inlined({ "a b": 1 }));
+          `,
+          "/other.ts": `export * from "./esm";`,
+          "/esm.ts": /* ts */ `
+            export const Short = "Sh";
+            export const lower = String("Lower"), other = String("Other");
+            export enum Kind { A = "Kind" }
+            globalThis.defined = "Defined";
+          `,
+          "/cjs.cjs": `module.exports = { fromCommonJS: "Required" };`,
+          "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (tag, props) => [tag, ...Object.keys(props)].join();`,
+        },
+        entryPoints: ["/index.tsx", "/other.ts"],
+        outdir: "/out",
+        target: "bun",
+        define: { Defined: "defined" },
+        jsx: { runtime: "preserve" },
+        splitting,
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        onAfterBundle(api) {
+          api.expectFile("/out/index.js").not.toContain("jsxDEV");
+        },
+        run: { file: "/out/index.js", stdout: "Lower Other Kind Sh Required Local Defined\nHoisted Inlined,a b,c-,e" },
+      });
+    }
+
+    itBundled("jsx/PreserveInTsconfigStillCompiles", {
+      files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
+      external: ["react"],
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toContain(`jsxDEV("a"`);
+      },
+    });
+
+    test.concurrent.each([
+      ["compile", "--compile"],
+      ["bytecode", "--bytecode"],
+      ["reactCompiler", "--react-compiler"],
+    ])("cannot be used with %s", async (option, flag) => {
+      expect(() => Bun.build({ entrypoints: ["a.jsx"], jsx: { runtime: "preserve" }, [option]: true })).toThrow(
+        `jsx.runtime: 'preserve' cannot be used with ${option}`,
+      );
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "a.jsx", "--jsx-runtime=preserve", flag],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      expect(await proc.stderr.text()).toBe(`error: --jsx-runtime=preserve cannot be used with ${flag}\n`);
+      expect(await proc.exited).toBe(1);
+    });
+  });
+
   itBundled("jsx/jsxImportSource pragma works", {
     files: {
       "/index.jsx": /* jsx */ `
@@ -723,6 +923,28 @@ describe("bundler", () => {
 
   // Test for jsxSideEffects option - equivalent to esbuild's TestJSXSideEffects
   describe("jsxSideEffects", () => {
+    itBundled("jsx/sideEffectsIsTheOnlyFlag", {
+      backend: "cli",
+      files: {
+        "/index.jsx": `<unused />;`,
+        "/node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = tag => console.log(tag);`,
+      },
+      jsx: { sideEffects: true },
+      run: { stdout: "unused" },
+    });
+
+    itBundled("jsx/sideEffectsKeepsTheRuntimeOfTsconfig", {
+      backend: "cli",
+      env: { NODE_ENV: undefined },
+      files: {
+        "/index.jsx": `<unused />;`,
+        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }`,
+        "/node_modules/react/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
+      },
+      jsx: { sideEffects: true },
+      run: { stdout: "unused" },
+    });
+
     itBundled("jsx/sideEffectsDefault", {
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,

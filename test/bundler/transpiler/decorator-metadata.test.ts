@@ -427,6 +427,21 @@ describe("decorator metadata", () => {
     expect(Reflect.getMetadata("design:returntype", A.prototype, "prop3")).toBeUndefined();
   });
 
+  test("accessors and declared fields", () => {
+    function d1(...args: unknown[]) {}
+    class A {
+      @d1 accessor a: string = "";
+      @d1 declare b: number;
+      @d1 declare c: Date;
+      // Reading `Later` here would throw.
+      @d1 declare d: Later;
+    }
+    class Later {}
+
+    const types = ["a", "b", "c", "d"].map(key => Reflect.getMetadata("design:type", A.prototype, key));
+    expect(types).toEqual([String, Number, Date, undefined]);
+  });
+
   test("class with only constructor argument decorators", () => {
     function d1() {}
     class A {

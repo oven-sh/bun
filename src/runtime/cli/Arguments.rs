@@ -6,6 +6,7 @@
 //! const-fn slice concat (`bun_clap::concat_params!`).
 
 use bun_options_types::LoaderExt as _;
+use bun_options_types::output_options;
 
 use bstr::BStr;
 use bun_bundler::options;
@@ -81,7 +82,7 @@ fn append_test_files_from(list: &[u8], positionals: &mut Vec<Box<[u8]>>) {
 }
 
 pub(crate) fn loader_resolver(input: &[u8]) -> crate::Result<api::Loader> {
-    let option_loader = bun_ast::Loader::from_string(input).ok_or(crate::Error::InvalidLoader)?;
+    let option_loader = bun_ast::Loader::from_option(input).ok_or(crate::Error::InvalidLoader)?;
     Ok(option_loader.to_api())
 }
 
@@ -198,7 +199,9 @@ const TRANSPILER_PARAMS_: &[ParamType] = &[
     parse_param!(
         "--jsx-import-source <STR>         Declares the module specifier to be used for importing the jsx and jsxs factory functions. Default: \"react\""
     ),
-    parse_param!("--jsx-runtime <STR>               \"automatic\" (default) or \"classic\""),
+    parse_param!(
+        "--jsx-runtime <STR>               \"automatic\" (default), \"classic\", or \"preserve\" (bun build only)"
+    ),
     parse_param!(
         "--jsx-side-effects                Treat JSX elements as having side effects (disable pure annotations)"
     ),
@@ -800,10 +803,25 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--sourcemap <STR>?               Build with sourcemaps - 'linked', 'inline', 'external', or 'none'"
         ),
         parse_param!(
+            "--tsconfig-raw <STR>             Use this JSON in place of every tsconfig.json"
+        ),
+        parse_param!(
             "--banner <STR>                   Add a banner to the bundled output such as \"use client\"; for a bundle being used with RSCs"
         ),
         parse_param!(
             "--footer <STR>                   Add a footer to the bundled output such as // built with bun!"
+        ),
+        parse_param!(
+            "--abs-paths <STR>                Use absolute paths in 'code', 'log' or 'metafile' (comma-separated)"
+        ),
+        parse_param!(
+            "--line-limit <INT>               Break lines soon after they reach this many bytes"
+        ),
+        parse_param!(
+            "--legal-comments <STR>           Where to put license comments: 'none', 'inline', 'eof', 'linked', or 'external'"
+        ),
+        parse_param!(
+            "--allow-overwrite                Allow output files to overwrite input files"
         ),
         parse_param!(
             "--format <STR>                   Specifies the module format to build to. \"esm\", \"cjs\" and \"iife\" are supported. Defaults to \"esm\", or \"cjs\" with --bytecode."
@@ -863,6 +881,12 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
+        ),
+        parse_param!(
+            "--tree-shaking <STR>?            Remove unused top-level code: \"true\" or \"false\". Defaults to \"true\" unless --no-bundle is passed"
+        ),
+        parse_param!(
+            "--drop-labels <STR>...           Remove statements with these labels, e.g. --drop-labels=DEV,TEST"
         ),
         parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
@@ -1980,8 +2004,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let jsx_factory = args.option(b"--jsx-factory");
     let jsx_fragment = args.option(b"--jsx-fragment");
     let jsx_import_source = args.option(b"--jsx-import-source");
-    let jsx_runtime = args.option(b"--jsx-runtime");
-    let jsx_side_effects = args.flag(b"--jsx-side-effects");
+    let jsx_runtime = args
+        .option(b"--jsx-runtime")
+        .filter(|_| !ctx.bundler_options.jsx_preserve);
+    opts.jsx_side_effects = args.flag(b"--jsx-side-effects");
 
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
@@ -2021,39 +2047,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         || jsx_import_source.is_some()
         || jsx_runtime.is_some()
     {
-        let default_factory: &[u8] = b"";
-        let default_fragment: &[u8] = b"";
-        let default_import_source: &[u8] = b"";
-        if opts.jsx.is_none() {
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.unwrap_or(default_factory).into(),
-                fragment: jsx_fragment.unwrap_or(default_fragment).into(),
-                import_source: jsx_import_source.unwrap_or(default_import_source).into(),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    api::JsxRuntime::Automatic
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        } else {
-            let prev = opts.jsx.take().unwrap();
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.map(Box::<[u8]>::from).unwrap_or(prev.factory),
-                fragment: jsx_fragment.map(Box::<[u8]>::from).unwrap_or(prev.fragment),
-                import_source: jsx_import_source
-                    .map(Box::<[u8]>::from)
-                    .unwrap_or(prev.import_source),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    prev.runtime
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        }
+        let prev = opts.jsx.take().unwrap_or_else(|| api::Jsx {
+            runtime: api::JsxRuntime::Automatic,
+            ..Default::default()
+        });
+        opts.jsx = Some(api::Jsx {
+            factory: jsx_factory.map_or(prev.factory, Box::from),
+            fragment: jsx_fragment.map_or(prev.fragment, Box::from),
+            import_source: jsx_import_source.map_or(prev.import_source, Box::from),
+            runtime: jsx_runtime.map_or(prev.runtime, resolve_jsx_runtime),
+            development: false,
+            side_effects: opts.jsx_side_effects,
+        });
     }
 
     if is_build {
@@ -2619,12 +2624,58 @@ fn parse_build_command_options(
         ctx.bundler_options.public_path = public_path.into();
     }
 
+    if let Some(raw) = args.option(b"--tsconfig-raw").filter(|raw| !raw.is_empty()) {
+        if args.option(b"--tsconfig-override").is_some() {
+            Output::err_generic("Cannot use both --tsconfig-raw and --tsconfig-override", ());
+            Global::exit(1);
+        }
+        opts.tsconfig_raw = Some(raw.into());
+    }
+
     if let Some(banner) = args.option(b"--banner") {
         ctx.bundler_options.banner = banner.into();
     }
 
     if let Some(footer) = args.option(b"--footer") {
         ctx.bundler_options.footer = footer.into();
+    }
+
+    ctx.bundler_options.output.allow_overwrite = args.flag(b"--allow-overwrite");
+
+    if let Some(value) = args.option(b"--legal-comments") {
+        let Some(&mode) = output_options::LEGAL_COMMENTS_MAP.get(value) else {
+            Output::err_generic(
+                "Invalid value for --legal-comments: \"{}\". Must be one of {}",
+                (BStr::new(value), output_options::LEGAL_COMMENTS_VALUES),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.legal_comments = Some(mode);
+    }
+
+    if let Some(value) = args.option(b"--line-limit") {
+        let Ok(line_limit) = strings::parse_int::<u32>(value, 10) else {
+            Output::err_generic(
+                "Invalid value for --line-limit: \"{}\". Must be a non-negative integer",
+                (BStr::new(value),),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.line_limit = line_limit;
+    }
+
+    if let Some(value) = args.option(b"--abs-paths") {
+        use output_options::AbsPaths;
+        let Some(abs_paths) =
+            strings::tokenize(value, b",").try_fold(AbsPaths::default(), AbsPaths::with)
+        else {
+            Output::err_generic(
+                "Invalid value for --abs-paths: \"{}\". Must be a comma-separated list of {}",
+                (BStr::new(value), AbsPaths::VALUES),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.abs_paths = abs_paths;
     }
 
     let minify_flag = args.flag(b"--minify") || production;
@@ -2635,6 +2686,22 @@ fn parse_build_command_options(
 
     ctx.bundler_options.css_chunking = args.flag(b"--css-chunking");
 
+    ctx.bundler_options.tree_shaking = args.option(b"--tree-shaking").map(|value| match value {
+        b"" | b"true" => true,
+        b"false" => false,
+        _ => {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Invalid --tree-shaking: \"{}\". Must be \"true\" or \"false\"",
+                BStr::new(value)
+            );
+            Global::crash();
+        }
+    });
+
+    ctx.bundler_options.drop_labels = (args.options(b"--drop-labels").iter())
+        .flat_map(|labels| strings::split(labels, b","))
+        .map(Box::from)
+        .collect();
     ctx.bundler_options.emit_dce_annotations =
         args.flag(b"--emit-dce-annotations") || !ctx.bundler_options.minify_whitespace;
     ctx.bundler_options.deprecated_namespace_object_setters =
@@ -3194,6 +3261,22 @@ fn parse_build_command_options(
 
     if args.flag(b"--react-compiler") {
         ctx.bundler_options.react_compiler = true;
+    }
+
+    if matches!(args.option(b"--jsx-runtime"), Some(b"preserve")) {
+        let options = &mut ctx.bundler_options;
+        options.jsx_preserve = true;
+        for (is_set, flag) in [
+            (options.compile, "--compile"),
+            (options.bytecode, "--bytecode"),
+            (options.bake, "--app"),
+            (options.react_compiler, "--react-compiler"),
+        ] {
+            if is_set {
+                Output::err_generic("--jsx-runtime=preserve cannot be used with {}", (flag,));
+                Global::exit(1);
+            }
+        }
     }
 
     if let Some(setting) = args.option(b"--sourcemap") {

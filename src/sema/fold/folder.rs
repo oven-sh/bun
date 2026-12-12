@@ -369,32 +369,6 @@ impl<'s> Folder<'_, 's> {
         reads
     }
 
-    fn collect_strings_and_numbers_behind_what_is_left_out(
-        &self,
-        dead: &MarkedNodes,
-        least: Effects,
-    ) -> PositionSet {
-        let mut found = PositionSet::new(self.hir.exprs.len());
-        for (index, &effects) in self.effects.iter().enumerate() {
-            if effects < least || effects > Effects::LeftOutByBunRun || dead.exprs.contains(index) {
-                continue;
-            }
-            if self.is_enum_member_written_in_place(ExprId(index as u32)) {
-                continue;
-            }
-            let is_string_or_number = match self.values[index] {
-                Value::Known(value) => {
-                    self.values[index].is_number() || self.evaluator.is_string(value)
-                }
-                Value::Unknown => false,
-            };
-            if is_string_or_number && self.is_folded_by_bun_run(ExprId(index as u32)) {
-                found.insert(index);
-            }
-        }
-        found
-    }
-
     fn collect_truthy_without_effects(&self) -> PositionSet {
         let mut found = PositionSet::new(self.hir.exprs.len());
         for e in self.conditions.keys() {
@@ -459,22 +433,6 @@ impl<'s> Folder<'_, 's> {
             constants: slice_in(&constants, arena),
             is_constant: NodeBits::of_ascending(
                 constants.iter().map(|entry| entry.expr.idx()),
-                arena,
-            ),
-            strings_and_numbers_of_bun_run_alone: NodeBits::freeze(
-                &self.collect_strings_and_numbers_behind_what_is_left_out(
-                    &dead,
-                    Effects::LeftOutByBunRun,
-                ),
-                arena,
-            ),
-            strings_and_numbers_under_minify_syntax: NodeBits::freeze(
-                &self.holds_under_minify_syntax(|folder| {
-                    folder.collect_strings_and_numbers_behind_what_is_left_out(
-                        &dead,
-                        Effects::LeftOutUnderMinifySyntax,
-                    )
-                }),
                 arena,
             ),
             specifiers: slice_in(&self.specifiers, arena),

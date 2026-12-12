@@ -15,7 +15,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.js", r#"function f(module) { module; }"#, Esm),
     ("a.js", r#"function f() { return; }"#, Esm),
     ("a.js", r#"if (false) return;"#, Esm),
-    ("a.js", r#"return;"#, Esm),
+    ("a.js", r#"return;"#, CommonJs),
     ("a.js", r#"module.exports = 1;"#, CommonJs),
     ("a.ts", r#"export = 1;"#, CommonJs),
     ("a.ts", r#"namespace N { export = 1; }"#, CommonJs),
@@ -26,7 +26,7 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ),
     ("a.ts", r#"declare namespace N { export = 1; }"#, Esm),
     ("a.ts", r#"class A { @(this) b() {} }"#, CommonJs),
-    ("a.ts", r#"class A { b(@(this) c) {} }"#, Esm),
+    ("a.ts", r#"class A { b(@(this) c) {} }"#, CommonJs),
     ("a.js", r#"exports.a = 1;"#, CommonJs),
     ("a.js", r#"console.log(typeof module);"#, CommonJs),
     ("a.js", r#"with (a) b;"#, CommonJs),
@@ -236,8 +236,13 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ),
     (
         "a.js",
-        r#"if (typeof require === "undefined") { function f() {} class A {} }"#,
+        r#"if (typeof require === "undefined") { class A {} }"#,
         Esm,
+    ),
+    (
+        "a.js",
+        r#"if (typeof require === "undefined") { function f() {} class A {} }"#,
+        CommonJs,
     ),
     (
         "a.js",
@@ -804,6 +809,7 @@ const COMMONJS_EVIDENCE: &[(&str, CommonJsEvidence)] = &[
     ("module.exports = 1;", CommonJsEvidence::MODULE),
     ("exports.a = 1;", CommonJsEvidence::EXPORTS),
     ("with (a) b;", CommonJsEvidence::WITH_STATEMENT),
+    ("if (a) return;", CommonJsEvidence::TOP_LEVEL_RETURN),
     (
         "module.exports = exports;",
         CommonJsEvidence::MODULE.union(CommonJsEvidence::EXPORTS),
@@ -817,7 +823,7 @@ const NO_FORMAT_ERROR: &[(&str, &str)] = &[
         r#"import { run } from "./run"; if (require.main === module) run();"#,
     ),
     ("a.ts", r#"import { type A } from "m"; module.exports = 1;"#),
-    ("a.js", r#"import a from "m"; a; return;"#),
+    ("a.js", r#"import a from "m"; a; if (false) return;"#),
     (
         "a.js",
         r#"import a from "m"; export default a; module.exports = 1;"#,
@@ -1222,18 +1228,18 @@ fn check_main_module_comparison(text: &str, main: Option<bool>, expected: Decisi
 }
 
 #[test]
-fn this_in_a_value_assigned_behind_its_class_is_of_the_function_around() {
+fn this_in_the_value_of_a_decorated_field_is_not_of_the_function_around() {
     use bun_sema::module_format::{ThisPositions, evaluates_own_this};
     let text = r#"
         function mark(target: unknown, key: string) {}
-        function in_moved_value() { class A { @mark static a: unknown = this; } return A; }
-        function in_arrow_of_moved_value() { class A { @mark static a: unknown = (() => this)(); } return A; }
+        function in_decorator() { class A { @(this.mark) static a: unknown; } return A; }
+        function in_value() { class A { @mark static a: unknown = this; } return A; }
+        function in_arrow_of_value() { class A { @mark static a: unknown = (() => this)(); } return A; }
         function of_static_field() { class A { static a: unknown = this; } return A; }
         function of_decorated_field() { class A { @mark a: unknown = this; } return A; }
-        function of_function_in_moved_value() { class A { @mark static a: unknown = function () { return this; }; } return A; }
+        function of_function_in_value() { class A { @mark static a: unknown = function () { return this; }; } return A; }
     "#;
-    let moved: &[&str] = &["in_moved_value", "in_arrow_of_moved_value"];
-    for (experimental_decorators, expected) in [(true, moved), (false, &[][..])] {
+    for experimental_decorators in [true, false] {
         let source = Source {
             experimental_decorators,
             ..Source::new("a.ts", text)
@@ -1250,7 +1256,7 @@ fn this_in_a_value_assigned_behind_its_class_is_of_the_function_around() {
             let names: Vec<String> = reading
                 .map(|it| s.workspace.text(s.hir[it].name).to_owned())
                 .collect();
-            assert_eq!(names, expected, "{experimental_decorators}");
+            assert_eq!(names, ["in_decorator"], "{experimental_decorators}");
         });
     }
 }

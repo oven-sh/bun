@@ -72,7 +72,6 @@ impl CountedPlaces {
         hir: &hir::File<'_>,
         bound: &Bound<'_>,
         compiled: &CompiledModule<'_>,
-        fields_under_signed_members: &[MemberId],
         path: &[u8],
     ) -> CountedPlaces {
         let mut description = path.to_vec();
@@ -106,7 +105,7 @@ impl CountedPlaces {
         finder.find_rests_of_chains();
         finder.find_printed_functions();
         finder.find_text_printed_behind_classes();
-        finder.find_what_classes_print(bound, compiled, fields_under_signed_members);
+        finder.find_what_classes_print(bound, compiled);
         finder.find_reads_of_constants(bound, compiled);
         finder.places
     }
@@ -525,17 +524,11 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn find_what_classes_print(
-        &mut self,
-        bound: &Bound<'_>,
-        compiled: &CompiledModule<'_>,
-        fields_under_signed_members: &[MemberId],
-    ) {
+    fn find_what_classes_print(&mut self, bound: &Bound<'_>, compiled: &CompiledModule<'_>) {
         let hir = self.hir;
         let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
         for class in (0..hir.classes.len() as u32).map(ClassId) {
             let node = hir[class];
-            let signed = fields_under_signed_members;
             if node.flags.contains(Flags::AMBIENT) {
                 continue;
             }
@@ -545,10 +538,10 @@ impl Finder<'_, '_> {
             });
             let start = keywords.next().unwrap_or(node.text_start);
             let words = (start, node.name_pos.max(start + 1));
-            let printed = find_what_is_printed_for_each_object(hir, bound, compiled, signed, class);
+            let printed = find_what_is_printed_for_each_object(hir, bound, compiled, class);
+            self.find_made_accessors(class, words, has_legacy_decorators);
             if !has_legacy_decorators {
-                self.find_made_accessors(class, words);
-                self.find_keys_that_hold_decorators(class, words, &printed.fields_given_a_value);
+                self.find_keys_that_hold_decorators(class, words, &printed);
             }
             self.find_made_constructor(class, words, printed);
         }
@@ -593,7 +586,7 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn find_made_accessors(&mut self, class: ClassId, words: (u32, u32)) {
+    fn find_made_accessors(&mut self, class: ClassId, words: (u32, u32), is_legacy: bool) {
         let hir = self.hir;
         let around = self.function_at(hir[class].start);
         for member in runtime_members(hir, class) {
@@ -602,7 +595,7 @@ impl Finder<'_, '_> {
                 continue;
             }
             let name = node.name_pos;
-            if has_decorators(hir, node.modifiers) {
+            if !is_legacy && has_decorators(hir, node.modifiers) {
                 let getter = self.add_function(b'f', (node.start, name + 1), around, name);
                 self.getters_that_only_hold_keys.insert(member, getter);
                 continue;
@@ -632,38 +625,29 @@ impl Finder<'_, '_> {
         &mut self,
         class: ClassId,
         words: (u32, u32),
-        fields_given_a_value: &[MemberId],
+        printed: &PrintedForEachObject,
     ) {
         let hir = self.hir;
-        for key in find_keys_that_hold_decorators(hir, class, fields_given_a_value) {
-            let members = || key.private_members.iter();
+        for key in find_keys_that_hold_decorators(hir, class, printed) {
+            let members = || key.members_without_a_key.iter();
             let decorators = || members().flat_map(|&it| decorators_of(hir, hir[it].modifiers));
-            let function = key.member.and_then(|member| hir[member].func.some());
-            let (counter, position) = match (key.member, function) {
-                (Some(_), Some(function)) => {
+            let member = key.member;
+            let (counter, position) = match hir[member].func.some() {
+                Some(function) => {
                     let counter = self.places.functions.get(&function);
                     (counter.copied(), hir[function].text_start)
                 }
-                (Some(member), None) if is_printed_as_getter_and_setter(hir, member) => {
+                None if is_printed_as_getter_and_setter(hir, member) => {
                     let made = self.places.made_getters.get(&member);
                     let getter = made.or_else(|| self.getters_that_only_hold_keys.get(&member));
                     (getter.copied(), hir[member].name_pos)
                 }
-                (Some(member), None) => {
+                None => {
                     if let Some(first) = decorators().next() {
                         let name = hir[member].name_pos;
                         self.add(b'o', name, name + 1, Some(hir[first].pos));
                     }
                     continue;
-                }
-                (None, _) => {
-                    let Some(first) = decorators().next() else {
-                        continue;
-                    };
-                    let range = (hir[first].pos, hir[first].end);
-                    let around = self.function_at(hir[class].start);
-                    let made = self.add_function(b'f', range, around, range.0);
-                    (Some(made), range.0)
                 }
             };
             let Some(counter) = counter else {

@@ -27,7 +27,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         kind: PropertyKind,
         opts: &mut PropertyOpts,
-        is_computed: bool,
+        mut prop_flags: flags::PropertySet,
         key: &mut Expr,
         key_range: bun_ast::Range,
     ) -> crate::CrateResult<Option<G::Property>> {
@@ -43,7 +43,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut is_constructor = false;
 
         // Forbid the names "constructor" and "prototype" in some cases
-        if opts.is_class && !is_computed {
+        if opts.is_class && !prop_flags.contains(flags::Property::IsComputed) {
             match &key.data {
                 js_ast::ExprData::EString(str_) => {
                     if !opts.is_static && str_.eql_comptime(b"constructor") {
@@ -216,10 +216,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => {}
         }
 
-        let mut prop_flags = flags::PropertySet::empty();
-        if is_computed {
-            prop_flags.insert(flags::Property::IsComputed);
-        }
         prop_flags.insert(flags::Property::IsMethod);
         if opts.is_static {
             prop_flags.insert(flags::Property::IsStatic);
@@ -254,7 +250,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // `return`) before any read.
             let mut key: Expr;
             let key_range = p.lexer.range();
-            let mut is_computed = false;
+            let mut prop_flags = flags::PropertySet::empty();
 
             match p.lexer.token {
                 T::TNumericLiteral => {
@@ -264,6 +260,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 T::TStringLiteral => {
                     key = p.parse_string_literal()?;
+                    if !p.options.features.minify_syntax {
+                        prop_flags |= flags::Property::PreferQuotedKey;
+                    }
                 }
                 T::TBigIntegerLiteral => {
                     key = p.new_expr(
@@ -288,7 +287,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.lexer.next()?;
                 }
                 T::TOpenBracket => {
-                    is_computed = true;
+                    prop_flags |= flags::Property::IsComputed;
                     // p.markSyntaxFeature(compat.objectExtensions, p.lexer.range())
                     p.lexer.next()?;
                     let was_identifier = p.lexer.token == T::TIdentifier;
@@ -446,7 +445,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if let Some(prop) =
                                                 p.parse_property(kind, opts, None)?
                                             {
-                                                if prop.kind == PropertyKind::Normal
+                                                if (prop.kind == PropertyKind::Normal
+                                                    || !p.options.features.standard_decorators)
+                                                    && prop.key.is_some()
                                                     && prop.value.is_none()
                                                     && opts.ts_decorators.len() > 0
                                                 {
@@ -460,10 +461,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         }
                                     }
                                     PropertyModifierKeyword::PAccessor => {
-                                        // "accessor" keyword for auto-accessor fields (TC39 standard decorators)
+                                        // "accessor" keyword for auto-accessor fields
                                         if opts.is_class
                                             && !p.lexer.has_newline_before
-                                            && p.options.features.standard_decorators
                                             && PropertyModifierKeyword::find(raw)
                                                 == Some(PropertyModifierKeyword::PAccessor)
                                         {
@@ -514,6 +514,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.push_scope_for_parse_pass(ScopeKind::ClassStaticInit, loc)?;
                             let mut _parse_opts = ParseStatementOptions::default();
                             let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut _parse_opts)?;
+                            p.save_close_brace_loc(loc);
 
                             p.pop_scope();
 
@@ -640,7 +641,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && (kind == PropertyKind::Normal || kind == PropertyKind::AutoAccessor)
                 && !opts.is_async
                 && !opts.is_generator
-                && p.lexer.token != T::TOpenParen
                 && !has_type_parameters
                 && (p.lexer.token != T::TOpenParen || has_definite_assignment_assertion_operator)
             {
@@ -648,7 +648,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut ts_metadata = TsMetadata::default();
 
                 // Forbid the names "constructor" and "prototype" in some cases
-                if !is_computed {
+                if !prop_flags.contains(flags::Property::IsComputed) {
                     match &key.data {
                         js_ast::ExprData::EString(str_) => {
                             if str_.eql_comptime(b"constructor")
@@ -733,10 +733,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 p.lexer.expect_or_insert_semicolon()?;
 
-                let mut prop_flags = flags::PropertySet::empty();
-                if is_computed {
-                    prop_flags.insert(flags::Property::IsComputed);
-                }
                 if opts.is_static {
                     prop_flags.insert(flags::Property::IsStatic);
                 }
@@ -770,21 +766,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 || opts.is_generator
             {
                 return Self::parse_method_expression(
-                    p,
-                    kind,
-                    opts,
-                    is_computed,
-                    &mut key,
-                    key_range,
+                    p, kind, opts, prop_flags, &mut key, key_range,
                 );
             }
 
             // Parse an object key/value pair
             p.lexer.expect(T::TColon)?;
-            let mut prop_flags = flags::PropertySet::empty();
-            if is_computed {
-                prop_flags.insert(flags::Property::IsComputed);
-            }
+
             let mut property = G::Property {
                 kind,
                 flags: prop_flags,

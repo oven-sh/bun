@@ -289,8 +289,7 @@ impl Walker<'_, '_> {
                 continue;
             }
             let compiled = self.input.compiled;
-            let signed = self.input.fields_under_signed_members;
-            for slot in class::class_slots(hir, bound, compiled, signed, class) {
+            for slot in class::class_slots(hir, bound, compiled, class) {
                 match slot {
                     ClassSlot::ComputedKey(_) | ClassSlot::DecoratorState => {}
                     _ => {

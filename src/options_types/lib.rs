@@ -11,8 +11,10 @@ pub mod error;
 pub mod global_cache;
 pub mod jsx;
 pub mod offline_mode;
+pub mod output_options;
 pub mod schema;
 pub mod trim;
+pub mod tsconfig;
 
 pub use error::{Error, Result};
 

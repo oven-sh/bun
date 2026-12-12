@@ -229,6 +229,10 @@ pub enum ParserError<'bump> {
     selector_error(SelectorError<'bump>),
     /// An `@import` rule was encountered after any rule besides `@charset` or `@layer`.
     unexpected_import_rule,
+    /// A `@import` rule was encountered inside of another rule.
+    nested_import_rule,
+    /// A rule or declaration starts with `//`.
+    single_line_comment,
     /// A `@namespace` rule was encountered after any rules besides `@charset`, `@import`, or `@layer`.
     unexpected_namespace_rule,
     /// An unexpected token was encountered.
@@ -262,6 +266,8 @@ impl fmt::Display for ParserError<'_> {
             Self::unexpected_import_rule => f.write_str(
                 "@import rules must come before any other rules except @charset and @layer",
             ),
+            Self::nested_import_rule => f.write_str("@import is only valid at the top level"),
+            Self::single_line_comment => f.write_str("Comments in CSS use \"/* ... */\" instead of \"//\""),
             Self::unexpected_namespace_rule => f.write_str(
                 "@namespace rules must come before any other rules except @charset, @import, and @layer",
             ),
@@ -315,7 +321,6 @@ pub enum SelectorError<'bump> {
     /// An unsupported pseudo class or pseudo element was encountered.
     unsupported_pseudo_class_or_element(&'bump [u8]),
     unexpected_selector_after_pseudo_element(Token<'bump>),
-    ambiguous_css_module_class(&'bump [u8]),
 }
 
 impl fmt::Display for SelectorError<'_> {
@@ -376,11 +381,6 @@ impl fmt::Display for SelectorError<'_> {
             Self::unexpected_selector_after_pseudo_element(tok) => {
                 write!(f, "Unexpected selector after pseudo-element: {}", tok)
             }
-            Self::ambiguous_css_module_class(name) => write!(
-                f,
-                "CSS module class: '{}' is currently not supported.",
-                BStr::new(name)
-            ),
         }
     }
 }

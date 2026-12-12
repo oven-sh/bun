@@ -38,7 +38,7 @@ use crate::html_scanner::scan_import_records;
 use crate::options::{self, Loader};
 use crate::transpiler::Transpiler;
 use crate::{ContentHasher, UseDirective, perf, target_from_hashbang};
-use bun_resolver::fs::{ByteOrderMark, PathResolverExt as _};
+use bun_resolver::fs::PathResolverExt as _;
 use bun_resolver::{self as _resolver, Resolver};
 
 declare_scope!(ParseTask, hidden);
@@ -79,6 +79,8 @@ pub struct ParseTask<'a> {
     pub(crate) external_free_function: ExternalFreeFunction,
     pub(crate) side_effects: bun_ast::SideEffects,
     pub(crate) loader: Option<Loader>,
+    /// Of the import that the file is loaded for.
+    pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
     pub(crate) jsx: options::jsx::Pragma,
     pub(crate) source_index: Index,
     pub task: ThreadPoolLib::Task,
@@ -92,9 +94,7 @@ pub struct ParseTask<'a> {
 
     pub(crate) known_target: options::Target,
     pub(crate) module_type: options::ModuleType,
-    pub(crate) emit_decorator_metadata: bool,
-    pub(crate) experimental_decorators: bool,
-    pub(crate) use_define_for_class_fields: bool,
+    pub(crate) ts_config: bun_options_types::tsconfig::TSConfig,
     // BACKREF; `None` only before enqueue (`Default`, runtime source).
     pub(crate) ctx: Option<bun_ptr::ParentRef<BundleV2<'a>, bun_ptr::Mut>>,
     // Borrows package_json (resolver arena); valid for the bundle pass.
@@ -174,22 +174,10 @@ pub(crate) struct Success<'a> {
 }
 
 /// The options of one file that its tsconfig.json decides.
+#[derive(Default)]
 pub(crate) struct TsconfigOptions {
     pub(crate) jsx: options::jsx::Pragma,
-    pub(crate) emit_decorator_metadata: bool,
-    pub(crate) experimental_decorators: bool,
-    pub(crate) use_define_for_class_fields: bool,
-}
-
-impl Default for TsconfigOptions {
-    fn default() -> Self {
-        Self {
-            jsx: Default::default(),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
-        }
-    }
+    pub(crate) ts_config: bun_options_types::tsconfig::TSConfig,
 }
 
 pub(crate) struct ResultError {
@@ -254,9 +242,12 @@ impl<'a> ParseTask<'a> {
         ParseTask {
             ctx: Some(ctx_ref),
             path,
-            contents_or_fd: ContentsOrFd::Fd {
-                dir: resolve_result.dirname_fd,
-                file: resolve_result.file_fd,
+            contents_or_fd: match path.namespace {
+                crate::resolve_import::DISABLED_NAMESPACE => ContentsOrFd::Contents(b""),
+                _ => ContentsOrFd::Fd {
+                    dir: resolve_result.dirname_fd,
+                    file: resolve_result.file_fd,
+                },
             },
             side_effects: resolve_result.primary_side_effects_data,
             // D042: resolver-side and bundler-side `jsx::Pragma` are the SAME
@@ -265,9 +256,7 @@ impl<'a> ParseTask<'a> {
             jsx: resolve_result.jsx.clone(),
             source_index,
             module_type: resolve_result.module_type,
-            emit_decorator_metadata: resolve_result.flags.emit_decorator_metadata(),
-            experimental_decorators: resolve_result.flags.experimental_decorators(),
-            use_define_for_class_fields: resolve_result.flags.use_define_for_class_fields(),
+            ts_config: resolve_result.ts_config,
             package_version,
             package_name,
             known_target,
@@ -286,14 +275,18 @@ impl<'a> ParseTask<'a> {
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
         }
     }
 
     /// Re-export of `parse_worker::get_runtime_source` as an associated fn so
     /// callers can spell it `ParseTask::get_runtime_source`.
     #[inline]
-    pub(crate) fn get_runtime_source(target: options::Target) -> RuntimeSource<'a> {
-        parse_worker::get_runtime_source(target)
+    pub(crate) fn get_runtime_source(
+        target: options::Target,
+        format: options::Format,
+    ) -> RuntimeSource<'a> {
+        parse_worker::get_runtime_source(target, format)
     }
 }
 
@@ -320,13 +313,12 @@ impl Default for ParseTask<'_> {
             stage: ParseTaskStage::NeedsSourceCode,
             known_target: options::Target::default(),
             module_type: options::ModuleType::Unknown,
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
+            ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
         }
     }
 }
@@ -454,10 +446,11 @@ const RUNTIME_USING_BUN: &str = "\
 export var __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
-    let dispose
+    let dispose, inner
     if (async) dispose = value[Symbol.asyncDispose]
-    if (dispose === void 0) dispose = value[Symbol.dispose]
+    if (dispose == null) dispose = inner = value[Symbol.dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
+    if (async && inner) dispose = async () => { inner.call(value) }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -491,10 +484,11 @@ var __asyncDispose =  Symbol.asyncDispose || /* @__PURE__ */ Symbol.for('Symbol.
 export var __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
-    var dispose
+    var dispose, inner
     if (async) dispose = value[__asyncDispose]
-    if (dispose === void 0) dispose = value[__dispose]
+    if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
+    if (async && inner) dispose = async () => { inner.call(value) }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -527,7 +521,21 @@ export var __callDispose = (stack, error, hasError) => {
 pub mod parse_worker {
     use super::*;
 
-    fn get_runtime_source_comptime<'a>(target: options::Target) -> RuntimeSource<'a> {
+    /// "foo/index.js" is named "foo", unless "foo" is the root directory or above it: the
+    /// output must not depend on where the project is.
+    fn identifier_name<'a>(path: &Fs::Path<'a>, root_dir: &[u8]) -> &'a [u8] {
+        let name = path.name();
+        if bun_paths::strip_prefix(root_dir, name.dir).is_some() {
+            name.base
+        } else {
+            name.non_unique_name_string_base()
+        }
+    }
+
+    pub(crate) fn get_runtime_source<'a>(
+        target: options::Target,
+        format: options::Format,
+    ) -> RuntimeSource<'a> {
         // The runtime module is the shared `runtime.js` body plus a per-target
         // `__require`/`__using` tail. Concatenating at compile time would embed
         // four copies of the 13 KB body, so each variant is assembled once on
@@ -542,7 +550,8 @@ pub mod parse_worker {
         let variant = match target {
             options::Target::Bun => Variant::Bun,
             options::Target::BunMacro => Variant::BunMacro,
-            options::Target::Node => Variant::Node,
+            // An IIFE can use neither `import` nor `import.meta` to create a `require`.
+            options::Target::Node if format != options::Format::Iife => Variant::Node,
             _ => Variant::Other,
         };
         static SOURCES: [bun_core::Once<Box<[u8]>>; 4] = [
@@ -593,13 +602,12 @@ pub mod parse_worker {
             },
             stage: ParseTaskStage::NeedsSourceCode,
             module_type: options::ModuleType::Unknown,
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
+            ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -607,6 +615,7 @@ pub mod parse_worker {
                 namespace: b"bun:runtime",
                 pretty: b"",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             },
             contents: std::borrow::Cow::Borrowed(runtime_code),
@@ -616,10 +625,6 @@ pub mod parse_worker {
             ..Default::default()
         };
         RuntimeSource { parse_task, source }
-    }
-
-    pub(crate) fn get_runtime_source<'a>(target: options::Target) -> RuntimeSource<'a> {
-        get_runtime_source_comptime(target)
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -781,7 +786,7 @@ pub mod parse_worker {
     #[allow(clippy::too_many_arguments)]
     fn get_ast(
         log: &Log,
-        transpiler: *mut Transpiler,
+        transpiler: *mut Transpiler<'static>,
         mut opts: ParserOptions<'static>,
         bump: &'static Bump,
         resolver: *mut Resolver,
@@ -1238,22 +1243,26 @@ pub mod parse_worker {
 
                 return Ok(JSAst::init(ast));
             }
-            Loader::Css => {
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => {
                 // make css ast
                 let mut import_records = Vec::<ImportRecord>::default();
                 let source_code = &source.contents;
                 let temp_log = Log::init();
 
-                const CSS_MODULE_SUFFIX: &[u8] = b".module.css";
-                let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
-                    && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
-                        == CSS_MODULE_SUFFIX;
                 let parser_options = {
-                    let mut parseropts = bun_css::ParserOptions::default(Some(&temp_log));
-                    if enable_css_modules {
-                        parseropts.filename = source.path.pretty;
-                        parseropts.css_modules = Some(bun_css::CssModuleConfig::default());
+                    let is_node_module = source.path.is_node_module();
+                    let mut parseropts =
+                        bun_css::ParserOptions::default((!is_node_module).then_some(&temp_log));
+                    parseropts.source =
+                        bun_css::css_parser::WarningSource::new(source.path.text, source_code);
+                    // `Bun.serve` shows no warnings.
+                    if is_node_module || !(topts.has_dev_server() || topts.is_html_route) {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::SyntaxErrors;
                     }
+                    parseropts.filename = source.path.pretty;
+                    parseropts.css_modules =
+                        bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts
                 };
 
@@ -1272,6 +1281,9 @@ pub mod parse_worker {
                         return Err(crate::Error::SyntaxError);
                     }
                 };
+                if topts.minify_syntax {
+                    css_ast.mangle_rules(&extra);
+                }
                 // Make sure the css modules local refs have a valid tag
                 #[cfg(debug_assertions)]
                 if css_ast.local_scope.count() > 0 {
@@ -1321,8 +1333,19 @@ pub mod parse_worker {
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
             }
+            Loader::Base64 | Loader::Dataurl | Loader::Binary | Loader::Empty | Loader::Copy => {
+                if loader == Loader::Copy {
+                    register_embedded_asset(
+                        bump,
+                        source,
+                        unique_key_prefix,
+                        unique_key_for_additional_file,
+                    );
+                }
+                return crate::encoded_file::get_ast(log, topts, opts, bump, source, loader);
+            }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
+            Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
@@ -1363,9 +1386,18 @@ pub mod parse_worker {
                     .expect("unreachable");
                     buf.into_bump_str().as_bytes()
                 };
+                let suffix = match topts.target {
+                    _ if topts.compile_mode.is_standalone_html() => {
+                        crate::encoded_file::fragment(source)
+                    }
+                    options::Target::Browser => source.path.ignored_suffix(),
+                    // This is the path of a file, not a URL.
+                    _ => b"",
+                };
+                let url: &[u8] = bump.alloc_slice_copy(&[unique_key, suffix].concat());
                 let root = Expr::init(
                     E::String {
-                        data: unique_key.into(),
+                        data: url.into(),
                         ..Default::default()
                     },
                     Loc { start: 0 },
@@ -1393,6 +1425,10 @@ pub mod parse_worker {
                     Some(unique_key),
                     topts.compile_mode.is_standalone_html(),
                 );
+                // Standalone HTML also puts this URL into JavaScript strings, unescaped.
+                if topts.minify_syntax && !topts.compile_mode.is_standalone_html() {
+                    ast.shorten_url_for_css(bump, source);
+                }
                 return Ok(ast);
             }
         }
@@ -1461,22 +1497,12 @@ pub mod parse_worker {
                 // has already deep-copied every additional-file body into its
                 // `OutputFile`). This avoids churning the global allocator with
                 // one `Vec<u8>` per file.
-                let byte_order_mark = match loader {
-                    Loader::File
-                    | Loader::Wasm
-                    | Loader::Napi
-                    | Loader::Base64
-                    | Loader::Dataurl
-                    | Loader::Sqlite
-                    | Loader::SqliteEmbedded => ByteOrderMark::Kept,
-                    _ => ByteOrderMark::Converted,
-                };
                 break 'brk match bun_resolver::cache::Fs::read_file_into_arena(
                     file_path.text,
                     contents_dir,
                     contents_file.unwrap_valid(),
                     bump,
-                    byte_order_mark,
+                    crate::encoded_file::byte_order_mark(loader),
                 ) {
                     Ok(entry) => Ok(entry),
                     Err(e) => {
@@ -2129,6 +2155,11 @@ pub mod parse_worker {
 
         *step = Step::Parse;
 
+        let contents = if loader == Loader::Empty {
+            b""
+        } else {
+            contents
+        };
         let is_empty = strings::is_all_whitespace(contents);
 
         // SAFETY: `transpiler` derived from a live `&mut` above. Reborrow only the
@@ -2179,7 +2210,10 @@ pub mod parse_worker {
             path: *file_path,
             index: bun_ast::Index(task.source_index.get()),
             contents: std::borrow::Cow::Borrowed(contents),
-            ..Default::default()
+            identifier_name: std::borrow::Cow::Borrowed(identifier_name(
+                file_path,
+                &topts.root_dir,
+            )),
         });
 
         let target = (if task.source_index.get() == 1 {
@@ -2212,6 +2246,7 @@ pub mod parse_worker {
             loader,
         );
         opts.bundle = true;
+        opts.suppress_warnings_about_weird_code = source.path.is_node_module();
         opts.warn_about_unbundled_modules = false;
         // `AllowUnresolved` is the same nominal type on
         // both sides (re-export in options.rs). `'static` erasure: `topts` borrows
@@ -2232,6 +2267,7 @@ pub mod parse_worker {
         opts.features.top_level_await = output_format == options::Format::Esm
             || output_format == options::Format::InternalBakeDev;
         opts.features.auto_import_jsx = task.jsx.parse && topts.auto_import_jsx;
+        opts.jsx.preserve = topts.jsx_preserve;
         opts.features.trim_unused_imports =
             loader.is_typescript() || topts.trim_unused_imports.unwrap_or(false);
         opts.features.inlining = topts.minify_syntax;
@@ -2244,17 +2280,13 @@ pub mod parse_worker {
             options::Format::InternalBakeDev => js_parser::options::Format::InternalBakeDev,
         };
         opts.features.minify_syntax = topts.minify_syntax;
+        opts.features.mangle_syntax = topts.minify_syntax && !topts.is_library;
+        opts.features.keep_function_text = topts.keep_function_text;
         opts.features.is_library = topts.is_library;
         opts.features.minify_identifiers = topts.minify_identifiers;
         opts.features.minify_keep_names = topts.keep_names;
         opts.features.minify_whitespace = topts.minify_whitespace;
-        opts.use_define_for_class_fields = task.use_define_for_class_fields;
-        opts.features.emit_decorator_metadata = task.emit_decorator_metadata;
-        // emitDecoratorMetadata implies legacy/experimental decorators, as it only
-        // makes sense with TypeScript's legacy decorator system (reflect-metadata).
-        // TC39 standard decorators have their own metadata mechanism.
-        opts.features.standard_decorators = !loader.is_typescript()
-            || !(task.experimental_decorators || task.emit_decorator_metadata);
+        opts.apply_ts_config(task.ts_config);
         opts.features.unwrap_commonjs_packages = topts.unwrap_commonjs_packages;
         opts.features.no_macros = topts.no_macros;
         // Modeled as
@@ -2270,10 +2302,11 @@ pub mod parse_worker {
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
         opts.features.ascii_only = target.is_bun();
+        opts.features.inline_script = topts.compile_mode.is_standalone_html();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();
         opts.features.auto_polyfill_require =
-            output_format == options::Format::Esm && !opts.features.hot_module_reloading;
+            matches!(output_format, options::Format::Esm | options::Format::Iife);
         opts.features.react_fast_refresh =
             topts.react_fast_refresh && loader.is_jsx() && !source.path.is_node_module();
         // Only `bun test` has a filter, and it compiles a hook in a `.ts` file too.
@@ -2398,7 +2431,9 @@ pub mod parse_worker {
         // in which we inline `true`.
         if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
             opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server());
-        } else if target == options::Target::Node {
+        } else if target == options::Target::Node
+            || (output_format == options::Format::Iife && !target.is_bun())
+        {
             opts.lower_import_meta_main_for_node_js = true;
         }
 
@@ -2416,6 +2451,9 @@ pub mod parse_worker {
         }
         opts.module_type = task.module_type;
         opts.is_entry_point = task.is_entry_point;
+        if !task.source_index.is_runtime() {
+            opts.trivia = topts.trivia_options();
+        }
 
         task.jsx.parse = loader.is_jsx();
 
@@ -2465,6 +2503,7 @@ pub mod parse_worker {
         ast.target = target;
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1
+            && !(ast.trivia.legal_comments.iter().copied()).any(bun_ast::trivia::is_marked_comment)
             && stylesheet.is_none()
             && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
         {
@@ -2488,9 +2527,7 @@ pub mod parse_worker {
             client_copy_options: (use_directive == UseDirective::Client).then(|| {
                 Box::new(TsconfigOptions {
                     jsx: task.jsx.clone(),
-                    emit_decorator_metadata: task.emit_decorator_metadata,
-                    experimental_decorators: task.experimental_decorators,
-                    use_define_for_class_fields: task.use_define_for_class_fields,
+                    ts_config: task.ts_config,
                 })
             }),
 

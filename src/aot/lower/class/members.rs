@@ -223,14 +223,13 @@ fn define_member(
     let is_private = matches!(key, PropKey::Private(_));
     match hir.runtime_member_kind(member) {
         MemberKind::Property if is_declaration_only(hir, member) => {}
-        MemberKind::Property if node.flags.contains(Flags::ACCESSOR) => {
-            if !is_private {
-                lowering.define_accessor_pair(head, member, name, next_method_index);
-            }
-        }
         MemberKind::Property => {
             lowering.set_position(node.name_pos);
-            if node.flags.contains(Flags::STATIC) {
+            if node.flags.contains(Flags::ACCESSOR) {
+                if !is_private {
+                    lowering.define_accessor_pair(head, member, name, next_method_index);
+                }
+            } else if node.flags.contains(Flags::STATIC) {
                 lowering.check_static_field_key(name);
             }
             if matches!(key, PropKey::Computed(_)) {

@@ -62,14 +62,17 @@ fn may_have_object_literal_early_errors(hir: &File) -> bool {
     proto_setters > 1
 }
 
-fn is_in_parameter_decorator(hir: &File, node: Node) -> bool {
+/// Whether `node` is code of a static block. The decorators and the key of a method belong to
+/// the code around its class.
+fn runs_in_static_block(hir: &File, node: Node) -> bool {
     let (mut below, mut above) = (node, hir.parent(node));
     loop {
         let kind = hir.kind(above);
+        let is_in_body = hir.kind(below) == Kind::Block || kind == Kind::ArrowFunction;
         match kind {
-            Kind::Parameter => return matches!(hir.data(below), NodeData::Modifier(_)),
-            Kind::SourceFile | Kind::Unknown | Kind::ClassStaticBlockDeclaration => return false,
-            _ if kind.is_function_like() => return false,
+            Kind::ClassStaticBlockDeclaration => return true,
+            Kind::SourceFile | Kind::Unknown => return false,
+            _ if kind.is_function_like() && is_in_body => return false,
             _ => (below, above) = (above, hir.parent(above)),
         }
     }
@@ -80,7 +83,7 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         self.is_in_compile_build(file)
             && hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
-            && is_in_parameter_decorator(hir, node)
+            && runs_in_static_block(hir, node)
     }
 
     pub(super) fn check_expression_early_errors(&mut self, file: FileId) {

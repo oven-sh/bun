@@ -469,9 +469,6 @@ impl<'bump, R> SupportsRule<'bump, R> {
         dest: &mut Printer,
         ctx: Option<&StyleContext<'_, 'bump>>,
     ) -> core::result::Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         block_to_css(&self.condition, dest, |d| self.rules.to_css(d, ctx))
     }
 }

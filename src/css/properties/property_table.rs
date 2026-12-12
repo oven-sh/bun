@@ -163,9 +163,18 @@ macro_rules! define_properties {
                 match property_id {
                     // In a module a bad value is an error.
                     PropertyId::Composes if input.flags.css_modules() => {
-                        return css::generic::parse_with_options(input, options)
+                        return input
+                            .parse_entirely((), |(), i| css::generic::parse_with_options(i, options))
+                            .inspect_err(|_| input.input.has_fatal_error = true)
                             .map(Property::Composes);
                     }
+                    // These types print their names scoped.
+                    PropertyId::Animation(_)
+                    | PropertyId::AnimationName(_)
+                    | PropertyId::ViewTransitionName
+                    | PropertyId::ViewTransitionClass
+                    | PropertyId::ViewTransitionGroup
+                        if input.flags.css_modules() && !input.flags.local_scope() => {}
                     $(if_row_has!([$($Prefix)?] {
                         PropertyId::$Variant(prefix)
                     } else {

@@ -643,7 +643,8 @@ describe("bundler", () => {
     const f = ext.self;
     console.log(f(), "|", ext.frozen(), "|", ext.caller());
   `;
-  const directiveFirstIn = (wrapper: string) => new RegExp(`${wrapper}\\(function\\([^)]*\\) \\{\\s*"use strict";`);
+  const directiveFirstIn = (wrapper: string) =>
+    new RegExp(`${wrapper}\\(\\{\\s*"[^"]+"\\([^)]*\\) \\{\\s*"use strict";`);
 
   for (const format of ["cjs", "iife"] as const) {
     itBundled(`cjs/UseStrictInCommonJSWrapper_format_${format}`, {
@@ -760,7 +761,7 @@ describe("bundler", () => {
     onAfterBundle(api) {
       api
         .expectFile("/out.js")
-        .toMatch(/require_mixed = __commonJS\(function\([^)]*\) \{\s*"use strict";\s*init_dep\(\);/);
+        .toMatch(/require_mixed = __commonJS\(\{\s*"[^"]+"\([^)]*\) \{\s*"use strict";\s*init_dep\(\);/);
     },
     run: { runtime: "node", stdout: "dep\ntrue 1" },
   });
@@ -781,7 +782,7 @@ describe("bundler", () => {
     target: "node",
     format: "cjs",
     onAfterBundle(api) {
-      api.expectFile("/out.js").toMatch(/init_lib = __esm\(\(\) => \{\s*"use strict";\s*init_dep\(\);/);
+      api.expectFile("/out.js").toMatch(/init_lib = __esm\(\{\s*"[^"]+"\(\) \{\s*"use strict";\s*init_dep\(\);/);
     },
     run: { runtime: "node", stdout: "dep\ntrue 1" },
   });
@@ -827,7 +828,7 @@ describe("bundler", () => {
     target: "node",
     format: "cjs",
     onAfterBundle(api) {
-      api.expectFile("/out.js").toMatch(/var init_lib = __esm\(\(\) => \{\s*"use strict";\s*\}\);/);
+      api.expectFile("/out.js").toMatch(/var init_lib = __esm\(\{\s*"[^"]+"\(\) \{\s*"use strict";\s*\}\s*\}\);/);
     },
     run: { runtime: "node", stdout: "1" },
   });
@@ -1777,6 +1778,21 @@ describe("bundler", () => {
       run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2") },
     });
   }
+  itBundled("cjs/NodeReadsExportNamesWithLineLimit", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export const first = 1, second = 2;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    lineLimit: 32,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`{ first: null,\nsecond: null,\n...require("ext") });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("first", "fromExt", "second") },
+  });
   // The specifier is a JSON string too.
   itBundled("cjs/ExportNamesStatementQuotesSpecifier", {
     files: {

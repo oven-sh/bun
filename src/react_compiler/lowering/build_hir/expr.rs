@@ -78,7 +78,7 @@ pub(crate) fn lower_expression(
                 &call.target.data,
                 Data::EIndex(i) if i.optional_chain.is_none()
             );
-            if is_member {
+            if is_member && !call.kind.drops_this_of(&call.target) {
                 let lowered = lower_member_expression(builder, &call.target, None)?;
                 let property = lower_value_to_temporary(builder, lowered.value)?;
                 let args = AstAlloc::vec_from_iter(lower_arguments(builder, &call.args)?);
@@ -153,7 +153,9 @@ pub(crate) fn lower_expression(
                     .key
                     .as_ref()
                     .ok_or_else(|| cold_todo("object property without key", loc))?;
-                let computed = prop.flags.contains(PF::IsComputed);
+                let computed = prop.flags.contains(PF::IsComputed)
+                    || (prop.flags.contains(PF::WasShorthand)
+                        && E::own_key_property_flags(key_expr).contains(PF::IsComputed));
                 let key = match lower_object_property_key(builder, key_expr, computed)? {
                     Some(k) => k,
                     None => continue,
@@ -295,7 +297,7 @@ pub(crate) fn lower_expression(
             })?;
             Ok(unsupported_node("ThisExpression", loc))
         }
-        Data::EJsxElement(_) => {
+        Data::EJsxElement(_) | Data::EJsxText(_) => {
             builder.record_error(CompilerErrorDetail {
                 category: ErrorCategory::Todo,
                 reason:

@@ -36,22 +36,6 @@ impl Stmt {
 }
 
 impl Stmt {
-    pub fn is_super_call(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            if let expr::Data::ECall(e_call) = s_expr.value.data {
-                return matches!(e_call.target.data, expr::Data::ESuper(_));
-            }
-        }
-        false
-    }
-
-    pub fn is_missing_expr(self) -> bool {
-        if let Data::SExpr(s_expr) = self.data {
-            return matches!(s_expr.value.data, expr::Data::EMissing(_));
-        }
-        false
-    }
-
     pub fn empty() -> Stmt {
         Stmt {
             data: Data::SEmpty(NONE),
@@ -351,14 +335,6 @@ const _: () = assert!(core::mem::size_of::<StoreRef<S::SExpr>>() == core::mem::s
 // pointer-payload variants and `Option<T>` by value for inline ZST variants.
 impl Data {
     // ── StoreRef<S::*> field-style accessors ────────────────────────────
-    #[inline]
-    pub fn s_class(&self) -> Option<StoreRef<S::Class>> {
-        if let Data::SClass(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
     #[inline]
     pub fn s_class_mut(&mut self) -> Option<&mut S::Class> {
         if let Data::SClass(v) = self {

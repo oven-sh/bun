@@ -624,6 +624,8 @@ pub mod fs {
         pub namespace: &'a [u8],
         pub is_disabled: bool,
         pub is_symlink: bool,
+        /// See [`Path::ignored_suffix`].
+        pub ignored_suffix_len: u32,
     }
 
     const _: () = assert!(core::mem::size_of::<Path<'static>>() <= 56);
@@ -642,6 +644,7 @@ pub mod fs {
                 text: b"",
                 namespace: b"",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -653,6 +656,7 @@ pub mod fs {
             text: b"",
             namespace: b"file",
             is_disabled: false,
+            ignored_suffix_len: 0,
             is_symlink: false,
         };
 
@@ -673,6 +677,7 @@ pub mod fs {
                 text,
                 namespace: b"file",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -686,6 +691,7 @@ pub mod fs {
                 text,
                 namespace: b"file",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -699,6 +705,7 @@ pub mod fs {
                 text,
                 namespace,
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             }
         }
@@ -717,6 +724,7 @@ pub mod fs {
                 text,
                 namespace,
                 is_disabled: false,
+                ignored_suffix_len: 0,
             }
         }
 
@@ -817,6 +825,21 @@ pub mod fs {
             self.text = to;
             self.pretty = old_path;
             self.is_symlink = true;
+        }
+
+        /// The `?query` or `#hash` that was left out to find the file. Each one makes a module of
+        /// its own. It is kept as the end of `pretty`, since every import record holds a `Path`.
+        pub fn ignored_suffix(&self) -> &'a [u8] {
+            &self.pretty[self
+                .pretty
+                .len()
+                .saturating_sub(self.ignored_suffix_len as usize)..]
+        }
+
+        /// For a path that does not have its `pretty` form yet.
+        pub fn set_ignored_suffix(&mut self, suffix: &'a [u8]) {
+            self.pretty = suffix;
+            self.ignored_suffix_len = u32::try_from(suffix.len()).unwrap_or(0);
         }
     }
 }

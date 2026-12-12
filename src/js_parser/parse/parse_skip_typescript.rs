@@ -636,6 +636,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if GET_METADATA {
                                 let ident = self.lexer.identifier;
                                 let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident)?;
+                                self.note_metadata_use(find_result.r#ref);
                                 **result
                                     .as_mut()
                                     .expect("infallible: GET_METADATA implies Some") =
@@ -907,8 +908,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if GET_METADATA && !names.is_empty() {
-                            let ident = self.lexer.identifier;
-                            names.push(self.find_symbol(bun_ast::Loc::EMPTY, ident)?.r#ref);
+                            names.push(self.store_name_in_ref(self.lexer.identifier));
                         }
 
                         self.lexer.next()?;
@@ -1627,7 +1627,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let result: Result<(), Error> = (|| {
             self.lexer.expect(T::TColon)?;
             self.skip_typescript_return_type()?;
-            self.parse_arrow_body(&mut [], &mut data)?;
+            self.parse_arrow_body(&mut [], &mut data, true)?;
             // The ":" that pairs with the "?"
             self.lexer.expect(T::TColon)?;
             Ok(())

@@ -116,8 +116,8 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
 }
 
 pub use bundle_v2::{
-    CompileResult, CompileResultForSourceMap, ContentHasher, EventLoop, ImportTracker, PartRange,
-    StableRef, WrapKind, generic_path_with_pretty_initialized, target_from_hashbang,
+    CompileResult, ContentHasher, EventLoop, ImportTracker, PartRange, StableRef, WrapKind,
+    generic_path_with_pretty_initialized, target_from_hashbang,
 };
 pub use chunk::{CrossChunkImportItem, CrossChunkImportItemList, bun_renamer};
 pub use linker_graph::{
@@ -129,7 +129,6 @@ pub use linker_graph::{
 /// `use crate::mal_prelude::*;` brings every `items_<field>()` set into scope.
 pub mod mal_prelude {
     pub use crate::Graph::InputFileColumns as _;
-    pub use crate::bundle_v2::CompileResultForSourceMapColumns as _;
     pub use crate::bundled_ast::BundledAstColumns as _;
     pub use crate::linker_graph::FileColumns as _;
     pub use crate::linker_graph::entry_point::EntryPointColumns as _;
@@ -150,7 +149,10 @@ pub mod HTMLScanner;
 pub mod aot;
 pub mod cache;
 pub mod css_module_graph;
+mod css_stubs;
+mod encoded_file;
 pub mod entry_points;
+mod function_text;
 #[path = "OutputFile.rs"]
 pub mod output_file;
 #[path = "ThreadPool.rs"]
@@ -160,12 +162,22 @@ pub(crate) mod AstBuilder;
 pub mod analyze_transpiled_module;
 pub mod bundled_ast;
 pub mod bytecode_order;
+pub mod entry_point_globs;
+pub(crate) mod input_source_map;
+pub(crate) mod legal_comments;
+pub(crate) mod no_bundle;
+pub(crate) mod overwrite;
 pub mod prelinked_module_graph;
+mod resolve_for_plugin;
+mod resolve_import;
+mod scanned_imports;
+pub(crate) mod source_map;
 pub use bundled_ast::BundledAst;
 pub mod barrel_imports;
 #[path = "Chunk.rs"]
 pub mod chunk;
 pub mod defines;
+pub(crate) mod inline_runtime;
 pub mod linker;
 #[path = "LinkerGraph.rs"]
 pub mod linker_graph;
@@ -234,6 +246,9 @@ pub mod linker_context {
     #[path = "generateCompileResultForJSChunk.rs"]
     pub(crate) mod generate_compile_result_for_js_chunk;
 
+    #[path = "findDuplicateCSSRules.rs"]
+    pub(crate) mod find_duplicate_css_rules;
+
     #[path = "postProcessCSSChunk.rs"]
     pub(crate) mod post_process_css_chunk;
 
@@ -268,7 +283,7 @@ pub mod linker_context {
 pub use bundle_v2::BundleV2;
 /// See `chunk` module.
 pub use chunk::Chunk;
-pub use defines::{Define, DefineDataExt, DefineExt};
+pub use defines::Define;
 /// See `linker` module.
 pub use linker::Linker;
 /// See `linker_context_mod` module.

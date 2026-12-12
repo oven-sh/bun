@@ -593,6 +593,12 @@ enum NameUse {
 trait NameScopes {
     /// Copies a made-up name (`foo2`) somewhere that outlives printing.
     fn keep_name(&self, name: &[u8]) -> NameStr;
+    fn preferred_name(&self, symbol: &Symbol) -> NameStr {
+        match symbol.capitalized_name_for_jsx() {
+            Some(name) => self.keep_name(&name),
+            None => NameStr::new(symbol.original_name),
+        }
+    }
     /// Serial number of the scope being named.
     fn scope(&self) -> u32;
     fn id_of(&self, name: &[u8]) -> Option<u32>;
@@ -884,7 +890,7 @@ impl<'a> NumberRenamer<'a> {
             return;
         }
 
-        let original_name = NameStr::new(symbol.original_name);
+        let original_name = self.preferred_name(symbol);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -1147,7 +1153,7 @@ impl<'r> NestedRenamer<'r> {
         if symbol.slot_namespace() != SlotNamespace::Default {
             return;
         }
-        let original_name = NameStr::new(symbol.original_name);
+        let original_name = self.preferred_name(symbol);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -1388,6 +1394,7 @@ impl ScopeUseIndex {
 
 pub fn compute_initial_reserved_names(
     output_format: Format,
+    keep_names: bool,
 ) -> Result<StringHashMap<u32>, bun_alloc::AllocError> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -1438,6 +1445,12 @@ pub fn compute_initial_reserved_names(
 
     for extra in EXTRAS {
         names.put_assume_capacity(extra, 1);
+    }
+
+    if keep_names {
+        for name in crate::keep_names::NAMING_GLOBALS {
+            names.put(name, 1)?;
+        }
     }
 
     Ok(names)

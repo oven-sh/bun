@@ -198,14 +198,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn compute_eval_context(&self, scope: ScopeId) -> EvalContext {
         let (hir, bound) = (self.hir, self.bound);
-        let unit = match bound.code_unit(scope) {
-            CodeUnit::FieldInitializer(member) if bound.is_field_assigned_behind_class(member) => {
-                let class = bound.member_class(member);
-                let class = class.expect("a field initializer belongs to a member of a class");
-                bound.code_unit(bound.class_scope[class.idx()])
-            }
-            unit => unit,
-        };
+        let unit = bound.code_unit(scope);
         let arrow_flags = match unit {
             CodeUnit::Function(function) if hir[function].kind == FnKind::Arrow => {
                 EvalScopeFlags::IS_IN_ARROW_FUNCTION

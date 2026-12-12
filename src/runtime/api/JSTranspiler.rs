@@ -34,6 +34,7 @@ use bun_jsc::{
 use bun_removable_features::{Feature, call_removable_or};
 use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
+use bun_resolver::tsconfig_loader::TSConfigLoader;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
 use bun_collections::ArrayHashMapExt;
 use bun_core::scoped::SetForScope;
@@ -279,19 +280,10 @@ impl Config {
                 self.tsconfig_buf = out.to_owned_slice().into();
 
                 // TODO: JSC -> Ast conversion
-                let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
-                    TSConfigJSON::parse(
-                        &self.log,
-                        &bun_ast::Source::init_path_string(
-                            b"tsconfig.json",
-                            &self.tsconfig_buf[..],
-                        ),
-                        &mut t.resolver.caches.json,
-                    )
+                self.tsconfig = VirtualMachine::get().transpiler.with_mut(|t| {
+                    TSConfigLoader::new(&self.log, &mut t.resolver.caches.json)
+                        .load(b"tsconfig.json", &self.tsconfig_buf)
                 });
-                if let Ok(Some(parsed_tsconfig)) = parsed {
-                    self.tsconfig = Some(parsed_tsconfig);
-                }
             }
         }
 
@@ -708,11 +700,7 @@ impl TransformTask {
             virtual_source: Some(source),
             data_url_body: None,
             replace_exports: self.replace_exports.entries.clone().expect("OOM"),
-            experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: tsconfig
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: tsconfig.map(|ts| ts.settings).unwrap_or_default(),
             macro_last_argument: None,
             opened_file: None,
             inject_jest_globals: false,
@@ -731,6 +719,7 @@ impl TransformTask {
             self.err = Some(crate::Error::ParseError);
             return;
         };
+        transpiler.validate_function_text(&self.log, &parse_result);
 
         if parse_result.empty {
             self.output_code = BunString::EMPTY;
@@ -932,6 +921,7 @@ impl JSTranspiler {
 
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.env.behavior = options::EnvBehavior::disable;
+        transpiler.options.transform_only = true;
         if let Err(err) = (vm.log).redirect_to(&config.log, || transpiler.configure_defines()) {
             let log = &config.log;
             if log.has_any() {
@@ -954,6 +944,9 @@ impl JSTranspiler {
         // Keep defaults for these
         if config.minify_syntax {
             transpiler.options.minify_syntax = true;
+            transpiler.options.mangle_syntax = true;
+            transpiler.options.keep_function_text =
+                bun_bundler::options::may_read_function_text(&[Box::from(*b".")]);
         }
 
         if config.minify_identifiers {
@@ -1027,19 +1020,9 @@ impl JSTranspiler {
             data_url_body: None,
             replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
             macro_last_argument,
-            experimental_decorators: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: config
-                .tsconfig
-                .as_deref()
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: (config.tsconfig.as_deref())
+                .map(|ts| ts.settings)
+                .unwrap_or_default(),
             opened_file: None,
             inject_jest_globals: false,
             is_test_entry_point: false,
@@ -1202,6 +1185,10 @@ impl JSTranspiler {
         else {
             return Err(global.throw(format_args!("Failed to parse code")));
         };
+        (self.transpiler.get()).validate_function_text(&log, &parse_result);
+        if log.has_any() {
+            return Err(global.throw_value(log.to_js(global, format_args!("Parse error"))?));
+        }
 
         let mut buffer_writer = self.buffer_writer.take().unwrap_or_else(|| {
             let mut writer = JSPrinter::BufferWriter::init();

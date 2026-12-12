@@ -17,7 +17,9 @@ pub mod font_face;
 pub mod font_palette_values;
 pub mod import;
 pub mod keyframes;
+pub mod known;
 pub mod layer;
+pub mod mangle;
 pub mod media;
 pub mod namespace;
 pub mod nesting;
@@ -28,10 +30,11 @@ pub mod starting_style;
 pub mod style;
 pub mod supports;
 pub mod unknown;
+pub mod unparsed;
 pub mod viewport;
 
 // ─── CssRule variant table ────────────────────────────────────────────────
-// Single source of truth for the 21 typed rule payloads. Adding a new
+// Single source of truth for the typed rule payloads. Adding a new
 // at-rule = one line here; the enum variant + `to_css` arm + `deep_clone`
 // arm are generated. `Unknown`/`Custom`/`Ignored` stay a fixed tail because
 // their `to_css` arms are special-cased (see the note on `Custom`).
@@ -50,6 +53,14 @@ macro_rules! css_rule_variants {
         }
 
         impl<'bump, R> CssRule<'bump, R> {
+            fn loc(&self) -> Option<Location> {
+                match self {
+                    $( CssRule::$Variant(x) => Some(x.loc), )+
+                    CssRule::Unknown(x) => Some(x.loc),
+                    CssRule::Custom(_) | CssRule::Ignored => None,
+                }
+            }
+
             pub fn to_css(
                 &self,
                 dest: &mut Printer,
@@ -145,6 +156,10 @@ css_rule_variants! {
     Scope(scope::ScopeRule<'bump, R>, ctx),
     /// A `@starting-style` rule.
     StartingStyle(starting_style::StartingStyleRule<'bump, R>, ctx),
+    /// An at-rule that is known to hold declarations.
+    Known(known::KnownAtRule<'bump>),
+    /// A rule or declaration with a syntax error.
+    Unparsed(unparsed::UnparsedRule<'bump>, ctx),
 }
 
 // The bundler's worker threads share parsed style sheets.
@@ -385,6 +400,10 @@ impl<'bump, R> CssRuleList<'bump, R> {
             if core::mem::take(&mut dest.pending_semicolon) {
                 dest.write_char(b';')?;
             }
+            if let Some(loc) = rule.loc() {
+                dest.print_legal_comments_before(loc)?;
+                dest.add_mapping(loc);
+            }
             rule.to_css(dest, ctx)?;
             previous = if is_statement {
                 PreviousRule::Statement
@@ -571,9 +590,10 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         // count against the selector-expansion cap.
                         rl.rules.minify(context, parent_is_unused)?;
                     }
-                    CssRule::Unknown(unknown) => {
+                    CssRule::Unknown(unknown::UnknownAtRule { loc, .. })
+                    | CssRule::Unparsed(unparsed::UnparsedRule { loc, .. }) => {
                         // Like nested declarations, it prints the enclosing selector list.
-                        context.charge_selector_expansion(1, unknown.loc)?;
+                        context.charge_selector_expansion(1, *loc)?;
                     }
                     CssRule::FontPaletteValues(_) => {}
                     CssRule::Property(_) => {}

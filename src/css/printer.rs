@@ -4,8 +4,10 @@ use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec as BumpVec;
 use bun_alloc::AstAlloc;
 use bun_ast::ImportRecord;
+use bun_ast::trivia::LegalComments;
 use bun_core::strings;
 
+use crate::comments::LegalComment;
 use crate::css_parser as css;
 use crate::values as css_values;
 
@@ -28,6 +30,11 @@ pub struct PrinterOptions<'a> {
     pub pseudo_classes: Option<PseudoClasses<'a>>,
     /// The indent of the output, for text that goes inside a block.
     pub indent: u32,
+    pub legal_comments: LegalComments,
+    /// Minified lines are broken after this many bytes. 0 for no limit.
+    pub line_limit: u32,
+    /// Fill in `ToCssResult::mappings`.
+    pub add_source_mappings: bool,
 }
 
 impl<'a> PrinterOptions<'a> {
@@ -45,6 +52,9 @@ impl<'a> PrinterOptions<'a> {
             },
             pseudo_classes: None,
             indent: 0,
+            legal_comments: LegalComments::default(),
+            line_limit: 0,
+            add_source_mappings: false,
         }
     }
 }
@@ -75,6 +85,15 @@ pub struct PseudoClasses<'a> {
 pub use css::targets::Targets;
 
 pub use css::targets::Features;
+
+/// Where a rule came from. Declarations do not keep their location.
+pub struct Mapping {
+    pub generated_offset: usize,
+    /// 0-based
+    pub original_line: u32,
+    /// 0-based count of UTF-16 code units
+    pub original_column: u32,
+}
 
 #[derive(Clone, Copy)]
 pub struct ImportInfo<'a> {
@@ -108,10 +127,16 @@ impl<'a> ImportInfo<'a> {
 /// that respects options such as `minify`, and `css_modules`.
 pub struct Printer<'a> {
     pub dest: &'a mut dyn Write,
+    /// Set this to collect what a source map needs.
+    pub mappings: Option<&'a mut Vec<Mapping>>,
+    legal_comments: LegalComments,
+    /// Comments are not rules, so that they do not keep the rules around them from merging.
+    unprinted_legal_comments: &'a [LegalComment<'a>],
     pub(crate) loc: Location,
     pub(crate) indent_amt: u32,
     pub(crate) line: u32,
     pub(crate) col: u32,
+    line_limit: u32,
     pub(crate) minify: bool,
     pub(crate) targets: Targets,
     pub(crate) vendor_prefix: css::VendorPrefix,
@@ -190,8 +215,21 @@ impl<'a> Printer<'a> {
     /// how much output a duplicate vendor-prefix pass emits (see
     /// `prefix_expansion_bytes`).
     #[inline]
-    pub(crate) fn bytes_written(&self) -> usize {
+    pub fn bytes_written(&self) -> usize {
         Self::get_written_amt(self.dest)
+    }
+
+    pub(crate) fn add_mapping(&mut self, loc: Location) {
+        if let Some(mappings) = &mut self.mappings {
+            let generated_offset = Self::get_written_amt(self.dest);
+            // A rule with only nested rules can print nothing of its own.
+            mappings.pop_if(|last| last.generated_offset == generated_offset);
+            mappings.push(Mapping {
+                generated_offset,
+                original_line: loc.line,
+                original_column: loc.column.saturating_sub(1),
+            });
+        }
     }
 
     /// Add an error related to std lib fmt errors
@@ -230,6 +268,10 @@ impl<'a> Printer<'a> {
     ) -> Self {
         Printer {
             dest,
+            mappings: None,
+            legal_comments: options.legal_comments,
+            line_limit: options.line_limit,
+            unprinted_legal_comments: &[],
             minify: options.minify,
             targets: options.targets,
             pseudo_classes: options.pseudo_classes,
@@ -284,7 +326,9 @@ impl<'a> Printer<'a> {
             // A `url()`'s `?query`/`#fragment` (e.g. `url(sprites.svg#icon)`) is
             // stripped by the resolver to find the file; re-append it to the
             // rewritten reference so the fragment still addresses the element.
-            let suffix: &[u8] = if record.kind == bun_ast::ImportKind::Url {
+            let suffix: &[u8] = if !record.path.ignored_suffix().is_empty() {
+                record.path.ignored_suffix()
+            } else if record.kind == bun_ast::ImportKind::Url {
                 match bun_core::strings::index_of_any(record.original_path, b"?#") {
                     Some(i) => &record.original_path[i..],
                     None => b"",
@@ -363,16 +407,37 @@ impl<'a> Printer<'a> {
         css::serializer::serialize_name(v, self).map_err(|_| PrintErr::CSSPrintError)
     }
 
-    pub(crate) fn write_comment(&mut self, comment: &[u8]) -> PrintResult<()> {
-        if self.dest.write_all(comment).is_err() {
-            return Err(self.add_fmt_error());
+    pub(crate) fn print_leading_legal_comments(
+        &mut self,
+        comments: &'a [LegalComment<'a>],
+    ) -> PrintResult<()> {
+        self.unprinted_legal_comments = comments;
+        self.print_legal_comments(|comment| comment.is_leading)
+    }
+
+    pub(crate) fn print_legal_comments_before(&mut self, rule: Location) -> PrintResult<()> {
+        self.print_legal_comments(|it| (it.loc.line, it.loc.column) <= (rule.line, rule.column))
+    }
+
+    fn print_legal_comments(&mut self, is_due: impl Fn(&LegalComment) -> bool) -> PrintResult<()> {
+        while let [comment, rest @ ..] = self.unprinted_legal_comments
+            && is_due(comment)
+        {
+            self.unprinted_legal_comments = rest;
+            if !self.legal_comments.is_inline(comment.is_marked()) {
+                continue;
+            }
+            let text = strings::escape_closing_tag(comment.text, b"/style");
+            for (i, line) in strings::split(&text, b"\n").enumerate() {
+                if i > 0 && self.minify {
+                    self.write_char(b'\n')?;
+                } else if i > 0 {
+                    self.newline()?;
+                }
+                self.write_str(line)?;
+            }
+            self.newline()?;
         }
-        let new_lines = strings::count_char(comment, b'\n');
-        self.line += u32::try_from(new_lines).expect("int cast");
-        self.col = 0;
-        let last_line_start =
-            comment.len() - strings::last_index_of_char(comment, b'\n').unwrap_or(comment.len());
-        self.col += u32::try_from(last_line_start).expect("int cast");
         Ok(())
     }
 
@@ -595,11 +660,18 @@ impl<'a> Printer<'a> {
     /// If the `minify` option is enabled, then nothing is printed.
     pub(crate) fn newline(&mut self) -> PrintResult<()> {
         if self.minify {
-            return Ok(());
+            return self.print_newline_past(self.line_limit);
         }
 
         self.write_char(b'\n')?;
         self.write_indent()
+    }
+
+    fn print_newline_past(&mut self, limit: u32) -> PrintResult<()> {
+        if self.minify && self.line_limit > 0 && self.col >= limit {
+            self.write_char(b'\n')?;
+        }
+        Ok(())
     }
 
     /// Writes a delimiter character, followed by whitespace (depending on the `minify` option).
@@ -609,6 +681,9 @@ impl<'a> Printer<'a> {
             self.whitespace()?;
         }
         self.write_char(delim_)?;
+        if delim_ == b',' {
+            self.print_newline_past(self.line_limit)?;
+        }
         self.whitespace()
     }
 
@@ -625,7 +700,12 @@ impl<'a> Printer<'a> {
 
     /// Ends the output with `newline()`; returns the recorded error if printing failed.
     pub fn finish(mut self, printed: PrintResult<()>) -> Result<(), css::PrinterError> {
-        match printed.and_then(|()| self.newline()) {
+        match printed
+            .and_then(|()| self.newline())
+            .and_then(|()| self.print_legal_comments(|_| true))
+            // The next file is printed as if it started a line.
+            .and_then(|()| self.print_newline_past(1))
+        {
             Ok(()) => Ok(()),
             Err(_) => Err(self.error_kind.unwrap()),
         }

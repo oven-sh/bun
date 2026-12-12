@@ -1011,6 +1011,17 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("optional quotes and parentheses are 'formatting only'", async () => {
+    const { text, exitCode } = await pretty({
+      "a/package.json": `{"name":"x","version":"1.0.0"}`,
+      "b/package.json": `{"name":"x","version":"1.0.0"}`,
+      "a/index.js": `module.exports = { "a": (function () {}), "b": (() => 1) };\n`,
+      "b/index.js": `module.exports = { a: function () {}, b: () => 1 };\n`,
+    });
+    expect(text).toMatch(/\nindex\.js ─+ formatting only\n/);
+    expect(exitCode).toBe(0);
+  });
+
   test("a directive after a banner comment stays where it is written", async () => {
     const filler = Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("");
     const long = (mul: number) => `module.exports=function(n,t){${filler}return n*${mul}};\n`;
@@ -1912,11 +1923,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["alone", "", ""],
     ["beside a shallow one", `,"b":1`, ",changed"],
   ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
-    // Where the printer and then the parser run out of stack depends on the build.
+    // Where the printer and then the parser run out of stack depends on the build. In arrays the two are too close.
     const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
     const seen = new Set<string>();
-    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
-      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.3)) {
+      const [open, close] = [Buffer.alloc(5 * depth, `{"a":`), Buffer.alloc(depth, "}")];
+      const file = (value: string, rest = "") => `{"exports":{"a":${open}${value}${close}${rest}}}`;
       const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
       const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
       const notes: string[] = JSON.parse(raw).notes;

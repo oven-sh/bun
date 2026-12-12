@@ -22,6 +22,9 @@ use bun_sema::hir::{
 
 mod runtime_text;
 
+/// Set in a code of `Lexer::flagged` that is only reported in strict code.
+pub(crate) const IF_STRICT: u32 = 1 << 31;
+
 // The fields are laid out as declared: small ones that most accesses touch first, where x86-64 reaches them with a
 // one-byte offset.
 #[repr(C)]
@@ -1520,7 +1523,9 @@ impl<'a> Lexer<'a> {
             return None;
         }
         if is_reported_by_bun_run && (self.compiles() || self.accepts_legacy_octal) {
-            self.flagged.push((code, pos as u32, end as u32));
+            let condition = if quote == b'`' { 0 } else { IF_STRICT };
+            self.flagged
+                .push((code | condition, pos as u32, end as u32));
         }
         push_codepoint_wtf8_joined(text, c);
         Some(end)
@@ -2695,13 +2700,10 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
             .map(|len| &text[..len])
             .filter(|entity| !entity.is_empty());
         let c = entity.and_then(|entity| match entity.strip_prefix(b"#") {
-            Some(number) => {
-                let parsed = match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
-                    Some(hex) => parse_entity_number(hex, 16),
-                    None => parse_entity_number(number, 10),
-                };
-                Some(parsed.unwrap_or(0xFFFD))
-            }
+            Some(number) => match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
+                Some(hex) => parse_entity_number(hex, 16),
+                None => parse_entity_number(number, 10),
+            },
             None => bun_ast::lexer_tables::JSX_ENTITY
                 .get(entity)
                 .map(|&c| c as u32),
@@ -2717,10 +2719,13 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
     push_wtf8(decoded, text);
 }
 
-/// Returns the code point for the digits of `&#..;`.
+/// Returns the code point for the digits of `&#..;`, or `None` if they are not digits.
 fn parse_entity_number(digits: &[u8], radix: u8) -> Option<u32> {
-    let number = bun_core::parse_int::<i32>(digits, radix).ok()?;
-    u32::try_from(number).ok().filter(|&c| c <= 0x10_FFFF)
+    match bun_core::parse_int::<i32>(digits, radix) {
+        Ok(c @ 0..=0x10_FFFF) => Some(c as u32),
+        Err(bun_core::strings::ParseIntError::InvalidCharacter) => None,
+        Ok(_) | Err(bun_core::strings::ParseIntError::Overflow) => Some(0xFFFD),
+    }
 }
 
 /// `ParsePseudoBigInt`: converts the base-`radix` digits `digits` to base 10.

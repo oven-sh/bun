@@ -408,17 +408,29 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
         if !number.is_sign_negative() {
             self.space_before_name();
-            append_printed_number(number, &mut self.text);
-            self.end_of_number = self.text.len();
+            self.non_negative_number(number);
         } else if level >= Level::Prefix {
             self.text.extend_from_slice(b"(-");
-            append_printed_number(number.abs(), &mut self.text);
+            self.non_negative_number(number.abs());
             self.text.push(b')');
         } else {
             self.operator(b"-");
-            append_printed_number(number.abs(), &mut self.text);
-            self.end_of_number = self.text.len();
+            self.non_negative_number(number.abs());
         }
+    }
+
+    fn non_negative_number(&mut self, number: f64) {
+        if self.prints_functions
+            && let Some(text) = bun_ast::number_literal::shortest_literal(&mut [0; 32], number)
+        {
+            self.text.extend_from_slice(text);
+            if !text.iter().all(u8::is_ascii_digit) {
+                return;
+            }
+        } else {
+            append_printed_number(number, &mut self.text);
+        }
+        self.end_of_number = self.text.len();
     }
 
     fn constant(&mut self, constant: Constant, level: Level) {
@@ -516,12 +528,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                         PropKey::Name(key) => {
                             let key = self.file.queries.atom_bytes(key);
                             let is_named_like_key = matches!(hir[property.value].kind, PatKind::Ident(name) if self.file.queries.atom_bytes(name) == key);
-                            let is_written_as_name = matches!(
-                                property.name_kind,
-                                NameKind::Identifier | NameKind::StringLiteral
-                            );
-                            if !(is_identifier(key) && is_named_like_key && is_written_as_name) {
-                                self.key(key, property.name_kind);
+                            let kind = self.name_kind_in_pattern(property.key, property.name_kind);
+                            if !(is_named_like_key && self.prints_key_as_name(key, kind)) {
+                                self.key(key, kind);
                                 self.text.extend_from_slice(b": ");
                             }
                         }
@@ -593,7 +602,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             });
     }
 
-    fn arrow(&mut self, function: FnId, body: ExprId) {
+    fn arrow(&mut self, function: FnId, body: ExprId, forbids_in: bool) {
         if self.file.hir[function].flags.contains(Flags::ASYNC) {
             self.word(b"async ");
         }
@@ -601,7 +610,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.text.extend_from_slice(b" => ");
         self.start_of_arrow_body = self.text.len();
         let around = Around {
-            forbids_in: true,
+            forbids_in,
             ..Around::default()
         };
         self.expression(body, Level::Comma, around);
@@ -639,9 +648,13 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn begin_link(&mut self, chain: Chain, around: &mut Around) -> bool {
-        let wraps = is_link_in_brackets(chain, around.has_parent_outside_chain);
+        let wraps = is_link_in_brackets(
+            chain,
+            around.has_parent_outside_chain || around.forbids_call,
+        );
         if wraps {
             self.text.push(b'(');
+            around.forbids_call = false;
             around.start_of_new = None;
         }
         around.has_parent_outside_chain = chain == Chain::No;
@@ -649,12 +662,30 @@ impl Printer<'_, '_, '_, '_, '_> {
         wraps
     }
 
+    /// The key of a binding pattern never has `PreferQuotedKey`.
+    fn name_kind_in_pattern(&self, key: PropKey, written_as: NameKind) -> NameKind {
+        match (key, written_as) {
+            (PropKey::Name(key), NameKind::StringLiteral)
+                if self.file.queries.atom_bytes(key).is_ascii() =>
+            {
+                NameKind::Identifier
+            }
+            _ => written_as,
+        }
+    }
+
+    fn prints_key_as_name(&self, key: &[u8], written_as: NameKind) -> bool {
+        let minifies_syntax = self.file.inputs.options.removable.minifies_syntax();
+        match written_as {
+            NameKind::Identifier | NameKind::Jsx => is_identifier(key),
+            NameKind::StringLiteral => minifies_syntax && key.is_ascii() && is_identifier(key),
+            _ => false,
+        }
+    }
+
     fn key(&mut self, key: &[u8], written_as: NameKind) -> bool {
         match written_as {
-            NameKind::Identifier | NameKind::StringLiteral | NameKind::Jsx
-                if is_identifier(key)
-                    && (key.is_ascii() || written_as != NameKind::StringLiteral) =>
-            {
+            _ if self.prints_key_as_name(key, written_as) => {
                 self.space_before_name();
                 append_printed_name(key, &mut self.text);
                 return true;
@@ -999,7 +1030,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn expression(&mut self, expression: ExprId, level: Level, mut around: Around) {
         let hir = self.file.hir;
         let expression = self.file.skip_to_written_expression(expression);
-        if self.prints_functions && self.expression_of_function(expression, level) {
+        if self.prints_functions && self.expression_of_function(expression, level, around) {
             return;
         }
         let imported_name = self.file.written_name_of_hoisted_import(expression);
@@ -1069,6 +1100,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     match (u8::try_from(cursor.c), char::from_u32(cursor.c as u32)) {
                         (Ok(character), _) if character.is_ascii() => self.text.push(character),
                         (_, Some(character)) => {
+                            super::context::pop_unpaired_backslash(&mut self.text);
                             for unit in character.encode_utf16(&mut [0; 2]) {
                                 self.text
                                     .extend_from_slice(format!("\\u{unit:04X}").as_bytes());
@@ -1219,23 +1251,22 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 let start = self.text.len();
                 let beside = Around {
-                    start_of_new: None,
                     forbids_in: around.forbids_in && !wraps,
-                    ..around
+                    ..Around::default()
                 };
                 let test = match self.prints_functions {
                     true => self.simplify_test(test),
                     false => test,
                 };
-                self.expression(test, Level::Conditional, beside);
+                let around_test = Around {
+                    has_parent_outside_chain: around.has_parent_outside_chain,
+                    ..beside
+                };
+                self.expression(test, Level::Conditional, around_test);
                 self.print(b" ? ");
                 self.expression(branches.yes, Level::Yield, Around::default());
                 self.print(b" : ");
-                let last = Around {
-                    forbids_in: true,
-                    ..beside
-                };
-                self.expression(branches.no, Level::Yield, last);
+                self.expression(branches.no, Level::Yield, beside);
                 (start, wraps)
             }
             ExprKind::Await(operand) => {
@@ -1313,7 +1344,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .extend_from_slice(if star { b"yield*" } else { b"yield" });
                 if let Some(value) = value.some() {
                     self.print(b" ");
-                    self.expression(value, Level::Yield, Around::default());
+                    let beside = Around {
+                        forbids_in: around.forbids_in && !wraps,
+                        ..Around::default()
+                    };
+                    self.expression(value, Level::Yield, beside);
                 }
                 (start, wraps)
             }
@@ -1327,7 +1362,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 let start = self.text.len();
                 match hir[function].body {
-                    FnBody::Expr(body) => self.arrow(function, body),
+                    FnBody::Expr(body) => self.arrow(function, body, around.forbids_in && !wraps),
                     FnBody::Block(statements) if statements.is_empty() => {
                         self.function_without_statements(function)
                     }
@@ -2041,6 +2076,9 @@ pub(in crate::lower) fn append_printed_number(number: f64, printed: &mut Vec<u8>
     {
         Some(exponent) => printed.extend_from_slice(&[b'1', b'e', b'0' + exponent]),
         None if is_integer && number.is_sign_positive() => append_digits(number as u64, printed),
+        None if number > 0.0 && !(1e-6..1e21).contains(&number) => {
+            printed.extend_from_slice(format!("{number:e}").as_bytes())
+        }
         None => printed.extend_from_slice(format!("{number}").as_bytes()),
     }
 }

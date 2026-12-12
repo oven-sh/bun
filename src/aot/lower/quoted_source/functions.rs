@@ -55,6 +55,7 @@ impl PrintedFunctions {
 pub(super) struct WholeFunctions<'f> {
     printed: Vec<PrintedFunction>,
     functions_around: usize,
+    is_in_async_generator: bool,
     end_of_statement: usize,
     left_out: Vec<(u32, u32)>,
     put_in_braces: Vec<(u32, u32)>,
@@ -231,12 +232,12 @@ impl Printer<'_, '_, '_, '_, '_> {
         (sign == Some(&b',')).then_some(second)
     }
 
-    fn statements(&mut self, statements: IdList<StmtId>, is_body_of_function: bool) {
+    fn statements(&mut self, statements: IdList<StmtId>, keeps_functions: bool) {
         let mut before = None;
         let mut ends_with_expression = false;
         for statement in self.file.hir.ids(statements) {
             let is_printed_before =
-                !is_body_of_function && self.find_block_function(statement).is_some();
+                !keeps_functions && self.find_block_function(statement).is_some();
             if !self.is_printed_statement(statement) || is_printed_before {
                 continue;
             }
@@ -404,7 +405,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             self.name(hir[function].name);
             self.text.push(b'=');
-            self.function(function, false);
+            self.function(function, false, Around::default());
             count += 1;
         }
         if count > 0 {
@@ -736,8 +737,14 @@ impl Printer<'_, '_, '_, '_, '_> {
             match first.map(|first| hir[first].kind) {
                 Some(StmtKind::Block(statements)) if has_one => self.block(statements),
                 _ => {
-                    self.block_functions(case.body);
-                    self.statements(case.body, false);
+                    let is_sloppy_function = |it| {
+                        self.find_block_function(it)
+                            .is_some_and(|it| !hir[it].is_strict)
+                    };
+                    if hir.ids(case.body).any(is_sloppy_function) {
+                        self.gaps += 1;
+                    }
+                    self.statements(case.body, true);
                 }
             }
         }
@@ -795,11 +802,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.declarations(statement, false);
                 self.end_of_statement();
             }
-            StmtKind::Fn(function) => self.function(function, true),
+            StmtKind::Fn(function) => self.function(function, true, Around::default()),
             StmtKind::Class(class) => self.class(class, Some(written.loc.end)),
             StmtKind::Return(value) => {
                 self.word(b"return");
-                if value.is_some() && !self.is_undefined(value) {
+                if value.is_some()
+                    && (self.whole.is_in_async_generator || !self.is_undefined(value))
+                {
                     self.lowest(value);
                 }
                 self.end_of_statement();
@@ -936,16 +945,25 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn body_of_function(&mut self, function: FnId, statements: IdList<StmtId>) {
+        let is_async_generator = self.file.hir[function]
+            .flags
+            .contains(Flags::ASYNC | Flags::GENERATOR);
+        let around = core::mem::replace(&mut self.whole.is_in_async_generator, is_async_generator);
+        self.braces(statements, true);
+        self.whole.is_in_async_generator = around;
+    }
+
     fn parameters_and_block(&mut self, function: FnId) {
         let written = self.file.hir[function];
         self.parameters(function);
         match written.body {
-            FnBody::Block(statements) => self.braces(statements, true),
+            FnBody::Block(statements) => self.body_of_function(function, statements),
             FnBody::Expr(_) | FnBody::None => self.gaps += 1,
         }
     }
 
-    fn function(&mut self, function: FnId, has_name: bool) {
+    fn function(&mut self, function: FnId, has_name: bool, around_arrow_body: Around) {
         let written = self.file.hir[function];
         let open = self.open_function(written.text_start);
         if written.flags.contains(Flags::ASYNC) {
@@ -963,16 +981,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.parameters(function);
                 self.few_characters(b"=>");
                 self.start_of_arrow_body = self.text.len();
-                let around = Around {
-                    forbids_in: true,
-                    ..Around::default()
-                };
-                self.expression(body, Level::Comma, around);
+                self.expression(body, Level::Comma, around_arrow_body);
             }
             (FnKind::Arrow, FnBody::Block(statements)) => {
                 self.parameters(function);
                 self.few_characters(b"=>");
-                self.braces(statements, true);
+                self.body_of_function(function, statements);
             }
             _ => {
                 self.word(b"function");
@@ -992,10 +1006,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         match key {
             PropKey::Name(name) => {
                 let name = self.file.queries.atom_bytes(name);
-                if !matches!(
-                    name_kind,
-                    NameKind::ComputedString | NameKind::ComputedNumber
-                ) {
+                if name_kind == NameKind::NumericLiteral {
                     self.space_before_name();
                 }
                 self.key(name, name_kind);
@@ -1234,7 +1245,12 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     /// Returns false if the expression is printed as in a quoted text.
-    pub(super) fn expression_of_function(&mut self, expression: ExprId, level: Level) -> bool {
+    pub(super) fn expression_of_function(
+        &mut self,
+        expression: ExprId,
+        level: Level,
+        around: Around,
+    ) -> bool {
         let hir = self.file.hir;
         let (start, end) = (hir[expression].pos, hir[expression].end);
         if let Some(&value) = self.whole.enum_member_values.get(&expression) {
@@ -1264,7 +1280,13 @@ impl Printer<'_, '_, '_, '_, '_> {
             self.text.push(b'(');
         }
         match hir[expression].kind {
-            ExprKind::Fn(function) => self.function(function, true),
+            ExprKind::Fn(function) => {
+                let around = Around {
+                    forbids_in: around.forbids_in && !wraps,
+                    ..Around::default()
+                };
+                self.function(function, true, around);
+            }
             ExprKind::Class(class) => self.class(class, Some(end)),
             ExprKind::Object(properties) => self.object(properties.iter()),
             ExprKind::Array(items) => self.array(items),
@@ -1309,10 +1331,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                         self.few_characters(b"...");
                     } else {
                         let value = hir[property.value].kind;
-                        let is_shorthand = property.name_kind == NameKind::Identifier
+                        let kind = self.name_kind_in_pattern(property.key, property.name_kind);
+                        let is_shorthand = kind == NameKind::Identifier
                             && matches!((property.key, value), (PropKey::Name(key), PatKind::Ident(name)) if key == name);
                         if !is_shorthand {
-                            self.property_key(property.key, property.name_kind);
+                            self.property_key(property.key, kind);
                             self.text.push(b':');
                         }
                     }

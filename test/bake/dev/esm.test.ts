@@ -126,6 +126,19 @@ devTest("live bindings through export from", {
 //   },
 //   test: liveBindingTest.test,
 // });
+devTest("an export named __proto__", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `export const __proto__ = 1;`,
+    "routes/index.ts": `
+      import { __proto__ as value } from '../module';
+      export default () => new Response('Value: ' + value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Value: 1");
+  },
+});
 devTest("export { x as y }", {
   framework: minimalFramework,
   files: {
@@ -239,6 +252,24 @@ devTest("export * as namespace", {
       export const x = 1;
       export const y = 2;
       export const ns = "FAIL";
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client();
+    await c.expectMessage("PASS");
+  },
+});
+devTest("an import of CommonJS is called on its module", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { get } from './cjs';
+      console.log(get());
+    `,
+    "cjs.js": `
+      module.exports = { value: "PASS", get() { return this.value } };
     `,
   },
   async test(dev) {

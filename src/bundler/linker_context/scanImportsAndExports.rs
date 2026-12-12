@@ -3,6 +3,7 @@ use bun_ast::Source;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, import_record};
 use bun_collections::{HashMap, VecExt};
 use bun_core::{FeatureFlags, strings};
+use bun_js_parser::lexer::is_identifier;
 use bun_resolver::package_json::Package;
 
 use crate::bundled_ast;
@@ -13,6 +14,7 @@ use crate::{
     Part, WrapKind, js_meta,
 };
 use bun_ast::symbol::{self, Kind as SymbolKind};
+use bun_ast::{B, Binding, DeclaredSymbol, E, Expr, G, S, Stmt, StmtData};
 use bun_ast::{Dependency, ExportsKind, Ref};
 
 use crate::linker_context_mod::LinkerCtx;
@@ -153,6 +155,13 @@ pub(crate) fn scan_imports_and_exports(
                     ast.exports_kind[other] = ExportsKind::Cjs;
                     meta.flags[other].wrap = WrapKind::Cjs;
                 }
+                if ast.flags[other].contains(AstFlags::HAS_LAZY_EXPORT) {
+                    meta.flags[other].needs_string_exports |= if ni.alias_is_star {
+                        !record.flags.contains(ImportRecordFlags::IS_FROM_GLOB)
+                    } else {
+                        ni.alias.is_some_and(|alias| !is_identifier(alias.slice()))
+                    };
+                }
                 if ast.exports_kind[other] != ExportsKind::Esm {
                     continue;
                 }
@@ -188,6 +197,20 @@ pub(crate) fn scan_imports_and_exports(
                     continue;
                 }
                 let other_kind = ast.exports_kind[other_file];
+                meta.flags[other_file].is_imported |= !is_external_dynamic_import(
+                    code_splitting,
+                    entry_point_kinds,
+                    record,
+                    id as u32,
+                );
+
+                if other_flags.contains(AstFlags::HAS_LAZY_EXPORT)
+                    && let Some(dynamic_use) =
+                        ast.dynamic_import_aliases[id].get(&(import_record_index as u32))
+                {
+                    meta.flags[other_file].needs_string_exports |=
+                        (dynamic_use.aliases.iter()).any(|alias| !is_identifier(alias.slice()));
+                }
 
                 // Union, per importee, of the export names its importers can
                 // observe: named static imports contribute their aliases, a
@@ -363,6 +386,15 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
 
+            // The default export of a CommonJS entry point is `module.exports`, lifted or not.
+            if entry_point_kinds[id] == EntryPoint::Kind::UserSpecified
+                && output_format == Format::Esm
+                && ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                && !ast.named_exports[id].contains(b"default")
+            {
+                meta.flags[id].needs_synthetic_default_export = true;
+            }
+
             let kind = ast.exports_kind[id];
 
             // If the output format doesn't have an implicit CommonJS wrapper, any file
@@ -388,7 +420,6 @@ pub(crate) fn scan_imports_and_exports(
                 flags: meta.flags,
                 import_records: ast.import_records,
                 exports_kind: ast.exports_kind,
-                entry_point_kinds,
                 export_star_map: HashMap::default(),
                 export_star_records: ast.export_star_import_records,
                 output_format,
@@ -572,6 +603,10 @@ pub(crate) fn scan_imports_and_exports(
                     this.graph.meta.items_lifted_setter_param_mut()[source_index] = param;
                 }
 
+                if flag.wrap == WrapKind::Esm {
+                    split_top_level_using(&mut this.graph, source_index_.get())?;
+                }
+
                 // Create the wrapper part for wrapped files. This is needed by a later step.
                 this.create_wrapper_for_file(
                     flag.wrap,
@@ -663,6 +698,7 @@ pub(crate) fn scan_imports_and_exports(
         let mut runtime_export_symbol_ref: Ref = Ref::NONE;
         let mut runtime_export_cjs_symbol_ref: Ref = Ref::NONE;
         let mut ident_scratch: Vec<u8> = Vec::new();
+        let mut empty_part_of_file: HashMap<IndexInt, u32> = HashMap::default();
         let module_preload = this.module_preload();
         let export_runtime_function = this.export_runtime_function();
         let (arena, code_splitting) = (this.graph.arena(), this.graph.code_splitting);
@@ -700,17 +736,13 @@ pub(crate) fn scan_imports_and_exports(
             // Format the source identifier once into a reusable scratch so the
             // per-file `init_/exports_/module_` writes below are plain memcpys
             // instead of three trips through `core::fmt::write`.
-            let ident: &[u8] = if !source.identifier_name.is_empty() {
-                &source.identifier_name[..]
-            } else {
-                ident_scratch.clear();
-                core::fmt::Write::write_fmt(
-                    &mut bun_core::fmt::VecWriter(&mut ident_scratch),
-                    format_args!("{}", source.fmt_identifier()),
-                )
-                .expect("infallible: VecWriter never errors");
-                &ident_scratch[..]
-            };
+            ident_scratch.clear();
+            core::fmt::Write::write_fmt(
+                &mut bun_core::fmt::VecWriter(&mut ident_scratch),
+                format_args!("{}", source.fmt_identifier()),
+            )
+            .expect("infallible: VecWriter never errors");
+            let ident: &[u8] = &ident_scratch;
 
             let string_buffer_len: usize = 'brk: {
                 let mut count: usize = 0;
@@ -858,6 +890,23 @@ pub(crate) fn scan_imports_and_exports(
                             import_ref,
                         );
                         for &part_index in named_import.local_parts_with_uses.slice() {
+                            // An inlined import does not keep its declaration. Unlike in esbuild it
+                            // keeps the files, so that minifying does not change which ones run.
+                            let mut parts_declaring_symbol = parts_declaring_symbol;
+                            let symbol_uses = &uses.parts[id][part_index as usize].symbol_uses;
+                            if this.options.minify_syntax && !symbol_uses.contains(&r#ref) {
+                                let parts = &mut uses.parts[import_source_index as usize];
+                                let empty_part = (empty_part_of_file.entry(import_source_index))
+                                    .or_insert_with(|| {
+                                        parts.push(Part {
+                                            can_be_removed_if_unused: true,
+                                            ..Default::default()
+                                        });
+                                        parts.len() as u32 - 1
+                                    });
+                                parts_declaring_symbol = core::slice::from_ref(empty_part);
+                            }
+
                             let part: &mut Part =
                                 &mut uses.parts[id].as_mut_slice()[part_index as usize];
                             let total_len = parts_declaring_symbol.len()
@@ -901,6 +950,7 @@ pub(crate) fn scan_imports_and_exports(
                     let exp = meta.resolved_exports[id].get(alias).unwrap();
                     let mut target_source_index = exp.data.source_index;
                     let mut target_ref = exp.data.import_ref;
+                    dependencies.extend(exp.initialized_by);
 
                     // If this is an import, then target what the import points to
                     if let Some(import_data) =
@@ -1221,14 +1271,20 @@ pub(crate) fn scan_imports_and_exports(
                                     .insert(flag);
                             }
                         }
-                    } else if kind == ImportKind::Stmt
-                        && export_kind == ExportsKind::EsmWithDynamicFallback
+                    }
+
+                    if kind == ImportKind::Stmt
+                        && other_export_kind == ExportsKind::EsmWithDynamicFallback
+                        && ast.named_imports[id].values().iter().any(|import| {
+                            import.import_record_index == import_record_index
+                                && !import.alias_is_star
+                                && import.alias.is_some_and(|alias| {
+                                    !meta.resolved_exports[other_id].contains(alias.slice())
+                                })
+                        })
                     {
-                        // This is an import of a module that has a dynamic export fallback
-                        // object. In that case we need to depend on that object in case
-                        // something ends up needing to use it later. This could potentially
-                        // be omitted in some cases with more advanced analysis if this
-                        // dynamic export fallback object doesn't end up being needed.
+                        // This imports a name from the dynamic export fallback object. Unlike
+                        // esbuild, other imports do not depend on it: it keeps every export alive.
                         uses.generate_symbol_import_and_use(
                             source_index,
                             part_index as u32,
@@ -1280,8 +1336,19 @@ pub(crate) fn scan_imports_and_exports(
                         continue;
                     }
 
+                    // Such a "__reExport" runs no file, so only the namespace object needs it.
+                    // Unlike in esbuild, it is left out with that object.
+                    if part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                        && output_format == Format::Esm
+                        && export_kind == ExportsKind::EsmWithDynamicFallback
+                        && (rec_source_index.is_invalid()
+                            || ast.exports_kind[rec_source_index.get() as usize] == export_kind)
+                    {
+                        continue;
+                    }
+
                     let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (!is_entry_point || !output_format.keep_es6_import_export_syntax());
+                        && (flag.is_imported || !output_format.keep_es6_import_export_syntax());
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;
@@ -1386,6 +1453,57 @@ pub(crate) fn scan_imports_and_exports(
     Ok(())
 }
 
+/// "using a = b;" => "using resource = a = b; var a;"
+///
+/// The declaration stays in the wrapper, but functions and exports refer to "a" from outside of it.
+fn split_top_level_using(
+    graph: &mut LinkerGraph,
+    source_index: IndexInt,
+) -> Result<(), bun_alloc::AllocError> {
+    let (id, arena) = (source_index as usize, graph.arena());
+    for part_index in 0..graph.ast.items_parts()[id].len() {
+        let stmts = graph.ast.items_parts()[id][part_index].stmts;
+        let mut hoisted = S::Local::default();
+        for stmt in stmts.iter() {
+            let mut local = match stmt.data {
+                StmtData::SLocal(local) if local.kind.is_using() => local,
+                _ => continue,
+            };
+            for decl in local.decls.iter_mut() {
+                let binding = decl.binding;
+                if let (B::B::BIdentifier(name), Some(value)) = (binding.data, decl.value) {
+                    let r#ref =
+                        graph.generate_new_symbol(source_index, SymbolKind::Other, b"resource");
+                    graph.ast.items_parts_mut()[id][part_index]
+                        .declared_symbols
+                        .append(DeclaredSymbol {
+                            ref_: r#ref,
+                            is_top_level: true,
+                        })?;
+                    decl.binding = Binding::alloc(arena, B::Identifier { r#ref }, binding.loc);
+                    let assign = E::Binary {
+                        op: bun_ast::OpCode::BinAssign,
+                        left: Expr::init_identifier(name.r#ref, binding.loc),
+                        right: value,
+                    };
+                    decl.value = Some(Expr::allocate(arena, assign, binding.loc));
+                    hoisted.decls.push(G::Decl {
+                        binding,
+                        value: None,
+                    });
+                }
+            }
+        }
+        if !hoisted.decls.is_empty() {
+            let hoisted = Stmt::allocate(arena, hoisted, bun_ast::Loc::EMPTY);
+            graph.ast.items_parts_mut()[id][part_index].stmts = arena
+                .alloc_slice_copy(&[stmts.slice(), &[hoisted]].concat())
+                .into();
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn should_call_runtime_require(format: options::Format) -> bool {
     format != Format::Cjs
@@ -1399,7 +1517,6 @@ struct DependencyWrapper<'a> {
     exports_kind: &'a mut [ExportsKind],
     import_records: &'a [ImportRecordList<'a>],
     export_star_map: HashMap<IndexInt, ()>,
-    entry_point_kinds: &'a [EntryPoint::Kind],
     export_star_records: &'a [bun_alloc::AstVec<u32>],
     output_format: options::Format,
     wrap_stack: Vec<IndexInt>,
@@ -1447,11 +1564,11 @@ impl DependencyWrapper<'_> {
             // This file has dynamic exports if the exported imports are from a file
             // that either has dynamic exports directly or transitively by itself
             // having an export star from a file with dynamic exports.
-            let kind = self.entry_point_kinds[source_index as usize];
             let rec_source_index =
                 self.import_records[source_index as usize].as_slice()[id as usize].source_index;
             let found_dynamic = if rec_source_index.is_invalid() {
-                !kind.is_entry_point() || !self.output_format.keep_es6_import_export_syntax()
+                self.flags[source_index as usize].is_imported
+                    || !self.output_format.keep_es6_import_export_syntax()
             } else if rec_source_index.get() != source_index {
                 matches!(
                     self.enter_export_star(rec_source_index.get()),
@@ -1558,6 +1675,8 @@ impl ExportStarContext {
         let meta = graph.meta.split_mut();
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
 
+        let mut initialized_by: Option<Dependency> = None;
+
         debug_assert!(self.stack.is_empty());
         self.push(source_index);
 
@@ -1599,6 +1718,20 @@ impl ExportStarContext {
                 continue;
             }
 
+            // Everything that a wrapped file imports is wrapped too, and initialized by it
+            if meta.flags[source_index as usize].wrap == WrapKind::None {
+                initialized_by = None;
+                if meta.flags[other_id].wrap == WrapKind::Esm {
+                    initialized_by = graph.ast.items_parts()[source_index as usize]
+                        .iter()
+                        .position(|part| part.import_record_indices.contains(&import_id))
+                        .map(|part_index| Dependency {
+                            source_index: bun_ast::Index::init(source_index),
+                            part_index: part_index as u32,
+                        });
+                }
+            }
+
             let exports = &named_exports[other_id];
             'next_export: for (alias, &name) in exports.keys().iter().zip(exports.values()) {
                 // ES6 export star statements ignore exports named "default"
@@ -1623,6 +1756,7 @@ impl ExportStarContext {
                             source_index: Index::source(other_source_index),
                             name_loc: name.alias_loc,
                         },
+                        initialized_by,
                         ..Default::default()
                     };
 

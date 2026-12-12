@@ -4,7 +4,7 @@ use bun_sema::bind::decorator_metadata::{
     SerializedMetadata, entity_names, find_metadata_binding, find_metadata_reference,
 };
 use bun_sema::bind::{Binding, SymbolId};
-use bun_sema::hir::{ClassId, FnId, MemberId, NameId, Span, TypeNodeId};
+use bun_sema::hir::{ClassId, Flags, FnId, MemberId, NameId, Span, TypeNodeId};
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
@@ -45,6 +45,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let entries = MetadataCollector::new(self.file.hir).collect_member(member);
         for (key, value) in entries {
             let value = match value {
+                DesignValue::Type(Metadata::Name(node) | Metadata::QualifiedName(node))
+                    if self.file.hir[member].flags.contains(Flags::AMBIENT)
+                        && (self.find_type_name_root(node))
+                            .is_some_and(|root| root.binding != Binding::Free) =>
+                {
+                    continue;
+                }
                 DesignValue::Type(metadata) => self.serialize_metadata(class, metadata),
                 DesignValue::Types(types) => self.serialize_metadata_array(class, &types),
             };

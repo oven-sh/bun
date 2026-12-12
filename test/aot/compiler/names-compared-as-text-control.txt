@@ -250,6 +250,10 @@ allows src/sema/import_sites/call_sites.rs a query behind a specifier
     if strings::contains_char(inputs.atoms.bytes(name), b'?'));
 allows src/bundler/aot/defines.rs a dotted path of --define
     matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
+allows src/aot/load/defined_paths.rs a key of --define that is a keyword
+    && name != known::this
+allows src/sema/fold/define_trie.rs a member behind a path of --drop
+    let is_dropped = (state.is_dropped && name != known::bind) || ends_dropped_path;
 allows src/sema/import_sites/call_sites.rs a constructor that cannot be followed
     return by_binding.unwrap_or(name == known::Worker);
 allows src/aot/test_runs/files_of_run.rs a name that may be a loader

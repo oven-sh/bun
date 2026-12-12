@@ -397,6 +397,7 @@ impl<'s> Workspace<'s> {
             is_read_left_out_where_unused: None,
             max_string_bytes: fold.max_string_bytes,
             max_pattern_bytes: fold.max_string_bytes,
+            ..FoldOptions::default()
         };
         FoldInputs::new(options, self.arena)
     }

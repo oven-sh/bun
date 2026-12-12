@@ -5,7 +5,8 @@ use bun_sema::bind::{ImplicitReference, ImplicitReferenceKind};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{ExprId, ExprKind, NodeData, is_intrinsic_jsx_name};
 use bun_sema::import_sites::{
-    JsxCallee, JsxImport, find_key_attribute, has_static_children, jsx_callee, jsx_children,
+    JsxCallee, JsxImport, find_key_attribute, has_static_children, is_named_key, jsx_callee,
+    jsx_children,
 };
 use bun_sema::resolve::JsxRuntime;
 use smallvec::{SmallVec, smallvec};
@@ -69,7 +70,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let key_argument = find_key_argument(hir, callee, jsx);
         let tag = hir[jsx].tag.some();
         let tag = tag.filter(|&tag| self.file.find_intrinsic_tag_name(tag).is_none());
-        let attributes = hir[jsx].attrs.iter().filter(|&it| Some(it) != key_argument);
+        let attributes =
+            (hir[jsx].attrs.iter()).filter(|&it| key_argument.is_none() || !is_named_key(&hir[it]));
         let values = attributes.filter_map(|it| hir[it].value.some());
         let parts = tag.into_iter().chain(values);
         let parts = parts.chain(hir.ids(hir[jsx].children));
@@ -223,7 +225,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             arguments.push(key.unwrap_or_else(|| self.builder.undefined()));
             arguments.push(self.builder.boolean(is_static));
             arguments.push(self.builder.undefined());
-            arguments.push(self.get_this());
+            arguments.push(match self.is_this_of_derived_constructor() {
+                true => self.builder.undefined(),
+                false => self.get_this(),
+            });
         } else {
             arguments.extend(key);
         }

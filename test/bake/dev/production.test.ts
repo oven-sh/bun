@@ -422,9 +422,55 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("functions stay as they are for a package that reads fn.toString()", async () => {
+    const fileSystemRouterTypes = [{ root: "site/routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+    using dir = tempDir("bake-production-function-text", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default } });`,
+      "site/routes/index.ts": `import { read } from "elysia"; export default read(() => { if (first) second(); });`,
+      "site/node_modules/elysia/index.js": `export const read = fn => fn.toString();`,
+    });
+
+    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .env(bunEnv)
+      .cwd(String(dir))
+      .quiet()
+      .nothrow();
+    expect({ stderr: String(stderr), exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("()=>{if(first)second()}");
+  });
+
   // A production build has no client references without a separate SSR graph.
   // The build used to abort instead of reporting the file: in the parser when it
   // wraps an exported value, and in the linker when it has nothing to wrap.
+  test.concurrent('each query makes a "use client" module of its own', async () => {
+    const framework = {
+      fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    };
+    using dir = tempDir("bake-production-use-client-query", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify(framework)} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        import { Button as a } from "../Button.ts?a";
+        import { Button as b } from "../Button.ts?b";
+        export default () => new Set([a.file, b.file]).size + " " + a.uid;
+      `,
+      "Button.ts": `"use client";\nexport function Button() {}`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("2 Button");
+  });
+
   test.concurrent.each([
     ["an exported function", `export function Button() {}`],
     ["an export clause", `function Button() {}\nexport { Button };`],

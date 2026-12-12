@@ -4,7 +4,7 @@ use crate::options::Target;
 use crate::parse_task::Step;
 use crate::parse_task::parse_worker::run_with_source_code;
 use crate::{ParseTask, Worker};
-use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings};
+use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings, ts_config_of};
 use bun_ast::{Index, Log};
 use bun_js_parser::{
     ExpandedImportMetaGlob, leave_import_meta_globs_as_written, record_import_meta_globs,
@@ -84,9 +84,7 @@ fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'s
         loader: Some(file.loader),
         jsx,
         source_index: Index::init(SOURCE_INDEX),
-        emit_decorator_metadata: file.settings.emits_decorator_metadata,
-        experimental_decorators: file.settings.experimental_decorators,
-        use_define_for_class_fields: file.settings.use_define_for_class_fields != Some(false),
+        ts_config: ts_config_of(file.settings),
         is_entry_point: file.is_entry_point,
         ..Default::default()
     }

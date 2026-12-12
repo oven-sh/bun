@@ -161,17 +161,13 @@ fn standard_decorators_of_members_run_inside_class_declaration() {
 }
 
 #[test]
-fn value_of_static_field_with_legacy_decorators_runs_behind_class() {
+fn value_of_static_field_with_legacy_decorators_runs_inside_class() {
     let text = "declare const d: any; \
         class C { @d static a = () => C; static b = () => C; @d c = () => C; @d static accessor e = () => C; }";
     analyzed_with_legacy_decorators(text, |s| {
         let members: Vec<MemberId> = s.hir[s.class("C")].members.iter().collect();
-        let is_behind_class = |member: &MemberId| s.bound.is_field_assigned_behind_class(*member);
-        let behind_class: Vec<bool> = members.iter().map(is_behind_class).collect();
-        assert_eq!(behind_class, [true, false, false, false]);
-        assert_eq!(s.binding("C", 0), Symbol(s.class_symbol("C")));
         let inner = s.bound.inner_class_symbol(s.class("C"));
-        for nth in 1..4 {
+        for nth in 0..4 {
             assert_eq!(s.binding("C", nth), Symbol(inner), "{nth}");
         }
         let scope = s.bound.field_initializer_scope(members[0]).unwrap();

@@ -19,7 +19,16 @@ use bun_ptr::{CellExt as _, VecCellExt as _};
 // Discriminants are wire-stable for serialization.
 #[repr(u8)]
 #[derive(
-    Clone, Copy, PartialEq, Eq, Hash, Debug, Default, enum_map::Enum, strum::IntoStaticStr,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Debug,
+    Default,
+    enum_map::Enum,
+    strum::IntoStaticStr,
+    strum::FromRepr,
 )]
 pub enum ImportKind {
     /// An entry point provided to `bun run` or `bun`
@@ -192,7 +201,7 @@ impl Ref {
     /// (would require >268M symbols or a >268MB source-contents-slice offset).
     const INNER_BITS: u64 = (1u64 << 28) - 1;
     /// Bits 28..31 — opaque per-node flags (E::Identifier side-effect hints,
-    /// E::ImportIdentifier `was_originally_identifier`, E::CommonJSExportIdentifier
+    /// E::CommonJSExportIdentifier
     /// `base`). Never set by `pack()`; only via `set_user_bit`. Masked out of
     /// identity (`eq`/`hash`/`as_u64`).
     const USER_BITS_MASK: u64 = 0b111 << 28;
@@ -313,20 +322,12 @@ impl Ref {
     }
     /// Identity bits only (user/flag lane zeroed). Use when handing a
     /// flag-carrying `E::Identifier.ref_` to a context that stores its own
-    /// flags in the same lane (e.g. `E::ImportIdentifier::new`), so stale
+    /// flags in the same lane (e.g. `E::CommonJSExportIdentifier`), so stale
     /// `can_be_removed_if_unused`/`call_can_be_unwrapped_if_unused` bits don't
     /// leak across node kinds.
     #[inline]
     pub(crate) const fn without_user_bits(self) -> Ref {
         Ref(self.0 & !Self::USER_BITS_MASK)
-    }
-    /// Replace the identity bits with those of `self` while keeping `src`'s
-    /// user-bit lane. Used by `handle_identifier`'s `id_clone.ref_ = result.ref`
-    /// assignment — the flags ride in `ref_` and would otherwise be silently
-    /// zeroed by a whole-word write.
-    #[inline]
-    pub const fn with_user_bits_from(self, src: Ref) -> Ref {
-        Ref((self.0 & !Self::USER_BITS_MASK) | (src.0 & Self::USER_BITS_MASK))
     }
     #[inline]
     pub const fn eql(self, other: Ref) -> bool {
@@ -1496,6 +1497,28 @@ impl Log {
         import_kind: ImportKind,
         err: crate::Error,
     ) {
+        self.add_resolve_error_with_notes(
+            source,
+            r,
+            args,
+            specifier_arg,
+            import_kind,
+            err,
+            Box::default(),
+        )
+    }
+
+    #[cold]
+    pub fn add_resolve_error_with_notes(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        specifier_arg: &[u8],
+        import_kind: ImportKind,
+        err: crate::Error,
+        notes: Box<[Data]>,
+    ) {
         let text = alloc_print(args);
         // TODO: fix this. this is stupid, the specifier should be returned by
         // `alloc_print`. `fmt::Arguments` is opaque, so callers must pass
@@ -1513,6 +1536,7 @@ impl Log {
                 import_kind,
                 err,
             }),
+            notes,
             ..Default::default()
         };
 
@@ -1679,22 +1703,9 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_warning_fmt_line_col(
+    pub fn add_warning_fmt_at(
         &self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
-        args: fmt::Arguments<'_>,
-    ) {
-        self.add_warning_fmt_line_col_with_notes(filepath, line, col, args, Box::default())
-    }
-
-    #[cold]
-    pub fn add_warning_fmt_line_col_with_notes(
-        &self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
+        location: Location,
         args: fmt::Arguments<'_>,
         notes: Box<[Data]>,
     ) {
@@ -1703,16 +1714,9 @@ impl Log {
         }
         self.warnings.update(|n| n + 1);
 
-        // TODO: do this properly
-
         let data = Data {
             text: alloc_print(args),
-            location: Some(Location {
-                file: Box::from(filepath),
-                line: i32::try_from(line).expect("int cast"),
-                column: i32::try_from(col).expect("int cast"),
-                ..Default::default()
-            }),
+            location: Some(location),
         };
 
         self.add_msg(Msg {
@@ -1897,6 +1901,13 @@ impl Log {
 
     pub fn add_msg(&self, msg: Msg) {
         self.msgs.push(msg);
+    }
+
+    pub fn add_and_count(&self, msg: Msg) {
+        self.errors.update(|n| n + u32::from(msg.kind == Kind::Err));
+        self.warnings
+            .update(|n| n + u32::from(msg.kind == Kind::Warn));
+        self.add_msg(msg);
     }
 
     /// Generic only over the text conversion; the body is shared so each
@@ -2155,9 +2166,7 @@ pub struct Source<'a> {
     /// `Owned` when the `Source` read the file itself ([`source_from_file`]).
     pub contents: Cow<'a, [u8]>,
 
-    /// Lazily-generated human-readable identifier name that is non-unique
-    /// Avoid accessing this directly most of the  time
-    ///
+    /// What generated symbols are named after, see [`Source::fmt_identifier`]. If empty, `path` is used.
     pub identifier_name: Cow<'a, [u8]>,
 
     pub index: Index,
@@ -2413,7 +2422,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn fmt_identifier(&self) -> bun_core::fmt::FormatValidIdentifier<'_> {
-        self.path.name().fmt_identifier()
+        if self.identifier_name.is_empty() {
+            self.path.name().fmt_identifier()
+        } else {
+            bun_core::fmt::fmt_identifier(&self.identifier_name)
+        }
     }
 
     pub fn range_of_identifier(&self, loc: Loc) -> Range {
@@ -2676,11 +2689,14 @@ pub mod expr;
 pub mod fold_string_addition;
 pub mod g;
 pub mod known_global;
+pub mod known_value;
 pub mod new_store;
+pub mod number_literal;
 pub mod op;
 pub mod s;
 pub mod scope;
 pub mod server_component_boundary;
+pub mod simplify;
 pub mod stmt;
 pub mod symbol;
 pub mod ts;
@@ -2696,12 +2712,16 @@ pub mod ast_result;
 pub mod import_record;
 pub mod loader;
 pub mod target;
+pub mod trivia;
 
 pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportAttribute, ImportAttributes, ImportPhase, ImportRecord,
+    Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 
@@ -2743,7 +2763,8 @@ pub mod flags {
 
     #[derive(EnumSetType, Debug)]
     pub enum JSXElement {
-        IsKeyAfterSpread,
+        IsInDerivedClassCtor,
+        IsTagMultiLine,
     }
     pub type JSXElementBitset = EnumSet<JSXElement>;
 
@@ -2753,6 +2774,7 @@ pub mod flags {
         IsMethod,
         IsStatic,
         WasShorthand,
+        PreferQuotedKey,
         IsSpread,
         /// The value is a function that returns the value. See `defer_requires.rs` in the parser.
         IsDeferredRequire,
@@ -2766,6 +2788,8 @@ pub mod flags {
         IsGenerator,
         HasRestArg,
         HasIfScope,
+        /// V8 compiles a function expression in parentheses at once: https://v8.dev/blog/preparser
+        IsParenthesized,
 
         IsForwardDeclaration,
 
@@ -2778,9 +2802,21 @@ pub mod flags {
         /// A `// eslint-disable… react-hooks/…` comment was scanned at or before
         /// this function's body close. The React Compiler skips such functions.
         HasReactHooksSuppression,
+
+        /// `@__NO_SIDE_EFFECTS__`
+        HasNoSideEffectsComment,
     }
     pub type FunctionSet = EnumSet<Function>;
     pub const FUNCTION_NONE: FunctionSet = EnumSet::empty();
+
+    /// Each means the same as in `Function`.
+    #[derive(EnumSetType, Debug)]
+    pub enum Arrow {
+        IsParenthesized,
+        HasReactHooksSuppression,
+        HasNoSideEffectsComment,
+    }
+    pub type ArrowSet = EnumSet<Arrow>;
 }
 
 /// Detected indentation of a [`Source`] (tab vs N-space). The JSON/TOML lexers

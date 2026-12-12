@@ -1,13 +1,16 @@
-use bun_sema::bind::{Binding, CodeUnit, CommonJsVariable, PrivateMembers, ScopeId, SymbolId};
+use bun_sema::bind::{
+    Binding, CodeUnit, CommonJsVariable, Decl, PrivateMembers, ScopeId, SymbolId,
+};
 use bun_sema::check::aot::find_super_call;
 use bun_sema::fold::{Decision, TreeNode};
 use bun_sema::hir::{
     BinOp, Branches, Call, CallId, ExprId, ExprKind, FnId, JsxId, MemberId, NodeData, PatId,
-    PatKind, PropId, PropKey, Span, UnOp,
+    PatKind, PropId, PropKey, Span, UnOp, parameter_properties,
 };
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, RequireCallForm,
-    find_module_printed_as_require, find_require_call, jsx_callee, may_require_get_members,
+    find_module_printed_as_require, find_require_call, is_named_key, jsx_callee,
+    may_require_get_members,
 };
 use smallvec::SmallVec;
 
@@ -64,17 +67,6 @@ impl Walker<'_, '_> {
         }
         match self.decisions.decision(expression) {
             Decision::Unknown => {}
-            Decision::GlobalPath(_) => {
-                let is_bound_name = matches!(self.hir[expression].kind, ExprKind::Ident(_))
-                    && self.bound.binding(expression) != Binding::Free;
-                if is_bound_name {
-                    self.visit_identifier(expression, context);
-                }
-                for binding in bindings_of(&self.jsx_uses, expression) {
-                    self.record_binding_use(context, binding, false);
-                }
-                return;
-            }
             _ => return,
         }
         if expression == self.literal_of_bodies {
@@ -440,6 +432,13 @@ impl Walker<'_, '_> {
                         == Some(context.function)
                         && self.unconditional_calls_of_super.contains(&expression);
                     self.record_slot_use(context.function, scope, ScopeSlot::Callee);
+                    if !binds_this_for_what_follows {
+                        for parameter in parameter_properties(self.hir, constructor) {
+                            let declaration = Decl::Param(self.hir[parameter].pat);
+                            let symbol = self.bound.declared_symbol(declaration);
+                            self.record_binding_use(context, Binding::Symbol(symbol), false);
+                        }
+                    }
                     let reference = (context.function, constructor);
                     self.walk.function_references.push(reference);
                 }
@@ -669,7 +668,7 @@ impl Walker<'_, '_> {
         let jsx = hir[jsx];
         self.push_expressions([jsx.tag], context);
         for attribute in jsx.attrs.iter() {
-            if Some(attribute) == key_argument {
+            if key_argument.is_some() && is_named_key(&hir[attribute]) {
                 continue;
             }
             if let PropKey::Computed(key) = hir.runtime_property_key(attribute) {

@@ -75,31 +75,34 @@ describe("bundler", () => {
       const bundled = api.readFile("out.js");
 
       expect(bundled).toMatchInlineSnapshot(`
-        "var __esm = (fn, res, err) => () => {
-          if (fn)
-            try {
-              res = fn(fn = 0);
-            } catch (e) {
-              err = [e];
-            }
+        "var __getOwnPropNames = Object.getOwnPropertyNames;
+        var __esm = (fn, res, err) => function __init() {
           if (err)
             throw err[0];
-          return res;
+          try {
+            return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+          } catch (e) {
+            throw err = [e], e;
+          }
         };
         var __promiseAll = (args) => Promise.all(args);
 
         // StoreDependencyAsync.ts
         var somePromise;
-        var init_StoreDependencyAsync = __esm(async () => {
-          somePromise = await Promise.resolve("Hello World");
+        var init_StoreDependencyAsync = __esm({
+          async "StoreDependencyAsync.ts"() {
+            somePromise = await Promise.resolve("Hello World");
+          }
         });
 
         // StoreDependency.ts
         function StoreDependency() {
           return "A string from StoreFunc" + somePromise;
         }
-        var init_StoreDependency = __esm(async () => {
-          await init_StoreDependencyAsync();
+        var init_StoreDependency = __esm({
+          async "StoreDependency.ts"() {
+            await init_StoreDependencyAsync();
+          }
         });
 
         // SecondElementImport.ts
@@ -107,8 +110,10 @@ describe("bundler", () => {
           console.log("SecondElementImport called", formValue.key);
           return formValue.key;
         }
-        var init_SecondElementImport = __esm(async () => {
-          await init_BaseElement();
+        var init_SecondElementImport = __esm({
+          async "SecondElementImport.ts"() {
+            await init_BaseElement();
+          }
         });
 
         // BaseElementImport.ts
@@ -116,8 +121,10 @@ describe("bundler", () => {
           console.log("BaseElementImport called", SecondElementImport());
           return SecondElementImport();
         }
-        var init_BaseElementImport = __esm(async () => {
-          await init_SecondElementImport();
+        var init_BaseElementImport = __esm({
+          async "BaseElementImport.ts"() {
+            await init_SecondElementImport();
+          }
         });
 
         // BaseElement.ts
@@ -126,18 +133,20 @@ describe("bundler", () => {
           return BaseElementImport();
         }
         var depValue, formValue, listValue;
-        var init_BaseElement = __esm(async () => {
-          await __promiseAll([
-            init_StoreDependency(),
-            init_BaseElementImport()
-          ]);
-          depValue = StoreDependency();
-          formValue = {
-            key: depValue
-          };
-          listValue = {
-            key: depValue + "value"
-          };
+        var init_BaseElement = __esm({
+          async "BaseElement.ts"() {
+            await __promiseAll([
+              init_StoreDependency(),
+              init_BaseElementImport()
+            ]);
+            depValue = StoreDependency();
+            formValue = {
+              key: depValue
+            };
+            listValue = {
+              key: depValue + "value"
+            };
+          }
         });
 
         // AsyncEntryPoint.ts
@@ -150,7 +159,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=B9EF7E5F2ACBD11D64756E2164756E21
+        //# debugId=3A707B834C90BA6064756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);
@@ -326,16 +335,15 @@ describe("bundler", () => {
       const bundled = api.readFile("out.js");
 
       expect(bundled).toMatchInlineSnapshot(`
-        "var __esm = (fn, res, err) => () => {
-          if (fn)
-            try {
-              res = fn(fn = 0);
-            } catch (e) {
-              err = [e];
-            }
+        "var __getOwnPropNames = Object.getOwnPropertyNames;
+        var __esm = (fn, res, err) => function __init() {
           if (err)
             throw err[0];
-          return res;
+          try {
+            return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+          } catch (e) {
+            throw err = [e], e;
+          }
         };
 
         // SecondElementImport.ts
@@ -343,8 +351,10 @@ describe("bundler", () => {
           console.log("SecondElementImport called", formValue.key);
           return formValue.key;
         }
-        var init_SecondElementImport = __esm(() => {
-          init_BaseElement();
+        var init_SecondElementImport = __esm({
+          "SecondElementImport.ts"() {
+            init_BaseElement();
+          }
         });
 
         // BaseElementImport.ts
@@ -352,8 +362,10 @@ describe("bundler", () => {
           console.log("BaseElementImport called", SecondElementImport());
           return SecondElementImport();
         }
-        var init_BaseElementImport = __esm(() => {
-          init_SecondElementImport();
+        var init_BaseElementImport = __esm({
+          "BaseElementImport.ts"() {
+            init_SecondElementImport();
+          }
         });
 
         // BaseElement.ts
@@ -362,11 +374,13 @@ describe("bundler", () => {
           return BaseElementImport();
         }
         var formValue;
-        var init_BaseElement = __esm(() => {
-          init_BaseElementImport();
-          formValue = {
-            key: "static value"
-          };
+        var init_BaseElement = __esm({
+          "BaseElement.ts"() {
+            init_BaseElementImport();
+            formValue = {
+              key: "static value"
+            };
+          }
         });
 
         // AsyncEntryPoint.ts
@@ -379,7 +393,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=6678C3B13A630A4064756E2164756E21
+        //# debugId=95C7B42EB9CAB52164756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);

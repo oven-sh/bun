@@ -137,6 +137,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Track how many times we've referenced this symbol
         if RECORD_USAGE {
             self.record_usage_impl(ref_, scope_use);
+            if let Some(found) = &mut self.found_symbols {
+                found.push(ref_);
+            }
         }
 
         Ok(FindSymbolResult {

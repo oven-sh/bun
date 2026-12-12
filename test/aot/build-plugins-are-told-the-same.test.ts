@@ -43,7 +43,7 @@ console.log(a, b.b, d.d, e.e, f.f, typeof g, typeof h);`,
           "main.ts ts",
         ].map(
           file =>
-            `onLoad path="<folder>/${file.split(" ")[0]}" namespace="file" loader="${file.split(" ")[1]}" defer=function side="server"`,
+            `onLoad path="<folder>/${file.split(" ")[0]}" namespace="file" loader="${file.split(" ")[1]}" defer=function side="server" suffix="" with={} pluginData=undefined`,
         ),
         ...[
           "./a import-statement",
@@ -56,9 +56,9 @@ console.log(a, b.b, d.d, e.e, f.f, typeof g, typeof h);`,
           "./h require-resolve",
         ].map(
           it =>
-            `onResolve path="${it.split(" ")[0]}" importer="<folder>/main.ts" namespace="file" resolveDir="<folder>" kind="${it.split(" ")[1]}"`,
+            `onResolve path="${it.split(" ")[0]}" importer="<folder>/main.ts" namespace="file" resolveDir="<folder>" kind="${it.split(" ")[1]}" with={} pluginData=undefined`,
         ),
-        `onResolve path="./main.ts" importer="" namespace="file" resolveDir="." kind="entry-point-build"`,
+        `onResolve path="./main.ts" importer="" namespace="file" resolveDir="." kind="entry-point-build" with={} pluginData=undefined`,
       ],
     },
   },

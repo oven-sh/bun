@@ -1,0 +1,118 @@
+//! What the bundler adds to the resolver, which it shares with the runtime.
+
+use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Loader, SideEffects};
+use bun_core::strings;
+use bun_paths::{Path, fs};
+use bun_resolver::fs::PathResolverExt as _;
+use bun_resolver::{Error, Result as ResolveResult};
+
+use crate::options::{BundleOptions, ImportSuffix, ModuleType};
+use crate::transpiler::Transpiler;
+
+/// The namespace of the empty modules that stand in for what a "browser" map disables.
+pub(crate) const DISABLED_NAMESPACE: &[u8] = b"(disabled)";
+
+pub(crate) fn resolve_import<'a>(
+    transpiler: &mut Transpiler<'_>,
+    arena: &'a bun_alloc::Arena,
+    source_dir: &[u8],
+    record: &mut ImportRecord<'a>,
+) -> Result<ResolveResult<'a>, Error> {
+    let resolver = &mut transpiler.resolver;
+    resolver.esm_failure = None;
+    let mut result =
+        match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
+            // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
+            Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
+                resolve_without_suffix(transpiler, source_dir, record)
+                    .ok_or(Error::ModuleNotFound)?
+            }
+            result => result?,
+        };
+
+    // Force disabled modules to be empty. The printer has a stub function for the rest: Node.js builtins,
+    // and the `require("./streams")(iconv)` that iconv-lite runs when a browser bundle is loaded on a server.
+    let path = result.path_pair.primary;
+    if path.is_disabled
+        && path.is_file()
+        && record.kind != ImportKind::Composes
+        && !record.flags.contains(ImportRecordFlags::IS_CALLED)
+    {
+        let name = match bun_paths::is_absolute(path.text) {
+            true => arena.alloc_slice_copy(
+                &Path::relative(bun_core::top_level_dir(), path.text).into_portable(),
+            ),
+            false => path.text,
+        };
+        result = ResolveResult::default();
+        result.path_pair.primary = fs::Path::init_with_namespace(name, DISABLED_NAMESPACE);
+        result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
+        record.loader = Some(Loader::Empty);
+    }
+
+    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or an executable is an asset.
+    if record.kind == ImportKind::Require
+        && record.loader.is_none()
+        && !result.flags.is_external()
+        && path.is_file()
+        && !strings::contains_char(path.name().filename, b'.')
+        && path.loader(&transpiler.options.loaders).is_none()
+        && path.is_node_module()
+        && !is_binary_file(path.text)
+    {
+        record.loader = Some(Loader::Js);
+        // The "type" of its package is only for ".js" files.
+        result.module_type = ModuleType::Unknown;
+    }
+
+    Ok(result)
+}
+
+fn is_binary_file(path: &[u8]) -> bool {
+    let mut start = [b' '; 64];
+    bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0)
+        .and_then(|file| file.read_all(&mut start))
+        .is_ok_and(|_| strings::contains_char(&start, 0))
+}
+
+pub(crate) fn split_suffix(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
+    specifier.split_at_checked(1 + strings::index_of_any(specifier.get(1..)?, b"?#")?)
+}
+
+/// Vite's suffixes mean something in `bun run`, so a bundle that ignored them would be wrong.
+pub(crate) fn can_ignore_suffix(options: &BundleOptions, path: &fs::Path, suffix: &[u8]) -> bool {
+    ImportSuffix::find(suffix, path.loader(&options.loaders)).is_none()
+}
+
+/// Tries again with the URL query and/or hash removed.
+fn resolve_without_suffix<'a>(
+    transpiler: &mut Transpiler<'_>,
+    source_dir: &[u8],
+    record: &ImportRecord<'a>,
+) -> Option<ResolveResult<'a>> {
+    let (import_path, suffix) = split_suffix(record.path.text)?;
+    let mut result = (transpiler
+        .resolver
+        .resolve(source_dir, import_path, record.kind))
+    .ok()?;
+    let path = &mut result.path_pair.primary;
+    let options = &transpiler.options;
+    if result.flags.is_external()
+        || !path.is_file()
+        || record.kind == ImportKind::RequireResolve
+        || !can_ignore_suffix(options, path, suffix)
+    {
+        return None;
+    }
+
+    // The modules of the dev server, pages and style sheets are known by their path alone.
+    if options.has_dev_server() {
+        if strings::contains_char(suffix, b'#') {
+            return None;
+        }
+    } else if !(path.loader(&options.loaders)).is_some_and(|it| it == Loader::Html || it.is_css()) {
+        path.set_ignored_suffix(suffix);
+        result.path_pair.secondary = None;
+    }
+    Some(result)
+}

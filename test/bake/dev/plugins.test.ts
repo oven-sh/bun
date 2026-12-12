@@ -1,4 +1,5 @@
 // Plugin tests concern plugins in development mode.
+import { expect } from "bun:test";
 import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -31,6 +32,70 @@ devTest("onResolve", {
   },
   async test(dev) {
     await dev.fetch("/").equals("value: 1");
+  },
+});
+devTest("resolve() finds a new file", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^~/ }, args => build.resolve('../lib/' + args.path.slice(1), args));
+        },
+      }
+    ];
+  `,
+  files: {
+    "lib/old.ts": `export default 'old';`,
+    "routes/index.ts": `
+      import value from '~old';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("old");
+    await dev.write("lib/new.ts", `export default 'new';`);
+    await dev.patch("routes/index.ts", { find: "~old", replace: "~new" });
+    await dev.fetch("/").equals("new");
+  },
+});
+devTest("resolve(), import attributes and messages", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, async ({ kind, resolveDir }) => ({
+            ...(await build.resolve('../file', { kind, resolveDir })),
+            pluginData: 'data',
+            warnings: [{ text: 'not a failure' }],
+          }));
+          build.onLoad({ filter: /file\\.ts$/ }, async args => {
+            const text = (await Bun.file(args.path).text()).trim();
+            if (text === 'bad') return { errors: [{ text: 'first' }, { text: 'second' }] };
+            return { contents: 'export default ' + JSON.stringify([text, args.with.flavor, args.pluginData].join()) };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `one`,
+    "bytes.bin": `ab`,
+    "routes/index.ts": `
+      import value from 'alias' with { flavor: 'mint' };
+      import bytes from '../bytes.bin' with { type: 'bytes' };
+      export default () => new Response(value + ',' + bytes[1]);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("one,mint,data,98");
+    await dev.write("file.ts", "bad", { errors: null });
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("file.ts", "two");
+    await dev.fetch("/").equals("two,mint,data,98");
   },
 });
 devTest("onResolve that declines an html page's script keeps the page loading", {
@@ -296,6 +361,8 @@ devTest("onResolve + onLoad virtual file", {
         namespace: "virtual",
         loader: "ts",
         side: "server",
+        suffix: "",
+        with: {},
       },
       "file-on-disk",
     ]);

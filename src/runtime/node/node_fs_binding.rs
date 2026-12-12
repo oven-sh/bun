@@ -25,70 +25,87 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     may_wait_for_peer: bool,
-    dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
+    dispatch: impl Fn(&mut NodeFS, &A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
-    #[cold]
-    #[inline(never)]
-    fn with_threads<R: FsReturn, A: FsArgument>(
-        cx: &mut JsScope<'_>,
-        args: &[JsLocal<'_>],
-        may_wait_for_peer: bool,
-        dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
-    ) -> JsResult<JSValue> {
-        parse_and_dispatch::<R, A, true>(cx, args, may_wait_for_peer, dispatch)
-    }
-
     if js_threads::enabled() {
-        return with_threads(cx, args, may_wait_for_peer, dispatch);
+        return run_sync_with_threads(cx, args, may_wait_for_peer, dispatch);
     }
-    parse_and_dispatch::<R, A, false>(cx, args, may_wait_for_peer, dispatch)
+    let global = cx.global();
+    let vm = global.bun_vm();
+    let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
+    let args = <A as FsArgument>::from_js(global, &mut slice)?;
+
+    move_waiting_descriptors();
+    match dispatch_here(vm, |node_fs| dispatch(node_fs, &args)) {
+        Err(err) => Err(global.throw_value(err.to_js(global))),
+        Ok(res) => res.fs_to_js(global),
+    }
 }
 
-#[inline(always)]
-fn parse_and_dispatch<R: FsReturn, A: FsArgument, const THREADS: bool>(
+/// There is a copy of this for each function, so all that needs neither type is elsewhere.
+#[cold]
+#[inline(never)]
+fn run_sync_with_threads<R: FsReturn, A: FsArgument>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     may_wait_for_peer: bool,
-    dispatch: impl FnOnce(&mut NodeFS, &A) -> Maybe<R>,
+    dispatch: impl Fn(&mut NodeFS, &A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let vm = global.bun_vm();
     let arguments = JsLocal::to_js_slice(args);
     let mut slice = ArgumentsSlice::init(vm, arguments);
     // Other threads run script during the call, so buffers are pinned as they are for the thread pool.
-    let pins_buffers = THREADS && lends_buffer(arguments);
+    let pins_buffers = lends_buffer(arguments);
     slice.will_be_async = pins_buffers;
     let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
-    if pins_buffers && let Some(err) = slice.deferred_error.take() {
-        return Err(global.throw_value((*err).to_error_instance(global)));
+    if pins_buffers {
+        throw_deferred_error(global, &mut slice)?;
     }
 
     move_waiting_descriptors();
-    let result = if !THREADS {
-        dispatch_here(vm, |node_fs| dispatch(node_fs, &args))
-    } else {
-        let mut opened = None;
-        if may_wait_for_peer && js_threads::shares_vm() && !is_brief(vm, &mut args, &mut opened) {
-            // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
-            unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default(), &args)) }
-        } else {
-            let result =
-                js_threads::blocking(|| dispatch_here(vm, |node_fs| dispatch(node_fs, &args)));
-            result.map_err(|err| match &opened {
-                Some((_, PathOrFileDescriptor::Path(path))) => err.with_path(path.slice()),
-                _ => err,
-            })
-        }
-    };
-    match result {
-        Err(err) => Err(global.throw_value(err.to_js(global))),
-        Ok(res) => {
-            if pins_buffers {
-                args.write_back(res.bytes_read());
-            }
-            res.fs_to_js(global)
-        }
+    let (mut opened, mut result) = (None, None);
+    let elsewhere =
+        may_wait_for_peer && js_threads::shares_vm() && !is_brief(vm, &mut args, &mut opened);
+    dispatch_with_threads(global, elsewhere, opened, &mut |node_fs| {
+        dispatch(node_fs, &args).map(|it| result = Some(it))
+    })?;
+    let result = result.expect("the call succeeded");
+    if pins_buffers {
+        args.write_back(result.bytes_read());
     }
+    result.fs_to_js(global)
+}
+
+#[inline(never)]
+fn throw_deferred_error(global: &JSGlobalObject, slice: &mut ArgumentsSlice<'_>) -> JsResult<()> {
+    match slice.deferred_error.take() {
+        Some(err) => Err(global.throw_value((*err).to_error_instance(global))),
+        None => Ok(()),
+    }
+}
+
+#[inline(never)]
+fn dispatch_with_threads(
+    global: &JSGlobalObject,
+    elsewhere: bool,
+    opened: Opened,
+    dispatch: &mut dyn FnMut(&mut NodeFS) -> Maybe<()>,
+) -> JsResult<()> {
+    let vm = global.bun_vm();
+    let result = if elsewhere {
+        // SAFETY: the thread pool makes the same calls, with such a `NodeFS`.
+        unsafe { js_threads::blocking_elsewhere(|| dispatch(&mut NodeFS::default())) }
+    } else {
+        js_threads::blocking(|| dispatch_here(vm, dispatch))
+    };
+    let Err(err) = result else { return Ok(()) };
+    let err = match &opened {
+        Some((_, PathOrFileDescriptor::Path(path))) => err.with_path(path.slice()),
+        _ => err,
+    };
+    drop(opened);
+    Err(global.throw_value(err.to_js(global)))
 }
 
 #[inline(always)]
@@ -176,6 +193,7 @@ fn is_brief(
     opened.is_some()
 }
 
+#[inline(never)]
 fn lends_buffer(arguments: &[JSValue]) -> bool {
     (arguments.iter()).any(|value| {
         value.is_cell() && (value.js_type().is_array_buffer_like() || value.js_type().is_array())

@@ -74,6 +74,9 @@ declare function $callNoInline<This, Arguments extends unknown[], Result>(
  * Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`.
  */
 declare function $findsDeclaredMember(object: object, name: string, Class?: Function): boolean;
+/** `lock` and `unlock` of internal/threads. Only behind `IS_COMPILED_AHEAD_OF_TIME`. */
+declare function $lockForLibrary(object: unknown): void;
+declare function $unlockForLibrary(object: unknown): void;
 
 /**
  * True only if looking up `name` on `object` finds nothing, on the object or on its prototype chain.

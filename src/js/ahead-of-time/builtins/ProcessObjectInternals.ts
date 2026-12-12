@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 de3a3b61d0ca054b4af83c949073c2bc13c80cb9b7e17cb3300d7108d8980d49.
+// Written against that file with the SHA-256 b361c28c461916bd1af659d056d0836ae7004213d44ed7ca8411056791c3406b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -391,18 +391,20 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
   const { ring, takeTick, setUp, asyncContext, install } = require("internal/process/next_tick_queue");
   if (!USES_THREADS) $putInternalField(marker, 0, 0);
   function startRing() {
-    const tickRing = require("internal/process/tick_ring");
+    const tickRing = require("internal/process/tick_ring"),
+      thread = USES_THREADS ? require("internal/threads").currentThread() : (undefined as never);
     tickRing.start(process, marker, processTicksAndRejections);
     function processTicksAndRejections() {
-      const context = asyncContext;
+      const context = USES_THREADS ? $asyncContext : asyncContext,
+        ticks = USES_THREADS ? thread.ring : ring;
       do {
-        for (let tick: Tick; (tick = ring.read!) !== ring.write;) {
+        for (let tick: Tick; (tick = ticks.read!) !== ticks.write;) {
           const callback = tick.callback!;
           const count = tick.count;
           const frame = tick.frame;
           tick.callback = undefined;
           tick.frame = undefined;
-          ring.read = tick.next;
+          ticks.read = tick.next;
           var restore = $getInternalField(context, 0);
           $putInternalField(context, 0, frame);
           if (count === 0) {
@@ -457,8 +459,8 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
         }
 
         drain();
-      } while (ring.read !== ring.write);
-      $putInternalField(marker, 0, 0);
+      } while (ticks.read !== ticks.write);
+      $putInternalField(USES_THREADS ? thread.tickQueue : marker, 0, 0);
     }
   }
   // process.nextTick of a program that is not compiled ahead of time.
@@ -522,7 +524,7 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     const ofEveryThread = {
       nextTick(cb: TickCallback, ...args: unknown[]) {
         if (typeof cb !== "function" || !onSpawnedThread()) return nextTick.$apply(undefined, arguments);
-        require("internal/process/thread_ticks").queueTick(cb, args.length !== 0 ? args : undefined);
+        require("internal/process/next_tick_queue").nextTick.$apply(undefined, arguments);
       },
     };
     return install(process, marker, startRing, ofEveryThread.nextTick);

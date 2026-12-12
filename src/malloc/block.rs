@@ -1,7 +1,7 @@
 //! The only module that reads or writes a block. The others deal in addresses.
 
 use core::ffi::c_void;
-use core::ptr::{self, with_exposed_provenance_mut as at};
+use core::ptr::{self, NonNull, with_exposed_provenance_mut as at};
 
 use crate::arena::{self, Contents};
 use crate::cell::Plain;
@@ -12,7 +12,7 @@ use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, domain, free, huge, os, sample};
+use crate::{bits, commons, domain, free, huge, meta, os, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -95,8 +95,14 @@ fn shard_quickly(heap: Target) -> Option<&'static Shard> {
     heap.map_or(Some(&me.main), |heap| heap.find_shard_quickly(me))
 }
 
-fn shard_of_started_thread(heap: &'static Heap) -> Option<&'static Shard> {
-    heap.shard(Thread::current()?)
+fn shard_for_resize(found: Found) -> Option<&'static Shard> {
+    let me = Thread::current()?;
+    let is_mine = || found.page.thread.is(me);
+    match found.kind {
+        // Any will do, and a thread that uses the commons is not to get one in this heap.
+        Kind::Slab(_) | Kind::Runs(_) if domain::ENABLED && !is_mine() => Some(&me.main),
+        _ => found.page.heap().shard(me),
+    }
 }
 
 #[inline(always)]
@@ -162,6 +168,13 @@ fn allocate_slowly(
         if me.inbox.is_pressing() {
             me.read_inbox();
         }
+        if domain::ENABLED
+            && sample::RATE.get() == 0
+            && let Some(heap) = heap.filter(|it| me.allowance.take(it, size, align))
+            && let Some(block) = commons::allocate(heap, size + TRAILER, align, zero)
+        {
+            return Some(block);
+        }
         let shard = heap.map_or(Some(&me.main), |heap| heap.shard(me))?;
         let size = size.checked_add(TRAILER)?;
         match sample::RATE.get() {
@@ -190,10 +203,18 @@ fn allocate_slowly(
 #[cold]
 #[inline(never)]
 fn collect_and_retry(size: usize, zero: bool, heap: Target, align: usize) -> *mut c_void {
+    let refusals = meta::REFUSALS.get();
     if size < arena::ADDRESS_LIMIT {
         crate::mi_heap_collect(heap.unwrap_or(&MAIN), true);
     }
-    allocate_slowly(size, zero, heap, align, |size, _, _, _| out_of_memory(size))
+    let attempt = || {
+        let block = allocate_slowly(size, zero, heap, align, |_, _, _, _| ptr::null_mut());
+        NonNull::new(block)
+    };
+    // Memory for blocks was already waited for, but not memory for records.
+    let outlast =
+        || (meta::REFUSALS.get() != refusals).then(|| os::outlast_refusal(size, attempt))?;
+    (attempt().or_else(outlast)).map_or_else(|| out_of_memory(size), NonNull::as_ptr)
 }
 
 #[cold]
@@ -338,8 +359,7 @@ pub(crate) unsafe fn expand(block: *mut c_void, size: usize) -> bool {
     unsafe {
         size <= usable_size(block) || {
             let found = find_slowly(address);
-            shard_of_started_thread(found.page.heap())
-                .is_some_and(|shard| resize(shard, address, found, size))
+            shard_for_resize(found).is_some_and(|shard| resize(shard, address, found, size))
         }
     }
 }
@@ -398,8 +418,7 @@ unsafe fn reallocate_slowly(
         };
         let stays = address & (align - 1) == 0
             && ptr::eq(found.page.heap(), heap.unwrap_or(&MAIN))
-            && shard_of_started_thread(found.page.heap())
-                .is_some_and(|shard| resize(shard, address, found, size));
+            && shard_for_resize(found).is_some_and(|shard| resize(shard, address, found, size));
         if stays {
             at(address)
         } else {

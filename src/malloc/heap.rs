@@ -30,7 +30,7 @@ pub struct Heap {
     /// Set if an address may not change its block size.
     pub(crate) typed: Link<Binding>,
     /// The place in `Thread::recent` that no other heap has, or 0.
-    slot: AtomicUsize,
+    pub(crate) slot: AtomicUsize,
     pub(crate) sequence: AtomicUsize,
     links: PoolLinks<Heap>,
     pub(crate) orphans: Orphans,

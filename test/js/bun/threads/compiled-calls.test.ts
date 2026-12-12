@@ -34,6 +34,7 @@ describe.each([
     "tableOfPrivateNames",
     "tableOfMaps",
     "tableOfAsyncSteps",
+    "tableOfSecondFreezes",
   ])("%s is as in the interpreter", async name => {
     const [compiled, interpreted] = await Promise.all([
       run(executable, name),
@@ -53,6 +54,7 @@ describe.each([
     "destructuringSeesNoHalfConvertedList",
     "spreadTakesSetAtOneMoment",
     "pushOfSpreadLosesNothing",
+    "spreadBehindNumbersTakesNoObjectForOne",
     "arrayIteratorGivesEachOnce",
     "viewIteratorGivesEachOnce",
     "setIteratorGivesEachOnce",

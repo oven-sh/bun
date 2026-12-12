@@ -12,7 +12,7 @@ use crate::options::{Opt, Source};
 use crate::page::Page;
 use crate::report::{Misuse, Text, misuse};
 use crate::thread;
-use crate::{os, scavenger, stats};
+use crate::{commons, os, scavenger, stats};
 
 pub use crate::arena::Arena;
 pub use crate::heap::Heap;
@@ -83,7 +83,11 @@ pub fn mi_heap_malloc_auto_align(heap: &'static Heap, size: usize, align: usize)
 }
 
 #[inline(always)]
-fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -> *mut c_void {
+pub(crate) fn allocate_aligned<const ZERO: bool>(
+    heap: Target,
+    size: usize,
+    align: usize,
+) -> *mut c_void {
     match align.is_power_of_two() {
         true => block::allocate::<ZERO>(heap, size, align),
         false => block::fail(EINVAL),
@@ -91,7 +95,7 @@ fn allocate_aligned<const ZERO: bool>(heap: Target, size: usize, align: usize) -
 }
 
 #[inline(always)]
-unsafe fn reallocate_aligned(
+pub(crate) unsafe fn reallocate_aligned(
     heap: Target,
     p: *mut c_void,
     size: usize,
@@ -249,12 +253,12 @@ pub unsafe extern "C" fn mi_strndup(text: *const c_char, limit: usize) -> *mut c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new() -> Option<&'static Heap> {
-    Heap::new(None)
+    mi_heap_new_in_arena(None)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<&'static Heap> {
-    Heap::new(arena)
+    Heap::new(arena).or_else(|| os::outlast_refusal(0, || Heap::new(arena)))
 }
 
 /// Only a build with domains exports these, so that what sorts its allocations links with no other.
@@ -412,6 +416,9 @@ pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
         me.read_inbox();
         heap.find_shard(me).inspect(|shard| shard.collect(force));
         me.spares.release_all();
+        if force {
+            commons::sweep();
+        }
     }
     match force {
         true => arena::purge(true),
@@ -457,21 +464,23 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         sparse_in: None,
     };
     // SAFETY: caller contract.
-    *out = unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    let adopt = || unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
+    *out = adopt().or_else(|| os::outlast_refusal(0, adopt));
     out.is_some()
 }
 
 /// For one of many threads that may allocate little. Its first blocks of each size go in slabs that are no thread's,
-/// which is slower, but a slab of its own takes a system page for even one block.
+/// which is slower, but a slab of its own takes a system page for even one block. So do its first blocks in each
+/// permanent heap. In hardened builds, a thread that forks stops sharing.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_thread_share_slabs() {
-    thread::Thread::current().inspect(|it| it.main.share_slabs());
+    thread::Thread::current().inspect(|it| it.share_slabs());
 }
 
 /// For a thread that will keep writing to its next blocks. A core prefetches the lines next to those that it uses, which
 /// takes them from the thread whose they are.
 pub fn mi_thread_stop_sharing_slabs() {
-    thread::Thread::current().inspect(|it| it.main.stop_sharing_slabs());
+    thread::Thread::current().inspect(|it| it.stop_sharing_slabs());
 }
 
 /// Gives the system the free memory in the calling thread's pages.

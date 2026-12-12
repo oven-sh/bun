@@ -442,6 +442,11 @@ unsafe fn set_access(start: usize, size: usize, protection: c_int) -> bool {
     cfg!(miri) || call() == 0
 }
 
+/// Only Windows refuses for a while.
+pub(crate) fn outlast_refusal<T>(_size: usize, _attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    None
+}
+
 pub(crate) unsafe fn commit(start: usize, size: usize, _may_wait: bool) -> bool {
     // SAFETY: the range is the caller's.
     unsafe { set_access(start, size, libc::PROT_READ | libc::PROT_WRITE) }

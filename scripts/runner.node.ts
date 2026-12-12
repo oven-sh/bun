@@ -2128,6 +2128,8 @@ interface SpawnOptions {
   gracefulTimeout?: boolean | undefined;
   /** Milliseconds without any output after which the process counts as timed out ("stalled"). */
   idleTimeout?: number | undefined;
+  /** However the process ends, what it has started ends with it. On Windows, Bun's job object does that anyway. */
+  endsDescendants?: boolean | undefined;
   /** How many times spawning has already been retried after EBUSY or UNKNOWN. */
   retries?: number;
 }
@@ -2180,6 +2182,15 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       done(resolve);
     }
   };
+  const hasOwnGroup = !!options.endsDescendants && !isWindows;
+  const endGroup = () => {
+    try {
+      if (subprocess?.pid) process.kill(-subprocess.pid, "SIGKILL");
+    } catch {
+      // Nothing is left of it.
+    }
+  };
+  if (hasOwnGroup) process.once("exit", endGroup);
   const done = (resolve: () => void) => {
     if (timer) {
       clearTimeout(timer);
@@ -2221,6 +2232,7 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       subprocess = spawn(command, args, {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: options.gracefulTimeout ? undefined : timeout,
+        detached: hasOwnGroup,
         cwd,
         env,
       }) as SpawnedProcess;
@@ -2288,6 +2300,10 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       resolve();
     }
   });
+  if (hasOwnGroup) {
+    process.off("exit", endGroup);
+    endGroup();
+  }
   if (spawnError && retries < 5) {
     const { code } = spawnError;
     if (code === "EBUSY" || code === "UNKNOWN") {
@@ -2474,7 +2490,7 @@ interface RemappedTrace {
 
 async function spawnBun(
   execPath: string,
-  { args, cwd, timeout, gracefulTimeout, idleTimeout, env, stdout, stderr }: SpawnBunOptions,
+  { args, cwd, timeout, gracefulTimeout, idleTimeout, endsDescendants, env, stdout, stderr }: SpawnBunOptions,
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
@@ -2538,6 +2554,7 @@ async function spawnBun(
       timeout,
       gracefulTimeout,
       idleTimeout,
+      endsDescendants,
       env: bunEnv,
       stdout,
       stderr,
@@ -2624,10 +2641,18 @@ async function spawnBun(
     if (crashes.length > 0) result.crashes = crashes;
     return result;
   } finally {
-    try {
-      rmSync(tmpdirPath, { recursive: true, force: true });
-    } catch (error) {
-      console.warn(error);
+    // Windows keeps the executable and the directory of a killed process until it has really ended.
+    for (let triesLeft = endsDescendants ? 50 : 0; ; triesLeft--) {
+      try {
+        rmSync(tmpdirPath, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (!triesLeft) {
+          console.warn(error);
+          break;
+        }
+        await setTimeoutPromise(200);
+      }
     }
   }
 }
@@ -2751,6 +2776,8 @@ async function spawnBunTest(
     // the file wall before any individual test times out. Kept below the
     // per-test multiplier so the overall shard stays inside the job timeout.
     timeout: isReallyTest ? Math.ceil(timeout * (isAsan ? 2 : 1)) : 30_000,
+    // Threads that hang often spin. On macOS, --no-orphans only ends a process that gets to its event loop.
+    endsDescendants: /^js[\\/]bun[\\/]threads/.test(pathInTests),
     env,
     stdout: opts.stdout ?? pipeTestStdout(process.stdout),
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),

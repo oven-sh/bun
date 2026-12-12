@@ -19,6 +19,7 @@ pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassI
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(size)]
     pub(in crate::lower) fn apply_legacy_decorators(
         &mut self,
         plan: &ClassPlan,

@@ -505,6 +505,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Returns the names that `expr` uses and does not declare.
+    #[optimize(size)]
     fn visit_and_find_free_names(p: &mut P<'a, '_, TYPESCRIPT>, expr: &mut Expr) -> Vec<&'a [u8]> {
         let outer = p.found_symbols.replace(Vec::new());
         p.visit_expr(expr);
@@ -523,6 +524,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .collect()
     }
 
+    #[optimize(size)]
     fn rename_shadowing_ctor_names(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &G::Fn) {
         let mut shadowing = Vec::new();
         if !self.initializer_names.is_empty()
@@ -551,6 +553,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Rewrites the visited `class` in place. Its body must be the current scope, which tells
     /// the renamer that what is generated here can be printed anywhere in it.
     #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
         let loc = self.class_loc;
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
@@ -679,6 +682,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ///   class Foo { constructor() { this[_a] = 1 } [(_a = a(), b())]() {} }
     ///
     /// They cannot go into a static block, which has another `this` and does not allow `await`.
+    #[optimize(size)]
     fn hoist_computed_properties(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -806,6 +810,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.extends_ref
     }
 
+    #[optimize(size)]
     fn process_properties(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -922,6 +927,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Always a valid identifier.
+    #[optimize(size)]
     fn property_name_hint(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> &'a [u8] {
         match key.data {
             ExprData::EString(name) if name.is_utf8() && js_lexer::is_identifier(&name.data) => {
@@ -935,6 +941,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `accessor x = 1` => `#x = 1; get x() { return this.#x } set x(_) { this.#x = _ }`
+    #[optimize(size)]
     fn rewrite_auto_accessor_to_get_set(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1012,6 +1019,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `__legacyDecorateClassTS([decorators], Foo.prototype, key, descriptor)`
+    #[optimize(size)]
     fn lower_experimental_decorators(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1049,6 +1057,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         ));
     }
 
+    #[optimize(size)]
     fn merge_parameter_decorators(
         p: &mut P<'a, '_, TYPESCRIPT>,
         decorators: StoreSlice<Expr>,
@@ -1073,6 +1082,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `@dec static x = f()` can call code that names the class, as in tsc for targets below ES2022:
     ///
     ///   _a = _ => Foo = _; let Foo; Foo = class Foo { static { _a(this) } static x = f() }
+    #[optimize(size)]
     fn initialize_outer_name_early(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
         let loc = self.class_loc;
         let name = Expr {
@@ -1090,6 +1100,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// `export class Foo {}` => `export let Foo; Foo = class Foo {}`
+    #[optimize(size)]
     fn declare_as_variable(
         p: &mut P<'a, '_, TYPESCRIPT>,
         name: LocRef,
@@ -1129,6 +1140,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
     }
 
+    #[optimize(size)]
     fn finish_experimental_decorators(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1166,6 +1178,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.out.suffix.push(Expr::assign(name, value));
     }
 
+    #[optimize(size)]
     fn lower_decorated_element(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1265,6 +1278,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ///   static { _m = this.prototype["@#m"]; delete this.prototype["@#m"] }
     ///   "@#m"() {}
     ///   get #m() { return _m_fn }
+    #[optimize(size)]
     fn lower_private_method(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1307,6 +1321,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// `__decorateElement` reaches a `#private` member through the methods of a `WeakMap`:
     /// `{ has: o => #x in o, get: o => o.#x, set: (o, v) => o.#x = v }`
+    #[optimize(size)]
     fn private_access(
         p: &mut P<'a, '_, TYPESCRIPT>,
         private: Ref,
@@ -1349,6 +1364,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// Standard decorators are applied before the first static field is defined.
+    #[optimize(size)]
     fn finish_decorators(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1406,6 +1422,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         Self::use_ref(p, name.ref_, name.loc)
     }
 
+    #[optimize(size)]
     fn insert_initializers_into_constructor(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1438,6 +1455,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// There is no `this` until `super()` returns.
+    #[optimize(size)]
     fn insert_stmts_after_super_call(
         &self,
         p: &mut P<'a, '_, TYPESCRIPT>,
@@ -1499,6 +1517,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         stmts.extend(self.out.suffix.iter().copied().map(expr_stmt));
     }
 
+    #[optimize(size)]
     pub(crate) fn finish_expr(&self, p: &mut P<'a, '_, TYPESCRIPT>, class: Expr) -> Expr {
         let loc = self.class_loc;
         let decorated = (self.decorated_class_ref).map(|ref_| Self::use_ref(p, ref_, loc));

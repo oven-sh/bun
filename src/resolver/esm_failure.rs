@@ -25,6 +25,7 @@ impl EsmFailure {
 impl Resolver<'_> {
     /// The notes for the error about `import_path`, which is what was resolved last.
     #[cold]
+    #[optimize(size)]
     pub fn explain_esm_failure(&mut self, import_path: &[u8], kind: ImportKind) -> Box<[Data]> {
         let Some(EsmFailure {
             resolution,

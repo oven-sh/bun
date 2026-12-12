@@ -64,6 +64,7 @@ fn data(text: Option<&bun_core::String>, location: Option<&PluginLocation>) -> D
     }
 }
 
+#[optimize(size)]
 fn to_log(messages: &PluginMessages) -> Log {
     let log = Log::init();
     for (kind, list) in [

@@ -68,6 +68,7 @@ impl Writer<'_, '_> {
     }
 
     /// What `toString()` of the function around it shows.
+    #[optimize(size)]
     fn write_text(&mut self, key: ExprId, root: Atom, members: &[Atom]) {
         let with_default = self.parent(key).filter(
             |&it| matches!(self.file[it].kind, ExprKind::Assign { target, .. } if target == key),
@@ -99,6 +100,7 @@ impl Writer<'_, '_> {
         (self.file.texts_written_by_loader).push(TextWrittenByLoader { start, end, text });
     }
 
+    #[optimize(size)]
     fn write_path(&mut self, key: ExprId, root: Atom, members: &[Atom]) {
         self.write_text(key, root, members);
         self.end_optional_chain(key);

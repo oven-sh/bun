@@ -3,7 +3,7 @@
 // what is built. The wording of single entries is tested beside the code that writes it: src/aot/report.
 import { expect } from "bun:test";
 import { mkdirSync, readFileSync, symlinkSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { bunEnv, bunExe, isWindows, tempDirWithBunTypes } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 import { slot, spawned, withoutDebugInformation } from "./harness/commands";

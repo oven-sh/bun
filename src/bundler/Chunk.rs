@@ -1043,8 +1043,6 @@ pub struct JavaScriptChunk {
 
 pub struct CssChunk<'a> {
     pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
-    /// See `find_duplicate_css_rules`. Empty unless syntax is minified.
-    pub(crate) duplicate_rules: Vec<Vec<usize>>,
 }
 
 /// Borrows from `Graph::css_asts`.

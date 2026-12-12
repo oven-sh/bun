@@ -5389,7 +5389,6 @@ pub mod bv2_impl {
                         ),
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
-                            duplicate_rules: Vec::new(),
                         }),
                         output_source_map: SourceMap::SourceMapPieces::init(),
                         ..Chunk::default()
@@ -7669,6 +7668,7 @@ pub mod bv2_impl {
             result: crate::Result<Box<[u8]>>,
             source_index: IndexInt,
             source_map: Option<bun_sourcemap::Chunk>,
+            removable: Option<Box<crate::linker_context::find_duplicate_css_rules::RemovableRules>>,
         },
         Html {
             source_index: IndexInt,

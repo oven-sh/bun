@@ -1,5 +1,7 @@
 use crate::mal_prelude::*;
 
+use core::cell::RefCell;
+
 use bun_alloc::{Arena, ArenaVec};
 use bun_ast::Loc;
 use bun_core::strings;
@@ -9,19 +11,21 @@ use crate::bun_css::css_parser::{BundlerCssRule, BundlerCssRuleList};
 use crate::bun_css::css_rules::{PreviousRule, import, layer};
 use crate::bun_css::{BundlerStyleSheet, ImportInfo, PrintErr, Printer, PrinterOptions, Targets};
 
+use super::find_duplicate_css_rules::{PrintedRule, RemovableRules};
 use crate::bun_fs::Path;
-use crate::chunk::{Content, CssImportOrder, CssImportOrderKind, ImportConditionsRef};
+use crate::chunk::{CssImportOrder, CssImportOrderKind, ImportConditionsRef};
 use crate::linker_context_mod::LinkerContext;
 use crate::options::SourceMapOption;
 use crate::source_map::css_source_map_chunk;
 use crate::thread_pool::Worker;
-use crate::{Chunk, CompileResult, Index};
+use crate::{CompileResult, Index};
 
 pub(crate) fn generate_compile_result_for_css_chunk(
     worker: &mut Worker,
     c: &LinkerContext,
-    chunk: &Chunk,
+    order: &[CssImportOrder],
     imports_in_chunk_index: usize,
+    known_duplicates: Option<&[PrintedRule]>,
 ) -> CompileResult {
     let _trace = bun_core::perf::trace("Bundler.generateCodeForFileInChunkCss");
     // `defer trace.end()` — RAII; Drop ends the trace.
@@ -31,15 +35,12 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     let arena = worker.arena();
     let mut allocating_writer: Vec<u8> = Vec::new();
 
-    let Content::Css(css_content) = &chunk.content else {
-        unreachable!("generateCompileResultForCssChunk called on non-CSS chunk");
-    };
-    let order = &css_content.imports_in_chunk_in_order;
     let css_import = &order[imports_in_chunk_index];
     let print_error = |source_index| CompileResult::Css {
         result: Err(crate::Error::PrintError),
         source_index,
         source_map: None,
+        removable: None,
     };
 
     let shared = shared_anonymous_conditions(order, imports_in_chunk_index);
@@ -66,6 +67,7 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     };
 
     let mut mappings = Vec::new();
+    let mut removable_rules = None;
     let source_index = match &css_import.kind {
         CssImportOrderKind::Layers(layers) => {
             let names = layers.names();
@@ -98,15 +100,18 @@ pub(crate) fn generate_compile_result_for_css_chunk(
             let sheet = c.parse_graph().css_asts[idx.get() as usize]
                 .as_deref()
                 .expect("css ast present");
-            let duplicates = css_content.duplicate_rules.get(imports_in_chunk_index);
-            let runs = rules_to_bundle(sheet, duplicates.map_or(&[], Vec::as_slice));
+            let runs = rules_to_bundle(sheet, known_duplicates.unwrap_or_default());
             let has_rules = runs
                 .clone()
                 .flatten()
                 .any(|rule| !matches!(rule, BundlerCssRule::Ignored));
             indent_first_line(&mut allocating_writer, has_rules);
             let import_info = import_info(c, idx);
-            let options = printer_options(minifies_anything(c));
+            let mut options = printer_options(minifies_anything(c));
+            if c.options.minify_syntax && known_duplicates.is_none() {
+                removable_rules = Some(RefCell::new(Vec::with_capacity(sheet.rules.v.len())));
+                options.line_limit = 0;
+            }
             let writer = &mut allocating_writer;
             let mut printer = new_printer(c, arena, writer, &options, Some(import_info));
             if c.options.css_source_maps != SourceMapOption::None {
@@ -115,11 +120,25 @@ pub(crate) fn generate_compile_result_for_css_chunk(
             let printed = sheet.header_to_css(&mut printer, None).and_then(|()| {
                 if has_rules {
                     blocks_to_css(conditions, &mut printer, &|d| {
-                        runs.clone()
-                            .try_fold(PreviousRule::None, |previous, run| {
-                                BundlerCssRuleList::rules_to_css(run, previous, d, None)
-                            })
-                            .map(drop)
+                        let mut previous = PreviousRule::None;
+                        for rule in runs.clone().flatten() {
+                            let start = match removable_rules {
+                                Some(_) => rule.start_if_removable(d)?,
+                                None => None,
+                            };
+                            let one = core::slice::from_ref(rule);
+                            previous = BundlerCssRuleList::rules_to_css(one, previous, d, None)?;
+                            if let (Some(rules), Some(start)) = (&removable_rules, start)
+                                && let Some(index) = sheet.rules.v.element_offset(rule)
+                            {
+                                rules.borrow_mut().push(PrintedRule {
+                                    index,
+                                    text: start..d.bytes_written(),
+                                    hash: 0,
+                                });
+                            }
+                        }
+                        Ok(())
                     })
                 } else {
                     layer_order_to_css(conditions, &mut printer)
@@ -134,7 +153,16 @@ pub(crate) fn generate_compile_result_for_css_chunk(
 
     blocks.close_into(&mut allocating_writer);
     let output = allocating_writer.into_boxed_slice();
+    let removable = removable_rules.map(|rules| {
+        let mut rules = rules.into_inner();
+        for rule in &mut rules {
+            rule.hash = bun_wyhash::hash(output.get(rule.text.clone()).unwrap_or_default());
+        }
+        let mappings = core::mem::take(&mut mappings);
+        Box::new(RemovableRules { rules, mappings })
+    });
     CompileResult::Css {
+        removable,
         source_map: css_source_map_chunk(
             &output,
             &mappings,
@@ -149,7 +177,7 @@ fn minifies_anything(c: &LinkerContext) -> bool {
     c.options.minify_whitespace || c.options.minify_syntax || c.options.minify_identifiers
 }
 
-pub(super) fn import_info<'p>(c: &'p LinkerContext, source_index: Index) -> ImportInfo<'p> {
+fn import_info<'p>(c: &'p LinkerContext, source_index: Index) -> ImportInfo<'p> {
     let parse_graph = c.parse_graph();
     ImportInfo {
         import_records: &c.graph.ast.items_import_records()[source_index.get() as usize],
@@ -160,7 +188,7 @@ pub(super) fn import_info<'p>(c: &'p LinkerContext, source_index: Index) -> Impo
     }
 }
 
-pub(super) fn new_printer<'p>(
+fn new_printer<'p>(
     c: &'p LinkerContext,
     arena: &'p Arena,
     writer: &'p mut Vec<u8>,
@@ -181,7 +209,7 @@ pub(super) fn new_printer<'p>(
 /// The rules without the `@import`s and the `@layer` statements before the first one, which have their own `CssImportOrder` entries.
 fn rules_to_bundle<'r, 'a>(
     sheet: &'r BundlerStyleSheet<'a>,
-    duplicates: &'r [usize],
+    duplicates: &'r [PrintedRule],
 ) -> impl Iterator<Item = &'r [BundlerCssRule<'a>]> + Clone {
     let mut rules = sheet.rules.v.as_slice();
     if !sheet.layers_pre_import.is_empty() {
@@ -196,7 +224,7 @@ fn rules_to_bundle<'r, 'a>(
     rules.split(|rule| {
         matches!(rule, BundlerCssRule::Import(_))
             || (sheet.rules.v.element_offset(rule))
-                .is_some_and(|i| duplicates.binary_search(&i).is_ok())
+                .is_some_and(|i| duplicates.binary_search_by_key(&i, |it| it.index).is_ok())
     })
 }
 
@@ -212,6 +240,7 @@ fn blocks_to_css<'p>(
 }
 
 /// Empty blocks have no effect, but the name of a layer still sets the layer order.
+#[optimize(size)]
 fn layer_order_to_css(
     conditions: &[ImportConditionsRef],
     dest: &mut Printer,
@@ -231,6 +260,7 @@ fn layer_order_to_css(
 }
 
 /// An "@import" takes one set of conditions, so the inner ones go into nested data URL imports.
+#[optimize(size)]
 pub(crate) fn nest_external_imports<'a>(
     c: &LinkerContext<'_, 'a>,
     log: &bun_ast::Log,

@@ -2,6 +2,7 @@ use crate::mal_prelude::*;
 use bun_core::string_joiner::{StringJoiner, Watcher};
 use bun_sourcemap::{LineColumnOffset, LineColumnOffsetOptional};
 
+use super::find_duplicate_css_rules::remove_duplicate_css_rules;
 use crate::legal_comments::LegalCommentList;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
 use crate::source_map::CompileResultsForSourceMap;
@@ -15,6 +16,8 @@ pub(crate) fn post_process_css_chunk(
     chunk: &mut Chunk,
 ) -> Result<(), crate::Error> {
     let c = ctx.c;
+    remove_duplicate_css_rules(worker, c, chunk);
+
     // Avoid FRU `..Default::default()` — StringJoiner impls Drop (E0509).
     let mut j = StringJoiner::default();
     j.watcher = Watcher {

@@ -179,7 +179,6 @@ pub(crate) fn compute_chunks<'a>(
                     entry_bits: entry_point_chunk_bits,
                     content: chunk::Content::Css(chunk::CssChunk {
                         imports_in_chunk_in_order: order,
-                        duplicate_rules: Vec::new(),
                     }),
                     output_source_map: SourceMapPieces::init(),
                     flags: make_flags(
@@ -267,7 +266,6 @@ pub(crate) fn compute_chunks<'a>(
                         entry_bits: entry_bits.clone()?,
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
-                            duplicate_rules: Vec::new(),
                         }),
                         files_with_parts_in_chunk: css_files_with_parts_in_chunk,
                         output_source_map: SourceMapPieces::init(),

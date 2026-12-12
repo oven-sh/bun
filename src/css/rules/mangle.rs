@@ -1,18 +1,16 @@
 //! What `--minify-syntax` does to a list of rules, after esbuild's `mangleRules`.
 
-use core::hash::Hash as _;
-
 use bun_collections::HashMap;
 use bun_core::StackCheck;
 use bun_wyhash::Wyhash;
 
-use crate::SmallList;
 use crate::css_rules::layer::LayerStatementRule;
 use crate::css_rules::nesting::NestedDeclarationsRule;
 use crate::css_rules::style::StyleRule;
 use crate::css_rules::{CssRule, CssRuleList};
 use crate::media_query::MediaList;
 use crate::selectors::parser::{Component, Selector, SelectorList};
+use crate::{PrintErr, Printer, SmallList};
 
 #[derive(Clone, Copy)]
 struct Context<'a, 'bump> {
@@ -133,44 +131,48 @@ fn mangle_contents<'bump, R>(rule: &mut CssRule<'bump, R>, context: &Context<'_,
 }
 
 impl<R> CssRule<'_, R> {
-    /// A hash that equal rules share. `None` if the rule has an effect even when a copy of it
-    /// follows, as the first mention of a layer has.
-    pub fn hash_if_removable(&self) -> Option<u64> {
-        let mut hasher = Wyhash::init(0);
-        let mut pending: SmallList<&Self, 8> = SmallList::with_one(self);
-        while let Some(rule) = pending.pop() {
-            core::mem::discriminant(rule).hash(&mut hasher);
-            let nested = match rule {
-                CssRule::Style(rule) => {
-                    rule.hash_key().hash(&mut hasher);
-                    &rule.rules
+    /// Prints the comments before this top-level rule, and returns where its own text will start.
+    /// `None` if it has an effect even when a copy of it follows, as the first mention of a layer has.
+    pub fn start_if_removable(&self, dest: &mut Printer) -> Result<Option<usize>, PrintErr> {
+        let Some(loc) = self.loc().filter(|_| self.is_removable()) else {
+            return Ok(None);
+        };
+        dest.print_legal_comments_before(loc)?;
+        Ok(Some(dest.bytes_written()))
+    }
+
+    fn is_removable(&self) -> bool {
+        let mut pending = Vec::new();
+        let mut next = Some(core::slice::from_ref(self));
+        while let Some(rules) = next {
+            for rule in rules {
+                let nested = match rule {
+                    CssRule::Style(rule) => &rule.rules,
+                    CssRule::Media(rule) => &rule.rules,
+                    CssRule::Supports(rule) => &rule.rules,
+                    CssRule::Container(rule) => &rule.rules,
+                    CssRule::MozDocument(rule) => &rule.rules,
+                    CssRule::Scope(rule) => &rule.rules,
+                    CssRule::StartingStyle(rule) => &rule.rules,
+                    CssRule::Ignored
+                    | CssRule::NestedDeclarations(_)
+                    | CssRule::Keyframes(_)
+                    | CssRule::FontFace(_)
+                    | CssRule::FontPaletteValues(_)
+                    | CssRule::CounterStyle(_)
+                    | CssRule::Page(_)
+                    | CssRule::Property(_)
+                    | CssRule::Viewport(_)
+                    | CssRule::Known(_) => continue,
+                    _ => return false,
+                };
+                if !nested.v.is_empty() {
+                    pending.push(nested.v.as_slice());
                 }
-                CssRule::Media(rule) => &rule.rules,
-                CssRule::Supports(rule) => &rule.rules,
-                CssRule::Container(rule) => &rule.rules,
-                CssRule::MozDocument(rule) => &rule.rules,
-                CssRule::Scope(rule) => &rule.rules,
-                CssRule::StartingStyle(rule) => &rule.rules,
-                CssRule::NestedDeclarations(_)
-                | CssRule::Keyframes(_)
-                | CssRule::FontFace(_)
-                | CssRule::FontPaletteValues(_)
-                | CssRule::CounterStyle(_)
-                | CssRule::Page(_)
-                | CssRule::Property(_)
-                | CssRule::Viewport(_)
-                | CssRule::Known(_) => continue,
-                _ => return None,
-            };
-            for rule in nested
-                .v
-                .iter()
-                .filter(|rule| !matches!(rule, CssRule::Ignored))
-            {
-                pending.append(rule);
             }
+            next = pending.pop();
         }
-        Some(hasher.final_())
+        true
     }
 }
 

@@ -21,7 +21,6 @@ use crate::source_map::SidecarLink;
 
 use crate::CompileResult;
 use crate::LinkerContext;
-use crate::linker_context::find_duplicate_css_rules::find_duplicate_css_rules;
 use crate::linker_context::generate_compile_result_for_css_chunk::{
     generate_compile_result_for_css_chunk, nest_external_imports,
 };
@@ -120,15 +119,6 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         if let crate::chunk::Content::Css(css) = &mut chunk.content {
             nest_external_imports(c, log, &mut css.imports_in_chunk_in_order);
         }
-    }
-
-    if c.options.minify_syntax && c.parse_graph().css_file_count > 0 {
-        let find_duplicates = |c: &&LinkerContext, chunk: &mut Chunk, _: usize| {
-            if let crate::chunk::Content::Css(css) = &mut chunk.content {
-                css.duplicate_rules = find_duplicate_css_rules(c, &css.imports_in_chunk_in_order);
-            }
-        };
-        c.worker_pool().each_ptr(&*c, find_duplicates, chunks);
     }
 
     {
@@ -1705,8 +1695,9 @@ fn generate_compile_result<'a>(
             chunk,
             js.parts_in_chunk_in_order[i],
         ),
-        crate::chunk::Content::Css(_) => {
-            generate_compile_result_for_css_chunk(&mut worker, c, chunk, i)
+        crate::chunk::Content::Css(css) => {
+            let order = &css.imports_in_chunk_in_order;
+            generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
     }

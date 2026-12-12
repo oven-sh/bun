@@ -116,7 +116,7 @@ pub(crate) fn get_exec_argv(global: &JSGlobalObject) -> JsResult<JSValue> {
 #[unsafe(export_name = "Bun__Process__exit")]
 pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
     let vm = global_object.bun_vm();
-    vm.exit_handler.exit_code.set(code);
+    vm.set_exit_code_unless_another_thread_exits(code);
     if vm.is_js_thread() {
         vm.exit_from_js_thread();
     } else if let Some(worker) = vm.worker_ref() {

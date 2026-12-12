@@ -31,6 +31,7 @@ use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM,
 unsafe extern "C" {
     fn Bun__JSThreads__call(function: *const c_void);
     safe fn Bun__JSThreads__terminate(vm: &VM);
+    safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
@@ -160,6 +161,22 @@ impl VirtualMachine {
         if let Some(hooks) = runtime_hooks() {
             (hooks.send_last_messages_of_threads)(self);
         }
+    }
+
+    /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
+    pub(crate) fn is_js_thread_being_ended(&self) -> bool {
+        self.is_js_thread() && Bun__JSThreads__areTerminating(self.jsc_vm())
+    }
+
+    /// Threads share the exit code.
+    pub fn set_exit_code_unless_another_thread_exits(&self, code: u8) {
+        if let Some(group) = self.js_thread_group() {
+            let exiting = group.exiting.load(Ordering::Acquire);
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
+                return;
+            }
+        }
+        self.exit_handler.exit_code.set(code);
     }
 
     /// The root is exiting and its `exit` listeners have run.

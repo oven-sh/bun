@@ -27,9 +27,18 @@ for (const [what, text] of Object.entries(programs)) {
     what,
     () =>
       slot(async () => {
-        using dir = tempDir("aot-copied-getters", { "package.json": "{}", "main.cjs": `${helpers}${text}\nconsole.log(Object.keys(copy).join());\n` });
+        using dir = tempDir("aot-copied-getters", {
+          "package.json": "{}",
+          "main.cjs": `${helpers}${text}\nconsole.log(Object.keys(copy).join());\n`,
+        });
         const outfile = join(String(dir), isWindows ? "main.exe" : "main");
-        built(await spawned([bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", outfile], String(dir), bunEnv));
+        built(
+          await spawned(
+            [bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", outfile],
+            String(dir),
+            bunEnv,
+          ),
+        );
         const { stdout, stderr, exitCode } = await spawned([outfile], String(dir), bunEnv);
         expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a,added\n", stderr: "", exitCode: 0 });
       }),

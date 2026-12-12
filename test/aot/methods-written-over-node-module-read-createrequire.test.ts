@@ -23,7 +23,11 @@ for (const [name, body] of Object.entries(bodies)) {
       "main.cjs": `const m = require("node:module");\n${body}\n`,
     });
     const plain = await run([bunExe(), "main.cjs"], String(dir), bunEnv);
-    const built = await run([bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", "x"], String(dir), bunEnv);
+    const built = await run(
+      [bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", "x"],
+      String(dir),
+      bunEnv,
+    );
     expect(built.exitCode).toBe(0);
     const compiled = await run([`${dir}/x${process.platform === "win32" ? ".exe" : ""}`], String(dir), bunEnv);
     expect(compiled.stdout).toBe(plain.stdout);

@@ -17,15 +17,26 @@ const functions = {
 
 for (const [what, text] of Object.entries(functions)) {
   for (const flags of [[], ["--minify"]]) {
-    test([what, ...flags].join(", "), () =>
-      slot(async () => {
-        using dir = tempDir("aot-function-text", { "package.json": "{}", "main.ts": `// @ts-nocheck\nexport {};\nconsole.log(String(${text}));\n` });
-        const outfile = join(String(dir), isWindows ? "main.exe" : "main");
-        built(await spawned([bunExe(), "build", "--compile", "--aot", ...flags, "main.ts", "--outfile", outfile], String(dir), bunEnv));
-        const { stdout, stderr, exitCode } = await spawned([outfile], String(dir), bunEnv);
-        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-        expect(() => new Function(`"use strict"; return (${stdout});`)).not.toThrow();
-      }),
+    test(
+      [what, ...flags].join(", "),
+      () =>
+        slot(async () => {
+          using dir = tempDir("aot-function-text", {
+            "package.json": "{}",
+            "main.ts": `// @ts-nocheck\nexport {};\nconsole.log(String(${text}));\n`,
+          });
+          const outfile = join(String(dir), isWindows ? "main.exe" : "main");
+          built(
+            await spawned(
+              [bunExe(), "build", "--compile", "--aot", ...flags, "main.ts", "--outfile", outfile],
+              String(dir),
+              bunEnv,
+            ),
+          );
+          const { stdout, stderr, exitCode } = await spawned([outfile], String(dir), bunEnv);
+          expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+          expect(() => new Function(`"use strict"; return (${stdout});`)).not.toThrow();
+        }),
       300_000,
     );
   }

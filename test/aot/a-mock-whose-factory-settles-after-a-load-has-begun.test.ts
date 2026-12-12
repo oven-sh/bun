@@ -13,7 +13,8 @@ const factories = {
 };
 const mocks = {
   "mock.module()": (factory: string) => `mock.module("./config.cjs", ${factory});`,
-  "mock.module(), then import()": (factory: string) => `mock.module("./config.cjs", ${factory});\nawait import("./config.cjs");`,
+  "mock.module(), then import()": (factory: string) =>
+    `mock.module("./config.cjs", ${factory});\nawait import("./config.cjs");`,
 };
 const tests = {
   "a test file that imports it": `import * as config from "./config.cjs";\ntest("t", () => console.log("HEARD", config.name, config.port, Object.keys(config).join()));`,

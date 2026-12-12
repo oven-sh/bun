@@ -17,7 +17,12 @@ for (const reset of ["vi.resetModules()", "jest.resetModules()"]) {
     test(`${mock} after ${reset} in an earlier test file`, async () => {
       using dir = tempDir("aot-mock-after-reset", {
         "package.json": "{}\n",
-        "node_modules/tides/package.json": JSON.stringify({ name: "tides", version: "1.0.0", type: "module", main: "index.js" }),
+        "node_modules/tides/package.json": JSON.stringify({
+          name: "tides",
+          version: "1.0.0",
+          type: "module",
+          main: "index.js",
+        }),
         "node_modules/tides/index.js": `export const moon = "real";\n`,
         "harbor.ts": `import { moon } from "tides";\nexport const report = () => moon;\n`,
         "setup.ts": `import { vi } from "bun:test";\nvi.mock("tides", () => ({ moon: "preload" }));\n`,

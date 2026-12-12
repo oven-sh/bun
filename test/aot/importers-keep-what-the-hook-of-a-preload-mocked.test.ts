@@ -19,8 +19,7 @@ for (const [hook, takesOriginal] of [
 ] as const) {
   for (const loadedBy of ["the preload", "a test file"]) {
     test(`${hook}() mocks a file that ${loadedBy} loaded${takesOriginal ? ", and a test through its original" : ""}`, async () => {
-      const mock = (name: string) =>
-        `vi.doMock("${specifier}", () => ({ name: "${name}", rest: "rest of ${name}" }));`;
+      const mock = (name: string) => `vi.doMock("${specifier}", () => ({ name: "${name}", rest: "rest of ${name}" }));`;
       using dir = tempDir("aot-hook-mock", {
         "package.json": "{}\n",
         ...files,
@@ -44,7 +43,9 @@ test("reads", () => console.log("HEARD b again", read()));
         run([bunExe(), "test", ...args], String(dir), bunEnv),
         run([bunExe(), "test", "--aot", ...args], String(dir), bunEnv),
       ]);
-      expect(heardIn(plain.stdout)).toEqual(["HEARD a", "HEARD b", "HEARD b again"].map(each => `${each} hook, rest of hook`));
+      expect(heardIn(plain.stdout)).toEqual(
+        ["HEARD a", "HEARD b", "HEARD b again"].map(each => `${each} hook, rest of hook`),
+      );
       expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
       expect(compiled.exitCode).toBe(0);
     });

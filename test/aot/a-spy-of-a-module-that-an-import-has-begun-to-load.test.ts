@@ -5,7 +5,10 @@ import { test } from "./supported";
 
 // vi.doMock() with { spy: true } imports the original of a module that is loaded already. The next test file require()s the module before that import has finished: a file below it takes long to parse.
 
-const functions = Array.from({ length: 50_000 }, (_, i) => `function unused${i}(a, b) { return a + b * ${i} + "x".length; }`);
+const functions = Array.from(
+  { length: 50_000 },
+  (_, i) => `function unused${i}(a, b) { return a + b * ${i} + "x".length; }`,
+);
 
 test("require() of it finishes the load", async () => {
   using dir = tempDir("aot-spy-load", {

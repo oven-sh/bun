@@ -36,13 +36,14 @@ console.log(new C().m());
 `,
 };
 
-for (const [name, text] of Object.entries(modules)) test(`a prototype that a helper lets out is changed as in plain Bun: ${name}`, async () => {
-  using folder = tempDir("a-prototype-that-a-helper-lets-out-is-changed-as-in-plain-bun-", { [name]: text });
-  const cwd = String(folder);
-  const executable = join(cwd, isWindows ? "app.exe" : "app");
-  const built = await run([bunExe(), "build", "--compile", "--aot", name, "--outfile", executable], cwd, bunEnv);
-  expect({ stderr: built.stderr, exitCode: built.exitCode }).toMatchObject({ exitCode: 0 });
-  const [plain, compiled] = await Promise.all([run([bunExe(), name], cwd), run([executable], cwd)]);
-  expect(plain.exitCode).toBe(0);
-  expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
-});
+for (const [name, text] of Object.entries(modules))
+  test(`a prototype that a helper lets out is changed as in plain Bun: ${name}`, async () => {
+    using folder = tempDir("a-prototype-that-a-helper-lets-out-is-changed-as-in-plain-bun-", { [name]: text });
+    const cwd = String(folder);
+    const executable = join(cwd, isWindows ? "app.exe" : "app");
+    const built = await run([bunExe(), "build", "--compile", "--aot", name, "--outfile", executable], cwd, bunEnv);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toMatchObject({ exitCode: 0 });
+    const [plain, compiled] = await Promise.all([run([bunExe(), name], cwd), run([executable], cwd)]);
+    expect(plain.exitCode).toBe(0);
+    expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
+  });

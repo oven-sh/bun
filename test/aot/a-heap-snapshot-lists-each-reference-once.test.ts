@@ -40,6 +40,9 @@ test("a heap snapshot lists each reference once", async () => {
     "Holder Property other",
     "JSLexicalEnvironment Variable inner",
   ];
-  expect({ stdout: plain.stdout, exitCode: plain.exitCode }).toEqual({ stdout: JSON.stringify(edges) + "\n", exitCode: 0 });
+  expect({ stdout: plain.stdout, exitCode: plain.exitCode }).toEqual({
+    stdout: JSON.stringify(edges) + "\n",
+    exitCode: 0,
+  });
   expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
 });

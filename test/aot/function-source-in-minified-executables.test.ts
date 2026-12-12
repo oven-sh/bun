@@ -237,7 +237,17 @@ console.log(JSON.stringify([
             },
             minifies,
           );
-          expect(plain).toEqual(["undefined", "NaN", "Infinity", "-Infinity", "Infinity", "NaN", "undefined", "undefined", "2"]);
+          expect(plain).toEqual([
+            "undefined",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "Infinity",
+            "NaN",
+            "undefined",
+            "undefined",
+            "2",
+          ]);
           expect(aot).toEqual(plain);
         }
       }),

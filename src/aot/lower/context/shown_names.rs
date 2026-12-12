@@ -290,7 +290,11 @@ impl FileLowering<'_, '_, '_, '_> {
 
     /// Whether a variable of the file may hide `undefined`, `NaN` or `Infinity`.
     pub(in crate::lower) fn may_hide_constant(&self, name: Atom) -> bool {
-        let place_of = |name| NAMES_OF_CONSTANTS.iter().position(|&constant| constant == name);
+        let place_of = |name| {
+            NAMES_OF_CONSTANTS
+                .iter()
+                .position(|&constant| constant == name)
+        };
         let hidden = self.shown_names.hidden_constants.get_or_init(|| {
             let mut hidden = [false; NAMES_OF_CONSTANTS.len()];
             for symbol in self.bound.symbols.iter() {

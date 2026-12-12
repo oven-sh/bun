@@ -58,7 +58,10 @@ test("b", () => {});
   }
 }
 
-for (const factory of ["async importOriginal => ({ ...(await importOriginal()) })", "async () => ({ ...(await vi.importActual(PATH)) })"]) {
+for (const factory of [
+  "async importOriginal => ({ ...(await importOriginal()) })",
+  "async () => ({ ...(await vi.importActual(PATH)) })",
+]) {
   test(`require() of what imports a mocked file that imports a mocked file: ${factory}`, async () => {
     const mock = (path: string) => `vi.mock("${path}", ${factory.replace("PATH", JSON.stringify(path))});\n`;
     using dir = tempDir("aot-required-mock", {

@@ -646,46 +646,46 @@ impl<'a, 's> Text<'a, 's> {
                 position = position.max(SitePosition::Sometimes);
             }
             node = match node {
-                Node::Expression(child) => match around_pattern
-                    .unwrap_or_else(|| bound.parent_of_expr(child))
-                {
-                    Parent::Expr(user) if user.is_some() => {
-                        if !self.always_evaluates(user, child) {
-                            position = position.max(SitePosition::Sometimes);
+                Node::Expression(child) => {
+                    match around_pattern.unwrap_or_else(|| bound.parent_of_expr(child)) {
+                        Parent::Expr(user) if user.is_some() => {
+                            if !self.always_evaluates(user, child) {
+                                position = position.max(SitePosition::Sometimes);
+                            }
+                            Node::Expression(user)
                         }
-                        Node::Expression(user)
-                    }
-                    Parent::Prop(property)
-                    | Parent::PropKey(property)
-                    | Parent::MethodKey(property) => {
-                        Node::Expression(bound.prop_owner[property.idx()])
-                    }
-                    Parent::VarInit(declaration) => {
-                        Node::Statement(bound.var_stmt[declaration.idx()])
-                    }
-                    Parent::Stmt(user) => {
-                        let always_runs = matches!(
-                            hir[user].kind,
-                            StmtKind::Expr(_)
-                                | StmtKind::Throw(_)
-                                | StmtKind::ExportAssign(_)
-                                | StmtKind::If { .. }
-                                | StmtKind::Switch { .. }
-                        );
-                        if !always_runs {
-                            position = position.max(SitePosition::Sometimes);
+                        Parent::Prop(property)
+                        | Parent::PropKey(property)
+                        | Parent::MethodKey(property) => {
+                            Node::Expression(bound.prop_owner[property.idx()])
                         }
-                        Node::Statement(user)
+                        Parent::VarInit(declaration) => {
+                            Node::Statement(bound.var_stmt[declaration.idx()])
+                        }
+                        Parent::Stmt(user) => {
+                            let always_runs = matches!(
+                                hir[user].kind,
+                                StmtKind::Expr(_)
+                                    | StmtKind::Throw(_)
+                                    | StmtKind::ExportAssign(_)
+                                    | StmtKind::If { .. }
+                                    | StmtKind::Switch { .. }
+                            );
+                            if !always_runs {
+                                position = position.max(SitePosition::Sometimes);
+                            }
+                            Node::Statement(user)
+                        }
+                        Parent::FnBody(function) => Node::Function(function),
+                        Parent::ParamDefault(parameter) => {
+                            position = position.max(SitePosition::Sometimes);
+                            Node::Function(bound.param_fn[parameter.idx()])
+                        }
+                        Parent::MemberInit(_) => return Some((SitePosition::Late, true)),
+                        Parent::File => return Some((position, has_own_this)),
+                        _ => return has_own_this.then_some((SitePosition::Late, true)),
                     }
-                    Parent::FnBody(function) => Node::Function(function),
-                    Parent::ParamDefault(parameter) => {
-                        position = position.max(SitePosition::Sometimes);
-                        Node::Function(bound.param_fn[parameter.idx()])
-                    }
-                    Parent::MemberInit(_) => return Some((SitePosition::Late, true)),
-                    Parent::File => return Some((position, has_own_this)),
-                    _ => return has_own_this.then_some((SitePosition::Late, true)),
-                },
+                }
                 Node::Statement(child) => match bound.parent_of_stmt(child) {
                     Parent::File => return Some((position, has_own_this)),
                     Parent::FnBody(function) => Node::Function(function),

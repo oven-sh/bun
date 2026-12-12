@@ -21,6 +21,8 @@ pub struct Table {
     /// For each class of each slot, code that can put the slot in it, and how vague that is.
     set_at: Vec<Option<(u32, Span)>>,
     pub read_at: Vec<Option<(u32, Span)>>,
+    /// For each slot, whether code sets it to a constant in an object that already exists.
+    pub switched: Vec<bool>,
     changed_at: u64,
 }
 
@@ -41,6 +43,7 @@ impl Table {
             linked: vec![false; slots.len() * slots.len()],
             set_at: vec![None; rows],
             read_at: vec![None; slots.len()],
+            switched: vec![false; slots.len()],
             changed_at: 0,
         }
     }

@@ -10,10 +10,11 @@ use crate::{Config, Finding, Lint, Location, Pass, World};
 /// opposite. They hold one state, and an enum with a variant for each combination that does
 /// occur cannot hold the others.
 ///
-/// Unrelated options line up by chance, so it takes a sign that the two belong together: both
-/// names say what the thing is or has (`is_`, `has_`, `closed`), or there are at most five
-/// bools and one decides the other, code computes them together, or tests one before it reads
-/// the other.
+/// Unrelated options line up by chance, so it takes a sign that the two belong together:
+/// - both names say what the thing is (`is_`);
+/// - both are switched after the build, and named as stages (`started`, `has_ended`);
+/// - among at most five bools, one decides the other, code computes them together, they are
+///   stages that exclude each other, or both are switched and one is tested before the other.
 pub const BOOL_CLUSTER: Lint = Lint {
     name: "bool_cluster",
     group: "state",
@@ -54,7 +55,8 @@ pub const DERIVED_FIELD: Lint = Lint {
 /// reads it there. The variant that it belongs to should carry it.
 ///
 /// An `Option` needs no proof from the reads if it is `Some` for exactly those variants of an
-/// enum, or if code decides it together with a `bool` among at most eight values.
+/// enum, or if code decides it together with a `bool` among at most eight values. Silent on a
+/// value that more than three variants share.
 pub const FIELD_VALID_ONLY_WHEN: Lint = Lint {
     name: "field_valid_only_when",
     group: "state",
@@ -71,6 +73,7 @@ pub const LINTS: &[Lint] = &[
 
 const FEW_OF_A_KIND: usize = 5;
 const FEW_MEMBERS: usize = 8;
+const FEW_VARIANTS: u32 = 3;
 /// Class 0 alone, class 1 alone, or either.
 const OFF: Set = 1;
 const ON: Set = 2;
@@ -114,15 +117,21 @@ fn count(group: &Group, shape: &Shape) -> usize {
     group.members.iter().filter(|it| it.shape == *shape).count()
 }
 
-fn names_a_state(member: &Member) -> bool {
-    const FIRST: &[&str] = &[
-        "is", "are", "was", "were", "has", "have", "had", "did", "too",
-    ];
-    let name = member.name.trim_matches('_');
-    match name.split_once('_') {
-        Some((first, _)) => FIRST.contains(&first),
-        None => name.ends_with("ed") || name.ends_with("ing") || name == "done",
-    }
+fn starts_with(member: &Member, words: &[&str]) -> bool {
+    let first = member.name.trim_matches('_').split_once('_');
+    first.is_some_and(|it| words.contains(&it.0))
+}
+
+fn names_a_kind(member: &Member) -> bool {
+    starts_with(member, &["is", "are", "was", "were"])
+}
+
+fn names_a_stage(member: &Member) -> bool {
+    let name = &member.name;
+    let ends_like_one = name.ends_with("ed") || name.ends_with("ing") || name.ends_with("done");
+    ends_like_one
+        || names_a_kind(member)
+        || starts_with(member, &["has", "have", "had", "did", "too"])
 }
 
 fn show(group: &Group, member: &Member) -> String {
@@ -223,7 +232,7 @@ fn belongs(group: &Group, a: usize, b: usize, pair: &Pair) -> Option<(Set, bool)
             Shape::Enum(_, true) => pair.where_beside(|it| it == ANY) == 0,
             _ => false,
         };
-    (is_guarded || is_plain).then_some((used, is_guarded))
+    (used.count_ones() <= FEW_VARIANTS && (is_guarded || is_plain)).then_some((used, is_guarded))
 }
 
 fn payloads(group: &Group, explained: &mut Vec<(usize, usize)>, found: &mut Vec<Finding>) {
@@ -324,8 +333,12 @@ fn belong_together(group: &Group, a: usize, b: usize, pair: &Pair) -> bool {
     match first.shape {
         Shape::Bool => {
             let is_tested = [(a, b), (b, a)].iter().any(|it| group.pairs[it].is_tested);
-            names_a_state(first) && names_a_state(second)
-                || of_a_kind <= FEW_OF_A_KIND && (is_close || is_tested)
+            let both = |test: fn(&Member) -> bool| test(first) && test(second);
+            let are_few = of_a_kind <= FEW_OF_A_KIND;
+            let are_exclusive = pair.where_beside(|it| it & ON != 0) == OFF;
+            both(names_a_kind)
+                || are_few && (is_close || are_exclusive && both(names_a_stage))
+                || both(|it| it.is_switched) && (both(names_a_stage) || are_few && is_tested)
         }
         _ => of_a_kind <= FEW_OF_A_KIND && (is_close || of_a_kind == group.members.len()),
     }

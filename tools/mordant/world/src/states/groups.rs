@@ -37,6 +37,8 @@ pub struct Member {
     pub classes: Vec<Class>,
     /// A read that comes after a test of the group.
     pub read_at: Option<Location>,
+    /// Whether code sets it to a constant in an object that already exists.
+    pub is_switched: bool,
 }
 
 /// About members `a` and `b`, where `a` is no [`Shape::Data`].
@@ -145,9 +147,13 @@ fn describe(world: &World, node: Node, len: usize) -> Option<Described> {
             )
         }
         Node::Returns(_) => {
-            world
+            let func = world
                 .func(def)
                 .filter(|it| it.implements.is_none() && it.parent.is_none())?;
+            // A method that takes an enum apart has the enum already.
+            let of = func.self_ty.and_then(|it| world.as_adt(it));
+            of.is_none_or(|it| world.def(it.0).kind != DefKind::Enum)
+                .then_some(())?;
             let items = (0..len).map(|n| (n.to_string(), info.span));
             (Kind::Returns, name, info.span, items.collect())
         }
@@ -188,6 +194,7 @@ impl Group {
                     shape,
                     classes: Vec::new(),
                     read_at: None,
+                    is_switched: false,
                 });
             }
             let member = &mut self.members[index];
@@ -208,6 +215,7 @@ impl Group {
             }
             let at = || table.read_at[slot as usize].map(|it| world.location(it.1));
             member.read_at = member.read_at.take().or_else(at);
+            member.is_switched |= table.switched[slot as usize];
             mapped.push((index, numbers));
         }
         let renumber = |slot: u32, set: Set| {

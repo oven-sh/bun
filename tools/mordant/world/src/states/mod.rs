@@ -86,5 +86,11 @@ fn analyse(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Node,
         .flat_map(|it| (0..it.variants.len() as u32).map(|n| Node::Fields(it.def, n)));
     let lost = kept.iter().flat_map(|it| &it.lost).copied();
     let anything: Vec<Node> = in_columns.chain(exported).chain(lost).collect();
-    Solver::solve(&shapes, &kept, &anything).tables
+    let mut tables = Solver::solve(&shapes, &kept, &anything).tables;
+    for (node, slot) in outcomes.iter().flat_map(|it| &it.1.switched) {
+        if let Some(table) = tables.get_mut(node) {
+            table.switched[*slot as usize] = true;
+        }
+    }
+    tables
 }

@@ -32,6 +32,8 @@ pub struct Outcome {
     pub tested_reads: FastMap<(Node, u32), Span>,
     /// For each class of each slot, code that can put it there, after how many classes it can put.
     pub set_at: FastMap<(Node, u32, u32), (u32, Span)>,
+    /// The fields that get a constant through a pointer to their object.
+    pub switched: FastSet<(Node, u32)>,
     /// The groups that a body too tangled to follow can get at.
     pub lost: Vec<Node>,
 }
@@ -554,7 +556,14 @@ impl Run<'_> {
                 if let Some((object, slot)) = self.paths[to].slot
                     && let Some(node) = self.paths[object].node
                 {
-                    self.note_set(node, slot, self.possible(state, to));
+                    let set = self.possible(state, to);
+                    self.note_set(node, slot, set);
+                    if set.count_ones() == 1
+                        && self.paths[object].is_indirect
+                        && state.objects.get(object) != Some(Object::Built)
+                    {
+                        self.out.switched.insert((node, slot));
+                    }
                 }
             }
             Op::Blur(path) => self.write(state, path, Src::Set(Set::MAX)),

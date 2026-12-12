@@ -1096,7 +1096,8 @@ function Server(options, secureConnectionListener): void {
         ca,
         crl: given.crl,
         allowPartialTrustChain: !!given.allowPartialTrustChain,
-        sessionIdContext: given.sessionIdContext ?? defaultSessionIdContext(),
+        // Without one, us_ssl_on_psk turns resumption off.
+        sessionIdContext: given.sessionIdContext ?? (psk ? undefined : defaultSessionIdContext()),
         sessionTimeout: given.sessionTimeout,
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1482-L1483: omitting it keeps the previous keys
         ticketKeys: given.ticketKeys || this.ticketKeys,

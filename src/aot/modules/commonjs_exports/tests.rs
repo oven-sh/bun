@@ -1854,6 +1854,12 @@ Object.defineProperty(exports, 'types', {{ enumerable: true, get: function () {{
         format!("exports = module.exports = () => 1; {STAR_OF_K}"),
         "module.exports = () => 1; __exportStar(require('./k.cjs'), module.exports);".to_owned(),
         format!("{STAR_OF_K} {REPLACED} globalThis.m = module;"),
+        format!(
+            "const list = require('./k.cjs'); {STAR_OF_K} list.f(require('./k.cjs'), exports); {REPLACED}"
+        ),
+        format!(
+            "const list = require('./k.cjs'); {STAR_OF_K} list.f(require('./k.cjs'), module.exports); {REPLACED}"
+        ),
     ] {
         assert!(!only_loads(&seen), "{seen}");
     }

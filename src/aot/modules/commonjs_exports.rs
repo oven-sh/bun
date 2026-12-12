@@ -2137,7 +2137,7 @@ impl Scan<'_, '_, '_> {
             };
         }
         self.mentions.push(mention);
-        self.found.has_names &= match parent {
+        let is_followed = match parent {
             Parent::Expr(user) => {
                 self.is_asked_as_some_object(outermost, user)
                     || self.add_definition(outermost, user).is_some()
@@ -2148,6 +2148,22 @@ impl Scan<'_, '_, '_> {
             Parent::Stmt(user) => matches!(text.hir[user].kind, StmtKind::If { .. }),
             _ => false,
         };
+        self.found.has_names &= is_followed;
+        if !is_followed
+            && let Parent::Expr(user) = parent
+            && self.calls_unknown_function(user)
+        {
+            self.found.first_exports_are_unread = false;
+        }
+    }
+
+    fn calls_unknown_function(&self, expression: ExprId) -> bool {
+        let ExprKind::Call(call) = self.text.hir[expression].kind else {
+            return false;
+        };
+        let callee = self.text.hir[call].callee;
+        let builtin = self.text.builtins.builtin_of_expression(callee);
+        (self.certain_helper)(callee).is_none() && builtin.is_none()
     }
 
     fn is_compared_or_tested(&self, expression: ExprId) -> bool {
@@ -3086,6 +3102,7 @@ impl CommonJsTexts {
         for number in refuted {
             let text = &mut self.modules[number];
             text.stars.retain(|star| star.helper.is_none());
+            text.first_exports_are_unread = false;
             text.forget_names();
         }
     }
@@ -4248,13 +4265,17 @@ impl CommonJsExports {
         let text = &self.modules[number];
         let mut stars = text.stars.iter();
         let star = stars.find(|star| !star.is_in_line && star.call == call)?;
-        let is_helper_kept = star.helper.is_none_or(|(library, name)| {
-            self.has_names(library) && !self.stored_by_other_files.contains_key(&(library, name))
-        });
-        if !is_helper_kept {
+        let is_helper_kept = |star: &Star| {
+            star.helper.is_none_or(|(library, name)| {
+                self.has_names(library)
+                    && !self.stored_by_other_files.contains_key(&(library, name))
+            })
+        };
+        if !is_helper_kept(star) {
             return None;
         }
         let brings_unread_names = text.only_loads(star)
+            && text.stars.iter().all(is_helper_kept)
             && self
                 .text_of(star.module)
                 .is_some_and(ModuleText::lists_names_without_effects);

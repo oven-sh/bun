@@ -350,14 +350,7 @@ pub(super) static PUBLISHED_FUNCTIONS: &[PublishedFunction] = &[
         shape: Shape::AssertClassBrandAnswersReceiverOrMember,
         text: "function(e, t, n) {\nif (\"function\" == typeof e ? e === t : e.has(t)) return arguments.length < 3 ? t : n;\nthrow new TypeError(\"Private element is not present on this object\");\n}",
         references: &[],
-        origin: "babel 7.24.6 and after",
-    },
-    PublishedFunction {
-        signature: [3, 2, 0, 4],
-        shape: Shape::AssertClassBrandAnswersReceiverOrMember,
-        text: "function(brand, receiver, returnValue) {\nif (typeof brand === \"function\" ? brand === receiver : brand.has(receiver)) {\nreturn arguments.length < 3 ? receiver : returnValue;\n}\nthrow new TypeError(\"Private element is not present on this object\");\n}",
-        references: &[],
-        origin: "babel 7.24.0 to 7.24.5",
+        origin: "babel 7.24.0 and after",
     },
     PublishedFunction {
         signature: [2, 1, 0, 4],
@@ -692,14 +685,7 @@ pub(super) static PUBLISHED_FUNCTIONS: &[PublishedFunction] = &[
         shape: Shape::AssertThisInitializedReturnsThis,
         text: "function(self) {\nif (self === void 0) {\nthrow new ReferenceError(\"this hasn't been initialised - super() hasn't been called\");\n}\nreturn self;\n}",
         references: &[],
-        origin: "babel 7 before 7.24",
-    },
-    PublishedFunction {
-        signature: [1, 2, 0, 4],
-        shape: Shape::AssertThisInitializedReturnsThis,
-        text: "function(e) {\nif (void 0 === e) throw new ReferenceError(\"this hasn't been initialised - super() hasn't been called\");\nreturn e;\n}",
-        references: &[],
-        origin: "babel 7.24 and after",
+        origin: "babel 7",
     },
     PublishedFunction {
         signature: [3, 1, 0, 3],

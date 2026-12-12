@@ -517,6 +517,35 @@ impl Writer<'_, '_> {
         )
     }
 
+    /// `"symbol" == kind` is `kind == "symbol"`: bundlers write either for the other.
+    fn is_constant_compared_from_the_left(&self, left: ExprId, right: ExprId) -> bool {
+        self.is_constant(left) && !self.is_constant(right)
+    }
+
+    fn is_constant(&self, expression: ExprId) -> bool {
+        let hir = self.input.file.hir;
+        let expression = hir.skip_type_assertions(expression);
+        match hir[expression].kind {
+            ExprKind::Null
+            | ExprKind::True
+            | ExprKind::False
+            | ExprKind::Number(_)
+            | ExprKind::String(_) => true,
+            ExprKind::Unary {
+                op: UnOp::Void | UnOp::Not | UnOp::Minus,
+                operand,
+            } => matches!(
+                hir[hir.skip_type_assertions(operand)].kind,
+                ExprKind::Number(_)
+            ),
+            ExprKind::Ident(name) => {
+                name == known::undefined
+                    && matches!(self.input.file.bound.binding(expression), Binding::Free)
+            }
+            _ => false,
+        }
+    }
+
     fn call(&mut self, code: u8, call: hir::CallId) {
         let call = self.input.file.hir[call];
         self.node(&[code, call.chain as u8], &[call.callee], &[]);
@@ -603,7 +632,15 @@ impl Writer<'_, '_> {
                     BinOp::NotEq if self.compares_type_name(left, right) => BinOp::NotEqEq,
                     _ => op,
                 };
-                self.node(&[19, op as u8], &[left, right], &[]);
+                let operands = match op {
+                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
+                        if self.is_constant_compared_from_the_left(left, right) =>
+                    {
+                        [right, left]
+                    }
+                    _ => [left, right],
+                };
+                self.node(&[19, op as u8], &operands, &[]);
             }
             ExprKind::Assign { op, target, value } => {
                 self.node(

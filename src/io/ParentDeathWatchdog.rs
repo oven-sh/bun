@@ -361,12 +361,13 @@ fn kill_descendants() {
     let mut to_visit: Vec<libc::pid_t> = Vec::new();
     let mut to_kill: Vec<libc::pid_t> = Vec::new();
 
-    to_visit.push(self_pid);
+    let mut root = Some(self_pid);
 
     let mut buf: [libc::pid_t; 4096] = [0; 4096];
     // Hard cap on tree size so a fork bomb under us can't make exit hang.
-    while !to_visit.is_empty() && to_kill.len() < 4096 {
-        let parent = to_visit.swap_remove(to_visit.len() - 1);
+    while to_kill.len() < 4096
+        && let Some(parent) = root.take().or_else(|| to_visit.pop())
+    {
         let Some(n) = list_child_pids(parent, &mut buf) else {
             continue;
         };
@@ -623,18 +624,13 @@ fn list_child_pids(parent: libc::pid_t, out: &mut [libc::pid_t]) -> Option<usize
 /// Requires CONFIG_PROC_CHILDREN (enabled on every distro kernel that matters).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn list_child_pids_linux(parent: libc::pid_t, out: &mut [libc::pid_t]) -> Option<usize> {
-    use std::io::Write;
-
     let mut path_buf = [0u8; 64];
-    let task_path = {
-        let mut w = &mut path_buf[..];
-        write!(w, "/proc/{}/task", parent).ok()?;
-        let n = 64 - w.len();
-        // Reshaped for borrowck — recompute slice after write.
-        &path_buf[..n]
-    };
+    let task_path =
+        bun_core::fmt::buf_print_z(&mut path_buf, format_args!("/proc/{}/task", parent)).ok()?;
 
-    let tasks = bun_sys::Dir::open(task_path).ok()?;
+    // `Dir::open` copies the path to the heap, which may be used up at exit.
+    let flags = O::RDONLY | O::DIRECTORY | O::CLOEXEC;
+    let tasks = bun_sys::Dir::from_fd(bun_sys::open(task_path, flags, 0).ok()?);
 
     let mut written: usize = 0;
     // Sized so a single read can saturate the 4096-pid `out` buffer

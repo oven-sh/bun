@@ -41,6 +41,7 @@ export const boringssl: Dependency = {
   patches: [
     "patches/boringssl/ip-name-constraints.patch",
     "patches/boringssl/credentials-inherit-sigalgs.patch",
+    "patches/boringssl/record-buffer-allocator.patch",
     "patches/boringssl/psk-cipher-aliases.patch",
     "patches/boringssl/dtls-hello-verify.patch",
     "patches/boringssl/clear-empty-error-queue.patch",
@@ -86,6 +87,8 @@ export const boringssl: Dependency = {
             "-fvisibility=hidden",
             // GNU_STACK note is ELF-only.
             ...(cfg.linux || cfg.freebsd ? ["-Wa,--noexecstack"] : []),
+            // A peer chooses the bytes of TLS records (c-bindings.cpp).
+            ...(cfg.hardenedMalloc && !cfg.asan ? ["-DBORINGSSL_RECORD_BUFFER_MALLOC=Bun__allocateBytes"] : []),
           ],
       cxxflags: [cfg.windows ? "/std:c++17" : "-std=c++17"],
       // nasm needs -I with a trailing slash and CodeView debug info to

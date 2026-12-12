@@ -686,7 +686,7 @@ static int BIO_s_custom_write(BIO *bio, const char *data, int length) {
     if (needed > loop_ssl_data->ssl_write_batch_cap) {
       unsigned int new_cap = loop_ssl_data->ssl_write_batch_cap ? loop_ssl_data->ssl_write_batch_cap : 65536;
       while (new_cap < needed) new_cap *= 2;
-      if (!us_grow(loop_ssl_data->ssl_write_batch, new_cap)) {
+      if (!us_grow_bytes(loop_ssl_data->ssl_write_batch, new_cap)) {
         /* Earlier sealed records sit in the batch and SSL's sequence numbers have
          * already advanced past them; writing the current record first would break
          * wire order (bad_record_mac at the peer). Same as the spill OOM path: the
@@ -745,7 +745,7 @@ static void ssl_emit(struct loop_ssl_data *loop_ssl_data, struct us_socket_t *s,
   }
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->spill ? rare->spill->length : 0;
-  if (!us_grow(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
+  if (!us_grow_bytes(rare->spill, sizeof(struct us_ssl_spill_t) + held + length)) {
     /* Out of memory with ciphertext in flight: the connection cannot stay
      * coherent (SSL already advanced its sequence numbers). Drop it. */
     s->ssl_fatal_error = 1;
@@ -864,7 +864,7 @@ static char *ssl_alloc_read_output(void) {
   int unused = 0;
   if (US_FAULT_CHECK(US_FAULT_SSL_LOOP_BUFFER, -1, injected, unused)) return NULL;
 #endif
-  return (char *)us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
+  return (char *)us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
 }
 
 void us_internal_init_loop_ssl_data(struct us_loop_t *loop) {
@@ -2842,7 +2842,7 @@ static int ssl_hold_input(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(s_ssl(s));
   unsigned int held = rare->sni_held ? rare->sni_held->length : 0;
   if (length > US_SSL_SNI_HELD_MAX - held) return 0;
-  if (!us_grow(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
+  if (!us_grow_bytes(rare->sni_held, sizeof(struct us_ssl_held_t) + held + length)) return 0;
   memcpy(rare->sni_held->data + held, loop_ssl_data->ssl_read_input + loop_ssl_data->ssl_read_input_offset, length);
   rare->sni_held->length = held + length;
   loop_ssl_data->ssl_read_input_length = 0;

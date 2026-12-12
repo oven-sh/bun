@@ -152,6 +152,25 @@ describe("WebKit prebuilt URL", () => {
     expect(() => resolveLinuxRelease({ hardened: true, abi: "musl" })).toThrow("or webkit=local");
   });
 
+  test("--hardened-malloc=on takes a prebuilt compiled with it where one is published", () => {
+    const hardened: PartialConfig = { hardened: true, lto: true, hardenedMalloc: true };
+    const name = (partial: PartialConfig) =>
+      prebuiltUrlOf(resolveLinuxRelease({ ...hardened, ...partial }))
+        .split("/")
+        .pop();
+    expect(name({ webAssembly: false })).toBe(
+      "bun-webkit-linux-amd64-lto-hardened-no-webassembly-hardened-malloc.tar.gz",
+    );
+    expect(name({})).toBe("bun-webkit-linux-amd64-lto-hardened-hardened-malloc.tar.gz");
+    expect(name({ arch: "aarch64", baseline: false })).toBe(
+      "bun-webkit-linux-arm64-lto-hardened-hardened-malloc.tar.gz",
+    );
+    for (const other of [{ lto: false }, { hardened: false }] as PartialConfig[]) {
+      expect(() => resolveLinuxRelease({ ...hardened, ...other })).toThrow("or webkit=local");
+      expect(resolveLinuxRelease({ ...hardened, webkit: "local", ...other }).hardenedMalloc).toBe(true);
+    }
+  });
+
   test("--webkit-version=<sha> uses the plain autobuild-<sha> tag", () => {
     const sha = "0123456789abcdef0123456789abcdef01234567";
     const cfg = resolveLinuxRelease({ webkitVersion: sha });

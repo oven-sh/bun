@@ -661,8 +661,10 @@ WTF::String withoutUTF8BOM(const WTF::String&); // userJS: no — BunStreamConsu
 // U+FFFD, so the pair always agrees; plain simdutf::utf8_length_from_utf16 does not.
 size_t utf8ByteLengthWithReplacement(WTF::StringView); // userJS: no — BunStreamConsumers.cpp
 size_t writeUTF8WithReplacement(WTF::StringView, std::span<uint8_t> destination); // userJS: no — BunStreamConsumers.cpp
+// The bytes of chunks on their way into one string or buffer. (StringImplMalloc: they lie among bytes.)
+using ChunkBytes = WTF::Vector<uint8_t, 0, WTF::CrashOnOverflow, 16, WTF::StringImplMalloc>;
 // Appends `string` UTF-8 encoded; false = over the string limit or allocation failed.
-bool appendUTF8WithinStringLimit(const WTF::String&, WTF::Vector<uint8_t>& bytes); // userJS: no — BunStreamConsumers.cpp
+bool appendUTF8WithinStringLimit(const WTF::String&, ChunkBytes& bytes); // userJS: no — BunStreamConsumers.cpp
 
 // The three *Direct conversion paths.
 JSC::JSValue readableStreamToTextDirect(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp

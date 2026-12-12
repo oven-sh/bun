@@ -9,7 +9,7 @@ use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
 use bun_core::strings;
-use bun_lint::fix::is_file_level_comment;
+use bun_lint::fix::{is_file_level_comment, starts_license, starts_next_line_directive};
 use bun_lint::linter::is_flow_file;
 use std::sync::Arc;
 
@@ -507,6 +507,26 @@ fn is_about_the_file(comment: Comment<'_>) -> bool {
             && (is_flow_file(text, b"") || has_pragma(text) || has_ignore_pragma(text)))
 }
 
+/// Returns how many of `comments`, those before the file's first import, stay above the imports: up to the last one that's
+/// about the file. A license that's written as `//` lines goes on up to the last of them.
+fn count_about_the_file<'a>(comments: CommentList<'a>, f: &Formatter<'a>) -> usize {
+    let mut count = 0;
+    let mut license_end = None;
+    for (index, comment) in comments.iter().enumerate() {
+        let line_of = |offset: u32| f.file().line_of(offset);
+        let continues_license = license_end
+            .is_some_and(|end| line_of(end) + 1 == line_of(comment.span().start))
+            && !starts_next_line_directive(comment.text());
+        let is_in_license =
+            comment.is_line() && (continues_license || starts_license(comment.content()));
+        license_end = is_in_license.then(|| comment.span().end);
+        if is_in_license || is_about_the_file(comment) {
+            count = index + 1;
+        }
+    }
+    count
+}
+
 /// Sorts the runs of imports in a list of statements. The caller that prints the list announces each thing it's about
 /// to print.
 pub(crate) struct ImportRun<'a> {
@@ -635,8 +655,7 @@ impl<'a> ImportRun<'a> {
         // printed before the run starts.
         let mut comments = f.comments().of_node(statement.as_ast_nodes()).leading;
         if is_first_of_file {
-            let count = comments.iter().rposition(is_about_the_file);
-            let (about_the_file, others) = comments.split_at(count.map_or(0, |last| last + 1));
+            let (about_the_file, others) = comments.split_at(count_about_the_file(comments, f));
             write!(f, FormatLeadingComments::Comments(about_the_file));
             comments = others;
         }

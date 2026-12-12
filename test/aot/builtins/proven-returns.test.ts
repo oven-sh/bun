@@ -210,6 +210,7 @@ function partsOutside(type: DumpedType, declared: string, receiverClass: string 
         continue;
     }
     if (part.part === "Instance" && (admitsEveryObject || isInstanceOfOneOf(part.class, instances))) continue;
+    if (part.part === "Layout" && admitsEveryObject) continue;
     // `this` of the schema is an instance of the receiver's class. A row that says the class says less than the schema, and nothing else.
     if (part.part === "Instance" && alternatives.includes("this") && part.class === receiverClass) continue;
     outside.push(part.part === "Instance" ? part.class : part.part);
@@ -226,6 +227,8 @@ const wordsOfPrimitives: Partial<Record<Primitive, string>> = {
   BigInt: "bigint",
 };
 
+const tokensOfClasses: Partial<Record<string, string>> = { Cookie: "BunCookie", CookieMap: "BunCookieMap" };
+
 // A type of a schema in the words of parseDeclaredType, if they can say it.
 function wordsOf(spec: TypeSpec): string[] | undefined {
   switch (spec.type) {
@@ -240,7 +243,7 @@ function wordsOf(spec: TypeSpec): string[] | undefined {
     case "Layout":
       return ["object"];
     case "Instance":
-      return [spec.class];
+      return [tokensOfClasses[spec.class] ?? spec.class];
     case "Operand":
       return spec.operand === "this" ? ["this"] : undefined;
     case "Union": {
@@ -260,6 +263,7 @@ function declaredResultOf(member: ClassMember | undefined): string | undefined {
         ? member.signatures.map(signature => signature.returns)
         : [];
   const words = types.map(type => wordsOf(type.resultType));
+  if (member instanceof Getter && member.invalidThis === "undefined") words.push(["undefined"]);
   return words.length === 0 || words.includes(undefined) ? undefined : [...new Set(words.flat())].join(" | ");
 }
 
@@ -268,7 +272,7 @@ async function loadClassesOfSchemas(): Promise<Map<string, ClassType>> {
   const classes = new Map<string, ClassType>();
   for (const file of [...new Bun.Glob("src/**/*.bind.ts").scanSync({ cwd: root, absolute: true })].sort()) {
     for (const type of (await loadSchemaFile(`bun_runtime=${file}`)).types)
-      if (type instanceof ClassType) classes.set(type.name, type);
+      if (type instanceof ClassType) classes.set(tokensOfClasses[type.name] ?? type.name, type);
   }
   return classes;
 }

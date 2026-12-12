@@ -1,8 +1,13 @@
+use core::mem::MaybeUninit;
+
 use bun_core::RacyBytes;
 use bun_core::ffi::FfiSlice;
+use bun_core::strings::{self, CodeUnits, EncodeIntoResult};
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
+use crate::array_buffer::Bun__allocUint8ArrayForCopy;
 use crate::bindgen::{BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
-use crate::{JSGlobalObject, JSType, JsResult};
+use crate::{JSGlobalObject, JSStringView, JSType, JsResult};
 
 bun_opaque::opaque_handle! {
     /// An `ArrayBuffer` or a `SharedArrayBuffer`.
@@ -124,6 +129,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
+    fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
         default_realm: &JsHeap<'a>,
         bytes: &FfiSlice<'_, u8>,
@@ -248,6 +254,23 @@ impl<'a> View<'a> {
         heap.empty_is_throw(|| unsafe { JSC__JSArrayBufferView__buffer(self, heap) })
     }
 
+    /// As many characters as fit. Unpaired surrogates become U+FFFD.
+    #[inline]
+    pub fn write_utf8(self, _: &mut JsScope<'a>, text: &JSStringView<'_>) -> EncodeIntoResult {
+        let mut length = 0;
+        // SAFETY: the caller has all of the scope, so nothing borrows the bytes. They are only written, and are no characters of a string.
+        let to = unsafe {
+            let start = JSC__JSArrayBufferView__bytes(self, &mut length);
+            bun_core::ffi::slice_mut(start, length)
+        };
+        let result = match text.to_encoded_slice().code_units() {
+            CodeUnits::U8(latin1) => strings::copy_latin1_into_utf8(to, latin1),
+            CodeUnits::U16(utf16) => strings::copy_utf16_into_utf8(to, utf16),
+        };
+        self.keep_alive();
+        result
+    }
+
     /// Without an `ArrayBuffer`. Aborts if it is a `DataView`, or if its buffer can change its length.
     pub fn copy_typed_array<'h>(self, heap: &'h JsHeap<'a>) -> JsResult<NewView<'h, 'a>> {
         heap.empty_is_throw(|| JSC__JSTypedArray__copy(self, heap))
@@ -366,6 +389,41 @@ impl<'a> JsHeap<'a> {
         self.empty_is_throw(|| {
             JSC__JSArrayBufferView__create(self, kind, buffer, byte_offset, length.as_ref())
         })
+    }
+
+    /// # Safety
+    /// JavaScript only gets the array once all of the bytes are written. The array is kept alive while they are in use.
+    #[inline]
+    pub(crate) unsafe fn allocate_uint8_array<'b>(
+        &self,
+        length: usize,
+    ) -> JsResult<(JsLocal<'a, BufferSource>, &'b mut [MaybeUninit<u8>])> {
+        let mut start = core::ptr::null_mut();
+        // SAFETY: it only allocates or throws. The array has `length` bytes, and nothing else has the array.
+        unsafe {
+            let global = self.global();
+            let array = crate::call_zero_is_throw(global, || {
+                Bun__allocUint8ArrayForCopy(global, length, &mut start)
+            })?;
+            let bytes = bun_core::ffi::slice_mut(start.cast(), length);
+            Ok((JsLocal::from_extern(array, self), bytes))
+        }
+    }
+
+    /// Aborts unless `fill` writes `length` bytes.
+    #[inline]
+    pub fn create_uint8_array_with(
+        &self,
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>),
+    ) -> JsResult<JsLocal<'a, BufferSource>> {
+        // SAFETY: it is returned below the assertion.
+        let (array, bytes) = unsafe { self.allocate_uint8_array(length)? };
+        let mut bytes = BorrowedBuf::from(bytes);
+        fill(bytes.unfilled());
+        assert!(bytes.len() == length);
+        array.keep_alive();
+        Ok(array)
     }
 
     /// Without an `ArrayBuffer`. Aborts if `kind` is that of a `DataView`.

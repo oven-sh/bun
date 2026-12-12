@@ -8,12 +8,19 @@ use bun_lint::rule::Plugin;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
+/// Which option `regexps` comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Allow,
+    Forbid,
+}
+
 /// Forbid importing the submodules of other modules.
 pub struct NoInternalModules {
     visitor: Visitor,
     /// `forbidRegexps` if there is a `forbid`, else `allowRegexps`.
     regexps: Vec<Glob>,
-    is_forbid: bool,
+    mode: Mode,
 }
 
 const REACHING: &Message = &Message::new("", "Reaching to \"{{importPath}}\" is not allowed.");
@@ -53,17 +60,17 @@ impl Rule for NoInternalModules {
 
     fn new(options: &Options) -> Self {
         let options = options.object(0);
-        let is_forbid = options.has("forbid");
-        let globs = options.array(if is_forbid { "forbid" } else { "allow" }).iter().filter_map(Json::as_str);
+        let (mode, key) = if options.has("forbid") { (Mode::Forbid, "forbid") } else { (Mode::Allow, "allow") };
+        let globs = options.array(key).iter().filter_map(Json::as_str);
         NoInternalModules {
             visitor: Visitor::of(Systems { esmodule: true, commonjs: true, amd: false }),
             regexps: globs.map(Glob::new).collect(),
-            is_forbid,
+            mode,
         }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let can_report = !self.is_forbid || !self.regexps.is_empty();
+        let can_report = self.mode == Mode::Allow || !self.regexps.is_empty();
         (can_report && self.visitor.may_visit(file)).then_some(())
     }
 
@@ -75,7 +82,7 @@ impl Rule for NoInternalModules {
         for visited in self.visitor.visit(file) {
             let import_path = visited.specifier;
             let steps = to_steps(import_path);
-            if !self.is_forbid && steps.iter().filter(|step| !step.starts_with(b"@")).count() <= 1 {
+            if self.mode == Mode::Allow && steps.iter().filter(|step| !step.starts_with(b"@")).count() <= 1 {
                 continue;
             }
             let is_listed = !self.regexps.is_empty() && {
@@ -83,14 +90,14 @@ impl Rule for NoInternalModules {
                 self.is_listed(&just_steps) || self.is_listed(&[b"/", &just_steps[..]].concat())
             };
             let import_type = if is_listed {
-                if !self.is_forbid {
+                if self.mode == Mode::Allow {
                     continue;
                 }
-                types.of_name(import_path, visited.is_require)
+                types.of_name(import_path, visited.module_system)
             } else {
-                let resolved = types.resolvers().resolve(file, import_path, visited.is_require);
+                let resolved = types.resolvers().resolve(file, import_path, visited.module_system);
                 // A module that doesn't resolve has no path to allow or forbid, so it isn't reported.
-                if resolved.file().is_none_or(|it| self.is_listed(&normalize_sep(it)) != self.is_forbid) {
+                if resolved.file().is_none_or(|it| self.is_listed(&normalize_sep(it)) != (self.mode == Mode::Forbid)) {
                     continue;
                 }
                 types.of_resolved(import_path, &resolved)

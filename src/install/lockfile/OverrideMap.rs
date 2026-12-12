@@ -661,7 +661,14 @@ impl OverrideMap {
     ) -> Result<bool, Error> {
         let name_hash = SemverBuilder::string_hash(target.name);
         let name = buf.append_with_hash(target.name, name_hash)?;
-        let Some(target_range) = lockfile_range(name, name_hash, target.range, true, buf, log)?
+        let Some(target_range) = lockfile_range(
+            name,
+            name_hash,
+            target.range,
+            SelectorRole::Target,
+            buf,
+            log,
+        )?
         else {
             return Ok(false);
         };
@@ -675,7 +682,7 @@ impl OverrideMap {
                     parent_name,
                     parent_name_hash,
                     selector.range,
-                    false,
+                    SelectorRole::Parent,
                     buf,
                     log,
                 )?
@@ -971,9 +978,14 @@ impl OverrideMap {
         else {
             return Ok(());
         };
-        let Some(target_range) =
-            parse_range(ctx, key_loc, dep.name, dep.name_hash, target.range, true)
-        else {
+        let Some(target_range) = parse_range(
+            ctx,
+            key_loc,
+            dep.name,
+            dep.name_hash,
+            target.range,
+            SelectorRole::Target,
+        ) else {
             return Ok(());
         };
         if is_flat {
@@ -1000,11 +1012,19 @@ fn rule_loc(root: &Expr, name: &[u8]) -> bun_ast::Loc {
     })
 }
 
-/// A parent is selected by its installed version. A target is selected by how it is declared.
-fn is_selector_range(version: &dependency::Version, is_target: bool) -> bool {
+/// The two halves of `parent>target`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorRole {
+    /// Selected by its installed version.
+    Parent,
+    /// Selected by how it is declared.
+    Target,
+}
+
+fn is_selector_range(version: &dependency::Version, role: SelectorRole) -> bool {
     match &version.value {
-        dependency::Value::Npm(npm) => is_target || !npm.is_alias,
-        dependency::Value::Catalog(_) => is_target,
+        dependency::Value::Npm(npm) => role == SelectorRole::Target || !npm.is_alias,
+        dependency::Value::Catalog(_) => role == SelectorRole::Target,
         _ => false,
     }
 }
@@ -1013,7 +1033,7 @@ fn lockfile_range(
     name: SemverString,
     name_hash: PackageNameHash,
     range: &[u8],
-    is_target: bool,
+    role: SelectorRole,
     buf: &mut bun_semver::string::Buf<'_>,
     log: &bun_ast::Log,
 ) -> Result<Option<dependency::Version>, Error> {
@@ -1031,7 +1051,7 @@ fn lockfile_range(
             log,
             None::<&mut PackageManager>,
         ) {
-            Some(version) if is_selector_range(&version, is_target) => Some(version),
+            Some(version) if is_selector_range(&version, role) => Some(version),
             _ => None,
         },
     )
@@ -1119,7 +1139,14 @@ fn parse_parent(
 ) -> Option<Dependency> {
     let name_hash = SemverBuilder::string_hash(selector.name);
     let name = ctx.builder.append::<SemverString>(selector.name);
-    let version = parse_range(ctx, key_loc, name, name_hash, selector.range, false)?;
+    let version = parse_range(
+        ctx,
+        key_loc,
+        name,
+        name_hash,
+        selector.range,
+        SelectorRole::Parent,
+    )?;
     Some(Dependency {
         name,
         name_hash,
@@ -1134,7 +1161,7 @@ fn parse_range(
     name: SemverString,
     name_hash: PackageNameHash,
     range: &[u8],
-    is_target: bool,
+    role: SelectorRole,
 ) -> Option<dependency::Version> {
     if range.is_empty() {
         return Some(dependency::Version::default());
@@ -1149,7 +1176,7 @@ fn parse_range(
         ctx.log,
         None::<&mut PackageManager>,
     ) {
-        Some(version) if is_selector_range(&version, is_target) => Some(version),
+        Some(version) if is_selector_range(&version, role) => Some(version),
         _ => {
             ctx.log.add_warning_fmt(
                 Some(ctx.source),

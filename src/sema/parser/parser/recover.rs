@@ -5,7 +5,7 @@
 //! Only with `Options::recovers`. Without it the first error ends the file, or the current
 //! speculative parse, so a text without errors only pays for one flag test per list.
 
-use super::{Checkpoint, FirstParseStage, Parser, ctx};
+use super::{Checkpoint, FirstParseStage, Parser, ReparsePlace, ctx};
 use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
@@ -42,7 +42,6 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"from",
     b"function",
     b"get",
-    b"immediate",
     b"implements",
     b"import",
     b"infer",
@@ -70,6 +69,7 @@ const KEYWORD_SUGGESTIONS: &[&[u8]] = &[
     b"return",
     b"satisfies",
     b"set",
+    b"source",
     b"static",
     b"string",
     b"super",
@@ -246,7 +246,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         match self.first_parse.stage {
             FirstParseStage::Off => {}
             FirstParseStage::Recorded => return self.statement_of_first_parse(),
-            FirstParseStage::Reparsed => return self.statement_beside_first_parse(),
+            FirstParseStage::Reparsed(_) => return self.statement_beside_first_parse(),
         }
         (self.has_await_in_name, self.has_await_identifier) = (false, false);
         let before = self.checkpoint();
@@ -255,7 +255,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.used_list_of_file = false;
         self.not_arrows.clear();
         // A script isn't reparsed: `file_of` parses it without the await context.
-        self.is_reparse_possible = self.has_context(ctx::AWAIT) && !self.options.dialect.oxc;
+        self.is_reparse_possible = self.has_context(ctx::AWAIT) && !self.options.dialect.is_oxc();
         let statement = self.statement();
         if self.has_await_identifier
             && self.options.is_module_or_script
@@ -310,7 +310,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Moves to the next statement of the first parse or of `reparseTopLevelAwait`. Returns false at the end.
     fn move_beside_first_parse(&mut self) -> bool {
-        if self.first_parse.is_in_span {
+        if self.first_parse.is_in_span() {
             return self.token() != T::Eof;
         }
         let first = &self.first_parse;
@@ -335,7 +335,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let copied = copied.iter().take_while(|it| it.start < start);
         self.f.diagnostics.extend(copied.cloned());
         self.skip_to(start);
-        (self.first_parse.after, self.first_parse.is_in_span) = (after, true);
+        self.first_parse.after = after;
+        self.first_parse.stage = FirstParseStage::Reparsed(ReparsePlace::InSpan);
     }
 
     /// Moves to the token whose full start is `pos`. The first parse skipped the tokens up to it, but not the directives
@@ -350,7 +351,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     fn leave_span(&mut self) {
         let first = &mut self.first_parse;
-        first.is_in_span = false;
+        first.stage = FirstParseStage::Reparsed(ReparsePlace::BetweenSpans);
         first.next += 1;
         first.copied = first.after;
         self.take_scanner_errors();
@@ -359,7 +360,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// A statement of the first parse, or one of `reparseTopLevelAwait`
     fn statement_beside_first_parse(&mut self) -> StmtId {
         (self.is_reparse_possible, self.names_are_in_await_context) = (false, true);
-        if !self.first_parse.is_in_span {
+        if !self.first_parse.is_in_span() {
             let errors = self.f.diagnostics.len();
             let saved = self.enter_context(0, ctx::AWAIT);
             let statement = self.statement();
@@ -407,7 +408,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// The reparse of a span that read all the rest doesn't end `reparseTopLevelAwait`: spans that it read a part of
     /// are reparsed again. Their statements are in the tree already.
     fn reparse_spans_behind_end(&mut self) {
-        if !self.first_parse.is_in_span {
+        if !self.first_parse.is_in_span() {
             return;
         }
         self.leave_span();
@@ -417,10 +418,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             };
             let before = self.checkpoint();
             self.enter_span(start, after);
-            while self.first_parse.is_in_span && self.token() != T::Eof && !self.has_failed() {
+            while self.first_parse.is_in_span() && self.token() != T::Eof && !self.has_failed() {
                 self.reparsed_statement();
             }
-            if self.first_parse.is_in_span {
+            if self.first_parse.is_in_span() {
                 self.leave_span();
             }
             self.s.truncate(&before.stacks);
@@ -465,7 +466,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 });
                 self.first_parse.largest_starts = largest.collect();
             }
-            FirstParseStage::Reparsed => {
+            FirstParseStage::Reparsed(_) => {
                 self.take_scanner_errors();
                 self.reparse_spans_behind_end();
                 let first = &self.first_parse;
@@ -581,7 +582,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Like `expected`. For oxc the diagnostic also carries oxc's name for the current token and, after a list element,
     /// the list's closing token: "Expected `,` or `)` but found `Identifier`".
     fn expected_in_list(&mut self, token: T, closer: &[u8]) {
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             return self.error_at_token(1005, &[token.text()]);
         }
         let found = oxc_token_name(self.token(), self.lx.text());
@@ -689,7 +690,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     #[track_caller]
     pub(crate) fn missing_expression(&mut self, code: u32) -> ExprId {
-        if self.token() == T::CloseParen && self.options.dialect.oxc && self.recovers() {
+        if self.token() == T::CloseParen && self.options.dialect.is_oxc() && self.recovers() {
             self.empty_parentheses_like_oxc();
         }
         self.missing_identifier(code, 0);
@@ -738,7 +739,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let word = self.lx.text_of(name).to_vec();
         let (here, token) = (self.range_of_token(), self.token());
         // oxc treats the word like any other name.
-        if self.options.dialect.oxc && !word.is_empty() && token != T::Invalid {
+        if self.options.dialect.is_oxc() && !word.is_empty() && token != T::Invalid {
             return self.error(1434, (pos, end), &[]);
         }
         // `parseErrorForInvalidName`
@@ -800,7 +801,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return self.error_at_token(1436, &[]);
         }
         if self.token() == T::OpenParen {
-            match self.options.dialect.oxc {
+            match self.options.dialect.is_oxc() {
                 true => self.expected(T::Semicolon),
                 false => self.error_at_token(1441, &[]),
             }
@@ -834,7 +835,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn skip_to_element(&mut self, kind: ListKind) -> bool {
         if kind == ListKind::SourceElements {
-            if self.first_parse.stage == FirstParseStage::Reparsed {
+            if let FirstParseStage::Reparsed(_) = self.first_parse.stage {
                 return self.move_beside_first_parse();
             }
             // `reparseTopLevelAwait`'s loop calls `parseStatement` at any token, and skips a token
@@ -913,15 +914,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         };
         match kind {
             // oxc ends these lists at a missing comma.
-            ListKind::VariableDeclarations if self.options.dialect.oxc => {
+            ListKind::VariableDeclarations if self.options.dialect.is_oxc() => {
                 self.expected(T::Semicolon);
                 return false;
             }
-            ListKind::HeritageClauseElement if self.options.dialect.oxc => {
+            ListKind::HeritageClauseElement if self.options.dialect.is_oxc() => {
                 self.expected(T::OpenBrace);
                 return false;
             }
-            ListKind::EnumMembers if !self.options.dialect.oxc => self.error_at_token(1357, &[]),
+            ListKind::EnumMembers if !self.options.dialect.is_oxc() => {
+                self.error_at_token(1357, &[])
+            }
             _ => self.expected_in_list(T::Comma, closer),
         }
         // `{ a; b }`
@@ -966,13 +969,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let saved = self.enter_context(0, ctx::AWAIT);
             let was_element = self.is_list_element(kind, false);
             self.context = saved;
-            if was_element || self.options.dialect.oxc {
+            if was_element || self.options.dialect.is_oxc() {
                 self.note_await();
                 self.has_await_identifier = true;
                 self.recovery_hit_await = true;
             }
         }
-        let is_closed = match self.options.dialect.oxc {
+        let is_closed = match self.options.dialect.is_oxc() {
             true => self.has_await_in_statement,
             false => self.is_in_reparse,
         };
@@ -1015,7 +1018,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let code = match kind {
             // `import;`, which oxc parses as a declaration.
             ListKind::SourceElements | ListKind::BlockStatements
-                if self.token() == T::Import && self.options.dialect.oxc =>
+                if self.token() == T::Import && self.options.dialect.is_oxc() =>
             {
                 let start = self.pos();
                 return self.look_ahead(|p| {
@@ -1030,7 +1033,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             ListKind::SwitchClauses => 1130,
             ListKind::SwitchClauseStatements => 1129,
             ListKind::TypeMembers => 1131,
-            ListKind::ClassMembers if self.options.dialect.oxc => 1109,
+            ListKind::ClassMembers if self.options.dialect.is_oxc() => 1109,
             ListKind::ClassMembers => 1068,
             ListKind::EnumMembers => 1132,
             ListKind::HeritageClauseElement => 1109,
@@ -1040,11 +1043,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 return self.error_at_token(1389, &[&word]);
             }
             // "Expression expected.", reported with oxc's message.
-            ListKind::VariableDeclarations if self.options.dialect.oxc => 1109,
+            ListKind::VariableDeclarations if self.options.dialect.is_oxc() => 1109,
             ListKind::VariableDeclarations => 1134,
             ListKind::ObjectBindingElements => 1180,
             ListKind::ArrayBindingElements => 1181,
-            ListKind::ArgumentExpressions if self.options.dialect.oxc => 1109,
+            ListKind::ArgumentExpressions if self.options.dialect.is_oxc() => 1109,
             ListKind::ArgumentExpressions => 1135,
             ListKind::ObjectLiteralMembers => 1136,
             ListKind::ArrayLiteralMembers => 1137,
@@ -1112,9 +1115,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             | T::Namespace
             | T::Type
             | T::Global
-            | T::Defer => true,
+            | T::Defer
+            | T::Source => true,
             T::Accessor | T::Public | T::Private | T::Protected | T::Static | T::Readonly => {
-                self.options.dialect.oxc
+                self.options.dialect.is_oxc()
                     || self.is_start_of_declaration()
                     || !self.look_ahead(|p| {
                         p.next();
@@ -1282,7 +1286,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             ListKind::VariableDeclarations => {
                 self.can_parse_semicolon()
                     || matches!(token, T::In | T::Of)
-                    || token == T::EqualsGreaterThan && !self.options.dialect.oxc
+                    || token == T::EqualsGreaterThan && !self.options.dialect.is_oxc()
             }
             ListKind::TypeParameters => matches!(
                 token,

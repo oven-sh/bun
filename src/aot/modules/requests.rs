@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule};
+use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule, StarExport};
 use super::exports::ExportTables;
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, NumberedFailures, PendingFailure, SitePart,
@@ -969,9 +969,9 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 }
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
-    match hir[import].is_deferred {
-        true => ImportPhase::Defer,
-        false => ImportPhase::Evaluation,
+    match hir[import].phase {
+        hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
+        hir::ImportPhase::Defer | hir::ImportPhase::Source => ImportPhase::Defer,
     }
 }
 
@@ -982,7 +982,7 @@ pub(super) fn import_call_type_kind(
     call: ExprId,
 ) -> Option<ImportTypeKind> {
     let has_options = match hir[call].kind {
-        ExprKind::ImportCall { args } => args.len() > 1,
+        ExprKind::ImportCall { args, .. } => args.len() > 1,
         _ => true,
     };
     if !has_options {
@@ -1116,13 +1116,17 @@ pub(super) fn finish_requests(
                 && (!mocked_modules.contains(&ModuleRef::File(file)) || reaches_another_mock()));
         let finish_request = |draft: &RequestDraft| ModuleRequest {
             phase: draft.phase,
-            is_star_export: draft.is_star_export,
+            star_export: if !draft.is_star_export {
+                StarExport::None
+            } else if follows_every_star || tables.has_dynamic_names(draft.target) {
+                StarExport::Dynamic
+            } else {
+                StarExport::Static
+            },
             star_place: match is_any_mock_named {
                 true => draft.star_place,
                 false => NO_STAR_PLACE,
             },
-            is_dynamic_star_export: draft.is_star_export
-                && (follows_every_star || tables.has_dynamic_names(draft.target)),
             ..ModuleRequest::import(draft.target)
         };
         match scans.find(file) {

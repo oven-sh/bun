@@ -1,16 +1,15 @@
 #include "Algo/Tuple.h"
 #include "root.h"
 
-#include "JSDOMURL.h"
-#include "JSURLSearchParams.h"
+#include "GeneratedDOMURL.h"
 #include "GeneratedEvent.h"
 #include "GeneratedEventTarget.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "ZigGlobalObject.h"
 
 #include "GeneratedResponse.h"
-#include "JSFetchHeaders.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFetchHeaders.h"
+#include "GeneratedFormData.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 
 #include "helpers.h"
@@ -37,12 +36,12 @@ JSC::JSValue createUndiciInternalBinding(Zig::GlobalObject* globalObject)
     auto fields = std::make_tuple(
         Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSResponse>(globalObject),
         Bun::Bindgen::constructorForClass<Bun::Bindgen::Generated::JSRequest>(globalObject),
-        WebCore::JSFetchHeaders::getConstructor(vm, globalObject),
-        WebCore::JSDOMFormData::getConstructor(vm, globalObject),
+        Bun::Bindgen::Generated::JSHeaders::getConstructor(vm, globalObject),
+        Bun::Bindgen::Generated::JSFormData::getConstructor(vm, globalObject),
         globalObject->JSDOMFileConstructor(),
-        JSDOMURL::getConstructor(vm, globalObject),
+        Bun::Bindgen::Generated::JSURL::getConstructor(vm, globalObject),
         Bindgen::Generated::JSAbortSignal::getConstructor(vm, globalObject),
-        JSURLSearchParams::getConstructor(vm, globalObject),
+        Bun::Bindgen::Generated::JSURLSearchParams::getConstructor(vm, globalObject),
         Bindgen::Generated::JSWebSocket::getConstructor(vm, globalObject),
         Bindgen::Generated::JSCloseEvent::getConstructor(vm, globalObject),
         Bindgen::Generated::JSErrorEvent::getConstructor(vm, globalObject),

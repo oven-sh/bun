@@ -7,6 +7,7 @@ use bun_core::{ZBox, zstr};
 use bun_ptr::AliasableBox;
 use bun_sys::{DynLib, RTLD};
 use bun_threading::{Guarded, Mutex, Semaphore, UnboundedQueue};
+use bun_watcher::WatchItemKind;
 
 // Both siblings are wired into `crate::node`, and intra-crate module cycles
 // are fine in Rust, so import the real shapes instead of mirroring them.
@@ -447,14 +448,17 @@ impl FSEventsLoop {
                 if !matches!(rest.first(), None | Some(b'/')) && !watcher_path.ends_with(b"/") {
                     continue;
                 }
-                let is_file = (flags & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR) == 0;
+                let kind = match flags & K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_IS_DIR {
+                    0 => WatchItemKind::File,
+                    _ => WatchItemKind::Directory,
+                };
 
                 // Remove common prefix, unless the watched folder is "/"
                 if !(watcher_path.len() == 1 && watcher_path[0] == b'/') {
                     path = &path[watcher_path.len()..];
 
                     // Ignore events with path equal to directory itself
-                    if path.len() <= 1 && !is_file {
+                    if path.len() <= 1 && kind == WatchItemKind::Directory {
                         continue;
                     }
 
@@ -484,7 +488,7 @@ impl FSEventsLoop {
                 let mut is_rename = true;
 
                 if (flags & K_FS_EVENTS_RENAMED) == 0 {
-                    if (flags & K_FS_EVENTS_MODIFIED) != 0 || is_file {
+                    if (flags & K_FS_EVENTS_MODIFIED) != 0 || kind == WatchItemKind::File {
                         is_rename = false;
                     }
                 }
@@ -494,7 +498,7 @@ impl FSEventsLoop {
                 } else {
                     WatchEventKind::Change
                 };
-                watcher.emit(event_type, path, is_file);
+                watcher.emit(event_type, path, kind);
             }
             watcher.flush();
         }

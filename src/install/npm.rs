@@ -28,6 +28,15 @@ use crate::{
     VersionSlice, initialize_mini_store as initialize_store,
 };
 
+/// Which of the registry's two documents about a package.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFormat {
+    /// `application/vnd.npm.install-v1+json`
+    Abbreviated,
+    /// The full document, which has `time` and `libc`.
+    Extended,
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
@@ -770,7 +779,7 @@ pub mod registry {
         package_name: &[u8],
         loaded_manifest: Option<PackageManifest>,
         temp_dir: Option<&'static TemporaryDirectory>,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<PackageVersionResponse, Error> {
         match response.status_code() {
             400 => return Err(crate::Error::BadRequest),
@@ -802,7 +811,7 @@ pub mod registry {
             newly_last_modified,
             new_etag,
             manifest_expiry(response),
-            is_extended_manifest,
+            format,
         )? {
             if let Some(temp_dir) = temp_dir {
                 package_manifest::Serializer::save_async(&package, registry, temp_dir);
@@ -2304,7 +2313,7 @@ impl PackageManifest {
         last_modified: &[u8],
         etag: &[u8],
         public_max_age: u32,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<Option<PackageManifest>, Error> {
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
         initialize_store();
@@ -3380,7 +3389,7 @@ impl PackageManifest {
         };
         result.bundled_deps_buf = bundled_deps_buf;
         result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = u8::from(is_extended_manifest);
+        result.pkg.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
 
         if let Some(buf) = string_builder.ptr.take() {
             let mut v = buf.into_vec();

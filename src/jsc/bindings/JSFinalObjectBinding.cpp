@@ -38,6 +38,12 @@ extern "C" Listing JSC__JSFinalObject__listing(JSFinalObject* object)
     return structure->isDictionary() ? Listing::OfObject : Listing::OfStructure;
 }
 
+extern "C" bool JSC__JSFinalObject__hasOnlyEnumerableSlots(JSFinalObject* object)
+{
+    Structure* structure = object->structure();
+    return structure->canPerformFastPropertyEnumeration() && structure->isQuickPropertyAccessAllowedForEnumeration() && !structure->hasNonReifiedStaticProperties();
+}
+
 struct OwnProperty {
     const StringImpl* name;
     PropertyOffset slot;
@@ -55,11 +61,13 @@ extern "C" size_t JSC__JSFinalObject__copyEnumerableSlots(JSFinalObject* object,
 }
 
 // Negative if they cannot be listed this way.
-extern "C" ptrdiff_t JSC__CompiledObject__copyEnumerableFields(JSObject* object, JSGlobalObject* globalObject, OwnProperty* properties, size_t capacity, MarkedList& values)
+extern "C" ptrdiff_t JSC__CompiledObject__copyEnumerableFields(JSObject* object, JSGlobalObject* globalObject, OwnProperty* properties, size_t capacity, MarkedList& values, bool refusesOthers)
 {
 #if ENABLE(AOT)
     size_t count = 0;
-    auto result = AOT::PropertyWalk::forEachOwnProperty(globalObject->vm(), object, AOT::PropertyWalk::Filter::EnumerableStrings, [&](const AOT::PropertyWalk::OwnProperty& property) {
+    auto result = AOT::PropertyWalk::forEachOwnProperty(globalObject->vm(), object, refusesOthers ? AOT::PropertyWalk::Filter::StringsAndSymbols : AOT::PropertyWalk::Filter::EnumerableStrings, [&](const AOT::PropertyWalk::OwnProperty& property) {
+        if ((property.attributes & PropertyAttribute::DontEnum) || property.name->isSymbol())
+            return IterationStatus::Done;
         if (count < capacity) {
             properties[count] = { property.name, static_cast<PropertyOffset>(values.size()) };
             values.push(property.value);
@@ -113,11 +121,34 @@ extern "C" EncodedJSValue JSC__JSFinalObject__createWithRoomFor(JSGlobalObject* 
     return JSValue::encode(object);
 }
 
+extern "C" JSFinalObject* JSC__JSFinalObject__createWithoutPrototype(JSGlobalObject* globalObject)
+{
+    return constructEmptyObject(globalObject->vm(), globalObject->nullPrototypeObjectStructure());
+}
+
+extern "C" JSFinalObject* JSC__JSFinalObject__createWithPrototype(JSGlobalObject* globalObject, JSObject* prototype)
+{
+    return constructEmptyObject(globalObject, prototype);
+}
+
 extern "C" bool JSC__JSFinalObject__deleteProperty(JSFinalObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSCell::deleteProperty(object, globalObject, toIdentifier(globalObject->vm(), name, NameIs::Rare));
     return !scope.exception();
+}
+
+extern "C" Structure* JSC__Structure__createWithPermanentProperties(JSGlobalObject* globalObject, JSObject* prototype, const FfiSlice<UniquedStringImpl*>& names)
+{
+    VM& vm = globalObject->vm();
+    RELEASE_ASSERT(names.len <= JSFinalObject::maxInlineCapacity);
+    Structure* structure = JSFinalObject::createStructure(vm, globalObject, prototype, names.len);
+    for (PropertyName name : names.span()) {
+        RELEASE_ASSERT(!parseIndex(name) && !isValidOffset(structure->get(vm, name)));
+        PropertyOffset offset;
+        structure = Structure::addPropertyTransition(vm, structure, name, PropertyAttribute::DontDelete | 0, offset);
+    }
+    return structure;
 }
 
 extern "C" EncodedJSValue JSC__Structure__emptyWithRoomFor(JSGlobalObject* globalObject, size_t propertyCount)

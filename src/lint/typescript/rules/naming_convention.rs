@@ -523,19 +523,32 @@ fn is_correct_type(types: Option<u32>, selector: Selector, node: TypedNode) -> b
     types & allowed != 0
 }
 
+/// An end of a name.
+#[derive(Copy, Clone)]
+enum Edge {
+    Start,
+    End,
+}
+
+impl Edge {
+    fn strip<'n>(self, name: &'n [u8], affix: &[u8]) -> Option<&'n [u8]> {
+        match self {
+            Edge::Start => name.strip_prefix(affix),
+            Edge::End => name.strip_suffix(affix),
+        }
+    }
+}
+
 /// Upstream's `validateUnderscore`: returns the name without the underscore, or the message and its `count`.
 fn validate_underscore(
     option: Option<UnderscoreOption>,
-    is_leading: bool,
+    edge: Edge,
     name: &[u8],
 ) -> Result<&[u8], (&'static Message, &'static str)> {
     let Some(option) = option else {
         return Ok(name);
     };
-    let trim = |underscores: &[u8]| match is_leading {
-        true => name.strip_prefix(underscores),
-        false => name.strip_suffix(underscores),
-    };
+    let trim = |underscores: &[u8]| edge.strip(name, underscores);
     match option {
         UnderscoreOption::Allow => Ok(trim(b"_").unwrap_or(name)),
         UnderscoreOption::AllowDouble => Ok(trim(b"__").unwrap_or(name)),
@@ -550,14 +563,11 @@ fn validate_underscore(
 }
 
 /// Upstream's `validateAffix`: returns the name without the affix, or `None` if it has none of them.
-fn validate_affix<'n>(affixes: &[Vec<u8>], is_prefix: bool, name: &'n [u8]) -> Option<&'n [u8]> {
+fn validate_affix<'n>(affixes: &[Vec<u8>], edge: Edge, name: &'n [u8]) -> Option<&'n [u8]> {
     if affixes.is_empty() {
         return Some(name);
     }
-    affixes.iter().find_map(|affix| match is_prefix {
-        true => name.strip_prefix(&affix[..]),
-        false => name.strip_suffix(&affix[..]),
-    })
+    affixes.iter().find_map(|affix| edge.strip(name, affix))
 }
 
 // ───────────────────────────── modifiers ─────────────────────────────
@@ -681,10 +691,11 @@ impl NamingConvention {
             }
 
             let mut name = id.name;
-            for (option, position) in
-                [(config.leading_underscore, "leading"), (config.trailing_underscore, "trailing")]
-            {
-                name = match validate_underscore(option, position == "leading", name) {
+            for (option, edge, position) in [
+                (config.leading_underscore, Edge::Start, "leading"),
+                (config.trailing_underscore, Edge::End, "trailing"),
+            ] {
+                name = match validate_underscore(option, edge, name) {
                     Ok(name) => name,
                     Err((message, count)) => {
                         report(message).data("count", count).data("position", position);
@@ -692,8 +703,10 @@ impl NamingConvention {
                     }
                 };
             }
-            for (affixes, position) in [(&config.prefix, "prefix"), (&config.suffix, "suffix")] {
-                name = match validate_affix(affixes, position == "prefix", name) {
+            for (affixes, edge, position) in
+                [(&config.prefix, Edge::Start, "prefix"), (&config.suffix, Edge::End, "suffix")]
+            {
+                name = match validate_affix(affixes, edge, name) {
                     Some(name) => name,
                     None => {
                         report(MISSING_AFFIX).data("position", position).data("affixes", affixes.join(&b", "[..]));

@@ -62,7 +62,7 @@ impl Rule for IframeMissingSandbox {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<&'a [u8]> {
-        let needs_pragma = !file.language().is_oxlint && file.mentions("createElement");
+        let needs_pragma = !file.language().is_oxlint() && file.mentions("createElement");
         file.mentions("iframe").then(|| if needs_pragma { get_from_context(file) } else { &b""[..] })
     }
 
@@ -84,7 +84,7 @@ impl IframeMissingSandbox {
         let Some(identifier) = jsx.tag().filter(|it| it.is_ident("iframe")) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // oxlint matches the attribute name case-insensitively, so `SANDBOX` counts.
         let first = if is_oxlint { has_jsx_prop_ignore_case(jsx, "sandbox") } else { has_jsx_prop(jsx, "sandbox") };
         let Some(first) = first else {
@@ -110,18 +110,18 @@ impl IframeMissingSandbox {
 
     /// upstream's `checkProps`
     fn call<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint accepts any `createElement` except `document.createElement`.
-        let is_creation = |call: &Call<'a>| match is_oxlint {
-            true => is_create_element_call(*call),
-            false => is_create_element(e, cx.state),
+        let is_creation = |call: &Call<'a>| match tool {
+            Tool::Oxlint => is_create_element_call(*call),
+            Tool::Eslint => is_create_element(e, cx.state),
         };
         let Some(call) = e.as_call().filter(is_creation) else {
             return;
         };
-        let missing = if is_oxlint { MISSING_SANDBOX_PROP } else { ATTRIBUTE_MISSING };
+        let missing = if tool == Tool::Oxlint { MISSING_SANDBOX_PROP } else { ATTRIBUTE_MISSING };
         // oxlint's AST has a node for parentheses.
-        let is_plain = |it: &Expr<'a>| !is_oxlint || !it.is_parenthesized();
+        let is_plain = |it: &Expr<'a>| tool == Tool::Eslint || !it.is_parenthesized();
         let arguments = call.args();
         if !arguments.first().filter(is_plain).and_then(Expr::as_string).is_some_and(|it| it.is("iframe")) {
             return;
@@ -132,27 +132,27 @@ impl IframeMissingSandbox {
             return;
         };
         // oxlint also accepts `"sandbox"`, but not `[sandbox]`.
-        let is_sandbox = |key: Key<'a>| match is_oxlint {
-            true => static_name(key).is_some_and(|name| name.is("sandbox")),
-            false => name_of_key(key).is_some_and(|name| name == b"sandbox"),
+        let is_sandbox = |key: Key<'a>| match tool {
+            Tool::Oxlint => static_name(key).is_some_and(|name| name.is("sandbox")),
+            Tool::Eslint => name_of_key(key).is_some_and(|name| name == b"sandbox"),
         };
         let Some(sandbox_prop) = properties.iter().find(|it| it.key().is_some_and(is_sandbox)) else {
             // oxlint reports the object.
-            cx.report(if is_oxlint { object } else { e }, missing);
+            cx.report(if tool == Tool::Oxlint { object } else { e }, missing);
             return;
         };
         if let Some(literal) = sandbox_prop.value()
             && let Some(value) = literal.as_string()
         {
             // oxlint reports the value.
-            validate_sandbox_value(value.bytes(), if is_oxlint { literal.span() } else { e.span() }, cx);
+            validate_sandbox_value(value.bytes(), if tool == Tool::Oxlint { literal.span() } else { e.span() }, cx);
         }
     }
 }
 
 /// upstream's `validateSandboxAttribute`
 fn validate_sandbox_value<'a>(value: &'a [u8], span: Span, cx: &Cx<'a, IframeMissingSandbox>) {
-    let is_oxlint = cx.language().is_oxlint;
+    let is_oxlint = cx.language().is_oxlint();
     // oxlint trims Unicode whitespace.
     let trim: fn(&[u8]) -> &[u8] =
         if is_oxlint { strings::trim_unicode_whitespace } else { strings::trim_js_whitespace };

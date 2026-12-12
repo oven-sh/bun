@@ -128,7 +128,7 @@ impl Rule for NoUnusedLabels {
             };
             cx.report(label, UNUSED).data("name", label).fix(|fixer| {
                 // oxlint always replaces the statement with its body.
-                if fixer.file().language().is_oxlint {
+                if fixer.file().language().is_oxlint() {
                     return Some(fixer.replace(statement, body.text()));
                 }
                 is_fixable(statement, label, body, &mut known)

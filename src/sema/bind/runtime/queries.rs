@@ -1,6 +1,6 @@
 use super::bits::has_bit;
 use super::declaration_kinds::declaration_symbol;
-use super::storage::RuntimeDeclarationsIn;
+use super::storage::{ModuleGoal, RuntimeDeclarationsIn};
 use super::{
     AnnexBFunction, Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit,
     CommonJsVariable, EarlyRedeclaration, EvalScope, FunctionFlags, ImplicitReference,
@@ -13,6 +13,7 @@ use crate::bind::{
     ScopeKind, SymFlags, SymbolId, TableId,
 };
 use crate::hir::*;
+use crate::module_format::ModuleFormat;
 
 #[inline]
 pub(super) fn find_entry<K: Ord + Copy, V>(list: &[(K, V)], key: K) -> Option<&V> {
@@ -59,8 +60,8 @@ impl BoundBuilder {
 
     #[inline(never)]
     fn find_in_large_table(&self, table: TableId, name: Atom) -> Option<SymbolId> {
-        let entry_index = *self.large_tables.get(&(table, name))?;
-        Some(self.entries[entry_index as usize].1)
+        let position = self.position_in_large_table(table, name)?;
+        Some(self.table(table)[position].1)
     }
 }
 
@@ -350,9 +351,12 @@ impl RuntimeBindings<'_> {
         self.depends_on_sloppy_mode
     }
 
-    pub fn set_module_goal(&mut self, is_module: bool, has_sloppy_functions: bool) {
-        self.is_module = is_module;
-        self.are_all_scopes_strict = is_module && !has_sloppy_functions;
+    pub fn set_module_goal(&mut self, format: ModuleFormat, has_sloppy_functions: bool) {
+        self.goal = match format {
+            ModuleFormat::CommonJs => ModuleGoal::Script,
+            ModuleFormat::Esm if has_sloppy_functions => ModuleGoal::ModuleWithSloppyFunctions,
+            ModuleFormat::Esm => ModuleGoal::Module,
+        };
     }
 
     pub fn stores(&self) -> &[SymbolStore] {
@@ -411,9 +415,11 @@ impl RuntimeBindings<'_> {
     pub fn early_redeclarations(&self) -> &[EarlyRedeclaration] {
         let declarations = &self.declarations;
         let redeclarations = &declarations.early_redeclarations[..];
-        match self.is_module {
-            true => redeclarations,
-            false => &redeclarations[..declarations.goal_independent_redeclaration_count as usize],
+        match self.goal {
+            ModuleGoal::Module | ModuleGoal::ModuleWithSloppyFunctions => redeclarations,
+            ModuleGoal::Script => {
+                &redeclarations[..declarations.goal_independent_redeclaration_count as usize]
+            }
         }
     }
 
@@ -436,7 +442,9 @@ impl RuntimeBindings<'_> {
 impl Bound<'_> {
     fn binding_under_goal(&self, binding: Binding) -> Binding {
         match binding {
-            Binding::Arguments(CodeUnit::File) if self.runtime.is_module => Binding::Free,
+            Binding::Arguments(CodeUnit::File) if self.runtime.goal != ModuleGoal::Script => {
+                Binding::Free
+            }
             Binding::Symbol(_) | Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => {
                 binding
             }
@@ -635,7 +643,7 @@ impl Bound<'_> {
     }
 
     pub fn is_strict_scope(&self, scope: ScopeId) -> bool {
-        self.runtime.are_all_scopes_strict || has_bit(&self.runtime.strict_scopes, scope.idx())
+        self.runtime.goal == ModuleGoal::Module || has_bit(&self.runtime.strict_scopes, scope.idx())
     }
 
     pub fn file_uses_arguments(&self) -> bool {

@@ -72,7 +72,7 @@ impl Rule for NonNullableTypeAssertionStyle {
             let precedence = get_operator_precedence(ts_syntax_kind(expr), SyntaxKind::Unknown, false);
             // tsgolint 7.0 keeps the parentheses of `(a) as B` and the `<B>` of `<B>a`, because it only changes what
             // follows the operand.
-            if fixer.file().language().is_oxlint {
+            if fixer.file().language().is_oxlint() {
                 let file = fixer.file();
                 let outer = expr.outer_span();
                 let end = node.span().end.max(outer.end);

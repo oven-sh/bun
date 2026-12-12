@@ -557,7 +557,8 @@ bun --snapshot-blob app.blob index.js
 
 - A blob is code. Load only blobs that you trust as much as an executable.
 - A blob works with one build of Bun, on one platform and architecture, and under the command that built it (`bun` or `node`). Bun and Node.js cannot read each other's blobs.
-- The builder is a CommonJS script in JavaScript. Its `require()` loads built-in modules only.
+- The builder is a CommonJS script in JavaScript. Its `require()` loads built-in modules only. Preloads (`--require`, `--import`, `--preload` and `preload` in `bunfig.toml`) do not run in the builder. Give them to the process that loads the blob.
+- Under `bun`, start a blob that has a main function with `bun run --snapshot-blob app.blob` if its first argument can be the name of a Bun command, such as `test`.
 - A value that Bun cannot save ends the build with exit code `14`, and the message says what refers to the value. Among these are open handles, most instances of native classes, unfinished generators, and pending promises that an `await` or a callback under `AsyncLocalStorage` waits for. Under `bun`, end each `console.count()`, `console.time()` and `console.group()` before the builder ends.
 - A pending timer keeps its `AsyncLocalStorage` stores, so a store that Bun cannot save ends the build. Start such a timer inside `storage.exit()`.
 - An `Immediate` gets a new number (`+immediate`) when the blob loads. A `Timeout` keeps its number.

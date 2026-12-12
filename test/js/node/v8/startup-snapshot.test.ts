@@ -414,6 +414,15 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     });
   });
 
+  test.concurrent.each(["--require", "--import"])("the builder runs without %s", async flag => {
+    using dir = tempDir("snapshot", {
+      "builder.js": `console.log("builder");`,
+      "preload.js": `console.log("preload");`,
+    });
+    const args = [flag, "./preload.js", "--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"];
+    expect(await run(String(dir), args, argv0)).toMatchObject({ stdout: "builder", stderr: "", exitCode: 0 });
+  });
+
   test.concurrent("only node writes a blob that NODE_OPTIONS names", async () => {
     using dir = tempDir("snapshot", { "builder.js": `` });
     const env = { NODE_OPTIONS: "--snapshot-blob a.blob" };
@@ -448,7 +457,21 @@ test.concurrent("bun run builds and loads a snapshot", async () => {
   expect(await bunRun("--build-snapshot", "builder.js")).toMatchObject({ stdout: "", exitCode: 0 });
   expect(await bunRun("main.js")).toMatchObject({ stdout: "number", exitCode: 0 });
   expect(await bunRun("--build-snapshot", "with-main.js")).toMatchObject({ stdout: "", exitCode: 0 });
-  expect(await bunRun("a", "b")).toMatchObject({ stdout: '["a","b"]', exitCode: 0 });
+  const words = ["a", "test", "run", "lint"];
+  expect(await Promise.all(words.map(word => bunRun(word, "b")))).toMatchObject(
+    words.map(word => ({ stdout: `["${word}","b"]`, exitCode: 0 })),
+  );
+});
+
+test.concurrent("a preload of bunfig.toml runs when the blob loads, and not in the builder", async () => {
+  using dir = tempDir("snapshot", {
+    "bunfig.toml": `preload = ["./preload.js"]`,
+    "preload.js": `globalThis.count = (globalThis.count ?? 0) + 1; Bun.plugin({ name: "a", setup() {} });`,
+    "builder.js": `console.log(globalThis.count);`,
+    "main.js": `console.log(count);`,
+  });
+  expect(await buildWithBun(String(dir))).toMatchObject({ stdout: "undefined", stderr: "", exitCode: 0 });
+  expect(await run(String(dir), ["--snapshot-blob", "a.blob", "main.js"])).toMatchObject({ stdout: "1", exitCode: 0 });
 });
 
 test.concurrent("a built-in that makes a native binding for each call", async () => {

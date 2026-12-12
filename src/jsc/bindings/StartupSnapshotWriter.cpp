@@ -505,6 +505,8 @@ public:
     HashSet<JSCell*> keptByRecorder;
     // Stands for a value of the baseline that only this process has.
     JSValue unknown;
+    // Keeps what their baselines hold alive without making each a root, which would count as native code keeping it.
+    JSArray* ofWeakCollections { nullptr };
 
     void start()
     {
@@ -512,6 +514,8 @@ public:
         SetForScope noBuilderYet(m_isReifying, true);
         unknown = Symbol::create(vm);
         gcProtect(unknown);
+        ofWeakCollections = JSArray::create(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous));
+        gcProtect(ofWeakCollections);
         events.append({});
         for (unsigned id = 0; id < BUN_INTERNAL_MODULE_COUNT; ++id)
             wasLoadedAtStart.set(id, !globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get().isUndefined());
@@ -843,7 +847,14 @@ private:
             name.areElementsUnknown |= hide(element.value);
         for (auto& value : state.inner)
             hide(value);
-        if (!isWeakCollection(name.cell))
+        if (isWeakCollection(name.cell)) {
+            auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+            forEachValue(state, [&](JSValue value) {
+                if (value && value.isCell())
+                    ofWeakCollections->putDirectIndex(globalObject, ofWeakCollections->length(), value);
+                scope.releaseAssertNoExceptionExceptTermination();
+            });
+        } else
             forEachValue(state, [](JSValue value) { if (value) gcProtect(value); });
         name.baseline = WTF::move(state);
     }
@@ -2548,6 +2559,7 @@ bool write(Zig::GlobalObject* globalObject, bool withCodeCache, Vector<uint8_t>&
     auto roots = NativeRoots::collectAndFind(vm);
     DeferGC deferGC(vm);
     std::unique_ptr<Recorder> recorder(std::exchange(s_recorder, nullptr));
+    roots.remove(recorder->ofWeakCollections);
     return Writer(*recorder, withCodeCache).run(roots, out);
 }
 

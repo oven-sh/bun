@@ -958,6 +958,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 ctx,
             )?;
         }
+        // As in Node.js, the builder runs without preloads.
+        if matches!(main, BootMain::Node(NodeMain::BuildSnapshot)) {
+            ctx.preloads.clear();
+        }
 
         // The shell does not need to initialize JSC (saves 1-3ms).
         if let BootMain::File {

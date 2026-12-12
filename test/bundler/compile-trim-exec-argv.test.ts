@@ -2,7 +2,7 @@
 // Here is what the build alone does: it reads --compile-exec-argv, keeps what each option needs, and refuses what no executable can do.
 import { afterAll, describe, expect, test } from "bun:test";
 import { tempDirWithBunTypes as tempDir } from "harness";
-import { realpathSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
 import { canTrim } from "./compile-trim-features";
@@ -61,11 +61,26 @@ test("every part of Bun that an option is declared to need has an option here", 
     const folder = laidOut(join(root, String(folders++)), side);
     return { folder, build: await built(folder, side, form ? ["--compile-exec-argv=" + form] : [], program) };
   }
-  const builtBothWaysWith = (form: string, program?: string) =>
-    Promise.all([builtWith("whole", form, program), builtWith("trimmed", form, program)]);
+
+  // More than a hundred executables, kept until the end, have filled the disk of a Mac.
+  const removedAfterUse = (...folders: string[]) => ({
+    [Symbol.dispose]() {
+      try {
+        for (const folder of folders) rmSync(folder, { recursive: true, force: true });
+      } catch {} // Windows can still hold an executable that has just ended. afterAll removes it then.
+    },
+  });
+  async function builtBothWaysWith(form: string, program?: string) {
+    const [whole, trimmed] = await Promise.all([
+      builtWith("whole", form, program),
+      builtWith("trimmed", form, program),
+    ]);
+    return { whole, trimmed, ...removedAfterUse(whole.folder, trimmed.folder) };
+  }
 
   async function worksLikeInTheUntrimmedExecutable(name: string, form: string, program?: string) {
-    const [whole, trimmed] = await builtBothWaysWith(form, program);
+    using both = await builtBothWaysWith(form, program);
+    const { whole, trimmed } = both;
     expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
     const ran = await started(whole.folder, name);
     expect(ran.stderr).not.toMatch(wasLeftOut);
@@ -135,6 +150,7 @@ test("every part of Bun that an option is declared to need has an option here", 
       const whole = await builtWith("whole", form);
       expect(whole.build).toMatchObject({ exitCode: 0 });
       const folder = laidOut(join(root, String(folders++)), "trimmed");
+      using _ = removedAfterUse(whole.folder, folder);
       await builtAllowing(folder, allow, [form]);
       expect(await started(folder, name)).toEqual(await started(whole.folder, name));
     },
@@ -143,7 +159,8 @@ test("every part of Bun that an option is declared to need has an option here", 
   test.each(formsOf(nameTheExecutable))(
     "%s prints what the build of that executable printed: %s",
     async (name, form) => {
-      const [whole, trimmed] = await builtBothWaysWith(form);
+      using both = await builtBothWaysWith(form);
+      const { whole, trimmed } = both;
       expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
       expect([await started(whole.folder, name), await started(trimmed.folder, name)]).toEqual([
         printsTheIdOf(whole.build),
@@ -155,7 +172,8 @@ test("every part of Bun that an option is declared to need has an option here", 
   test.each(firstOfEachName([ignoredWithAWarning, loadCode].flatMap(formsOf)))(
     "%s fails the build, with and without --trim, because the executable only runs code that was compiled into it: %s",
     async (name, form) => {
-      const [whole, trimmed] = await builtBothWaysWith(form);
+      using both = await builtBothWaysWith(form);
+      const { whole, trimmed } = both;
       const failure = {
         stderr: expect.stringContaining(
           `error: --aot does not support ${longNames[name] ?? name} in --compile-exec-argv because the executable only runs code that was compiled into it`,

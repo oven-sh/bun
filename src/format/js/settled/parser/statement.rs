@@ -13,10 +13,10 @@ impl Parser<'_> {
         self.tree.clear();
         self.lx.forget_past();
         self.ctx = ctx::MODULE_ITEM;
-        if self.language.allows_module_syntax {
+        if self.language.allows_module_syntax() {
             self.ctx |= ctx::AWAIT;
         }
-        if self.language.is_declaration_file {
+        if self.language == Language::Dts {
             self.ctx = ctx::MODULE_ITEM | ctx::AMBIENT;
         }
         (self.links, self.may_be_too_high) = (0, false);
@@ -80,7 +80,7 @@ impl Parser<'_> {
         let text = src.get(start as usize..at)?.trim_ascii_end();
         self.has_skipped_export |= self.depth == 0
             && strings::contains(text, b"export")
-            && (!self.language.is_typescript || strings::contains(text, b"default"));
+            && (!self.language.is_typescript() || strings::contains(text, b"default"));
         self.lx.skip_to(start + text.len() as u32);
         (self.has_skipped, self.is_after_skipped, self.is_unsure) = (true, true, true);
         let id = self.add1(K::Empty, start, NONE);
@@ -232,12 +232,12 @@ impl Parser<'_> {
                 Some(id)
             }
             T::Export => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 self.export(start)
             }
             T::Import if !matches!(self.peek().0, T::OpenParen | T::Dot) => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 self.import(start)
             }
@@ -292,7 +292,7 @@ impl Parser<'_> {
         let statement = match self.token() {
             T::Class | T::Abstract => self.declaration(self.start(), 0)?,
             T::Export => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 let export = self.export(self.start())?;
                 let class = self.node(self.node(export).a);
@@ -730,7 +730,7 @@ impl Parser<'_> {
                 let declaration = self.declaration(self.start(), 0)?;
                 let node = *self.node(declaration);
                 match node.kind {
-                    _ if self.language.is_typescript => {}
+                    _ if self.language.is_typescript() => {}
                     K::Var => {
                         for i in 0..node.len as usize {
                             let declarator = *self.tree.list_of(&node).get(i)?;
@@ -769,7 +769,7 @@ impl Parser<'_> {
             K::Ident if node.op == T::Default => {
                 require(!std::mem::replace(&mut self.has_default_export, true))?;
             }
-            K::Ident if !self.language.is_typescript => {
+            K::Ident if !self.language.is_typescript() => {
                 self.buffers.exports.push((node.start, node.end));
             }
             K::ObjectPattern | K::ArrayPattern => {

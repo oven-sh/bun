@@ -1,3 +1,4 @@
+use super::function::FunctionOptions;
 use super::*;
 
 impl Emitter<'_, '_> {
@@ -11,7 +12,7 @@ impl Emitter<'_, '_> {
             K::Var => self.variable_declaration(id),
             K::Return => self.return_or_throw("return", node.a),
             K::If => self.if_statement(id),
-            K::Fn => self.function(id, Default::default()),
+            K::Fn => self.function(id, FunctionOptions::None),
             K::Class => self.class(id),
             K::Throw => self.return_or_throw("throw", node.a),
             K::Block => self.block(id),
@@ -295,7 +296,7 @@ impl Emitter<'_, '_> {
     fn hole(&mut self, owner: Id) {
         let hole = self.hole_of(owner);
         self.holes.push(hole);
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.source(hole.start, hole.end),
             false => super::super::write_placeholder(self.f),
         }

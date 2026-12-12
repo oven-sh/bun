@@ -147,7 +147,6 @@ enum Ast {
 
 struct Walk<'a> {
     file: &'a File<'a>,
-    /// True for Babel's tree, false for typescript-estree's.
     ast: Ast,
 }
 
@@ -1326,17 +1325,25 @@ impl<'a> Walk<'a> {
 /// Prettier's `getCursorLocation`. `offset` is the cursor's offset in `file`'s text.
 pub fn locate<'a>(file: &'a File<'a>, offset: u32) -> Region {
     match locate_items(file, offset) {
-        (Some(node), None, true) => Region::Node(node.span),
-        (before, after, _) => Region::Between {
+        Location::Node(node) => Region::Node(node.span),
+        Location::Between { before, after } => Region::Between {
             before: before.map(|it| it.span),
             after: after.map(|it| it.span),
         },
     }
 }
 
-/// Returns `(node, None, true)` if the cursor is in a node without children. Otherwise returns the nodes before and
-/// after the cursor, and `false`.
-fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Option<Item<'a>>, bool) {
+#[derive(Copy, Clone)]
+enum Location<'a> {
+    /// The cursor is in a node without children.
+    Node(Item<'a>),
+    Between {
+        before: Option<Item<'a>>,
+        after: Option<Item<'a>>,
+    },
+}
+
+fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> Location<'a> {
     let walk = Walk {
         file,
         ast: if file.is_javascript() {
@@ -1365,7 +1372,7 @@ fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Optio
         children.clear();
         walk.children(last, &mut children);
         if children.is_empty() {
-            return (Some(last), None, true);
+            return Location::Node(last);
         }
     }
 
@@ -1390,7 +1397,7 @@ fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Optio
             break;
         }
     }
-    (before, after, false)
+    Location::Between { before, after }
 }
 
 // ───────────────────────────── where the region ends up ─────────────────────────────
@@ -1447,10 +1454,7 @@ impl CursorRegion {
         ends_with_children_of: u32::MAX,
     };
 
-    fn new<'a>(
-        offset: u32,
-        (first, second, is_node): (Option<Item<'a>>, Option<Item<'a>>, bool),
-    ) -> CursorRegion {
+    fn new<'a>(offset: u32, location: &Location<'a>) -> CursorRegion {
         let marked = |item: Option<Item<'a>>| match item {
             None
             | Some(Item {
@@ -1477,30 +1481,31 @@ impl CursorRegion {
             }) => element,
             _ => u32::MAX,
         };
-        CursorRegion {
-            extent: Span::new(
-                first.map_or(offset, |it| it.span.start.min(offset)),
-                second
-                    .or(first)
-                    .map_or(offset, |it| it.span.end.max(offset)),
-            ),
-            node: if is_node {
-                marked(first)
-            } else {
-                Extent::NOWHERE
+        match *location {
+            Location::Node(node) => CursorRegion {
+                extent: Span::new(node.span.start.min(offset), node.span.end.max(offset)),
+                node: marked(Some(node)),
+                before: Extent::NOWHERE,
+                after: Extent::NOWHERE,
+                starts_with_children_of: element_of(Some(node)),
+                ends_with_children_of: element_of(Some(node)),
             },
-            before: if is_node {
-                Extent::NOWHERE
-            } else {
-                marked(first)
-            },
-            after: marked(second),
-            starts_with_children_of: element_of(first),
-            // Prettier only looks at the node after the cursor if the node before it isn't text.
-            ends_with_children_of: match (is_node, element_of(first)) {
-                (true, element) => element,
-                (false, u32::MAX) => element_of(second),
-                (false, _) => u32::MAX,
+            Location::Between { before, after } => CursorRegion {
+                extent: Span::new(
+                    before.map_or(offset, |it| it.span.start.min(offset)),
+                    after
+                        .or(before)
+                        .map_or(offset, |it| it.span.end.max(offset)),
+                ),
+                node: Extent::NOWHERE,
+                before: marked(before),
+                after: marked(after),
+                starts_with_children_of: element_of(before),
+                // Prettier only looks at the node after the cursor if the node before it isn't text.
+                ends_with_children_of: match element_of(before) {
+                    u32::MAX => element_of(after),
+                    _ => u32::MAX,
+                },
             },
         }
     }
@@ -1862,21 +1867,23 @@ pub(crate) fn format_with<'a>(
     let source = file.text();
     let offset =
         offset_in(source, options).filter(|_| !strings::trim_js_whitespace(source).is_empty());
-    let items = offset.map(|offset| locate_items(file, offset.bytes));
+    let location = offset.map(|offset| locate_items(file, offset.bytes));
     let cursor = offset
-        .zip(items)
-        .map_or(CursorRegion::NONE, |(offset, items)| {
-            CursorRegion::new(offset.bytes, items)
+        .zip(location.as_ref())
+        .map_or(CursorRegion::NONE, |(offset, location)| {
+            CursorRegion::new(offset.bytes, location)
         });
 
     let start = out.len();
     let [mut first, mut second] =
         crate::ir::run::format_with_marks(file, options, cursor, scratch, out, write)?;
     // Without a node on one side, the region extends to that end of the document.
-    match items {
-        Some((None, Some(_), _)) => first = Some(0),
-        Some((Some(_), None, false)) => second = Some((out.len() - start) as u32),
-        _ => {}
+    if let Some(Location::Between { before, after }) = location {
+        match (before, after) {
+            (None, Some(_)) => first = Some(0),
+            (Some(_), None) => second = Some((out.len() - start) as u32),
+            (None, None) | (Some(_), Some(_)) => {}
+        }
     }
     if is_aligned {
         let printed = out.get(start..).unwrap_or_default();
@@ -1902,8 +1909,9 @@ pub(crate) fn format_with<'a>(
             })
         )
     };
-    let names = items.map_or((false, false), |(first, second, _)| {
-        (is_name(first), is_name(second))
+    let names = location.map_or((false, false), |location| match location {
+        Location::Node(node) => (is_name(Some(node)), false),
+        Location::Between { before, after } => (is_name(before), is_name(after)),
     });
     Ok(Some(resolve(
         source,

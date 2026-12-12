@@ -11,6 +11,7 @@ use super::strings::character_reference;
 use crate::css::doc::{
     self, Alignment, Doc, Line, align_with_spaces, docs, fill, group, hardline, indent,
 };
+use crate::front_matter::Language;
 use crate::options::ProseWrap;
 use crate::range::Edge;
 use crate::stack::Stack;
@@ -2155,20 +2156,19 @@ impl<'a> Printer<'a, '_> {
         };
         let language =
             &self.original[front_matter.explicit_language.0..front_matter.explicit_language.1];
-        let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-        let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+        let kind = Language::of(language, raw);
         let value = &self.original[front_matter.value.0..front_matter.value.1];
         let value = super::front_matter::trim_end_to_last_line(
             bun_core::strings::trim_js_whitespace_start(value),
         );
         let formatted = match value {
-            b"" if is_yaml || is_toml => (self.embed)(&Embedded {
+            b"" if kind.is_some() => (self.embed)(&Embedded {
                 language: b"",
                 code: b"",
                 width: 0,
             }),
             _ if super::front_matter::has_indented_delimiter(raw) => None,
-            _ if is_yaml => (self.embed)(&Embedded {
+            _ if kind == Some(Language::Yaml) => (self.embed)(&Embedded {
                 language: b"yaml",
                 code: value,
                 width: self.options.line_width.value() as usize,

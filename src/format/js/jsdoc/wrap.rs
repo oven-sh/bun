@@ -233,8 +233,8 @@ pub(super) fn wrap_paragraph(
     push_line(&current_line, is_first_line);
 }
 
-/// For text that's only paragraphs separated by empty lines. With `is_balanced`, a paragraph whose lines all fit keeps
-/// its line breaks.
+/// For text that's only paragraphs separated by empty lines. With `Balance`, a paragraph whose lines all fit keeps its
+/// line breaks.
 pub(super) fn wrap_plain_paragraphs(
     text: &[u8],
     max_width: usize,

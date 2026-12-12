@@ -110,10 +110,10 @@ impl<'t> Emitter<'_, 't> {
                 .unwrap_or_default();
             let keeps_quotes = match owner.kind {
                 K::MethodSignature if content == b"new" => true,
-                K::Field if !self.is_javascript && !owner.has(flag::ABSTRACT) => true,
+                K::Field if self.language.is_typescript() && !owner.has(flag::ABSTRACT) => true,
                 _ => {
                     !is_name_without_quotes(content, self.f.options().flavor)
-                        && !(self.is_javascript && is_simple_number(content))
+                        && !(self.language.is_javascript() && is_simple_number(content))
                 }
             };
             if !keeps_quotes {
@@ -218,7 +218,7 @@ impl<'t> Emitter<'_, 't> {
                 e.after_operator(node, right, layout);
             });
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let left_may_break = self.left_side_may_break(id);
             let layout = self.assignment_layout(id, right, is_left_short, left_may_break);
             return self.group_if(layout.has_group_around_it(false), |e| {
@@ -567,7 +567,7 @@ impl<'t> Emitter<'_, 't> {
             [] => false,
             [only] => {
                 matches!(self.kind(only), K::Union | K::Intersection | K::TypeLiteral)
-                    || match self.flat.is_on {
+                    || match self.flat.is_on() {
                         true => {
                             self.flat.matches &= !self.node(type_args).has(flag::MULTILINE);
                             false

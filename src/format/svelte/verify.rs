@@ -121,7 +121,7 @@ impl Check<'_, '_> {
         let (reader, comments) = (&mut self.reader, &mut self.comments);
         let mut is_read = false;
         let path = path_of(self.tree.language);
-        self.parse.call(path, &program, false, &mut |file| {
+        self.parse.module(path, &program, &mut |file| {
             let is_jsx =
                 |it: Token<'_>| matches!(it.kind(), TokenKind::JsxText | TokenKind::JsxIdentifier);
             if file.has_parse_errors() || file.tokens().any(is_jsx) {

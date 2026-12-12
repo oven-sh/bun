@@ -10,9 +10,10 @@ use super::utilities::{
 };
 use super::writer::Attempt;
 use super::{Parser, data};
+use crate::front_matter::Language;
 use crate::ir::element::PrintMode;
 use crate::markdown::infer_parser;
-use crate::options::{HtmlRoot, InHtml, LineEnding, LineWidth, ScriptLanguage};
+use crate::options::{HtmlPlace, HtmlRoot, InHtml, LineEnding, LineWidth, ScriptLanguage};
 use crate::{FormatError, FormatOptions};
 use bun_core::strings;
 
@@ -394,15 +395,17 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             return false;
         };
         let language = strings::trim_js_whitespace(&raw[3..first_line_end]);
-        let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-        let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+        let kind = Language::of(language, raw);
         let value = crate::front_matter::trim_end_to_last_line(strings::trim_js_whitespace_start(
             raw.get(first_line_end..last_line_start).unwrap_or_default(),
         ));
-        // There's no TOML formatter.
-        if !(is_yaml || (is_toml && value.is_empty()))
-            || crate::front_matter::has_indented_delimiter(raw)
-        {
+        let can_format = match kind {
+            Some(Language::Yaml) => true,
+            // There's no TOML formatter.
+            Some(Language::Toml) => value.is_empty(),
+            None => false,
+        };
+        if !can_format || crate::front_matter::has_indented_delimiter(raw) {
             return false;
         }
         let attempt = self.out.start_attempt();
@@ -503,7 +506,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 Parser::Vue => HtmlRoot::VueExpression,
                 _ => HtmlRoot::JsExpression,
             },
-            is_in_interpolation: true,
+            place: HtmlPlace::Interpolation,
             ..InHtml::default()
         };
         let attempt = self.out.start_attempt();
@@ -625,8 +628,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 name if is_plain && data::is_event_attribute(name) => {
                     let in_html = InHtml {
                         root: HtmlRoot::Program,
-                        is_in_attribute: true,
-                        is_inline_event_handler: true,
+                        place: HtmlPlace::EventHandler,
                         ..InHtml::default()
                     };
                     return self.print_attribute_with(attr, |printer| {
@@ -736,7 +738,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     fn print_style(&mut self, value: &[u8]) -> bool {
         let in_html = InHtml {
             root: HtmlRoot::Program,
-            is_style_attribute: true,
+            place: HtmlPlace::StyleAttribute,
             ..InHtml::default()
         };
         let options = js::options_in_html(self.options.format, in_html);

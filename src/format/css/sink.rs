@@ -44,7 +44,6 @@ pub(crate) struct Sink<'o> {
     /// `None` if the caller only wants the document.
     printer: Option<doc::Printer<'o>>,
 
-    /// True if writes go to `elements` instead of straight to the output.
     target: Target,
     elements: Elements,
     /// Start positions of the open `removeLines` regions.

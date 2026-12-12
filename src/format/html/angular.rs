@@ -13,7 +13,7 @@ use super::js::{self, AngularExpression, Hug};
 use super::printer::Printer;
 use super::utilities::{html_split, html_trim_preserve_indentation, min_indentation};
 use crate::ir::element::{PrintMode, TextWidth};
-use crate::options::{HtmlRoot, InHtml};
+use crate::options::{HtmlPlace, HtmlRoot, InHtml};
 use crate::prelude::*;
 use crate::write;
 use bun_core::printer::json_stringify;
@@ -439,8 +439,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     fn print_angular_interpolation(&mut self, value: &[u8]) -> bool {
         let in_html = InHtml {
             root: HtmlRoot::NgInterpolation,
-            is_in_attribute: true,
-            is_in_interpolation: true,
+            place: HtmlPlace::InterpolationInAttribute,
             ..InHtml::default()
         };
         for (index, part) in split_at_interpolations(value).into_iter().enumerate() {
@@ -512,7 +511,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         if let Some(root) = root {
             let in_html = InHtml {
                 root,
-                is_in_attribute: true,
+                place: HtmlPlace::Attribute,
                 ..InHtml::default()
             };
             return self.print_attribute_with(attr, |printer| {

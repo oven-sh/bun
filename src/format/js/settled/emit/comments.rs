@@ -197,7 +197,7 @@ impl<'t> Emitter<'_, 't> {
     }
 
     fn is_chain_expression_without_comments(&self, id: Id) -> bool {
-        !self.is_javascript && self.flavor == Flavor::Prettier && self.is_chain_root(id)
+        self.language.is_typescript() && self.flavor == Flavor::Prettier && self.is_chain_root(id)
     }
 
     fn leading_comments(&mut self, comments: &[Comment]) {
@@ -232,7 +232,7 @@ impl<'t> Emitter<'_, 't> {
     /// Before the line break that follows [`Emitter::trailing_comments`].
     #[inline]
     pub(super) fn flush_trailing_comments(&mut self, comments: &[Comment]) {
-        if self.flat.is_on && !comments.is_empty() {
+        if self.flat.is_on() && !comments.is_empty() {
             self.may_break();
             comments.iter().for_each(|it| self.trailing_comment(it));
         }

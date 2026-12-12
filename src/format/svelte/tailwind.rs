@@ -66,7 +66,7 @@ pub(crate) fn sort(
                     };
                     // Parenthesized so that an object literal isn't parsed as a block.
                     let wrapped = [b"(", span.of(text), b"\n)"].concat();
-                    parse.call(path, &wrapped, false, &mut |file| {
+                    parse.module(path, &wrapped, &mut |file| {
                         for (at, sorted) in sorted_in_svelte(file, tailwind) {
                             let at = Span {
                                 start: span.start + at.start - 1,

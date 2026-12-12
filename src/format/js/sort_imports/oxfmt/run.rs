@@ -3,9 +3,8 @@
 use super::super::compare::natord;
 use super::super::sort::stable_sort_by;
 use super::super::{How, SortImports};
-use super::options::{Modifier, Options, Selector};
+use super::options::{Modifier, Options, Selector, SortOrder};
 use crate::ir::element::{Interned, LineMode};
-use crate::js::sort_imports::oxfmt::options::SortOrder;
 use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
@@ -114,6 +113,14 @@ impl<'a> PrintedImport<'a> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum UnitKind {
+    Bindings,
+    SideEffect,
+    /// It stays in place.
+    IgnoredSideEffect,
+}
+
 /// oxc's `SortableImport`
 struct Unit<'a> {
     /// The comments directly before it, with no empty line between: a range of the lines.
@@ -121,9 +128,7 @@ struct Unit<'a> {
     line: Line,
     group: usize,
     source: &'a [u8],
-    is_side_effect: bool,
-    /// It stays in place.
-    is_ignored: bool,
+    kind: UnitKind,
 }
 
 /// Comments that an empty line separates from the next import. They stay in place.
@@ -173,8 +178,8 @@ fn is_style(source: &[u8]) -> bool {
     }
 }
 
-/// `compute_import_metadata`: the group, and true if the import stays in place.
-fn classify(import: PrintedImport, source: &[u8], options: &Options) -> (usize, bool) {
+/// `compute_import_metadata`: the group and the kind.
+fn classify(import: PrintedImport, source: &[u8], options: &Options) -> (usize, UnitKind) {
     let (is_side_effect, is_style) = (import.is_side_effect, is_style(source));
     let mut selectors = Selector::Import.bit();
     let mut add =
@@ -229,11 +234,17 @@ fn classify(import: PrintedImport, source: &[u8], options: &Options) -> (usize, 
     add(Modifier::Wildcard, import.has_namespace);
     add(Modifier::Named, import.has_named);
 
-    let is_ignored = !options.sort_side_effects
-        && is_side_effect
-        && !options.regroups_side_effect
-        && !(is_style && options.regroups_side_effect_style);
-    (options.group_of(source, selectors, modifiers), is_ignored)
+    let kind = if !is_side_effect {
+        UnitKind::Bindings
+    } else if options.sort_side_effects
+        || options.regroups_side_effect
+        || (is_style && options.regroups_side_effect_style)
+    {
+        UnitKind::SideEffect
+    } else {
+        UnitKind::IgnoredSideEffect
+    };
+    (options.group_of(source, selectors, modifiers), kind)
 }
 
 /// `sort_within_group`
@@ -254,13 +265,13 @@ fn sort_within_group(indices: &mut [usize], units: &[Unit], options: &Options) {
     let mut others: Vec<usize> = indices
         .iter()
         .copied()
-        .filter(|index| !units[*index].is_side_effect)
+        .filter(|index| units[*index].kind == UnitKind::Bindings)
         .collect();
     by_source(&mut others);
     let mut others = others.into_iter();
     for index in indices
         .iter_mut()
-        .filter(|index| !units[**index].is_side_effect)
+        .filter(|index| units[**index].kind == UnitKind::Bindings)
     {
         *index = others.next().unwrap_or(*index);
     }
@@ -269,7 +280,7 @@ fn sort_within_group(indices: &mut [usize], units: &[Unit], options: &Options) {
 /// `SortSortableImports::sort`: the order of `units`.
 fn sorted_order(units: &[Unit], options: &Options) -> Vec<usize> {
     let mut sortable: Vec<usize> = (0..units.len())
-        .filter(|index| !units[*index].is_ignored)
+        .filter(|index| units[*index].kind != UnitKind::IgnoredSideEffect)
         .collect();
     crate::sort::sort_by_key(&mut sortable[..], |index| units[*index].group);
     let mut start = 0;
@@ -286,7 +297,7 @@ fn sorted_order(units: &[Unit], options: &Options) -> Vec<usize> {
     let mut sortable = sortable.into_iter();
     (0..units.len())
         .map(|index| {
-            if units[index].is_ignored {
+            if units[index].kind == UnitKind::IgnoredSideEffect {
                 index
             } else {
                 sortable.next().unwrap_or(index)
@@ -353,14 +364,13 @@ fn write_sorted<'a>(
                     continue;
                 };
                 let source = source_path(printed.source);
-                let (group, is_ignored) = classify(printed, source, options);
+                let (group, kind) = classify(printed, source, options);
                 units.push(Unit {
                     leading: current_pending..at,
                     line,
                     group,
                     source,
-                    is_side_effect: printed.is_side_effect,
-                    is_ignored,
+                    kind,
                 });
                 current_pending = at + 1;
             }
@@ -397,7 +407,7 @@ fn write_sorted<'a>(
             out.push(FormatElement::Line(LineMode::Empty));
         }
         previous_group = Some(unit.group);
-        has_seen_not_ignored |= !unit.is_ignored;
+        has_seen_not_ignored |= unit.kind != UnitKind::IgnoredSideEffect;
         lines[unit.leading.clone()]
             .iter()
             .for_each(|line| line.write(out, options.partition_by_newline));

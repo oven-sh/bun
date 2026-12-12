@@ -239,8 +239,10 @@ impl<'t> Emitter<'_, 't> {
             || left.kind == node.kind
             || right.kind == node.kind
             || (is_inside_condition && node.kind == K::Logical));
-        let would_end_type_arguments =
-            node.op == T::Gt && left.kind == K::Binary && left.op == T::Lt && !self.is_javascript;
+        let would_end_type_arguments = node.op == T::Gt
+            && left.kind == K::Binary
+            && left.op == T::Lt
+            && self.language.is_typescript();
         let is_inlined = self.should_inline_logical_expression(id) || would_end_type_arguments;
         if (node.flags | self.node(node.parent).flags) & flag::COMMENT != 0 {
             return self.right_side_with_comments(id, should_group, is_inlined);

@@ -927,12 +927,7 @@ pub(super) fn format_description(
     }
     let jsdoc_options = format_options.jsdoc.as_ref();
     let description_with_dot = jsdoc_options.is_some_and(|it| it.description_with_dot);
-    let wrapping =
-        if jsdoc_options.is_some_and(|it| it.line_wrapping_style == LineWrappingStyle::Balance) {
-            LineWrappingStyle::Balance
-        } else {
-            LineWrappingStyle::Greedy
-        };
+    let wrapping = jsdoc_options.map_or(LineWrappingStyle::Greedy, |it| it.line_wrapping_style);
 
     if tag_string_length == 0 && !needs_markdown_parsing(text) {
         let result = wrap_plain_paragraphs(text, max_width, wrapping);

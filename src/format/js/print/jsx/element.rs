@@ -141,7 +141,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
                 let multiple_attributes = self.jsx.attrs().len() > 1;
 
                 // Prettier's `isMdxBlock`
-                let is_mdx_block = f.options().is_mdx_jsx && self.span().start == 0;
+                let is_mdx_block = f.options().mdx == Some(MdxBlock::Jsx) && self.span().start == 0;
                 match format_children(
                     self.jsx,
                     multiple_attributes || opening_breaks,

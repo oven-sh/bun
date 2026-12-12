@@ -124,7 +124,7 @@ impl<'a> Context<'a, '_> {
                 Parser::Vue => Some(&should_parse_as_raw_text_in_vue),
                 _ => None,
             };
-        let result = parser::parse(
+        parser::parse(
             self.tree,
             self.text.get(..range.end as usize).unwrap_or(self.text),
             range.start as usize,
@@ -133,11 +133,8 @@ impl<'a> Context<'a, '_> {
                 is_tag_name_case_sensitive: options.is_tag_name_case_sensitive,
                 should_parse_as_raw_text,
             },
-        );
-        match result.is_nested_too_deeply {
-            true => Err(ParseError::NestedTooDeeply),
-            false => Ok(result),
-        }
+        )
+        .ok_or(ParseError::NestedTooDeeply)
     }
 
     /// `parseHtml`. Returns a node whose children are the `rootNodes`.

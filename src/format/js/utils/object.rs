@@ -189,7 +189,7 @@ fn printed_key<'a>(
 /// MDX. Prettier doesn't list those where it unquotes a number.
 fn is_parser_for_programs(f: &Formatter<'_>) -> bool {
     matches!(f.options().in_html.root, HtmlRoot::None | HtmlRoot::Program)
-        && !f.options().is_mdx_jsx
+        && f.options().mdx != Some(MdxBlock::Jsx)
 }
 
 /// Prettier's `isKeySafeToUnquote`. `string` is a string literal that names `parent`. Returns it without its quotes.

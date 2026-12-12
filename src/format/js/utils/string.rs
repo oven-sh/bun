@@ -87,7 +87,7 @@ pub(crate) fn is_canonical_simple_number(text: &[u8]) -> bool {
 /// Prettier's `__isInHtmlAttribute`: between an attribute's double quotes, a string gets single quotes no matter what's
 /// in it. `quote_style` is set accordingly.
 fn is_in_html_attribute(options: &FormatOptions) -> bool {
-    options.in_html.is_in_attribute
+    options.in_html.place.is_in_attribute()
 }
 
 struct StringInformation {

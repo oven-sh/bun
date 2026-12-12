@@ -427,13 +427,9 @@ impl<'w, 'f> Writer<'w, 'f> {
         self.tag(Tag::EndEntry);
     }
 
-    /// Starts content that's only printed if the group `group_id` is broken (`is_broken`), or only if it isn't. `None`
-    /// means the enclosing group.
-    pub(crate) fn start_if(&mut self, group_mode: PrintMode, group_id: Option<GroupId>) {
-        let mode = match group_mode {
-            PrintMode::Expanded => PrintMode::Expanded,
-            PrintMode::Flat => PrintMode::Flat,
-        };
+    /// Starts content that's only printed if the group `group_id` is printed in `mode`. `None` means the enclosing
+    /// group.
+    pub(crate) fn start_if(&mut self, mode: PrintMode, group_id: Option<GroupId>) {
         self.tag(Tag::StartConditionalContent(
             Condition::new(mode).with_group_id(group_id),
         ));

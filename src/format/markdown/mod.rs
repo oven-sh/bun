@@ -17,7 +17,7 @@ mod unicode_tables;
 
 use crate::css::doc;
 use crate::front_matter;
-use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth};
+use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock};
 use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
 use crate::text::BOM;
@@ -302,10 +302,14 @@ fn format_embedded(
     if language.is_empty() {
         return Some(Vec::new());
     }
-    let is_mdx_jsx = language == MDX_JSX;
+    let mdx = match language {
+        MDX_JSX => Some(MdxBlock::Jsx),
+        MDX_ES_SYNTAX => Some(MdxBlock::EsSyntax),
+        _ => None,
+    };
     let mut oxfmt_file_name: &[u8] = b"";
     let parser: &[u8] = match language {
-        _ if is_mdx_jsx || language == MDX_ES_SYNTAX => b"babel",
+        _ if mdx.is_some() => b"babel",
         // A plugin's language, which oxfmt supports too.
         b"svelte" if options.svelte.is_on => b"svelte",
         _ if options.flavor.is_oxfmt() => {
@@ -317,12 +321,12 @@ fn format_embedded(
         _ => infer_parser(language)?,
     };
     let in_fragment;
-    let code = match is_mdx_jsx {
-        true => {
+    let code = match mdx {
+        Some(MdxBlock::Jsx) => {
             in_fragment = [b"<$>", code, b"</$>"].concat();
             &in_fragment[..]
         }
-        false => code,
+        Some(MdxBlock::EsSyntax) | None => code,
     };
     // Prettier's parsers treat it as whitespace.
     let code = code.strip_prefix(BOM).unwrap_or(code);
@@ -344,8 +348,7 @@ fn format_embedded(
         require_pragma: false,
         check_ignore_pragma: false,
         is_in_markdown: true,
-        is_mdx_jsx,
-        is_mdx_es_syntax: language == MDX_ES_SYNTAX,
+        mdx,
         ..options.clone()
     };
     let mut out = Vec::new();

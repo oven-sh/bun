@@ -3,7 +3,7 @@
 use super::ast::{Attribute, Id, Kind};
 use super::js::{self, Binding, Hug, Syntax};
 use super::printer::Printer;
-use crate::options::{HtmlRoot, InHtml, ScriptLanguage};
+use crate::options::{HtmlPlace, HtmlRoot, InHtml, ScriptLanguage};
 use crate::text;
 
 /// `v-for="left operator right"`
@@ -158,7 +158,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let flavor = self.options.script_flavor;
         let in_html = |root: HtmlRoot| InHtml {
             root,
-            is_in_attribute: true,
+            place: HtmlPlace::Attribute,
             ..InHtml::default()
         };
         let expression = in_html(HtmlRoot::JsExpression);

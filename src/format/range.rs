@@ -11,7 +11,7 @@ use crate::js::ast_nodes::{
     AstNodes, ExpressionStatement, Program, node_as_ast_nodes, type_parameters_of,
 };
 use crate::js::print::program::ends_before_semicolon;
-use crate::options::LineEnding;
+use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
 use bun_lint::ast::{File, FnBody, FnKind, Node, Stmt, StmtKind};
@@ -41,7 +41,7 @@ pub fn format_with_cursor<'a>(
                 StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportDefault(_)
             )
     };
-    if options.is_mdx_es_syntax && !file.body().iter().all(is_import_or_export) {
+    if options.mdx == Some(MdxBlock::EsSyntax) && !file.body().iter().all(is_import_or_export) {
         return Err(FormatError::SyntaxError);
     }
     let first = if text.starts_with(BOM) { BOM.len() } else { 0 };

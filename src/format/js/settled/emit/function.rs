@@ -16,11 +16,12 @@ pub(super) struct ArrowOptions {
     pub(super) caches: bool,
 }
 
-#[derive(Copy, Clone, Default)]
-pub(super) struct FunctionOptions {
-    pub(super) caches: bool,
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FunctionOptions {
+    None,
+    Cached,
     /// During a comparison: it's a grouped argument, and its parameters can't break.
-    pub(super) is_grouped: bool,
+    Grouped,
 }
 
 #[derive(Copy, Clone)]
@@ -41,7 +42,7 @@ impl ExprOptions {
     pub(super) fn of_function(self) -> FunctionOptions {
         match self {
             ExprOptions::Function(options) => options,
-            _ => FunctionOptions::default(),
+            _ => FunctionOptions::None,
         }
     }
 }
@@ -93,7 +94,7 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn function(&mut self, id: Id, options: FunctionOptions) {
-        let (node, caches) = (self.node(id), options.caches);
+        let (node, caches) = (self.node(id), options == FunctionOptions::Cached);
         self.cached(caches, (id, Part::Head), |e| {
             e.token_if(node.has(flag::DECLARE), "declare ");
             e.token_if(node.has(flag::ASYNC), "async ");
@@ -107,12 +108,14 @@ impl Emitter<'_, '_> {
                 e.type_parameters(node.b, None)
             });
         });
-        match caches {
-            _ if options.is_grouped => self.group(|e| {
+        match options {
+            FunctionOptions::Grouped => self.group(|e| {
                 e.signature_on_one_line(node, |e| e.parameters_and_return_type(id, false));
             }),
-            true => self.group(|e| e.exactly(|e| e.parameters_and_return_type(id, true))),
-            false => self.grouped_parameters_and_return_type(id),
+            FunctionOptions::Cached => {
+                self.group(|e| e.exactly(|e| e.parameters_and_return_type(id, true)));
+            }
+            FunctionOptions::None => self.grouped_parameters_and_return_type(id),
         }
         match node.d {
             NONE => self.semicolon(),
@@ -172,7 +175,7 @@ impl Emitter<'_, '_> {
             parameters(self);
             return return_type(self);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let groups = self.groups_parameters(node.c);
             self.group_if(groups, parameters);
             let before = self.follow.forced_breaks;
@@ -204,7 +207,7 @@ impl Emitter<'_, '_> {
             parameters(self);
             return return_type(self);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let groups = self.groups_parameters(node.c);
             self.group_if(groups, parameters);
             let before = self.follow.forced_breaks;
@@ -505,12 +508,12 @@ impl Emitter<'_, '_> {
         };
         if !is_chain {
             // The soft line breaks of these type parameters aren't removed.
-            self.flat.matches &= !self.flat.is_following
+            self.flat.matches &= !self.flat.is_following()
                 || self.flavor == Flavor::Oxfmt
                 || node.b == NONE
                 || self.kind(node.parent) != K::Args
                 || !self.params(id).is_empty();
-            match self.flat.is_on && options.grouped.is_some() {
+            match self.flat.is_on() && options.grouped.is_some() {
                 true => self.group(|e| {
                     let caches = false;
                     e.signature_on_one_line(node, |e| e.arrow_signature(id, caches, false));
@@ -683,7 +686,8 @@ impl Emitter<'_, '_> {
         if self.is_in_test_call(owner) {
             return self.give_up();
         }
-        let needs_comma = self.needs_comma_after_type_parameter
+        // `<T,>() => {}`
+        let needs_comma = !matches!(self.language, Language::Ts | Language::Dts)
             && self.kind(owner) == K::Arrow
             && matches!(*params, [only] if self.node(only).b == NONE);
         self.group_with(false, group_id, |e| {

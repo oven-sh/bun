@@ -3,7 +3,7 @@
 //! The code is parsed separately, and the JavaScript formatter writes it into the same document as the HTML, so its
 //! line breaks depend on where it is.
 
-use super::map_strings::{MapString, write_mapped};
+use super::map_strings::{LineBreaks, MapString, write_mapped};
 use crate::ir::element::{Interned, TextWidth};
 use crate::js::ast_nodes::node_as_ast_nodes;
 use crate::js::comments::{self, NO_COMMENTS};
@@ -78,7 +78,7 @@ pub fn is_probably_jsx(text: &[u8]) -> bool {
 pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> FormatOptions {
     FormatOptions {
         // In an attribute, double quotes would have to be written as entities.
-        quote_style: if in_html.is_in_attribute || in_html.has_single_quotes {
+        quote_style: if in_html.place.is_in_attribute() || in_html.has_single_quotes {
             QuoteStyle::Single
         } else {
             options.quote_style
@@ -96,8 +96,7 @@ pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> Forma
         require_pragma: false,
         check_ignore_pragma: false,
         is_in_markdown: false,
-        is_mdx_jsx: false,
-        is_mdx_es_syntax: false,
+        mdx: None,
         sort_imports: None,
         jsdoc: None,
         ..options.clone()
@@ -128,12 +127,12 @@ impl<'p> Parse<'p> {
         Parse::new(f.context().parse_javascript, f.options())
     }
 
-    pub(crate) fn call(self, path: &[u8], text: &[u8], is_script: bool, then: Then<'_>) {
-        let code = Code {
-            path,
-            text,
-            is_script,
-        };
+    pub(crate) fn module(self, path: &[u8], text: &[u8], then: Then<'_>) {
+        self.call(path, text, ProgramKind::Module, then);
+    }
+
+    fn call(self, path: &[u8], text: &[u8], kind: ProgramKind, then: Then<'_>) {
+        let code = Code { path, text, kind };
         match self {
             Parse::Function(parse) => parse(code, then),
             Parse::Closure(parse) => parse(code, then),
@@ -211,16 +210,16 @@ pub(crate) fn with_file(
             how => sorts_text = how,
         }
     }
-    let kinds: &[bool] = match source_type {
-        SourceType::Script => &[true],
-        SourceType::Module => &[false],
-        SourceType::Unknown => &[false, true],
+    let kinds: &[ProgramKind] = match source_type {
+        SourceType::Script => &[ProgramKind::Script],
+        SourceType::Module => &[ProgramKind::Module],
+        SourceType::Unknown => &[ProgramKind::Module, ProgramKind::Script],
     };
     for path in paths {
-        for &is_script in kinds {
+        for &kind in kinds {
             let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>| {
                 let mut result = Attempt::ParseFailed;
-                parse.call(path, code, is_script, &mut |file| {
+                parse.call(path, code, kind, &mut |file| {
                     if file.has_parse_errors()
                         || rejected_by_prettier_with(file, TypesInJavaScript::Rejected)
                     {
@@ -272,7 +271,7 @@ pub(crate) fn with_file(
 pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) -> Option<Vec<u8>> {
     for path in [&b"dummy.tsx"[..], b"dummy.ts", b"dummy.jsx"] {
         let mut sorted = None;
-        parse.call(path, code, false, &mut |file| {
+        parse.module(path, code, &mut |file| {
             if !file.has_parse_errors() {
                 sorted = Some(sorted_text(file, how));
             }
@@ -286,7 +285,7 @@ pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) ->
 
 /// The language around an expression with classes.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Host {
+pub(crate) enum Host {
     Vue,
     Angular,
     Svelte,
@@ -398,20 +397,17 @@ pub(crate) fn with_sorted_classes(
     parse: Parse<'_>,
     code: &[u8],
     tailwind: &Tailwind,
-    is_angular: bool,
+    host: Host,
 ) -> Option<Vec<u8>> {
     const BEFORE: &[u8] = b"let __prettier_temp__ = ";
     let source = [BEFORE, code].concat();
     let mut changes = None;
     for path in paths_of(Syntax::BabelTs, code) {
-        parse.call(path, &source, false, &mut |file| {
+        parse.module(path, &source, &mut |file| {
             if !file.has_parse_errors() {
                 let mut sorter = ClassSorter {
                     tailwind,
-                    host: match is_angular {
-                        true => Host::Angular,
-                        false => Host::Vue,
-                    },
+                    host,
                     enclosing: Vec::new(),
                     changes: Vec::new(),
                 };
@@ -761,7 +757,7 @@ pub(crate) fn write_angular_expression(
         ..options_in_html(f.options(), in_html)
     };
     let mut is_written = false;
-    parse.call(EXPRESSION_TS, expression.code, false, &mut |file| {
+    parse.module(EXPRESSION_TS, expression.code, &mut |file| {
         let Some(e) = expression_of(file).filter(|_| !file.has_parse_errors()) else {
             return;
         };
@@ -906,7 +902,7 @@ impl MapString for QuoteEntities {
         strings::contains_char(text, b'"')
     }
 
-    fn write(&mut self, text: &[u8], is_one_string: bool, f: &mut Formatter<'_>) {
+    fn write(&mut self, text: &[u8], line_breaks: LineBreaks, f: &mut Formatter<'_>) {
         let mut replaced = Vec::with_capacity(text.len() + 16);
         for (index, part) in strings::split(text, b"\"").enumerate() {
             if index > 0 {
@@ -914,9 +910,9 @@ impl MapString for QuoteEntities {
             }
             replaced.extend_from_slice(part);
         }
-        match is_one_string {
-            true => write_string(&replaced, f),
-            false => f.write_text(&replaced, None),
+        match line_breaks {
+            LineBreaks::Characters => write_string(&replaced, f),
+            LineBreaks::None | LineBreaks::LiteralLines => f.write_text(&replaced, None),
         }
     }
 }

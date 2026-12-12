@@ -12,7 +12,7 @@ use super::parse::{Context, CssNode, Params, Parsed, Value};
 use super::postcss::{Kind, Node, NodeId, Tree};
 use super::selector_parser::{Namespace, SelectorId, SelectorKind, Selectors};
 use super::sink::Sink;
-use super::value_parser::{Before, ValueId, ValueKind, ValueRef, Values};
+use super::value_parser::{Before, HashPrefix, ValueId, ValueKind, ValueRef, Values};
 use crate::FormatError;
 use crate::options::Flavor;
 use crate::syntax_error::{Message, SyntaxError};
@@ -1755,7 +1755,7 @@ impl<'a> Printer<'a, '_> {
                 let is_wide_keyword = ["initial", "inherit", "unset", "revert"]
                     .iter()
                     .any(|it| value.eq_ignore_ascii_case(it.as_bytes()));
-                match ((node.is_color && node.is_hex) || is_wide_keyword)
+                match (node.hash == HashPrefix::Color || is_wide_keyword)
                     && !statement.is_custom_property()
                 {
                     true => self.sink.text(&to_lower_case(value)),

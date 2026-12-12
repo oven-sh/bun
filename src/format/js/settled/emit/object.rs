@@ -268,7 +268,7 @@ impl Emitter<'_, '_> {
         let group_id = self.group_id();
         self.group_with(should_break, Some(group_id), |e| {
             e.soft_block_indent(|e| match !e.is_flat() && e.can_concisely_print_array(id) {
-                true if e.flat.is_on => e.not_flat(),
+                true if e.flat.is_on() => e.not_flat(),
                 true => e.filled_array_elements(id, group_id),
                 false => e.array_elements(id),
             });

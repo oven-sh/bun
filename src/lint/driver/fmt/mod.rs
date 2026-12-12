@@ -22,7 +22,7 @@ use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
 use bun_core::strings;
-use bun_format::options::{Code, Goal, ParsePart, PartError, ScriptLanguage, Then};
+use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
 use bun_format::syntax_error::SyntaxError;
@@ -281,13 +281,13 @@ fn syntaxes_to_try(parser: &[u8], text: &[u8]) -> &'static [&'static [u8]] {
     }
 }
 
-/// The `is_script` values to parse the file at `path` with, in order, until one parses without errors. Like Prettier's
-/// parsers, it tries a module first, then a script.
-fn script_modes(path: &[u8]) -> &'static [bool] {
+/// What to parse the file at `path` as, in order, until it parses without errors. Like Prettier's parsers, it tries a
+/// module first, then a script.
+fn program_kinds(path: &[u8]) -> &'static [ProgramKind] {
     match path {
-        _ if ends_in(path, b".mjs") || ends_in(path, b".mts") => &[false],
-        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[true],
-        _ => &[false, true],
+        _ if ends_in(path, b".mjs") || ends_in(path, b".mts") => &[ProgramKind::Module],
+        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[ProgramKind::Script],
+        _ => &[ProgramKind::Module, ProgramKind::Script],
     }
 }
 
@@ -295,7 +295,7 @@ fn script_modes(path: &[u8]) -> &'static [bool] {
 #[derive(Copy, Clone)]
 struct How<'h> {
     path: &'h [u8],
-    is_script: bool,
+    kind: ProgramKind,
     /// Parse it as Flow.
     is_flow: bool,
     resolved: &'h Resolved,
@@ -322,21 +322,21 @@ impl How<'_> {
             } else {
                 Parser::Espree
             },
-            source_type: if self.is_script {
-                SourceType::Script
-            } else {
-                SourceType::Module
+            source_type: match self.kind {
+                ProgramKind::Script => SourceType::Script,
+                ProgramKind::Module => SourceType::Module,
             },
             ..LanguageOptions::default()
         };
         let options = language.parse_options(path);
+        let is_script = self.kind == ProgramKind::Script;
         let dialect = match self.is_flow {
             true if bun_format::flow::is_parsed_by_babel_flow(&self.resolved.options, path) => {
-                Dialect::flow(self.is_script)
+                Dialect::flow(is_script)
             }
-            true => Dialect::flow_parser(self.is_script),
+            true => Dialect::flow_parser(is_script),
             false if is_oxfmt => options.dialect,
-            false => Dialect::babel(self.is_script),
+            false => Dialect::babel(is_script),
         };
         (language, dialect, options)
     }
@@ -534,7 +534,7 @@ fn parse_code(
 ) {
     let how = How {
         path: code.path,
-        is_script: code.is_script,
+        kind: code.kind,
         is_flow: false,
         resolved,
         verifies: false,
@@ -550,7 +550,7 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
     let (atoms, plain) = (Interner::new_in(&names), Resolved::default());
     let how = |path| How {
         path,
-        is_script: false,
+        kind: ProgramKind::Module,
         is_flow: false,
         resolved: &plain,
         verifies: false,
@@ -838,7 +838,7 @@ fn format(
         true => {
             let how = How {
                 path,
-                is_script: false,
+                kind: ProgramKind::Module,
                 is_flow,
                 resolved,
                 verifies: false,
@@ -859,7 +859,7 @@ fn format(
     {
         let how = How {
             path,
-            is_script: script_modes(name).first() == Some(&true),
+            kind: (program_kinds(name).first().copied()).unwrap_or(ProgramKind::Module),
             is_flow,
             resolved,
             verifies,
@@ -871,10 +871,10 @@ fn format(
         }
     }
     let mut first_failure = None;
-    for &is_script in script_modes(name) {
+    for &kind in program_kinds(name) {
         let how = How {
             path,
-            is_script,
+            kind,
             is_flow,
             resolved,
             verifies,

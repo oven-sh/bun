@@ -319,12 +319,13 @@ impl Loader {
     }
 
     pub fn get_http_proxy_for(&self, url: &URL<'_>) -> Option<URL<'_>> {
-        // `http://DOMAIN\user:pass@proxy:8080` is a domain login, as curl reads it.
-        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(if url.is_http() {
+        let scheme = if url.is_http() {
             HttpScheme::Http
         } else {
             HttpScheme::Https
-        })?);
+        };
+        // `http://DOMAIN\user:pass@proxy:8080` is a domain login, as curl reads it.
+        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(scheme)?);
         if self.is_no_proxy(url.hostname, url.get_port_auto()) {
             return None;
         }
@@ -345,7 +346,7 @@ impl Loader {
         self.scheme_proxy(scheme).or_else(|| self.all_proxy())
     }
 
-    /// `[proxy_env_for_scheme(true), proxy_env_for_scheme(false)]`.
+    /// `[proxy_env_for_scheme(Http), proxy_env_for_scheme(Https)]`.
     pub fn proxy_env_for_both_schemes(&self) -> [Option<&[u8]>; 2] {
         let (http, https) = (
             self.scheme_proxy(HttpScheme::Http),

@@ -1126,11 +1126,7 @@ pub(crate) fn is_short_argument<'a>(
         }
     }
     // Prettier uses a JavaScript string's `length`, oxfmt a Rust string's.
-    let flavor = if f.options().flavor.is_oxfmt() {
-        Flavor::Oxfmt
-    } else {
-        Flavor::Prettier
-    };
+    let flavor = f.options().flavor;
     let len = |text: &[u8]| match flavor {
         Flavor::Oxfmt => text.len(),
         Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize,

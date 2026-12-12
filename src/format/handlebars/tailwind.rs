@@ -20,7 +20,7 @@ struct Context {
     touches: [bool; 2],
 }
 
-/// True if `id` is a text or a string that starts, or with `is_start: false` ends, with whitespace.
+/// True if `id` is a text or a string that has whitespace at `edge`.
 fn has_whitespace_at(tree: &Tree, source: &[u8], id: NodeId, edge: Edge) -> bool {
     let (Kind::Text { chars: text } | Kind::String { value: text }) = tree.kind(id) else {
         return false;

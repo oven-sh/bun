@@ -315,6 +315,16 @@ pub(crate) type Span = (u32, u32);
 /// An index into `Values::nodes`. 0 means none.
 pub(crate) type ValueId = u32;
 
+/// What a word that starts with `#` is.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum HashPrefix {
+    None,
+    /// `isHex`
+    Word,
+    /// `isHex` and `isColor`
+    Color,
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct ValueNode {
     pub(crate) kind: ValueKind,
@@ -325,8 +335,7 @@ pub(crate) struct ValueNode {
     /// Number only.
     pub(crate) unit: Span,
     /// Word only.
-    pub(crate) is_hex: bool,
-    pub(crate) is_color: bool,
+    pub(crate) hash: HashPrefix,
     /// Comment only.
     pub(crate) inline: bool,
     pub(crate) before: Before,
@@ -357,8 +366,7 @@ impl ValueNode {
             first_byte: 0,
             value: (0, 0),
             unit: (0, 0),
-            is_hex: false,
-            is_color: false,
+            hash: HashPrefix::None,
             inline: false,
             before: Before::None,
             group: 0,
@@ -847,14 +855,19 @@ impl ValuesParser<'_> {
                 self.values.cache.push(self.current);
                 self.new_node(ValueKind::Func, value, loc);
             } else {
-                let is_hex = value.len() > 1 && value[0] == b'#';
-                let is_color = is_hex
-                    && matches!(value.len(), 4 | 5 | 7 | 9)
-                    && value[1..].iter().all(u8::is_ascii_hexdigit);
+                let hash = match value {
+                    [b'#', digits @ ..]
+                        if matches!(digits.len(), 3 | 4 | 6 | 8)
+                            && digits.iter().all(u8::is_ascii_hexdigit) =>
+                    {
+                        HashPrefix::Color
+                    }
+                    [b'#', _, ..] => HashPrefix::Word,
+                    _ => HashPrefix::None,
+                };
                 let value = self.span(start, end);
                 let id = self.new_node(ValueKind::Word, value, loc);
-                self.node(id).is_hex = is_hex;
-                self.node(id).is_color = is_color;
+                self.node(id).hash = hash;
             }
             if index == word_len {
                 break;

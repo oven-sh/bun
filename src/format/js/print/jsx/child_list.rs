@@ -148,7 +148,7 @@ pub(crate) struct Children<'a, N> {
     pub(crate) parts: SmallVec<[Part; 32]>,
     /// `<fbt>`: Facebook's translation tag, which preserves whitespace.
     is_facebook_translation_tag: bool,
-    /// See `FormatOptions::is_mdx_jsx`. Prettier then uses `line` for the whitespace, the same as between two words.
+    /// See [`MdxBlock::Jsx`]. Prettier then uses `line` for the whitespace, the same as between two words.
     /// Here both are [`Separator::JsxWhitespace`], which is printed as a line.
     is_mdx_block: bool,
     flavor: Flavor,
@@ -275,11 +275,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
     ) -> Self {
         let mut children = Children {
             is_mdx_block,
-            flavor: if flavor.is_oxfmt() {
-                Flavor::Oxfmt
-            } else {
-                Flavor::Prettier
-            },
+            flavor,
             items: SmallVec::new(),
             parts: SmallVec::new(),
             is_facebook_translation_tag,
@@ -437,14 +433,11 @@ pub(super) fn format_children<'a>(
         result: f.take_vec(),
         disabled: forced_break,
     };
-    let mut multiline = MultilineBuilder::new(
-        if meta.contains_text {
-            MultilineLayout::Fill
-        } else {
-            MultilineLayout::OnePerLine
-        },
-        f,
-    );
+    let layout = match meta.contains_text {
+        true => MultilineLayout::Fill,
+        false => MultilineLayout::OnePerLine,
+    };
+    let mut multiline = MultilineBuilder::new(layout, f);
     // True if the last child that isn't whitespace with a line break is `{/* prettier-ignore */}`.
     let mut is_after_ignore_comment = false;
 
@@ -563,7 +556,6 @@ enum MultilineLayout {
 
 /// The children's layout when they're on their own lines: Prettier's `multilineChildren`.
 struct MultilineBuilder {
-    /// With text, each line gets as many children as fit. Without text, each child is on its own line.
     layout: MultilineLayout,
     result: Vec<FormatElement>,
 }

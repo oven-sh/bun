@@ -1,6 +1,6 @@
 use super::super::emit::operand_needs_parentheses;
+use super::super::tree::Side;
 use super::*;
-use crate::js::settled::tree::Side;
 
 const COMPARE: u8 = 8;
 
@@ -699,7 +699,7 @@ impl Parser<'_> {
             }
             T::Class => self.class(start, 0),
             T::New => self.new_expression(start),
-            T::Lt if self.language.has_jsx => self.jsx_expression(),
+            T::Lt if self.language.has_jsx() => self.jsx_expression(),
             T::Super => {
                 let id = self.leaf(K::Super);
                 let is_allowed = match self.token() {
@@ -748,7 +748,7 @@ impl Parser<'_> {
     fn import_expression(&mut self, start: u32) -> P {
         self.next();
         if self.token() != T::OpenParen {
-            require(self.language.allows_module_syntax)?;
+            require(self.language.allows_module_syntax())?;
             return self.meta_property(start, b"meta");
         }
         let args = self.arguments()?;
@@ -1005,7 +1005,7 @@ impl Parser<'_> {
                 let param = self.node(only);
                 !param.has(flag::REST | flag::OPTIONAL)
                     && self.kind(param.a) != K::This
-                    && (param.c == NONE || !self.language.is_typescript)
+                    && (param.c == NONE || !self.language.is_typescript())
                     && node.b == NONE
                     && node.c == NONE
             }
@@ -1119,7 +1119,7 @@ impl Parser<'_> {
             decorators = self.decorators()?;
             require(self.token() != T::This)?;
         }
-        if owner == Owner::Constructor && self.language.is_typescript {
+        if owner == Owner::Constructor && self.language.is_typescript() {
             flags = self.modifiers()?;
             self.odd_if(flags != 0);
             require(flags & !(flag::ACCESSIBILITY | flag::READONLY | flag::OVERRIDE) == 0)?;
@@ -1283,7 +1283,7 @@ impl Parser<'_> {
                 self.arrow_body(start, flags, head).map(Some)
             }
             _ => {
-                require(!is_generic || !self.language.has_jsx)?;
+                require(!is_generic || !self.language.has_jsx())?;
                 require(head.is_none() || self.token() != T::OpenBrace)?;
                 self.rewind(&snapshot);
                 self.unsure_if(flags != 0);
@@ -1304,10 +1304,10 @@ impl Parser<'_> {
 
     fn can_be_type_parameters_of_arrow(&mut self) -> P<bool> {
         let language = self.language;
-        if !language.is_typescript {
+        if !language.is_typescript() {
             return Some(false);
         }
-        if !language.has_jsx && !language.reserves_angle_brackets {
+        if !language.has_jsx() && !language.reserves_angle_brackets() {
             return Some(true);
         }
         self.look_ahead(|p| {

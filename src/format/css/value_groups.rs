@@ -5,7 +5,7 @@ use super::misc::{ends_with_hex_escape, ends_with_unescaped_backslash};
 use super::postcss::Kind;
 use super::printer::{Printer, Statement};
 use super::sink::Separator;
-use super::value_parser::{Before, ValueId, ValueKind, ValueRef};
+use super::value_parser::{Before, HashPrefix, ValueId, ValueKind, ValueRef};
 use crate::options::Flavor;
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::{self, has_newline_backwards, is_next_line_empty};
@@ -667,7 +667,8 @@ impl<'a> Printer<'a, '_> {
             let is_color_adjuster = (is_addition(i_node) || is_subtraction(i_node))
                 && i == 0
                 && (next_node.kind() == ValueKind::Number
-                    || (next_node.kind() == ValueKind::Word && next_node.node().is_hex))
+                    || (next_node.kind() == ValueKind::Word
+                        && next_node.node().hash != HashPrefix::None))
                 && grandparent.is_some_and(is_color_adjuster_func)
                 && !has_empty_raw_before(next_node);
             let is_func_or_word = |node: ValueRef<'_>| is_func(node) || is_word_or_at_word(node);

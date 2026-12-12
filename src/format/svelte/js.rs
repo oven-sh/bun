@@ -189,10 +189,9 @@ impl FromParser<'_> {
         goal: Goal,
         read: impl for<'b> Fn(&'b File<'b>, Stmt<'b>, u32) -> Option<R>,
     ) -> Result<R, usize> {
-        let language = if self.language == ScriptLanguage::TypeScript || goal == Goal::Type {
-            ScriptLanguage::TypeScript
-        } else {
-            ScriptLanguage::JavaScript
+        let language = match goal {
+            Goal::Type => ScriptLanguage::TypeScript,
+            Goal::Expression | Goal::Declaration => self.language,
         };
         loop {
             let part = Part {
@@ -254,7 +253,7 @@ impl FromParser<'_> {
         read: impl for<'b> Fn(&'b File<'b>, StmtKind<'b>) -> Option<R>,
     ) -> Result<R, usize> {
         let (mut result, mut typescript_at) = (None, None);
-        self.parse.call(self.path(), program, false, &mut |file| {
+        self.parse.module(self.path(), program, &mut |file| {
             typescript_at = file.first_typescript_syntax_in_javascript();
             if !file.has_parse_errors() && typescript_at.is_none() {
                 result = (file.body().iter().next()).and_then(|it| read(file, it.kind()));
@@ -299,7 +298,7 @@ impl Js for FromParser<'_> {
         const BEFORE: &[u8] = b"_=";
         let program = [BEFORE, text.get(at..until).unwrap_or_default()].concat();
         let mut ends = Vec::new();
-        self.parse.call(self.path(), &program, false, &mut |file| {
+        self.parse.module(self.path(), &program, &mut |file| {
             let Some(StmtKind::Expr(whole)) = file.body().iter().next().map(|it| it.kind()) else {
                 return;
             };

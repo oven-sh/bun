@@ -417,7 +417,6 @@ pub(crate) enum Branch {
 /// ```
 struct FormatJsxChainExpression<'a> {
     expression: Expr<'a>,
-    /// It's the operand after the `:`.
     branch: Branch,
 }
 

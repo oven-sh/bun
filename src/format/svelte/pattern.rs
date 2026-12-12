@@ -226,7 +226,7 @@ pub(crate) fn repeated_keys(
 ) -> Vec<(usize, usize)> {
     let mut keys = Vec::new();
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
-    parse.call(path_of(language), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         let Some(StmtKind::Fn(function)) = file.body().iter().next().map(|it| it.kind()) else {
             return;
         };
@@ -286,7 +286,7 @@ pub(crate) fn expand(
     }
     let program = [BEFORE_PATTERN, pattern, b"\n) {}"].concat();
     let mut expanded = None;
-    parse.call(path_of(language), &program, false, &mut |file| {
+    parse.module(path_of(language), &program, &mut |file| {
         if file.has_parse_errors() {
             return;
         }

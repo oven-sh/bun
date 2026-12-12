@@ -1,5 +1,6 @@
 //! Calls, their arguments and member accesses.
 
+use super::follow::Watched;
 use super::function::{ArrowOptions, ExprOptions, FunctionOptions, Grouped, Part};
 use super::*;
 use crate::text::CommentKind;
@@ -15,12 +16,12 @@ impl<'a> Emitter<'a, '_> {
     }
 
     pub(super) fn is_call_expression(&self, id: Id) -> bool {
-        self.kind(id) == K::Call && (self.is_javascript || !self.is_chain_root(id))
+        self.kind(id) == K::Call && (self.language.is_javascript() || !self.is_chain_root(id))
     }
 
     pub(super) fn is_member_expression(&self, id: Id) -> bool {
         matches!(self.kind(id), K::Dot | K::Index)
-            && (self.is_javascript || !self.is_chain_root(id))
+            && (self.language.is_javascript() || !self.is_chain_root(id))
     }
 
     pub(super) fn strip_non_null(&self, mut id: Id) -> Id {
@@ -55,7 +56,7 @@ impl<'a> Emitter<'a, '_> {
         }
         if matches!(self.kind(node.a), K::Dot | K::Index)
             && (!self.is_chain_root(node.a)
-                || (self.is_javascript && !self.needs_parentheses(node.a)))
+                || (self.language.is_javascript() && !self.needs_parentheses(node.a)))
         {
             return self.member_chain(id);
         }
@@ -232,7 +233,7 @@ impl<'a> Emitter<'a, '_> {
         count > 1
             && parent.kind == K::Call
             && parent.a == id
-            && (self.is_javascript || !self.is_chain_root(id))
+            && (self.language.is_javascript() || !self.is_chain_root(id))
             && (1..count).contains(&self.list(parent.c).len())
     }
 
@@ -283,7 +284,7 @@ impl<'a> Emitter<'a, '_> {
         if self.kind(call) == K::Call && self.is_long_curried_call(call) {
             return self.plain_arguments(call);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.group(|e| e.plain_arguments(call));
         }
         let start = self.f.reserve_tag();
@@ -353,7 +354,7 @@ impl<'a> Emitter<'a, '_> {
         if self.kind(call) == K::Call && self.is_long_curried_call(call) {
             return write(self, false);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.group(|e| write(e, false));
         }
         let start = self.f.reserve_tag();
@@ -564,10 +565,7 @@ impl<'a> Emitter<'a, '_> {
                 grouped,
                 assignment_layout: None,
             }),
-            _ => ExprOptions::Function(FunctionOptions {
-                caches: true,
-                is_grouped: false,
-            }),
+            _ => ExprOptions::Function(FunctionOptions::Cached),
         };
         let caches = match node.kind {
             K::Fn => {
@@ -582,17 +580,14 @@ impl<'a> Emitter<'a, '_> {
             }
             _ => false,
         };
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let options = match node.kind {
                 _ if !caches => ExprOptions::None,
                 K::Arrow => ExprOptions::Arrow(ArrowOptions {
                     grouped: Some(layout),
                     ..Default::default()
                 }),
-                _ => ExprOptions::Function(FunctionOptions {
-                    caches: false,
-                    is_grouped: true,
-                }),
+                _ => ExprOptions::Function(FunctionOptions::Grouped),
             };
             if caches && may_be_decorated_function(self.tree, call, argument) {
                 return self.give_up();
@@ -708,7 +703,8 @@ impl<'a> Emitter<'a, '_> {
                         continue;
                     }
                     let before = e.follow.forced_breaks;
-                    first_line = e.find_first_line(grouped, false, |e| e.expr(argument));
+                    let watched = Watched::Expanded { function: grouped };
+                    first_line = e.find_first_line(watched, |e| e.expr(argument));
                     breaks_in_grouped = e.follow.forced_breaks - before;
                 }
                 e.trailing_comma_after_arguments(call);
@@ -785,7 +781,7 @@ impl<'a> Emitter<'a, '_> {
         let start = self.f.elements().len();
         let needs_label = node.kind == K::Dot && self.may_need_label_of_object(id);
         match needs_label {
-            true if self.flat.is_on => return self.not_flat(),
+            true if self.flat.is_on() => return self.not_flat(),
             true => self.exactly(|e| e.expr(node.a)),
             false => self.expr(node.a),
         }
@@ -862,7 +858,7 @@ impl<'a> Emitter<'a, '_> {
                 return true;
             }
         }
-        let looks_through_chains = self.is_javascript || self.flavor == Flavor::Oxfmt;
+        let looks_through_chains = self.language.is_javascript() || self.flavor == Flavor::Oxfmt;
         let (mut child, mut is_on_left_edge) = (id, true);
         loop {
             if !looks_through_chains && self.is_chain_root(child) {

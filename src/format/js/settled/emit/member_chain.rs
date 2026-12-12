@@ -1,3 +1,4 @@
+use super::follow::Watched;
 use super::*;
 
 /// The head of the chain, then the node of each link.
@@ -214,7 +215,7 @@ impl Emitter<'_, '_> {
                     .any(|&it| matches!(self.kind(it), K::Fn | K::Arrow))
         };
         let has_function_argument = members.iter().any(has_function_argument);
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.follow_member_chain(&members, &ends, must_break, has_function_argument);
         }
         let mut formatted = SmallVec::<[Option<FormatElement>; 8]>::new();
@@ -278,7 +279,7 @@ impl Emitter<'_, '_> {
                     e.soft_line();
                     before_last = e.follow.forced_breaks;
                     first_line =
-                        e.find_first_line(NONE, true, |e| e.chain_links(members, from, to));
+                        e.find_first_line(Watched::Flat, |e| e.chain_links(members, from, to));
                 }
             });
             self.end_group();

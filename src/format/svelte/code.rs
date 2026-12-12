@@ -422,7 +422,7 @@ fn write_printed_text(
 #[cold]
 fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
     let mut error = None;
-    parse.call(b"dummy.ts", content, false, &mut |file| {
+    parse.module(b"dummy.ts", content, &mut |file| {
         error = prettier_rejection(file, TypesInJavaScript::Rejected);
     });
     error.map_or_else(

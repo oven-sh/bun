@@ -213,7 +213,7 @@ impl Emitter<'_, '_> {
                 break;
             };
             self.quasi(quasi.start + 1, end);
-            if self.flat.is_on {
+            if self.flat.is_on() {
                 self.flat_substitution(e);
                 continue;
             }
@@ -236,7 +236,7 @@ impl Emitter<'_, '_> {
 
     fn quasi(&mut self, start: u32, end: u32) {
         match self.is_flat() {
-            true if self.flat.is_following => self.text(self.slice(start, end)),
+            true if self.flat.is_following() => self.text(self.slice(start, end)),
             true => self.source(start, end),
             false => self.text(self.slice(start, end)),
         }

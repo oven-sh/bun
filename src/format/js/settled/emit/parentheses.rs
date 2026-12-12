@@ -1,6 +1,6 @@
+use super::super::tree::Side;
 use super::binary::{ADD, SHIFT, precedence, should_flatten};
 use super::*;
-use crate::js::settled::tree::Side;
 
 /// For an operand of `parent` that has an operator itself.
 pub(in super::super) fn operand_needs_parentheses(parent: T, op: T, side: Side) -> bool {
@@ -258,16 +258,11 @@ impl Emitter<'_, '_> {
             | K::Unary => true,
             K::Assign => is_cast && parent.a == id,
             K::Logical | K::Binary => {
-                is_cast
-                    || operand_needs_parentheses(
-                        parent.op,
-                        node.op,
-                        if parent.b == id {
-                            Side::Right
-                        } else {
-                            Side::Left
-                        },
-                    )
+                let side = match parent.b == id {
+                    true => Side::Right,
+                    false => Side::Left,
+                };
+                is_cast || operand_needs_parentheses(parent.op, node.op, side)
             }
             K::Dot | K::Index | K::Call | K::New => parent.a == id,
             _ => false,

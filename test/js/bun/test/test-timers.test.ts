@@ -226,12 +226,12 @@ describe.each([
   });
 });
 
-test("Bun.serve's Date header timer is not enrolled in fake timers", async () => {
+test("Bun.serve's Date header is not behind a fake timer", async () => {
   using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("hi") });
 
   jest.useFakeTimers();
   try {
-    // Accepting the connection arms the internal 1s Date header timer.
+    // The response formats the Date header.
     const res = await fetch(`http://127.0.0.1:${server.port}/`);
     await res.text();
 

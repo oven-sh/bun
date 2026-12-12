@@ -429,8 +429,15 @@ impl LoopWaker {
     pub fn wake(&self) {
         let loop_ = self.0.load(core::sync::atomic::Ordering::Acquire);
         if !loop_.is_null() {
-            // SAFETY: `set` took a loop that is never freed, and `us_wakeup_loop` is the entry point for other threads.
-            unsafe { c::us_wakeup_loop(loop_) };
+            // The wakeup is a `write` or a `mach_msg`. The code that a signal interrupts keeps its `errno`.
+            let errno = bun_core::ffi::errno_ptr();
+            // SAFETY: `errno_ptr` is this thread's `errno`. `set` took a loop that is never freed, and
+            // `us_wakeup_loop` is the entry point for other threads.
+            unsafe {
+                let interrupted = *errno;
+                c::us_wakeup_loop(loop_);
+                *errno = interrupted;
+            }
         }
     }
 }

@@ -1,4 +1,3 @@
-use super::NAME_OF_EXPORT_STAR;
 use super::summary::{StoredName, SummaryWalk, names_exports_of_inner_module};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
@@ -199,17 +198,15 @@ impl<'a> CallReader<'a, '_> {
         own.or_else(|| self.wrapped.helper_of_member(self.files, self.file, callee))
     }
 
-    /// `tslib_1.__exportStar`: the scan of the file finds out whether it is.
+    /// `tslib_1.__exportStar(require("./a"), exports)`: the scan of the file finds out whether it is.
     fn may_be_star_of_library(&self, callee: ExprId) -> bool {
         let hir = self.hir;
-        let Some((object, MemberKey::Name(name))) =
-            hir.member_key(hir.skip_type_assertions(callee))
+        let Some((object, MemberKey::Name(_))) = hir.member_key(hir.skip_type_assertions(callee))
         else {
             return false;
         };
         let object = hir.skip_type_assertions(object);
-        self.files.atoms.bytes(name) == NAME_OF_EXPORT_STAR
-            && matches!(hir[object].kind, ExprKind::Ident(_))
+        matches!(hir[object].kind, ExprKind::Ident(_))
             && matches!(self.bound.binding(object), Binding::Symbol(holder)
                 if self.bound.is_stable_binding(holder)
                     && matches!(self.bound.binding_initializer(hir, holder), BindingInitializer::Expression(loaded)

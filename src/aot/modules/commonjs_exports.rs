@@ -155,8 +155,6 @@ impl Creation {
     }
 }
 
-const NAME_OF_EXPORT_STAR: &[u8] = b"__exportStar";
-
 #[derive(Copy, Clone, Debug)]
 struct Star {
     module: ModuleRef,
@@ -1840,9 +1838,7 @@ impl Scan<'_, '_, '_> {
             return None;
         };
         let object = hir.skip_type_assertions(object);
-        if text.atoms.bytes(name) != NAME_OF_EXPORT_STAR
-            || !matches!(hir[object].kind, ExprKind::Ident(_))
-        {
+        if !matches!(hir[object].kind, ExprKind::Ident(_)) {
             return None;
         }
         let (library, site) = self.find_required_module(object)?;

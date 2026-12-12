@@ -6461,6 +6461,16 @@ pub enum RootFileNames<'a> {
     Unlisted(&'a dyn Fn(&mut dyn FnMut(&[u8])) -> Vec<Vec<u8>>),
 }
 
+/// What an import of a module says of `canHaveSyntheticDefault`.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum SyntheticDefaultUse {
+    Known(bool),
+    /// The properties of the type of an `export =` decide.
+    ByType {
+        asks_for_default: bool,
+    },
+}
+
 impl<'s> Files<'s> {
     /// Loads `roots` and every file reachable from them. The HIR and the side tables of a file are
     /// in the arena of the thread that loads it.
@@ -12034,7 +12044,7 @@ impl<'s> Files<'s> {
 
     fn find_disputed_synthetic_defaults(&mut self) {
         let mut uses = self.uses_of_synthetic_defaults();
-        let mut answers: FxHashMap<Sym, bool> = FxHashMap::default();
+        let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
         let disputing = uses
             .iter()
             .filter(|&&(value, _, answer)| *answers.entry(value).or_insert(answer) != answer);
@@ -12060,7 +12070,7 @@ impl<'s> Files<'s> {
 
     /// The value of each module that a namespace import or an `import()` names, the file, and whether the value has a
     /// synthetic default there. Empty if they can't disagree.
-    fn uses_of_synthetic_defaults(&self) -> Vec<(Sym, FileId, bool)> {
+    fn uses_of_synthetic_defaults(&self) -> Vec<(Sym, FileId, SyntheticDefaultUse)> {
         let mut found = Vec::new();
         // Most programs have nothing to dispute, so skip the walk over their imports.
         let calls_import_of_export_equals = |file: FileId| {
@@ -12104,12 +12114,36 @@ impl<'s> Files<'s> {
                         continue;
                     };
                     let value = self.module_value_before_cloning(module);
-                    let answer = self.synthetic_default((file, usage), module).is_some();
+                    let answer = self.synthetic_default_use((file, usage), module, value);
                     found.push((value, file, answer));
                 }
             }
         }
         found
+    }
+
+    fn synthetic_default_use(
+        &self,
+        usage: impl Usage,
+        module: Sym,
+        value: Sym,
+    ) -> SyntheticDefaultUse {
+        let is_typed = SymFlags::VARIABLE | SymFlags::PROPERTY | SymFlags::CLASS | SymFlags::ALIAS;
+        if self.export(module, known::export_equals).is_none()
+            || !self.flags(value).intersects(is_typed)
+        {
+            return SyntheticDefaultUse::Known(self.synthetic_default(usage, module).is_some());
+        }
+        let (mut asks_type, mut asks_for_default) = (false, false);
+        let answer = self.synthetic_default_with(usage, module, &mut |name| {
+            asks_type = true;
+            asks_for_default |= name == known::default;
+            None
+        });
+        match asks_type {
+            true => SyntheticDefaultUse::ByType { asks_for_default },
+            false => SyntheticDefaultUse::Known(answer.is_some()),
+        }
     }
 
     fn find_aliases_from_nested_export_collisions(&self) -> Vec<(Sym, FileId)> {

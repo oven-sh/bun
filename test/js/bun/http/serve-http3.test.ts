@@ -75,6 +75,7 @@ function serveFixture(dir: string, { http1 = true } = {}) {
         await Bun.sleep(0);
         return new Response(before + "|" + req.params.id);
       },
+      "/status-route": new Response(null, { status: 204 }),
       "/static": new Response("from-static-route", {
         headers: { "content-type": "text/plain", etag: '"v1"' },
       }),
@@ -335,9 +336,15 @@ describe.concurrent("Bun.serve HTTP/3", () => {
 
   test("204 with no body", async () => {
     await withServer(async port => {
-      const res = await fetchH3(port, "/status");
-      expect(res.status).toBe(204);
-      expect(await res.text()).toBe("");
+      for (const method of ["GET", "HEAD"]) {
+        for (const path of ["/status", "/status-route"]) {
+          const res = await fetchH3(port, path, { method });
+          expect(res.status).toBe(204);
+          // RFC 9110 8.6
+          expect(res.headers.get("content-length")).toBeNull();
+          expect(await res.text()).toBe("");
+        }
+      }
     });
   });
 

@@ -182,6 +182,8 @@ export async function findPlacesThatOweCheck(buildFolder: string, llvm: string) 
       .some(
         ([kind, why]) =>
           (kind === "maythrow" && why.startsWith("declares a ThrowScope")) ||
+          // The scope is behind a lambda, and a lambda has no summary.
+          (kind !== "nothrow" && why.startsWith("calls JSC::callWithCopyForThreads")) ||
           (kind !== "nothrow" && reachesScope(/^calls (.+?) at /.exec(why)?.[1], depth + 1)),
       );
     answers.set(name, answer);

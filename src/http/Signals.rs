@@ -1,16 +1,12 @@
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[derive(Default, Clone, Copy)]
-pub struct Signals {
-    // Non-owning pointers into a `Store` held by the caller (BACKREF per
-    // PORTING.md); the `Store` outlives every `Signals` derived from it.
-    pub header_progress: Option<NonNull<AtomicBool>>,
-    pub response_body_streaming: Option<NonNull<AtomicBool>>,
-    pub aborted: Option<NonNull<AtomicBool>>,
-    pub cert_errors: Option<NonNull<AtomicBool>>,
-    pub body_unread: Option<NonNull<AtomicBool>>,
-    pub body_receive_mode: Option<NonNull<AtomicU8>>,
+pub struct Signals<'a> {
+    pub header_progress: Option<&'a AtomicBool>,
+    pub aborted: Option<&'a AtomicBool>,
+    pub cert_errors: Option<&'a AtomicBool>,
+    pub body_unread: Option<&'a AtomicBool>,
+    pub body_receive_mode: Option<&'a AtomicU8>,
 }
 
 /// Receive backpressure high-water mark: bytes no consumer has taken, on either side of the
@@ -46,47 +42,24 @@ impl BodyReceiveMode {
     }
 }
 
-impl Signals {
-    /// Resolve `field` to a [`BackRef`] over its `AtomicBool` slot, if wired.
-    ///
-    /// Centralises the back-reference upgrade so [`get`]/[`store`] are
-    /// unsafe-free. Every non-None pointer here was created via
-    /// `NonNull::from(&store.<field>)` in `Store::to` (or an equivalent
-    /// caller-side `NonNull::from(&signal_store.<field>)`); the BACKREF
-    /// invariant — the `Store` outlives every `Signals` derived from it — is
-    /// exactly the [`bun_ptr::BackRef`] contract, so the safe `From<NonNull>`
-    /// + `Deref` path applies. `AtomicBool` is `Sync` interior-mutable, so a
-    /// shared `&` (via `BackRef::Deref`) suffices for both load and store.
-    ///
-    /// [`BackRef`]: bun_ptr::BackRef
+impl Signals<'_> {
     #[inline]
-    fn slot(&self, field: Field) -> Option<bun_ptr::BackRef<AtomicBool>> {
-        let ptr: NonNull<AtomicBool> = match field {
+    fn slot(&self, field: Field) -> Option<&AtomicBool> {
+        match field {
             Field::HeaderProgress => self.header_progress,
-            Field::ResponseBodyStreaming => self.response_body_streaming,
             Field::Aborted => self.aborted,
             Field::CertErrors => self.cert_errors,
             Field::BodyUnread => self.body_unread,
-        }?;
-        Some(bun_ptr::BackRef::from(ptr))
+        }
     }
 
     pub(crate) fn get(self, field: Field) -> bool {
         self.slot(field).is_some_and(|a| a.load(Ordering::Relaxed))
     }
 
-    /// Store `value` into the named signal slot if present. No-op when the
-    /// slot is `None`.
-    pub(crate) fn store(self, field: Field, value: bool, ordering: Ordering) {
-        if let Some(a) = self.slot(field) {
-            a.store(value, ordering);
-        }
-    }
-
     #[inline]
     pub(crate) fn is_receive_paused(self) -> bool {
         self.body_receive_mode
-            .map(bun_ptr::BackRef::from)
             .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Paused as u8)
     }
 
@@ -94,7 +67,6 @@ impl Signals {
     #[inline]
     pub(crate) fn wants_whole_body(self) -> bool {
         self.body_receive_mode
-            .map(bun_ptr::BackRef::from)
             .is_none_or(|a| a.load(Ordering::Acquire) == BodyReceiveMode::BufferAll as u8)
     }
 
@@ -102,30 +74,26 @@ impl Signals {
     #[inline]
     pub(crate) fn is_body_abandoned(self) -> bool {
         self.body_receive_mode
-            .map(bun_ptr::BackRef::from)
             .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Abandoned as u8)
     }
 
     /// `Unclaimed -> Paused`: a whole body waits for the consumer, which resumes the transport.
     #[inline]
     pub(crate) fn hold_for_consumer(self) -> bool {
-        self.body_receive_mode
-            .map(bun_ptr::BackRef::from)
-            .is_some_and(|a| {
-                a.compare_exchange(
-                    BodyReceiveMode::Unclaimed as u8,
-                    BodyReceiveMode::Paused as u8,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            })
+        self.body_receive_mode.is_some_and(|a| {
+            a.compare_exchange(
+                BodyReceiveMode::Unclaimed as u8,
+                BodyReceiveMode::Paused as u8,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        })
     }
 }
 
 pub struct Store {
     pub header_progress: AtomicBool,
-    pub response_body_streaming: AtomicBool,
     pub aborted: AtomicBool,
     pub cert_errors: AtomicBool,
     /// The program has the response and isn't reading its body. Whoever changes it schedules a resume.
@@ -137,7 +105,6 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             header_progress: AtomicBool::new(false),
-            response_body_streaming: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             cert_errors: AtomicBool::new(false),
             body_unread: AtomicBool::new(false),
@@ -155,20 +122,19 @@ impl Store {
         }
     }
 
-    pub fn to(&mut self) -> Signals {
+    pub fn to(&self) -> Signals<'_> {
         Signals {
-            header_progress: Some(NonNull::from(&self.header_progress)),
-            response_body_streaming: Some(NonNull::from(&self.response_body_streaming)),
-            aborted: Some(NonNull::from(&self.aborted)),
-            cert_errors: Some(NonNull::from(&self.cert_errors)),
-            body_unread: Some(NonNull::from(&self.body_unread)),
+            header_progress: Some(&self.header_progress),
+            aborted: Some(&self.aborted),
+            cert_errors: Some(&self.cert_errors),
+            body_unread: Some(&self.body_unread),
             body_receive_mode: None,
         }
     }
 
-    pub fn to_with_backpressure(&mut self) -> Signals {
+    pub fn to_with_backpressure(&self) -> Signals<'_> {
         Signals {
-            body_receive_mode: Some(NonNull::from(&self.body_receive_mode)),
+            body_receive_mode: Some(&self.body_receive_mode),
             ..self.to()
         }
     }
@@ -240,7 +206,6 @@ impl Store {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     HeaderProgress,
-    ResponseBodyStreaming,
     Aborted,
     CertErrors,
     BodyUnread,

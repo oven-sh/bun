@@ -129,11 +129,11 @@ pub(super) struct Inbound {
 pub(crate) struct QuicStream {
     /// MUST stay the first field — see `node_quic_shim.c`.
     vtable: *const lsquic::NqVtable,
-    /// `None` while pending or closed: `on_stream_close` clears it before lsquic frees the stream.
-    raw: Cell<Option<lsquic::Stream>>,
+    /// Empty while pending or closed: `on_stream_close` clears it before lsquic frees the stream.
+    raw: lsquic::HandleCell<lsquic::Stream>,
     /// Owning session (raw pointer; the JS-side Strong keeps it alive).
     session: Cell<*mut QuicSession>,
-    key: Key,
+    pub(super) key: Key,
     session_js: JsCell<Option<Strong>>,
     pub(crate) this_value: JsCell<JsRef>,
     state: Cell<*mut StreamState>,
@@ -142,7 +142,7 @@ pub(crate) struct QuicStream {
     inbound: JsCell<Inbound>,
     wakeup: JsCell<Option<Strong>>,
     peer_stop_sending_code: Cell<Option<u64>>,
-    /// The codes of resetStream() and stopSending() calls made before the stream opened. bind_raw() applies them.
+    /// The codes of resetStream() and stopSending() calls made before the stream opened. on_open() applies them.
     reset_at_open: Cell<Option<u64>>,
     stop_sending_at_open: Cell<Option<u64>>,
     /// `open_stream` returned before lsquic opened the stream.
@@ -167,10 +167,7 @@ pub(crate) struct QuicStream {
 
 impl Drop for QuicStream {
     fn drop(&mut self) {
-        if let Some(s) = self.ls() {
-            // SAFETY: null is always a valid stream ctx; the shim skips on null.
-            unsafe { s.set_ctx(null_mut()) };
-        }
+        self.raw.detach();
     }
 }
 
@@ -181,12 +178,10 @@ impl QuicStream {
         session: &'a QuicSession,
         key: Key,
         session_handle: JSValue,
-        raw: Option<lsquic::Stream>,
     ) -> JsResult<(&'a QuicStream, JSValue)> {
-        // `bind_raw` sets `raw` after the allocations below succeed.
         let stream = QuicStream {
             vtable,
-            raw: Cell::new(None),
+            raw: lsquic::HandleCell::empty(),
             session: Cell::new(core::ptr::from_ref(session).cast_mut()),
             key,
             session_js: JsCell::new(Some(Strong::create(session_handle, global))),
@@ -254,14 +249,10 @@ impl QuicStream {
             s.pending = 1;
             s.high_water_mark = DEFAULT_HIGH_WATER_MARK;
         });
-        if let Some(raw) = raw {
-            this.bind_raw(raw);
-        }
         Ok((this, handle))
     }
 
-    fn bind_raw(&self, s: lsquic::Stream) {
-        self.raw.set(Some(s));
+    fn on_open(&self, s: &lsquic::Stream) {
         let id = s.id() as i64;
         self.with_state(|st| {
             st.id = id;
@@ -321,14 +312,15 @@ impl QuicStream {
         // SAFETY: see doc comment.
         (!p.is_null()).then(|| unsafe { &*p })
     }
-    fn ls(&self) -> Option<lsquic::Stream> {
+    /// The result must not be used after a call that drives the engine.
+    fn ls(&self) -> Option<&lsquic::Stream> {
         self.raw.get()
     }
 
     /// Sends one header block, or skips a `frameless` one. Returns true if the stream accepted it.
     fn put_header_block(
         &self,
-        s: lsquic::Stream,
+        s: &lsquic::Stream,
         bytes: &[u8],
         count: c_int,
         eos: bool,
@@ -351,12 +343,12 @@ impl QuicStream {
     }
 
     /// lsquic can only queue a HEADERS frame behind sent data if the stream has flow-control credit for the frame's own header.
-    fn must_wait_for_credit(&self, s: lsquic::Stream, frameless: bool) -> bool {
+    fn must_wait_for_credit(&self, s: &lsquic::Stream, frameless: bool) -> bool {
         !frameless && self.headers_sent.get() && s.write_avail() == 0
     }
 
     /// Sends the queued header blocks in order. Returns true if the stream needs a write event, to flush a block or to get credit for the next one.
-    fn send_pending_headers(&self, s: lsquic::Stream) -> bool {
+    fn send_pending_headers(&self, s: &lsquic::Stream) -> bool {
         let mut want_write = false;
         while let Some(&(_, _, _, frameless)) = self.pending_headers.get().first() {
             if self.must_wait_for_credit(s, frameless) {
@@ -661,7 +653,7 @@ impl QuicStream {
     }
 
     /// Resets an HTTP/3 stream whose message can't be sent.
-    fn fail_message(&self, s: lsquic::Stream) {
+    fn fail_message(&self, s: &lsquic::Stream) {
         s.reset(H3_INTERNAL_ERROR);
         s.stop_sending(H3_INTERNAL_ERROR);
         self.mark_reset(H3_INTERNAL_ERROR);
@@ -733,7 +725,7 @@ impl QuicStream {
         }
     }
 
-    fn send_fin(&self, s: lsquic::Stream) {
+    fn send_fin(&self, s: &lsquic::Stream) {
         s.shutdown(1);
         self.wrote_to_lsquic.set(true);
         self.discard_outbound();
@@ -744,7 +736,7 @@ impl QuicStream {
     }
 
     /// lsquic only gives a write event to a stream with flow-control credit, and a FIN needs none (RFC 9000 §4.1).
-    fn request_write(&self, s: lsquic::Stream) {
+    fn request_write(&self, s: &lsquic::Stream) {
         let bare_fin = {
             let out = self.outbound.get();
             out.end == PendingEnd::Fin && out.data.is_empty()
@@ -793,11 +785,7 @@ impl QuicStream {
         // Clear lsquic's stream-ctx before dropping the wrapper Strong:
         // lsquic's `on_close` (and `on_reset`) can fire after this object is
         // GC'd; the shim skips when ctx is null.
-        if let Some(s) = self.ls() {
-            // SAFETY: null is always a valid stream ctx; the shim skips on null.
-            unsafe { s.set_ctx(null_mut()) };
-        }
-        self.raw.set(None);
+        self.raw.detach();
         // SAFETY: streams are kept alive by their wrapper Strong; the
         // session is alive (session_js Strong still held below).
         let session = self.session.replace(null_mut());
@@ -829,9 +817,9 @@ impl QuicStream {
 
     /// Replaces `on_stream_close` after `QuicEndpoint::detach_for_finalize`.
     /// SAFETY: as `on_stream_close`.
-    pub(super) unsafe extern "C" fn on_close_detached(&self, _s: &lsquic::lsquic_stream) {
+    pub(super) unsafe extern "C" fn on_close_detached(&self, _s: &lsquic::Stream) {
         // `session` may be freed, so only touch `raw`.
-        self.raw.set(None);
+        self.raw.clear();
     }
 
     pub(crate) fn get_reader<'a>(&self, this_value: JsWrapper<'a, Self>) -> JsWrapper<'a, Self> {
@@ -1006,7 +994,7 @@ impl QuicStream {
             if let Some(s) = self.ls() {
                 let deferred = self
                     .session_ref()
-                    .is_some_and(|session| session.has_deferred_abort(s.raw()));
+                    .is_some_and(|session| session.has_deferred_abort(s));
                 if !deferred {
                     let send_ended = write_done || self.outbound.get().end != PendingEnd::None;
                     if code != 0 || !send_ended {
@@ -1125,7 +1113,8 @@ impl QuicStream {
                     s.reset(code);
                 }
             } else if let Some(session) = self.session_ref() {
-                session.defer_stream_abort(s, reset, stop);
+                // SAFETY: unchecked invariant: the stream is not closed while its abort is deferred.
+                unsafe { session.defer_stream_abort(s, reset, stop) };
                 session.schedule_process();
             }
         }
@@ -1236,44 +1225,41 @@ fn error_code_arg(value: JSValue) -> u64 {
     }
 }
 
-/// SAFETY: `s` is on a conn of ours. lsquic makes the result its ctx, and calls `on_stream_close` before it frees `s`.
+/// SAFETY: lsquic makes the result the ctx of `s`, and calls `on_stream_close` before it frees `s`.
 pub(super) unsafe extern "C" fn on_new_stream(
-    _owner: Option<&super::QuicEndpoint>,
-    s: Option<&lsquic::lsquic_stream>,
+    session: &QuicSession,
+    s: &lsquic::Stream,
 ) -> *mut QuicStream {
-    let Some(s) = s else {
-        return null_mut();
-    };
-    // SAFETY: the copy a `QuicStream` keeps is cleared before lsquic frees the stream
-    // (`on_stream_close`, `on_close_detached`, `teardown`).
-    let stream = unsafe { lsquic::Stream::from_ref(s) };
-    let ctx = lsquic::lsquic_conn_get_ctx(lsquic::lsquic_stream_conn(s));
-    // SAFETY: the conn-ctx is null or the QuicSession (set at connect/on_new_conn).
-    let Some(session) = (unsafe { ctx.cast::<QuicSession>().as_ref() }) else {
-        return null_mut();
-    };
-    let id = stream.id();
+    let id = s.id();
     let is_local = (id & 1 == 0) != session.is_server();
+    let qs = if is_local {
+        let Some(qs) = session.take_pending_local_stream(id & STREAM_ID_UNI_BIT as u64 != 0) else {
+            s.shutdown_internal();
+            return null_mut();
+        };
+        // SAFETY: pending streams are kept alive by their wrapper Strong.
+        unsafe { &*qs }
+    } else {
+        let Some(qs) = session.create_remote_stream() else {
+            return null_mut();
+        };
+        qs
+    };
+    // SAFETY: an `on_stream_close` callback clears `raw`. Unchecked invariant: see `QuicStream::ls`.
+    unsafe { qs.raw.set(s) };
+    qs.on_open(s);
     if is_local {
-        if let Some(qs) = session.take_pending_local_stream(id & STREAM_ID_UNI_BIT as u64 != 0) {
-            // SAFETY: pending streams are kept alive by their wrapper Strong.
-            let pending = unsafe { &*qs };
-            pending.bind_raw(stream);
-            session.push_event(SessionEvent::StreamReady {
-                stream: pending.key,
-                remote: false,
-            });
-            return qs;
-        }
-        stream.shutdown_internal();
-        return null_mut();
+        session.push_event(SessionEvent::StreamReady {
+            stream: qs.key,
+            remote: false,
+        });
+    } else {
+        session.on_remote_stream(qs, id);
     }
-    session.on_remote_stream(stream)
+    core::ptr::from_ref(qs).cast_mut()
 }
 
-pub(super) extern "C" fn on_stream_read(qs: &QuicStream, s: &lsquic::lsquic_stream) {
-    // SAFETY: the handle is not kept past this lsquic callback.
-    let stream = unsafe { lsquic::Stream::from_ref(s) };
+pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream) {
     // Returns false if a malformed header block reset the stream.
     let claim_header_sets = || -> bool {
         while let Some(hset) = stream.take_header_set() {
@@ -1401,15 +1387,15 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, s: &lsquic::lsquic_stre
 }
 
 impl QuicStream {
-    pub(super) extern "C" fn on_stream_write(&self, _s: &lsquic::lsquic_stream) {
+    pub(super) extern "C" fn on_stream_write(&self, _s: &lsquic::Stream) {
         self.drain_outbound();
     }
 
     /// SAFETY: lsquic makes no more callbacks for the stream, which it frees after this one.
-    pub(super) unsafe extern "C" fn on_stream_close(&self, _s: &lsquic::lsquic_stream) {
+    pub(super) unsafe extern "C" fn on_stream_close(&self, _s: &lsquic::Stream) {
         self.unfinished_at_close
             .set(self.ls().is_some_and(|s| !s.is_finished()));
-        self.raw.set(None);
+        self.raw.clear();
         if let Some(session) = self.session_ref() {
             session.push_event(SessionEvent::StreamClosed { stream: self.key });
         }

@@ -166,6 +166,18 @@ fn has_fence(text: &[u8]) -> bool {
     lines(text).any(|line| starts_with_fence(strings::trim_unicode_whitespace_start(line)))
 }
 
+/// Splits `text` before the line at `index`.
+fn split_at_line(text: &[u8], index: usize) -> (&[u8], &[u8]) {
+    if index == 0 {
+        return (b"", text);
+    }
+    let mut breaks = (text.iter().enumerate()).filter(|(_, byte)| **byte == b'\n');
+    match breaks.nth(index - 1) {
+        Some((at, _)) => (&text[..at], &text[at + 1..]),
+        None => (text, b""),
+    }
+}
+
 /// The text after the fence that `line` starts with.
 fn fence_language(line: &[u8]) -> &[u8] {
     strings::trim_unicode_whitespace(trim_start_matches(line, |c| c == '`' || c == '~'))
@@ -237,17 +249,9 @@ fn push_default(out: &mut Vec<u8>, value: &[u8]) {
 impl JsdocFormatter<'_> {
     pub(super) fn format_example_tag(&mut self, normalized_kind: &[u8], tag: JSDocTag<'_>) {
         let raw_text = tag.comment().parsed_preserving_whitespace();
-        // It's indented once it's formatted.
-        let dedented;
-        let code = strings::trim_unicode_whitespace(
-            match trim_start_matches(&raw_text, |c| c == ' ').strip_prefix(b"\n") {
-                Some(rest) => {
-                    dedented = dedent_code(rest);
-                    &dedented
-                }
-                None => &raw_text,
-            },
-        );
+        let text = trim_start_matches(&raw_text, |c| c == ' ');
+        let is_on_next_line = text.starts_with(b"\n");
+        let code = strings::trim_unicode_whitespace(text);
         let out = self.content_lines.begin_line();
         out.push(b'@');
         out.extend_from_slice(normalized_kind);
@@ -259,10 +263,15 @@ impl JsdocFormatter<'_> {
             out.extend_from_slice(b" <caption>");
             out.extend_from_slice(&rest[..end + END.len()]);
             let rest = &rest[end + END.len()..];
-            let rest = dedent_code(rest.strip_prefix(b"\n").unwrap_or(rest));
-            return self.format_example_code(strings::trim_unicode_whitespace(&rest));
+            return self.format_example_code(rest.strip_prefix(b"\n").unwrap_or(rest), true);
         }
-        self.format_example_code(code);
+        self.format_example_code(
+            match is_on_next_line {
+                true => text,
+                false => code,
+            },
+            is_on_next_line,
+        );
     }
 
     /// Pushes the lines of formatted code. Lines inside a template literal aren't indented.
@@ -279,8 +288,14 @@ impl JsdocFormatter<'_> {
     }
 
     fn push_raw_code_lines(&mut self, code: &[u8], indent: &[u8]) {
+        let mut tracker = TemplateTracker::default();
         for line in lines(code) {
-            let content = if self.options.keep_unparsable_example_indent {
+            // The indentation can be part of another language.
+            let is_in_other_language = tracker.is_in_other_language;
+            tracker.is_outside_in_text(line);
+            let content = if strings::is_all_unicode_whitespace(line) {
+                b""
+            } else if self.options.keep_unparsable_example_indent || is_in_other_language {
                 line
             } else {
                 strings::trim_unicode_whitespace(line)
@@ -293,36 +308,52 @@ impl JsdocFormatter<'_> {
         }
     }
 
-    fn format_example_code(&mut self, code: &[u8]) {
+    /// If `should_dedent`, the lines of `text` don't keep the indentation that they share.
+    fn format_example_code(&mut self, text: &[u8], should_dedent: bool) {
+        // All lines of these are indented once they're formatted..
+        let code = match should_dedent {
+            true => Cow::Owned(dedent_lines(text, usize::MAX)),
+            false => Cow::Borrowed(text),
+        };
+        let code = strings::trim_unicode_whitespace(&code);
+        // .. but not the lines in a template literal if they're JavaScript.
+        let js = match should_dedent {
+            true => Cow::Owned(dedent_code(text)),
+            false => Cow::Borrowed(text),
+        };
+        let js = strings::trim_unicode_whitespace(&js);
         if code.is_empty() {
             return;
         }
         // Three backticks also parse as JavaScript, so check for fences first.
-        if let Some((first_line, rest)) = strings::split_once_char(code, b'\n')
-            && starts_with_fence(first_line)
-        {
-            // The last line that starts with such a fence.
-            let mut closing = None;
-            let mut start = 0;
-            for line in strings::split(rest, b"\n") {
-                if strings::trim_unicode_whitespace_start(line).starts_with(&first_line[..3]) {
-                    closing = Some(start);
-                }
-                start += line.len() + 1;
-            }
-            if let Some(closing) = closing {
-                let inner_code = &rest[..closing];
-                return self.format_example_fenced_block(
-                    first_line,
-                    inner_code.strip_suffix(b"\n").unwrap_or(inner_code),
-                    strings::trim_unicode_whitespace(&rest[closing..]),
-                );
-            }
+        let (first_line, rest) =
+            strings::split_once_char(code, b'\n').unwrap_or((code, b"".as_slice()));
+        // The last line that starts with such a fence.
+        let closing = match starts_with_fence(first_line) {
+            true => lines(rest)
+                .enumerate()
+                .filter(|(_, line)| {
+                    strings::trim_unicode_whitespace_start(line).starts_with(&first_line[..3])
+                })
+                .map(|(index, _)| index)
+                .last(),
+            false => None,
+        };
+        if let Some(closing) = closing {
+            let js_rest = strings::split_once_char(js, b'\n').map_or(b"".as_slice(), |it| it.1);
+            let (inner_code, closing_fence_and_rest) = split_at_line(rest, closing);
+            return self.format_example_fenced_block(
+                first_line,
+                inner_code,
+                split_at_line(js_rest, closing).0,
+                // A template literal in the code can keep the lines from being dedented.
+                &dedent_lines(closing_fence_and_rest, usize::MAX),
+            );
         }
         let indent = self.code_indent();
         let effective_width = self.wrap_width.saturating_sub(self.code_indent_width());
         // Text that isn't code can still parse as code. In that case the output has many more lines than the input.
-        match format_embedded_js(code, effective_width, self.format_options)
+        match format_embedded_js(js, effective_width, self.format_options)
             .filter(|formatted| lines(formatted).count() <= lines(code).count() * 2 + 1)
         {
             Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
@@ -334,6 +365,7 @@ impl JsdocFormatter<'_> {
         &mut self,
         lang_line: &[u8],
         inner_code: &[u8],
+        inner_js: &[u8],
         closing_fence_and_rest: &[u8],
     ) {
         let indent = self.code_indent();
@@ -344,7 +376,7 @@ impl JsdocFormatter<'_> {
                 // The indentation can be part of the language.
                 self.push_lines_with_indent(inner_code, indent);
             } else {
-                match format_embedded_js(inner_code, effective_width, self.format_options) {
+                match format_embedded_js(inner_js, effective_width, self.format_options) {
                     Some(formatted) => self.push_formatted_code_lines(&formatted, indent),
                     None => self.push_raw_code_lines(inner_code, indent),
                 }

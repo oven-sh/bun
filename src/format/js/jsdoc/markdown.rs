@@ -358,23 +358,24 @@ impl<'a> Serializer<'a> {
         match node.kind {
             Kind::Text | Kind::Html => out.extend_from_slice(self.str(node.value)),
             Kind::Emphasis => {
-                // `_` next to a letter doesn't delimit emphasis.
+                let mut content = Vec::new();
+                self.collect_children(id, &mut content, inside_link);
+                // `_` next to a letter or another `_` doesn't delimit emphasis.
                 let is_part_of_word = |char: Option<(char, usize)>| {
                     char.is_some_and(|(char, _)| char.is_alphanumeric() || char == '_')
                 };
-                let before = self.source.get(..node.start as usize).unwrap_or_default();
-                let after = self.source.get(node.end as usize..).unwrap_or_default();
-                // Nor does it next to another `_`.
-                let content = (node.start as usize + 1)..(node.end as usize).saturating_sub(1);
-                let content = self.source.get(content).unwrap_or_default();
-                match is_part_of_word(last_char(before))
-                    || is_part_of_word(first_char(after))
+                let next = self.node(node.next).filter(|it| it.kind == Kind::Text);
+                let marker = match is_part_of_word(last_char(out))
+                    || next.is_some_and(|it| is_part_of_word(first_char(self.str(it.value))))
                     || content.starts_with(b"_")
                     || content.ends_with(b"_")
                 {
-                    true => wrapped(b"*", out),
-                    false => wrapped(b"_", out),
-                }
+                    true => b'*',
+                    false => b'_',
+                };
+                out.push(marker);
+                out.extend_from_slice(&content);
+                out.push(marker);
             }
             Kind::Strong => wrapped(b"**", out),
             Kind::Delete => wrapped(b"~~", out),

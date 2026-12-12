@@ -951,6 +951,60 @@ function f(a) {}
 `,
     ],
     [
+      "a backtick in the text after an example's code isn't the start of a template literal",
+      `/**
+ * @example
+ * \`\`\`js
+ * a();
+ * \`\`\`
+ * See \`foo
+ * bar\` here.
+ */
+function f() {}
+
+/**
+ * @example
+ * The config.
+ * \`\`\`yaml
+ * a:
+ *   b: 1
+ * \`\`\`
+ */
+function g() {}
+`,
+      `/**
+ * @example
+ *   \`\`\`js
+ *   a();
+ *   \`\`\`
+ *   See \`foo
+ *   bar\` here.
+ */
+function f() {}
+
+/**
+ * @example
+ *   The config.
+ *   \`\`\`yaml
+ *   a:
+ *     b: 1
+ *   \`\`\`
+ */
+function g() {}
+`,
+    ],
+    [
+      "nested emphasis",
+      `/**
+ * Use ___a___ and *b __c__*
+ */
+function f() {}
+`,
+      `/** Use _**a**_ and _b **c**_ */
+function f() {}
+`,
+    ],
+    [
       "a backtick in another language isn't the start of a template literal",
       `/**
  * @example

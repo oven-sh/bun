@@ -670,6 +670,11 @@ impl View<'_> {
     /// may have found some of that.
     fn hide_commits_of_later_files(&self, file: FileId) -> bool {
         self.hide_since_last_commit(file.0);
+        self.may_have_found_commits_of_later_files(file)
+    }
+
+    /// True if this visit of `file` may have found there what the tasks of later files stored.
+    fn may_have_found_commits_of_later_files(&self, file: FileId) -> bool {
         let ranks = self.numbers.ranks.lock();
         let seen = ranks.iter().take(self.snapshot_of(file) as usize + 1);
         !self.has_hidden_since_pinned.get() && seen.max() > Some(&self.rank.get())
@@ -1170,6 +1175,14 @@ impl<'s> Checker<'_, 's> {
             self.task.discard_until_recheck();
         }
         self.discard_task_unless_first();
+    }
+
+    /// True if `discard_task_unless_it_sees_earlier_visits` keeps the task.
+    pub(super) fn sees_earlier_visits(&self, file: FileId) -> bool {
+        let may_see_later_visits =
+            (self.task.view()).is_some_and(|view| view.may_have_found_commits_of_later_files(file));
+        self.task.is_trusted()
+            || !may_see_later_visits && self.is_task_first_at(self.stack.len().saturating_sub(1))
     }
 
     /// Call where the check of a file only reports something if it's evaluated at that point. A task that finds a result that

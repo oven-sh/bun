@@ -1515,6 +1515,7 @@ impl<'s> Program<'s> {
             iterations_asked: Default::default(),
             generators_compared: Vec::new(),
             has_ordered_member_types: false,
+            may_lack_requests: false,
             reported_iteration_requests: Vec::new(),
             iife_resolving: Vec::new(),
             any_signature_reads: 0,
@@ -2854,6 +2855,9 @@ pub struct Checker<'p, 's> {
     generators_compared: Vec<(FileId, FnId, u32)>,
     /// `is_asked_no_earlier` has answered from the three during the visit.
     has_ordered_member_types: bool,
+    /// `finds_nothing_more` has tried something during the visit. So the three may have more or fewer requests than if
+    /// the file is checked behind the earlier files.
+    may_lack_requests: bool,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,

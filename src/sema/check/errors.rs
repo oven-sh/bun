@@ -441,6 +441,7 @@ impl Checker<'_, '_> {
         self.iterations_asked.clear();
         self.generators_compared.clear();
         self.has_ordered_member_types = false;
+        self.may_lack_requests = false;
         if let Some(previous) = self.task.file
             && previous != file
             && self.files().module(previous).is_leaf

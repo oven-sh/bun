@@ -486,10 +486,9 @@ describe("Bun.Terminal", () => {
     });
 
     test.skipIf(isWindows)("NaN clamps to tcflag_t max, same as Infinity", async () => {
-      // Assigning NaN must clamp to the same value as Infinity (tcflag_t::MAX),
-      // matching the reference `@max(0, @min(num, max))` semantics. The kernel
-      // may mask some bits per field, so compare NaN against Infinity rather
-      // than a hard-coded constant.
+      // Assigning NaN must clamp to the same value as Infinity (tcflag_t::MAX).
+      // The kernel may mask some bits per field, so compare NaN against Infinity
+      // rather than a hard-coded constant.
       await using terminal = new Bun.Terminal({ cols: 80, rows: 24 });
 
       for (const prop of ["inputFlags", "outputFlags", "localFlags", "controlFlags"] as const) {
@@ -499,6 +498,49 @@ describe("Bun.Terminal", () => {
         const fromNaN = terminal[prop];
         expect({ prop, fromNaN }).toEqual({ prop, fromNaN: fromInfinity });
         expect(fromNaN).toBeGreaterThan(0);
+      }
+    });
+
+    // The macOS kernel sets and clears PENDIN in c_lflag on its own.
+    const withoutPendin = (flags: number) => flags - (flags & 0x20000000);
+
+    test.skipIf(isWindows)("`|=` and `&=` work when the result has bit 31", async () => {
+      await using terminal = new Bun.Terminal({});
+
+      // Bit 31 is a flag in one word: CRTSCTS in c_cflag on Linux, NOFLSH in c_lflag on macOS.
+      const prop = isLinux ? "controlFlags" : "localFlags";
+      const X = isLinux ? 0x400 : 0x8; // HUPCL in c_cflag, ECHO in c_lflag
+      const BIT31 = 0x80000000;
+      const flags = withoutPendin(terminal[prop]);
+
+      // A bitwise operator returns a signed 32-bit number, so each assigned value is negative.
+      terminal[prop] |= BIT31;
+      expect(withoutPendin(terminal[prop])).toBe(flags + BIT31);
+      terminal[prop] &= ~X;
+      expect(withoutPendin(terminal[prop])).toBe(flags + BIT31 - X);
+      terminal[prop] |= X;
+      expect(withoutPendin(terminal[prop])).toBe(flags + BIT31);
+    });
+
+    test.skipIf(isWindows)("a negative value writes the same word as `value >>> 0`", async () => {
+      await using terminal = new Bun.Terminal({});
+
+      // What a bitwise operator returns when bit 31 is set.
+      const int32 = [-1, -2, ~8, -0x80000000, -2147483457];
+      // Not a signed 32-bit integer. `>>> 0` of the last three is 0.
+      const other = [-1.5, -2147483649, -4294967297, -4294967304, -0.5, -4294967296, -Infinity];
+
+      for (const prop of ["inputFlags", "outputFlags", "localFlags", "controlFlags"] as const) {
+        const original = terminal[prop];
+        // The kernel forces some bits and drops others, so compare two read backs, not a constant.
+        const readBack = (value: number) => {
+          terminal[prop] = original;
+          terminal[prop] = value;
+          return withoutPendin(terminal[prop]);
+        };
+        for (const value of [...int32, ...other]) {
+          expect({ prop, value, readBack: readBack(value) }).toEqual({ prop, value, readBack: readBack(value >>> 0) });
+        }
       }
     });
   });

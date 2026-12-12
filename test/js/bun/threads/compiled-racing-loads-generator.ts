@@ -249,6 +249,16 @@ function makeWideLoops() {
         "y.push(i)",
       ),
     ),
+    ...[
+      "x[5] * 65536 + busy[i] + y[i]",
+      "x[5] * 65536 + busy[i] + y[5 + zero]",
+      "x[i] * 0 + busy[i] + y[i + 3] * 65536 + x[i + 3]",
+    ].map(sums),
+    columns(
+      "a = x.square, d = y.square, b = x.rowsOfSquare",
+      "a[zero][k] * 65536 + x.busy[k] + d[0][k] + b[k][j]",
+      "{ y.square[i & zero] = wideRows[i]; y.busy = busy; }",
+    ),
     ...["x[i] * 65536 + y[i]", "x[i + 2] * 65536 + y[i + 2] + x[i]"].map(sums),
     columns(
       "a = x.wide, busy = x.busy, d = y.wide, b = x.square",
@@ -419,6 +429,39 @@ const writer = new Thread(() => {
 });
 while (!Atomics.load(word, 1));
 for (const run of cases) run();
+writer.join();
+export {};
+`;
+}
+
+// The same for loops that become vectors, over lists that may be one.
+export function generateSums(seed: number, count: number) {
+  const random = randomFrom(seed);
+  const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
+  const cases = Array.from({ length: count }, (_, index) => {
+    const read = () => `${pick("xxy")}[${pick(["i", "i", "i + 1", "i + 2", "0", "at", "at"])}]`;
+    const turn = `z[${pick(["i", "i", "i + 1"])}] ${pick(["=", "+="])} ${read()} * 0.5 + ${read()} ${pick("+-*")} ${read()}`;
+    return `function run${index}(x: number[], y: number[], z: number[], n: number, at: number) { for (let i = 0; i < n; i++) ${turn}; }
+for (let way = 0; way < 200; way++) { prepare(way); run${index}(lists[0], lists[1], lists[2], 19 + (word[0] & 1), places[way % 5] & 63); digest(); }
+console.log(${JSON.stringify(turn)}, hash);`;
+  });
+  return `
+const word = new Int32Array(new SharedArrayBuffer(8)), places = [0, 9, 20, 23, 24], lists: number[][] = [];
+function count(first: number) { const list = [first]; while (list.length < 24) list.push(first + list.length); return list; }
+function prepare(way: number) {
+  const kind = (way / 40) | 0;
+  lists[0] = count(kind === 1 ? word[0] + 1 : 1.5);
+  lists[1] = way & 1 ? lists[0] : count(kind === 2 ? word[0] + 2 : 0.25);
+  lists[2] = way & 2 ? lists[(way >> 2) & 1] : count(2.5);
+  if (kind === 3) delete lists[0][23];
+  if (kind === 4) delete lists[0][9];
+}
+let hash = 0;
+function digest() { for (const value of lists[2]) hash = (hash * 31 + (value === value ? (value * 64) % 1e6 | 0 : 7)) | 0; }
+prepare(0);
+const writer = new Thread(() => { lists[0][0] = 0.5; Atomics.store(word, 1, 1); });
+while (!Atomics.load(word, 1));
+${cases.join("\n")}
 writer.join();
 export {};
 `;

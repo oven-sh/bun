@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { generate, generateLoops, generateUses } from "./compiled-racing-loads-generator";
+import { generate, generateLoops, generateSums, generateUses } from "./compiled-racing-loads-generator";
 
 async function run(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
@@ -48,15 +48,22 @@ describe.each([
   });
 });
 
-test("reads that may be of one place give the right value to any use", async () => {
-  const source = join(String(dir), "uses.ts");
-  const program = join(String(dir), isWindows ? "uses.exe" : "uses");
-  await Bun.write(source, generateUses(1, 300));
-  expect(await run(bunExe(), "compile", source, "--outfile", program)).toMatchObject({ exitCode: 0 });
-  const { stdout } = await run(bunExe(), "--useJSThreads", source);
-  expect(stdout.split("\n")).toHaveLength(301);
-  expect(await run(program)).toEqual({ stdout, stderr: "", exitCode: 0 });
-}, 120_000);
+test.each([
+  ["uses", 300, generateUses],
+  ["sums", 60, generateSums],
+])(
+  "generated %s of reads that may be of one place are right",
+  async (kind, count, write) => {
+    const source = join(String(dir), `${kind}.ts`);
+    const program = join(String(dir), isWindows ? `${kind}.exe` : kind);
+    await Bun.write(source, write(1, count));
+    expect(await run(bunExe(), "compile", source, "--outfile", program)).toMatchObject({ exitCode: 0 });
+    const { stdout } = await run(bunExe(), "--useJSThreads", source);
+    expect(stdout.split("\n")).toHaveLength(count + 1);
+    expect(await run(program)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
 
 test("a product of matrices that have rows in common is right", async () => {
   const fixture = join(import.meta.dir, "compiled-racing-loads-products-fixture.ts");

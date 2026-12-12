@@ -15,6 +15,7 @@ import {
   isIPv6,
   isLinux,
   isWindows,
+  nodeExe,
   randomPort,
   tempDir,
   tls as tlsCert,
@@ -2044,6 +2045,40 @@ describe("node https server", async () => {
     key: nodefs.readFileSync(path.join(import.meta.dir, "fixtures", "cert.key")),
     cert: nodefs.readFileSync(path.join(import.meta.dir, "fixtures", "cert.pem")),
   };
+
+  const systemNode = nodeExe();
+  const pfxDefaultCARuntimes: Array<[string, string]> = [["Bun", bunExe()]];
+  if (systemNode) pfxDefaultCARuntimes.push(["Node", systemNode]);
+  describe.each(pfxDefaultCARuntimes)("PFX CA handling across HTTPS server lifecycles in %s", (runtime, executable) => {
+    it("keeps embedded CAs additive to default CAs", async () => {
+      const fixtures = path.join(import.meta.dir, "../test/fixtures/keys");
+      await using proc = Bun.spawn({
+        cmd: [executable, path.join(import.meta.dir, "node-http-set-secure-context-pfx.node.mjs")],
+        env: {
+          ...bunEnv,
+          NODE_EXTRA_CA_CERTS: path.join(fixtures, "ca2-cert.pem"),
+          TLS_FIXTURES_DIR: fixtures,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect({ runtime, result: stdout.trim(), exitCode, failureDetail: exitCode === 0 ? "" : stderr }).toEqual({
+        runtime,
+        result: JSON.stringify({
+          liveTrust: { pfxCA: true, defaultCA: true },
+          relistenTrust: { pfxCA: true, defaultCA: true },
+          beforeListenTrust: { pfxCA: true, defaultCA: true },
+          initialTrust: { pfxCA: true, defaultCA: true },
+          explicitTrust: { pfxCA: true, defaultCA: false },
+        }),
+        exitCode: 0,
+        failureDetail: "",
+      });
+    });
+  });
+
   it.each([
     { how: "https.createServer(options)", start: () => createHttpsServer(httpsOptions).listen(0) },
     { how: "http.createServer().listen({ tls })", start: () => createServer().listen({ port: 0, tls: httpsOptions }) },

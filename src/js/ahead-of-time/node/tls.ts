@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 82d8c0d4ffd26b2d4e560bc4cff666250db2e441297bab89471c550b338a6f3d.
+// Written against that file with the SHA-256 b61fbdc6e95b26097d79e5b0dc63ecae267b870a5d3bb00617840b73c8355b7d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1204,12 +1204,14 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   let listenerContext: $Node.NativeSecureContext | undefined;
   // What the last setSecureContext() that named options built its context from.
   let contextOptions: Record<string, any> = { __proto__: null };
+  let contextExtraCAs: string[] | undefined;
 
   this.setSecureContext = function (options) {
     const isContext = options instanceof InternalSecureContext;
     // An instance names no key, as in Node.
     let given = isContext ? {} : options;
     let staged = contextOptions;
+    let extraCAs = contextExtraCAs;
     if (given) {
       given = readSecureContextOptions(given);
       // A falsy value counts as absent: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1423-L1518
@@ -1233,12 +1235,14 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       given = processPfxOptions(given);
 
       let ca = given.ca;
-      // An mTLS server verifies clients against the bundle's own CA chain, so it goes into `ca`.
-      const pfxExtraCAs = given._pfxExtraCACerts;
-      if (pfxExtraCAs?.length) {
-        // They extend tls.setDefaultCACertificates()'s list, which a `ca` of only them would replace.
+      extraCAs = given._pfxExtraCACerts;
+      if (extraCAs?.length) {
         ca ??= getTLSDefaultCA();
-        ca = ca == null ? pfxExtraCAs : Array.isArray(ca) ? [...ca, ...pfxExtraCAs] : [ca, ...pfxExtraCAs];
+        // With no explicit CA list, add the archive's CAs to the private context's default roots.
+        if (ca != null) {
+          ca = Array.isArray(ca) ? [...ca, ...extraCAs] : [ca, ...extraCAs];
+          extraCAs = undefined;
+        }
       }
       let secureOptions = given.secureOptions || 0;
       if (given.honorCipherOrder !== false) secureOptions |= SSL_OP_CIPHER_SERVER_PREFERENCE;
@@ -1271,7 +1275,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
     const own = new InternalSecureContext({
       ...given,
       pfx: undefined,
-      _pfxExtraCACerts: undefined,
+      _pfxExtraCACerts: extraCAs,
       ...staged,
       // The verify mode accepted sockets inherit. setSecureContext() does not name them.
       requestCert: this._requestCert === true,
@@ -1283,6 +1287,7 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
       const handle = this._handle;
       if (handle) setListenerSecureContext(handle, listenerContext);
       contextOptions = staged;
+      contextExtraCAs = extraCAs;
       ObjectAssign(this, staged);
     }
     this._sharedCreds = isContext && !psk ? options : own;

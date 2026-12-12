@@ -5,7 +5,7 @@
 use bun_boringssl_sys::{ClearErrorOnReturn, DigestContext, EVP_MD, PKey};
 use bun_core::SensitiveBytes;
 use bun_crypto::error::Errors;
-use bun_crypto::sign::{self, MessageOptions, RsaOptions};
+use bun_crypto::sign::{self, FailedStep, MessageOptions, RsaOptions};
 use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result, to_js};
 use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject};
 
@@ -23,6 +23,18 @@ fn key_required<'a>(heap: &JsHeap<'a>) -> Error<'a> {
         ErrorCode::CRYPTO_SIGN_KEY_REQUIRED,
         "No key provided to sign",
     )
+}
+
+#[cold]
+fn failure<'a>(cx: &mut JsScope<'a>, step: FailedStep) -> Error<'a> {
+    let fallback = match step {
+        FailedStep::InitializeSigning => "Failed to initialize signing context",
+        FailedStep::InitializeVerification => "Failed to initialize verification context",
+        FailedStep::SetDigest => "Failed to set signature message digest",
+        FailedStep::SetPadding => "Failed to set RSA padding",
+        FailedStep::Sign => "Failed to create signature",
+    };
+    library_error(cx, fallback)
 }
 
 /// What is next to the key.
@@ -156,7 +168,7 @@ impl Sign {
         let key = key_for_digests(cx, prepared)?;
         let clear = ClearErrorOnReturn::enter();
         let mut signature = sign::sign_digest(&key, options.rsa, self.0.take(&cx.heap)?)
-            .map_err(|fallback| library_error(cx, fallback))?;
+            .map_err(|step| failure(cx, step))?;
         if let Some(half) = options.p1363_half(&key) {
             signature = sign::der_to_p1363(&signature, half).ok_or_else(|| {
                 (cx.heap).type_error(format_args!("Failed to convert signature format"))
@@ -216,7 +228,7 @@ impl Verify {
             }
             sign::verify_digest(&key, options.rsa, signature, self.0.take(heap)?)
         };
-        is_valid.map_err(|fallback| library_error(cx, fallback))
+        is_valid.map_err(|step| failure(cx, step))
     }
 }
 

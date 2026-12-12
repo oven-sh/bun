@@ -133,38 +133,44 @@ pub fn verify_message(
     })
 }
 
-/// The error is what to say if BoringSSL has nothing to report.
+#[derive(Clone, Copy)]
+pub enum FailedStep {
+    InitializeSigning,
+    InitializeVerification,
+    SetDigest,
+    SetPadding,
+    Sign,
+}
+
 pub fn sign_digest(
     key: &EVP_PKEY,
     rsa: RsaOptions,
     digest: DigestContext,
-) -> Result<Vec<u8>, &'static str> {
-    let signer =
-        KeyTransform::new(key, KeyOperation::Sign).ok_or("Failed to initialize signing context")?;
+) -> Result<Vec<u8>, FailedStep> {
+    let signer = KeyTransform::new(key, KeyOperation::Sign).ok_or(FailedStep::InitializeSigning)?;
     if !signer.options().set_signature_md(digest.md()) {
-        return Err("Failed to set signature message digest");
+        return Err(FailedStep::SetDigest);
     }
     if !rsa.apply(key, signer.options()) {
-        return Err("Failed to set RSA padding");
+        return Err(FailedStep::SetPadding);
     }
     let signature = signer.run(&digest.finish());
-    Ok(signature.ok_or("Failed to create signature")?.into_vec())
+    Ok(signature.ok_or(FailedStep::Sign)?.into_vec())
 }
 
-/// The error is what to say if BoringSSL has nothing to report.
 pub fn verify_digest(
     key: &EVP_PKEY,
     rsa: RsaOptions,
     signature: &[u8],
     digest: DigestContext,
-) -> Result<bool, &'static str> {
-    let verifier = DigestVerifier::new(key).ok_or("Failed to initialize verification context")?;
+) -> Result<bool, FailedStep> {
+    let verifier = DigestVerifier::new(key).ok_or(FailedStep::InitializeVerification)?;
     if rsa.apply(key, verifier.options()) && verifier.options().set_signature_md(digest.md()) {
         return Ok(verifier.verify(signature, &digest.finish()));
     }
     // BoringSSL refuses digests for an EC key that OpenSSL takes, so the signature may be a valid one.
     match key.id() {
         EVP_PKEY_RSA => Ok(false),
-        _ => Err("Failed to set signature message digest"),
+        _ => Err(FailedStep::SetDigest),
     }
 }

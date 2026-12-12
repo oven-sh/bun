@@ -11,8 +11,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, Result, to_js};
 use bun_jsc::{ErrorCode, JSBigInt, JSValue};
 
 use super::arguments::{
-    as_buffer, error, library_error, member, operation_failed, optional_object,
-    options_and_callback,
+    as_buffer, error, library_error, member, operation_failed, optional_object, take_callback,
 };
 use super::key_object::create_big_int;
 use super::task::{Answer, Task};
@@ -83,12 +82,11 @@ impl Task for Check {
 pub(crate) fn check_prime<'a>(
     cx: &mut JsScope<'a>,
     candidate: JsLocal<'a>,
-    options: JsLocal<'a>,
+    mut options: JsLocal<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
     let candidate = Check::candidate(cx, candidate)?;
-    let (options, callback) = options_and_callback(options, callback);
-    let callback = cx.validate_function(callback, &"callback")?;
+    let callback = take_callback(cx, &mut options, callback)?;
     Check::new(cx, candidate, options)?.schedule(cx, callback);
     Ok(())
 }
@@ -177,12 +175,11 @@ impl Task for Generate {
 pub(crate) fn generate_prime<'a>(
     cx: &mut JsScope<'a>,
     size: JsLocal<'a>,
-    options: JsLocal<'a>,
+    mut options: JsLocal<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
     let bits = cx.validate_int32(size, &"size", 1)?;
-    let (options, callback) = options_and_callback(options, callback);
-    let callback = cx.validate_function(callback, &"callback")?;
+    let callback = take_callback(cx, &mut options, callback)?;
     Generate::new(cx, bits, options)?.schedule(cx, callback);
     Ok(())
 }

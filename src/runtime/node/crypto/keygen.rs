@@ -16,7 +16,7 @@ use bun_jsc::{ErrorCode, JSObject};
 
 use super::arguments::{
     Text, as_buffer, digest_named, error, error_naming, keyword, member, optional_object,
-    options_and_callback,
+    take_callback,
 };
 use super::key_encoding::{self, Output};
 use super::key_input::curve_named;
@@ -75,11 +75,10 @@ impl Task for NewSecret {
 pub(crate) fn generate_key<'a>(
     cx: &mut JsScope<'a>,
     name: JsLocal<'a>,
-    options: JsLocal<'a>,
+    mut options: JsLocal<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
-    let (options, callback) = options_and_callback(options, callback);
-    let callback = cx.validate_function(callback, &"callback")?;
+    let callback = take_callback(cx, &mut options, callback)?;
     NewSecret::new(cx, name, options)?.schedule(cx, callback);
     Ok(())
 }
@@ -322,11 +321,10 @@ impl Task for NewPair {
 pub(crate) fn generate_key_pair<'a>(
     cx: &mut JsScope<'a>,
     name: JsLocal<'a>,
-    options: JsLocal<'a>,
+    mut options: JsLocal<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
-    let (options, callback) = options_and_callback(options, callback);
-    let callback = cx.validate_function(callback, &"callback")?;
+    let callback = take_callback(cx, &mut options, callback)?;
     NewPair::new(cx, name, options)?.schedule(cx, callback);
     Ok(())
 }

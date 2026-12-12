@@ -219,14 +219,16 @@ pub(super) fn int_option<'a>(
 }
 
 /// `f(a, callback)` is `f(a, undefined, callback)`.
-pub(super) fn options_and_callback<'a>(
-    options: JsLocal<'a>,
+pub(super) fn take_callback<'a>(
+    cx: &mut JsScope<'a>,
+    options: &mut JsLocal<'a>,
     callback: JsLocal<'a>,
-) -> (JsLocal<'a>, JsLocal<'a>) {
-    match options.as_callable() {
-        Some(_) => (JsLocal::UNDEFINED, options),
-        None => (options, callback),
-    }
+) -> Result<'a, JsLocal<'a, Callable>> {
+    let Some(callback) = options.as_callable() else {
+        return cx.validate_function(callback, &"callback");
+    };
+    *options = JsLocal::UNDEFINED;
+    Ok(callback)
 }
 
 /// `None` for `undefined`.

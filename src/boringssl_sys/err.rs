@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 
 use crate::{ERR_clear_error, ERR_reason_error_string};
 
-pub const ERR_LIB_SYS: c_int = 2;
 pub const ERR_LIB_BN: c_int = 3;
 pub const ERR_LIB_DH: c_int = 5;
 pub const ERR_LIB_EVP: c_int = 6;

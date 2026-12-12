@@ -303,9 +303,22 @@ fn resolve_imports_in(
         let loading = (end_of_attributes > end)
             .then(|| top_level().find(|&it| holds(it) && loads_a_module(&parsed, it)))
             .flatten();
-        // The bundler picks no loader for `export .. from`.
-        if is_in_block || loading.is_some_and(|it| !matches!(parsed[it].kind, StmtKind::Import(_)))
-        {
+        // A loader's pattern is usually an `export =`. `export *` can't name that, and for data it has no named exports.
+        let is_data = |it: &(&[u8], &[u8])| {
+            matches!(
+                *it,
+                (
+                    b"type",
+                    b"json" | b"jsonc" | b"json5" | b"toml" | b"yaml" | b"xml"
+                )
+            )
+        };
+        let keeps_types_of_file = loading.is_some_and(|it| match parsed[it].kind {
+            StmtKind::Import(_) => false,
+            StmtKind::ExportNamed(_) => attributes.iter().any(is_data),
+            _ => true,
+        });
+        if is_in_block || keeps_types_of_file {
             attributes.clear();
         }
         let named = (specifier, &attributes[..]);

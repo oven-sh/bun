@@ -1195,6 +1195,33 @@ export declare const inferred: import("./_.js").Path;
     );
   });
 
+  test.each(["json", "jsonc", "json5", "yaml"])(
+    "a named re-export has the type of its loader, but not of %s",
+    async type => {
+      using dir = tempDir("library-re-export-attributes", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+        "env.d.ts": `declare module "*" with { type: "text" } {\n  var text: string;\n  export = text;\n}
+declare module "*" with { type: "${type}" } {\n  var contents: any;\n  export = contents;\n}\n`,
+        "a.json": `{ "a": 1 }`,
+        "b.json": `{ "b": 1 }`,
+        "c.glsl": "",
+        "index.js": `export { a } from "./a.json" with { type: "${type}" };
+export { default as b } from "./b.json" with { type: "text" };
+export * as c from "./c.glsl" with { type: "text" };
+`,
+      });
+      const built = await bun(String(dir), "build", "--library");
+      expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`/// <reference path="./_untyped.d.ts" />
+export { a } from "./a.json.cjs";
+export { default as b } from "./_.cjs";
+export * as c from "untyped:./c.glsl";
+`);
+      expect(text(join(String(dir), "dist/_.d.cts"))).toBe(`declare var text: string;\nexport = text;\n`);
+      expect(built.exitCode).toBe(0);
+    },
+  );
+
   test("a pattern of a linked package names what it imports by the name of the package", async () => {
     const real = "node_modules/.bun/images@1.0.0/node_modules/images";
     using dir = tempDir("library-pattern-of-linked-package", {
@@ -1594,19 +1621,30 @@ export declare const inferred: import("./_.js").Path;
     expect(built.exitCode).toBe(0);
   });
 
+  const [ofObject, ofCount] = [`"import.meta" with an empty object`, `"import.meta.count" with undefined`];
   test.each([
-    `export const a = (import.meta.url = 1);`,
-    `export const a = (import.meta.hot = 1);`,
-    `META.count = 1;\nexport const a = META.count;`,
-  ])("--format=cjs: the object in place of import.meta is declared: %j", async source => {
+    [`export const a = (import.meta.url = 1);`, [], [ofObject]],
+    [`export const a = (import.meta.hot = 1);`, [], [ofObject]],
+    [`META.count = 1; export const a = META.count;`, ["--define=META=import.meta"], [ofCount, ofCount]],
+    [
+      `export const a = Object.assign(META, { a: 1 }) && { ...META }.a;`,
+      ["--define=META=import.meta"],
+      [ofObject, ofObject],
+    ],
+    [`export const { a } = import.meta;`, [`--define=import.meta={"a":1}`, "--target=bun"], []],
+  ])("--format=cjs: import.meta that is assigned to or defined: %s", async (source, flags, warnings) => {
     using dir = tempDir("library-import-meta-declared", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       "index.js": source,
     });
-    const built = await bun(String(dir), "build", "--library", "--format=cjs", "--define=META=import.meta");
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", ...flags);
+    expect(built.stderr.split("\n").filter(line => line.startsWith("warn:"))).toEqual(
+      warnings.map(it => `warn: The "cjs" output format replaces ${it}`),
+    );
+    expect(built.exitCode).toBe(0);
     const ran = await bun(String(dir), "-e", `console.log(require("./dist/index.js").a)`);
     expect({ stdout: ran.stdout.trim(), stderr: ran.stderr }).toEqual({ stdout: "1", stderr: "" });
-    expect(built.exitCode).toBe(0);
+    expect(ran.exitCode).toBe(0);
   });
 
   test("--format=cjs: code with import.meta is left out if nothing uses it", async () => {

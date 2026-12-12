@@ -8426,7 +8426,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn get_react_refresh_hook_signal_decl(&mut self, signal_cb_ref: Ref) -> Stmt {
         let loc = bun_ast::Loc::EMPTY;
-        self.react_refresh.latest_signature_ref = signal_cb_ref;
         // var s_ = $RefreshSig$();
         let binding = self.b(
             B::Identifier {

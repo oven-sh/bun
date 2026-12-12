@@ -123,7 +123,6 @@ impl<'a> ImportScanner<'a> {
                     //     user is expecting the output to be as small as possible. So we
                     //     should omit unused imports.
                     //
-                    let mut did_remove_star_loc = false;
                     let keep_unused_imports = !p.options.features.trim_unused_imports;
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
@@ -197,7 +196,6 @@ impl<'a> ImportScanner<'a> {
 
                                 if !has_any {
                                     st.star_name_loc = bun_ast::Loc::EMPTY;
-                                    did_remove_star_loc = true;
                                 }
                             }
                         }
@@ -288,8 +286,6 @@ impl<'a> ImportScanner<'a> {
                             }
                         }
                     }
-
-                    let _ = did_remove_star_loc;
 
                     let namespace_ref = st.namespace_ref;
                     // `import defer * as ns` must keep its namespace binding

@@ -826,15 +826,9 @@ impl<'a> AnySocket<'a> {
 
     any_socket_forward! {
         fn is_closed(&self) -> bool;
-        fn is_shutdown(&self) -> bool;
-        fn is_established(&self) -> bool;
         fn close(&self, code: CloseCode);
         fn close_now(&self);
         fn release_held_flight(&self);
         fn write(&self, data: &[u8]) -> i32;
-        fn set_timeout(&self, seconds: c_uint);
-        fn shutdown(&self);
-        fn shutdown_read(&self);
-        fn local_port(&self) -> Option<u16>;
     }
 }

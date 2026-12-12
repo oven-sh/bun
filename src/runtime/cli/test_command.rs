@@ -2788,7 +2788,6 @@ impl TestCommand {
         }
 
         vm.load_extra_env();
-        VirtualMachine::set_is_main_thread_vm(true);
 
         if ctx.test_options.isolate {
             vm.test_isolation_enabled.set(true);

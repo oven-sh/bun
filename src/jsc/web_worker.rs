@@ -754,7 +754,6 @@ impl WebWorker {
             ProcessEnv::Shared(store) => store.join(&cx.heap),
         });
         *vm.proxy_env_storage.lock() = proxy_env_slots;
-        VirtualMachine::set_is_main_thread_vm(false);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
 
         // From now on a concurrent request_termination() (parent, or an exiting ancestor)

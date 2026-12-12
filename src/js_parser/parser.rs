@@ -1770,12 +1770,6 @@ pub struct ReactRefresh<'a> {
     /// stack-local address without the `'a` borrow the visitor cannot satisfy.
     pub(crate) hook_ctx_storage: Option<core::ptr::NonNull<Option<HookContext>>>,
 
-    /// This is the most recently generated `_s` call. This is used to compare
-    /// against seen calls to plain identifiers when in "export default" and in
-    /// "const Component =" to know if an expression had been wrapped in a hook
-    /// signature function.
-    pub(crate) latest_signature_ref: Ref,
-
     _phantom: core::marker::PhantomData<&'a ()>,
 }
 
@@ -1789,7 +1783,6 @@ impl<'a> Default for ReactRefresh<'a> {
             force_reset: false,
             last_hook_seen: None,
             hook_ctx_storage: None,
-            latest_signature_ref: Ref::NONE,
             _phantom: core::marker::PhantomData,
         }
     }

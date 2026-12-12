@@ -6,12 +6,13 @@ use super::{BindInput, ModuleRef};
 use crate::builtins::id::BuiltinId;
 use crate::known_helpers::Quiet;
 use crate::load::SourceKind;
+use crate::load::loaders::gives_data;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Bound, CommonJsVariable};
 use bun_sema::hir::{
-    self, CallId, Chain, ClassId, ExprId, ExprKind, Flags, MemberKey, MemberKind, ModifierKind,
-    NodeData, PropKey, PropKind, StmtId, StmtKind,
+    self, CallId, Chain, ClassId, ExprId, ExprKind, Flags, FnId, MemberKey, MemberKind,
+    ModifierKind, NodeData, PropKey, PropKind, StmtId, StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::FileId;
@@ -23,7 +24,8 @@ pub(super) fn runs_its_own_code_alone(
     file: FileId,
 ) -> bool {
     if input.sources.kind(file) != SourceKind::Program {
-        return input.sources.kind(file) == SourceKind::Data;
+        return input.sources.kind(file) == SourceKind::Data
+            && gives_data(input.sources.loader(file));
     }
     let files = input.files;
     let Some(source) = parsed_source(files, file) else {
@@ -92,6 +94,15 @@ struct Body<'a, 'i, 's> {
 
 impl Body<'_, '_, '_> {
     fn is_quiet_statement(&mut self, statement: StmtId) -> bool {
+        if matches!(
+            self.hir[statement].kind,
+            StmtKind::Import(_)
+                | StmtKind::ExportNamed(_)
+                | StmtKind::ExportStar { .. }
+                | StmtKind::ExportDefault(_)
+        ) {
+            return false;
+        }
         if self.quiet.is_quiet_statement(statement) {
             return true;
         }
@@ -188,23 +199,31 @@ impl Body<'_, '_, '_> {
             while let ExprKind::Assign { value, .. } = hir[held].kind {
                 held = hir.skip_type_assertions(value);
             }
-            self.exports_take_any_name &= match hir[held].kind {
-                ExprKind::Object(members) => members.iter().all(|member| {
-                    let kind = hir[member].kind;
-                    matches!(
-                        kind,
-                        PropKind::Init | PropKind::Shorthand | PropKind::Method
-                    )
-                }),
-                _ => false,
+            let (takes_any_name, is_function) = match hir[held].kind {
+                ExprKind::Object(members) => (self.takes_any_name(members), false),
+                ExprKind::Fn(_) => (false, true),
+                _ => (false, false),
             };
-            return true;
+            self.exports_take_any_name &= takes_any_name;
+            let is_read_without_getters = takes_any_name || is_function;
+            return is_read_without_getters || !self.is_variable(target, CommonJsVariable::Exports);
         }
         self.named_member(target).is_some_and(|(object, name)| {
             self.is_exports(object)
                 && self.exports_take_any_name
                 && name != known::__proto__
                 && self.input.is_plain_name(name)
+        })
+    }
+
+    fn takes_any_name(&self, members: hir::Span<hir::PropId>) -> bool {
+        members.iter().all(|member| {
+            let member = self.hir[member];
+            let is_value = matches!(
+                member.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Method
+            );
+            is_value && !matches!(member.key, PropKey::Name(known::__proto__))
         })
     }
 
@@ -216,12 +235,17 @@ impl Body<'_, '_, '_> {
                 .iter()
                 .any(|modifier| matches!(hir[modifier].kind, ModifierKind::Decorator(_)))
         };
+        let has_parameter_decorator = |function: FnId| {
+            let mut parameters = hir[function].params.iter();
+            parameters.any(|parameter| has_decorator(hir.param_modifiers(parameter)))
+        };
         class.extends.is_none()
             && !has_decorator(class.modifiers)
             && class.members.iter().all(|member| {
                 let member = hir[member];
                 let is_static = member.flags.intersects(Flags::STATIC);
                 !has_decorator(member.modifiers)
+                    && !member.func.some().is_some_and(has_parameter_decorator)
                     && !matches!(member.key, PropKey::Computed(_))
                     && member.kind != MemberKind::StaticBlock
                     && !(is_static && member.kind == MemberKind::Property)

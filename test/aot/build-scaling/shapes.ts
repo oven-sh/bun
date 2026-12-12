@@ -8681,6 +8681,31 @@ export {};
       }),
     }),
   ),
+  {
+    // Each assignment under a symbol asked for the symbols of all the assignments in front of it.
+    name: "constructor functions with a field under a symbol on their prototypes",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype[k${index}] = undefined;\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\nC${index}.prototype.get = function () { return this[k${index}]; };\nnew C${index}().set(${index});`) +
+        `console.log(${size});\n`,
+    }),
+  },
+  {
+    // Each such function looked for what is on its prototype among all the assignments of the file.
+    name: "constructor functions whose methods store under a symbol, among many assignments",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const o = { x: 0 };\n` +
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`) +
+        `console.log(o.x);\n`,
+    }),
+  },
 ];
 
 if (import.meta.main) {

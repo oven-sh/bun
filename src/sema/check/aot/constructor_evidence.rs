@@ -50,7 +50,7 @@ impl From<bool> for Standing {
 fn is_laid_as_prototype_object(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     literal: ExprId,
 ) -> bool {
     if written.is_named_prototype_literal(literal) {
@@ -71,7 +71,7 @@ fn is_laid_as_prototype_object(
 fn find_standing(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     mut value: ExprId,
     declares_this: bool,
 ) -> Standing {

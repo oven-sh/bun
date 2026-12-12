@@ -18,6 +18,7 @@ mod names_of_mocks;
 mod namespace_members;
 mod order;
 mod plan;
+mod quiet_files;
 mod reexport_paths;
 mod referents;
 mod requests;

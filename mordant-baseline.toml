@@ -1,23 +1,20 @@
 [bun_aot]
-"bool_cluster:src/aot/compile.rs" = 1
 "bool_cluster:src/aot/compile/load_stage.rs" = 1
 "bool_cluster:src/aot/compile/program_reach.rs" = 1
 "bool_cluster:src/aot/load/contents.rs" = 1
-"bool_cluster:src/aot/load/runtime_roots.rs" = 1
 "bool_cluster:src/aot/load/test_runner_names.rs" = 1
 "bool_cluster:src/aot/lower/commonjs/variables.rs" = 1
 "bool_cluster:src/aot/lower/scope/walk.rs" = 1
 "derived_field:src/aot/load/contents/worker_entries.rs" = 1
 "field_valid_only_when:src/aot/compile.rs" = 1
 "field_valid_only_when:src/aot/compile/runtime_reach.rs" = 1
-"field_valid_only_when:src/aot/ir/builder.rs" = 3
+"field_valid_only_when:src/aot/ir/builder.rs" = 2
 "field_valid_only_when:src/aot/known_helpers/canonical.rs" = 1
 "field_valid_only_when:src/aot/lower/class.rs" = 2
 "field_valid_only_when:src/aot/lower/context/function.rs" = 1
 "field_valid_only_when:src/aot/lower/control.rs" = 2
 "field_valid_only_when:src/aot/lower/function/text_read_back.rs" = 1
 "field_valid_only_when:src/aot/lower/scope/eval.rs" = 1
-"field_valid_only_when:src/aot/lower/scope/eval/bindings.rs" = 1
 "field_valid_only_when:src/aot/lower/scope/plan.rs" = 1
 "field_valid_only_when:src/aot/modules/commonjs_exports.rs" = 2
 "field_valid_only_when:src/aot/modules/commonjs_exports/summary.rs" = 1
@@ -29,7 +26,6 @@
 "options_as_enum:src/aot/ir/builder.rs" = 1
 "options_as_enum:src/aot/known_helpers/resolve.rs" = 1
 "options_as_enum:src/aot/lower/known_call.rs" = 1
-"options_as_enum:src/aot/lower/member.rs" = 1
 "options_as_enum:src/aot/lower/module/test_run_ways.rs" = 1
 "options_as_enum:src/aot/test_runs/texts.rs" = 1
 
@@ -43,9 +39,6 @@
 [bun_aot_interface]
 "field_valid_only_when:src/aot/options.rs" = 1
 
-[bun_archive]
-"bool_cluster:src/archive/lib.rs" = 1
-
 [bun_ast]
 "bool_cluster:src/ast/g.rs" = 1
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
@@ -57,17 +50,17 @@
 "derived_field:src/boringssl/lib.rs" = 1
 
 [bun_brotli]
-"field_valid_only_when:src/brotli/encoder/mod.rs" = 1
+"field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
 "field_valid_only_when:src/brotli/encoder/windowed.rs" = 1
 
 [bun_bundler]
-"bool_beside_option:src/bundler/bundle_v2.rs" = 1
 "bool_cluster:src/bundler/defines.rs" = 2
 "bound_checked_only_in_debug:src/bundler/Chunk.rs" = 3
 "defaulted_failure:src/bundler/bundle_v2.rs" = 1
+"field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/aot/plugins.rs" = 1
-"field_valid_only_when:src/bundler/bundle_v2.rs" = 1
+"field_valid_only_when:src/bundler/bundle_v2.rs" = 2
 "generic_body_not_generic:src/bundler/Chunk.rs" = 3
 "generic_body_not_generic:src/bundler/ParseTask.rs" = 1
 "generic_body_not_generic:src/bundler/linker_context/generateChunksInParallel.rs" = 1
@@ -87,6 +80,7 @@
 "bool_cluster:src/bun_core/string/immutable/unicode.rs" = 1
 "defaulted_failure:src/bun_core/string/immutable.rs" = 1
 "derived_field:src/bun_core/env_var.rs" = 1
+"field_valid_only_when:src/bun_core/Progress.rs" = 1
 "field_valid_only_when:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/string/mod.rs" = 1
@@ -108,7 +102,6 @@
 "options_as_enum:src/css/properties/margin_padding.rs" = 1
 
 [bun_dotenv]
-"field_valid_only_when:src/dotenv/env_loader.rs" = 1
 "generic_body_not_generic:src/dotenv/env_loader.rs" = 1
 
 [bun_format]
@@ -116,9 +109,7 @@
 "bool_cluster:src/format/html/lexer.rs" = 1
 "bool_cluster:src/format/html/parse.rs" = 1
 "bool_cluster:src/format/js/settled/parser/mod.rs" = 1
-"bool_cluster:src/format/js/sort_imports/ianvs.rs" = 1
 "bool_cluster:src/format/js/utils/tailwindcss.rs" = 1
-"bool_cluster:src/format/options.rs" = 1
 "bool_cluster:src/format/svelte/ast.rs" = 1
 "bool_cluster:src/format/svelte/doc.rs" = 1
 "derived_field:src/format/css/value_parser.rs" = 1
@@ -128,7 +119,7 @@
 "derived_field:src/format/yaml/ast.rs" = 1
 "field_valid_only_when:src/format/css/postcss.rs" = 2
 "field_valid_only_when:src/format/css/sink.rs" = 1
-"field_valid_only_when:src/format/css/value_parser.rs" = 2
+"field_valid_only_when:src/format/css/value_parser.rs" = 1
 "field_valid_only_when:src/format/ir/builders.rs" = 1
 "field_valid_only_when:src/format/ir/printer/measure.rs" = 1
 "field_valid_only_when:src/format/js/print/union_type.rs" = 1
@@ -143,11 +134,12 @@
 
 [bun_http]
 "bool_cluster:src/http/h3_client/ClientSession.rs" = 1
-"field_valid_only_when:src/http/session_cache.rs" = 1
+"field_valid_only_when:src/http/HTTPRequestBody.rs" = 1
+"field_valid_only_when:src/http/InternalState.rs" = 1
 "freed_while_borrowed:src/http/AsyncHTTP.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
 "generic_body_not_generic:src/http/lib.rs" = 2
-"options_as_enum:src/http/HTTPContext.rs" = 1
+"options_as_enum:src/http/Signals.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 2
 "safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 2
@@ -157,12 +149,8 @@
 "safe_fn_returns_shared_mut:src/http/h3_client/callbacks.rs" = 2
 "safe_fn_returns_shared_mut:src/http/lib.rs" = 6
 
-[bun_http1]
-"bool_cluster:src/http1/request/framing.rs" = 1
-
 [bun_icu]
 "bool_cluster:src/icu/i18n/calendar.rs" = 1
-"bool_cluster:src/icu/i18n/number_patternstring.rs" = 1
 "bool_cluster:src/icu/i18n/plurrule.rs" = 1
 "field_valid_only_when:src/icu/common/messagepattern.rs" = 1
 "options_as_enum:src/icu/i18n/number_formatimpl.rs" = 1
@@ -173,7 +161,6 @@
 "bool_beside_option:src/install/lockfile/printer/tree_printer.rs" = 1
 "bool_cluster:src/install/audit_fix.rs" = 1
 "bool_cluster:src/install/lockfile/reachable.rs" = 1
-"bool_cluster:src/install/windows-shim/BinLinkingShim.rs" = 1
 "field_valid_only_when:src/install/PackageInstaller.rs" = 1
 "field_valid_only_when:src/install/TarballStream.rs" = 1
 "field_valid_only_when:src/install/lockfile/Tree.rs" = 1
@@ -193,12 +180,14 @@
 "unused_pub:src/io/PipeWriter.rs" = 2
 
 [bun_js_parser]
+"bool_cluster:src/js_parser/p.rs" = 1
 "bool_cluster:src/js_parser/parse/parse_entry.rs" = 1
-"bool_cluster:src/js_parser/parser.rs" = 3
+"bool_cluster:src/js_parser/parser.rs" = 2
 "bound_checked_only_in_debug:src/js_parser/p.rs" = 3
 "bound_checked_only_in_debug:src/js_parser/parse/parse_skip_typescript.rs" = 2
+"field_valid_only_when:src/js_parser/lower/import_meta_glob.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 4
+"field_valid_only_when:src/js_parser/parser.rs" = 5
 "generic_body_not_generic:src/js_parser/fold.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_decorators.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_esm_exports_hmr.rs" = 2
@@ -211,15 +200,13 @@
 "generic_body_not_generic:src/js_parser/visit/visit_stmt.rs" = 2
 
 [bun_js_printer]
-"bool_cluster:src/js_printer/lib.rs" = 1
+"field_valid_only_when:src/js_printer/lib.rs" = 1
 
 [bun_jsc]
 "bool_beside_option:src/jsc/ConsoleObject.rs" = 1
 "bool_cluster:src/jsc/ConsoleObject.rs" = 1
-"bool_cluster:src/jsc/event_loop.rs" = 1
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
 "field_valid_only_when:src/jsc/CallFrame.rs" = 1
-"field_valid_only_when:src/jsc/webcore/FetchHeaders.rs" = 1
 "field_valid_only_when:src/jsc/webcore/worker_options.rs" = 1
 "generic_body_not_generic:src/jsc/ConsoleObject.rs" = 5
 "generic_body_not_generic:src/jsc/JSPropertyIterator.rs" = 1
@@ -232,7 +219,6 @@
 [bun_lint]
 "bool_cluster:src/lint/code_path/state.rs" = 1
 "bool_cluster:src/lint/ignore.rs" = 1
-"bool_cluster:src/lint/rule.rs" = 1
 "derived_field:src/lint/linter/syntax/oxc/targets.rs" = 1
 "derived_field:src/lint/selector/parse.rs" = 1
 "derived_field:src/lint/semantic/scopes.rs" = 1
@@ -251,9 +237,8 @@
 [bun_lint_driver]
 "bool_cluster:src/lint/driver/fmt/config.rs" = 1
 "field_valid_only_when:src/lint/driver/fmt/config.rs" = 2
-"field_valid_only_when:src/lint/driver/run.rs" = 1
+"field_valid_only_when:src/lint/driver/results.rs" = 1
 "field_valid_only_when:src/lint/driver/typed.rs" = 1
-"options_as_enum:src/lint/driver/typed.rs" = 1
 
 [bun_lint_jest]
 "options_as_enum:src/lint/jest/jest.rs" = 2
@@ -280,10 +265,9 @@
 "field_valid_only_when:src/options_types/context.rs" = 2
 
 [bun_parsers]
-"bool_cluster:src/parsers/json_index.rs" = 1
-"bool_cluster:src/parsers/toml.rs" = 1
+"derived_field:src/parsers/xml.rs" = 1
 "field_valid_only_when:src/parsers/json.rs" = 1
-"field_valid_only_when:src/parsers/json_index.rs" = 2
+"field_valid_only_when:src/parsers/json_index.rs" = 1
 "field_valid_only_when:src/parsers/xml.rs" = 3
 "generic_body_not_generic:src/parsers/xml.rs" = 1
 "parallel_vecs:src/parsers/xml.rs" = 1
@@ -298,11 +282,9 @@
 
 [bun_react_compiler]
 "bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1
-"bool_cluster:src/react_compiler/options.rs" = 1
 "bool_cluster:src/react_compiler/validation/validate_no_ref_access_in_render.rs" = 1
 "derived_field:src/react_compiler/inference/infer_mutation_aliasing_ranges.rs" = 1
 "derived_field:src/react_compiler/lowering/build_hir/function.rs" = 1
-"field_valid_only_when:src/react_compiler/hir/mod.rs" = 1
 "field_valid_only_when:src/react_compiler/hir/object_shape.rs" = 1
 "field_valid_only_when:src/react_compiler/reactive_scopes/propagate_early_returns.rs" = 1
 "generic_body_not_generic:src/react_compiler/inference/analyse_functions.rs" = 1
@@ -310,6 +292,7 @@
 
 [bun_resolver]
 "bool_cluster:src/resolver/tsconfig_json.rs" = 1
+"field_valid_only_when:src/resolver/result.rs" = 1
 "generic_body_not_generic:src/resolver/data_url.rs" = 1
 "generic_body_not_generic:src/resolver/package_json.rs" = 2
 "safe_fn_returns_shared_mut:src/resolver/lib.rs" = 2
@@ -325,8 +308,6 @@
 "always_unwrapped_option:src/runtime/node/node_fs.rs" = 1
 "bool_beside_option:src/runtime/socket/UpgradedDuplex.rs" = 1
 "bool_cluster:src/runtime/api/JSBundler.rs" = 1
-"bool_cluster:src/runtime/api/bundle_thread.rs" = 1
-"bool_cluster:src/runtime/cli/compile_options.rs" = 1
 "bool_cluster:src/runtime/cli/filter_run.rs" = 1
 "bool_cluster:src/runtime/cli/pm_diff_command.rs" = 1
 "bool_cluster:src/runtime/cli/run_command.rs" = 1
@@ -340,6 +321,7 @@
 "bool_cluster:src/runtime/webcore/FileReader.rs" = 1
 "bool_cluster:src/runtime/webcore/fetch/FetchRequestBodySink.rs" = 1
 "bool_cluster:src/runtime/webcore/streams.rs" = 1
+"bool_cluster:src/runtime/webcore/websocket/websocket_client.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/dev_server/serialized_failure.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/router/pattern.rs" = 1
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
@@ -354,13 +336,11 @@
 "error_collapsed_to_bool:src/runtime/ffi/ffi_body.rs" = 1
 "field_valid_only_when:src/runtime/JSONLineBuffer.rs" = 1
 "field_valid_only_when:src/runtime/api/bun/h2/outbound_fields.rs" = 1
-"field_valid_only_when:src/runtime/api/js_bundle_completion_task.rs" = 2
 "field_valid_only_when:src/runtime/bake/dev_server/incremental_graph.rs" = 1
 "field_valid_only_when:src/runtime/cli/compile_options.rs" = 1
 "field_valid_only_when:src/runtime/cli/filter_run.rs" = 1
 "field_valid_only_when:src/runtime/cli/publish_command.rs" = 1
 "field_valid_only_when:src/runtime/image/Image.rs" = 1
-"field_valid_only_when:src/runtime/image/codecs.rs" = 1
 "field_valid_only_when:src/runtime/ipc.rs" = 1
 "field_valid_only_when:src/runtime/node/memory_pressure.rs" = 1
 "field_valid_only_when:src/runtime/node/node_zlib_binding.rs" = 1
@@ -371,9 +351,8 @@
 "field_valid_only_when:src/runtime/test_runner/environment.rs" = 1
 "field_valid_only_when:src/runtime/test_runner/expect.rs" = 1
 "field_valid_only_when:src/runtime/test_runner/pretty_format.rs" = 1
-"field_valid_only_when:src/runtime/webcore/CompressionStreamCoder.rs" = 2
+"field_valid_only_when:src/runtime/webcore/CompressionStreamCoder.rs" = 1
 "field_valid_only_when:src/runtime/webcore/fetch/RequestInit.rs" = 1
-"field_valid_only_when:src/runtime/webcore/url_pattern/constructor_string.rs" = 1
 "field_valid_only_when:src/runtime/webcore/url_pattern/parser.rs" = 1
 "freed_while_borrowed:src/runtime/api/bun/subprocess/SubprocessPipeReader.rs" = 2
 "freed_while_borrowed:src/runtime/node/node_fs.rs" = 1
@@ -400,7 +379,6 @@
 "generic_body_not_generic:src/runtime/webcore/websocket/WebSocketUpgradeClient.rs" = 1
 "generic_body_not_generic:src/runtime/webcore/websocket/websocket_client.rs" = 6
 "options_as_enum:src/runtime/api/JSBundler.rs" = 1
-"options_as_enum:src/runtime/bake/dev_server/route_bundle.rs" = 1
 "options_as_enum:src/runtime/cli/pack_command.rs" = 1
 "options_as_enum:src/runtime/cli/pm_diff_command.rs" = 1
 "options_as_enum:src/runtime/cli/pm_diff_normalize.rs" = 1
@@ -439,13 +417,11 @@
 "bool_cluster:src/sema/fold/inputs.rs" = 1
 "bool_cluster:src/sema/hir.rs" = 1
 "bool_cluster:src/sema/program.rs" = 2
-"bool_cluster:src/sema/resolve.rs" = 1
 "bool_cluster:src/sema/standalone/questions.rs" = 1
-"bool_cluster:src/sema/types.rs" = 3
 "derived_field:src/sema/bind/binder.rs" = 1
 "derived_field:src/sema/fold/folder_operators.rs" = 1
-"derived_field:src/sema/types.rs" = 1
 "field_valid_only_when:src/sema/bind/static_referent.rs" = 1
+"field_valid_only_when:src/sema/check/aot/answers.rs" = 1
 "field_valid_only_when:src/sema/check/aot/type_shape/intersections.rs" = 1
 "field_valid_only_when:src/sema/check/call.rs" = 1
 "field_valid_only_when:src/sema/check/errors_declaration_emit.rs" = 2
@@ -463,12 +439,11 @@
 "parallel_vecs:src/sema/check/mod.rs" = 1
 
 [bun_sema_driver]
-"bool_cluster:src/sema/driver/lib.rs" = 1
 "options_as_enum:src/sema/driver/compile.rs" = 1
 
 [bun_sema_parser]
 "bool_cluster:src/sema/parser/parser/declared.rs" = 1
-"field_valid_only_when:src/sema/parser/parser/jsdoc.rs" = 1
+"field_valid_only_when:src/sema/parser/summarize.rs" = 1
 
 [bun_semver]
 "bool_cluster:src/semver/Version.rs" = 1
@@ -500,7 +475,6 @@
 
 [bun_sql_jsc]
 "field_valid_only_when:src/sql_jsc/postgres/DataCell.rs" = 1
-"field_valid_only_when:src/sql_jsc/shared/ConnectionCtorArgs.rs" = 1
 "generic_body_not_generic:src/sql_jsc/postgres/PostgresSQLConnection.rs" = 1
 "options_as_enum:src/sql_jsc/shared/CachedStructure.rs" = 1
 
@@ -517,11 +491,7 @@
 "unused_pub:src/sys/lib.rs" = 34
 "unused_pub:src/sys/windows/mod.rs" = 4
 
-[bun_tar]
-"field_valid_only_when:src/tar/reader.rs" = 1
-
 [bun_text_diff]
-"field_valid_only_when:src/text_diff/tokens.rs" = 2
 "generic_body_not_generic:src/text_diff/lib.rs" = 3
 
 [bun_uws_sys]
@@ -538,6 +508,9 @@
 
 [bun_zip]
 "field_valid_only_when:src/zip/contents.rs" = 1
+
+[bun_zlib]
+"bool_cluster:src/zlib/inflate/mod.rs" = 1
 
 [bun_zstd_encoder]
 "field_valid_only_when:src/zstd/encoder/entropy/literals.rs" = 1

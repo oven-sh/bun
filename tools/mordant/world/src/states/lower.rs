@@ -756,7 +756,7 @@ impl Lowering<'_, '_> {
                 name if name.contains("zeroed") => self.show_anything(made, 1),
                 "write_bytes" => self.show_anything(made, Set::MAX),
                 "transmute_copy" => self.show_anything(self.paths[to].ty, Set::MAX),
-                "cast" if !world.is_member(*def) => self.reinterpret(
+                "cast" if args.len() == 1 => self.reinterpret(
                     world.operand_ty(self.body, &args[0]),
                     world.place_ty(self.body, dest),
                 ),

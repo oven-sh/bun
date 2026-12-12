@@ -48,7 +48,7 @@ export const NodeHTTPResponse = b.class({
     flags: { getter: b.i32, pure: true },
     flushHeaders: {},
     hasBody: { getter: b.i32, pure: true },
-    headersObject: { returns: b.any.returning("object", "undefined"), capability: "js" },
+    headersObject: { returns: b.any.returning("object", "undefined"), capability: "js", throws: true },
     notifyWhenReadParsed: { returns: b.bool },
     onabort: eventHandler,
     ondata: eventHandler,

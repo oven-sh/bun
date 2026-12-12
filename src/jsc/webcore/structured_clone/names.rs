@@ -6,7 +6,7 @@ use bun_sort::SortByNumber as _;
 use super::format::{Aligned, Text, pack};
 use super::{Failure, Result};
 use crate::bindgen::{DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements};
-use crate::js_final_object::OwnProperty;
+use crate::js_final_object::{OtherProperties, OwnProperty};
 use crate::js_object::{PropertyNameArray, SparseIndices};
 use crate::{JSCompiledObject, JSFinalObject, JSObject, MarkedList};
 
@@ -200,7 +200,7 @@ impl Names {
     ) -> Result<Option<Range<u32>>> {
         let (start, adder) = (self.entries.len(), self.adder());
         let add = |all: &[OwnProperty<'_>]| adder.add(all.iter().copied());
-        let long = object.with_enumerable_fields(heap, values, add)?;
+        let long = object.with_enumerable_fields(heap, values, OtherProperties::Skip, add)?;
         Ok(long.map(|long| self.added_since(start, long)))
     }
 

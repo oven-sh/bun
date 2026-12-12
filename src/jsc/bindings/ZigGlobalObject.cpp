@@ -116,16 +116,14 @@
 #include "GeneratedEventTarget.h"
 #include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
-#include "JSDOMFormData.h"
+#include "GeneratedFormData.h"
 #include "JSDOMOperation.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
 #include "JSEventEmitter.h"
-#include "JSFetchHeaders.h"
+#include "GeneratedFetchHeaders.h"
 #include "JSFFIFunction.h"
 #include "JSFFICString.h"
-#include "webcore/JSMIMEParams.h"
-#include "webcore/JSMIMEType.h"
 #include "JSNextTickQueue.h"
 #include "JSSocketHandlers.h"
 #include "streams/JSReadableByteStreamController.h"
@@ -142,12 +140,11 @@
 #include "sqlite/NodeSqlite.h"
 #include "JSStringDecoder.h"
 #include "ModuleGraph.h"
-#include "JSTextEncoder.h"
+#include "GeneratedTextEncoder.h"
 #include "streams/JSTextEncoderStream.h"
 #include "streams/JSTextDecoderStream.h"
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
-#include "JSURLSearchParams.h"
 #include "JSWasmStreamingCompiler.h"
 #include <JavaScriptCore/WebAssemblyCompileOptions.h>
 #include "streams/JSWritableStream.h"
@@ -196,7 +193,6 @@
 #include "JSAsymmetricKeyObjectPrototype.h"
 #include "JSPublicKeyObject.h"
 #include "JSPrivateKeyObject.h"
-#include "webcore/JSMIMEParams.h"
 #include "JSS3File.h"
 #include "S3Error.h"
 #include "ProcessBindingBuffer.h"
@@ -207,8 +203,6 @@
 #include "JSConnectionsList.h"
 #include <exception>
 #include <mutex>
-#include "JSBunRequest.h"
-#include "ServerRouteList.h"
 
 #if ENABLE(REMOTE_INSPECTOR)
 #include "JavaScriptCore/RemoteInspectorServer.h"
@@ -282,7 +276,9 @@ void noteImportCallForLint(Zig::GlobalObject*);
 // BunAOTRuntime.cpp
 namespace Bun {
 void initializeCellCage();
-void requireCellCage();
+void requireCellCage(JSC::VM&);
+void leaveCellCage();
+void willCreateVM();
 void saveBackEndOptionDefaults();
 void discardBackEndOptionsOfEnvironment();
 }
@@ -704,6 +700,7 @@ const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContex
 extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionContextId, bool miniMode, bool evalMode, WorkerKind workerKind)
 {
     auto heapSize = miniMode ? JSC::HeapType::Small : JSC::HeapType::Large;
+    Bun::willCreateVM();
     RefPtr<JSC::VM> vmPtr = JSC::VM::tryCreate(heapSize);
     if (!vmPtr) [[unlikely]] {
         BUN_PANIC("Failed to allocate JavaScriptCore Virtual Machine. Did your computer run out of memory? Or maybe you compiled Bun with a mismatching libc++ version or compiler?");
@@ -775,7 +772,7 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
         }
     };
 
-    Bun::requireCellCage();
+    Bun::requireCellCage(vm);
     auto* globalObject = createGlobalObject();
     if (!globalObject) [[unlikely]] {
         BUN_PANIC("Failed to allocate JavaScript global object. Did your computer run out of memory?");
@@ -1695,9 +1692,6 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMURL);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(FetchHeaders);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
@@ -1705,12 +1699,10 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBRequest)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultReader)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(SubtleCrypto);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoder);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStreamDefaultController)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(URLSearchParams);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultController);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultWriter);
@@ -1988,9 +1980,7 @@ extern "C" JSC::EncodedJSValue Bun__makeArrayBufferWithBytesNoCopy(JSC::JSGlobal
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
 
     JSArrayBuffer* jsBuffer = JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Default), WTF::move(buffer));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2005,9 +1995,7 @@ extern "C" JSC::EncodedJSValue Bun__makeTypedArrayWithBytesNoCopy(JSC::JSGlobalO
     if (Bun::rejectBytesNoCopyAboveArrayBufferLimit(globalObject, scope, ptr, len, deallocator, deallocatorContext)) [[unlikely]]
         return {};
 
-    auto buffer_ = ArrayBuffer::createFromBytes({ static_cast<const uint8_t*>(ptr), len }, createSharedTask<void(void*)>([=](void* p) {
-        if (deallocator) deallocator(p, deallocatorContext);
-    }));
+    auto buffer_ = ArrayBuffer::createFromBytesInPlace({ static_cast<const uint8_t*>(ptr), len }, Bun::destructorForBytesNoCopy(deallocator, deallocatorContext));
     RefPtr<ArrayBuffer>&& buffer = WTF::move(buffer_);
     if (!buffer) {
         throwOutOfMemoryError(globalObject, scope);
@@ -2515,12 +2503,6 @@ void GlobalObject::finishCreation(VM& vm)
              setupPrivateKeyObjectClassStructure(init);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSMIMEParamsClassStructure), [](LazyClassStructure::Initializer& init) {
-             WebCore::setupJSMIMEParamsClassStructure(init);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSMIMETypeClassStructure), [](LazyClassStructure::Initializer& init) {
-             WebCore::setupJSMIMETypeClassStructure(init);
-         } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSConnectionsListClassStructure), [](LazyClassStructure::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(HttpParser, Abort, void)
              setupConnectionsListClassStructure(init);
@@ -2782,17 +2764,6 @@ void GlobalObject::finishCreation(VM& vm)
                  Bun::NapiPrototype::createStructure(init.vm, init.owner, init.owner->objectPrototype()));
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
-        { OBJECT_OFFSETOF(GlobalObject, m_ServerRouteListStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(Serve, Abort, void)
-             init.set(Bun::createServerRouteListStructure(init.vm, static_cast<Zig::GlobalObject*>(init.owner)));
-             BUN_END_REMOVABLE_ENTRY_POINT
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSBunRequestStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
-             auto* structure = Bun::createJSBunRequestStructure(init.vm, static_cast<Zig::GlobalObject*>(init.owner));
-             init.set(structure);
-             if (init.vm.hasCompiledCode()) [[unlikely]]
-                 JSC::AOT::hostDidCreateStructure(init.owner, structure);
-         } },
         { OBJECT_OFFSETOF(GlobalObject, m_HandleScopeImplStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(NativeAddons, Abort, void)
              init.set(Bun::HandleScopeImpl::createStructure(init.vm, init.owner));
@@ -2900,9 +2871,6 @@ void GlobalObject::finishCreation(VM& vm)
              // As for `process` below: require("bun") comes to the object without the name.
              if (init.vm.hasCompiledCode()) [[unlikely]]
                  JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSBunRequestParamsPrototype), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             init.set(Bun::createJSBunRequestParamsPrototype(init.vm, static_cast<Zig::GlobalObject*>(init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              auto& global = *static_cast<Zig::GlobalObject*>(init.owner);
@@ -3758,16 +3726,6 @@ void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         visitGlobalObjectMember(visitor, thisObject->name);
     FOR_EACH_GLOBALOBJECT_GC_MEMBER(VISIT_GLOBALOBJECT_GC_MEMBER)
 #undef VISIT_GLOBALOBJECT_GC_MEMBER
-
-    // This runs on a concurrent GC helper thread. Fetch the VM through the
-    // visitor (its collector's heap, guaranteed alive for the duration of
-    // marking) rather than thisObject->vm() which
-    // dereferences JSGlobalObject::m_vm and can read stale bytes if the cell
-    // was picked up via conservative scan mid-recycle (see the
-    // visitGlobalObjectMember(unique_ptr) guard above for the same window).
-    // A stale m_vm surfaces as a SEGV in TypeCastTraits<JSVMClientData>::isType
-    // when downcast<> calls the virtual isWebCoreJSClientData() on garbage.
-    WebCore::clientData(visitor.collector().heap().vm())->httpHeaderIdentifiers().template visit<Visitor>(visitor);
 
     thisObject->visitAdditionalChildrenInGCThread<Visitor>(visitor);
 }
@@ -4807,6 +4765,8 @@ JSC::JSObject* GlobalObject::moduleLoaderCreateImportMetaProperties(JSGlobalObje
     RefPtr<JSC::ScriptFetcher>)
 {
     auto* importMeta = Zig::ImportMetaObject::create(globalObject, key);
+    if (!importMeta) [[unlikely]]
+        return nullptr;
     importMeta->setModuleGraph(globalObject->vm(), Bun::moduleGraphOfLoader(globalObject, loader));
     // A module that the loader holds has a record. Only the engine asks without one, for a module of the executable.
     importMeta->isOfCompiledModule = !record && Bun::hasCompiledModules();
@@ -5113,6 +5073,7 @@ extern "C" void Bun__GlobalObject__clearExceptionsForExit(Zig::GlobalObject* glo
 static void destroyVM(JSC::VM& vm)
 {
     auto identifier = vm.identifier();
+    Bun::leaveCellCage();
     vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
     // Every JSLockHolder still on the native stack (process.exit() from inside a JS callback,
     // the worker thread's manual API lock) holds a RefPtr<VM> that will never destruct because

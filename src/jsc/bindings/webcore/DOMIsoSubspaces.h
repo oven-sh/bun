@@ -63,8 +63,6 @@ public:
     IsoSubspace* m_subspaceForInternalFieldObject { nullptr };
     IsoSubspace* m_subspaceForV8GlobalInternals { nullptr };
     IsoSubspace* m_subspaceForFunctionTemplate { nullptr };
-    IsoSubspace* m_subspaceForJSMIMEType { nullptr };
-    IsoSubspace* m_subspaceForJSMIMEParams { nullptr };
     IsoSubspace* m_subspaceForV8Function { nullptr };
     IsoSubspace* m_subspaceForJSNodeHTTPServerSocket { nullptr };
     IsoSubspace* m_subspaceForJSX509Certificate { nullptr };
@@ -73,8 +71,6 @@ public:
     IsoSubspace* m_subspaceForBindgenClass[Bun::Bindgen::Counts::numberOfClasses] {};
     /*-- BUN --*/
 
-    IsoSubspace* m_subspaceForFetchHeaders { nullptr };
-    IsoSubspace* m_subspaceForFetchHeadersIterator { nullptr };
     IsoSubspace* m_subspaceForByteLengthQueuingStrategy { nullptr };
     IsoSubspace* m_subspaceForCountQueuingStrategy { nullptr };
     IsoSubspace* m_subspaceForReadableByteStreamController { nullptr };
@@ -122,30 +118,17 @@ public:
     IsoSubspace* m_subspaceForSubtleCrypto { nullptr };
 
     IsoSubspace* m_subspaceForTextDecoderStream { nullptr };
-    IsoSubspace* m_subspaceForTextEncoder { nullptr };
     IsoSubspace* m_subspaceForTextEncoderStream { nullptr };
-    IsoSubspace* m_subspaceForDOMFormData { nullptr };
-    IsoSubspace* m_subspaceForDOMFormDataIterator { nullptr };
     IsoSubspace* m_subspaceForWorkerGlobalScope { nullptr };
 
     IsoSubspace* m_subspaceForBakeGlobalScope { nullptr };
 
     IsoSubspace* m_subspaceForEventEmitter { nullptr };
 
-    IsoSubspace* m_subspaceForURLSearchParams { nullptr };
-    IsoSubspace* m_subspaceForURLSearchParamsIterator { nullptr };
-
-    IsoSubspace* m_subspaceForCookie { nullptr };
-    IsoSubspace* m_subspaceForCookieMap { nullptr };
-    IsoSubspace* m_subspaceForCookieMapIterator { nullptr };
-
-    IsoSubspace* m_subspaceForDOMURL { nullptr };
     IsoSubspace* m_subspaceForJSSign { nullptr };
     IsoSubspace* m_subspaceForJSVerify { nullptr };
     IsoSubspace* m_subspaceForJSHmac { nullptr };
     IsoSubspace* m_subspaceForJSHash { nullptr };
-    IsoSubspace* m_subspaceForServerRouteList { nullptr };
-    IsoSubspace* m_subspaceForBunRequest { nullptr };
     IsoSubspace* m_subspaceForJSDiffieHellman { nullptr };
     IsoSubspace* m_subspaceForJSDiffieHellmanGroup { nullptr };
     IsoSubspace* m_subspaceForJSECDH { nullptr };

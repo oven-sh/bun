@@ -9,7 +9,8 @@ use bun_http_jsc::headers_jsc::from_fetch_headers;
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, Result};
 use bun_jsc::fetch_headers::HeadersInit;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{DOMURL, FetchHeaders, HeadersRef, JSObject, JSValue, JsResult};
+use bun_jsc::webcore::DOMURL;
+use bun_jsc::{HeadersRef, JSObject, JSValue, JsResult};
 
 use super::client::ConnectedOptions;
 use super::request::Proxy;
@@ -122,7 +123,7 @@ impl<'a> Options<'a> {
     ) -> JsResult<Self> {
         let mut options = Self::default();
         if let Some(headers) = get(cx, object, "headers")? {
-            options.headers = Some(HeadersInit::from_js(cx.global(), headers.to_js())?);
+            options.headers = Some(HeadersInit::from_js(cx, headers)?);
         }
         let protocols = match get(cx, object, "protocols")? {
             None => get(cx, object, "protocol")?,
@@ -154,8 +155,8 @@ impl<'a> Options<'a> {
         };
         if value.as_string().is_some() {
             proxy.url = value.to_js().to_bun_string(cx.global())?;
-        } else if let Some(url) = DOMURL::cast(&value.to_js()) {
-            proxy.url = url.valid_href().ok_or_else(|| {
+        } else if let Some(url) = value.as_wrapper::<DOMURL>() {
+            proxy.url = url.valid_href(&cx.heap)?.ok_or_else(|| {
                 let error = cx.heap.syntax_error(format_args!("Invalid proxy URL: "));
                 error.into_js_error(cx.global())
             })?;
@@ -163,10 +164,11 @@ impl<'a> Options<'a> {
             if let Some(url) = get(cx, object, "url")? {
                 proxy.url = url.to_usv_string(cx)?.to_js().to_bun_string(cx.global())?;
             }
-            if let Some(headers) = get(cx, object, "headers")?.map(JsLocal::to_js) {
-                proxy.headers = Some(match FetchHeaders::cast_as_init(&headers) {
-                    Some(headers) => HeadersInit::copy_of(&headers),
-                    None => HeadersInit::from_js(cx.global(), headers)?,
+            if let Some(headers) = get(cx, object, "headers")? {
+                let list = HeadersRef::cast_as_init(cx.global(), headers.to_js());
+                proxy.headers = Some(match list {
+                    Some(list) => HeadersInit::copy_of(&list),
+                    None => HeadersInit::from_js(cx, headers)?,
                 });
             }
             let tls = get(cx, object, "tls")?.unwrap_or(JsLocal::UNDEFINED);
@@ -197,11 +199,10 @@ impl ProxyOptions {
     }
 }
 
-pub(super) fn validate_headers(
-    cx: &mut JsScope<'_>,
+pub(super) fn validate_headers<'a>(
+    cx: &mut JsScope<'a>,
     init: Option<HeadersInit>,
-) -> JsResult<Headers> {
-    let global = cx.global();
-    let headers = init.map(|it| HeadersRef::create_from_init(global, it));
-    from_fetch_headers(global, headers.transpose()?.as_deref(), None)
+) -> Result<'a, Headers> {
+    let headers = init.map(|it| it.validate(&cx.heap)).transpose()?.flatten();
+    Ok(from_fetch_headers(cx.global(), headers.as_deref(), None)?)
 }

@@ -281,6 +281,29 @@ pub mod dir_iterator {
         }
     }
 
+    /// The kernel writes the names of the entries here, which input can choose. With domains they have a block of their own: an iterator in
+    /// a `Vec` or a `Box` would have them among Rust's objects.
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    type EntriesBuf = bun_alloc::ApartBox<AlignedBuf>;
+    #[cfg(all(target_os = "linux", bun_hardened_malloc))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        EntriesBuf::new(AlignedBuf::uninit())
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    type EntriesBuf = AlignedBuf;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(bun_hardened_malloc)
+    ))]
+    #[inline]
+    fn new_entries_buf() -> EntriesBuf {
+        AlignedBuf::uninit()
+    }
+
     /// Parses the record at `index`. The last refill wrote `end_index` bytes. Returns `None` if the
     /// record is malformed.
     #[cfg(unix)]
@@ -299,7 +322,7 @@ pub mod dir_iterator {
     // `linux_syscall::getdents64` is a raw syscall (no libc wrapper involved).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     struct State {
-        buf: AlignedBuf,
+        buf: EntriesBuf,
         index: usize,
         end_index: usize,
     }
@@ -308,7 +331,7 @@ pub mod dir_iterator {
         #[inline]
         fn new() -> State {
             State {
-                buf: AlignedBuf::uninit(),
+                buf: new_entries_buf(),
                 index: 0,
                 end_index: 0,
             }
@@ -3125,6 +3148,49 @@ mod posix_impl {
         let fl = fcntl(fd, Fcntl::GetFd, 0)?;
         fcntl(fd, Fcntl::SetFd, fl | libc::FD_CLOEXEC as isize)?;
         Ok(())
+    }
+
+    /// Starts `argv[0]` without stdin and stdout, and ignores a failure. Unlike `fork`, this waits for no allocator's locks.
+    ///
+    /// # Safety
+    /// `argv` must be one or more NUL-terminated strings, and then NULL.
+    pub unsafe fn start_process_after_crash(argv: &[*const core::ffi::c_char]) {
+        #[cfg(not(target_os = "android"))]
+        use libc::posix_spawn;
+        // Since API level 28, which the libc crate does not assume.
+        #[cfg(target_os = "android")]
+        unsafe extern "C" {
+            fn posix_spawn(
+                pid: &mut libc::pid_t,
+                path: *const core::ffi::c_char,
+                actions: *const core::ffi::c_void,
+                attributes: *const core::ffi::c_void,
+                argv: *const *mut core::ffi::c_char,
+                environment: *const *mut core::ffi::c_char,
+            ) -> core::ffi::c_int;
+        }
+        // In place of file actions, which allocate.
+        let old_flags = [Fd::stdin(), Fd::stdout()].map(|fd| {
+            let flags = fcntl(fd, Fcntl::GetFd, 0).ok()?;
+            set_close_on_exec(fd).ok().map(|()| (fd, flags))
+        });
+        let (actions, attributes) = (core::ptr::null(), core::ptr::null());
+        let environment = bun_core::c_environ().cast();
+        // SAFETY: caller contract, and `environment` is the process's own.
+        unsafe {
+            posix_spawn(
+                &mut 0,
+                argv[0],
+                actions,
+                attributes,
+                argv.as_ptr().cast(),
+                environment,
+            )
+        };
+        // The process may yet reload itself.
+        for (fd, flags) in old_flags.into_iter().flatten() {
+            let _ = fcntl(fd, Fcntl::SetFd, flags);
+        }
     }
 
     /// `socketpair_impl(.., for_shell = false)`.
@@ -7412,15 +7478,30 @@ pub mod elf {
         /// `dlpi_addr` — link-map base address (subtract from the lookup address
         /// to get an image-relative offset).
         pub base_address: usize,
-        /// `dlpi_name` copied to an owned buffer (empty when libc reports `NULL`,
-        /// as Android does for the main program).
-        pub name: Box<[u8]>,
+        /// `dlpi_name`. Not a copy, since the crash handler must not allocate.
+        name: *const core::ffi::c_char,
         /// End address (exclusive) of the `PT_LOAD` segment that contains the lookup address.
         pub segment_end: usize,
         /// `dlpi_phdr` — `program_header_count` headers, mapped until the object is unloaded.
         pub program_headers: *const libc::Elf64_Phdr,
         /// `dlpi_phnum`.
         pub program_header_count: usize,
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    impl LoadedModule {
+        /// Empty for the main program.
+        ///
+        /// # Safety
+        /// The object must stay loaded while the name is in use.
+        pub unsafe fn name(&self) -> &[u8] {
+            // Android libc uses NULL instead of an empty string to mark the main program.
+            if self.name.is_null() {
+                return b"";
+            }
+            // SAFETY: the loader keeps this NUL-terminated string as long as the object.
+            unsafe { core::ffi::CStr::from_ptr(self.name) }.to_bytes()
+        }
     }
 
     /// Walk loaded ELF objects via `dl_iterate_phdr`, returning the one whose
@@ -7467,20 +7548,9 @@ pub mod elf {
                 let seg_start = (info.dlpi_addr as usize).wrapping_add(phdr.p_vaddr as usize);
                 let seg_end = seg_start + phdr.p_memsz as usize;
                 if context.address >= seg_start && context.address < seg_end {
-                    // Android libc uses NULL instead of an empty string to mark
-                    // the main program.
-                    let name = if info.dlpi_name.is_null() {
-                        Box::default()
-                    } else {
-                        // SAFETY: dlpi_name is a valid NUL-terminated C string.
-                        unsafe { core::ffi::CStr::from_ptr(info.dlpi_name) }
-                            .to_bytes()
-                            .to_vec()
-                            .into_boxed_slice()
-                    };
                     context.result = Some(LoadedModule {
                         base_address: info.dlpi_addr as usize,
-                        name,
+                        name: info.dlpi_name,
                         segment_end: seg_end,
                         program_headers: info.dlpi_phdr,
                         program_header_count: info.dlpi_phnum as usize,

@@ -212,6 +212,22 @@ void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_
 
 #pragma clang attribute pop
 
+struct uws_h3_header_list_t {
+    const us_quic_header_t* ptr;
+    size_t len;
+};
+
+uws_h3_header_list_t uws_h3_req_get_headers(uws_h3_req_t* req)
+{
+    auto headers = ((Http3Request*)req)->getHeaders();
+    return { headers.data(), headers.size() };
+}
+
+void uws_h3_req_get_parameter(uws_h3_req_t* req, unsigned short index, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getParameter(index), dest);
+}
+
 /* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
 void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h3_method_handler handler, void* user_data)
 {

@@ -2,7 +2,7 @@ use crate::atom::known;
 use crate::hir::{
     BinOp, Class, ClassId, Comment, Expr, ExprId, ExprKind, File, Fixed, Flags, Func, IdList,
     Member, MemberKind, ModifierKind, Param, PatId, PatKind, Span, StmtId, StmtKind, TypeNodeId,
-    TypeParamId, end_of_expr, find_runtime_constructor, find_super_call_statement, has_body,
+    TypeParamId, UnOp, end_of_expr, find_runtime_constructor, find_super_call_statement, has_body,
     is_nested_namespace, is_parenthesized, modifier_text, parameter_properties, start_of,
 };
 use crate::session::Arena;
@@ -288,7 +288,14 @@ pub fn find_type_ranges_beside_what_is_laid(
     };
     let mut replaced: Vec<ReplacedText> = replaced.into_iter().filter(is_kept).collect();
     replaced.sort_by_number(|part| (part.start, part.end));
-    replaced.dedup_by_key(|part| (part.start, part.end));
+    replaced.dedup_by(|later, kept| {
+        let is_same_place = (later.start, later.end) == (kept.start, kept.end);
+        // What only keeps two tokens apart does not take the place of a parenthesis.
+        if is_same_place && matches!((&*kept.text, &*later.text), (b" " | b";", b"(")) {
+            kept.text = [&*kept.text, &*later.text].concat().into();
+        }
+        is_same_place
+    });
     let added = replaced.iter().filter_map(|part| {
         let added = (part.text.len() as u32).checked_sub(part.end - part.start)?;
         (added > 0).then_some((part.end, part.end, added))
@@ -867,15 +874,20 @@ impl<'a, 's> Finder<'a, 's> {
         {
             operand = expr;
         }
-        let ExprKind::Binary { op, .. } = self.file[operand].kind else {
-            return None;
-        };
-        let own = match op {
-            BinOp::Pow => 4,
-            BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
-            BinOp::Add | BinOp::Sub => 3,
-            BinOp::Shl | BinOp::Shr | BinOp::UShr => 2,
-            _ => 1,
+        let own = match self.file[operand].kind {
+            ExprKind::Binary { op, .. } => match op {
+                BinOp::Pow => 4,
+                BinOp::Mul | BinOp::Div | BinOp::Rem => 4,
+                BinOp::Add | BinOp::Sub => 3,
+                BinOp::Shl | BinOp::Shr | BinOp::UShr => 2,
+                _ => 1,
+            },
+            ExprKind::Await(_) => 4,
+            ExprKind::Unary { op, .. } => match op {
+                UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => return None,
+                _ => 4,
+            },
+            _ => return None,
         };
         (own < behind && !is_parenthesized(self.file, operand)).then_some(operand)
     }

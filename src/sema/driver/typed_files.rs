@@ -801,7 +801,7 @@ impl<'a, 's> Syntax<'a, 's> {
             }
             ExprKind::Template { exprs }
             | ExprKind::Array(exprs)
-            | ExprKind::ImportCall { args: exprs } => file.ids(exprs).collect(),
+            | ExprKind::ImportCall { args: exprs, .. } => file.ids(exprs).collect(),
             ExprKind::Object(properties) => properties
                 .iter()
                 .map(|property| file[property].value)
@@ -3632,7 +3632,9 @@ impl<'a> Transfer<'_, 'a, '_> {
             .filter(|name| !nested.contains(name))
             .collect();
         let imports = file.imports.iter();
-        for import in imports.filter(|import| !import.type_only && !import.is_deferred) {
+        let is_loaded =
+            |import: &&Import| !import.type_only && import.phase == ImportPhase::Evaluation;
+        for import in imports.filter(is_loaded) {
             let named = import.named.iter().map(|specifier| file[specifier].pos);
             let default = import.default.is_some().then_some(import.default_pos);
             let namespace = import.namespace.is_some().then_some(import.namespace_pos);
@@ -4133,23 +4135,7 @@ impl<'a> Transfer<'_, 'a, '_> {
     }
 }
 
-const TYPED_EXTENSIONS: [(&[u8], &[u8]); 3] = [
-    (b".js", b".aot.ts"),
-    (b".mjs", b".aot.mts"),
-    (b".cjs", b".aot.cts"),
-];
-
-pub fn typed_path_beside(javascript: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(from, to)| Some([javascript.strip_suffix(*from)?, *to].concat()))
-}
-
-pub fn javascript_path_beside(typed: &[u8]) -> Option<Vec<u8>> {
-    TYPED_EXTENSIONS
-        .iter()
-        .find_map(|(to, from)| Some([typed.strip_suffix(*from)?, *to].concat()))
-}
+pub use bun_sema::resolve::{javascript_path_beside, typed_path_beside};
 
 fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::successors(Some(path), |path| {
@@ -4368,8 +4354,14 @@ pub fn module_types(checker: &mut Checker<'_, '_>, file: FileId) -> Option<Modul
     let count = checker.p.files.modules.len();
     let paths: Vec<Option<Box<[u8]>>> = (0..count as u32)
         .map(|other| {
-            is_project_source(checker, FileId(other))
-                .then(|| checker.p.files.module(FileId(other)).file_name().into())
+            is_project_source(checker, FileId(other)).then(|| {
+                checker
+                    .p
+                    .files
+                    .module(FileId(other))
+                    .language_file_name()
+                    .into()
+            })
         })
         .collect();
     let is_source = |file: FileId| paths.get(file.idx()).cloned().flatten();

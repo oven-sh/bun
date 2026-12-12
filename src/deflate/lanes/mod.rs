@@ -3,6 +3,7 @@
 
 mod codes;
 
+use bun_alloc::ApartBox;
 use bun_highway::inflate::kind::{DISTANCE, END, LENGTH, LITERALS, MASK, STOP};
 use bun_highway::inflate::{
     Cursor, LANES, Lane, ROW_GROUP, ROW_STEP, ROWS, Scratch, Segment, USABLE_ROWS, Usual,
@@ -239,7 +240,7 @@ impl Default for Rest {
 }
 
 std::thread_local! {
-    static SPARE: Cell<Option<Box<Scratch<Rest>>>> = const { Cell::new(None) };
+    static SPARE: Cell<Option<ApartBox<Scratch<Rest>>>> = const { Cell::new(None) };
 }
 
 pub(crate) fn free_spare() {
@@ -249,7 +250,7 @@ pub(crate) fn free_spare() {
 /// Memory that the streams of a thread take turns with.
 #[derive(Default)]
 pub struct Lanes {
-    scratch: Option<Box<Scratch<Rest>>>,
+    scratch: Option<ApartBox<Scratch<Rest>>>,
 }
 
 impl Drop for Lanes {

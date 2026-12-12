@@ -16,6 +16,11 @@ const BUCKETS: usize = 512;
 
 type Records = [Page; PAGES];
 impl Record for Records {}
+type Direct = [Records; DIRECT_REGIONS];
+impl Record for Direct {}
+
+#[repr(align(128))]
+struct OwnCacheLine<T>(T);
 
 struct Region {
     number: usize,
@@ -27,21 +32,23 @@ pub(crate) static LOCK: Lock = Lock::new();
 static REGIONS: [Link<Region>; BUCKETS] = [const { Link::none() }; BUCKETS];
 
 /// Indexed by the low bits of an address. The first region to want a part of it has its records there.
-static DIRECT: [Records; DIRECT_REGIONS] = [Records::ZERO; DIRECT_REGIONS];
+/// Not in `.bss`, which `bun build --compile` turns into bytes of the file.
+static DIRECT: OwnCacheLine<Link<Direct>> = OwnCacheLine(Link::none());
 static DIRECT_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn init() {
-    let (page, start) = (os::page_size(), DIRECT.as_ptr().expose_provenance());
-    os::avoid_huge_pages(
-        start.next_multiple_of(page),
-        size_of_val(&DIRECT).saturating_sub(page),
-    );
+    DIRECT
+        .0
+        .set(meta::zeroed_slice(1, os::page_size()).and_then(<[Direct]>::first));
 }
 
 /// The record of the slice, or of any other.
 #[inline(always)]
-pub(crate) fn guess(address: usize) -> &'static Page {
-    &DIRECT.as_flattened()[(address >> SLICE_SHIFT) % (PAGES * DIRECT_REGIONS)]
+pub(crate) fn guess(address: usize) -> Option<&'static Page> {
+    Some(
+        &DIRECT.0.get_relaxed()?.as_flattened()
+            [(address >> SLICE_SHIFT) % (PAGES * DIRECT_REGIONS)],
+    )
 }
 
 #[inline(always)]
@@ -84,9 +91,12 @@ fn add(address: usize, wants_direct: bool) -> Option<&'static Page> {
     let _guard = LOCK.lock();
     if find(address).is_none() {
         let bit = 1 << (number % DIRECT_REGIONS);
-        let records = if wants_direct && DIRECT_TAKEN.get() & bit == 0 {
+        let records = if wants_direct
+            && DIRECT_TAKEN.get() & bit == 0
+            && let Some(direct) = DIRECT.0.get()
+        {
             DIRECT_TAKEN.set(DIRECT_TAKEN.get() | bit);
-            &DIRECT[number % DIRECT_REGIONS]
+            &direct[number % DIRECT_REGIONS]
         } else {
             meta::zeroed()?
         };

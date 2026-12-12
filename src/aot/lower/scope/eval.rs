@@ -1,5 +1,6 @@
 mod bindings;
 
+use bun_core::lexer_tables::is_strict_mode_reserved_word;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{self, Binding, CodeUnit, ScopeId, ScopeKind, SymbolId};
 use bun_sema::fold::Constant;
@@ -149,6 +150,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let Constant::String(name) = text else {
             return None;
         };
+        // Sloppy code further out may declare a name that means something else in the text.
+        if name == known::arguments || is_strict_mode_reserved_word(self.queries.atom_bytes(name)) {
+            return None;
+        }
         let mut eval_scopes = bound.runtime.eval_scopes().iter();
         if eval_scopes.any(|entry| entry.1.is_sloppy) {
             return None;

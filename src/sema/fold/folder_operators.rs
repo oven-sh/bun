@@ -4,7 +4,7 @@ use super::inputs::RuntimeValueKind;
 use super::{Constant, Decision, literal_constant};
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, CommonJsVariable};
-use crate::hir::{BinOp, Branches, Chain, ExprId, ExprKind, IdList, UnOp};
+use crate::hir::{BinOp, Branches, Chain, ExprFlags, ExprId, ExprKind, IdList, UnOp};
 use crate::import_sites::is_free_common_js;
 
 #[derive(Copy, Clone)]
@@ -18,6 +18,9 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn fold_expr(&mut self, e: ExprId) -> Folded {
         let hir = self.hir;
         let kind = hir[e].kind;
+        if hir.expr_flags(e).contains(ExprFlags::PASSED_LITERAL) {
+            self.mark_folded_by_build_alone(e);
+        }
         match kind {
             ExprKind::Unary { op, operand } => {
                 let folded = self.fold_unary(op, operand);
@@ -84,7 +87,7 @@ impl<'s> Folder<'_, 's> {
                 }
                 self.fold_call(e, hir[call])
             }
-            ExprKind::ImportCall { args } => self.fold_import_call(args),
+            ExprKind::ImportCall { args, .. } => self.fold_import_call(args),
             ExprKind::New(call) => self.fold_construction(e, hir[call]),
             ExprKind::Array(items) => {
                 self.note_array_literal(e, items);

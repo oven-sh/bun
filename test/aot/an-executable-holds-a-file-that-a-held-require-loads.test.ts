@@ -30,6 +30,16 @@ const moreForms: [what: string, text: string][] = [
   ["an array", `const held = [require];\nconsole.log(held[0]("./part.cjs").name);`],
   ["a function for a list", `console.log(["./part.cjs"].map(require)[0].name);`],
   ["a list under a name", `const list = ["./part.cjs"];\nconsole.log(list.map(module.require, module)[0].name);`],
+  ["an array in a property", `const held = { all: [require] };\nconsole.log(held.all[0]("./part.cjs").name);`],
+  ["an array that is handed on", `function f(list) { return list[0]("./part.cjs").name; }\nconsole.log(f([require]));`],
+  [
+    "a key that is computed",
+    `const held = {}, key = "i" + process.argv.length;\nheld[key] = require;\nconsole.log(held[key]("./part.cjs").name);`,
+  ],
+  [
+    "a key of an object under another name",
+    `const held = {}, other = held, key = "i" + process.argv.length;\nother[key] = require;\nconsole.log(held[key]("./part.cjs").name);`,
+  ],
   ["Reflect.apply", `console.log(Reflect.apply(require, null, ["./part.cjs"]).name);`],
   ["a pattern", `const { it } = { it: require };\nconsole.log(it("./part.cjs").name);`],
   [
@@ -104,4 +114,36 @@ const parts: [what: string, text: string][] = [
       expect(ran.exitCode).toBe(0);
     });
   }
+
+  test.concurrent("and none that an element of another list is called with", async () => {
+    using dir = tempDir("aot-held-require", {
+      "main.cjs": `const loaders = [require];
+const handlers = [path => path];
+loaders[0]("./part.cjs");
+handlers[0]("./data.cjs");
+const find = name => {
+  try {
+    return require(name).name;
+  } catch {
+    return "not held";
+  }
+};
+console.log(process.argv.slice(2).map(find).join());
+`,
+      "part.cjs": `exports.name = "part";\n`,
+      "data.cjs": `exports.name = "data";\n`,
+    });
+    using elsewhere = tempDir("aot-held-require-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "x.exe" : "x");
+    const built = await run(
+      [bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", executable],
+      String(dir),
+      bunEnv,
+    );
+    expect(built.exitCode).toBe(0);
+    const ran = await run([executable, "./part.cjs", "./data.cjs"], String(elsewhere), bunEnv);
+    expect(ran.stderr).toBe("");
+    expect(ran.stdout).toBe("part,not held\n");
+    expect(ran.exitCode).toBe(0);
+  });
 });

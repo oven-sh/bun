@@ -5,8 +5,8 @@ import { test } from "./supported";
 
 async function linesOf(project: Record<string, string>, ...flags: string[]) {
   using dir = tempDir("aot-a-mock-of-a-file-imported-as-text", project);
-  const { stdout } = await run([bunExe(), "test", ...flags], String(dir), { ...bunEnv, NO_COLOR: "1" });
-  return stdout.split("\n").filter(line => line.startsWith("SAID"));
+  const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags], String(dir), { ...bunEnv, NO_COLOR: "1" });
+  return { lines: stdout.split("\n").filter(line => line.startsWith("SAID")), exitCode, stderr: exitCode === 0 ? "" : stderr };
 }
 
 const asks: [what: string, text: string][] = [
@@ -35,7 +35,7 @@ test("one", async () => {
 `,
       };
       const plain = await linesOf(project);
-      expect(plain).toEqual(["SAID true mocked"]);
+      expect(plain).toEqual({ lines: ["SAID true mocked"], exitCode: 0, stderr: "" });
       expect(await linesOf(project, "--aot")).toEqual(plain);
     });
   }

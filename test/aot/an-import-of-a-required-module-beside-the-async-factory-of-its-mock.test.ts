@@ -8,7 +8,7 @@ import { test } from "./supported";
 const heardIn = (text: string) => text.split("\n").filter(line => line.startsWith("HEARD"));
 const factories = {
   imports: `async () => {\n    await import("node:events");\n    return { name: "mock" };\n  }`,
-  "ends once the import has": `async () => {\n    await Promise.race([imported.promise, new Promise(resolve => setTimeout(resolve, 2000))]);\n    return { name: "mock" };\n  }`,
+  "ends behind the import's start": `async () => {\n    await started.promise;\n    return { name: "mock" };\n  }`,
 };
 const imports: Record<string, [expression: string, heard: string]> = {
   "the test file imports it": [`import("./money.cjs")`, "real"],
@@ -29,10 +29,11 @@ import { createRequire } from "node:module";
 import { askMoney, askShop } from "./asker.mjs";
 test("a", async () => {
   createRequire(import.meta.url)("./money.cjs");
-  const imported = Promise.withResolvers();
+  const started = Promise.withResolvers();
   mock.module("./money.cjs", ${body});
-  const { name } = await ${expression};
-  imported.resolve();
+  const imported = ${expression};
+  setImmediate(started.resolve);
+  const { name } = await imported;
   console.log("HEARD", name);
 });
 `,

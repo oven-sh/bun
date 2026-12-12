@@ -129,8 +129,6 @@ allows src/aot/lower/commonjs/path_comparisons.rs a member of a path that is a p
         b"dirname"
             | b"join"
     )
-allows src/aot/lower/call/assignment_to_new_object.rs a callee that is compared with Object.assign
-    ExprKind::Dot { name, .. } => self.file.queries.atom_bytes(name) == b"__assign",
 allows src/aot/compile/bind_stage.rs a path of a WebAssembly file
     let named = named.filter(|it| files.atoms.bytes(it.1).ends_with(b".wasm"));
 allows src/aot/load/import_functions.rs the callee of a call that makes code from a string

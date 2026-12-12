@@ -99,12 +99,6 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "asked only of a value made of the file's own `__filename` or `__dirname`, and it only chooses the equalities that also compare the file's other path. A function of the program with such a name changes no answer: whole paths are compared",
   },
   {
-    paths: /^src\/aot\/lower\/call\/assignment_to_new_object\.rs$/,
-    lines: /b"__assign"/,
-    reason:
-      "a guess at what a call calls: the call compares its callee with the built-in `Object.assign`. A function of the program with such a name changes no answer",
-  },
-  {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
     lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
     reason:

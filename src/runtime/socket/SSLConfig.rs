@@ -42,10 +42,14 @@ type CStrSlice = Option<Box<[SensitiveCString]>>;
 fn from_string(string: &bun_core::String) -> SensitiveCString {
     let mut utf8 = string.to_utf8();
     let copy = SensitiveCString::new(utf8.slice());
-    if let bun_core::Utf8Bytes::Owned(transcoded) = &mut utf8 {
+    zero_transcoded(&mut utf8);
+    copy
+}
+
+fn zero_transcoded(utf8: &mut bun_core::Utf8Bytes<'_>) {
+    if let bun_core::Utf8Bytes::Owned(transcoded) = utf8 {
         bun_core::secure_zero(transcoded);
     }
-    copy
 }
 
 fn read_from_blob(
@@ -356,6 +360,14 @@ enum CertificateText<'a> {
     String(bun_core::Utf8Bytes<'a>),
     Buffer(jsc::ArrayBuffer),
     File(SensitiveCString),
+}
+
+impl Drop for CertificateText<'_> {
+    fn drop(&mut self) {
+        if let Self::String(string) = self {
+            zero_transcoded(string);
+        }
+    }
 }
 
 impl CertificateText<'_> {

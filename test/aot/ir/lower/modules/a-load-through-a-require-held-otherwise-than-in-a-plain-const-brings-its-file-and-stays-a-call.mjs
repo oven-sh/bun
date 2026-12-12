@@ -4,6 +4,8 @@
 // CHECK: module {{*}}path="/$bunfs/root/returned.cjs"
 // CHECK: module {{*}}path="/$bunfs/root/stored.cjs"
 // CHECK: module {{*}}path="/$bunfs/root/chosen.cjs"
+// CHECK: module {{*}}path="/$bunfs/root/each.cjs"
+// CHECK: module {{*}}path="/$bunfs/root/mixed.cjs"
 // CHECK: module {{*}}path="node:module"
 
 // FILE: main.mjs

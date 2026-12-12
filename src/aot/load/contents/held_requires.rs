@@ -11,6 +11,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{OwnRequire, find_own_require, is_call_of_create_require};
 use bun_sema::resolve::FinishedFile;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use smallvec::{SmallVec, smallvec};
 
 use super::entry_points::is_relative_path;
 use super::load_names::constant_text;
@@ -24,9 +25,22 @@ struct HeldRequires<'a, 's> {
     variables: FxHashSet<SymbolId>,
     mentions: OnceCell<FxHashMap<SymbolId, Vec<ExprId>>>,
     properties: FxHashSet<Atom>,
-    is_in_list: bool,
+    /// Expressions that yield an array or an object that holds a `require()` at a place without a name.
+    lists: FxHashSet<ExprId>,
+    lists_to_follow: Vec<ExprId>,
+    variables_of_lists: FxHashSet<SymbolId>,
+    properties_of_lists: FxHashSet<Atom>,
     is_bound: bool,
     names: Vec<Atom>,
+}
+
+/// Where a value goes.
+enum Destination {
+    Expression(ExprId),
+    Variable(Binding),
+    Property(Atom),
+    /// A place without a name in the array or the object.
+    ListElement(ExprId),
 }
 
 /// What a call hands to a `require()`.
@@ -54,7 +68,10 @@ pub(super) fn find_names_for_held_requires<'a>(
         variables: FxHashSet::default(),
         mentions: OnceCell::new(),
         properties: FxHashSet::default(),
-        is_in_list: false,
+        lists: FxHashSet::default(),
+        lists_to_follow: Vec::new(),
+        variables_of_lists: FxHashSet::default(),
+        properties_of_lists: FxHashSet::default(),
         is_bound: false,
         names: Vec::new(),
     };
@@ -72,14 +89,12 @@ pub(super) fn find_names_for_held_requires<'a>(
             held.properties.insert(known::require);
         }
     }
-    while let Some(value) = held.to_follow.pop() {
-        if held.values.insert(value) {
-            held.follow(value);
-        }
-    }
+    held.follow_all();
     let calls_are_in_sight = held.properties.is_empty()
         && held.variables.is_empty()
-        && !held.is_in_list
+        && held.lists.is_empty()
+        && held.variables_of_lists.is_empty()
+        && held.properties_of_lists.is_empty()
         && !held.is_bound;
     if !calls_are_in_sight {
         for expression in expressions() {
@@ -147,61 +162,57 @@ fn is_number(text: &[u8]) -> bool {
     !text.is_empty() && text.iter().all(u8::is_ascii_digit)
 }
 
+fn find_mentions<'m>(
+    request: &FinishedFile<'_, '_>,
+    mentions: &'m OnceCell<FxHashMap<SymbolId, Vec<ExprId>>>,
+) -> &'m FxHashMap<SymbolId, Vec<ExprId>> {
+    let (hir, bound) = (request.hir, request.bound);
+    mentions.get_or_init(|| {
+        let mut mentions: FxHashMap<SymbolId, Vec<ExprId>> = FxHashMap::default();
+        for expression in (0..hir.exprs.len() as u32).map(ExprId) {
+            if matches!(hir[expression].kind, ExprKind::Ident(_))
+                && let Binding::Symbol(symbol) = bound.binding(expression)
+            {
+                mentions.entry(symbol).or_default().push(expression);
+            }
+        }
+        mentions
+    })
+}
+
 impl HeldRequires<'_, '_> {
+    fn follow_all(&mut self) {
+        loop {
+            if let Some(value) = self.to_follow.pop() {
+                if self.values.insert(value) {
+                    self.follow(value);
+                }
+            } else if let Some(list) = self.lists_to_follow.pop() {
+                if self.lists.insert(list) {
+                    self.follow_list(list);
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
     fn follow(&mut self, value: ExprId) {
+        for destination in self.find_destinations(value) {
+            match destination {
+                Destination::Expression(above) => self.to_follow.push(above),
+                Destination::Variable(binding) => self.follow_variable(binding),
+                Destination::Property(name) => {
+                    self.properties.insert(name);
+                }
+                Destination::ListElement(list) => self.add_list(list),
+            }
+        }
         let (hir, bound) = (self.request.hir, self.request.bound);
-        let above = match bound.parent_of_expr(value) {
-            Parent::VarInit(declaration) => {
-                let pattern = hir[declaration].pat;
-                if matches!(hir[pattern].kind, PatKind::Ident(_)) {
-                    self.follow_variable(bound.initialized_binding(pattern));
-                }
-                return;
-            }
-            Parent::Prop(property) => {
-                if hir[property].kind != PropKind::Spread {
-                    self.properties.extend(hir[property].key.name());
-                }
-                return;
-            }
-            Parent::MemberInit(member) => {
-                self.properties.extend(hir[member].key.name());
-                return;
-            }
-            Parent::Expr(above) => above,
-            _ => return,
+        let Parent::Expr(above) = bound.parent_of_expr(value) else {
+            return;
         };
         match hir[above].kind {
-            ExprKind::As { .. }
-            | ExprKind::Satisfies { .. }
-            | ExprKind::AsConst(_)
-            | ExprKind::NonNull(_) => self.to_follow.push(above),
-            ExprKind::Cond { test, .. } if test != value => self.to_follow.push(above),
-            ExprKind::Binary { op, right, .. }
-                if matches!(op, BinOp::Or | BinOp::Nullish)
-                    || right == value && matches!(op, BinOp::And | BinOp::Comma) =>
-            {
-                self.to_follow.push(above);
-            }
-            ExprKind::Assign {
-                op: None | Some(BinOp::Or | BinOp::Nullish | BinOp::And),
-                target,
-                value: assigned,
-            } if assigned == value => {
-                let target = hir.skip_type_assertions(target);
-                match hir.member_key(target) {
-                    Some((_, MemberKey::Name(name) | MemberKey::PrivateName(name))) => {
-                        self.properties.insert(name);
-                    }
-                    Some((_, MemberKey::Computed(_))) => self.is_in_list = true,
-                    None if matches!(hir[target].kind, ExprKind::Ident(_)) => {
-                        self.follow_variable(bound.binding(target));
-                    }
-                    None => {}
-                }
-                self.to_follow.push(above);
-            }
-            ExprKind::Array(_) => self.is_in_list = true,
             ExprKind::Dot { obj, name, .. } if obj == value && name == known::bind => {
                 if let Parent::Expr(outer) = bound.parent_of_expr(above)
                     && let ExprKind::Call(call) = hir[outer].kind
@@ -213,53 +224,162 @@ impl HeldRequires<'_, '_> {
                 }
             }
             ExprKind::Call(call) | ExprKind::New(call) if hir[call].callee != value => {
-                self.follow_into_call(hir[call], value);
+                self.add_texts_beside(hir[call], value);
             }
             _ => {}
         }
     }
 
-    fn follow_variable(&mut self, binding: Binding) {
-        let Binding::Symbol(symbol) = binding else {
-            return;
-        };
-        if !self.variables.insert(symbol) {
-            return;
+    fn follow_list(&mut self, list: ExprId) {
+        for destination in self.find_destinations(list) {
+            match destination {
+                Destination::Expression(above) => self.lists_to_follow.push(above),
+                Destination::Variable(binding) => self.follow_variable_of_list(binding),
+                Destination::Property(name) => {
+                    self.properties_of_lists.insert(name);
+                }
+                Destination::ListElement(outer) => self.add_list(outer),
+            }
         }
+    }
+
+    /// `list` is an array that is written out, or what a store names the object by.
+    fn add_list(&mut self, list: ExprId) {
         let (hir, bound) = (self.request.hir, self.request.bound);
-        let mentions = self.mentions.get_or_init(|| {
-            let mut mentions: FxHashMap<SymbolId, Vec<ExprId>> = FxHashMap::default();
-            for expression in (0..hir.exprs.len() as u32).map(ExprId) {
-                if matches!(hir[expression].kind, ExprKind::Ident(_))
-                    && let Binding::Symbol(symbol) = bound.binding(expression)
-                {
-                    mentions.entry(symbol).or_default().push(expression);
+        let list = hir.skip_type_assertions(list);
+        match hir.member_key(list) {
+            Some((_, MemberKey::Name(name) | MemberKey::PrivateName(name))) => {
+                self.properties_of_lists.insert(name);
+            }
+            Some((outer, MemberKey::Computed(_))) => self.add_list(outer),
+            None if matches!(hir[list].kind, ExprKind::Ident(_)) => {
+                self.follow_variable_of_list(bound.binding(list));
+                let initializer = self.find_initializer(list);
+                if let Some(BindingInitializer::Expression(other_name)) = initializer {
+                    self.add_aliased_list(other_name);
                 }
             }
-            mentions
-        });
-        let mentions = mentions.get(&symbol).into_iter().flatten();
-        self.to_follow.extend(mentions);
+            None => self.lists_to_follow.push(list),
+        }
+    }
+
+    fn add_aliased_list(&mut self, name: ExprId) {
+        let hir = self.request.hir;
+        let name = hir.skip_type_assertions(name);
+        if let Some((_, MemberKey::Name(property) | MemberKey::PrivateName(property))) =
+            hir.member_key(name)
+        {
+            self.properties_of_lists.insert(property);
+        } else if matches!(hir[name].kind, ExprKind::Ident(_)) {
+            self.follow_variable_of_list(self.request.bound.binding(name));
+        }
+    }
+
+    fn find_destinations(&self, value: ExprId) -> SmallVec<[Destination; 2]> {
+        let (hir, bound) = (self.request.hir, self.request.bound);
+        let above = match bound.parent_of_expr(value) {
+            Parent::VarInit(declaration) => {
+                let pattern = hir[declaration].pat;
+                let is_name = matches!(hir[pattern].kind, PatKind::Ident(_));
+                let variable =
+                    is_name.then(|| Destination::Variable(bound.initialized_binding(pattern)));
+                return variable.into_iter().collect();
+            }
+            Parent::Prop(property) if hir[property].kind != PropKind::Spread => {
+                let name = hir[property].key.name();
+                return name.map(Destination::Property).into_iter().collect();
+            }
+            Parent::MemberInit(member) => {
+                let name = hir[member].key.name();
+                return name.map(Destination::Property).into_iter().collect();
+            }
+            Parent::Expr(above) => above,
+            _ => return SmallVec::new(),
+        };
+        match hir[above].kind {
+            ExprKind::As { .. }
+            | ExprKind::Satisfies { .. }
+            | ExprKind::AsConst(_)
+            | ExprKind::NonNull(_) => smallvec![Destination::Expression(above)],
+            ExprKind::Cond { test, .. } if test != value => {
+                smallvec![Destination::Expression(above)]
+            }
+            ExprKind::Binary { op, right, .. }
+                if matches!(op, BinOp::Or | BinOp::Nullish)
+                    || right == value && matches!(op, BinOp::And | BinOp::Comma) =>
+            {
+                smallvec![Destination::Expression(above)]
+            }
+            ExprKind::Assign {
+                op: None | Some(BinOp::Or | BinOp::Nullish | BinOp::And),
+                target,
+                value: assigned,
+            } if assigned == value => {
+                let target = hir.skip_type_assertions(target);
+                let mut destinations = smallvec![Destination::Expression(above)];
+                match hir.member_key(target) {
+                    Some((_, MemberKey::Name(name) | MemberKey::PrivateName(name))) => {
+                        destinations.push(Destination::Property(name));
+                    }
+                    Some((object, MemberKey::Computed(_))) => {
+                        destinations.push(Destination::ListElement(object));
+                    }
+                    None if matches!(hir[target].kind, ExprKind::Ident(_)) => {
+                        destinations.push(Destination::Variable(bound.binding(target)));
+                    }
+                    None => {}
+                }
+                destinations
+            }
+            ExprKind::Array(_) => smallvec![Destination::ListElement(above)],
+            ExprKind::Call(call) | ExprKind::New(call) if hir[call].callee != value => {
+                let parameter = self.find_parameter_that_takes(hir[call], value);
+                let binding = parameter.map(Binding::Symbol);
+                binding.map(Destination::Variable).into_iter().collect()
+            }
+            _ => SmallVec::new(),
+        }
+    }
+
+    fn follow_variable(&mut self, binding: Binding) {
+        if let Binding::Symbol(symbol) = binding
+            && self.variables.insert(symbol)
+        {
+            let mentions = find_mentions(self.request, &self.mentions);
+            self.to_follow
+                .extend(mentions.get(&symbol).into_iter().flatten());
+        }
+    }
+
+    fn follow_variable_of_list(&mut self, binding: Binding) {
+        if let Binding::Symbol(symbol) = binding
+            && self.variables_of_lists.insert(symbol)
+        {
+            let mentions = find_mentions(self.request, &self.mentions);
+            self.lists_to_follow
+                .extend(mentions.get(&symbol).into_iter().flatten());
+        }
     }
 
     /// `value` is an argument of `call`.
-    fn follow_into_call(&mut self, call: Call, value: ExprId) {
+    fn find_parameter_that_takes(&self, call: Call, value: ExprId) -> Option<SymbolId> {
         let (hir, bound) = (self.request.hir, self.request.bound);
         let callee = hir.skip_type_assertions(call.callee);
-        let receiver = hir.member_key(callee);
-        let is_called_by_call = matches!(receiver, Some((_, MemberKey::Name(known::call))));
-        let (callee, leading) = match receiver {
-            Some((function, _)) if is_called_by_call => (hir.skip_type_assertions(function), 1),
+        let (callee, leading) = match hir.member_key(callee) {
+            Some((function, MemberKey::Name(known::call))) => {
+                (hir.skip_type_assertions(function), 1)
+            }
             _ => (callee, 0),
         };
-        let place = hir.ids(call.args).position(|it| it == value);
-        if let Some(place) = place.and_then(|place| place.checked_sub(leading))
-            && let Some(pattern) = self.find_parameter(callee, place)
-        {
-            let parameter = bound.declared_symbol(Decl::Param(pattern));
-            self.follow_variable(Binding::Symbol(parameter));
-        }
-        if let Some((list, _)) = receiver {
+        let place = hir.ids(call.args).position(|it| it == value)?;
+        let pattern = self.find_parameter(callee, place.checked_sub(leading)?)?;
+        Some(bound.declared_symbol(Decl::Param(pattern)))
+    }
+
+    /// The call is handed a `require()`, and may hand it the texts of the lists that it is handed beside it.
+    fn add_texts_beside(&mut self, call: Call, value: ExprId) {
+        let hir = self.request.hir;
+        if let Some((list, _)) = hir.member_key(hir.skip_type_assertions(call.callee)) {
             self.add_texts_in_list(list);
         }
         for argument in hir.ids(call.args).filter(|&it| it != value) {
@@ -353,18 +473,40 @@ impl HeldRequires<'_, '_> {
         }
         let hir = self.request.hir;
         match hir.member_key(callee) {
-            Some((_, MemberKey::Name(name))) => {
+            Some((object, MemberKey::Name(name))) => {
                 self.properties.contains(&name)
-                    || self.is_in_list && is_number(self.request.atoms.bytes(name))
+                    || is_number(self.request.atoms.bytes(name)) && self.may_be_list(object)
             }
             Some((_, MemberKey::PrivateName(name))) => self.properties.contains(&name),
-            Some((_, MemberKey::Computed(_))) => self.is_in_list,
-            None => match self.find_initializer(callee) {
-                Some(BindingInitializer::PatternProperty { path, .. }) => path
-                    .last()
-                    .is_some_and(|name| self.properties.contains(name)),
-                _ => false,
-            },
+            Some((object, MemberKey::Computed(_))) => self.may_be_list(object),
+            None => self.is_property_of(&self.properties, callee),
+        }
+    }
+
+    fn may_be_list(&self, value: ExprId) -> bool {
+        let hir = self.request.hir;
+        let value = hir.skip_type_assertions(value);
+        if self.lists.contains(&value) {
+            return true;
+        }
+        match hir.member_key(value) {
+            Some((object, MemberKey::Name(name))) => {
+                self.properties_of_lists.contains(&name)
+                    || is_number(self.request.atoms.bytes(name)) && self.may_be_list(object)
+            }
+            Some((_, MemberKey::PrivateName(name))) => self.properties_of_lists.contains(&name),
+            Some((object, MemberKey::Computed(_))) => self.may_be_list(object),
+            None => self.is_property_of(&self.properties_of_lists, value),
+        }
+    }
+
+    /// Whether a variable is taken out of an object by a pattern, under one of `names`.
+    fn is_property_of(&self, names: &FxHashSet<Atom>, variable: ExprId) -> bool {
+        match self.find_initializer(variable) {
+            Some(BindingInitializer::PatternProperty { path, .. }) => {
+                path.last().is_some_and(|name| names.contains(name))
+            }
+            _ => false,
         }
     }
 

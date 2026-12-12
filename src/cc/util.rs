@@ -129,6 +129,7 @@ pub(crate) const fn index_of(names: &[&str], name: &str) -> usize {
     i
 }
 
+#[cold]
 pub(crate) fn lossy(s: &[u8]) -> String {
     bstr::BStr::new(s).to_string()
 }

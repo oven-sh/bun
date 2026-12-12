@@ -216,7 +216,7 @@ pub(crate) mod aides {
 
     /// Bun's allocator and that of the loader set themselves up for the thread.
     fn get_ready() {
-        drop(core::hint::black_box(Box::new(0)));
+        drop(core::hint::black_box((Box::new(0u8), Box::new(0u64))));
         // SAFETY: the name is terminated.
         unsafe {
             libc::dlsym(libc::RTLD_DEFAULT, c"".as_ptr());
@@ -452,6 +452,10 @@ pub(crate) fn enter_unless_occupied<R: Default>(
     }
     overflow_now_or_never();
     let undisturbed = Undisturbed::begin();
+    #[cfg(unix)]
+    if aides::may_be_in_handler(&undisturbed) && bun_alloc::mimalloc::is_thread_holding_lock() {
+        return Ok(R::default());
+    }
     match STACK.try_lock() {
         Ok(stack) => run_with(stack, &undisturbed, work),
         Err(TryLockError::Poisoned(it)) => run_with(it.into_inner(), &undisturbed, work),

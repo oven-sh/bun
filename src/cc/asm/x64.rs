@@ -337,7 +337,7 @@ fn comparison(name: &[u8]) -> Option<(Vec<u8>, u8)> {
         (b"vpcmp", &INTEGERS, &OF_INTEGERS),
         (b"vpcom", &INTEGERS, &OF_INTEGERS_IN_XOP),
     ];
-    if let Some(at) = bun_highway::memmem(name, b"pclmul")
+    if let Some(at) = bun_highway::narrow::memmem(name, b"pclmul")
         && let [a @ (b'l' | b'h'), b'q', b @ (b'l' | b'h'), b'q', b'd', b'q'] = name[at + 6..]
     {
         let halves = (a == b'h') as u8 | ((b == b'h') as u8) << 4;
@@ -377,7 +377,7 @@ fn read_forms(name: &[u8], into: &mut Vec<Form>) {
     let in_other_order = [(b"213", 0x10), (b"231", 0x20)]
         .into_iter()
         .find_map(|(order, more)| {
-            let at = bun_highway::memmem(name, order)?;
+            let at = bun_highway::narrow::memmem(name, order)?;
             Some(([&name[..at], b"132", &name[at + 3..]].concat(), more))
         });
     if let Some((name, more)) = with_condition.or(in_other_order) {
@@ -473,7 +473,7 @@ fn prefix_named(name: &[u8]) -> Option<u8> {
         b"rex" => 0x40,
         b"rex64" => 0x48,
         [b'r', b'e', b'x', b'.', bits @ ..] => bits.iter().try_fold(0x40, |all, &c| {
-            Some(all | 1 << bun_highway::index_of_char(b"bxrw", c)?)
+            Some(all | 1 << bun_highway::narrow::index_of_char(b"bxrw", c)?)
         })?,
         b"notrack" => 0x3e,
         _ => prefix_for(register(name).filter(|it| it.class == Segment)?),
@@ -1060,7 +1060,7 @@ impl Assembler {
             }
             name = Lower::new(t.word());
         }
-        if let Some(dot) = bun_highway::index_of_char(&name, b'.') {
+        if let Some(dot) = bun_highway::narrow::index_of_char(&name, b'.') {
             match &name[dot..] {
                 b".s" => it.takes_other_form = true,
                 b".d8" => it.has_displacement = true,

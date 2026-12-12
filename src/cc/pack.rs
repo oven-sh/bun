@@ -130,7 +130,7 @@ impl Tu {
 
     /// At the parenthesis.
     #[cold]
-    pub(crate) fn call_with_pack(&mut self, callee: Ex, body: u32) -> Res<Ex> {
+    pub(crate) extern "C" fn call_with_pack(&mut self, callee: Ex, body: u32) -> Res<Ex> {
         let named = self.t(self.g.bodies[body].ty).n as usize;
         let (mut values, mut types) = (Vec::new(), Vec::new());
         self.next()?;

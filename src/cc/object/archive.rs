@@ -58,7 +58,7 @@ fn member_at(bytes: &[u8], at: usize) -> Option<Member<'_>> {
 
 /// The name of an archive, and where the member is in it.
 fn place_in_nested(name: &[u8]) -> Option<(&[u8], &[u8])> {
-    let at = bun_highway::index_of_char(name, b':').filter(|_| name[0] == b'/')?;
+    let at = bun_highway::narrow::index_of_char(name, b':').filter(|_| name[0] == b'/')?;
     Some((&name[..at], &name[at + 1..]))
 }
 
@@ -68,7 +68,7 @@ fn in_full<'a>(name: &'a [u8], long_names: &'a [u8]) -> &'a [u8] {
         .map(|it| it.strip_suffix(b"/").unwrap_or(it));
     let long = place.and_then(number).and_then(|at| {
         let rest = up_to_zero(long_names.get(at..)?);
-        Some(&rest[..bun_highway::index_of_char(rest, b'\n').unwrap_or(rest.len())])
+        Some(&rest[..bun_highway::narrow::index_of_char(rest, b'\n').unwrap_or(rest.len())])
     });
     let name = long.unwrap_or(name);
     name.strip_suffix(b"/").unwrap_or(name)
@@ -255,7 +255,7 @@ impl Archive {
     }
 
     pub(super) fn mentions(&self, name: &[u8]) -> bool {
-        bun_highway::memmem(&self.bytes, name).is_some()
+        bun_highway::narrow::memmem(&self.bytes, name).is_some()
     }
 
     fn describe(&self, name: &[u8]) -> Vec<u8> {

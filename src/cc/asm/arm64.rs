@@ -232,7 +232,7 @@ fn register(name: &[u8]) -> Option<Operand> {
             general(decimal(digits).filter(|&it| it < 31)?, *kind == b'x', false)
         }
         [b'v', rest @ ..] => {
-            let dot = bun_highway::index_of_char(rest, b'.');
+            let dot = bun_highway::narrow::index_of_char(rest, b'.');
             Some(Operand::Vectors(Vectors {
                 first: decimal(&rest[..dot.unwrap_or(rest.len())]).filter(|&it| it < 32)?,
                 count: 1,
@@ -406,7 +406,7 @@ impl Attempt<'_> {
     fn set_element(&mut self, log: u8) -> Option<()> {
         agree(&mut self.element, log)?;
         let (rule, letters) = self.sizes.split_first()?;
-        bun_highway::index_of_char(letters, *b"bhsdq".get(log as usize)?)?;
+        bun_highway::narrow::index_of_char(letters, *b"bhsdq".get(log as usize)?)?;
         let log = log as u32;
         self.bits |= match rule {
             b'~' => log << 22,
@@ -971,7 +971,7 @@ impl Assembler {
     fn arm64_register(&self, t: &mut Text<'_>) -> Option<Operand> {
         let mut behind = *t;
         let (word, aliases) = (behind.word(), &self.shared.arm64.aliases);
-        let dot = bun_highway::index_of_char(word, b'.').unwrap_or(word.len());
+        let dot = bun_highway::narrow::index_of_char(word, b'.').unwrap_or(word.len());
         let alias = (!aliases.is_empty()).then(|| aliases.get(&word[..dot].to_ascii_lowercase()));
         let it = match alias.flatten() {
             Some(to) => register(&[to, &*Lower::new(&word[dot..])].concat())?,
@@ -1256,7 +1256,7 @@ impl Assembler {
             return Ok(());
         }
         let (mut name, mut of_all) = (&*lower, None);
-        if let Some(dot) = bun_highway::index_of_char(name, b'.')
+        if let Some(dot) = bun_highway::narrow::index_of_char(name, b'.')
             && let Some(it) = arrangement(&name[dot + 1..])
         {
             (name, of_all) = (&name[..dot], Some(it));

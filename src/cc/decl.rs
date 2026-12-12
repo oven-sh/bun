@@ -300,6 +300,7 @@ impl Turn {
             _ => return None,
         })
     }
+    #[cold]
     fn for_attribute(when: When, priority: Option<u32>, system: System) -> Turn {
         let priority = priority.filter(|&it| it != 65535);
         if (system, when) == (System::Windows, When::AtStart) {
@@ -349,6 +350,7 @@ pub(crate) fn usual_name_on_macos(kind: &[u8]) -> Option<&'static [u8]> {
     }
 }
 /// Without what only tells the assembler about the section.
+#[cold]
 fn name_of_section(text: &[u8], Target { system, arch }: Target) -> Vec<u8> {
     let parts = text.chunk_by(|&a, &b| a != b',' && b != b',');
     let parts = Vec::from_iter(parts.filter(|it| *it != b",").map(<[u8]>::trim_ascii));
@@ -360,7 +362,7 @@ fn name_of_section(text: &[u8], Target { system, arch }: Target) -> Vec<u8> {
         }
         (_, [name, ..]) => {
             let comment: &[u8] = if arch == Arch::X64 { b"#" } else { b"//" };
-            let end = bun_highway::memmem(name, comment).unwrap_or(name.len());
+            let end = bun_highway::narrow::memmem(name, comment).unwrap_or(name.len());
             name[..end].trim_ascii_end().to_vec()
         }
     }
@@ -446,6 +448,7 @@ fn is_known_vendor(name: &[u8]) -> bool {
 
 impl Tu {
     /// What `__has_c_attribute` comes to.
+    #[cold]
     pub(crate) fn version_of_attribute(&self, vendor: Option<u32>, id: u32) -> u32 {
         if let Some(vendor) = vendor {
             return (is_known_vendor(self.name(vendor)) && self.knows_attribute(id)) as u32;
@@ -477,7 +480,7 @@ impl Tu {
             AT_WEAK_IMPORT => target.system == System::MacOs,
             _ => {
                 let word = [b" ", bare.unwrap_or(name), b" "].concat();
-                bun_highway::memmem(HINTS.as_bytes(), &word).is_some()
+                bun_highway::narrow::memmem(HINTS.as_bytes(), &word).is_some()
             }
         }
     }
@@ -825,6 +828,7 @@ impl Tu {
         }
         Ok(())
     }
+    #[cold]
     fn add_to_target(&mut self, at: &mut Attr, names: &[u8]) {
         let former = if at.target != 0 {
             self.name(at.target)
@@ -913,6 +917,7 @@ impl Tu {
         }
     }
     /// The function to which the type leads.
+    #[cold]
     fn called_as_on_windows(&mut self, ty: Ty) -> Res<Ty> {
         self.check_depth()?;
         let t = *self.t(ty);
@@ -1179,6 +1184,7 @@ impl Tu {
         }
         Ok(s)
     }
+    #[cold]
     fn unqualified(&mut self, ty: Ty) -> Res<Ty> {
         self.check_depth()?;
         let t = *self.t(ty);
@@ -1399,6 +1405,7 @@ impl Tu {
         Ok(if earlier != 0 { earlier } else { ty })
     }
     /// For Clang attributes count wherever the tag is named ahead of the definition.
+    #[cold]
     fn announce(&mut self, record: Ty, at: &mut Attr) {
         let t = self.tm(record);
         if t.size < 0 {
@@ -1570,6 +1577,7 @@ impl Tu {
         (t.kind, t.mt, t.size, t.align, t.fl) =
             (like.kind, like.mt, like.size, like.align, like.fl | TF_ENUM);
     }
+    #[cold]
     pub(crate) fn static_assert(&mut self) -> Res {
         self.next()?;
         self.expect(LP)?;
@@ -2605,6 +2613,7 @@ impl Tu {
         self.note_what_is_said(name, T_VOID, &mut at);
         self.said_of.entry(name).or_default().at.fl |= A_WEAK;
     }
+    #[cold]
     pub(crate) fn weaken_symbol(&mut self, s: u32) {
         let (Sym { v: g, fl, .. }, l) = (self.syms[s], &mut self.g.link);
         self.syms[s].fl |= SF_WEAK;
@@ -3026,7 +3035,13 @@ impl Tu {
     }
     fn static_local_again(&mut self, s: u32, at: &Attr, initializer: Initializer) -> Res {
         let Static { g, len, again, .. } = self.g.statics[self.f.last_static];
-        if matches!(again, Again::Define | Again::Read) {
+        let mut overwrites = matches!(again, Again::Overwrite);
+        if overwrites {
+            self.f.flags |= FN_ADDS_TO_SET | FN_NO_TIER | FN_LABELADDR;
+            let function = self.syms[self.g.bodies[self.f.body].sym].v;
+            overwrites = self.g.link.syms[function].fl & G_DEFINED == 0 && !self.f.template;
+        }
+        if !overwrites && !matches!(again, Again::Skip) {
             let align = at.align;
             let (at, section) = (
                 Attr {
@@ -3048,13 +3063,9 @@ impl Tu {
         if t.size < 0 {
             self.syms[s].ty = self.array_of(t.base, len as i64)? | self.syms[s].ty & 3;
         }
-        if matches!(again, Again::Overwrite) {
-            self.f.flags |= FN_ADDS_TO_SET | FN_NO_TIER | FN_LABELADDR;
-            let function = self.syms[self.g.bodies[self.f.body].sym].v;
-            if self.g.link.syms[function].fl & G_DEFINED == 0 {
-                self.g.link.forget_value_of(g);
-                return (self.static_init(g, self.syms[s].ty, 1, Holds::Variables, None)).map(drop);
-            }
+        if overwrites {
+            self.g.link.forget_value_of(g);
+            return (self.static_init(g, self.syms[s].ty, 1, Holds::Variables, None)).map(drop);
         }
         if !matches!(initializer, Initializer::InText) {
             return Ok(());
@@ -3085,7 +3096,7 @@ impl Tu {
         sym
     }
     #[cold]
-    pub(crate) fn static_literal(&mut self, s: &Spec) -> Res<Ex> {
+    pub(crate) extern "C" fn static_literal(&mut self, s: &Spec) -> Res<Ex> {
         let sym = self.declare_static(0, s.ty, &s.at);
         if self.is_outside_of_code() {
             self.define_object(sym, &s.at, Initializer::InText)?;
@@ -3327,6 +3338,7 @@ impl Tu {
             }
         }
     }
+    #[cold]
     pub(crate) fn has_defined_function(&self, sym: u32) -> bool {
         let (Sym { v, fl, body, .. }, l) = (self.syms[sym], &self.g.link);
         match fl & SF_STATIC {
@@ -3432,7 +3444,7 @@ impl Tu {
         self.ir.vars[v].addrs = (t.mt < AGG) as u32 * (u32::MAX / 2);
         memx(self.laddr(v, 0), ty)
     }
-    fn declare_without_value(&mut self, l: Ex, is_pinned: bool) {
+    extern "C" fn declare_without_value(&mut self, l: Ex, is_pinned: bool) {
         let t = *self.t(l.ty);
         let may_be_met_again = !is_pinned
             && t.size <= MOST_BYTES_KEPT as i64
@@ -3608,6 +3620,7 @@ impl Tu {
         }
     }
     /// What has linkage.
+    #[cold]
     pub(crate) fn declare_in_block(
         &mut self,
         name: u32,
@@ -3631,6 +3644,7 @@ impl Tu {
         }
         Ok(sym)
     }
+    #[cold]
     pub(crate) fn alloca(&mut self, size: u32) -> u32 {
         self.f.flags |= FN_ALLOCA;
         self.note_call();

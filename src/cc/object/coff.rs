@@ -41,7 +41,7 @@ fn read_import(file: Bytes<'_>) -> Option<Object<'_>> {
             name
         }
         NO_PREFIX => bare,
-        UNDECORATE => &bare[..bun_highway::index_of_char(bare, b'@').unwrap_or(bare.len())],
+        UNDECORATE => &bare[..bun_highway::narrow::index_of_char(bare, b'@').unwrap_or(bare.len())],
         EXPORT_AS => file.string(22 + (name.len() + library.len()) as u64)?,
         _ => name,
     };
@@ -72,7 +72,7 @@ fn as_import<'a>(object: &Object<'a>) -> Object<'a> {
 
 pub(super) fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
     while !text.is_empty() {
-        let end = bun_highway::index_of_char(text, b' ').unwrap_or(text.len());
+        let end = bun_highway::narrow::index_of_char(text, b' ').unwrap_or(text.len());
         let word = up_to_zero(&text[..end]);
         text = text.get(end + 1..).unwrap_or_default();
         let value = |name: &[u8]| {
@@ -83,11 +83,11 @@ pub(super) fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
             let unquoted = library.iter().copied().filter(|&it| it != b'"');
             object.libraries.push(unquoted.collect());
         } else if let Some(names) = value(b"alternatename:")
-            && let Some(at) = bun_highway::index_of_char(names, b'=')
+            && let Some(at) = bun_highway::narrow::index_of_char(names, b'=')
         {
             object.alternates.push([&names[..at], &names[at + 1..]]);
         } else if let Some(rest) = value(b"aligncomm:")
-            && let Some(at) = bun_highway::last_index_of_char(rest, b',')
+            && let Some(at) = bun_highway::narrow::last_index_of_char(rest, b',')
             && let Ok(power @ ..29) = lossy(&rest[at + 1..]).parse::<u32>()
         {
             let name = (rest[..at].strip_prefix(b"\"")).and_then(|it| it.strip_suffix(b"\""));

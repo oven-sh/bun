@@ -7375,3 +7375,129 @@ static long long other(int);
 inline __attribute__((always_inline)) long long main(int n, char **v) { if (n > 1) return; printf("%lld\n", other(2)); }
 static long long other(int n) { return main(n, 0) + 1; }
 long long main(int, char **);
+//// posix: `asm` right behind the brace
+//// 7
+int printf(const char *, ...);
+static inline int same(int n) {asm(".if %c0\n.endif" : : "i"(n)); return n; }
+int main(void) { printf("%d\n", same(7)); }
+//// linux: a table of labels in a section, and a look at the function from within
+//// 4
+int printf(const char *, ...);
+static inline __attribute__((always_inline)) int same(int n) { __asm__("" : : "i"(1)); return n; }
+static inline int f(int n) { static void *t[] __attribute__((section("tables"))) = { &&a, &&b }; goto *t[n != 0]; a: return 1; b: return f(n - 1) + 1; }
+int (*volatile first)(int) = f;
+int main(void) { printf("%d\n", first(same(3))); }
+//// posix: splices around what may begin a raw string
+//// p(%d) 34 92 "R xy)
+int printf(const char *, ...);
+#define PRIxPTR "p"
+const char a[] = PRIxPT\
+R"(%\
+d)", b[] = { '"', R"(\
+)"[0] }, c[] = "\\
+"R"; /\
+* R"( *\
+/ const char d[] = "x\
+y)";
+int main(void) { printf("%s %d %d %s %s\n", a, b[0], b[1], c, d); }
+//// posix: what only looks like the beginning of a raw string
+//// (R 3 4 5)
+int printf(const char *, ...);
+static int three(void) { return "R"[(0)] - 'O'; } /* R"( */
+static const char *word = "R"; // R"(
+int jo\
+ined = 4;
+static inline int kept(int wasm) { as\
+m(".if %c0\n.endif" : : "i"(wasm)); return wasm; }
+int main(void) { printf("(%s %d %d %d)" "\n", word, three(), joined, kept(5)); }
+//// posix: splices of both kinds in a raw string
+//// 61 20 5c a 20 62 5c a 63 3
+int printf(const char *, ...);
+const char text[] = R"(a \
+ b\
+c)";
+int be\
+hind = 3;
+int main(void) { for (const char *s = text; *s; s++) printf("%x ", *s); printf("%d\n", behind); }
+//// posix: raw strings behind a range, a dot and splices
+//// 61 5c a 62 63 5c a 64 5c c 12
+int printf(const char *, ...);
+#define COUNT(...) sizeof (const char *[]) { __VA_ARGS__ }
+const char *pick(int c) { const char *s = ""; switch (c) { case '0'...'9': s = R"(a\
+b)"; } return s; }
+struct { const char *it; } one = { .\
+it = u8\
+R\
+"(c\
+d)" };
+const char blank[] = R"(e\␌
+f)";
+int main(void) { for (const char *s = pick('1'); *s; s++) printf("%x ", *s); for (const char *s = one.it; *s; s++) printf("%x ", *s); printf("%x %x %d\n", blank[1], blank[2], __LINE__); }
+//// linux x64: a constructor behind the constraint `R`
+//// hello (1)
+int printf(const char *, ...);
+int seen;
+void note(void) { seen = 1; }
+int pass(int x) { __asm__("" : : "R"(x)); return x; }
+const char *word = "hel\
+lo";
+void lists(void) { __attribute__((used, section(".init_array"))) static void (*const it)(void) = note; }
+int main(void) { printf("%s (%d)" "\n", word, seen); }
+//// macos: a blank in the name of the section for constructors
+//// 1
+int printf(const char *, ...);
+static int seen;
+static void note(void) { seen = 1; }
+void lists(void) { __attribute__((used, section("__DATA, __mod_init_func"))) static void (*const it)(void) = note; }
+int main(void) { printf("%d\n", seen); }
+//// glibc x64: an inline function that adds to `.init`
+//// 1
+int printf(const char *, ...);
+int seen;
+void note(void) { seen = 1; }
+static inline int lists(void) { __asm__(".pushsection .init,\"ax\"\ncall note\n.popsection"); return 1; }
+int (*volatile p)(void) = lists;
+int main(void) { printf("%d\n", seen); }
+//// linux: what the initializer of a table of labels declares
+//// 4
+int printf(const char *, ...);
+static inline __attribute__((always_inline)) int same(int n) { __asm__("" : : "i"(1)); return n; }
+static inline int f(int n) { static void *t[] __attribute__((used, section("tables"))) = { &&a, (void *)sizeof(enum { K = 1 }) }; if (n) return f(n - 1) + K; a: return 1; }
+int (*volatile first)(int) = f;
+int main(void) { printf("%d\n", first(same(3))); }
+//// macos: a section for constructors by its type
+//// 1
+int printf(const char *, ...);
+static int seen;
+static void one(void) { seen += 1; }
+static void ten(void) { seen += 10; }
+void typed(void) { __attribute__((used, section("__DATA,__mine,mod_init_funcs"))) static void (*const it)(void) = one; }
+int main(void) { printf("%d\n", seen); ten(); }
+//// linux: a function that adds to a section uses a variable in it
+//// 2 12
+int printf(const char *, ...);
+extern int __start_mine[], __stop_mine[];
+int __attribute__((section("mine"))) one = 1;
+__attribute__((noinline)) int f(void) { __asm__(".pushsection mine,\"aw\"\n.long 10\n.popsection"); return ++one; }
+int main(void) { int a = f(), s = 0; for (int *i = __start_mine; i < __stop_mine; i++) s += *i; printf("%d %d\n", a, s); }
+//// linux: a table of labels in a section with bounds
+//// 2 1 2
+int printf(const char *, ...);
+extern void *__start_mine[], *__stop_mine[];
+int f(int n) { static void *t[] __attribute__((section("mine"))) = { &&a, &&b }; goto *t[n]; a: return 1; b: return 2; }
+int main(void) { printf("%d %d %d\n", (int)(__stop_mine - __start_mine), f(0), f(1)); }
+//// linux x64: inlined assembly writes a variable that only its text names
+//// 1
+int printf(const char *, ...);
+static long ticks;
+static inline void tick(void) { __asm__ volatile("1: lock incq %0" : "+m"(ticks)); }
+void set(void) { __asm__ goto("jmp %l0" : : : : out); out: tick(); }
+int main(void) { set(); printf("%ld\n", ticks); }
+//// glibc x64: a semicolon behind `.init`
+//// 1
+int printf(const char *, ...);
+int seen;
+void note(void) { seen = 1; }
+static inline int lists(void) { __asm__(".pushsection .init;call note\n.popsection"); return 1; }
+int (*volatile p)(void) = lists;
+int main(void) { printf("%d\n", seen); }

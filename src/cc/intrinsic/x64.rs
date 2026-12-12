@@ -183,7 +183,7 @@ impl Shape<'_> {
             b'z' => "_Float16 _Complex".into(),
             b'_' => "void".into(),
             letter => {
-                let size = bun_highway::index_of_char(b"cwlq", letter.to_ascii_lowercase());
+                let size = bun_highway::narrow::index_of_char(b"cwlq", letter.to_ascii_lowercase());
                 integer(1 << size.unwrap_or(2), letter.is_ascii_uppercase())
             }
         }
@@ -280,7 +280,7 @@ fn other_name_for(builtin: &[u8], index: &Index) -> Option<(Vec<u8>, Option<u32>
         _ => (word, b""),
     };
     let (ahead, last) = word.split_at_checked(word.len().checked_sub(2)?)?;
-    let bits = bun_highway::index_of_char(b"bwdq", last[1]).map(|it| (8 << it).to_string());
+    let bits = bun_highway::narrow::index_of_char(b"bwdq", last[1]).map(|it| (8 << it).to_string());
     let with_size = bits.is_some().then(|| [ahead, &last[..1], b"#"].concat());
     let names: Vec<&[u8]> = [Some(word.to_vec()), with_size, Some([ahead, b"*"].concat())]
         .into_iter()
@@ -330,7 +330,7 @@ pub(super) fn make(
         _ if whole.starts_with(b"maskz_") => (Mask::Clears, 6),
         _ => (Mask::None, 0),
     };
-    let round = bun_highway::memrmem(whole, b"_round");
+    let round = bun_highway::narrow::memrmem(whole, b"_round");
     let round = round.filter(|&at| !whole[at + 6..].starts_with(b"scale"));
     let is_plain = mask == Mask::None && round.is_none();
     let holds = |mark: u8| match mark {
@@ -510,14 +510,14 @@ pub(super) fn make(
         let (load, mut rest) = (format!("kmov^ %{},%%k1;", at + 1 - added), Some(&text[..]));
         let mut all = Vec::new();
         while let Some((one, others)) = rest.map(|it| split_at_char(it, b'|')) {
-            let is_at_end = bun_highway::index_of_char(one, b'?').is_none();
+            let is_at_end = bun_highway::narrow::index_of_char(one, b'?').is_none();
             all.push([load.as_bytes(), one, &b"?"[..is_at_end as usize]].concat());
             rest = others;
         }
         text = all.join(&b'|');
     }
     if rounds {
-        let at = bun_highway::memmem(&text, b"@ ")? + 2;
+        let at = bun_highway::narrow::memmem(&text, b"@ ")? + 2;
         text.splice(at..at, format!("%r{}", types.len()).bytes());
         types.push(b"l");
         letters = [&replaced(&letters, b'o', b"r")[..], b"i"].concat();
@@ -535,7 +535,7 @@ pub(super) fn make(
     ] {
         text = replaced(&text, c, with);
     }
-    while let Some(at) = bun_highway::memmem(&text, b"%.") {
+    while let Some(at) = bun_highway::narrow::memmem(&text, b"%.") {
         text[at + 1] = of_result[0];
     }
     let (flags, text) = (

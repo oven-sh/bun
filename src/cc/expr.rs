@@ -97,7 +97,7 @@ fn is_exact(op: u8, ty: u8, x: f64, y: f64) -> bool {
     };
     is_exact && v.is_finite() && y.is_finite() && (ty != F32 || v as f32 as f64 == v)
 }
-pub(crate) fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
+pub(crate) extern "C" fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
     Ex {
         k: E_PAIR,
         aux,
@@ -298,12 +298,14 @@ impl Tu {
         self.mk(LOAD, vt_of(mt), fl, mt, addr, 0, 0)
     }
     /// With acquire or sequentially consistent order.
+    #[cold]
     pub(crate) fn load_atomic(&mut self, mt: u8, addr: u32) -> u32 {
         let n = self.load(as_integer(mt), addr, true);
         self.ir.nodes[n].c = ORDERED;
         self.bits_as(mt, n)
     }
     /// With release or sequentially consistent order. The node has no value.
+    #[cold]
     pub(crate) fn store_atomic(&mut self, mt: u8, addr: u32, v: u32, only_releases: bool) -> u32 {
         let mt = as_integer(mt);
         let v = self.bits_as(mt, v);
@@ -641,6 +643,7 @@ impl Tu {
         }
         n
     }
+    #[cold]
     fn describe_arithmetic(&mut self, n: u32, x: u8, a: u32, b: u32) {
         let (d, least) = (*self.nd(n), |ty| {
             if ty == I32 { i32::MIN as i64 } else { i64::MIN }
@@ -681,6 +684,7 @@ impl Tu {
         let has_to_go_right = self.g.options.target.arch == Arch::Arm64 && plain.op == ir::SHL;
         negates(negated, plain).then_some(if has_to_go_right { negated } else { plain })
     }
+    #[cold]
     fn fold_order(&mut self, cc: u8, order: Option<Ordering>) -> u32 {
         let holds = match order {
             None => cc == C_NE || cc == C_UNORD,
@@ -739,6 +743,7 @@ impl Tu {
         let fl = self.fl2(a, b) | self.effects_of_computing(x.ty);
         self.mk(CMP, I32, fl, cc, a, b, 0)
     }
+    #[cold]
     fn compare_addresses(&self, cc: u8, x: &Node, y: &Node) -> Option<bool> {
         let l = &self.g.link;
         if x.a != y.a {
@@ -780,18 +785,20 @@ impl Tu {
         self.mk(COPY, VOID, fl, 0, dst, from, size as u32)
     }
     /// The optimizer does not know what the address is.
+    #[cold]
     fn disguised(&mut self, address: u32) -> u32 {
         self.escapes(address);
         let fl = self.nd(address).fl & !F_VOL | F_SIDE | 0x10;
         self.mk(ASM, I64, fl, 0, address, 0, 0)
     }
+    #[cold]
     fn copy_here_and_now(&mut self, to: u32, from: u32, size: i64) -> u32 {
         let copy = self.copy(to, from, size);
         let fence = self.mk(FENCE, VOID, F_SIDE, 0, 0, 0, 0);
         self.comma(copy, fence)
     }
     #[cold]
-    fn load_volatile_aggregate(&mut self, e: Ex) -> Ex {
+    extern "C" fn load_volatile_aggregate(&mut self, e: Ex) -> Ex {
         let size = self.t(e.ty).size;
         if size <= 0 || self.in_static != 0 {
             return e;
@@ -874,6 +881,7 @@ impl Tu {
             t.align.max(8),
         )
     }
+    #[cold]
     pub(crate) fn address_of_temp(&mut self, ty: Ty) -> u32 {
         let v = self.temp_agg(ty);
         self.laddr(v, 0)
@@ -981,6 +989,7 @@ impl Tu {
         }
         Ok(e)
     }
+    #[inline(always)]
     fn may_be_literal(&self, address: u32) -> bool {
         let d = self.nd(address);
         d.op == GADDR
@@ -1036,7 +1045,8 @@ impl Tu {
         }
         Some(self.fconst(mt, number))
     }
-    fn load_bits(&mut self, e: Ex) -> Res<Ex> {
+    #[cold]
+    extern "C" fn load_bits(&mut self, e: Ex) -> Res<Ex> {
         if self.are_wide_bits(e) {
             return self.load_wide_bits(e);
         }
@@ -1090,7 +1100,7 @@ impl Tu {
         let wider = if (a.0, a.1) >= (b.0, b.1) { a } else { b };
         ([l, r].iter().all(is_integer)).then_some((wider.2 & !3, wider.0 as u8))
     }
-    pub(crate) fn in_width(&mut self, e: Ex, width: u8) -> Ex {
+    pub(crate) extern "C" fn in_width(&mut self, e: Ex, width: u8) -> Ex {
         match width {
             64 | 128.. => e,
             ..64 => self.wrap_bits(e, width),
@@ -2136,6 +2146,11 @@ impl Tu {
         if k < ASSIGN || k > OREQ {
             return Ok(l);
         }
+        self.assignment_to(l, start)
+    }
+    #[inline(never)]
+    extern "C" fn assignment_to(&mut self, l: Ex, start: sequence::Moment) -> Res<Ex> {
+        let k = self.tok.k();
         let mut l = self.to_be_modified(l)?;
         self.next()?;
         let (end, goal) = (self.now(), self.goal(k, l, start));
@@ -2156,8 +2171,16 @@ impl Tu {
         }
         self.assign_op(l, k - MULEQ + STAR, r, false)
     }
-    pub(crate) extern "C" fn expr(&mut self) -> Res<Ex> {
-        let mut e = self.assignment()?;
+    #[inline(always)]
+    pub(crate) fn expr(&mut self) -> Res<Ex> {
+        let e = self.assignment()?;
+        match self.tok.k() {
+            lex::COMMA => self.last_of_list(e),
+            _ => Ok(e),
+        }
+    }
+    #[inline(never)]
+    extern "C" fn last_of_list(&mut self, mut e: Ex) -> Res<Ex> {
         while self.tok.k() == lex::COMMA {
             self.discard(e)?;
             self.f.folds = self.f.folds.wrapping_add(IS_BEHIND_COMMA);
@@ -2169,6 +2192,7 @@ impl Tu {
         }
         Ok(e)
     }
+    #[cold]
     extern "C" fn store_bits(&mut self, l: Ex, first: u32, again: u32, val: u32) -> Ex {
         let mt = l.aux as u8 & !HAS_NEIGHBOURS;
         let vt = if mt >= 16 { I64 } else { vt_of(mt) };
@@ -2253,7 +2277,7 @@ impl Tu {
             ..memx(self.comma(c, again), l.ty)
         })
     }
-    fn with_effects_behind_it(&mut self, e: Ex) -> Ex {
+    extern "C" fn with_effects_behind_it(&mut self, e: Ex) -> Ex {
         match e.k == E_RV && self.nd(e.n).fl & F_SIDE != 0 {
             true => Ex {
                 n: self.stash(e.n),
@@ -2500,7 +2524,8 @@ impl Tu {
         Ok(rvx(self.size_node(ty), self.t_size))
     }
     #[inline(never)]
-    fn literal_made_here(&mut self, s: &Spec) -> Res<Ex> {
+    #[cold]
+    extern "C" fn literal_made_here(&mut self, s: &Spec) -> Res<Ex> {
         let mut e = self.compound_literal(s)?;
         e.fl |= (e.k == E_MEM) as u8 * X_MADE_HERE;
         Ok(e)
@@ -2753,7 +2778,7 @@ impl Tu {
         Ok(self.chosen_builtin.take().map_or(Ok(e), Err))
     }
     /// Ahead of the closing parenthesis of the choice that has begun there.
-    pub(crate) fn chosen(&mut self, it: Result<Ex, Tok>, start: Tok) -> Res<Ex> {
+    pub(crate) extern "C" fn chosen(&mut self, it: Result<Ex, Tok>, start: Tok) -> Res<Ex> {
         let name = match it {
             Ok(e) => return Ok(e),
             Err(name) => name,
@@ -2767,6 +2792,7 @@ impl Tu {
             _ => it.undeclared(name),
         })
     }
+    #[cold]
     extern "C" fn generic(&mut self) -> Res<Ex> {
         let start = self.tok;
         self.next()?;
@@ -2856,7 +2882,8 @@ impl Tu {
         let a = self.gaddr(0, g as i64);
         self.load(F80, a, false)
     }
-    fn long_double_number(&mut self, at: u32, ty: Ty) -> Res<Ex> {
+    #[cold]
+    extern "C" fn long_double_number(&mut self, at: u32, ty: Ty) -> Res<Ex> {
         let literal = Literal::at(&self.g.text[at as usize..]);
         let target = self.g.options.target;
         let n = match target.long_double() {
@@ -2870,12 +2897,12 @@ impl Tu {
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
         let text = self.spell(Tok::new(NUM, 0, at));
-        if bun_highway::index_of_char(text, b'\'').is_some() {
+        if bun_highway::narrow::index_of_char(text, b'\'').is_some() {
             let at = self.without_separators(at);
             return self.number_at(at);
-        } else if let Some(mark) = bun_highway::index_of_any_char(text, b"iIjJ") {
+        } else if let Some(mark) = bun_highway::narrow::index_of_any_char(text, b"iIjJ") {
             let without = [&text[..mark], &text[mark + 1..]].concat();
-            if bun_highway::index_of_any_char(&without, b"iIjJ").is_some() {
+            if bun_highway::narrow::index_of_any_char(&without, b"iIjJ").is_some() {
                 return self.err("bad number");
             }
             let at = self.g.text.add(&[&without]);
@@ -3192,7 +3219,7 @@ impl Tu {
     }
     /// An array in it is an object, which is not the one from which the value comes.
     #[cold]
-    fn copy_of_value(&mut self, e: Ex) -> Ex {
+    extern "C" fn copy_of_value(&mut self, e: Ex) -> Ex {
         if self.is_outside_of_code() {
             return e;
         }
@@ -3367,7 +3394,7 @@ impl Tu {
         Ok(())
     }
     /// Of an argument that has been promoted.
-    pub(crate) fn type_without_prototype(&mut self, a: Ex) -> Ty {
+    pub(crate) extern "C" fn type_without_prototype(&mut self, a: Ex) -> Ty {
         match *self.t(a.ty) {
             t if matches!((t.kind, t.base), (KFLOAT, 0) | (KSOFT, T_FP16)) => T_DOUBLE,
             _ => self.type_of(a),
@@ -3695,7 +3722,11 @@ impl Tu {
         }
     }
     #[cold]
-    fn features_for_call_that_may_pass_vectors(&mut self, callee: Ex, target: u32) -> Features {
+    extern "C" fn features_for_call_that_may_pass_vectors(
+        &mut self,
+        callee: Ex,
+        target: u32,
+    ) -> Features {
         let d = *self.nd(target);
         let g = if d.op == GADDR { d.a } else { 0 };
         if let Some(features) = self.features_of_body(g) {
@@ -3727,7 +3758,7 @@ impl Tu {
         let body = Some(l.syms[l.aliased(g)].body).filter(|&it| it != 0)?;
         Some(self.features_of(&self.g.bodies[body]))
     }
-    fn note_if_yet_to_be_defined(&mut self, callee: Ex) {
+    extern "C" fn note_if_yet_to_be_defined(&mut self, callee: Ex) {
         let s = self.syms[self.lookup(callee.aux)];
         if s.kind == SY_GLOBAL
             && s.fl & SF_ALWAYS_INLINE != 0
@@ -3837,6 +3868,7 @@ impl Tu {
             count,
         )
     }
+    #[cold]
     pub(crate) fn call_runtime(&mut self, name: &str, ty: u8, args: &[u32]) -> u32 {
         match self.asm.reserved {
             0 => self.call_by_name(name, ty, args),

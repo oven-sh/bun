@@ -192,22 +192,23 @@ pub(super) fn has_any(text: &[u8], words: &[&[u8]]) -> bool {
     let text = text.to_ascii_lowercase();
     words
         .iter()
-        .any(|it| bun_highway::memmem(&text, it).is_some())
+        .any(|it| bun_highway::narrow::memmem(&text, it).is_some())
 }
 
-fn from_asm_on(mut text: &[u8]) -> &[u8] {
-    while let Some(at) = bun_highway::memmem(text, b"asm") {
-        let is_word = at != 0 && !text[at - 1].is_ascii_alphanumeric();
-        text = &text[at + 3..];
-        if is_word {
-            return text;
+fn from_asm_on(text: &[u8]) -> &[u8] {
+    let mut end = 0;
+    while let Some(distance) = bun_highway::narrow::memmem(&text[end..], b"asm") {
+        let before = &text[..end + distance];
+        end = before.len() + 3;
+        if !before.last().is_some_and(u8::is_ascii_alphanumeric) {
+            return &text[end..];
         }
     }
     &[]
 }
 
 fn has_alloca(mut text: &[u8]) -> bool {
-    while let Some(at) = bun_highway::memmem(text, b"alloca") {
+    while let Some(at) = bun_highway::narrow::memmem(text, b"alloca") {
         text = &text[at + 6..];
         if !text.first().is_some_and(u8::is_ascii_alphabetic) {
             return true;
@@ -301,7 +302,7 @@ impl Tu {
     }
 
     /// A cast that does not change the size is ignored.
-    fn output_of_asm(&mut self) -> Res<Ex> {
+    extern "C" fn output_of_asm(&mut self) -> Res<Ex> {
         let (mut size, mut literal) = (None, None);
         if self.tok.k() == LP && self.peek().map(|it| self.starts_type(it))? {
             self.next()?;
@@ -335,7 +336,8 @@ impl Tu {
             self.expect(RB)?;
         }
         let constraint = self.text_of_asm()?;
-        let sign = bun_highway::index_of_any_char(&constraint, b"=+").map(|it| constraint[it]);
+        let sign =
+            bun_highway::narrow::index_of_any_char(&constraint, b"=+").map(|it| constraint[it]);
         if is_output != sign.is_some() {
             return self.err("the constraints of outputs have = or +, and only they do");
         }
@@ -377,6 +379,7 @@ impl Tu {
     }
 
     /// Those that follow one another may share labels.
+    #[cold]
     pub(crate) fn asm_statements(&mut self, most: usize) -> Res {
         let (mut origin, mut plain) = (0, Vec::new());
         for _ in 0..most {
@@ -438,7 +441,7 @@ impl Tu {
             text.starts_with(start)
                 && b";\n"
                     .iter()
-                    .all(|&c| bun_highway::index_of_char(text, c).is_none())
+                    .all(|&c| bun_highway::narrow::index_of_char(text, c).is_none())
         };
         let is_free = |operand: &Operand| {
             let is_free = |c: &u8| c.is_ascii_digit() || b"=+&,rmgXxwi".contains(c);
@@ -510,7 +513,7 @@ impl Tu {
         Ok(true)
     }
 
-    fn size_of_operand(&self, e: Ex) -> u32 {
+    extern "C" fn size_of_operand(&self, e: Ex) -> u32 {
         match self.kind(e.ty) {
             KARRAY | KVLA | KFUNC => 8,
             _ => self.t(e.ty).size.max(0) as u32,
@@ -526,7 +529,7 @@ impl Tu {
         lossy(name).parse().ok().or_else(named)
     }
 
-    pub(super) fn value_or_initializer(&mut self, e: Ex) -> Res<Ex> {
+    pub(super) extern "C" fn value_or_initializer(&mut self, e: Ex) -> Res<Ex> {
         if e.k == E_VAR && e.ty & 3 == Q_CONST {
             let set = self
                 .ir
@@ -568,7 +571,7 @@ impl Tu {
     }
 
     /// The text has the highest bit of a narrow number as its sign.
-    fn with_sign(&mut self, value: Ex) -> u32 {
+    extern "C" fn with_sign(&mut self, value: Ex) -> u32 {
         match self.t(value.ty).mt {
             mt @ (U8 | U16) if value.k == E_RV && self.kind(value.ty) != KBOOL => {
                 self.ext(mt - 1, value.n)
@@ -578,7 +581,7 @@ impl Tu {
     }
 
     /// It may become one where the function is inlined.
-    pub(super) fn constant_to_be(&mut self, e: Ex, allowed: &Allowed<'_>) -> Res<u32> {
+    pub(super) extern "C" fn constant_to_be(&mut self, e: Ex, allowed: &Allowed<'_>) -> Res<u32> {
         let value = self.value_or_initializer(e)?;
         Ok(match allowed.takes_negative_numbers() {
             true => self.with_sign(value),
@@ -654,6 +657,13 @@ impl Tu {
         })
     }
 
+    /// No node tells of it where the statement is inlined.
+    fn symbol_in_text(&mut self, g: u32) -> String {
+        let meant = self.g.link.aliased(g);
+        self.g.link.syms[meant].fl |= crate::link::G_POINTED_TO;
+        given('g', g as usize)
+    }
+
     fn form_of_address(&mut self, l: &mut Lowering, address: u32, how: Use) -> Res<(i64, String)> {
         let d = *self.nd(address);
         if l.arch == Arch::Arm64 {
@@ -666,7 +676,7 @@ impl Tu {
                 format!("+{}(%rbp)", given('v', l.node(address) as usize)),
             ),
             GADDR if link.defines(d.a) && !link.may_be_null(d.a) => {
-                (d.imm(), format!("+{}(%rip)", given('g', d.a as usize)))
+                (d.imm(), format!("+{}(%rip)", self.symbol_in_text(d.a)))
             }
             ADD if self.is_const(d.b) && self.nd(d.b).imm().unsigned_abs() < 1 << 30 => {
                 (self.nd(d.b).imm(), self.register_with_address(l, d.a, how)?)
@@ -719,7 +729,7 @@ impl Tu {
         }
     }
 
-    fn pass_in(&mut self, l: &mut Lowering, register: u8, value: Ex) -> Res {
+    extern "C" fn pass_in(&mut self, l: &mut Lowering, register: u8, value: Ex) -> Res {
         if (value.k, value.n) == (E_REG, register as u32) {
             return Ok(());
         }
@@ -752,7 +762,7 @@ impl Tu {
         Ok(())
     }
 
-    fn pass_out(&mut self, l: &mut Lowering, register: u8, to: Ex) -> Res {
+    extern "C" fn pass_out(&mut self, l: &mut Lowering, register: u8, to: Ex) -> Res {
         let mt = self.t(to.ty).mt;
         if (to.k, to.n) == (E_REG, register as u32) {
         } else if register == l.registers.stack_pointer {
@@ -1072,7 +1082,7 @@ impl Tu {
         let mut behind = format!("\n{}", l.behind);
         if !l.behind.is_empty()
             && l.arch == Arch::X64
-            && bun_highway::memmem(&text, b".intel_syntax").is_some()
+            && bun_highway::narrow::memmem(&text, b".intel_syntax").is_some()
         {
             behind.insert_str(0, "\n.att_syntax");
         }
@@ -1285,7 +1295,7 @@ impl Tu {
     fn fill_holes(&mut self, text: &[u8], nodes: &[u32]) -> Option<Vec<u8>> {
         let (mut filled, mut rest) = (Vec::with_capacity(text.len()), text);
         let is_x64 = self.g.options.target.arch == Arch::X64;
-        while let Some(at) = bun_highway::index_of_char(rest, HOLE)
+        while let Some(at) = bun_highway::narrow::index_of_char(rest, HOLE)
             && let Some(&[_, node, modifier]) = rest[at..].first_chunk()
         {
             let d = *self.nd(*nodes.get(node as usize)?);
@@ -1299,7 +1309,7 @@ impl Tu {
                     .to_string(),
                 (FCONST, _) => d.imm().to_string(),
                 (GADDR, _) if d.a == 0 => given('g', self.g.link.symbol_at(d.b) as usize),
-                (GADDR, _) => format!("{}{:+}", given('g', d.a as usize), d.imm()),
+                (GADDR, _) => format!("{}{:+}", self.symbol_in_text(d.a), d.imm()),
                 _ => return None,
             };
             filled.extend(&rest[..at]);
@@ -1320,7 +1330,7 @@ impl Tu {
     fn with_names(&self, message: &str) -> String {
         const MARK: &[u8] = "\u{fffd}".as_bytes();
         let (mut all, mut t) = (Vec::new(), Text(message.as_bytes()));
-        while let Some(at) = bun_highway::memmem(t.0, MARK) {
+        while let Some(at) = bun_highway::narrow::memmem(t.0, MARK) {
             all.extend(t.take(at));
             let (mark, kind) = (t.take(MARK.len()), t.take(1));
             let digits = t.take_while(|c| c.is_ascii_digit());
@@ -1402,6 +1412,7 @@ impl Tu {
     }
 
     /// For a function that is being inlined.
+    #[cold]
     pub(crate) fn copy_of_asm(&mut self, statement: u32, nodes: &[u32], labels: &[u32]) -> u32 {
         let statement = self.assemble_what_waits(statement, nodes);
         self.node_for_statement(statement, nodes, labels)
@@ -1531,7 +1542,7 @@ impl Tu {
 
     /// What others have left beyond the bits of its type is anybody's guess.
     #[cold]
-    pub(crate) fn read_global_register(&mut self, e: Ex) -> Ex {
+    pub(crate) extern "C" fn read_global_register(&mut self, e: Ex) -> Ex {
         let (registers, mt) = (Registers::of(self.g.options.target), self.t(e.ty).mt);
         let (register, held) = (e.n as u8, mt.max(I64));
         let v = if registers.of_globals & one(register) != 0 {
@@ -1550,7 +1561,7 @@ impl Tu {
     }
 
     #[cold]
-    pub(crate) fn write_global_register(&mut self, l: Ex, r: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn write_global_register(&mut self, l: Ex, r: Ex) -> Res<Ex> {
         let (registers, register) = (Registers::of(self.g.options.target), l.n as u8);
         if l.k != E_REG {
             return self.err("lvalue required");
@@ -1572,7 +1583,7 @@ impl Tu {
     }
 
     #[cold]
-    pub(crate) fn update_global_register(
+    pub(crate) extern "C" fn update_global_register(
         &mut self,
         l: Ex,
         k: u8,
@@ -1641,6 +1652,11 @@ impl Tu {
 
     /// Of a function that has been skipped.
     fn text_from_asm_on(&self, b: &Body) -> &[u8] {
+        let file = &self.g.files[b.file as usize];
+        let is_in_file = b.p.wrapping_sub(file.start as usize) < file.len as usize;
+        if is_in_file && !self.g.text.may_have(Word::Asm, b.p, b.bytes) {
+            return &[];
+        }
         from_asm_on((self.g.text.get(b.p..b.p + b.bytes as usize)).unwrap_or_default())
     }
 
@@ -1685,7 +1701,7 @@ impl Tu {
                     && ((b.k() == LP && is_constraint(self.spell(a)))
                         || names_vector_register(self.spell(a)))
             });
-        while !has_any && let Some(at) = bun_highway::index_of_char(text, b'"') {
+        while !has_any && let Some(at) = bun_highway::narrow::index_of_char(text, b'"') {
             (has_any, text) = (is_constraint(&text[at..]), &text[at + 1..]);
         }
         if has_any {
@@ -1702,7 +1718,7 @@ impl Tu {
         g.may_need_constants = g.may_need_constants
             || [b"\"i\"", b"\"n\""]
                 .iter()
-                .any(|it| bun_highway::memmem(unseen, *it).is_some());
+                .any(|it| bun_highway::narrow::memmem(unseen, *it).is_some());
         let unseen = &g.files[core::mem::replace(&mut g.files_searched, g.files.len())..];
         let mentions_any = |mut text: &[u8]| {
             const START: &[u8] = b"__builtin_";
@@ -1716,7 +1732,7 @@ impl Tu {
                 b"unwind_init",
             ];
             let of_microsoft: [&[u8]; 2] = [b"ReturnAddress", b"StatusReg"];
-            let mentions = |it: &&[u8]| bun_highway::memmem(text, it).is_some();
+            let mentions = |it: &&[u8]| bun_highway::narrow::memmem(text, it).is_some();
             if g.options.target.follows_microsoft() && of_microsoft.iter().any(mentions) {
                 return true;
             }
@@ -1724,7 +1740,7 @@ impl Tu {
             if !from_asm_on(text).is_empty() || words.iter().any(mentions) || has_alloca(text) {
                 return true;
             }
-            while let Some(at) = bun_highway::memmem(text, START) {
+            while let Some(at) = bun_highway::narrow::memmem(text, START) {
                 text = &text[at + START.len()..];
                 if ends.iter().any(|it| text.starts_with(it)) {
                     return true;

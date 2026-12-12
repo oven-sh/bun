@@ -9,6 +9,7 @@ use crate::types::*;
 use crate::*;
 
 #[derive(Copy, Clone, Default, PartialEq)]
+#[repr(C)]
 pub(crate) struct Moment {
     stmts: u32,
     acts: u32,
@@ -98,11 +99,11 @@ impl Tu {
             begins,
         };
     }
-    fn is_value_of_call(&self, e: Ex) -> bool {
+    extern "C" fn is_value_of_call(&self, e: Ex) -> bool {
         let it = self.f.value_of_call;
         (e.n, e.k == E_MEM) == (it.node, it.is_in_memory)
     }
-    fn is_chosen_by_address(&self, e: Ex) -> bool {
+    extern "C" fn is_chosen_by_address(&self, e: Ex) -> bool {
         let d = self.nd(e.n);
         d.op == VAR && d.a == self.f.choice[0]
     }
@@ -226,7 +227,7 @@ impl Tu {
         value
     }
     #[cold]
-    pub(crate) fn value_as_of(&mut self, end: Moment, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn value_as_of(&mut self, end: Moment, e: Ex) -> Res<Ex> {
         if self.is_outside_of_code() {
             return Ok(e);
         }
@@ -247,7 +248,7 @@ impl Tu {
     fn evaluate_now(&mut self, n: u32) -> u32 {
         self.evaluate_at(self.ir.stmts.n(), n)
     }
-    fn copy_at(&mut self, at: u32, e: Ex) -> Ex {
+    extern "C" fn copy_at(&mut self, at: u32, e: Ex) -> Ex {
         if self.is_outside_of_code() || (e.fl & X_TEMP != 0 && self.nd(e.n).op == LADDR) {
             return e;
         }
@@ -268,7 +269,7 @@ impl Tu {
         }
     }
     /// For want of registers, which another reading of the function may have.
-    fn is_value_in_memory(&self, e: Ex) -> bool {
+    extern "C" fn is_value_in_memory(&self, e: Ex) -> bool {
         e.k == E_MEM && self.is_vector(e.ty)
     }
     /// GCC takes it for a value, which it looks at when it is needed.
@@ -298,7 +299,7 @@ impl Tu {
     }
     /// The condition has come to a constant, but it is none.
     #[cold]
-    pub(crate) fn as_if_chosen(&mut self, e: Ex) -> Ex {
+    pub(crate) extern "C" fn as_if_chosen(&mut self, e: Ex) -> Ex {
         if e.k == E_MEM && self.t(e.ty).size <= MOST_BYTES_COPIED_BY_CHOICE {
             return self.copy_at(self.ir.stmts.n(), e);
         } else if e.k == E_MEM {
@@ -440,7 +441,7 @@ impl Tu {
     }
     /// A vector is read in its turn, whether there are registers for it or not, and so is a choice.
     #[inline(never)]
-    pub(crate) fn large_argument(&mut self, a: Ex, goal: Goal) -> Ex {
+    pub(crate) extern "C" fn large_argument(&mut self, a: Ex, goal: Goal) -> Ex {
         let is_vector = self.is_vector(a.ty);
         if is_vector {
             self.note_action();

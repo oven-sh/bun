@@ -126,7 +126,7 @@ pub(crate) fn write(
     }
     for (piece, end) in &link.large {
         let size = piece.bytes.len().min((end - piece.at) as usize);
-        if bun_highway::index_of_not_char(&piece.bytes[..size], 0).is_none() {
+        if bun_highway::narrow::index_of_not_char(&piece.bytes[..size], 0).is_none() {
             continue;
         }
         let (area, at) = (

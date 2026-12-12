@@ -238,7 +238,7 @@ impl Piece {
 }
 
 fn may_store_count(mut text: &[u8]) -> bool {
-    while let Some(at) = bun_highway::index_of_char(text, b'%') {
+    while let Some(at) = bun_highway::narrow::index_of_char(text, b'%') {
         text = &text[at + 1..];
         let step = if text.starts_with(&[0; 3]) { 4 } else { 1 };
         let says_how = |c: u8| matches!(c, b'#' | b'$' | b'\'' | b'*'..=b'.' | b'0'..=b'9' | b'I');
@@ -706,6 +706,7 @@ impl Link {
         let is_near = at != 0 && area == area_of(at as u32 + MARGIN) && area != ASIDE;
         (g == 0 || is_near).then_some(place as u32)
     }
+    #[cold]
     pub(crate) fn symbol_at(&mut self, place: u32) -> u32 {
         let g = self.local(b"", false);
         self.syms[g].addr = self.base + place as u64;
@@ -1006,6 +1007,7 @@ impl Link {
             known.take(size).for_each(|byte| *byte = 0);
         }
     }
+    #[cold]
     pub(crate) fn drop_string(&mut self, at: u32, size: u32) {
         let area = area_of(at);
         if at + size == self.top[area]
@@ -1106,7 +1108,7 @@ impl Link {
             return;
         }
         let known = self.pieces[DATA].bytes.get((at - AREAS[DATA]) as usize..);
-        if bun_highway::index_of_not_char(known.unwrap_or_default(), 0).is_none() {
+        if bun_highway::narrow::index_of_not_char(known.unwrap_or_default(), 0).is_none() {
             self.top[DATA] = at;
             self.place(g, size as u64, align, 0, Holds::Zeros);
         }
@@ -1249,6 +1251,7 @@ impl Link {
         let s = &self.syms[g];
         offset.saturating_add(bytes) <= s.size.max(s.declared_size) as u64 && s.fl & G_WEAK == 0
     }
+    #[cold]
     pub(crate) fn may_be_null(&self, g: u32) -> bool {
         self.syms[g].fl & G_WEAK != 0
     }
@@ -1345,6 +1348,7 @@ impl Link {
         [self.absolute.n(), self.pending.n(), self.labels.n()]
     }
     /// The place of one that has been noted in these bytes, and the symbol that is yet to be added. `u32::MAX` stands for a label.
+    #[cold]
     pub(crate) fn address_among(&self, g: u32, at: u32, size: u32) -> Option<(u32, u32)> {
         let [since, until] = self.notes_of(g);
         let known = (self.absolute.slice(since[0], until[0]).iter()).map(|&place| (place, 0));
@@ -1731,7 +1735,16 @@ impl Tu {
         self.finish_linking()?;
         let mut i = 0;
         while i < self.g.link.stubbed.n() {
-            self.settle(self.g.link.stubbed[i])?;
+            let g = self.g.link.stubbed[i];
+            let s = &self.g.link.syms[g];
+            if s.fl & G_DEFINED != 0
+                && (s.alias, self.g.bodies[s.body].state & B_WAITS) == (0, 0)
+                && s.addr != 0
+            {
+                self.g.link.publish(g, s.addr);
+            } else {
+                self.settle(g)?;
+            }
             i += 1;
         }
         Ok(())

@@ -217,7 +217,7 @@ impl Assembler {
         steps.push(END_ON_ARM64);
         let mut firsts = Vec::new();
         for (_, own) in &it.epilogues {
-            firsts.push(bun_highway::memmem(&steps, own).unwrap_or_else(|| {
+            firsts.push(bun_highway::narrow::memmem(&steps, own).unwrap_or_else(|| {
                 steps.extend(own);
                 steps.len() - own.len()
             }));

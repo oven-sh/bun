@@ -73,7 +73,7 @@ impl Operand {
     fn in_c(self, target: Target) -> String {
         let (bits, lanes) = (self.size * 8, self.lanes());
         if self.count != 0 {
-            let at = bun_highway::index_of_char(b"supf", self.class).unwrap_or(4);
+            let at = bun_highway::narrow::index_of_char(b"supf", self.class).unwrap_or(4);
             let name = ["int", "uint", "poly", "float", "bfloat"][at];
             return format!("{name}{bits}x{lanes}x{}_t", self.count);
         }
@@ -189,7 +189,7 @@ impl Shape<'_> {
                 b'V' => vector.in_c(target),
                 b'U' => self.operand(b"u")?.in_c(target),
                 _ => {
-                    let (each, behind) = rest.split_at(bun_highway::memmem(rest, b"$>")?);
+                    let (each, behind) = rest.split_at(bun_highway::narrow::memmem(rest, b"$>")?);
                     rest = &behind[2..];
                     let each = self.expand(each, result, target)?;
                     let numbered = (0..self.count as u8).map(|i| {
@@ -205,7 +205,7 @@ impl Shape<'_> {
 }
 
 fn without(key: &[u8], word: &[u8]) -> Option<Vec<u8>> {
-    let at = bun_highway::memmem(key, word)?;
+    let at = bun_highway::narrow::memmem(key, word)?;
     Some([&key[..at], &key[at + word.len()..]].concat())
 }
 
@@ -377,7 +377,7 @@ pub(super) fn make(
             text = renumbered(&text, &|it| it + 1);
         }
     }
-    while let Some(at) = bun_highway::memmem(&text, b"$h") {
+    while let Some(at) = bun_highway::narrow::memmem(&text, b"$h") {
         text.splice(at..at + 2, b"2"[..is_high as usize].iter().copied());
     }
 
@@ -448,7 +448,7 @@ pub(super) fn make(
         let names = b"ewx".map(|it| [b'%', it, b'0' + i as u8]);
         types[i].bytes == 0
             && matches!(letters[i], b'=' | b'r' | b'R' | b't')
-            && !(names.iter()).any(|it| bun_highway::memmem(all.as_bytes(), it).is_some())
+            && !(names.iter()).any(|it| bun_highway::narrow::memmem(all.as_bytes(), it).is_some())
     };
     let moved = (0..types.len()).fold(0, |all, i| all | (is_moved(i) as u8) << i);
     let flags = replaced(&flags, b'#', &[b"bwdqx"[shape.last.size.ilog2() as usize]]);

@@ -47,7 +47,7 @@ const ONCE: u8 = b'\n';
 fn without_marks(text: Vec<u8>) -> Vec<u8> {
     if [GIVEN, HOLE]
         .iter()
-        .all(|&c| bun_highway::index_of_char(&text, c).is_none())
+        .all(|&c| bun_highway::narrow::index_of_char(&text, c).is_none())
     {
         return text;
     }
@@ -662,10 +662,11 @@ impl Assembler {
 
     /// Whole lines.
     fn read(&mut self, text: &[u8], reader: Reader<'_>) -> Res {
-        if self.is_in_comment || bun_highway::memmem(text, b"/*").is_some() {
+        if self.is_in_comment || bun_highway::narrow::memmem(text, b"/*").is_some() {
             let mut text = self.without_block_comments(text);
             if self.is_in_comment {
-                let end = bun_highway::last_index_of_char(&text, b'\n').map_or(0, |it| it + 1);
+                let end =
+                    bun_highway::narrow::last_index_of_char(&text, b'\n').map_or(0, |it| it + 1);
                 self.ahead_of_comment = text.split_off(end);
             }
             return self.statements(&text, reader);
@@ -693,11 +694,11 @@ impl Assembler {
         let mut start_of_statement = 0;
         while let rest @ [c, ..] = &text[at..] {
             let n = if self.is_in_comment {
-                let end = bun_highway::memmem(rest, b"*/");
+                let end = bun_highway::narrow::memmem(rest, b"*/");
                 self.is_in_comment = end.is_none();
                 let (comment, behind) = rest.split_at(end.map_or(rest.len(), |it| it + 2));
                 if end.is_some()
-                    && (at == 0 || bun_highway::index_of_char(comment, b'\n').is_some())
+                    && (at == 0 || bun_highway::narrow::index_of_char(comment, b'\n').is_some())
                     && self.are_two_statements(&kept[start_of_statement..], behind)
                 {
                     kept.push(b'\n');
@@ -715,7 +716,7 @@ impl Assembler {
             } else if *c == b'\'' {
                 length_of_character(rest)
             } else if self.starts_comment(rest, &kept[start_of_statement..]) {
-                bun_highway::index_of_char(rest, b'\n').unwrap_or(rest.len())
+                bun_highway::narrow::index_of_char(rest, b'\n').unwrap_or(rest.len())
             } else {
                 1
             };
@@ -738,8 +739,8 @@ impl Assembler {
                     b'\n' => break,
                     b'/' | b'#' | b';' if self.starts_comment(&rest[end..], &rest[..end]) => {
                         let comment = &rest[end..];
-                        skipped =
-                            bun_highway::index_of_char(comment, b'\n').unwrap_or(comment.len());
+                        skipped = bun_highway::narrow::index_of_char(comment, b'\n')
+                            .unwrap_or(comment.len());
                         break;
                     }
                     b';' => break,
@@ -831,10 +832,10 @@ fn entries_of(
 ) -> impl Iterator<Item = [&'static [u8]; 2]> + use<> {
     let (key, mut from) = ([b" ", name, b":"].concat(), 0);
     core::iter::from_fn(move || {
-        let at = from + bun_highway::memmem(&table[from..], &key)?;
+        let at = from + bun_highway::narrow::memmem(&table[from..], &key)?;
         from = at + key.len();
-        let head = &table[bun_highway::last_index_of_char(&table[..at], b'=')? + 1..];
-        let head = &head[..bun_highway::index_of_char(head, b'\n')?];
+        let head = &table[bun_highway::narrow::last_index_of_char(&table[..at], b'=')? + 1..];
+        let head = &head[..bun_highway::narrow::index_of_char(head, b'\n')?];
         let entry = Text(&table[from..]).take_while(|c| !c.is_ascii_whitespace());
         Some([head, entry])
     })

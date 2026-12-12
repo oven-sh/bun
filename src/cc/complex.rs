@@ -39,6 +39,7 @@ impl Tu {
         self.kind(ty) == KCOMPLEX
     }
 
+    #[cold]
     pub(crate) fn complex_of(&mut self, real: Ty) -> Res<Ty> {
         let t = *self.t(real);
         let real = match t.kind {
@@ -101,19 +102,20 @@ impl Tu {
     }
 
     /// In this type, for any number of uses.
-    fn kept_as(&mut self, e: Ex, ty: Ty) -> Res<Ex> {
+    extern "C" fn kept_as(&mut self, e: Ex, ty: Ty) -> Res<Ex> {
         let n = self.conv(e, ty)?;
         Ok(rvx(if self.is_known(n) { n } else { self.stash(n) }, ty))
     }
 
-    pub(crate) fn complex_from(&mut self, real: Ex, imaginary: Ex, ty: Ty) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn complex_from(&mut self, real: Ex, imaginary: Ex, ty: Ty) -> Res<Ex> {
         let base = self.t(ty).base;
         let (real, imaginary) = (self.kept_as(real, base)?, self.kept_as(imaginary, base)?);
         Ok(pair(real.n, imaginary.n, ty))
     }
 
     /// Of a value.
-    fn parts_of(&self, e: Ex) -> Parts {
+    extern "C" fn parts_of(&self, e: Ex) -> Parts {
         let base = self.real_type(e.ty);
         match self.is_complex(e.ty) {
             true => Parts {
@@ -127,7 +129,7 @@ impl Tu {
         }
     }
 
-    fn zero_of(&mut self, ty: Ty) -> Res<Ex> {
+    extern "C" fn zero_of(&mut self, ty: Ty) -> Res<Ex> {
         let zero = rvx(self.iconst(I32, 0), T_INT);
         self.cast(zero, ty)
     }
@@ -160,7 +162,8 @@ impl Tu {
         Ok(r)
     }
 
-    pub(crate) fn complex_in_memory(&mut self, e: Ex) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn complex_in_memory(&mut self, e: Ex) -> Res<Ex> {
         let ty = self.type_of(e);
         let room = memx(self.address_of_temp(ty), ty);
         self.store_complex(room, e)?;
@@ -180,7 +183,7 @@ impl Tu {
         self.complex_from(real, imaginary, to)
     }
 
-    pub(crate) fn real_part(&self, e: Ex) -> Ex {
+    pub(crate) extern "C" fn real_part(&self, e: Ex) -> Ex {
         self.parts_of(e).real
     }
 
@@ -205,6 +208,7 @@ impl Tu {
     }
 
     /// One node that converts a value and puts it into two variables.
+    #[cold]
     pub(crate) fn set_parts(&mut self, variables: [u32; 2], e: Ex, ty: Ty) -> Res<u32> {
         let (Parts { real, imaginary }, base) = (self.parts_of(e), self.t(ty).base);
         let imaginary = imaginary.map_or_else(|| self.zero_of(T_INT), Ok)?;
@@ -214,7 +218,8 @@ impl Tu {
     }
 
     /// `__real__` and `__imag__`.
-    pub(crate) fn part_of_number(&mut self, e: Ex, is_imaginary: bool) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn part_of_number(&mut self, e: Ex, is_imaginary: bool) -> Res<Ex> {
         if e.k == E_MEM && self.is_complex(e.ty) && self.t(e.ty).fl & TF_ATOMIC == 0 {
             return Ok(self.places_of_parts(e)[is_imaginary as usize]);
         } else if !(is_imaginary || e.k == E_COND)
@@ -238,7 +243,8 @@ impl Tu {
     }
 
     /// The tilde gives the conjugate.
-    pub(crate) fn unop_of_complex(&mut self, k: u8, e: Ex) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn unop_of_complex(&mut self, k: u8, e: Ex) -> Res<Ex> {
         let base = self.t(e.ty).base;
         let (mut real, mut imaginary) = (rvx(e.n, base), rvx(e.aux, base));
         if k == MINUS {
@@ -250,7 +256,7 @@ impl Tu {
         self.complex_from(real, imaginary, e.ty)
     }
 
-    fn parts_in(&mut self, e: Ex, ty: Ty) -> Res<Parts> {
+    extern "C" fn parts_in(&mut self, e: Ex, ty: Ty) -> Res<Parts> {
         let Parts { real, imaginary } = self.parts_of(e);
         Ok(Parts {
             real: self.kept_as(real, ty)?,
@@ -416,7 +422,8 @@ impl Tu {
     }
 
     /// `{real, imaginary}`, of which the brace has been read.
-    pub(crate) fn complex_in_braces(&mut self, ty: Ty) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn complex_in_braces(&mut self, ty: Ty) -> Res<Ex> {
         let mut e = self.zero_of(T_INT)?;
         if self.eat(LC)? {
             e = self.complex_in_braces(ty)?;

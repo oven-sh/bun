@@ -75,7 +75,7 @@ impl Tu {
         }
     }
 
-    fn quad_from(&mut self, mut e: Ex) -> Res<u32> {
+    extern "C" fn quad_from(&mut self, mut e: Ex) -> Res<u32> {
         if self.is_half(e.ty) {
             e = self.half_as_float(e);
         }
@@ -105,7 +105,7 @@ impl Tu {
     }
 
     /// One of the two is of this type.
-    pub(crate) fn conv_with_quad(&mut self, e: Ex, to: Ty) -> Res<u32> {
+    pub(crate) extern "C" fn conv_with_quad(&mut self, e: Ex, to: Ty) -> Res<u32> {
         let (t, is_unsigned) = (*self.t(to), self.is_unsigned(to) as usize);
         if !self.is_quad(e.ty) {
             return self.quad_from(e);
@@ -156,6 +156,7 @@ impl Tu {
     }
 
     /// One or zero.
+    #[cold]
     pub(crate) fn truth_of_quad(&mut self, n: u32) -> u32 {
         let zero = self.value_of_bytes(V128, &[0; 16]);
         self.comparison_of_quads(NE, n, zero)
@@ -195,7 +196,7 @@ impl Tu {
         self.cmp(C_NE, n, zero)
     }
 
-    pub(crate) fn binop_of_quads(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn binop_of_quads(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
         let (a, b) = (self.conv(l, T_FLOAT128)?, self.conv(r, T_FLOAT128)?);
         let (name, fold): (_, fn(_, _) -> _) = match k {
             LT..=NE => return Ok(rvx(self.comparison_of_quads(k, a, b), T_INT)),
@@ -212,7 +213,8 @@ impl Tu {
         Ok(rvx(n, T_FLOAT128))
     }
 
-    pub(crate) fn negative_of_quad(&mut self, e: Ex) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn negative_of_quad(&mut self, e: Ex) -> Ex {
         let n = match self.known_quad(e.n) {
             Some(it) => self.quad(it.neg()),
             None => {

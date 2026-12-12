@@ -168,7 +168,7 @@ impl Target {
     /// Of those that go with these headers.
     pub fn directories_of_libraries(self, of_headers: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let replace = |path: &[u8], part: &[u8], by: &[u8]| {
-            let at = bun_highway::memmem(path, part)?;
+            let at = bun_highway::narrow::memmem(path, part)?;
             Some([&path[..at], by, &path[at + part.len()..]].concat())
         };
         if self.system == System::Windows {

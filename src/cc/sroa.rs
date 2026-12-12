@@ -127,7 +127,9 @@ impl Tu {
             _ => {}
         }
         let mut skips = skips.into_iter();
-        each_child!(d, self.ir.extra, |c| if skips.next() != Some(true) {
+        each_child!(d, self.ir.extra, |c| if skips.next() != Some(true)
+            && matches!(self.nd(c).op, LADDR | LOAD..)
+        {
             self.survey_cuts(c)
         });
     }
@@ -457,7 +459,9 @@ impl Tu {
     }
     fn rewrite(&mut self, n: u32) {
         let d = *self.nd(n);
-        each_child!(d, self.ir.extra, |c| self.rewrite(c));
+        each_child!(d, self.ir.extra, |c| if self.nd(c).op >= LOAD {
+            self.rewrite(c)
+        });
         let mut new = u32::MAX;
         match d.op {
             LOAD | STORE | RMW => {
@@ -703,12 +707,19 @@ impl Tu {
                 }
             }
         }
+        let mut first_good = 0;
         for i in 0..f.stmt1 {
             let s = self.ir.stmts[i];
             match s.op {
-                S_NOP | S_LABEL | S_JMP | S_SCOPE => {}
+                S_NOP | S_LABEL | S_JMP | S_SCOPE => continue,
                 S_RET2 => [s.a, s.b].into_iter().for_each(|n| self.survey_cuts(n)),
                 _ => self.survey_cuts(s.a),
+            }
+            while first_good < self.cuts.n() && self.cuts[first_good].bad {
+                first_good += 1;
+            }
+            if first_good == self.cuts.n() {
+                break;
             }
         }
         self.spread_vectors();

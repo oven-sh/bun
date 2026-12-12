@@ -117,7 +117,7 @@ fn substitute(
 
 pub(super) fn with_replacement(mut text: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
     let mut all = Vec::with_capacity(text.len());
-    while let Some(at) = bun_highway::memmem(text, old) {
+    while let Some(at) = bun_highway::narrow::memmem(text, old) {
         all.extend([&text[..at], new].into_iter().flatten());
         text = &text[at + old.len()..];
     }
@@ -219,7 +219,7 @@ impl Assembler {
                     System::MacOs => Cow::Owned(with_replacement(&it.body, b"$$", b"$")),
                     _ => Cow::Borrowed(&it.body),
                 };
-                let counts = bun_highway::memmem(&body, b"\\+").is_some();
+                let counts = bun_highway::narrow::memmem(&body, b"\\+").is_some();
                 for i in 0..count {
                     if counts {
                         let number = i.to_string();
@@ -284,7 +284,7 @@ impl Assembler {
     }
 
     fn note_if_counted(&mut self, body: &[u8]) {
-        self.shared.dealings += bun_highway::memmem(body, b"\\@").is_some() as u32;
+        self.shared.dealings += bun_highway::narrow::memmem(body, b"\\@").is_some() as u32;
     }
 
     fn dialect_of_bodies(&self) -> Dialect {

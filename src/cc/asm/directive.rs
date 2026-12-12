@@ -7,7 +7,7 @@ use crate::decl::usual_name_on_macos;
 use crate::object::Version;
 
 fn has(flags: &[u8], flag: u8) -> bool {
-    bun_highway::index_of_char(flags, flag).is_some()
+    bun_highway::narrow::index_of_char(flags, flag).is_some()
 }
 
 /// The flags of ELF may be given as a number.
@@ -57,7 +57,7 @@ fn usual_for(name: &[u8]) -> (Contents, bool) {
     {
         (Contents::Constants, false)
     } else if is(b".data")
-        || (bun_highway::index_of_char(name, b',').is_some()
+        || (bun_highway::narrow::index_of_char(name, b',').is_some()
             && ![&b"__DWARF,"[..], b"__LD,", b"__LLVM,"]
                 .iter()
                 .any(|it| name.starts_with(it)))
@@ -205,7 +205,7 @@ impl Assembler {
             name = [&name, &b","[..], t.item()].concat();
             let (kind, attributes) = (t.item(), t.item());
             let mut usual = usual_for(&name);
-            if bun_highway::memmem(attributes, b"instructions").is_some() {
+            if bun_highway::narrow::memmem(attributes, b"instructions").is_some() {
                 usual.0 = Contents::Code;
             }
             usual.1 |= kind == b"zerofill";
@@ -695,7 +695,7 @@ impl Assembler {
                 };
             }
             b".unreq" if !is_x64 => self.name_arm64_register(&t.word().to_ascii_lowercase(), None),
-            b".reloc" if bun_highway::memmem(t.0, b"_NONE").is_some() => {
+            b".reloc" if bun_highway::narrow::memmem(t.0, b"_NONE").is_some() => {
                 t.take(usize::MAX);
             }
             b".code16" | b".code32" | b".code16gcc" | b".tbss" | b".reloc" | b".secrel32"
@@ -703,8 +703,8 @@ impl Assembler {
                 return Err("unsupported".into());
             }
             b".type"
-                if bun_highway::memmem(t.0, b"indirect_function").is_some()
-                    || bun_highway::memmem(t.0, b"STT_GNU_IFUNC").is_some() =>
+                if bun_highway::narrow::memmem(t.0, b"indirect_function").is_some()
+                    || bun_highway::narrow::memmem(t.0, b"STT_GNU_IFUNC").is_some() =>
             {
                 return Err("unsupported".into());
             }

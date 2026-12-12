@@ -116,6 +116,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`. They stay read-only until the program asks `mprotect` for something else about any of its constants.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
+- Where functions are compiled at the first call, one that only works with constants for arguments (for an operand of assembly or of an intrinsic) has to be `always_inline`, or `inline` with a constraint such as `"i"` in its own text.
 - `dl_iterate_phdr` tells of the code and the variables of a program, but not of its constants.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
 - The way into the compiler takes up to 4 KB of the stack of the program.

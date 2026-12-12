@@ -60,7 +60,8 @@ fn names_of_files(name: &[u8], system: System) -> Option<Names> {
         System::MacOs => b".dylib",
         _ => b".so",
     };
-    let after = bun_highway::memmem(file, extension).map(|at| &file[at + extension.len()..]);
+    let after =
+        bun_highway::narrow::memmem(file, extension).map(|at| &file[at + extension.len()..]);
     let is_shared = after.is_some_and(|it| it.iter().all(|c| c.is_ascii_digit() || *c == b'.'));
     if file != name && is_shared {
         let (shared, archives) = (file.to_vec(), Vec::new());
@@ -81,9 +82,9 @@ fn names_of_files(name: &[u8], system: System) -> Option<Names> {
 /// For which a `.tbd` file stands.
 fn library_in_stub(text: &[u8]) -> Option<&[u8]> {
     const KEY: &[u8] = b"install-name:";
-    let at = bun_highway::memmem(text.strip_prefix(b"---")?, KEY)?;
+    let at = bun_highway::narrow::memmem(text.strip_prefix(b"---")?, KEY)?;
     let rest = &text[3 + at + KEY.len()..];
-    let name = rest[..bun_highway::index_of_char(rest, b'\n')?].trim_ascii();
+    let name = rest[..bun_highway::narrow::index_of_char(rest, b'\n')?].trim_ascii();
     let unquoted = name.strip_prefix(b"'").and_then(|it| it.strip_suffix(b"'"));
     Some(unquoted.unwrap_or(name))
 }
@@ -96,7 +97,7 @@ fn files_in_script(mut text: &[u8]) -> Option<Vec<&[u8]>> {
         let is_part = |c: &&u8| !matches!(c, 0..=b' ' | b'(' | b')' | b',');
         let (word, rest) = text.split_at(text.iter().take_while(is_part).count());
         if let Some(comment) = text.strip_prefix(b"/*") {
-            text = &comment[bun_highway::memmem(comment, b"*/")? + 2..];
+            text = &comment[bun_highway::narrow::memmem(comment, b"*/")? + 2..];
         } else if word.is_empty() {
             let Some(rest) = text.get(1..) else {
                 return names_files.map(|_| files);
@@ -147,7 +148,7 @@ impl Link {
             }
             FileKind::Archive => self.add_archive(path, bytes),
             FileKind::SharedLibrary => {
-                let has_slash = bun_highway::index_of_char(path, b'/').is_some();
+                let has_slash = bun_highway::narrow::index_of_char(path, b'/').is_some();
                 let start: &[u8] = if has_slash || cfg!(windows) {
                     b""
                 } else {
@@ -331,7 +332,7 @@ impl Link {
         };
         let is_for_target = |name: &[u8]| {
             name.starts_with(arch)
-                && bun_highway::memmem(name, b"-linux").is_some()
+                && bun_highway::narrow::memmem(name, b"-linux").is_some()
                 && name.ends_with(b"musl") == (self.target.system == System::LinuxMusl)
         };
         let mut found = Vec::new();

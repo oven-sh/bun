@@ -25,12 +25,14 @@ pub(super) struct Maker<'a> {
 }
 
 fn changes_kind_of_register(description: &str, arch: Arch) -> bool {
-    let has = |word: &[u8; 2]| bun_highway::memmem(description.as_bytes(), word).is_some();
+    let has = |word: &[u8; 2]| bun_highway::narrow::memmem(description.as_bytes(), word).is_some();
     arch == Arch::Arm64 && [b"%w", b"%x"].into_iter().any(has)
 }
 
 fn delay_of(description: &str, arch: Arch) -> u32 {
-    let has = |word: &&str| bun_highway::memmem(description.as_bytes(), word.as_bytes()).is_some();
+    let has = |word: &&str| {
+        bun_highway::narrow::memmem(description.as_bytes(), word.as_bytes()).is_some()
+    };
     if changes_kind_of_register(description, arch) {
         return 6;
     }
@@ -53,7 +55,7 @@ fn delay_of(description: &str, arch: Arch) -> u32 {
 
 fn cost_of(description: &str) -> u32 {
     let own = |line: &[u8]| {
-        let has = |word: &[u8]| bun_highway::memmem(line, word).is_some();
+        let has = |word: &[u8]| bun_highway::narrow::memmem(line, word).is_some();
         match () {
             () if has(b"div") || has(b"sqrt") => 8,
             () if has(b"pmulld") || has(b"pmullq") || has(b"cvt") || has(b"maskmov") => 2,
@@ -62,8 +64,8 @@ fn cost_of(description: &str) -> u32 {
     };
     let (mut rest, mut sum) = (description.as_bytes(), 0);
     while !rest.is_empty() {
-        let end = bun_highway::index_of_any_char(rest, b";\n").unwrap_or(rest.len());
-        if bun_highway::index_of_char(&rest[..end], b'|').is_some() {
+        let end = bun_highway::narrow::index_of_any_char(rest, b";\n").unwrap_or(rest.len());
+        if bun_highway::narrow::index_of_char(&rest[..end], b'|').is_some() {
             break;
         }
         sum += if end == 0 { 0 } else { own(&rest[..end]) };
@@ -193,7 +195,7 @@ impl Registers for Maker<'_> {
                 "shuf", "unpck", "insert", "movlh", "alignr", "pinsr", "pextr", "pack",
             ];
             let has = |word: &&str| {
-                bun_highway::memmem(description.as_bytes(), word.as_bytes()).is_some()
+                bun_highway::narrow::memmem(description.as_bytes(), word.as_bytes()).is_some()
             };
             let (cost, ()) = (
                 self.cost,

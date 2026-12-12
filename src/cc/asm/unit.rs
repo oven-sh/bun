@@ -36,7 +36,7 @@ impl State {
     /// Whether it means the same whatever has been read ahead of it, if it means anything.
     pub(super) fn reads_as_it_is(&self, text: &[u8]) -> bool {
         let (it, text) = (&self.shared, text.to_ascii_lowercase());
-        let has = |word: &[u8]| bun_highway::memmem(&text, word).is_some();
+        let has = |word: &[u8]| bun_highway::narrow::memmem(&text, word).is_some();
         !(it.alternate_macros || it.x64.is_intel())
             && ![&b".ifdef"[..], b".ifndef", b".ifnotdef"]
                 .into_iter()
@@ -88,6 +88,7 @@ impl Tu {
         }) as u32
     }
 
+    #[cold]
     pub(crate) fn err_in_assembly<T>(&mut self, origin: u32, message: &str) -> Res<T> {
         let mut files = self.g.files.iter();
         let file = files.position(|it| origin.wrapping_sub(it.start) <= it.len);
@@ -424,7 +425,9 @@ impl Tu {
             line.clear();
             if is_plain && at < end {
                 let rest = &self.g.text[at..end];
-                line.extend(&rest[..bun_highway::index_of_char(rest, b'\n').unwrap_or(rest.len())]);
+                line.extend(
+                    &rest[..bun_highway::narrow::index_of_char(rest, b'\n').unwrap_or(rest.len())],
+                );
                 it.origin = at as u32;
                 at += line.len() + 1;
             } else if !is_plain && let Some(start) = self.preprocess_line(&mut line)? {

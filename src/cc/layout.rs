@@ -96,6 +96,7 @@ impl Cursor {
         }
         self.take(f.width)
     }
+    #[cold]
     fn place_in_units_as_gcc(&mut self, f: Field, is_last: bool) -> u64 {
         let (wanted, _) = self.wanted_by_gcc(f, false);
         let mut former = self.first_of_unit;

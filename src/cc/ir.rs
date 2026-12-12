@@ -337,6 +337,7 @@ pub(crate) fn falls_into(stmts: &[Stmt], mut i: usize, l: u32) -> bool {
         i += 1;
     }
 }
+#[cold]
 pub(crate) fn labels_of_asm<'a>(extra: &'a UVec<u32>, d: &Node) -> &'a [u32] {
     let first = d.b + 1 + d.c;
     extra.slice(first, first + extra[d.b])
@@ -519,6 +520,7 @@ impl Ir {
         all
     }
     /// All others have their own, for interpreters tell from an address which label it is.
+    #[cold]
     pub(crate) fn find_labels_that_share_addresses(&mut self) {
         let mut follows_one = false;
         for s in self.stmts.all() {
@@ -530,6 +532,7 @@ impl Ir {
         }
     }
     /// Each `&&` of a chain adds a link.
+    #[cold]
     pub(crate) fn shorten_chains_of_labels(&mut self) {
         for first in 1..self.alias.n() {
             let mut last = first;

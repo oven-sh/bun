@@ -69,7 +69,7 @@ pub(crate) struct File {
     pub(crate) lines: Vec<u32>,
 }
 pub(crate) fn directory_of(path: &[u8]) -> &[u8] {
-    let behind = |c| bun_highway::last_index_of_char(path, c).map_or(0, |i| i + 1);
+    let behind = |c| bun_highway::narrow::last_index_of_char(path, c).map_or(0, |i| i + 1);
     let other = if cfg!(windows) { b'\\' } else { b'/' };
     &path[..behind(b'/').max(behind(other))]
 }
@@ -92,7 +92,7 @@ impl File {
     }
     /// The path of the outermost one in which it lies.
     fn framework(&self) -> Option<&[u8]> {
-        let at = bun_highway::memmem(&self.path, b".framework/")?;
+        let at = bun_highway::narrow::memmem(&self.path, b".framework/")?;
         Some(&self.path[..at + b".framework".len()])
     }
 }
@@ -232,10 +232,10 @@ impl Global {
             for f in &self.files[lists] {
                 let mut text = f.text(&self.text);
                 while f.len <= MOST_BYTES_OF_LIST_OF_PARTS
-                    && let Some(at) = bun_highway::memmem(text, INCLUDE)
+                    && let Some(at) = bun_highway::narrow::memmem(text, INCLUDE)
                 {
                     text = &text[at + INCLUDE.len()..];
-                    let name = &text[..bun_highway::index_of_char(text, b'"').unwrap_or(0)];
+                    let name = &text[..bun_highway::narrow::index_of_char(text, b'"').unwrap_or(0)];
                     if name.ends_with(b".c") {
                         let is_relative = !name.starts_with(b"/");
                         parts.push([if is_relative { f.dir() } else { b"" }, name].concat());
@@ -311,7 +311,7 @@ impl Tu {
         const STEP: usize = 2048;
         let f = &mut self.g.files[file as usize];
         let text = f.text(&self.g.text);
-        let count = |from, to| bun_highway::count_char(&text[from..to], b'\n') as u32;
+        let count = |from, to| bun_highway::narrow::count_char(&text[from..to], b'\n') as u32;
         let off = p.saturating_sub(f.start as usize).min(text.len());
         while f.lines.len() <= off / STEP {
             let i = f.lines.len();
@@ -358,8 +358,10 @@ impl Tu {
         let f = &self.g.files[self.file as usize];
         let text = f.text(&self.g.text);
         let off = at.saturating_sub(f.start as usize).min(text.len());
-        let start = bun_highway::last_index_of_char(&text[..off], b'\n').map_or(0, |i| i + 1);
-        let end = bun_highway::index_of_char(&text[off..], b'\n').map_or(text.len(), |i| off + i);
+        let start =
+            bun_highway::narrow::last_index_of_char(&text[..off], b'\n').map_or(0, |i| i + 1);
+        let end =
+            bun_highway::narrow::index_of_char(&text[off..], b'\n').map_or(text.len(), |i| off + i);
         self.g.error = Diagnostic {
             message: msg.into(),
             path: f.path.clone(),
@@ -1287,6 +1289,7 @@ impl Tu {
         }
         text
     }
+    #[cold]
     fn pragma_operator(&mut self) -> Res {
         let operand = if self.eat_lparen() {
             self.next_x()?
@@ -1325,6 +1328,7 @@ impl Tu {
         }
     }
     /// The body that is being read late when it was skipped, or else all of them.
+    #[cold]
     fn has_been_expanded(&self) -> bool {
         match self.mac_limit {
             u32::MAX => self.g.expands_bodies,
@@ -1392,7 +1396,7 @@ impl Tu {
     #[cold]
     fn find_in_frameworks(&mut self, name: &[u8]) -> Option<u32> {
         let g = &mut self.g;
-        let (framework, header) = name.split_at(bun_highway::index_of_char(name, b'/')?);
+        let (framework, header) = name.split_at(bun_highway::narrow::index_of_char(name, b'/')?);
         let rest = [framework, b".framework/Headers", header].concat();
         let mut includers = self.frames.all().iter().rev().map(|it| it.file);
         let inside = |g: &mut Global, file: u32| {
@@ -1599,7 +1603,8 @@ impl Tu {
         if dir as usize == g.include_dirs.len()
             && let Some(framework) = g.files[f as usize].framework()
         {
-            let start = bun_highway::last_index_of_char(framework, b'/').map_or(0, |i| i + 1);
+            let start =
+                bun_highway::narrow::last_index_of_char(framework, b'/').map_or(0, |i| i + 1);
             g.link.link_with(&framework[start..], None);
         }
         self.check_sizes()?;
@@ -1814,6 +1819,7 @@ impl Tu {
         }
         Ok(())
     }
+    #[cold]
     fn line(&mut self, number: Tok) -> Res {
         let name = self.next_x()?;
         let is_digit = |it: &u8| it.is_ascii_digit() || *it == b'\'';
@@ -2049,7 +2055,7 @@ impl Tu {
                     if name.k() != STR {
                         return self.err_at(At::Text, "string expected");
                     }
-                    let quote = bun_highway::index_of_char(self.spell(name), b'"');
+                    let quote = bun_highway::narrow::index_of_char(self.spell(name), b'"');
                     let id = (self.lex_ident(name.v() as usize + quote.unwrap_or(0) + 1)).0;
                     let now = self.mac_of(self.idents[id].mac);
                     if sp == S_PUSH_MACRO {

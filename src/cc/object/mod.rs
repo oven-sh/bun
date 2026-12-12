@@ -57,7 +57,7 @@ impl<'a> Bytes<'a> {
 }
 
 fn up_to_zero(bytes: &[u8]) -> &[u8] {
-    &bytes[..bun_highway::index_of_char(bytes, 0).unwrap_or(bytes.len())]
+    &bytes[..bun_highway::narrow::index_of_char(bytes, 0).unwrap_or(bytes.len())]
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -83,7 +83,7 @@ impl Version {
     /// With the name that is left.
     pub(crate) fn of(name: &[u8]) -> (&[u8], Version) {
         let (plain, rest) =
-            name.split_at(bun_highway::index_of_char(name, b'@').unwrap_or(name.len()));
+            name.split_at(bun_highway::narrow::index_of_char(name, b'@').unwrap_or(name.len()));
         match rest {
             [b'@', next, ..] if *next != b'@' => (plain, Version::Other),
             _ => (plain, Version::Default),
@@ -101,8 +101,9 @@ pub fn name_and_version(symbol: &[u8]) -> Option<[&[u8]; 2]> {
 
 /// Of a symbol that a library for Windows may have without a name.
 pub fn name_and_number_and_library(symbol: &[u8]) -> Option<(&[u8], u16, &[u8])> {
-    let (name, rest) = symbol.split_at(bun_highway::index_of_char(symbol, b'#')?);
-    let (number, library) = rest[1..].split_at(bun_highway::index_of_char(&rest[1..], b'#')?);
+    let (name, rest) = symbol.split_at(bun_highway::narrow::index_of_char(symbol, b'#')?);
+    let (number, library) =
+        rest[1..].split_at(bun_highway::narrow::index_of_char(&rest[1..], b'#')?);
     Some((name, lossy(number).parse().ok()?, &library[1..]))
 }
 
@@ -648,6 +649,7 @@ impl Link {
             | if is_code { G_FUNC | G_OPTIMIZED } else { 0 };
     }
 
+    #[cold]
     pub(crate) fn define_as_bridge_from_windows(&mut self, g: u32, to: u32) {
         self.syms[to].fl |= G_POINTED_TO;
         self.want(to);
@@ -783,7 +785,7 @@ impl Link {
                 };
                 let is_weak = or_else.map_or(is_weak, |it| matches!(it.place, Place::Absolute(0)));
                 self.objects.handles_exceptions |= symbol.name.starts_with(b"_Unwind_")
-                    || bun_highway::memmem(symbol.name, b"_personality").is_some();
+                    || bun_highway::narrow::memmem(symbol.name, b"_personality").is_some();
                 match (place, or_else) {
                     (Place::Common { size, align }, _) => self.add_common(g, size, align.max(1)),
                     (_, Some(other)) if !is_weak => {

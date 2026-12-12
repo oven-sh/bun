@@ -1833,6 +1833,29 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
   });
 
+  test.skipIf(!isLinux || isASAN)("a handler gets hot that has interrupted Bun's allocator", async () => {
+    const functions = Array.from({ length: 60 }, (_, i) => "f" + i);
+    using dir = tempDir("c-handler-in-allocator", {
+      "handler.c": `#include <signal.h>
+        #include <sys/time.h>
+        static unsigned t[256], x;
+        static volatile int seen;
+        #define S x = x * 31 + (x >> 3) + i, t[x >> 3 & 255] ^= x;
+        ${functions.map((it, i) => `static void ${it}(void) { for (int i = 0; i < 60; i++) { ${Buffer.alloc(8 * i, "S ")} } }`).join("\n")}
+        static void (*const all[])(void) = { ${functions} };
+        static void again(void) { setitimer(ITIMER_REAL, &(struct itimerval){ .it_value.tv_usec = 300 }, 0); }
+        static void handle(int number) { all[seen++](); if (seen < 60) again(); }
+        void start(void) { signal(SIGALRM, handle); again(); }
+        int count(void) { return seen; }`,
+      "index.js": `import { start, count } from "./handler.c";
+        start();
+        for (let kept = []; count() < 60; ) if (kept.push(new ArrayBuffer(40000)) > 5000) (kept = []), Bun.gc(true);
+        console.log("done");`,
+    });
+    const result = await spawn([bunExe(), "index.js"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" });
+    expect(result).toMatchObject({ stdout: "done", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(!isLinux || isMusl || isASAN).each([
     ["by name", "f", "signal(SIGUSR1, handle); start();"],
     ["through a pointer", "g", "signal(SIGUSR1, handle); start();"],
@@ -2209,6 +2232,27 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         int main(void) {
           for (long n = 1 << 30; n >= 4096; n /= 2) while (mmap(0, n, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED);
           for (int i = 0; i < 400; i++) x = all[i](x);
+          return 3;
+        }`,
+    });
+    const result = await spawn(["sh", "-c", `ulimit -d 1000000 && exec "$0" main.c`, bunExe()], String(dir), {
+      BUN_DEBUG_C_OPTIMIZE_AFTER: "20",
+    });
+    expect(result).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  // With --hardened-malloc.
+  test.skipIf(!isLinux || isASAN)("a program that leaves what the allocator keeps for others goes on", async () => {
+    using dir = tempDir("c-little-memory", {
+      "main.c": `#include <sys/mman.h>
+        static unsigned t[256];
+        #define S x = x * 31 + (x >> 3) + i, t[x >> 3 & 255] ^= x, x += t[x >> 5 & 255];
+        unsigned f(unsigned x) { for (int i = 0; i < 100; i++) { ${Buffer.alloc(1280, "S ")} } return x; }
+        int main(void) {
+          void *left = mmap(0, 100 << 20, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          for (long n = 1 << 30; n >= 4096; n /= 2) while (mmap(0, n, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED);
+          munmap(left, 100 << 20);
+          f(1);
           return 3;
         }`,
     });

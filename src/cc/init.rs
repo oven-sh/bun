@@ -217,7 +217,7 @@ impl Tu {
             && self.kind(self.t(ty).base) != KBOOL
             && self.t(self.t(ty).base).size == self.t(self.t(e.ty).base).size
     }
-    fn is_array_like(&self, ty: Ty, e: Ex) -> bool {
+    extern "C" fn is_array_like(&self, ty: Ty, e: Ex) -> bool {
         let (from, to) = (self.t(e.ty), self.t(ty));
         e.k == E_MEM
             && e.fl & (X_MADE_HERE | X_STRING) != 0
@@ -225,7 +225,8 @@ impl Tu {
             && from.size >= 0
             && self.compatible(from.base & !3, to.base & !3)
     }
-    fn copy_static(&mut self, to: u32, e: Ex, size: i64) -> Res {
+    #[cold]
+    extern "C" fn copy_static(&mut self, to: u32, e: Ex, size: i64) -> Res {
         let (d, l) = (*self.nd(e.n), &mut self.g.link);
         if d.op != GADDR || l.address(d.a) == 0 {
             return self.err("initializer is not constant");
@@ -333,7 +334,7 @@ impl Tu {
         }
         Ok(0)
     }
-    fn init_in_frame(&mut self, d: &Dest, ty: Ty, off: i64, m: Member, e: Ex) -> Res {
+    extern "C" fn init_in_frame(&mut self, d: &Dest, ty: Ty, off: i64, m: Member, e: Ex) -> Res {
         let l = member_at(self.add_off(d.base, off), ty & !Q_CONST, m);
         let s = self.assign(l, e)?;
         let at = self.ir.stmts.n();
@@ -395,7 +396,7 @@ impl Tu {
         self.ir.stmts.extend(&all);
         self.forget_places_of_statements();
     }
-    fn init_bits(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member, e: Ex) -> Res {
+    extern "C" fn init_bits(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member, e: Ex) -> Res {
         self.check_room(d, off, bytes_of_unit(m.unit) as i64)?;
         let first = off * 8 + m.bfo as i64;
         d.revisits |= first < d.high;
@@ -792,6 +793,7 @@ impl Tu {
         d.reaches(off + stored);
         Ok(stored != 0)
     }
+    #[cold]
     fn end_braces_of_scalar(&mut self) -> Res {
         let mark = self.mark();
         while self.eat(lex::COMMA)? && self.tok.k() != RC {
@@ -901,6 +903,7 @@ impl Tu {
         let new = u128::from_le_bytes(old) & !mask | v << m.bfo & mask;
         self.g.link.write(p, &new.to_le_bytes()[..size]);
     }
+    #[cold]
     pub(crate) fn skip_braces(&mut self) -> Res {
         let mut depth = 0;
         loop {
@@ -1132,7 +1135,7 @@ impl Tu {
         };
         Ok(ty)
     }
-    pub(crate) fn compound_literal(&mut self, s: &Spec) -> Res<Ex> {
+    pub(crate) extern "C" fn compound_literal(&mut self, s: &Spec) -> Res<Ex> {
         let (ty, t) = (s.ty, *self.t(s.ty));
         if t.kind == KVLA {
             return match self.with_fixed_length(ty)? {
@@ -1173,7 +1176,7 @@ impl Tu {
         let ty = self.local_init(l)?;
         Ok(Ex { ty, ..l })
     }
-    pub(crate) fn may_initialize_static(&mut self, e: Ex) -> bool {
+    pub(crate) extern "C" fn may_initialize_static(&mut self, e: Ex) -> bool {
         if e.k == E_MEM {
             let d = self.nd(e.n);
             return d.op == GADDR
@@ -1194,7 +1197,7 @@ impl Tu {
     }
     /// One of whose members has that value.
     #[cold]
-    pub(crate) fn static_union(&mut self, union: Ty, member: Ty, value: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn static_union(&mut self, union: Ty, member: Ty, value: Ex) -> Res<Ex> {
         let (t, l) = (*self.t(union), &mut self.g.link);
         let (g, noted, holds) = (l.local(b"", false), l.noted(), Holds::Variables);
         l.place(g, t.size as u64, t.align as u64, self.init_depth, holds);

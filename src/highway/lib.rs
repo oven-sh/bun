@@ -8,6 +8,7 @@ pub mod brotli_quick;
 pub mod checksums;
 pub mod deflate;
 pub mod inflate;
+pub mod narrow;
 pub mod unzstd;
 pub mod webp;
 pub mod zlib;

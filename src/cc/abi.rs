@@ -150,6 +150,7 @@ impl Places {
             ..Places::new(WindowsX64)
         }
     }
+    #[cold]
     pub(crate) fn address_of_result(&mut self) -> u32 {
         if !matches!(self.convention, SystemV | WindowsX64) {
             return A_GPR | 8;
@@ -492,11 +493,13 @@ impl Tu {
         (self.t(ty).size <= 16 || self.g.options.target.is_linux())
             && self.is_empty(ty, &mut Steps::new())
     }
+    #[cold]
     pub(crate) fn room_for_halves(&mut self) -> u32 {
         self.expr_scope();
         self.new_var(AGG, 16, 8)
     }
     /// Both addresses are simple, and each comes with the distance between the numbers.
+    #[cold]
     pub(crate) fn move_halves(&mut self, abi: u8, to: (u32, i64), from: (u32, i64)) {
         for i in 0..=(abi & 3) as i64 {
             let (place, source) = (

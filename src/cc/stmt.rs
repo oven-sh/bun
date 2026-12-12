@@ -509,6 +509,7 @@ impl Tu {
             scope: u32::MAX,
         }))
     }
+    #[cold]
     pub(crate) fn user_label(&mut self, id: u32) -> Res<u32> {
         let e = self.label_entry(id)?;
         self.ir.back[self.labels[e].label] |= HAS_ADDRESS;
@@ -518,7 +519,7 @@ impl Tu {
         self.unwind_between(depth, self.unwind.n())
     }
     #[cold]
-    fn call_like_any(&mut self, function: Ex, argument: Ex) -> Res {
+    extern "C" fn call_like_any(&mut self, function: Ex, argument: Ex) -> Res {
         let is_in_expression = self.f.expr_scope != 0;
         let result = self.evaluate(b"f(a);", &[], &[(b"f", function), (b"a", argument)])?;
         self.discard(result)?;
@@ -551,6 +552,7 @@ impl Tu {
         Ok(())
     }
     /// As the second argument.
+    #[cold]
     pub(crate) fn pass_frame(&mut self, how: u8) {
         let frame = self.mk(FRAMEADDR, I64, 0x10, how, 0, 0, 0);
         self.args.extend(&[frame, A_GPR | 1]);
@@ -566,6 +568,7 @@ impl Tu {
         let v = self.var_node(v);
         self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, v, 0, 0)
     }
+    #[cold]
     pub(crate) fn save_stack(&mut self) {
         self.f.flags |= FN_VLA;
         let what = self.variable_with_stack_pointer();
@@ -592,6 +595,7 @@ impl Tu {
         }
         address
     }
+    #[cold]
     pub(crate) extern "C" fn add_cleanup(&mut self, name: u32, l: Ex) -> Res {
         let (s, address) = (self.lookup(name), self.address_of(l)?);
         let (d, what, mut types) = (self.syms[s], address.n, None);
@@ -832,6 +836,7 @@ impl Tu {
             ..e
         })
     }
+    #[cold]
     pub(crate) extern "C" fn stmt_expr(&mut self) -> Res<Ex> {
         if !self.f.is_in_body && self.builtins_being_read == 0 {
             return self.err("statements outside of a function");
@@ -1238,7 +1243,7 @@ impl Tu {
     }
     /// Each way to it converts its own value, so that calls can be the last thing to do. It has been read from the statement `start` on.
     #[inline(never)]
-    fn narrow_result(&mut self, e: Ex, start: u32) -> Res<u32> {
+    extern "C" fn narrow_result(&mut self, e: Ex, start: u32) -> Res<u32> {
         let ret = self.f.ret;
         if e.k == E_COND
             && self.kind(ret) == KBOOL
@@ -1388,11 +1393,13 @@ impl Tu {
             _ => self.return_by_call(),
         }
     }
+    #[inline(always)]
     fn is_keyword_of_microsoft(&self, special: u8) -> bool {
-        self.tok.k() == IDENT
+        self.g.options.target.follows_microsoft()
+            && self.tok.k() == IDENT
             && self.idents[self.tok.v()].special == special
-            && self.g.options.target.follows_microsoft()
     }
+    #[cold]
     fn begin_handler(&mut self, label: u32, mt: u8, labels: [u32; 3]) -> [u32; 2] {
         let variables = [mt, I64].map(|mt| self.new_var(mt, 8, 8));
         for v in variables {
@@ -1762,11 +1769,11 @@ impl Tu {
             _ => {
                 // The statement starts with the call, so nothing uses what it returns.
                 self.f.at_statement = k == IDENT
+                    && self.peek()?.k() == LP
                     && matches!(
                         self.name(self.tok.v()),
                         b"memcpy" | b"memmove" | b"__builtin_memcpy" | b"__builtin_memmove"
-                    )
-                    && self.peek()?.k() == LP;
+                    );
                 let e = self.expr()?;
                 self.f.at_statement = false;
                 self.discard(e)?;
@@ -2276,6 +2283,7 @@ impl Tu {
         Ok(inner)
     }
     /// For where nothing else defines the name.
+    #[cold]
     pub(crate) fn keep_inline_definition_in_reserve(&mut self, sym: u32) {
         let Sym { v, body, fl, .. } = self.syms[sym];
         let (b, l) = (&self.g.bodies[body], &mut self.g.link);
@@ -2303,6 +2311,7 @@ impl Tu {
         }
     }
     /// By a declaration behind it.
+    #[cold]
     pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {
         let Sym { body, ty, .. } = self.syms[sym];
         if self.g.bodies[body].for_calls != 0 && !self.g.bodies[body].is_only_for_calls {
@@ -2392,6 +2401,7 @@ impl Tu {
         Ok(())
     }
     /// In code that may turn out to be dead.
+    #[cold]
     pub(crate) fn has_address_of_what_is_missing(&mut self) -> bool {
         let (l, mut nodes) = (&mut self.g.link, self.ir.nodes.all().iter());
         let looks_it_up = l.objects.has_members_to_take();
@@ -2638,7 +2648,7 @@ impl Tu {
         let b = self.g.bodies[body];
         let mut tokens = self.captured.slice(b.toks, self.captured.n()).iter();
         if !tokens.any(|it| matches!(it.k(), K_ATTRIBUTE | K_EXTERN))
-            && (b.ntoks != 0 || !self.g.text.may_be_about_linkage(b.p, b.bytes))
+            && (b.ntoks != 0 || !self.g.text.may_have(Word::AboutLinkage, b.p, b.bytes))
             || self.g.options.leaves_skipped_bodies_alone
         {
             return Ok(());

@@ -445,6 +445,7 @@ pub(crate) fn write_copy_through(l: &mut Link, slot: u32, value: u32, bytes: u32
     at
 }
 /// `test [rsp - bytes], al`
+#[cold]
 fn touch_below_stack_pointer(bytes: u32) -> u64 {
     0x24_8484 | (bytes.wrapping_neg() as u64) << 24
 }
@@ -928,6 +929,7 @@ impl<'a> Gen<'a> {
         }
         mem(self.fp, -self.spill)
     }
+    #[cold]
     fn spill_reg(&mut self, ty: u8, r: u8) -> Op {
         if ty == F80 {
             let s = self.slot(16);
@@ -1120,7 +1122,7 @@ impl<'a> Gen<'a> {
             } else {
                 self.mov_imm(t, a as i64, I64, true)
             }
-        } else if inside {
+        } else if inside && l.place_aside_of(d.a).is_none() {
             self.lea(W, t, mem(RIP, (s.addr - base) as i32));
         } else if s.fl & (G_FUNC | G_LOCAL) == G_FUNC | G_LOCAL {
             self.lea(W, t, mem(RIP, 0));
@@ -1276,6 +1278,7 @@ impl<'a> Gen<'a> {
         self.kept_on_x87 -= is_on_x87;
         Access { m, v }
     }
+    #[cold]
     fn collapse(&mut self, m: Op) -> Op {
         if m.index == RSP || !self.is_temp(m.index) || !self.is_temp(m.base) {
             return m;
@@ -2515,6 +2518,7 @@ impl<'a> Gen<'a> {
             self.bytes(0x77f8c5, 3);
         }
     }
+    #[cold]
     fn atomic(&mut self, d: &Node, hint: u8) -> u8 {
         let size = |opc: u32| {
             if d.x <= U8 {
@@ -2585,6 +2589,7 @@ impl<'a> Gen<'a> {
         r
     }
     #[inline(never)]
+    #[cold]
     fn x87(&mut self, d: &Node, hint: u8) -> u8 {
         match d.op {
             FCONST => {
@@ -3108,6 +3113,7 @@ impl<'a> Gen<'a> {
         self.jump(16, s.c);
     }
     /// `test [rsp], eax; sub rsp, 4096; cmp rsp, r11; ja` to the test, then `mov rsp, r11; test [rsp], eax`
+    #[cold]
     fn lower_stack_pointer_to_r11(&mut self) {
         self.bytes(0x1000_ec81_4824_0485, 8);
         self.bytes(0xf1_77dc_394c_0000, 7);

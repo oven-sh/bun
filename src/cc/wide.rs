@@ -11,6 +11,7 @@ impl Tu {
         let hi = self.stash(hi);
         pair(lo, hi, ty)
     }
+    #[cold]
     pub(crate) extern "C" fn load_wide(&mut self, e: Ex) -> Ex {
         let a = if self.is_simple(e.n) {
             e.n
@@ -41,7 +42,7 @@ impl Tu {
         }
         Ok(r)
     }
-    pub(crate) fn are_wide_bits(&self, e: Ex) -> bool {
+    pub(crate) extern "C" fn are_wide_bits(&self, e: Ex) -> bool {
         e.fl & X_BITFIELD != 0 && (self.is_wide(e.ty) || bytes_of_unit(e.aux as u8) > 8)
     }
     /// The places and the units of the halves of the bytes that a bit-field takes. The upper one may not be there.
@@ -52,7 +53,7 @@ impl Tu {
         let both = [(low, bytes.min(8)), (high, bytes.saturating_sub(8))];
         (both.into_iter().filter(|it| it.1 != 0)).map(|(at, bytes)| (at, unit_of(bytes)))
     }
-    fn load_halves(&mut self, e: Ex) -> Ex {
+    extern "C" fn load_halves(&mut self, e: Ex) -> Ex {
         let mut halves = [self.iconst(I64, 0); 2];
         for (half, (at, unit)) in halves.iter_mut().zip(self.halves_of_bits(e)) {
             let known = (e.ty & 3 == Q_CONST).then(|| self.constant_at(unit, at));
@@ -63,7 +64,7 @@ impl Tu {
         self.stashed(halves[0], halves[1], T_U128)
     }
     /// Those from `first` on.
-    fn extract_wide_bits(&mut self, bits: Ex, e: Ex, first: u8) -> Ex {
+    extern "C" fn extract_wide_bits(&mut self, bits: Ex, e: Ex, first: u8) -> Ex {
         let unused = 128 - e.bfw as i64;
         let (up, down) = (
             self.iconst(I32, unused - first as i64),
@@ -87,10 +88,11 @@ impl Tu {
         }
     }
     #[cold]
-    pub(crate) fn wrap_wide_bits(&mut self, e: Ex, width: u8) -> Ex {
+    pub(crate) extern "C" fn wrap_wide_bits(&mut self, e: Ex, width: u8) -> Ex {
         self.extract_wide_bits(e, Ex { bfw: width, ..e }, 0)
     }
-    pub(crate) fn as_wide_as(&mut self, e: Ex, other: Ex) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn as_wide_as(&mut self, e: Ex, other: Ex) -> Ex {
         match other.fl & X_BITFIELD {
             0 => e,
             _ => self.wrap_wide_bits(e, other.bfw),
@@ -109,12 +111,12 @@ impl Tu {
         Ok(if k < LT { self.in_width(e, width) } else { e })
     }
     #[cold]
-    pub(crate) fn load_wide_bits(&mut self, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn load_wide_bits(&mut self, e: Ex) -> Res<Ex> {
         let bits = self.load_halves(e);
         Ok(self.extract_wide_bits(bits, e, e.bfo % 8))
     }
     #[cold]
-    pub(crate) fn store_wide_bits(&mut self, l: Ex, r: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn store_wide_bits(&mut self, l: Ex, r: Ex) -> Res<Ex> {
         let l = Ex {
             n: self.stash(l.n),
             ..l
@@ -142,6 +144,7 @@ impl Tu {
         self.is_unsigned(ty) && !(self.kind(ty) == KPTR && self.g.options.target.is_linux())
     }
     /// One node that converts a value and puts it into two variables.
+    #[cold]
     pub(crate) extern "C" fn set_pair(&mut self, lo: u32, hi: u32, e: Ex) -> Res<u32> {
         if e.k == E_PAIR {
             let (a, b) = (self.set_var(lo, e.n), self.set_var(hi, e.aux));
@@ -218,6 +221,7 @@ impl Tu {
         self.eval(c);
         self.load_wide(memx(a, ty))
     }
+    #[cold]
     pub(crate) extern "C" fn wide_to_float(&mut self, e: Ex, to: Ty) -> Res<u32> {
         let is_unsigned = self.is_unsigned(e.ty);
         if self.t(to).mt == F80 {
@@ -245,6 +249,7 @@ impl Tu {
         }
         Ok(self.call_runtime("__bun_cc_int128_to_double", F64, &[e.n, e.aux, u]))
     }
+    #[cold]
     pub(crate) extern "C" fn wide_shift(&mut self, k: u8, l: Ex, s: u32) -> Ex {
         let op = if k == lex::SHL {
             ir::SHL
@@ -297,7 +302,7 @@ impl Tu {
         self.stashed(lo, hi, l.ty)
     }
     #[cold]
-    pub(crate) fn wide_unless_it_overflows(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn wide_unless_it_overflows(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
         let (l, r) = (self.to_wide(l, T_I128)?, self.to_wide(r, T_I128)?);
         let are_known = [l.n, l.aux, r.n, r.aux].iter().all(|&it| self.is_const(it));
         if are_known || self.is_outside_of_code() {
@@ -311,6 +316,7 @@ impl Tu {
         let text = format!("({{T r;if(__builtin_{name}_overflow(a,b,&r))__builtin_abort();r;}});");
         self.evaluate(text.as_bytes(), &[(b"T", T_I128)], &[(b"a", l), (b"b", r)])
     }
+    #[cold]
     pub(crate) extern "C" fn wide_binop(&mut self, k: u8, l: Ex, r: Ex, ty: Ty) -> Res<Ex> {
         let (l, r) = (self.to_wide(l, ty)?, self.to_wide(r, ty)?);
         let u = self.is_unsigned(ty);

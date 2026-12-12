@@ -222,7 +222,7 @@ impl Tu {
 
     /// The processor may lack registers this wide.
     #[cold]
-    pub(crate) fn assign_without_register(&mut self, l: Ex, value: u32) -> Option<Ex> {
+    pub(crate) extern "C" fn assign_without_register(&mut self, l: Ex, value: u32) -> Option<Ex> {
         let d = *self.nd(value);
         let needs = if d.ty == V256 { AVX } else { AVX512F };
         let is_zero = (d.op, d.b) == (FCONST, 0);
@@ -341,7 +341,7 @@ impl Tu {
         self.f.flags |= ((all >> V256 & 1) * FN_256) | ((all >> V512 & 1) * FN_512);
     }
 
-    fn keep_vector(&mut self, e: Ex) -> Kept {
+    extern "C" fn keep_vector(&mut self, e: Ex) -> Kept {
         let is_address = e.k == E_MEM;
         Kept {
             n: self.rereadable(e.n),
@@ -378,7 +378,7 @@ impl Tu {
         self.same_bits(n, F32)
     }
 
-    fn element_at(&mut self, v: Kept, i: u32) -> Res<Ex> {
+    extern "C" fn element_at(&mut self, v: Kept, i: u32) -> Res<Ex> {
         let base = self.t(v.ty).base;
         if let Some(e) = self.element_of(v.ty) {
             return Ok(rvx(self.part_of(v, e.mt, i), base));
@@ -403,7 +403,7 @@ impl Tu {
     }
 
     /// The parts are alike, have `size` bytes each and lie in vector registers.
-    fn vector_of_parts(&mut self, ty: Ty, mut parts: Vec<u32>, mut size: u32) -> Ex {
+    extern "C" fn vector_of_parts(&mut self, ty: Ty, mut parts: Vec<u32>, mut size: u32) -> Ex {
         let t = *self.t(ty);
         let widest = match t.mt {
             AGG => self.widest_register().max(size),
@@ -460,7 +460,7 @@ impl Tu {
         Ok(self.vector_of_parts(ty, parts, size))
     }
 
-    fn vector_full_of(&mut self, ty: Ty, scalar: Ex) -> Res<Ex> {
+    extern "C" fn vector_full_of(&mut self, ty: Ty, scalar: Ex) -> Res<Ex> {
         let t = *self.t(ty);
         if self.kind(scalar.ty) > KLDOUBLE && self.kind(scalar.ty) != KSOFT {
             return self.err("invalid operands");
@@ -527,7 +527,8 @@ impl Tu {
     }
 
     /// The opening brace has been read.
-    pub(crate) fn vector_in_braces(&mut self, ty: Ty) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn vector_in_braces(&mut self, ty: Ty) -> Res<Ex> {
         if self.eat(DOT)? {
             let base = self.type_in_name_of_member()?;
             let other = self.vector_like(base, self.t(ty).size / self.t(base).size, ty)?;
@@ -621,7 +622,8 @@ impl Tu {
         ))
     }
 
-    pub(crate) fn object_for_literal(&mut self, e: Ex) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn object_for_literal(&mut self, e: Ex) -> Ex {
         let t = *self.t(e.ty);
         let v = self.block_var(AGG, t.size as u32, t.align);
         let address = self.laddr(v, 0);
@@ -678,6 +680,7 @@ impl Tu {
         })
     }
 
+    #[cold]
     pub(crate) extern "C" fn subscript_of_vector(&mut self, mut e: Ex) -> Res<Ex> {
         let end = self.now();
         self.next()?;
@@ -725,6 +728,7 @@ impl Tu {
         })
     }
 
+    #[cold]
     pub(crate) extern "C" fn update_vector(&mut self, l: Ex, k: u8, r: Ex, post: bool) -> Res<Ex> {
         let n = if l.k == E_MEM { self.stash(l.n) } else { l.n };
         let l = Ex { n, ..l };
@@ -786,7 +790,7 @@ impl Tu {
         Ok(self.vector_of_parts(ty, parts, size))
     }
 
-    fn keep_if_in_parts(&mut self, e: Ex) -> Kept {
+    extern "C" fn keep_if_in_parts(&mut self, e: Ex) -> Kept {
         if e.k == E_MEM {
             return self.keep_vector(e);
         }
@@ -862,7 +866,7 @@ impl Tu {
     }
 
     /// What is true has all bits set.
-    fn as_lane(&mut self, k: u8, e: Ex) -> Ex {
+    extern "C" fn as_lane(&mut self, k: u8, e: Ex) -> Ex {
         if k < LT {
             return e;
         }
@@ -964,7 +968,7 @@ impl Tu {
     }
 
     /// `__builtin_convertvector`
-    pub(crate) fn convert_vector(&mut self, e: Ex, to: Ty) -> Res<Ex> {
+    pub(crate) extern "C" fn convert_vector(&mut self, e: Ex, to: Ty) -> Res<Ex> {
         let to = to & !3;
         if !self.is_vector(e.ty) || !self.is_vector(to) || self.t(e.ty).len != self.t(to).len {
             return self.err("vectors with the same number of elements required");
@@ -1054,7 +1058,7 @@ impl Tu {
     }
 }
 
-fn temporary(address: u32, ty: Ty) -> Ex {
+extern "C" fn temporary(address: u32, ty: Ty) -> Ex {
     Ex {
         fl: X_TEMP,
         ..memx(address, ty)

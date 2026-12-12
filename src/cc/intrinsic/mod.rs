@@ -36,7 +36,7 @@ fn is_mark(c: u8) -> bool {
 }
 
 fn split_at_char(text: &[u8], c: u8) -> (&[u8], Option<&[u8]>) {
-    match bun_highway::index_of_char(text, c) {
+    match bun_highway::narrow::index_of_char(text, c) {
         Some(at) => (&text[..at], Some(&text[at + 1..])),
         None => (text, None),
     }
@@ -94,8 +94,8 @@ impl Index {
 
 fn names_with_word(table: &'static [u8], word: &[u8]) -> Vec<&'static [u8]> {
     let (wanted, mut from, mut all) = ([b":", word].concat(), 0, Vec::new());
-    while let Some(at) = bun_highway::memmem(&table[from..], &wanted) {
-        let blank = bun_highway::last_index_of_char(&table[..from + at], b' ');
+    while let Some(at) = bun_highway::narrow::memmem(&table[from..], &wanted) {
+        let blank = bun_highway::narrow::last_index_of_char(&table[..from + at], b' ');
         from += at + wanted.len();
         if let (Some(blank), b' ' | b'\n' | b'/') = (blank, table[from]) {
             all.push(parts_of_entry(&table[blank + 1..]).1);
@@ -153,7 +153,8 @@ struct Description {
 impl Description {
     fn of(all: &'static [u8]) -> Description {
         let (letters, text) = split_at_char(all, b' ');
-        let is_for_operand = |c: &u8| bun_highway::index_of_char(b"=&_rRo0tmMin", *c).is_some();
+        let is_for_operand =
+            |c: &u8| bun_highway::narrow::index_of_char(b"=&_rRo0tmMin", *c).is_some();
         let (letters, flags) = letters.iter().copied().partition(is_for_operand);
         Description {
             letters,
@@ -167,7 +168,7 @@ impl Description {
 fn renumbered(text: &[u8], new: &dyn Fn(u8) -> u8) -> Vec<u8> {
     let mut all = text.to_vec();
     let mut at = 0;
-    while let Some(found) = bun_highway::index_of_char(&all[at..], b'%') {
+    while let Some(found) = bun_highway::narrow::index_of_char(&all[at..], b'%') {
         at += found + 1;
         match all[at..] {
             [b'%', ..] => at += 1,
@@ -397,7 +398,13 @@ impl Tu {
         .map(Some)
     }
 
-    fn call_of_instruction(&mut self, ty: Ty, pattern: u32, first: u32, moved: u8) -> Res<Ex> {
+    extern "C" fn call_of_instruction(
+        &mut self,
+        ty: Ty,
+        pattern: u32,
+        first: u32,
+        moved: u8,
+    ) -> Res<Ex> {
         let (f, base, turns) = (*self.t(ty), self.args.n(), self.turns.n());
         self.next()?;
         for i in 0..f.n {
@@ -432,7 +439,7 @@ impl Tu {
         Ok(rvx(if mt < I32 { self.ext(mt, n) } else { n }, f.base))
     }
 
-    fn call_with_elements(&mut self, ty: Ty, order: Order) -> Res<Ex> {
+    extern "C" fn call_with_elements(&mut self, ty: Ty, order: Order) -> Res<Ex> {
         let f = *self.t(ty);
         let vector = self.params[f.first].ty;
         self.next()?;

@@ -1089,8 +1089,9 @@ bun::N_AVX2::LongByteSetPrefixLengthImpl                             [AVX, AVX2]
 
 # ----------------------------------------------------------------------------
 # Bun C lexer (src/jsc/bindings/highway_c.cpp).
-# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (1 symbol)
+# Gate: BUN_HWY_DISPATCH (highway_dispatch.h) via hwy::SupportedTargets. (2 symbols)
 # ----------------------------------------------------------------------------
+bun::N_AVX2::ClassifyCImpl                                           [AVX, AVX2, BMI1]
 bun::N_AVX2::LengthAheadOfTripleImpl                                 [AVX, AVX2]
 
 

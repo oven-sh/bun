@@ -1,6 +1,7 @@
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{chunk, chunk_mut};
 use bun_highway::{ByteSet, Triples, classify_c};
+use core::ops::Range;
 
 /// One word, for one store of the whole lets any later load be forwarded.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -270,9 +271,15 @@ const BEHIND_FILE: &[u8] = b"\n\n/*/\n\x01*/";
 
 /// All that the program is read from.
 #[derive(Default)]
-pub(crate) struct Text(Vec<u8>, PlacesOfLinkage);
-/// Where the files have `extern` or `__attribute__`. Sorted.
-type PlacesOfLinkage = Vec<u32>;
+pub(crate) struct Text(Vec<u8>, PlacesOfWords);
+/// Where the files have a `Word`, and which in the lowest bit. Sorted.
+type PlacesOfWords = Vec<u64>;
+#[derive(Copy, Clone)]
+pub(crate) enum Word {
+    /// `extern` or `__attribute__`.
+    AboutLinkage,
+    Asm,
+}
 impl core::ops::Deref for Text {
     type Target = [u8];
     #[inline(always)]
@@ -320,9 +327,12 @@ impl Text {
         self.0.extend_from_slice(&[0; 64 + MARGIN]);
         Some((before as u32 + 1, len as u32, mentioned))
     }
-    pub(crate) fn may_be_about_linkage(&self, from: usize, len: u32) -> bool {
-        let first = self.1.partition_point(|&it| (it as usize) < from);
-        (self.1.get(first)).is_some_and(|&it| it - (from as u32) < len)
+    /// In a file.
+    pub(crate) fn may_have(&self, word: Word, from: usize, len: u32) -> bool {
+        let first = self.1.partition_point(|&it| it >> 1 < from as u64);
+        let places = self.1[first..].iter();
+        let mut within = places.take_while(|&&it| it >> 1 < from as u64 + len as u64);
+        within.any(|&it| it & 1 == word as u64)
     }
 }
 
@@ -352,7 +362,7 @@ pub(crate) const COUNTER: u8 = 1;
 pub(crate) const SET: u8 = 2;
 pub(crate) const MASK_OF_TRAPS: u8 = 4;
 /// What matters in text that is skipped, and where it has the bytes that `RARE` lists.
-const WORDS: [(u8, &[u8], usize); 17] = [
+const WORDS: [(u8, &[u8], usize); 29] = [
     (COUNTER, b"__COUNTER__", 8),
     (COUNTER, b"\"pop_macro", 2),
     (COUNTER, b"(pop_macro", 2),
@@ -363,21 +373,33 @@ const WORDS: [(u8, &[u8], usize); 17] = [
     (SET, b".CRT$X", 0),
     (SET, b".ctors", 0),
     (SET, b".dtors", 0),
+    (SET, b".fini\"", 0),
+    (SET, b"section .fini", 8),
+    (SET, b"section\t.fini", 8),
+    (SET, b"section\\t.fini", 9),
+    (SET, b".init\"", 0),
+    (SET, b"section .init", 8),
+    (SET, b"section\t.init", 8),
+    (SET, b"section\\t.init", 9),
     (SET, b".fini_array", 5),
     (SET, b".init_array", 5),
     (SET, b".preinit_array", 8),
-    (SET, b",__mod_init_func", 0),
-    (SET, b",__mod_term_func", 0),
+    (SET, b"__mod_init_func", 3),
+    (SET, b"__mod_term_func", 3),
+    (SET, b".mod_init_func", 2),
+    (SET, b".mod_term_func", 2),
+    (SET, b"mod_init_funcs", 1),
+    (SET, b"mod_term_funcs", 1),
     (MASK_OF_TRAPS, b"ldmxcsr", 2),
     (MASK_OF_TRAPS, b"xrstor", 0),
 ];
 static RARE: Triples = Triples::new(&[
-    [b"R,", b"_", b"_"],
-    [b"or", b"pt", b"_"],
+    [b"Ra", b"_s", b"_m"],
+    [b"or", b"dpt", b"_"],
     [b"x", b"t", b"e"],
     [b"mMxX", b"xXrR", b"cCsS"],
     [b"\0\r", b"", b""],
-    [b"$.", b"Ccdes", b"Rnt"],
+    [b"$.", b"Ccdefis", b"Rint"],
     [b"_", b"a", b"rt"],
     [b"\\", b" \t\r\n\x0b\x0c", b""],
 ]);
@@ -395,14 +417,14 @@ pub(crate) fn tidy(
     text: &mut Vec<u8>,
     start: usize,
     kind: KindOfText,
-    places: &mut PlacesOfLinkage,
+    places: &mut PlacesOfWords,
 ) -> u8 {
     if kind == KindOfText::OfMicrosoft
-        && let Some(end) = bun_highway::index_of_char(&text[start..], 0x1a)
+        && let Some(end) = bun_highway::narrow::index_of_char(&text[start..], 0x1a)
     {
         text.truncate(start + end);
     }
-    join_lines(text, start, kind, places)
+    join_lines(text, start, kind != KindOfText::Assembly, places)
 }
 #[cold]
 fn replace_zeros_and_returns(text: &mut Vec<u8>, start: usize) {
@@ -422,25 +444,67 @@ fn replace_zeros_and_returns(text: &mut Vec<u8>, start: usize) {
         is_escaped = !is_escaped && c == b'\\';
     }
 }
-/// Where it ends, if one has begun ahead of `at` and goes on there.
-#[cold]
-fn end_of_raw_string_around(text: &[u8], mut from: usize, at: usize) -> Result<usize, usize> {
-    while let Some(distance) = bun_highway::memmem(&text[from..at], b"R\"") {
-        let quote = from + distance + 1;
-        let raw = (quote + 18 < text.len() && is_prefix_of_raw_string(word_ahead_of(text, quote)))
-            .then(|| parts_of_raw_string(text, quote + 1));
-        from = raw.flatten().map_or(quote, |it| it.1);
-        if from > at {
-            return Ok(from);
+fn may_be_raw_string(prefix: &[u8], text: &[u8], quote: usize) -> bool {
+    is_prefix_of_raw_string(prefix) && parenthesis_of_raw_string(text, quote + 1).is_some()
+}
+fn may_begin_raw_string(text: &[u8], ahead_of: usize) -> bool {
+    let mut from = 0;
+    while let Some(distance) = bun_highway::narrow::memmem(&text[from..ahead_of], b"R\"") {
+        from += distance + 1;
+        if may_be_raw_string(word_ahead_of(text, from), text, from) {
+            return true;
         }
     }
-    Err(at)
+    false
+}
+/// Of text that is not tidy yet.
+#[cold]
+fn places_of_raw_strings(text: &[u8], mut p: usize) -> Vec<Range<usize>> {
+    const CODE: u8 = 0;
+    let (mut found, mut line, mut ends_with) = (Vec::new(), Vec::new(), CODE);
+    let behind_splices = |mut p| {
+        while let Some(end) = end_of_splice(text, p) {
+            p = end;
+        }
+        p
+    };
+    while let Some(&c) = text.get(p) {
+        let (next, word) = (behind_splices(p + 1), || word_ahead_of(&line, line.len()));
+        let pair = [c, text.get(next).copied().unwrap_or(0)];
+        let behind_pair = || behind_splices(text.len().min(next + 1));
+        (p, ends_with) = match (ends_with, &pair) {
+            (CODE, b"/*") => (behind_pair(), b'*'),
+            (CODE, b"//") => (next, b'\n'),
+            (CODE, [b'"', _]) if is_prefix_of_raw_string(word()) => {
+                let end = parts_of_raw_string(text, p + 1).map_or(p + 1, |it| it.1);
+                found.push(p..end);
+                (behind_splices(end), CODE)
+            }
+            (CODE, [b'\'', digit])
+                if line.last().is_some_and(|&it| is_id(it))
+                    && goes_on_behind_separator(word(), *digit) =>
+            {
+                (next, CODE)
+            }
+            (CODE, [b'"' | b'\'', _]) => (next, c),
+            (b'*', b"*/") => (behind_pair(), CODE),
+            (b'*', _) => (next, b'*'),
+            (b'"' | b'\'', [b'\\', escaped]) if *escaped != b'\n' => (behind_pair(), ends_with),
+            _ if c == ends_with || c == b'\n' => (next, CODE),
+            _ => (next, ends_with),
+        };
+        if c == b'\n' {
+            line.clear();
+        }
+        line.push(c);
+    }
+    found
 }
 fn meaning_of_word_around(text: &[u8], at: usize) -> u8 {
     let is_here = |&&(_, word, ahead): &&(u8, &[u8], usize)| {
         let (before, rest) = text.split_at(at.saturating_sub(ahead));
         let ends_another = || matches!(*before, [.., a, b] if is_id(b) && a != b'\\');
-        rest[0].eq_ignore_ascii_case(&word[0])
+        text[at] | 32 == word[ahead] | 32
             && (rest.get(..word.len())).is_some_and(|it| it.eq_ignore_ascii_case(word))
             && !(matches!(word[0], b'_' | b'.') && ends_another())
             && !rest.starts_with(b"__start_routine") // a parameter in <pthread.h>
@@ -450,16 +514,16 @@ fn meaning_of_word_around(text: &[u8], at: usize) -> u8 {
 fn join_lines(
     text: &mut Vec<u8>,
     start: usize,
-    kind: KindOfText,
-    places: &mut PlacesOfLinkage,
+    is_to_be_joined: bool,
+    places: &mut PlacesOfWords,
 ) -> u8 {
     let known = places.len();
     let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
     let (mut from, mut to) = (start + 3 * has_mark as usize, start);
     let (mut seen, mut mentioned, mut has_joined) = (from, 0, false);
-    let mut searched = from;
+    let mut raw_strings = None;
     while let Some(distance) = RARE.index_of_candidate(&text[seen..]) {
-        let at = seen + distance;
+        let mut at = seen + distance;
         seen = at + 1;
         match text[at..] {
             [b'\r', b'\n', ..] => continue,
@@ -467,29 +531,40 @@ fn join_lines(
                 text.drain(to..from);
                 replace_zeros_and_returns(text, start);
                 places.truncate(known);
-                return join_lines(text, start, kind, places);
+                return join_lines(text, start, is_to_be_joined, places);
             }
             [b'x', b't', b'e', b'r', b'n', next, ..] | [b'_', b'a', b't', b't', b'r', next, ..]
                 if !is_id(next) || text[at..].starts_with(b"_attribute") =>
             {
-                places.push((to + at - from) as u32);
+                places.push(((to + at - from) as u64) << 1 | Word::AboutLinkage as u64);
+                continue;
+            }
+            [b'a', b's', b'm', ..] => {
+                if at == from || !text[at - 1].is_ascii_alphanumeric() {
+                    places.push(((to + at - from) as u64) << 1 | Word::Asm as u64);
+                }
                 continue;
             }
             [b'x', b't', ..] => continue,
             _ => {}
         }
-        let Some(end) = end_of_splice(text, at).filter(|_| kind != KindOfText::Assembly) else {
+        let Some(end) = end_of_splice(text, at).filter(|_| is_to_be_joined) else {
             mentioned |= meaning_of_word_around(text, at);
             continue;
         };
-        if at != from && end < text.len() && belongs_to(&text[from..at], text[end]) {
-            match end_of_raw_string_around(text, searched.max(from), at) {
-                Ok(end) => {
-                    (seen, searched) = (end, end);
-                    continue;
-                }
-                Err(at) => searched = at,
-            }
+        let may_be_joined = |&next: &u8| next == b'\\' || belongs_to(&text[from..at], next);
+        if end == at + 2 && !text.get(end).is_some_and(may_be_joined) {
+            continue;
+        } else if raw_strings.is_none() && may_begin_raw_string(&text[from..], at - from) {
+            text.drain(to..from);
+            (at, from) = (to + at - from, to);
+            seen = at + 1;
+            raw_strings = Some(places_of_raw_strings(text, start));
+        }
+        if let Some(all) = &raw_strings
+            && (all.get(all.partition_point(|it| it.end <= at))).is_some_and(|it| it.start < at)
+        {
+            continue;
         }
         if from != to {
             text.copy_within(from..at, to);
@@ -500,6 +575,17 @@ fn join_lines(
             if let Some(end) = end_of_splice(text, from) {
                 splices += 1;
                 from = end;
+            } else if text[from] == b'"'
+                && let prefix = word_ahead_of(&text[start..], to - start)
+                && may_be_raw_string(prefix, text, from)
+                && !text[..to - prefix.len()].ends_with(b"\\")
+            {
+                // Behind the quote the splices would count.
+                let len = prefix.len();
+                (from, to) = (from - len, to - len);
+                text.copy_within(to..to + len, from);
+                has_joined = true;
+                break;
             } else if belongs_to(&text[start..to], text[from]) {
                 text[to] = text[from];
                 has_joined = true;
@@ -518,7 +604,7 @@ fn join_lines(
     mentioned
         | if has_joined {
             places.truncate(known);
-            join_lines(text, start, kind, places)
+            join_lines(text, start, false, places)
         } else {
             0
         }
@@ -710,16 +796,19 @@ pub(crate) fn skip_blanks(s: &[u8], mut p: usize) -> usize {
 fn is_prefix_of_raw_string(word: &[u8]) -> bool {
     matches!(word, b"R" | b"LR" | b"uR" | b"UR" | b"u8R")
 }
-/// `p` is behind the opening quote. Returns the characters, and where the literal ends.
+/// `p` is behind the opening quote.
+fn parenthesis_of_raw_string(s: &[u8], p: usize) -> Option<usize> {
+    let ahead = &s[p..s.len().min(p + 17)];
+    let open = p + bun_highway::narrow::index_of_any_char(ahead, b"( )\\\n")?;
+    (s[open] == b'(').then_some(open)
+}
+/// Returns the characters, and where the literal ends.
 #[cold]
 fn parts_of_raw_string(s: &[u8], p: usize) -> Option<(&[u8], usize)> {
-    let open = p + bun_highway::index_of_any_char(&s[p..p + 17], b"( )\\\n")?;
-    if s[open] != b'(' {
-        return None;
-    }
+    let open = parenthesis_of_raw_string(s, p)?;
     let close = [b")", &s[p..open], b"\""].concat();
-    let characters = &s[open + 1..][..bun_highway::memmem(&s[open + 1..], &close)?];
-    let is_in_file = bun_highway::index_of_char(characters, 0).is_none();
+    let characters = &s[open + 1..][..bun_highway::narrow::memmem(&s[open + 1..], &close)?];
+    let is_in_file = bun_highway::narrow::index_of_char(characters, 0).is_none();
     is_in_file.then_some((characters, open + 1 + characters.len() + close.len()))
 }
 /// `p` is behind the opening quote. Stops behind the closing one, or at the end of the line.

@@ -170,7 +170,7 @@ impl<'a> Allowed<'a> {
                     (it.same_as, text) = (Some(digits), rest);
                 }
                 (b'[', _) => {
-                    let end = bun_highway::index_of_char(rest, b']')?;
+                    let end = bun_highway::narrow::index_of_char(rest, b']')?;
                     (it.same_as, text) = (Some(&rest[..end]), &rest[end + 1..]);
                 }
                 (b'r' | b'p', _) => it.registers |= general,
@@ -255,11 +255,11 @@ impl<'a> Allowed<'a> {
     }
 
     pub(super) fn takes_symbol(&self) -> bool {
-        bun_highway::index_of_any_char(&self.constants, b"is").is_some()
+        bun_highway::narrow::index_of_any_char(&self.constants, b"is").is_some()
     }
 
     pub(super) fn takes_negative_numbers(&self) -> bool {
-        bun_highway::index_of_any_char(&self.constants, b"ine").is_some()
+        bun_highway::narrow::index_of_any_char(&self.constants, b"ine").is_some()
     }
 
     pub(super) fn takes_number(&self, number: i64, arch: Arch) -> bool {

@@ -47,7 +47,7 @@ fn is_identifier(name: &[u8]) -> bool {
 
 /// Up to the part that only decides on the order.
 fn without_order(name: &[u8]) -> &[u8] {
-    &name[..bun_highway::index_of_char(name, b'$').unwrap_or(name.len())]
+    &name[..bun_highway::narrow::index_of_char(name, b'$').unwrap_or(name.len())]
 }
 
 impl Link {
@@ -58,7 +58,7 @@ impl Link {
             }
             System::Windows => (without_order(section) != section).then(|| section.to_vec()),
             System::MacOs => {
-                let comma = bun_highway::index_of_char(section, b',')?;
+                let comma = bun_highway::narrow::index_of_char(section, b',')?;
                 let rest = section[comma + 1..].iter().skip_while(|&&c| c == b' ');
                 let rest = rest.take_while(|&&c| c != b',');
                 Some(
@@ -114,7 +114,7 @@ impl Link {
             System::Windows => without_order(set),
             _ => set,
         };
-        bun_highway::memmem(OF_COMPILERS.as_bytes(), &[b" ", stem, b" "].concat()).is_some()
+        bun_highway::narrow::memmem(OF_COMPILERS.as_bytes(), &[b" ", stem, b" "].concat()).is_some()
     }
 
     fn is_set_in_object(&self, name: &[u8], contents: Contents) -> bool {
@@ -179,7 +179,7 @@ impl Link {
         can
     }
 
-    fn place_aside_of(&self, g: u32) -> Option<u32> {
+    pub(crate) fn place_aside_of(&self, g: u32) -> Option<u32> {
         let at = u32::try_from(self.syms[g].addr.wrapping_sub(self.base)).ok();
         at.filter(|it| (AREAS[ASIDE]..AREAS[ASIDE + 1]).contains(it))
     }
@@ -217,7 +217,7 @@ impl Link {
             return !self.sets.names.is_empty();
         };
         const MOST_NAMES_LOOKED_FOR: usize = 32;
-        let mentions = |it: &[u8]| bun_highway::memmem(text, it).is_some();
+        let mentions = |it: &[u8]| bun_highway::narrow::memmem(text, it).is_some();
         let is_bound = |g| [start, end].iter().any(|it| self.name(g).starts_with(it));
         let is_known = |name: &Vec<u8>| mentions(&[start, name].concat());
         (self.sets.names.iter().take(MOST_NAMES_LOOKED_FOR)).any(is_known)

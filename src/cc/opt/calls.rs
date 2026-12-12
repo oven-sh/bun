@@ -4,7 +4,7 @@ use super::cfg::{Cfg, frequencies};
 use super::func::*;
 use super::library::*;
 use crate::ir::*;
-use bun_highway::index_of_char;
+use bun_highway::narrow::index_of_char;
 
 const MOST_BYTES_COMPARED_ONE_BY_ONE: usize = 4;
 

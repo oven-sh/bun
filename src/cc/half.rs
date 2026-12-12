@@ -22,7 +22,8 @@ impl Tu {
     }
 
     /// Exactly.
-    pub(crate) fn half_as_float(&mut self, e: Ex) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn half_as_float(&mut self, e: Ex) -> Ex {
         let (t, mut n) = (*self.t(e.ty), e.n);
         if t.mt == F32 {
             return rvx(n, T_FLOAT);
@@ -182,6 +183,7 @@ impl Tu {
     }
 
     /// For GCC it has the precision with which it computes.
+    #[cold]
     pub(crate) fn literal_half(&mut self, (bits, wider): (u64, f32), ty: Ty) -> Ex {
         let narrow = rvx(self.iconst(I32, bits as i64), ty);
         let exact = self.half_as_float(narrow).n;
@@ -194,7 +196,8 @@ impl Tu {
         rvx(self.fconst(F32, wider as f64), ty + 4)
     }
 
-    pub(crate) fn negative_of_half(&mut self, e: Ex) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn negative_of_half(&mut self, e: Ex) -> Ex {
         let n = match self.t(e.ty).mt {
             F32 if self.nd(e.n).op == FCONST => self.fconst(F32, -self.fval(e.n)),
             F32 => self.un(NEG, F32, 0, e.n),
@@ -207,7 +210,7 @@ impl Tu {
     }
 
     /// For where the value counts as it is, with no type to convert it to.
-    pub(crate) fn rounded(&mut self, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn rounded(&mut self, e: Ex) -> Res<Ex> {
         match *self.t(e.ty) {
             t if t.kind == KSOFT && t.mt == F32 => self.cast(e, t.base),
             t if t.kind == KCOMPLEX && e.k == E_PAIR => {

@@ -401,7 +401,7 @@ impl Assembler {
         let whole = *t;
         let mut name = t.name().map_err(|_| "expression expected")?;
         if c != b'"'
-            && let Some(at) = bun_highway::last_index_of_char(name, b'@')
+            && let Some(at) = bun_highway::narrow::last_index_of_char(name, b'@')
             && (self.target.system != System::Windows || part_named(&name[at + 1..]).is_some())
         {
             *t = whole;

@@ -307,6 +307,7 @@ impl Tu {
         found
     }
     /// Each compilation has tables of its own, so an address may only go from a table straight to `goto`.
+    #[cold]
     pub(crate) fn keeps_labels_in_tables(&self) -> bool {
         self.ir.stmts.all().iter().all(|s| match s.op {
             S_NOP | S_LABEL | S_JMP | S_SCOPE => true,
@@ -385,6 +386,7 @@ impl Tu {
             (all.rotate_left(7) ^ d.size ^ (d.mt as u32) << 24).wrapping_mul(0x9e37_79b1)
         })
     }
+    #[cold]
     pub(crate) fn keep_all_variables(&mut self, f: &FnIr) {
         self.pieces.clear();
         for i in 0..f.nparams {

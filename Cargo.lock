@@ -430,6 +430,7 @@ dependencies = [
 name = "bun_cc_runtime"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_cc",
  "bun_threading",
  "libc",

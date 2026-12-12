@@ -18,7 +18,7 @@ fn lanes_named(name: &[u8], len: i64) -> Option<Vec<i64>> {
         [b'r' | b'g' | b'b' | b'a', ..] => (b"rgba", name.to_vec()),
         _ => (b"xyzw", name.to_vec()),
     };
-    let lane = |&c: &u8| bun_highway::index_of_char(letters, c).map(|it| it as i64);
+    let lane = |&c: &u8| bun_highway::narrow::index_of_char(letters, c).map(|it| it as i64);
     let lanes: Vec<i64> = name.iter().map(lane).collect::<Option<_>>()?;
     (!lanes.is_empty() && lanes.iter().all(|&it| it < len)).then_some(lanes)
 }
@@ -42,7 +42,8 @@ impl Tu {
     }
 
     /// All bits are set in the lanes of which it holds.
-    pub(crate) fn compared_with_zero(&mut self, k: u8, e: Ex) -> Res<Ex> {
+    #[cold]
+    pub(crate) extern "C" fn compared_with_zero(&mut self, k: u8, e: Ex) -> Res<Ex> {
         let e = self.rv(e)?;
         if self.is_vector(e.ty) && self.t(e.ty).fl & TF_SPREADS == 0 {
             return self.err_about("scalar required, not", e.ty);
@@ -51,7 +52,7 @@ impl Tu {
         self.binop(k, e, zero)
     }
 
-    fn holds_in_lanes(&mut self, e: Ex) -> Res<Ex> {
+    extern "C" fn holds_in_lanes(&mut self, e: Ex) -> Res<Ex> {
         let e = self.rv(e)?;
         if self.is_vector(e.ty) {
             return self.compared_with_zero(NE, e);
@@ -63,7 +64,7 @@ impl Tu {
 
     /// Behind `&&` or `||`.
     #[cold]
-    pub(crate) fn logical_of_vectors(&mut self, l: Ex, is_or: bool, p: u8) -> Res<Ex> {
+    pub(crate) extern "C" fn logical_of_vectors(&mut self, l: Ex, is_or: bool, p: u8) -> Res<Ex> {
         let l = self.holds_in_lanes(l)?;
         let l = self.kept_value(l)?;
         let r = self.operand_above(p)?;
@@ -73,7 +74,7 @@ impl Tu {
 
     /// The scalar is kept in place of skipping the vector.
     #[cold]
-    pub(crate) fn logical_with_vector(
+    pub(crate) extern "C" fn logical_with_vector(
         &mut self,
         mut l: Ex,
         skip: u32,
@@ -92,7 +93,7 @@ impl Tu {
 
     /// Behind the question mark. The highest bit of each lane decides.
     #[cold]
-    pub(crate) fn choice_by_lanes(&mut self, c: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn choice_by_lanes(&mut self, c: Ex) -> Res<Ex> {
         let whole = self.kept_value(c)?;
         let (c, t) = (whole, *self.t(whole.ty));
         if !self.is_int(t.base) || t.fl & TF_SPREADS == 0 {
@@ -132,7 +133,7 @@ impl Tu {
     }
 
     /// Behind the dot.
-    pub(super) fn lanes_by_name(&mut self, e: Ex) -> Res<Ex> {
+    pub(super) extern "C" fn lanes_by_name(&mut self, e: Ex) -> Res<Ex> {
         let all: Vec<i64> = (0..self.t(e.ty).len).collect();
         let lanes = self.named_among(&all)?;
         self.lanes_of(e, lanes)
@@ -150,7 +151,7 @@ impl Tu {
 
     /// They are as much of a place as without the parentheses.
     #[cold]
-    pub(crate) fn lanes_in_parentheses(&mut self, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn lanes_in_parentheses(&mut self, e: Ex) -> Res<Ex> {
         match self.vectors.ahead_of_parenthesis.take() {
             Some((value, whole, lanes)) if value == e.n && self.is_vector(e.ty) => {
                 self.lanes_of(whole, lanes)
@@ -159,7 +160,7 @@ impl Tu {
         }
     }
 
-    fn lanes_of(&mut self, mut e: Ex, mut lanes: Vec<i64>) -> Res<Ex> {
+    extern "C" fn lanes_of(&mut self, mut e: Ex, mut lanes: Vec<i64>) -> Res<Ex> {
         let t = *self.t(e.ty);
         while lanes.len() != 1 && self.eat(DOT)? {
             lanes = self.named_among(&lanes)?;

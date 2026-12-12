@@ -174,8 +174,8 @@ impl Patterns {
             return Some(known[3]);
         }
         let (letters, mut rest) =
-            description.split_at(bun_highway::index_of_char(description, b' ')?);
-        let takes_number = bun_highway::index_of_char(letters, b'i').is_some();
+            description.split_at(bun_highway::narrow::index_of_char(description, b' ')?);
+        let takes_number = bun_highway::narrow::index_of_char(letters, b'i').is_some();
         let needed = features::needed_for_instructions(rest, takes_number, arch);
         let (mut effects, mut how) = (0, Vec::new());
         let mut results = !matches!(letters.first()?, b'_' | b'F') as usize;
@@ -203,7 +203,7 @@ impl Patterns {
                     effects |= MEANS_FUNCTION | ((letters.next()? - b'0') as u32) << SHIFT_OF_SIZE
                 }
                 b'b' | b'w' | b'd' | b'q' | b'x' | b'y' => {
-                    let size = bun_highway::index_of_char(b"bwdqxy", *letter)?;
+                    let size = bun_highway::narrow::index_of_char(b"bwdqxy", *letter)?;
                     effects |= (size as u32) << SHIFT_OF_SIZE;
                 }
                 b'z' => how.push(crate::x64::FIRST_FPR as u32),
@@ -306,7 +306,7 @@ impl Encoder {
             (hows.zip(bound)).any(|(how, it)| how & H_OR_REGISTER != 0 && it.kind == B_REGISTER);
         let mut lacks_vex = false;
         self.filled.clear();
-        while let Some(at) = bun_highway::index_of_char(rest, HOLE) {
+        while let Some(at) = bun_highway::narrow::index_of_char(rest, HOLE) {
             let &[_, number, modifier] = rest[at..].first_chunk()?;
             if !skips && !lacks_vex {
                 self.filled.extend(&rest[..at]);
@@ -463,16 +463,16 @@ impl Encoder {
             let is_near = patterns.at(pattern).effects & P_IS_STATEMENT == 0
                 && bound.iter().any(|it| it.kind == B_NEAR);
             let all = self.filled.len();
-            let near = bun_highway::memmem(&self.filled, b"(%rip)").filter(|_| is_near);
+            let near = bun_highway::narrow::memmem(&self.filled, b"(%rip)").filter(|_| is_near);
             let cut = near.and_then(|at| {
-                Some(at + 1 + bun_highway::index_of_char(&self.filled[at..], b';')?)
+                Some(at + 1 + bun_highway::narrow::index_of_char(&self.filled[at..], b';')?)
             });
             self.assemble(0..cut.unwrap_or(all), target)?;
             let end = self.bytes.len();
             self.assemble(cut.unwrap_or(all)..all, target)?;
             let distance = STANDS_FOR_DISTANCE.to_le_bytes();
             let distance_at =
-                bun_highway::memmem(&self.bytes[start..], &distance).filter(|_| is_near);
+                bun_highway::narrow::memmem(&self.bytes[start..], &distance).filter(|_| is_near);
             if let Some(at) = distance_at {
                 let behind = (self.bytes.len() - end) as u32;
                 self.bytes[start + at..][..4].copy_from_slice(&behind.to_le_bytes());

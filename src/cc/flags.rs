@@ -106,11 +106,11 @@ const SINCE_C99: &str = " _Exit acosh asinh atanh atoll cbrt cimag conj copysign
 const SINCE_C23: &str = " exp10 roundeven strdup strndup ";
 
 fn is_listed(names: &str, name: &[u8]) -> bool {
-    bun_highway::memmem(names.as_bytes(), &[b" ", name, b" "].concat()).is_some()
+    bun_highway::narrow::memmem(names.as_bytes(), &[b" ", name, b" "].concat()).is_some()
 }
 
 fn split_at_equals(text: &[u8]) -> Option<[&[u8]; 2]> {
-    let at = bun_highway::index_of_char(text, b'=')?;
+    let at = bun_highway::narrow::index_of_char(text, b'=')?;
     Some([&text[..at], &text[at + 1..]])
 }
 
@@ -338,7 +338,7 @@ impl Options {
     }
 
     fn supports(&self, flag: &[u8]) -> bool {
-        let value = bun_highway::index_of_char(flag, b'=').map_or(flag.len(), |it| it + 1);
+        let value = bun_highway::narrow::index_of_char(flag, b'=').map_or(flag.len(), |it| it + 1);
         let (convention, format) = (self.target.convention(), self.target.long_double());
         match flag.split_at(value) {
             (b"-mpreferred-stack-boundary=", it) => it == b"4",

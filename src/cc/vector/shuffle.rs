@@ -459,7 +459,7 @@ impl Tu {
     }
 
     /// `__builtin_shufflevector`
-    pub(crate) fn shufflevector(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn shufflevector(&mut self) -> Res<Ex> {
         let (a, b, mut indices) = (self.vector_arg()?, self.vector_arg()?, Vec::new());
         let t = *self.t(a.ty);
         if self.t(self.t(b.ty).base).size != self.t(t.base).size {
@@ -484,7 +484,7 @@ impl Tu {
     }
 
     /// `__builtin_shuffle`
-    pub(crate) fn shuffle_by_vector(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn shuffle_by_vector(&mut self) -> Res<Ex> {
         let mut sources = vec![self.vector_arg()?, self.vector_arg()?];
         if self.tok.k() != RP {
             sources.push(self.vector_arg()?);

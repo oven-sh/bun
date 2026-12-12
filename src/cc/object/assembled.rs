@@ -40,7 +40,7 @@ pub(crate) struct Surroundings<'a> {
 /// By `%=`.
 pub(crate) fn is_unique(name: &[u8]) -> bool {
     let mut parts = name.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
-    parts.any(|it| it.len() >= 8 && bun_highway::memmem(it, b"700").is_some())
+    parts.any(|it| it.len() >= 8 && bun_highway::narrow::memmem(it, b"700").is_some())
 }
 
 impl OwnSymbol {

@@ -59,6 +59,13 @@ not_called_by_tests! {
     highway_classify_c
     highway_cpuid
     highway_length_ahead_of_triple
+    highway_narrow_count_char
+    highway_narrow_index_of_any_char
+    highway_narrow_index_of_char
+    highway_narrow_index_of_not_char
+    highway_narrow_last_index_of_char
+    highway_narrow_memmem
+    highway_narrow_memrmem
 }
 
 #[unsafe(no_mangle)]

@@ -351,7 +351,7 @@ pub(crate) fn needed_for_instructions(text: &[u8], takes_number: bool, arch: Arc
         let is_own = |line: &&str| words(line.as_bytes()).next() == Some(name);
         (tables(arch)[0].iter().position(is_own)).map_or(0, |it| 1 << it)
     };
-    let has = |text: &[u8], part: &[u8]| bun_highway::memmem(text, part).is_some();
+    let has = |text: &[u8], part: &[u8]| bun_highway::narrow::memmem(text, part).is_some();
     for line in text.chunk_by(|_, &b| !matches!(b, b';' | b'|' | b'\n')) {
         let asks_for_vex = has(line, b"{vex}");
         let name = words(line).nth(asks_for_vex as usize).unwrap_or_default();
@@ -717,6 +717,7 @@ impl Tu {
         }
     }
 
+    #[cold]
     pub(crate) fn pass_features_on(&mut self, from: u32, to: u32, more: Features) {
         let features = self.features_for(from) | more;
         if features != self.g.options.features {
@@ -744,7 +745,7 @@ impl Tu {
         Ok(())
     }
 
-    pub(crate) fn cpu_supports(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn cpu_supports(&mut self) -> Res<Ex> {
         let mut names = Vec::new();
         if self.tok.k() != STR {
             return self.err("string required");

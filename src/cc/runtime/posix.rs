@@ -141,7 +141,9 @@ pub(crate) fn has_limit_on_memory() -> bool {
 }
 
 pub(crate) fn has_memory_for_optimizer() -> bool {
-    Region::map_at(0, 64 << 20, READ_WRITE, 0).is_some()
+    const BYTES: usize = 64 << 20;
+    Region::map_at(0, BYTES, READ_WRITE, 0).is_some()
+        && (!cfg!(bun_hardened_malloc) || bun_alloc::mimalloc::mi_domain_room(false) >= BYTES)
 }
 
 pub(crate) fn bytes_of_page() -> u32 {

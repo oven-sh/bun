@@ -311,6 +311,7 @@ impl Tu {
             ty
         })
     }
+    #[cold]
     pub(crate) fn vla_of(&mut self, base: Ty, bytes: u32, known: Option<i64>) -> Ty {
         let align = self.t(base).align;
         let t = self.new_type(KVLA, AGG, 0, align, base);
@@ -343,6 +344,7 @@ impl Tu {
             self.iconst(I64, t.size)
         }
     }
+    #[cold]
     pub(crate) fn clone_type(&mut self, ty: Ty) -> Ty {
         let mut t = *self.t(ty);
         t.ptr = [0; 4];
@@ -351,6 +353,7 @@ impl Tu {
         }
         self.types.add(t) << 2 | ty & 3
     }
+    #[cold]
     pub(crate) fn atomic_type(&mut self, ty: Ty) -> Res<Ty> {
         let t = *self.t(ty);
         if matches!(t.kind, KARRAY | KVLA | KFUNC) {

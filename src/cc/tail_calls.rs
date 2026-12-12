@@ -47,7 +47,7 @@ pub(crate) enum Callee {
 }
 type Describe<'a> = &'a mut dyn FnMut(&Ir, &Node) -> Callee;
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Default, PartialEq)]
 struct Way {
     /// The variable into which a node points.
     target: u32,
@@ -60,6 +60,12 @@ impl Ir {
     fn ways_to_variables(&self, frames: &[Frames], callee: Describe<'_>) -> Vec<Way> {
         let mut ways = vec![Way::default(); self.nodes.len()];
         for (n, d) in self.nodes.all().iter().enumerate() {
+            let mut leads_nowhere = d.op != LADDR;
+            each_child!(d, self.extra, |c| leads_nowhere &=
+                ways[c as usize] == Way::default());
+            if leads_nowhere {
+                continue;
+            }
             let target = |n: u32| ways[n as usize].target;
             let (target, harmless) = match d.op {
                 LADDR => (d.a, 0),
@@ -121,6 +127,9 @@ impl Ir {
         let mut returned = UNKNOWN;
         for i in (0..self.stmts.n()).rev() {
             let s = self.stmts[i];
+            if returned == UNKNOWN && !matches!(s.op, S_JMP | S_RET | S_RET2) {
+                continue;
+            }
             let value = match s.op {
                 S_NOP | S_SCOPE => continue,
                 S_LABEL => {

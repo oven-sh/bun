@@ -248,7 +248,7 @@ impl Tu {
         let needs_no_header = match self.g.options.target.system {
             System::MacOs => {
                 let word = [b" ", name, b" "].concat();
-                bun_highway::memmem(OF_CLANG.as_bytes(), &word).is_some()
+                bun_highway::narrow::memmem(OF_CLANG.as_bytes(), &word).is_some()
             }
             System::Windows => begins_with(&OF_MICROSOFT),
             _ => false,
@@ -304,7 +304,8 @@ impl Tu {
         let (stem, suffix, ty): (_, &[u8], _) = if name.len() > LONGEST_NAME {
             return None;
         } else if name.starts_with(b"__builtin_") {
-            let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'f')?);
+            let (stem, suffix) =
+                name.split_at(bun_highway::narrow::last_index_of_char(name, b'f')?);
             match suffix {
                 b"f16"
                     if matches!(
@@ -325,7 +326,8 @@ impl Tu {
                 _ => return None,
             }
         } else if name.starts_with(b"__atomic_") || name.starts_with(b"__sync_") {
-            let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'_')?);
+            let (stem, suffix) =
+                name.split_at(bun_highway::narrow::last_index_of_char(name, b'_')?);
             let sizes: [&[u8]; 5] = [b"_1", b"_2", b"_4", b"_8", b"_16"];
             let size = 1 << sizes.iter().position(|it| *it == suffix)?;
             let moves = [&b"_load"[..], b"_store", b"_exchange"];
@@ -404,9 +406,9 @@ impl Tu {
     fn signature(&self, name: &[u8]) -> Option<(&'static [u8], Ty)> {
         let find = |table: &'static str, name: &[u8]| {
             let key = [b" ", name, b":"].concat();
-            let rest =
-                &table.as_bytes()[bun_highway::memmem(table.as_bytes(), &key)? + key.len()..];
-            Some(&rest[..bun_highway::index_of_char(rest, b' ').unwrap_or(rest.len())])
+            let rest = &table.as_bytes()
+                [bun_highway::narrow::memmem(table.as_bytes(), &key)? + key.len()..];
+            Some(&rest[..bun_highway::narrow::index_of_char(rest, b' ').unwrap_or(rest.len())])
         };
         if let Some(it) = find(SIGNATURES, name).or_else(|| find(FAMILIES, name)) {
             return Some((it, T_DOUBLE));
@@ -426,7 +428,7 @@ impl Tu {
         real != T_FLOAT128 || self.g.options.target.system == System::LinuxGnu
     }
     #[cold]
-    pub(crate) fn library_function(&mut self, id: u32) -> Option<Ex> {
+    pub(crate) extern "C" fn library_function(&mut self, id: u32) -> Option<Ex> {
         let full = self.name(id).to_vec();
         let name = full.strip_prefix(b"__builtin_").unwrap_or(&full);
         let (mut name, dropped) = Self::without_checks(name);
@@ -528,6 +530,7 @@ impl Tu {
             ..memx(self.gaddr(g, 0), ty)
         })
     }
+    #[cold]
     pub(crate) extern "C" fn thread_local(&mut self, s: u32) -> Ex {
         let g = self.gsym_of(s);
         let ty = self.syms[s].ty;
@@ -535,7 +538,7 @@ impl Tu {
         let args = [self.gaddr(g, 0), self.gaddr(0, description as i64)];
         memx(self.call_runtime("__bun_cc_thread_local", I64, &args), ty)
     }
-    fn is_like_any_function(&self, callee: Ex) -> bool {
+    extern "C" fn is_like_any_function(&self, callee: Ex) -> bool {
         let s = &self.syms[self.lookup(callee.aux)];
         callee.fl & X_BUILT_IN == 0
             && (s.fl & SF_STATIC != 0
@@ -549,7 +552,7 @@ impl Tu {
                 })
     }
     /// As far as registers can tell.
-    fn has_type_of_library(&self, callee: Ex) -> bool {
+    extern "C" fn has_type_of_library(&self, callee: Ex) -> bool {
         let Some((signature, real)) = self.signature(self.name(callee.aux)) else {
             return true;
         };
@@ -577,7 +580,8 @@ impl Tu {
                     && parameters.all(|it| fits(*it.0, it.1.ty))))
     }
     /// To the type of the result, although the declaration has no prototype.
-    pub(crate) fn converts_argument(&self, callee: Ex, argument: Ty) -> bool {
+    #[cold]
+    pub(crate) extern "C" fn converts_argument(&self, callee: Ex, argument: Ty) -> bool {
         let result = self.t(callee.ty).base;
         (callee.k, self.kind(callee.ty)) == (E_MEM, KFUNC)
             && match self.idents[callee.aux].special {
@@ -589,7 +593,12 @@ impl Tu {
     }
     /// The same for a function whose only parameter is complex.
     #[cold]
-    pub(crate) fn libc_call_with_complex(&mut self, f: Ex, a: Ex, result: Ty) -> Res<Option<Ex>> {
+    pub(crate) extern "C" fn libc_call_with_complex(
+        &mut self,
+        f: Ex,
+        a: Ex,
+        result: Ty,
+    ) -> Res<Option<Ex>> {
         let e = match self.idents[f.aux].special {
             _ if self.is_like_any_function(f) => return Ok(None),
             k @ (L_CREAL | L_CIMAG) => self.part_of_number(a, k == L_CIMAG)?,
@@ -634,7 +643,7 @@ impl Tu {
     }
     /// A call that is better done in place.
     #[inline(never)]
-    pub(crate) fn libc_call(
+    pub(crate) extern "C" fn libc_call(
         &mut self,
         callee: Ex,
         base: u32,
@@ -862,7 +871,7 @@ impl Tu {
         }
         let span = |a: u32, b: u32, is_meant: bool| {
             let (a, set) = (text(a)?, text(b)?);
-            let is_in_set = |c: u8| bun_highway::index_of_char(&set, c).is_some();
+            let is_in_set = |c: u8| bun_highway::narrow::index_of_char(&set, c).is_some();
             Some(a.iter().take_while(|&&c| is_in_set(c) == is_meant).count() as i64)
         };
         let value = match (name, &args[..]) {
@@ -878,15 +887,15 @@ impl Tu {
         }
         let found = match (name, &args[..]) {
             (b"strchr" | b"index", &[a, c]) => {
-                bun_highway::index_of_char(&with_end(a)?, number(c)? as u8)
+                bun_highway::narrow::index_of_char(&with_end(a)?, number(c)? as u8)
             }
             (b"strrchr" | b"rindex", &[a, c]) => {
-                bun_highway::last_index_of_char(&with_end(a)?, number(c)? as u8)
+                bun_highway::narrow::last_index_of_char(&with_end(a)?, number(c)? as u8)
             }
             (b"memchr", &[a, c, count]) => {
-                bun_highway::index_of_char(&memory(a, count)?, number(c)? as u8)
+                bun_highway::narrow::index_of_char(&memory(a, count)?, number(c)? as u8)
             }
-            (b"strstr", &[a, b]) => bun_highway::memmem(&text(a)?, &text(b)?),
+            (b"strstr", &[a, b]) => bun_highway::narrow::memmem(&text(a)?, &text(b)?),
             _ => return None,
         };
         Some(match found {
@@ -1089,7 +1098,7 @@ impl Tu {
     }
     /// `__builtin_tgmath`: the functions to choose from, and then the arguments.
     #[cold]
-    fn call_that_suits_types(&mut self) -> Res<Ex> {
+    extern "C" fn call_that_suits_types(&mut self) -> Res<Ex> {
         const NAMES_OF_ARGUMENTS: &[u8] = b"b,c,d,e";
         let mut all = Vec::new();
         while self.tok.k() != RP {
@@ -1164,7 +1173,7 @@ impl Tu {
         self.apply_generic(b"__bun_cc_call", Some(names), values.collect())
     }
     #[cold]
-    fn clear_padding(&mut self) -> Res<Ex> {
+    extern "C" fn clear_padding(&mut self) -> Res<Ex> {
         let p = self.kept_pointer_arg()?;
         let mut ty = self.t(p.ty).base;
         self.require_modifiable(memx(p.n, ty))?;
@@ -1178,7 +1187,7 @@ impl Tu {
         let mut used = vec![0; size.min(1 << 20) as usize];
         if size > 1 << 20 || !self.mark_bits_in_use(ty, &mut used, &mut Steps::new()) {
             return self.err_about("unsupported: to clear the padding of", ty);
-        } else if bun_highway::index_of_not_char(&used, 255).is_none() {
+        } else if bun_highway::narrow::index_of_not_char(&used, 255).is_none() {
             return Ok(rvx(p.n, T_VOID));
         }
         let at = self.g.link.string(&used, 1);
@@ -1339,7 +1348,7 @@ impl Tu {
         }
         Ok(e)
     }
-    fn pointer(&mut self, e: Ex) -> Res<Ex> {
+    extern "C" fn pointer(&mut self, e: Ex) -> Res<Ex> {
         if self.kind(e.ty) != KPTR {
             return self.err("pointer required");
         }
@@ -1402,7 +1411,7 @@ impl Tu {
         T_LLONG + self.is_unsigned(ty) as u32 * 4
     }
     /// What a bit-field keeps of a value.
-    fn lowest_bits(&mut self, e: Ex, width: u8) -> Res<Ex> {
+    extern "C" fn lowest_bits(&mut self, e: Ex, width: u8) -> Res<Ex> {
         let unused = rvx(self.iconst(I32, 64 - width as i64), T_INT);
         let e = self.cast(e, self.long_like(e.ty))?;
         let e = self.binop(lex::SHL, e, unused)?;
@@ -1510,6 +1519,7 @@ impl Tu {
         }
         Ok(rvx(flag, T_BOOL))
     }
+    #[cold]
     extern "C" fn atomic(&mut self, p: Ex, v: Ex, op: u8) -> Res<Ex> {
         let ty = self.without_atomic(self.t(p.ty).base);
         let mt = self.t(ty).mt;
@@ -1542,7 +1552,7 @@ impl Tu {
         );
         self.stash(old)
     }
-    fn bit_cast(&mut self, e: Ex, ty: Ty) -> Res<Ex> {
+    extern "C" fn bit_cast(&mut self, e: Ex, ty: Ty) -> Res<Ex> {
         let e = self.rounded(e)?;
         let (from, to) = (*self.t(e.ty), *self.t(ty));
         if from.size != to.size || from.kind == KVOID || to.kind == KARRAY {
@@ -1575,7 +1585,7 @@ impl Tu {
             ..memx(room, ty)
         })
     }
-    fn not_a_number(&mut self, ty: Ty, is_quiet: bool) -> Res<Ex> {
+    extern "C" fn not_a_number(&mut self, ty: Ty, is_quiet: bool) -> Res<Ex> {
         if self.tok.k() != STR && !self.is_half(ty) {
             let (text, mt) = (self.pointer_arg()?, self.t(ty).mt);
             let name = ["nanf", "nan", "nanl", "nanf128"][(mt - F32) as usize];
@@ -1619,6 +1629,7 @@ impl Tu {
         Ok(rvx(self.from_bits(bits, mt), ty))
     }
     #[inline(never)]
+    #[cold]
     pub(crate) extern "C" fn builtin(&mut self, id: u32, b: u32) -> Res<Ex> {
         if self.tok.k() != LP
             && let Some(function) = self.library_function(id)
@@ -2248,7 +2259,7 @@ impl Tu {
     }
     /// `__builtin_available(macOS 14.2, iOS 17, *)`
     #[cold]
-    pub(crate) fn whether_system_is_new_enough(&mut self) -> Res<Ex> {
+    pub(crate) extern "C" fn whether_system_is_new_enough(&mut self) -> Res<Ex> {
         const OLDEST_SUPPORTED: u32 = 13 << 16;
         let (mut wanted, mut is_meant) = (0, false);
         self.expect(LP)?;

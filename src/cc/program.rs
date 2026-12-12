@@ -1063,14 +1063,16 @@ impl Tu {
     }
     /// The header has it once.
     fn is_mentioned_beside(&self, header: &[u8], name: &[u8]) -> bool {
-        let find = |from: usize| Some(from + bun_highway::memmem(&self.g.text[from..], name)?);
+        let find =
+            |from: usize| Some(from + bun_highway::narrow::memmem(&self.g.text[from..], name)?);
         self.g.files.iter().any(|it| it.path.ends_with(header))
             && find(0).and_then(|at| find(at + 1)).is_some()
     }
     /// Which includes the header.
     fn is_mentioned_by_program(&self, header: &[u8], names: &[&[u8]]) -> bool {
         let g = &self.g;
-        let mentions = |text| (names.iter()).any(|it| bun_highway::memmem(text, it).is_some());
+        let mentions =
+            |text| (names.iter()).any(|it| bun_highway::narrow::memmem(text, it).is_some());
         g.files.iter().any(|it| it.path.ends_with(header))
             && (g.files.iter()).any(|it| g.is_of_program(&it.path) && mentions(it.text(&g.text)))
     }

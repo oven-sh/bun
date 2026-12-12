@@ -84,6 +84,7 @@ impl Ir {
         each_child!(d, self.extra, |c| match self.nodes[c] {
             it if it.op == VAR => read |= bits_of[it.a as usize] & !(set * (d.op == COMMA) as u64),
             it if it.op == LADDR && is_access && !(c == d.b && matches!(d.op, STORE | RMW)) => {}
+            it if !matches!(it.op, LADDR | LOAD..) => {}
             _ => {
                 let [also_read, also_set] = self.reads_and_sets(bits_of, c);
                 read |= also_read & !(set * (d.op == COMMA) as u64);

@@ -133,7 +133,7 @@ impl Joiner<'_> {
             .then(|| (digits.iter()).fold(0, |all, it| all * 10 + (it - b'0') as i64))
     }
     fn take_field(&self, rest: &mut &[u8], result: V, operands: &[V]) -> Option<Field> {
-        let size_for = |letter: u8| Some(1 << bun_highway::index_of_char(LETTERS, letter)?);
+        let size_for = |letter: u8| Some(1 << bun_highway::narrow::index_of_char(LETTERS, letter)?);
         let [HOLE, number @ ..10, modifier, behind @ ..] = *rest else {
             return None;
         };
@@ -180,7 +180,7 @@ impl Joiner<'_> {
             return None;
         }
         let text = patterns.text(it).strip_prefix(b" ")?;
-        let (name, mut rest) = text.split_at(bun_highway::index_of_char(text, b' ')?);
+        let (name, mut rest) = text.split_at(bun_highway::narrow::index_of_char(text, b' ')?);
         rest = &rest[1..];
         let mut line = Line::new(
             str::from_utf8(name).ok()?,

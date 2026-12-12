@@ -29,7 +29,7 @@ impl Tu {
     }
 
     /// For any number of uses.
-    pub(crate) fn kept_value(&mut self, e: Ex) -> Res<Ex> {
+    pub(crate) extern "C" fn kept_value(&mut self, e: Ex) -> Res<Ex> {
         let e = self.rv(e)?;
         let mut e = self.rounded(e)?;
         if e.k != E_PAIR && self.kind(e.ty) != KVOID {
@@ -39,7 +39,7 @@ impl Tu {
     }
 
     /// Reads the arguments that follow these, up to the parenthesis.
-    pub(crate) fn call_of_generic(&mut self, id: u32, mut args: Vec<Ex>) -> Res<Ex> {
+    pub(crate) extern "C" fn call_of_generic(&mut self, id: u32, mut args: Vec<Ex>) -> Res<Ex> {
         let name = self.name(id).to_vec();
         let any = self.generic_row(&name, &|_| true);
         let first = any.map_or(b'v', |it| it.signature[0]);
@@ -114,7 +114,7 @@ impl Tu {
             b'N' => target.follows_microsoft(),
             b'Q' => is_word && t.size == 16,
             size => {
-                let size = bun_highway::index_of_char(b"BHWXO", size).map(|it| 1 << it);
+                let size = bun_highway::narrow::index_of_char(b"BHWXO", size).map(|it| 1 << it);
                 (is_word || is_float) && size == Some(t.size)
             }
         };
@@ -193,7 +193,7 @@ impl Tu {
         e
     }
 
-    pub(crate) fn declare_value(&mut self, name: u32, e: Ex) {
+    pub(crate) extern "C" fn declare_value(&mut self, name: u32, e: Ex) {
         let s = self.declare(name, SY_VALUE, e.ty, e.n);
         if e.k == E_RV && self.nd(e.n).op == LADDR {
             let v = self.nd(e.n).a;
@@ -203,7 +203,8 @@ impl Tu {
         self.syms[s].val = (fl as i64) << 40 | (e.k as i64) << 32 | e.aux as i64;
     }
 
-    pub(crate) fn value_named(s: &Sym) -> Ex {
+    #[cold]
+    pub(crate) extern "C" fn value_named(s: &Sym) -> Ex {
         Ex {
             k: [E_RV, E_MEM, E_VAR, E_COND, E_PAIR, E_REG][(s.val >> 32 & 7) as usize],
             aux: s.val as u32,

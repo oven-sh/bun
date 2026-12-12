@@ -684,6 +684,7 @@ impl<'a> Gen<'a> {
             Side::BelowFramePointer => mem(FP, -self.spill),
         }
     }
+    #[cold]
     fn spill_reg(&mut self, ty: u8, r: u8) -> Mem {
         let s = self.slot(if ty >= F80 { 16 } else { 8 });
         self.store(ty, s, r);
@@ -817,7 +818,9 @@ impl<'a> Gen<'a> {
             l.pending.push([slot, d.a]);
         } else if l.runs_here() {
             address = l.final_address(d.a);
-        } else if !inside && s.fl & (G_FUNC | G_LOCAL) != G_FUNC | G_LOCAL {
+        } else if (!inside && s.fl & (G_FUNC | G_LOCAL) != G_FUNC | G_LOCAL)
+            || l.place_aside_of(d.a).is_some()
+        {
             slot = l.slot(d.a);
         }
         if slot != 0 {
@@ -1916,6 +1919,7 @@ impl<'a> Gen<'a> {
             self.extend(mt, r, r);
         }
     }
+    #[cold]
     fn atomic(&mut self, d: &Node) -> u8 {
         let (log, w) = (LOG_OF_SIZE[d.x as usize] as u32, wide(d.ty));
         let (p, v) = self.two(d.a, d.b);

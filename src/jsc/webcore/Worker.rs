@@ -18,8 +18,8 @@ use super::global_scope::GlobalScope;
 use super::ordered::Ordered;
 use super::transfer_list;
 use super::worker_mailbox::{
-    Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
-    ToParent, ToParentTask, drain, string_or_empty,
+    Answer, Budget, ErrorReport, Mailbox, Question, Request, ThrownValue, ToParent, ToParentTask,
+    drain, string_or_empty,
 };
 use super::worker_options::Requested;
 use crate::bindgen::{
@@ -139,7 +139,7 @@ fn create_not_running_error(global: &JSGlobalObject) -> JSValue {
 impl Answer {
     fn into_js<'a>(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
         match self {
-            Self::Nothing => Ok(JsLocal::UNDEFINED),
+            Self::CpuProfileId(id) => Ok(JsLocal::number(id.into())),
             Self::Text(text) => Ok(heap.create_string(text)?.as_value()),
             Self::HeapStatistics {
                 size,
@@ -319,9 +319,6 @@ impl Worker {
             let value = promise.value();
             self.unanswered.borrow_mut().push(id, promise);
             value
-        } else if let Question::StopCpuProfile = question {
-            let profile = cx.heap.create_latin1_string(EMPTY_CPU_PROFILE.as_bytes());
-            JSPromise::resolved_promise_value(cx.global(), profile.to_js())
         } else {
             let global = cx.global();
             JSPromise::rejected_promise(global, create_not_running_error(global)).to_js()
@@ -359,15 +356,22 @@ impl Worker {
     pub(crate) fn start_cpu_profile_internal<'a>(
         &self,
         cx: &mut JsScope<'a>,
+        interval_microseconds: u32,
+        sample_limit: u32,
     ) -> Result<'a, JsLocal<'a>> {
-        self.ask(cx, Question::StartCpuProfile)
+        let question = Question::StartCpuProfile {
+            interval_microseconds,
+            sample_limit,
+        };
+        self.ask(cx, question)
     }
 
     pub(crate) fn stop_cpu_profile_internal<'a>(
         &self,
         cx: &mut JsScope<'a>,
+        id: u32,
     ) -> Result<'a, JsLocal<'a>> {
-        self.ask(cx, Question::StopCpuProfile)
+        self.ask(cx, Question::StopCpuProfile(id))
     }
 
     pub(crate) fn cpu_usage_internal<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {

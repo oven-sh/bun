@@ -1130,6 +1130,9 @@ test("a worker that has exited refuses the requests of a disposed graph", async 
     graph.dispose();
     return [worker.getHeapStatistics(), worker.stopCpuProfileInternal()];
   });
-  expect(requests.map(Bun.peek.status)).toEqual(["rejected", "fulfilled"]);
-  expect(await requests[0].catch((error: any) => error.code)).toBe("ERR_WORKER_NOT_RUNNING");
+  expect(requests.map(Bun.peek.status)).toEqual(["rejected", "rejected"]);
+  expect(await Promise.all(requests.map(request => request.catch((error: any) => error.code)))).toEqual([
+    "ERR_WORKER_NOT_RUNNING",
+    "ERR_WORKER_NOT_RUNNING",
+  ]);
 });

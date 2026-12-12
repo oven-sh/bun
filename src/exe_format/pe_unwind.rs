@@ -10,32 +10,53 @@ use crate::pe::{DataDirectory, Error, PEFile, SectionHeader, align_up_u32, is_pa
 use crate::pe_ranges::{
     AMD64_FUNCTION_ENTRY_SIZE, Headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION, directory_addresses,
     effective_virtual_size, find_directory, find_file_range, find_function_table,
-    make_room_behind_section, read_headers, widen_address_range,
+    is_function_table, is_hole, read_headers, resize_data_of_section, widen_address_range,
 };
 use crate::write_struct;
 
 /// push rbp; mov rbp, rsp. Version 1, without a handler.
 pub(crate) const RECORD: [u8; 8] = [0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50];
 
-/// Where the rows end shortly in front of the end of their section in the file, but not of their last page in memory, the
-/// sections behind move back in the file.
-pub(crate) fn make_room_for_row(file: &mut PEFile, free_slots: usize) -> Result<(), Error> {
+/// The file gets room for a row that has room in memory. Without a row, a table in front of a hole gives that room up.
+pub(crate) fn fit_section_of_rows(
+    file: &mut PEFile,
+    adds_row: bool,
+    free_slots: usize,
+) -> Result<(), Error> {
     let headers = read_headers(&file.data)?;
-    let Some((directory, _)) = find_table(&headers) else {
+    let Some((directory, table)) = find_table(&headers) else {
         return Ok(());
     };
     let Some(section) = find_section_that_ends_with(&headers, directory) else {
         return Ok(());
     };
     let header = &headers.sections[section];
-    let used = header.virtual_size;
+    let (used, raw_size) = (effective_virtual_size(header), header.size_of_raw_data);
+    let file_alignment = headers.optional.file_alignment;
     let Some(end) = used.checked_add(AMD64_FUNCTION_ENTRY_SIZE as u32) else {
         return Ok(());
     };
-    let ends_in_memory = align_up_u32(used, headers.optional.section_alignment)?;
-    if used > 0 && end > header.size_of_raw_data && end <= ends_in_memory {
-        // A file that can't be laid anew is as it was, and the rows are copied.
-        let _ = make_room_behind_section(file, section, free_slots);
+    let fitting_size = if !adds_row {
+        match find_hole_behind(&headers, section)? {
+            Some(_) => raw_size.min(align_up_u32(used, file_alignment)?),
+            None => raw_size,
+        }
+    } else if header.virtual_size > 0
+        && end > raw_size
+        && end <= largest_virtual_size(&headers, section)?
+        && is_free(
+            &file.data,
+            table.end,
+            raw_size.saturating_sub(used) as usize,
+        )
+    {
+        align_up_u32(end, file_alignment)?
+    } else {
+        raw_size
+    };
+    if fitting_size != raw_size {
+        // A file that can't be laid anew is as it was, and rows without room are copied.
+        let _ = resize_data_of_section(file, header.virtual_address, fitting_size, free_slots);
     }
     Ok(())
 }
@@ -93,8 +114,7 @@ impl NewRow {
         let size = self.directory.size + AMD64_FUNCTION_ENTRY_SIZE as u32;
         if let Some(section) = self.section_with_room {
             write_words(image, self.table.end, &row);
-            resize_table(image, &mut headers, section, size);
-            return Ok(());
+            return resize_table(image, &mut headers, section, size);
         }
         let original = end_in_file + RECORD.len();
         let rows = original + size_of::<DataDirectory>();
@@ -165,6 +185,15 @@ impl PayloadRow {
     }
 }
 
+/// Before a template is cut: the row can be taken out only of a table that is as `NewRow::write` has left it.
+pub fn remove_row_of_payload(image: &mut [u8]) -> Result<(), Error> {
+    let headers = read_headers(image).ok();
+    match headers.as_ref().and_then(find_payload_address) {
+        Some(address) => remove_row(image, address),
+        None => Ok(()),
+    }
+}
+
 /// Takes out the row of a `.bun` section at `bun_address`.
 pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error> {
     let mut headers = read_headers(image)?;
@@ -185,13 +214,16 @@ pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error
     let Some(row) = table.end.checked_sub(AMD64_FUNCTION_ENTRY_SIZE) else {
         return Ok(());
     };
+    if table.end > image.len() {
+        return Err(Error::InvalidPEFile);
+    }
     if u32_at(&image[row..], 0) < bun_address {
         return Ok(());
     }
     let section = find_section_that_ends_with(&headers, directory).ok_or(Error::SectionExists)?;
-    image[row..table.end].fill(0);
     let size = directory.size - AMD64_FUNCTION_ENTRY_SIZE as u32;
-    resize_table(image, &mut headers, section, size);
+    resize_table(image, &mut headers, section, size)?;
+    image[row..table.end].fill(0);
     Ok(())
 }
 
@@ -224,12 +256,36 @@ fn has_room(
 ) -> Result<bool, Error> {
     let header = &headers.sections[section];
     let used = effective_virtual_size(header);
-    let pages = align_up_u32(used, headers.optional.section_alignment)?;
-    let room = pages.min(header.size_of_raw_data).saturating_sub(used);
-    let is_free = image
-        .get(table_end..table_end + AMD64_FUNCTION_ENTRY_SIZE)
-        .is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0));
-    Ok(is_free && room >= AMD64_FUNCTION_ENTRY_SIZE as u32)
+    let end = largest_virtual_size(headers, section)?.min(header.size_of_raw_data);
+    let room = end.saturating_sub(used);
+    Ok(is_free(image, table_end, AMD64_FUNCTION_ENTRY_SIZE)
+        && room >= AMD64_FUNCTION_ENTRY_SIZE as u32)
+}
+
+fn is_free(image: &[u8], start: usize, size: usize) -> bool {
+    (image.get(start..start + size)).is_some_and(|bytes| bytes.iter().all(|byte| *byte == 0))
+}
+
+fn size_of_pages(headers: &Headers, section: &SectionHeader) -> Result<u32, Error> {
+    let size = effective_virtual_size(section).max(1);
+    align_up_u32(size, headers.optional.section_alignment)
+}
+
+/// Only a section that is the table and nothing else gives pages up when it is cut.
+fn find_hole_behind(headers: &Headers, section: usize) -> Result<Option<SectionHeader>, Error> {
+    let table = &headers.sections[section];
+    let end = (table.virtual_address).checked_add(size_of_pages(headers, table)?);
+    let is_behind = |next: &SectionHeader| is_hole(next) && end == Some(next.virtual_address);
+    let hole = headers.sections.get(section + 1).copied().filter(is_behind);
+    Ok(hole.filter(|_| is_function_table(table, headers)))
+}
+
+/// The hole keeps a page, so that it is there to take back what it gives.
+fn largest_virtual_size(headers: &Headers, section: usize) -> Result<u32, Error> {
+    let pages = size_of_pages(headers, &headers.sections[section])?;
+    let hole = find_hole_behind(headers, section)?.map_or(0, |hole| hole.virtual_size);
+    let spare = hole.saturating_sub(headers.optional.section_alignment);
+    pages.checked_add(spare).ok_or(Error::Overflow)
 }
 
 fn find_section_that_ends_with(headers: &Headers, directory: DataDirectory) -> Option<usize> {
@@ -254,17 +310,44 @@ fn set_directory(image: &mut [u8], headers: &mut Headers, directory: DataDirecto
     write_struct(&mut image[optional_offset..], &headers.optional);
 }
 
-fn resize_table(image: &mut [u8], headers: &mut Headers, section: usize, size: u32) {
+fn set_section(image: &mut [u8], headers: &Headers, index: usize, section: &SectionHeader) {
+    let offset = headers.layout.section_headers_offset + index * size_of::<SectionHeader>();
+    write_struct(&mut image[offset..], section);
+}
+
+/// Sections touch in memory: a page comes from the hole behind the section and goes to it. Without a hole it stays.
+fn resize_table(
+    image: &mut [u8],
+    headers: &mut Headers,
+    section: usize,
+    size: u32,
+) -> Result<(), Error> {
     let virtual_address =
         headers.optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION].virtual_address;
-    let header = &mut headers.sections[section];
-    header.virtual_size = virtual_address - header.virtual_address + size;
-    let header_offset =
-        headers.layout.section_headers_offset + section * size_of::<SectionHeader>();
-    write_struct(&mut image[header_offset..], header);
+    let old = headers.sections[section];
+    let new = SectionHeader {
+        virtual_size: virtual_address - old.virtual_address + size,
+        ..old
+    };
+    let (old_pages, new_pages) = (size_of_pages(headers, &old)?, size_of_pages(headers, &new)?);
+    if new_pages == old_pages {
+        set_section(image, headers, section, &new);
+    } else if let Some(hole) = find_hole_behind(headers, section)? {
+        let start = old.virtual_address.checked_add(new_pages);
+        let all_pages = hole.virtual_size.checked_add(old_pages);
+        let left = all_pages.and_then(|all_pages| all_pages.checked_sub(new_pages));
+        let hole = SectionHeader {
+            virtual_address: start.ok_or(Error::Overflow)?,
+            virtual_size: left.ok_or(Error::Overflow)?,
+            ..hole
+        };
+        set_section(image, headers, section, &new);
+        set_section(image, headers, section + 1, &hole);
+    }
     let directory = DataDirectory {
         virtual_address,
         size,
     };
     set_directory(image, headers, directory);
+    Ok(())
 }

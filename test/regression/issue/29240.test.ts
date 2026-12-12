@@ -113,10 +113,8 @@ console.log("done");
   // positionTicks: at least one node from the script must have a populated
   // positionTicks array (the hot loop is long enough that SOME sampled line
   // gets recorded). Each entry is {line, ticks} with line 1-indexed inside
-  // the source file and ticks being positive integers whose sum is bounded
-  // above by the node's hitCount — only top-frame samples with expression
-  // info contribute, so a JIT frame without expression info can bump
-  // hitCount without adding a tick.
+  // the source file and ticks being positive integers whose sum is the
+  // node's hitCount.
   const nodesWithTicks = scriptNodes.filter((n: any) => Array.isArray(n.positionTicks) && n.positionTicks.length > 0);
   expect(nodesWithTicks.length).toBeGreaterThan(0);
 
@@ -132,11 +130,7 @@ console.log("done");
       expect(entry.ticks).toBeGreaterThan(0);
       sum += entry.ticks;
     }
-    // positionTicks only records samples that had expression info — which
-    // is most but not all of them. Its total is therefore bounded above by
-    // the node's hitCount and bounded below by 1 (we filtered for > 0).
-    expect(sum).toBeGreaterThan(0);
-    expect(sum).toBeLessThanOrEqual(node.hitCount);
+    expect(sum).toBe(node.hitCount);
   }
 
   // Keying on (functionName, url, lineNumber, columnNumber) must collapse
@@ -235,13 +229,10 @@ console.log("result", hot() > 0);
       expect(entry.ticks).toBeGreaterThan(0);
       sum += entry.ticks;
     }
-    // Same aggregate invariant as the plain-JS test: positionTicks only
-    // records top-frame samples that had expression info, so its total is
-    // bounded above by the node's hitCount. Guards against a sourcemap-path
-    // regression that could inflate ticks (e.g. mistakenly recording ticks
-    // for non-top frames or for frames with stale sample lines).
-    expect(sum).toBeGreaterThan(0);
-    expect(sum).toBeLessThanOrEqual(node.hitCount);
+    // Same aggregate invariant as the plain-JS test. Guards against a
+    // sourcemap-path regression that could inflate ticks (e.g. mistakenly
+    // recording ticks for non-top frames or for frames with stale sample lines).
+    expect(sum).toBe(node.hitCount);
   }
 
   // Crucially, tools keying on (url, lineNumber, columnNumber) must see the

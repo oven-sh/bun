@@ -108,6 +108,32 @@ export function expectFunctionTableWithout(
   return { before: entries.length, after: kept.length };
 }
 
+/** As a build with --aot writes it where the section of the table has no room for the entry of the program's code. */
+export function withCopiedFunctionTable(pe: PeFile) {
+  const alignUp = (value: number, alignment: number) => Math.ceil(value / alignment) * alignment;
+  const words = (...values: number[]) => Buffer.from(new Uint32Array(values).buffer);
+  const payload = pe.sections.at(-1)!;
+  const table = pe.directoryBytes(exceptionDirectory);
+  const record = alignUp(payload.virtualSize, 4);
+  const behindPayload = Buffer.concat([
+    Buffer.from([0x01, 0x04, 0x02, 0x05, 0x04, 0x03, 0x01, 0x50]),
+    words(pe.directoryAddress(exceptionDirectory), table.length),
+    table,
+    words(payload.address + 8, payload.address + 16, payload.address + record),
+  ]);
+  const virtualSize = record + behindPayload.length;
+  const rawSize = alignUp(virtualSize, pe.fileAlignment);
+  const file = Buffer.concat([pe.file], payload.rawPointer + rawSize);
+  behindPayload.copy(file, payload.rawPointer + record);
+  const optionalHeader = file.readUInt32LE(0x3c) + 24;
+  const header = optionalHeader + file.readUInt16LE(optionalHeader - 4) + 40 * (pe.sections.length - 1);
+  file.writeUInt32LE(virtualSize, header + 8);
+  file.writeUInt32LE(rawSize, header + 16);
+  file.writeUInt32LE(alignUp(payload.address + virtualSize, pe.sectionAlignment), optionalHeader + 56);
+  words(payload.address + record + 16, table.length + 12).copy(file, optionalHeader + 112 + 8 * exceptionDirectory);
+  return file;
+}
+
 /** For a program whose table of removable ranges is not at hand: what has no bytes in `trimmed`, or has become fill. */
 export function isCutOrFilled(trimmed: PeFile, original: PeFile, address: number, isCode: boolean) {
   const isFill = (pe: PeFile) => {

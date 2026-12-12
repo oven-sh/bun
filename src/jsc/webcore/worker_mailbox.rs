@@ -89,13 +89,16 @@ pub(super) fn drain<'a>(
 pub(super) enum Question {
     HeapSnapshot,
     HeapStatistics,
-    StartCpuProfile,
-    StopCpuProfile,
+    StartCpuProfile {
+        interval_microseconds: u32,
+        sample_limit: u32,
+    },
+    StopCpuProfile(u32),
     CpuUsage,
 }
 
 pub(super) enum Answer {
-    Nothing,
+    CpuProfileId(u32),
     Text(BunString),
     HeapStatistics {
         size: usize,
@@ -105,7 +108,7 @@ pub(super) enum Answer {
     CpuUsage([u64; 2]),
 }
 
-pub(super) const EMPTY_CPU_PROFILE: &str =
+const EMPTY_CPU_PROFILE: &str =
     r#"{"nodes":[],"startTime":0,"endTime":0,"samples":[],"timeDeltas":[]}"#;
 
 impl Question {
@@ -117,17 +120,20 @@ impl Question {
                 capacity: vm.heap_capacity(),
                 extra: vm.extra_memory_size(),
             },
-            Self::StartCpuProfile => {
-                if !bun_cpu_profiler::is_cpu_profiler_running() {
-                    bun_cpu_profiler::start_cpu_profiler(vm);
-                }
-                Answer::Nothing
-            }
-            Self::StopCpuProfile => {
-                let is_running = bun_cpu_profiler::is_cpu_profiler_running();
-                let profile = is_running.then(|| bun_cpu_profiler::stop_cpu_profiler(vm));
-                let profile = profile.filter(|it| !it.is_empty());
-                Answer::Text(profile.unwrap_or_else(|| BunString::static_(EMPTY_CPU_PROFILE)))
+            Self::StartCpuProfile {
+                interval_microseconds,
+                sample_limit,
+            } => Answer::CpuProfileId(bun_cpu_profiler::start_profile_of_worker(
+                vm,
+                interval_microseconds,
+                sample_limit,
+            )),
+            Self::StopCpuProfile(id) => {
+                let profile = bun_cpu_profiler::stop_profile_of_worker(vm, id);
+                Answer::Text(match profile.is_empty() {
+                    true => BunString::static_(EMPTY_CPU_PROFILE),
+                    false => profile,
+                })
             }
             Self::CpuUsage => Answer::CpuUsage(bun_sys::thread_cpu_usage().unwrap_or_default()),
         }

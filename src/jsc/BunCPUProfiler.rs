@@ -1,5 +1,3 @@
-use core::ffi::c_int;
-
 use crate::VM;
 use bun_core::String as BunString;
 use bun_paths::{NameTooLong, Path};
@@ -26,15 +24,13 @@ pub struct CPUProfilerConfig {
     pub dir: &'static [u8],
     pub md_format: bool,
     pub json_format: bool,
-    pub interval: u32,
 }
 
 // C++ function declarations
 unsafe extern "C" {
-    safe fn Bun__isCPUProfilerRunning() -> bool;
     /// `VM` is an opaque `UnsafeCell`-backed ZST handle; `&VM` is
     /// ABI-identical to a non-null `VM*`.
-    safe fn Bun__startCPUProfiler(vm: &VM);
+    safe fn Bun__startCPUProfiler(vm: &VM, interval_microseconds: u32);
     /// `Option<&mut BunString>` is ABI-identical to a nullable `*mut BunString`
     /// via the guaranteed null-pointer optimization; the C++ side writes a +1
     /// ref into each non-null out-param and ignores nulls.
@@ -43,33 +39,32 @@ unsafe extern "C" {
         out_json: Option<&mut BunString>,
         out_text: Option<&mut BunString>,
     );
-    /// Plain by-value `c_int`; sets a global sampler interval, no pointer invariants.
-    safe fn Bun__setSamplingInterval(interval_microseconds: c_int);
+    safe fn Bun__startCPUProfileOfWorker(
+        vm: &VM,
+        interval_microseconds: u32,
+        sample_limit: u32,
+    ) -> u32;
+    safe fn Bun__stopCPUProfileOfWorker(vm: &VM, id: u32) -> BunString;
     /// Writes a +1 ref into `out`. Doesn't write to `out` if the VM has no sampling profiler.
     safe fn Bun__SamplingProfiler__report(vm: &VM, out: &mut BunString);
 }
 
-pub fn set_sampling_interval(interval: u32) {
-    // Reachable from a Worker's execArgv: 0 stalls the sampler and the process
-    // never exits, and a value past c_int would panic the cast.
-    let clamped = interval.clamp(1, c_int::MAX as u32);
-    Bun__setSamplingInterval(clamped as c_int);
+pub fn start_cpu_profiler(vm: &VM, interval_microseconds: u32) {
+    Bun__startCPUProfiler(vm, interval_microseconds);
 }
 
-pub fn start_cpu_profiler(vm: &VM) {
-    Bun__startCPUProfiler(vm);
+/// Returns its id, or 0 if there are too many.
+pub(crate) fn start_profile_of_worker(
+    vm: &VM,
+    interval_microseconds: u32,
+    sample_limit: u32,
+) -> u32 {
+    Bun__startCPUProfileOfWorker(vm, interval_microseconds, sample_limit)
 }
 
-/// On this thread.
-pub(crate) fn is_cpu_profiler_running() -> bool {
-    Bun__isCPUProfilerRunning()
-}
-
-/// Returns the profile as JSON.
-pub(crate) fn stop_cpu_profiler(vm: &VM) -> BunString {
-    let mut json = BunString::EMPTY;
-    Bun__stopCPUProfiler(vm, Some(&mut json), None);
-    json
+/// Returns JSON, or an empty string if there is no such profile.
+pub(crate) fn stop_profile_of_worker(vm: &VM, id: u32) -> BunString {
+    Bun__stopCPUProfileOfWorker(vm, id)
 }
 
 /// Writes `vm`'s sampling profiler report into `directory` (absolute UTF-8), creating it if missing.

@@ -55,8 +55,12 @@ export const Worker = b.class({
     unref: { rustName: "do_unref" },
     getHeapSnapshot: { args: { options: b.any }, length: 0, ...request },
     getHeapStatistics: request,
-    startCpuProfileInternal: { enumerable: false, ...request },
-    stopCpuProfileInternal: { enumerable: false, ...request },
+    startCpuProfileInternal: {
+      args: { intervalMicroseconds: b.u32.default(0), sampleLimit: b.u32.default(0xffffffff) },
+      enumerable: false,
+      ...request,
+    },
+    stopCpuProfileInternal: { args: { id: b.u32.default(0) }, enumerable: false, ...request },
     cpuUsageInternal: { enumerable: false, ...request },
   },
   calledFromCpp: {

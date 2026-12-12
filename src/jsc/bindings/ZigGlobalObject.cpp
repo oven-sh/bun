@@ -43,6 +43,7 @@
 #include "JavaScriptCore/JSMap.h"
 #include "JavaScriptCore/JSMicrotask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
+#include "JavaScriptCore/JSFunctionWithFields.h"
 #include "JavaScriptCore/JSModuleLoader.h"
 #include "JavaScriptCore/CyclicModuleRecord.h"
 #include "JavaScriptCore/ModuleRegistryEntry.h"
@@ -69,6 +70,7 @@
 #include "JavaScriptCore/StackVisitor.h"
 #include "JavaScriptCore/VM.h"
 #include "AsyncContextFrame.h"
+#include "BunCPUProfiler.h"
 #include "BunClientData.h"
 #include "bun_malloc.h"
 #include "BunObject.h"
@@ -4942,17 +4944,21 @@ JSFunction* GlobalObject::thenable(Zig::FFIFunction handler)
 {
     auto& vm = this->vm();
     JSC::TaggedNativeFunction nativeFunction = JSC::toTagged(handler);
+    // The class of JSC's own reactions, by which a CPU profile leaves them out.
+    auto create = [&] {
+        return JSC::JSFunctionWithFields::create(vm, this, vm.getHostFunction(handler, ImplementationVisibility::Public, JSC::callHostFunctionAsConstructor, 2, String()));
+    };
     for (auto& slot : m_thenables) {
         JSFunction* function = slot.get();
         if (!function) {
-            function = JSC::JSFunction::create(vm, this, 2, String(), handler, ImplementationVisibility::Public);
+            function = create();
             slot.set(vm, this, function);
             return function;
         }
         if (function->nativeFunction() == nativeFunction)
             return function;
     }
-    return JSC::JSFunction::create(vm, this, 2, String(), handler, ImplementationVisibility::Public);
+    return create();
 }
 
 Ref<NapiEnv> GlobalObject::makeNapiEnv(const napi_module& mod)
@@ -5130,6 +5136,7 @@ extern "C" void Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation(Zig::Glo
 extern "C" void Zig__GlobalObject__retireForTestIsolation(Zig::GlobalObject* globalObject)
 {
     globalObject->setMicrotaskRunnability(JSC::QueuedTaskResult::Discard);
+    WebCore::clientData(globalObject->vm())->inspectorCPUProfiles.clear();
     // Again, to catch realms that close handlers created since the first pass.
     stopActiveDOMObjectsOfDerivedRealms(globalObject);
     for (auto& derived : std::exchange(globalObject->m_derivedRealms, {})) {
@@ -5142,6 +5149,7 @@ extern "C" void Zig__GlobalObject__retireForTestIsolation(Zig::GlobalObject* glo
 extern "C" void Zig__GlobalObject__retireDerivedRealmsForTestIsolation(Zig::GlobalObject* globalObject)
 {
     Bun::retireWebViewsForTestIsolation(globalObject);
+    WebCore::clientData(globalObject->vm())->inspectorCPUProfiles.clear();
     stopActiveDOMObjectsOfDerivedRealms(globalObject);
     for (auto& derived : std::exchange(globalObject->m_derivedRealms, {})) {
         if (derived)

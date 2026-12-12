@@ -130,7 +130,7 @@ pub(crate) fn s3_credentials_from_env(
         env.endpoint.clone(),
         env.bucket.clone(),
         env.session_token.clone(),
-        env.insecure_http,
+        env.scheme,
     )
 }
 

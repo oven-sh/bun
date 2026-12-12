@@ -17,6 +17,7 @@ use bun_uws_sys::app::{Address, AppBuilder};
 use bun_uws_sys::router::{Router, Routes, clear_routes, with_router};
 
 use bun_jsc::bindgen::{JsHeap, JsLocal};
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
 use bun_ptr::AsCtxPtr;
 
@@ -784,7 +785,9 @@ impl<const SSL: bool> NewServer<SSL> {
             // before the response object existed. Nothing adopted the response;
             // answer it natively as above.
             if !result.is_empty() && !result.is_termination_exception() {
-                let _ = self.vm().uncaught_exception(global, result, false);
+                let _ =
+                    self.vm()
+                        .uncaught_exception(global, result, ErrorOrigin::UncaughtException);
             }
             server_body::respond_stopped_503(resp.into());
             return;
@@ -868,7 +871,11 @@ impl<const SSL: bool> NewServer<SSL> {
                 let _ = self.vm().uncaught_exception(
                     global,
                     *err,
-                    matches!(http_result, HttpResult::Rejection(_)),
+                    if matches!(http_result, HttpResult::Rejection(_)) {
+                        ErrorOrigin::UnhandledRejection
+                    } else {
+                        ErrorOrigin::UncaughtException
+                    },
                 );
 
                 nhr.on_dispatch_threw();

@@ -43,12 +43,12 @@ impl Rule for NoChildrenProp {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // Upstream treats `React.#createElement` as `React.createElement`.
-        let is_private = || !file.language().is_oxlint && file.mentions("#createElement");
+        let is_private = || !file.language().is_oxlint() && file.mentions("#createElement");
         if file.mentions("createElement") || is_private() { on.calls_named(&["createElement"]) } else { on }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        (file.mentions("children") || (self.allow_functions && !file.language().is_oxlint)).then_some(None)
+        (file.mentions("children") || (self.allow_functions && !file.language().is_oxlint())).then_some(None)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -69,7 +69,7 @@ impl NoChildrenProp {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_function_in_braces = |it: Expr<'a>| it.jsx_container_span().is_some() && self.is_function(it);
         for attribute in jsx.attrs() {
             let Some(key) = attribute.key().filter(|key| key.is("children")) else {
@@ -97,18 +97,18 @@ impl NoChildrenProp {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let arguments = call.args();
         // oxlint's AST has a node for parentheses.
         let Some(ExprKind::Object(properties)) =
-            arguments.get(1).filter(|it| !is_oxlint || !it.is_parenthesized()).map(Expr::kind)
+            arguments.get(1).filter(|it| tool == Tool::Eslint || !it.is_parenthesized()).map(Expr::kind)
         else {
             return;
         };
         // oxlint accepts any `createElement` except `document.createElement`.
-        let is_creation = match is_oxlint {
-            true => is_create_element_call(call),
-            false => {
+        let is_creation = match tool {
+            Tool::Oxlint => is_create_element_call(call),
+            Tool::Eslint => {
                 let file = cx.file();
                 is_create_element(e, *cx.state.get_or_insert_with(|| get_from_context(file)))
             }
@@ -117,20 +117,23 @@ impl NoChildrenProp {
             return;
         }
         // oxlint also accepts `"children"`, but not `[children]`.
-        let is_children = |key: &Key<'a>| match is_oxlint {
-            true => static_name(*key).is_some_and(|name| name.is("children")),
-            false => name_of_key(*key).is_some_and(|name| name == b"children"),
+        let is_children = |key: &Key<'a>| match tool {
+            Tool::Oxlint => static_name(*key).is_some_and(|name| name.is("children")),
+            Tool::Eslint => name_of_key(*key).is_some_and(|name| name == b"children"),
         };
         let children_prop = properties.iter().find_map(|it| Some((it, it.key().filter(is_children)?)));
         match children_prop {
             // oxlint reports the key.
-            Some((_, key)) if is_oxlint => {
+            Some((_, key)) if tool == Tool::Oxlint => {
                 cx.report(key.inner_span(cx.file()), NO_CHILDREN_PROP);
             }
             Some((children_prop, _)) if children_prop.value().is_some_and(|it| !self.is_function(it)) => {
                 cx.report(e, PASS_CHILDREN_AS_ARGS);
             }
-            None if !is_oxlint && arguments.len() == 3 && arguments.get(2).is_some_and(|it| self.is_function(it)) => {
+            None if tool == Tool::Eslint
+                && arguments.len() == 3
+                && arguments.get(2).is_some_and(|it| self.is_function(it)) =>
+            {
                 cx.report(e, PASS_FUNCTION_AS_ARGS);
             }
             _ => {}

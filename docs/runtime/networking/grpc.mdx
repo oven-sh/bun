@@ -271,7 +271,7 @@ Bun looks for an imported schema in the directory of the importing file, then in
 `bun check`, `bun build --check` and `--aot` read the types from the schema. `bun check` prefers a `.proto.d.ts` file beside it. `tsc` and editors need declaration files. Write them with `--dts`, and add the directory to `rootDirs`.
 
 ```sh terminal icon="terminal"
-bun build --dts --target=bun --root . --outdir .types ./protos/*.proto
+bun build --dts --target=bun --root . --outdir .types --entry-naming "[dir]/[name].proto.[ext]" ./protos/*.proto
 ```
 
 ```json tsconfig.json icon="file-json"

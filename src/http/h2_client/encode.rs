@@ -6,7 +6,7 @@ use super::client_session::ClientSession;
 use super::stream::Stream;
 use super::{LOCAL_INITIAL_WINDOW_SIZE, LOCAL_MAX_HEADER_LIST_SIZE, WRITE_BUFFER_HIGH_WATER};
 use crate::http_request_body::HTTPRequestBody;
-use crate::internal_state::HTTPStage;
+use crate::internal_state::{HTTPStage, OutgoingBody};
 use crate::{HTTPClient, Request};
 use bun_core::strings;
 use bun_hpack::Indexing;
@@ -176,35 +176,24 @@ pub(crate) fn write_request(
         block.field(name, h.value(), indexing);
     }
 
-    // request_body points into original_request_body.bytes (lives in client.state).
-    let body = client.state.request_body;
-    let has_inline_body = matches!(
-        client.state.original_request_body,
-        HTTPRequestBody::Bytes(_)
-    ) && !body.is_empty();
-    let is_streaming = matches!(
-        client.state.original_request_body,
-        HTTPRequestBody::Stream(_)
-    );
+    let body = client.state.outgoing_body();
 
-    if has_expect_continue && (has_inline_body || is_streaming) {
+    if has_expect_continue && body != OutgoingBody::None {
         stream.awaiting_continue = true;
     }
 
-    write_header_block(
-        session,
-        stream.id,
-        &encoded,
-        !has_inline_body && !is_streaming,
-    );
+    write_header_block(session, stream.id, &encoded, body == OutgoingBody::None);
     if encoded.capacity() <= 64 * 1024 {
         session.encode_scratch = encoded;
     }
-    if has_inline_body {
-        stream.pending_body = body;
-        write_body(session, client, stream, usize::MAX);
-    } else if !is_streaming {
-        stream.sent_end_stream();
+    match body {
+        OutgoingBody::Inline => {
+            // request_body points into original_request_body.bytes (lives in client.state).
+            stream.pending_body = client.state.request_body;
+            write_body(session, client, stream, usize::MAX);
+        }
+        OutgoingBody::Streamed => {}
+        OutgoingBody::None => stream.sent_end_stream(),
     }
     Ok(())
 }

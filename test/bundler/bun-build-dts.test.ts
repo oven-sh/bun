@@ -59,6 +59,24 @@ describe.concurrent("bun build --dts", () => {
     expect(read("point.proto.d.ts")).toContain("x?: bigint | number | undefined;");
   });
 
+  test("names it after the bundle if the .proto file is an entry point", async () => {
+    using dir = tempDir("build-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "protos/line.proto": `syntax = "proto3";\nimport "point.proto";\nmessage Line { Point from = 1; }\n`,
+      "protos/point.proto": `syntax = "proto3";\nmessage Point { int64 x = 1; }\n`,
+    });
+    const flags = ["--dts", "--root", ".", "--outdir", ".types", "--entry-naming", "[dir]/[name].proto.[ext]"];
+    const built = await bun(String(dir), "build", ...flags, "./protos/line.proto", "./protos/point.proto");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const out = join(String(dir), ".types/protos");
+    expect(
+      readdirSync(out)
+        .filter(it => it.endsWith(".d.ts"))
+        .sort(),
+    ).toEqual(["line.proto.d.ts", "point.proto.d.ts"]);
+    expect(readFileSync(join(out, "line.proto.d.ts"), "utf8")).toContain(`from "./point.proto.js";`);
+  });
+
   test("writes the bundle, its declaration files and the bundle with its types kept", async () => {
     using dir = tempDir("build-dts", project);
     const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
@@ -171,6 +189,13 @@ describe.concurrent("bun build --dts", () => {
         : "",
     );
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
+  });
+
+  test("--no-bundle: an entry point that is data gets no declaration file", async () => {
+    using dir = tempDir("build-dts-no-bundle-data", { "a.json": `{ "a": 1 }`, "b.yaml": `a: 1` });
+    const built = await bun(String(dir), "build", "a.json", "b.yaml", "--outdir", "out", "--dts", "--no-bundle");
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["a.js", "b.js"]);
+    expect(built.exitCode).toBe(0);
   });
 
   test("--no-bundle: a source outside the root directory that the types import gets a declaration file", async () => {

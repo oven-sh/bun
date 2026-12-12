@@ -1623,7 +1623,7 @@ fn warn_unless_declared_bun_matches(
         .and_then(bun_ast::Expr::as_utf8_string_literal);
     if let Some(pin) = package_manager.and_then(|spec| spec.strip_prefix(b"bun@")) {
         // corepack appends `+sha512.<hash>` of the release.
-        let version = pin.split(|&c| c == b'+').next().unwrap_or(pin);
+        let version = strings::split_once_char(pin, b'+').map_or(pin, |(version, _)| version);
         let is_newer = Version::parse_exact(SlicedString::init(version, version))
             .is_some_and(|wanted| running.order(wanted, running_text, version).is_lt());
         if is_newer {

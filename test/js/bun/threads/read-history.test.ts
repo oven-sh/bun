@@ -1,23 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { groups, program } from "./read-history-generator.mjs";
+import { badSchedules, run, type Schedule } from "./schedules";
 
 const millisecondsOfGroup = 300;
 const allGroups = Object.keys(groups);
 
-async function run(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout, stderr, exitCode };
-}
-
-async function compileAndRun(text: string) {
+async function compileAndRun(text: string, schedule?: Schedule) {
   using dir = tempDir("threads-read-history", { "program.js": text });
   const source = join(String(dir), "program.js");
   const executable = join(String(dir), isWindows ? "program.exe" : "program");
-  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
-  return await run(executable);
+  expect(await run([bunExe(), "compile", source, "--outfile", executable])).toMatchObject({ exitCode: 0 });
+  return await run([executable], schedule);
 }
 
 const nothingWrong = { stdout: "0\n", stderr: "", exitCode: 0 };
@@ -37,7 +32,9 @@ describe.each([
     const executable = join(String(dir), isWindows ? "program.exe" : "program");
     command = flags ? [executable] : [bunExe(), "--useJSThreads", source];
     if (flags) {
-      expect(await run(bunExe(), "compile", ...flags, source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+      expect(await run([bunExe(), "compile", ...flags, source, "--outfile", executable])).toMatchObject({
+        exitCode: 0,
+      });
     }
   }, 120_000);
 
@@ -46,7 +43,7 @@ describe.each([
   // Not concurrent: the races need their cores.
   test.each(groupsToRun)("%s", async group => {
     const { length } = groups[group];
-    const result = await run(...command, group, `${millisecondsOfGroup / length}`);
+    const result = await run([...command, group, `${millisecondsOfGroup / length}`]);
     expect(result).toEqual({ stdout: `${length}\n`, stderr: "", exitCode: 0 });
   });
 });
@@ -128,6 +125,35 @@ test("an interpreted for-in skips a field of a compiled object that it has seen 
   expect(await compileAndRun(text)).toEqual(nothingWrong);
 }, 120_000);
 
+// The second element is written with the keys of the first. The owner has to be preempted between two of its stores.
+test.if("on one core" in badSchedules)(
+  "JSON.stringify() of an array has a field that the thread has already read",
+  async () => {
+    const text = `
+      const state = new Int32Array(new SharedArrayBuffer(256)), isOver = 0, comparisons = 32;
+      const record = () => ({ a: 1 }), box = { latest: record() }, first = record();
+      const reader = new Thread(() => {
+        let wrong = 0;
+        while (!Atomics.load(state, isOver)) {
+          const object = box.latest;
+          if (object.field !== undefined) {
+            Atomics.add(state, comparisons, 1);
+            try { if (JSON.stringify([first, object]) !== '[{"a":1},{"a":1,"field":"v"}]') wrong++; } catch (error) { wrong = String(error); }
+          }
+          Atomics.wait(state, isOver, 0, 0.1);
+        }
+        return wrong;
+      });
+      for (const end = Date.now() + 1000; Atomics.load(state, comparisons) < 3 || Date.now() < end; ) {
+        for (let i = 0; i < 1000; i++) { box.latest = record(); Atomics.load(state, isOver); box.latest.field = "v"; }
+      }
+      Atomics.store(state, isOver, 1);
+      console.log(reader.join());`;
+    expect(await compileAndRun(text, badSchedules["on one core"])).toEqual(nothingWrong);
+  },
+  120_000,
+);
+
 test("bun:sqlite binds every element of an array that is being sealed", async () => {
   const text = `
       import { Database } from "bun:sqlite";
@@ -141,7 +167,7 @@ test("bun:sqlite binds every element of an array that is being sealed", async ()
       Atomics.store(isOver, 0, 1);
       sealer.join();
       console.log(wrong);`;
-  expect(await run(bunExe(), "--useJSThreads", "-e", text)).toEqual(nothingWrong);
+  expect(await run([bunExe(), "--useJSThreads", "-e", text])).toEqual(nothingWrong);
 });
 
 describe("for-in", () => {
@@ -198,6 +224,12 @@ describe("for-in", () => {
       change: "Object.getPrototypeOf(object).field = 1",
       isWrong: `!keysOf(object).startsWith("an0extran1")`,
       isWrongAfter: `keysOf(object) !== "an0extra" + names.slice(1).join("") + "field"`,
+    },
+    "finds a key that the prototype of an array got during an earlier loop": {
+      make: "const object = Object.setPrototypeOf([round, 2], structuredClone({}))",
+      change: "Object.getPrototypeOf(object).field = 1",
+      isWrong: `!keysOf(object).startsWith("01")`,
+      isWrongAfter: `keysOf(object) !== "01field"`,
     },
   };
 

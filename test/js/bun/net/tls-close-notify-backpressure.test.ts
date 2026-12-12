@@ -395,11 +395,28 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
   // Sends `request` without reading, and reads on once the server has had the time to see it.
   async function requestWithoutReading(port: number, version: (typeof versions)[number], request: string) {
     const client = tls.connect({ port, host: "127.0.0.1", ca: certs.cert, minVersion: version, maxVersion: version });
-    client.on("error", () => {});
+    const steps = ["connect"];
+    for (const event of ["secureConnect", "pause", "resume", "end", "close"]) client.on(event, () => steps.push(event));
+    client.on("error", (error: NodeJS.ErrnoException) => steps.push(`error ${error.code}`));
     const closed = new Promise<void>(resolve => client.on("close", () => resolve()));
+    const stuck = Promise.withResolvers<never>();
+    const deadline = setTimeout(() => {
+      const { bytesRead, bytesWritten, readableLength } = client;
+      stuck.reject(new Error(`stuck: ${JSON.stringify({ steps, bytesRead, bytesWritten, readableLength })}`));
+      client.destroy();
+    }, 30_000);
+    try {
+      await Promise.race([stuck.promise, exchange(client, request, closed, steps)]);
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  async function exchange(client: tls.TLSSocket, request: string, closed: Promise<void>, steps: string[]) {
     client.pause();
     await once(client, "secureConnect");
     await new Promise<void>(resolve => client.write(request, () => resolve()));
+    steps.push("wrote");
     for (let i = 0; i < 4; i++) {
       const server = net.createServer(socket => socket.end("x"));
       await once(server.listen(0, "127.0.0.1"), "listening");

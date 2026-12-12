@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened, locksEnvironment } from "../../../aot/hardened";
 
@@ -30,7 +30,7 @@ const cases = [
 ];
 
 const signsReturnAddresses = isArm64 && isHardened;
-const threadsCanMove = !signsReturnAddresses && !isASAN;
+const threadsCanMove = !signsReturnAddresses;
 const smallHeap = { BUN_JSC_gcMaxHeapSize: "500000", BUN_JSC_scribbleFreeCells: "1" };
 const everyWait = { BUN_JSC_jsThreadsMoveAtEveryWait: "1" };
 

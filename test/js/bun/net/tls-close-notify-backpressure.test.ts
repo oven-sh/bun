@@ -393,7 +393,12 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
   const versions = ["TLSv1.2", "TLSv1.3"] as const;
 
   // Sends `request` without reading, and reads on once the server has had the time to see it.
-  async function requestWithoutReading(port: number, version: (typeof versions)[number], request: string) {
+  async function requestWithoutReading(
+    port: number,
+    version: (typeof versions)[number],
+    request: string,
+    serverSteps: unknown[],
+  ) {
     const client = tls.connect({ port, host: "127.0.0.1", ca: certs.cert, minVersion: version, maxVersion: version });
     const steps = ["connect"];
     for (const event of ["secureConnect", "pause", "resume", "end", "close"]) client.on(event, () => steps.push(event));
@@ -401,8 +406,17 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     const closed = new Promise<void>(resolve => client.on("close", () => resolve()));
     const stuck = Promise.withResolvers<never>();
     const deadline = setTimeout(() => {
-      const { bytesRead, bytesWritten, readableLength } = client;
-      stuck.reject(new Error(`stuck: ${JSON.stringify({ steps, bytesRead, bytesWritten, readableLength })}`));
+      const { bytesRead, bytesWritten, readableLength, readableFlowing } = client;
+      const raw = (client as any)._handle?.bytesRead;
+      const netstat = Bun.which("netstat");
+      const kernel = netstat
+        ? Bun.spawnSync([netstat, "-an", "-p", "tcp"])
+            .stdout.toString()
+            .split("\n")
+            .filter(line => new RegExp(`[.:]${port}\\b`).test(line))
+        : [];
+      const state = { steps, serverSteps, bytesRead, raw, bytesWritten, readableLength, readableFlowing, kernel };
+      stuck.reject(new Error(`stuck: ${JSON.stringify(state)}`));
       client.destroy();
     }, 30_000);
     try {
@@ -431,6 +445,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
   test.each(versions)("node:https: destroy() ends reads (%s)", async version => {
     const requests: string[] = [];
+    const steps: unknown[] = [];
     const server = https.createServer({ key: certs.key, cert: certs.cert }, (req, res) => {
       requests.push(req.url!);
       res.end();
@@ -438,14 +453,16 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
     const destroyed = Promise.withResolvers<void>();
     server.on("secureConnection", socket => {
       socket.on("error", () => {});
-      socket.write(big);
+      socket.on("close", () => steps.push("close"));
+      steps.push("write", socket.write(big), socket.bytesWritten);
       socket.destroy();
+      steps.push("destroyed");
       destroyed.resolve();
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
     try {
       const request = "GET /late HTTP/1.1\r\nHost: localhost\r\n\r\n";
-      await requestWithoutReading((server.address() as AddressInfo).port, version, request);
+      await requestWithoutReading((server.address() as AddressInfo).port, version, request, steps);
       await destroyed.promise;
       expect(requests).toEqual([]);
     } finally {
@@ -455,6 +472,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
   test.each(versions)("Bun.listen: close() ends reads (%s)", async version => {
     const received: string[] = [];
+    const steps: unknown[] = [];
     const closed = Promise.withResolvers<void>();
     using server = Bun.listen({
       hostname: "127.0.0.1",
@@ -462,14 +480,18 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       tls: { key: certs.key, cert: certs.cert } as any,
       socket: {
         handshake(socket) {
-          socket.write(big);
+          steps.push("write", socket.write(big));
           socket.close();
+          steps.push("closed");
         },
         data: (_socket, chunk) => void received.push(String(chunk)),
-        close: () => closed.resolve(),
+        close: (_socket, error) => {
+          steps.push("close", error?.code);
+          closed.resolve();
+        },
       },
     });
-    await requestWithoutReading(server.port, version, "late");
+    await requestWithoutReading(server.port, version, "late", steps);
     await closed.promise;
     expect(received).toEqual([]);
   });

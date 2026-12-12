@@ -327,6 +327,19 @@ const cases = {
     assert.strictEqual(new Set(await together(...Array(20).fill(identify))).size, 20);
   },
 
+  async "FFI: errno outlasts a wait"() {
+    const { address_of_errno, set_errno } = library();
+    const wait = i => {
+      const address = address_of_errno();
+      for (let round = 0; round < 20; round++) {
+        set_errno(Int32Array.of(1000 + i));
+        Atomics.wait({ value: 0 }, "value", 0, 0.3);
+        assert.strictEqual(read.i32(address), 1000 + i);
+      }
+    };
+    await together(wait, wait);
+  },
+
   async "FFI: a Thread keeps its native thread when more Threads start"() {
     const { address_of_errno } = library();
     const [hasCalled, haveStarted, isDone] = [barrier(2), barrier(21), barrier(21)];

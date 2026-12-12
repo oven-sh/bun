@@ -38,6 +38,7 @@ const cases = [
   "SQLite: the first database is attached during the query of another Thread",
   "FFI: a call waits for another Thread",
   "FFI: each Thread calls from one native thread of its own",
+  "FFI: errno outlasts a wait",
   "FFI: a Thread keeps its native thread when more Threads start",
   "FFI: a callback runs on the calling Thread, and can block, call and throw",
   "FFI: a string argument outlasts the calls of other Threads",

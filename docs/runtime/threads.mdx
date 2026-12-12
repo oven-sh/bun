@@ -178,7 +178,7 @@ A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start
 
 Give the array its final length first, and give each thread its own range of it. Pushing to an array while other threads loop over it can cancel the speedup. Loops that do little more than store new objects stop getting faster at about 8 threads.
 
-In a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. A stop flag works, but the loop can miss a value that's set and quickly cleared.
+In a compiled executable, a loop that makes no calls can take up to 2,048 iterations to see another thread's write. A stop flag works, but the loop can miss a value that's set and quickly cleared. Such a loop may not notice at all that another thread has overridden a built-in property of a typed array, such as `length`. It does notice a resized or detached buffer.
 
 ### Operations that pause every thread
 
@@ -193,6 +193,7 @@ In a compiled executable these can pause too, even on an object that only one th
 - `Object.defineProperty()` that changes the attributes of an existing property, or makes it an accessor, in code that takes any object and any key. With the key and the descriptor written in the call it usually doesn't pause, and that property is slower to access instead.
 - `Object.freeze()`, `Object.seal()`, `Object.preventExtensions()` or `delete object[key]` on a class instance, in code that takes any object, such as a deep-freeze helper. Object literals usually don't pause.
 - Replacing a function that a TypeScript `namespace` exports
+- Defining `length` on a typed array
 - Deleting a property of a prototype or of `globalThis`, or turning one into an accessor
 - Replacing a getter or setter of a prototype that another thread has used
 - Changing the prototype of an array or of another prototype

@@ -86,16 +86,25 @@ describe("a preempted loop", () => {
 
   afterAll(() => dir[Symbol.dispose]());
 
-  test.concurrent.each(["growth", "shrinking", "kind", "hole", "resize", "detach", "stores"])(
+  const env = { ...preemptedOnOneVM, BUN_JSC_jsThreadTimeSlice: "200", BUN_JSC_logJSThreadScheduler: "1" };
+
+  // One at a time: for each preemption the monitor needs a core.
+  test.each(["growth", "shrinking", "kind", "hole", "resize", "detach", "own length", "stores"])(
     "stays in its typed copy until another Thread of the VM changes what it reads: %s",
     async name => {
-      const env = { ...preemptedOnOneVM, BUN_JSC_jsThreadTimeSlice: "200", BUN_JSC_logJSThreadScheduler: "1" };
       const { stdout, stderr, exitCode } = await runWith(env, executable, name);
       expect(stdout).toBe("ok\n");
       expect(Number(/(\d+) bursts resumed/.exec(stderr)?.[1])).toBeGreaterThan(10);
       expect(exitCode).toBe(0);
     },
   );
+
+  test("does not make the owner of its list lock for later stores", async () => {
+    const { stdout, stderr, exitCode } = await runWith(env, executable, "later stores");
+    expect(stdout).toBe("ok\n");
+    expect(Number(/(\d+) locks by stubs/.exec(stderr)?.[1])).toBeLessThan(100_000);
+    expect(exitCode).toBe(0);
+  });
 });
 
 test("a call of a method that is assigned to a prototype is compiled once", async () => {

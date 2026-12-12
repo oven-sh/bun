@@ -197,7 +197,11 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
       ["a path that leaves it", `fork("../kid.js", { cwd: "sub" })`, "kid"],
       ["a Buffer", `fork("./kid.js", { cwd: Buffer.from("sub") })`, "kid of sub"],
       ["arguments before the options", `fork("./kid.js", [], { cwd: "sub" })`, "kid of sub"],
-      ["a path and a cwd that variables hold", `const file = "./kid.js", cwd = "sub";\nfork(file, { cwd })`, "kid of sub"],
+      [
+        "a path and a cwd that variables hold",
+        `const file = "./kid.js", cwd = "sub";\nfork(file, { cwd })`,
+        "kid of sub",
+      ],
       ["the cwd of the parent", `fork("./kid.js", { cwd: process.cwd() })`, "kid"],
       ["cluster", `cluster.setupPrimary({ exec: "kid.js", cwd: "sub" });\ncluster.fork()`, "kid of sub"],
     ])(

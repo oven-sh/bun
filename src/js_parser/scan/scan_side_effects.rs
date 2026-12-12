@@ -25,6 +25,10 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
         self.symbols[ref_.inner_index() as usize].kind == symbol::Kind::Unbound
     }
 
+    fn ends_script(&self, call: &bun_ast::E::Call) -> bool {
+        self.last_calls.contains(&call.close_paren_loc)
+    }
+
     fn is_only_arg(&self, ref_: Ref) -> bool {
         (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| it.is_only_arg())
     }

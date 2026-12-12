@@ -2427,6 +2427,10 @@ describe("bundler", () => {
       `page(); if (page) IIFE`,
       `switch (page) { default: IIFE }`,
       `label: { IIFE } var unused = (() => "REMOVE")()`,
+      `function id(a) { return a } if (page) id(typeof page)`,
+      `/* @__NO_SIDE_EFFECTS__ */ function f() { return typeof page } page(), f()`,
+      `function empty() {} String(page); empty()`,
+      `String(page); (() => {})()`,
     ].map((code, i) => [`/${i}.js`, code.replace("IIFE", "(() => { return typeof page })()")]);
     itBundled(`dce/NestedIIFEIsTheResultOfAScript${minifySyntax ? "Minified" : ""}`, {
       files: Object.fromEntries(scripts),
@@ -2441,7 +2445,10 @@ describe("bundler", () => {
             console.log((0, eval)(await Bun.file(import.meta.dir + "/out/" + i + ".js").text()))
         `,
       },
-      run: { file: "/test.js", stdout: scripts.map(() => "function").join("\n") },
+      run: {
+        file: "/test.js",
+        stdout: scripts.map(([, code]) => (code.includes("typeof") ? "function" : "undefined")).join("\n"),
+      },
     });
   }
   itBundled("dce/DCEOfDestructuring", {
@@ -2732,6 +2739,7 @@ describe("bundler", () => {
         console.log(DROP(1))
         DROP(foo())
         DROP(1)
+        resultOfScript()
       `,
       "/identity-last.js": /* js */ `
         function DROP(x) { return [x] }
@@ -2739,12 +2747,14 @@ describe("bundler", () => {
         console.log(DROP(1))
         DROP(foo())
         DROP(1)
+        resultOfScript()
       `,
       "/identity-cross-module.js": /* js */ `
         import { DROP } from './identity-cross-module-def'
         console.log(DROP(1))
         DROP(foo())
         DROP(1)
+        resultOfScript()
       `,
       "/identity-cross-module-def.js": `export function DROP(x) { return x }`,
       "/identity-no-args.js": /* js */ `
@@ -2920,6 +2930,7 @@ describe("bundler", () => {
         DROP(1, foo())
         DROP(1)
         DROP()
+        resultOfScript()
       `,
       "/empty-comma.js": /* js */ `
         function DROP() {}
@@ -2930,21 +2941,25 @@ describe("bundler", () => {
         DROP(), DROP(), foo();
         DROP(), foo(), DROP();
         foo(), DROP(), DROP();
+        resultOfScript()
       `,
       "/empty-if-else.js": /* js */ `
         function DROP() {}
         if (foo) { let bar = baz(); bar(); bar() } else DROP();
+        resultOfScript()
       `,
       "/empty-last.js": /* js */ `
         function DROP() { return x }
         function DROP() { return }
         console.log(DROP())
         DROP()
+        resultOfScript()
       `,
       "/empty-cross-module.js": /* js */ `
         import { DROP } from './empty-cross-module-def'
         console.log(DROP())
         DROP()
+        resultOfScript()
       `,
       "/empty-cross-module-def.js": `export function DROP() {}`,
       "/empty-first.js": /* js */ `

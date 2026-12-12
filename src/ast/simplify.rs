@@ -19,6 +19,9 @@ pub trait HelperContext<'a> {
     fn must_keep_read(&self, ref_: Ref) -> bool {
         self.is_unbound(ref_)
     }
+    fn ends_script(&self, _: &E::Call) -> bool {
+        false
+    }
     fn is_only_arg(&self, ref_: Ref) -> bool;
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool;
     /// False leaves out the rules that only save bytes. `bun run` uses the others to remove dead code.
@@ -308,9 +311,11 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         // "(function() {})()" => ""
         ExprData::ECall(e) if ctx.should_mangle() && e.args.is_empty() => match e.target.data {
             ExprData::EFunction(f) if f.func.args.is_empty() && f.func.body.stmts.is_empty() => {
-                None
+                ctx.ends_script(&e).then_some(expr)
             }
-            ExprData::EArrow(f) if f.args.is_empty() && f.body.stmts.is_empty() => None,
+            ExprData::EArrow(f) if f.args.is_empty() && f.body.stmts.is_empty() => {
+                ctx.ends_script(&e).then_some(expr)
+            }
             _ => Some(expr),
         },
 

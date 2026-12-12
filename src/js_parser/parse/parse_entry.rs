@@ -1049,6 +1049,9 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.last_expr_stmt =
                 stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
+        if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
+            p.keep_last_calls(stmts);
+        }
 
         if p.options.features.react_compiler.is_enabled() {
             let rc_options = bun_react_compiler::ReactCompilerOptions {

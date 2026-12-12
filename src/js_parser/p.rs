@@ -488,6 +488,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stmt_expr_value: js_ast::ExprData,
     /// The offsets of the last top-level expression statement.
     pub(crate) last_expr_stmt: core::ops::Range<i32>,
+    /// See `keep_last_calls`. Each is the closing parenthesis.
+    pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
@@ -5401,6 +5403,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return false;
         }
         let body = match call.target.data {
+            _ if self.last_calls.contains(&call.close_paren_loc) => return true,
             js_ast::ExprData::EDot(_) => return true,
             js_ast::ExprData::EArrow(arrow) => arrow.body.stmts,
             js_ast::ExprData::EFunction(function) => function.func.body.stmts,
@@ -8373,6 +8376,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,
+            last_calls: Vec::new(),
             loop_body: null_stmt_data(),
             define,
             import_records: ImportRecordList::Owned(BumpVec::new_in(arena)), // a scan overwrites it

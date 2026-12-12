@@ -561,6 +561,7 @@ const s3OptionNames = [
   "retry",
   "acl",
   "storageClass",
+  "cacheControl",
   "type",
   "contentDisposition",
   "contentEncoding",

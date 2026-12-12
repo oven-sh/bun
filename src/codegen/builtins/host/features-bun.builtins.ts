@@ -57,6 +57,7 @@ const s3Options = [
   "accessKeyId",
   "acl",
   "bucket",
+  "cacheControl",
   "contentDisposition",
   "contentEncoding",
   "endpoint",

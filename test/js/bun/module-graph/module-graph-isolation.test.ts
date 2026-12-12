@@ -180,9 +180,15 @@ const dir = String(
       console.log(JSON.stringify({ requests, kept: objects() - before }));
       server.close();
     `,
-    "pipes-of-a-disposed-graph.mjs": `
+    "descriptors.mjs": `
       import fs from "node:fs";
-      const descriptors = () => fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+      // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+      const lasts = fd => { try { return !fs.readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+      export const descriptors = () =>
+        process.platform === "linux" ? fs.readdirSync("/proc/self/fd").filter(lasts).length : process.platform === "win32" ? 0 : fs.readdirSync("/dev/fd").length;
+    `,
+    "pipes-of-a-disposed-graph.mjs": `
+      import { descriptors } from "./descriptors.mjs";
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
       const before = descriptors();
@@ -931,7 +937,7 @@ const dir = String(
     `,
     "closes-its-files-before-it-is-disposed.mjs": `
       import fs from "node:fs";
-      const descriptors = () => fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+      import { descriptors } from "./descriptors.mjs";
       const dir = fs.mkdtempSync(import.meta.dir + "/managed-files-");
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/manages-its-files.mjs");
@@ -1226,7 +1232,7 @@ const dir = String(
     `,
     "open-files-of-a-disposed-graph.mjs": `
       import fs from "node:fs";
-      const descriptors = () => (process.platform === "win32" ? 0 : fs.readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length);
+      import { descriptors } from "./descriptors.mjs";
       const dir = fs.mkdtempSync(import.meta.dir + "/open-files-");
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");

@@ -1857,7 +1857,7 @@ export = twice;
     const lines = normalizeBunSnapshot(stdout, dir).split("\n");
     expect(lines.filter(line => line.includes("--library"))).toMatchInlineSnapshot(`
       [
-        "      --library                                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: "dist")",
+        "      --library                                        (EXPERIMENTAL) Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: "dist")",
         "  bun build --library ./src/index.ts",
       ]
     `);

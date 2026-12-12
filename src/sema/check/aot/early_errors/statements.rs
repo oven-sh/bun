@@ -1,6 +1,7 @@
 use crate::bind::Parent;
 use crate::check::explain::NO_LENGTH;
 use crate::check::*;
+use crate::hir::ImportPhase;
 
 #[derive(Copy, Clone)]
 enum BodyDeclaration {
@@ -100,11 +101,21 @@ impl Checker<'_, '_> {
                 }
             }
             StmtKind::Import(_) if hir.is_in_jsdoc(hir[s].start) => {}
-            StmtKind::Import(_) => {
+            StmtKind::Import(import) => {
                 let code = if hir.is_js { 1473 } else { 1232 };
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1147);
                 self.check_import_attribute_values(hir, file, s);
+                // To `bun run`, `source` is the name of the default import.
+                let import = &hir[import];
+                if import.phase == ImportPhase::Source {
+                    let after_source = match import.default.is_some() {
+                        true => import.default_pos,
+                        false => import.clause_end,
+                    };
+                    let at = self.span_of_token(file, after_source);
+                    self.early_grammar_error_at(at, 1005, &[Arg::Bytes(b"from")]);
+                }
             }
             StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } => {
                 let code = if hir.is_js { 1474 } else { 1233 };
@@ -269,19 +280,20 @@ impl Checker<'_, '_> {
         if !is_loop_or_with_body && !is_if_branch && !(is_strict_text && is_labeled) {
             return;
         }
-        let (keyword, is_error) = match declaration {
+        let (keyword, is_error, (start, end)) = match declaration {
             BodyDeclaration::Function(f) => (
                 "function",
                 is_loop_or_with_body
                     || is_labeled
                     || is_strict_text
                     || hir[f].flags.intersects(Flags::ASYNC | Flags::GENERATOR),
+                (hir[s].start, hir[s].loc.end),
             ),
-            BodyDeclaration::Class => ("class", true),
+            // The range of `checkClassDeclaration`, which reports the same in the walk of the file.
+            BodyDeclaration::Class => ("class", true, self.error_range_of_stmt(file, s)),
         };
         if is_error {
-            let at = (file, hir[s].start, hir[s].loc.end);
-            self.early_error_at(at, 1156, &[Arg::Text(keyword)]);
+            self.early_error_at((file, start, end), 1156, &[Arg::Text(keyword)]);
         }
     }
 

@@ -9,7 +9,7 @@ use crate::hir::{ExprId, FnBody, FnId, FnKind, ParamId, StmtKind, TypeNodeId, Ty
 use crate::local::{HashIndex, LOCAL, MaybeLocal};
 use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
-use crate::table::{ById, Frozen};
+use crate::table::{ById, Frozen, RawWord};
 use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
 use crate::util::{
     FxHashMap, FxHashSet, FxHasher, LocalVec, SharedSort, Window, Windowed, WindowedSlots, fx_hash,
@@ -533,6 +533,9 @@ pub enum Marker {
     SubForCheck,
     /// `getRestrictiveTypeParameter`: the type parameter without a constraint.
     Restrictive(TypeId),
+    /// `getDistributedTypeFromTypeParameter`: what the type parameter's name refers to inside a conditional type that
+    /// distributes over it. Its constraint is the type parameter.
+    Distributed(TypeId),
     /// `createTupleTargetType`: `typeParameters` and `thisType`. All targets share them, because only
     /// a mapper ever observes them.
     TupleElement(u32),
@@ -643,6 +646,12 @@ pub enum TypeData<'s> {
         /// for a constraint, so that two types are identical exactly where they are in tsgo.
         /// `IDENTITY` means it wasn't created for a constraint.
         for_constraint: MapperId,
+        /// `getConditionalType` deferred the type after a tail call (`getTailRecursionRoot`). The type has the root
+        /// and the type arguments that the tail call went to, and `getConditionalTypeInstantiation` stores it for
+        /// the root and the type arguments that it was called with. So it's neither what its own root has for its
+        /// type arguments nor what another call that ends there creates. This is the type that the call would
+        /// have created if it had deferred at once. `None` means there was no tail call.
+        tail_of: Option<TypeId>,
     },
     IndexedAccess {
         obj: TypeId,
@@ -909,7 +918,8 @@ pub struct Shape<'s> {
     pub created_from: Option<(TypeId, TypeId)>,
     /// The number of types `getSpreadType` had created for the same object literal before this
     /// one. `mapType` iterates over a union of named unions by its origin, which isn't the order
-    /// of `CompareTypes`.
+    /// of `CompareTypes`. The count begins at `Checker::rank_of_literal_check`, which is also the
+    /// rank of the type of a literal without a spread.
     pub spread_rank: u32,
     /// The intersection whose properties this has. It has nothing else of the intersection. The
     /// signatures and index signatures are elsewhere (see `structured_members`).
@@ -1050,6 +1060,13 @@ impl<'s> StoredShape<'s> {
             spread_rank: shape.spread_rank,
             mapper: shape.mapper,
         }
+    }
+
+    /// True for a type with the symbol of an object literal that has no outer type parameters.
+    /// `getObjectTypeInstantiation` returns such a type as it is, whatever its members mention.
+    fn is_literal_without_outer_type_params(&self) -> bool {
+        self.mapper == MapperId::IDENTITY
+            && self.symbol_declared_at.is_some_and(|it| it.2.is_some())
     }
 
     /// See `Shape::is_plain`.
@@ -1648,12 +1665,12 @@ pub mod tf {
 }
 
 bitflags::bitflags! {
-    /// The `ObjectFlags` that are derived from a type's constituents, plus five that are specific
+    /// The `ObjectFlags` that are derived from a type's constituents, plus six that are specific
     /// to this checker.
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
     pub struct ObjectFlags: u16 {
         /// It references a type parameter, so instantiation may change it. Exact, except for
-        /// `Shape::has_no_instantiable_symbol`.
+        /// `Shape::has_no_instantiable_symbol` and `Shape::is_literal_without_outer_type_params`.
         const COULD_CONTAIN_TYPE_VARIABLES = 1;
         /// Is or contains `Unresolved`.
         const HAS_UNRESOLVED = 2;
@@ -1688,13 +1705,16 @@ bitflags::bitflags! {
         /// `couldContainTypeVariables` holds. Instantiation changes it even though it references no
         /// type parameter, because `getObjectTypeInstantiation` looks it up under its own key, which
         /// has another type. The same goes for a conditional type that stores an alias, because
-        /// `getConditionalTypeInstantiation` looks it up under the key without one, and for a union
-        /// with `Provenance::has_other_instantiation`.
+        /// `getConditionalTypeInstantiation` looks it up under the key without one, for a conditional
+        /// type with `TypeData::Cond::tail_of`, and for a union with
+        /// `Provenance::has_other_instantiation`.
         const HAS_OTHER_INSTANTIATION = 256;
         /// An intersection of object types that are each their own apparent type. That covers every object type except
         /// a mapped type with type variables, which `getResolvedApparentTypeOfMappedType` may replace. They don't all
         /// have the same apparent type (`can_become_one_reference`).
         const HAS_ONLY_OWN_APPARENT_TYPES = 1024;
+        /// The type of an enum used as a value.
+        const IS_ENUM_OBJECT = 2048;
     }
 }
 
@@ -1709,11 +1729,12 @@ pub struct Provenance<'s> {
     pub origin: UnionOrigin<'s>,
     /// True if `alias` is the enum whose declared type this is (`enumType.flags |= TypeFlagsEnumLiteral`).
     pub is_enum: bool,
-    /// For a mapped type that `instantiateConstituent` created: the key under which
-    /// `getObjectTypeInstantiation` stores the result of that `instantiateMappedType`. `None` means
-    /// it's the type's own key: its type arguments and its alias. Also for a result that's a union
-    /// of such types and couldn't contain type variables, and for a mapped type that's no longer
-    /// under its key (`InstantiationKey::nesting`).
+    /// For a mapped type that isn't under its own key, its type arguments and its alias: the key under which
+    /// `getObjectTypeInstantiation` stores the result of the `instantiateMappedType` that created it. `None` means
+    /// it's the type's own key, where `getMappedTypeConstituentInstantiation` caches what it creates. It caches
+    /// nothing for a type parameter that the mapper maps, so that type has the key of the caller. Also for a result
+    /// that's a union, couldn't contain type variables and has a member with `ObjectFlags::HAS_OTHER_INSTANTIATION`,
+    /// and for a mapped type that's no longer under its key (`InstantiationKey::nesting`).
     pub stored_under: Option<InstantiationKey>,
     /// `ObjectFlagsArrayLiteral`: the clone of a type reference that `createArrayLiteralType`
     /// creates (`cloneTypeReference`), once per reference.
@@ -1743,6 +1764,8 @@ pub struct InstantiationKey {
     /// Number of `getObjectTypeInstantiation` calls with this key that were further up the stack
     /// from the one that created the type. None of them found an entry, and each assigns
     /// `instantiations[key]` when it returns, so the type that stays under the key is the one with 0.
+    /// A type that `getMappedTypeConstituentInstantiation` caches is the result of each of them, unless
+    /// one maps `any` to an array.
     pub nesting: u8,
 }
 
@@ -2303,6 +2326,8 @@ pub enum InstantiationClass {
     /// Looked up in the mapper.
     TypeParameter,
     Other,
+    /// `Marker::Distributed`: the type parameter that it's made from is looked up in the mapper.
+    DistributedTypeParameter,
 }
 
 impl InstantiationClass {
@@ -2312,6 +2337,7 @@ impl InstantiationClass {
         match number {
             0 => InstantiationClass::Unchanged,
             1 => InstantiationClass::TypeParameter,
+            3 => InstantiationClass::DistributedTypeParameter,
             _ => InstantiationClass::Other,
         }
     }
@@ -2382,6 +2408,9 @@ impl TypeRecord<'_> {
             return InstantiationClass::Unchanged;
         }
         match self.created.0 {
+            TypeData::Marker(Marker::Distributed(_)) => {
+                InstantiationClass::DistributedTypeParameter
+            }
             TypeData::TypeParam(..) | TypeData::ThisParam(_) | TypeData::Marker(_) => {
                 InstantiationClass::TypeParameter
             }
@@ -2455,7 +2484,7 @@ impl Record for TypeRecord<'_> {
 ///   counter shared by all threads would be written on every creation. Ids from different threads would also
 ///   interleave, so every table keyed by id would have cells from several threads in one cache line.
 /// - An id is final as soon as it's assigned, and doesn't reflect when its record was created. So nothing may depend on
-///   id order, which is why types are ordered by `Types::content_order`.
+///   id order, which is why types are ordered by `Types::compare_contents`.
 /// - `publish_record` keeps at most one record per key at any time, so there's nothing to merge.
 struct Interned<'s, V> {
     index: Box<WindowedSlots<&'s Session>, &'s Session>,
@@ -2575,6 +2604,7 @@ impl Bits {
     #[inline]
     fn set(&mut self, index: usize) {
         if index / 64 >= self.0.len() {
+            cold_path();
             self.0.resize(index / 64 + 1, 0);
         }
         self.0[index / 64] |= 1 << (index % 64);
@@ -2598,9 +2628,9 @@ impl<'s> PrivateBodies<'s> {
         if hir.is_js || bound.has_signature_that_names_a_local {
             return None;
         }
-        let mut ranges: Vec<(u32, u32)> = (hir.fns.iter().zip(bound.fns.iter()))
+        let mut ranges: Vec<(u32, u32)> = (hir.fns.iter().zip(0..bound.fns.len() as u32))
             // With an `exit`, control flow analysis enters the body from outside.
-            .filter(|(function, info)| function.ret.is_some() && info.exit.is_none())
+            .filter(|&(function, f)| function.ret.is_some() && bound.exit_of(FnId(f)).is_none())
             .filter_map(|(function, _)| {
                 let FnBody::Block(body) = function.body else {
                     return None;
@@ -2858,6 +2888,9 @@ pub struct OwnStore<'s> {
     may_bind: bool,
     /// Files the task has visited, indexed by `FileId`.
     visited_files: Bits,
+    /// If it's set, numbers the types as the task creates them. Ids come from several ranges.
+    #[cfg(feature = "baselines")]
+    pub(crate) creation_order: Option<std::cell::RefCell<crate::util::FxHashMap<TypeId, usize>>>,
     /// Arena of the thread that runs the task. Records and their lists are allocated from it, and
     /// the lists may be published.
     arena: &'s Arena,
@@ -2868,6 +2901,8 @@ pub struct OwnStore<'s> {
     summaries: TaskRecords<'s, Summary>,
     /// See `Summary::rank`.
     ranks: LocalVec<Rank, &'s Arena>,
+    /// `Types::serial` of each of `types`. Empty without `TypeStore::number_types`.
+    serials: LocalVec<u32, &'s Arena>,
     /// Ids the task has reserved but not used yet, by pool (`ID_POOLS`). Only used with
     /// `Sharing::Publishes`.
     ids: [Cell<Placeholders<'s>>; ID_POOLS],
@@ -2893,6 +2928,8 @@ impl<'s> OwnStore<'s> {
         summaries.layer_over(published.summaries.elements());
         OwnStore {
             arena,
+            #[cfg(feature = "baselines")]
+            creation_order: None,
             atoms: Own::new_in(arena, None),
             components: Own::new_in(arena, Some(published.components.items)),
             mappers: Own::new_in(arena, Some(published.mappers.items)),
@@ -2900,6 +2937,7 @@ impl<'s> OwnStore<'s> {
             types: Own::new_in(arena, Some(published.types.items)),
             summaries,
             ranks: LocalVec::new_in(arena),
+            serials: LocalVec::new_in(arena),
             unimported_files: Bits(Vec::new()),
             may_bind: false,
             private_bodies: FxHashMap::default(),
@@ -2937,6 +2975,8 @@ impl<'s> OwnStore<'s> {
         // Destructures every field, so adding a field without handling it here is a compile error.
         let OwnStore {
             arena: _,
+            #[cfg(feature = "baselines")]
+            creation_order,
             atoms,
             components,
             mappers,
@@ -2954,6 +2994,7 @@ impl<'s> OwnStore<'s> {
             of_visited_files,
             summaries,
             ranks,
+            serials,
         } = self;
         atoms.clear();
         components.clear();
@@ -2962,6 +3003,7 @@ impl<'s> OwnStore<'s> {
         types.clear();
         summaries.clear();
         ranks.clear();
+        serials.clear();
         unimported_files.0.clear();
         *may_bind = false;
         private_bodies.clear();
@@ -2971,6 +3013,8 @@ impl<'s> OwnStore<'s> {
         *ids = Default::default();
         *published = Default::default();
         visited_files.0.clear();
+        #[cfg(feature = "baselines")]
+        creation_order.take();
         for records in of_visited_files {
             records.clear();
         }
@@ -2981,6 +3025,8 @@ impl<'s> OwnStore<'s> {
     pub(crate) fn is_like_new(&self) -> bool {
         let OwnStore {
             arena: _,
+            #[cfg(feature = "baselines")]
+            creation_order,
             atoms,
             components,
             mappers,
@@ -2998,6 +3044,7 @@ impl<'s> OwnStore<'s> {
             of_visited_files,
             summaries,
             ranks,
+            serials,
         } = self;
         let has_no_ids = |ids: &Cell<Placeholders<'s>>| {
             let taken = ids.take();
@@ -3005,6 +3052,10 @@ impl<'s> OwnStore<'s> {
             ids.set(taken);
             is_empty
         };
+        #[cfg(feature = "baselines")]
+        if creation_order.is_some() {
+            return false;
+        }
         atoms.is_like_new()
             && components.is_like_new()
             && mappers.is_like_new()
@@ -3012,6 +3063,7 @@ impl<'s> OwnStore<'s> {
             && types.is_like_new()
             && summaries.len() == 0
             && ranks.len() == 0
+            && serials.len() == 0
             && unimported_files.0.is_empty()
             && !may_bind
             && private_bodies.is_empty()
@@ -3043,10 +3095,6 @@ impl<'s> OwnStore<'s> {
             self.private_bodies.insert(file, bodies);
             self.may_bind = true;
         }
-    }
-
-    pub(crate) fn has_private_bodies(&self, file: FileId) -> bool {
-        self.private_bodies.contains_key(&file)
     }
 
     #[inline(never)]
@@ -3394,6 +3442,15 @@ pub struct TypeStore<'s> {
     /// Id ranges that tasks have returned, by pool, for `reserve_ids` to hand out again. The lock
     /// is also held while new ids are reserved.
     spare_ids: Guarded<[Vec<Placeholders<'s>>; ID_POOLS]>,
+    /// See `number_types`.
+    serials: Option<&'s Serials<'s>>,
+}
+
+/// See `Types::serial`.
+struct Serials<'s> {
+    next: AtomicU32,
+    of_published: ById<TypeId, RawWord, Frozen, &'s Session>,
+    has_bound_types: AtomicBool,
 }
 
 /// Number of types a task had created at some point, task-local and published. See
@@ -3467,7 +3524,7 @@ impl TypeId {
     /// Returns the id as a number, for set operations: sort to deduplicate, binary search for
     /// membership. The id types don't implement `Ord`, so that nothing depends on id order by
     /// accident, because which of two types gets the lower id depends on timing. To order types, use
-    /// `Types::content_order`.
+    /// `Types::compare_contents`.
     #[inline]
     pub fn arrival_order(self) -> u32 {
         self.0
@@ -3487,8 +3544,14 @@ impl TypeId {
     #[inline]
     pub fn plain(self) -> TypeId {
         match self {
-            TypeId::MISSING | TypeId::UNDEFINED_WIDENING => TypeId::UNDEFINED,
-            TypeId::NULL_WIDENING => TypeId::NULL,
+            TypeId::MISSING | TypeId::UNDEFINED_WIDENING => {
+                cold_path();
+                TypeId::UNDEFINED
+            }
+            TypeId::NULL_WIDENING => {
+                cold_path();
+                TypeId::NULL
+            }
             ty => ty,
         }
     }
@@ -3559,6 +3622,7 @@ impl<'s> TypeStore<'s> {
             has_unresolved_names: AtomicBool::new(false),
             texts,
             spare_ids: Guarded::default(),
+            serials: None,
         };
         // The identity mapper comes first, because a type's flags include its mapper's.
         let no_pairs = MapperRecord::new(Mapping::empty(), ObjectFlags::empty());
@@ -3631,6 +3695,20 @@ impl<'s> TypeStore<'s> {
         self.mappers.start_publishing();
         self.sigs.start_publishing();
         self.types.start_publishing();
+    }
+
+    /// Gives every type that a task creates a `Types::serial`. Call it before the first task.
+    pub fn number_types(&mut self) {
+        self.serials = Some(self.session.arena().alloc(Serials {
+            next: AtomicU32::new(1),
+            of_published: ById::new_in(self.session),
+            has_bound_types: AtomicBool::new(false),
+        }));
+    }
+
+    /// True once a bound type has a `Types::serial`. The next task creates it again, after published types that were newer.
+    pub fn has_numbered_bound_types(&self) -> bool {
+        (self.serials).is_some_and(|serials| serials.has_bound_types.load(Ordering::Relaxed))
     }
 
     fn shares_records(&self) -> bool {
@@ -3993,6 +4071,12 @@ impl<'p, 's> Types<'p, 's> {
         let class = class_of_type(&created.0);
         let home = self.destination_of(Kind::Type, class, &created, is_bound);
         let (record, object_flags) = self.new_record(created, home.id(own_id));
+        #[cfg(feature = "baselines")]
+        if let Some(order) = &self.own.creation_order {
+            cold_path();
+            let count = order.borrow().len();
+            order.borrow_mut().insert(record.id, count);
+        }
         let summary = record.summary(object_flags, |member| self.member_flags_and_more(member));
         let is_unresolved_name = matches!(record.created.0, TypeData::UnresolvedName { .. });
         match &home {
@@ -4012,7 +4096,41 @@ impl<'p, 's> Types<'p, 's> {
                 }
             }
         }
+        if let Some(serials) = self.published.serials {
+            self.assign_serial(serials, record.id, is_bound);
+        }
         (record, home)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn assign_serial(&self, serials: &Serials<'s>, id: TypeId, is_bound: bool) {
+        if is_bound {
+            serials.has_bound_types.store(true, Ordering::Relaxed);
+        }
+        let serial = serials.next.fetch_add(1, Ordering::Relaxed);
+        if id.is_local() {
+            let index = self.own.serials.push(serial);
+            debug_assert_eq!(index | LOCAL, id.0);
+        } else {
+            serials.of_published.insert(id, RawWord(serial));
+        }
+    }
+
+    /// `Type.id`, which unlike a `TypeId` follows the order of creation. `None` for a constant, and without
+    /// `TypeStore::number_types`.
+    pub fn serial(&self, id: TypeId) -> Option<u32> {
+        let serials = self.published.serials?;
+        match id.is_local() {
+            true => Some(*self.own.serials.get(id.0 & !LOCAL)),
+            false => Some(serials.of_published.get(&id)?.0),
+        }
+    }
+
+    /// True for a type of `TypeStore::publish_constant`, which is older than every type that a task creates.
+    #[inline]
+    pub fn is_constant(&self, id: TypeId) -> bool {
+        id.0 < self.published.types.first_published_id
     }
 
     /// `Type.flags`
@@ -4116,7 +4234,10 @@ impl<'p, 's> Types<'p, 's> {
             }
             TypeData::ThisParam(_)
             | TypeData::Marker(
-                Marker::Restrictive(_) | Marker::TupleElement(_) | Marker::TupleThis,
+                Marker::Restrictive(_)
+                | Marker::Distributed(_)
+                | Marker::TupleElement(_)
+                | Marker::TupleThis,
             ) => ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES,
             TypeData::Marker(_) => {
                 ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_MARKER
@@ -4172,8 +4293,15 @@ impl<'p, 's> Types<'p, 's> {
                 }
                 flags
             }
-            TypeData::Cond { mapper, .. } => {
-                (self.mapper_flags(*mapper)).difference(ObjectFlags::PROPAGATING_FLAGS)
+            TypeData::Cond {
+                mapper, tail_of, ..
+            } => {
+                let mut flags =
+                    (self.mapper_flags(*mapper)).difference(ObjectFlags::PROPAGATING_FLAGS);
+                if tail_of.is_some() {
+                    flags |= ObjectFlags::HAS_OTHER_INSTANTIATION;
+                }
+                flags
             }
             TypeData::Synth(shape) => {
                 let is_plain = matches!(
@@ -4235,6 +4363,12 @@ impl<'p, 's> Types<'p, 's> {
                 }
                 if shape.has_no_instantiable_symbol() {
                     flags.remove(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
+                }
+                if shape.is_literal_without_outer_type_params() {
+                    flags.remove(
+                        ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES
+                            | ObjectFlags::HAS_OTHER_INSTANTIATION,
+                    );
                 }
                 flags
             }
@@ -4424,7 +4558,15 @@ impl<'p, 's> Types<'p, 's> {
                 flags |= ObjectFlags::CONTAINS_OBJECT_OR_ARRAY_LITERAL;
             }
         }
-        // Unlike the other flags, these two aren't propagated from the type's constituents.
+        // Unlike the other flags, these three aren't propagated from the type's constituents.
+        let is_enum_object = matches!(
+            data,
+            TypeData::Anon {
+                origin: Origin::EnumObject(_),
+                ..
+            }
+        );
+        flags.set(ObjectFlags::IS_ENUM_OBJECT, is_enum_object);
         flags.set(ObjectFlags::MAY_BE_REDUCED, may_be_reduced);
         flags.set(
             ObjectFlags::HAS_ONLY_OWN_APPARENT_TYPES,
@@ -4575,7 +4717,7 @@ impl<'p, 's> Types<'p, 's> {
         last
     }
 
-    /// The order used where tsgo compares ids: the final tie-break of `CompareTypes`, and the swap of an identity
+    /// The order used where tsgo compares ids and any order will do, such as the swap of an identity
     /// comparison in `getRelationKey`. Orders types by `Rank`: height, then last syntax, then hash. The result depends
     /// only on the program, whereas id order depends on which task created what first. It's a total order, because two
     /// types with equal ranks are ordered by `compare_contents`.
@@ -4590,27 +4732,31 @@ impl<'p, 's> Types<'p, 's> {
             .then_with(|| self.compare_contents(a, b))
     }
 
-    /// Compares the written-out keys of `a` and `b` item by item. Where both keys mention a type, those types are
-    /// compared with `content_order`. Their heights are lower than `a`'s and `b`'s, so the recursion terminates. Two
-    /// keys that are equal throughout are the same key, and a task sees only one type per key.
+    /// The final tie-break of `CompareTypes`: height, then last syntax, then the first item in which the written-out keys
+    /// differ. The hash that `content_order` uses changes with the number of unrelated files and nodes, and this order
+    /// decides which of two mutual subtypes stays in a union.
     #[cold]
-    fn compare_contents(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
-        let (x, y) = (self.written_key(a), self.written_key(b));
-        let mut order = x.len().cmp(&y.len());
-        for pair in x.iter().zip(&y) {
-            if order.is_ne() {
-                break;
+    pub fn compare_contents(&self, mut a: TypeId, mut b: TypeId) -> std::cmp::Ordering {
+        // The types that a key mentions have a lower height, so this ends.
+        loop {
+            let (x, y) = (self.rank(a), self.rank(b));
+            let order = (x.height, x.last_syntax).cmp(&(y.height, y.last_syntax));
+            if order.is_ne() || a == b {
+                return order;
             }
-            order = match pair {
-                (KeyItem::Word(x), KeyItem::Word(y)) => x.cmp(y),
-                (KeyItem::Type(x), KeyItem::Type(y)) => self.content_order(*x, *y),
-                (KeyItem::Word(_), KeyItem::Type(_)) => std::cmp::Ordering::Less,
-                (KeyItem::Type(_), KeyItem::Word(_)) => std::cmp::Ordering::Greater,
+            let (x, y) = (self.written_key(a), self.written_key(b));
+            if x.len() != y.len() {
+                return x.len().cmp(&y.len());
+            }
+            (a, b) = match x.iter().zip(&y).find(|it| it.0 != it.1) {
+                Some((KeyItem::Type(x), KeyItem::Type(y))) => (*x, *y),
+                Some((KeyItem::Word(x), KeyItem::Word(y))) => return x.cmp(y),
+                Some((KeyItem::Word(_), KeyItem::Type(_))) => return std::cmp::Ordering::Less,
+                Some((KeyItem::Type(_), KeyItem::Word(_))) => return std::cmp::Ordering::Greater,
+                // A task sees only one type per key. The ids keep this a total order if it doesn't.
+                None => return a.0.cmp(&b.0),
             };
         }
-        // Equal keys shouldn't reach this point. The id tie-break keeps this a total order if they
-        // do.
-        order.then_with(|| a.0.cmp(&b.0))
     }
 
     fn written_key(&self, id: TypeId) -> Vec<KeyItem> {
@@ -4686,6 +4832,7 @@ impl<'p, 's> Types<'p, 's> {
         if let Some((value, known)) = literal
             && !id.is_local()
         {
+            cold_path();
             known.insert(value, id);
         }
         id
@@ -4719,6 +4866,7 @@ impl<'p, 's> Types<'p, 's> {
                 TypeData::StringLit { .. } | TypeData::BigIntLit { .. }
             )
         {
+            cold_path();
             return self.intern(data.clone_in(self.own.arena));
         }
         let spread = spread_in_window(&key);
@@ -4863,7 +5011,10 @@ impl<'p, 's> Types<'p, 's> {
         loop {
             match self.sig(sig) {
                 SigData::WithReturn { sig: inner, .. } => sig = *inner,
-                SigData::Synth(SynthSig { of, .. }) if !of.is_empty() => sig = of[0],
+                SigData::Synth(SynthSig { of, .. }) if !of.is_empty() => {
+                    cold_path();
+                    sig = of[0];
+                }
                 _ => return sig,
             }
         }
@@ -4878,6 +5029,7 @@ impl<'p, 's> Types<'p, 's> {
         if let SigData::WithReturn { sig, .. } = &mut data
             && let SigData::WithReturn { sig: inner, .. } = self.sig(*sig)
         {
+            cold_path();
             *sig = *inner;
         }
         SigId(intern_record(
@@ -4996,6 +5148,29 @@ impl<'p, 's> Types<'p, 's> {
             .binary_search_by_key(&param.arrival_order(), |p| p.0.arrival_order())
             .ok()
             .map(|i| mapping[i].1)
+    }
+
+    /// `getNonDistributedTypeParameter`
+    #[inline]
+    pub fn non_distributed(&self, ty: TypeId) -> TypeId {
+        match *self.get(ty) {
+            TypeData::Marker(Marker::Distributed(of)) => of,
+            _ => ty,
+        }
+    }
+
+    /// `getMappedType`. A declared type has a mapper here that maps each of its outer type parameters to itself, where
+    /// tsgo has none and `instantiateType` returns the type unchanged. A mapper that isn't nil in tsgo and still maps
+    /// each of them to itself has a pair for a distributed type parameter: `Checker::identity_instantiation_mapper`.
+    pub fn mapped_type(&self, id: MapperId, param: TypeId) -> TypeId {
+        let TypeData::Marker(Marker::Distributed(of)) = *self.get(param) else {
+            return self.map(id, param).unwrap_or(param);
+        };
+        match self.map(id, of) {
+            Some(mapped) if mapped != of => mapped,
+            _ if self.mapping(id).iter().all(|pair| pair.0 == pair.1) => param,
+            _ => of,
+        }
     }
 
     /// Returns `keyType` of `prop` if `prop` is a mapped type's property that stores the key in `Prop::name_type`
@@ -5376,6 +5551,7 @@ follow_enum!(Marker {
     Marker::SuperForCheck => (),
     Marker::SubForCheck => (),
     Marker::Restrictive(a) => (a),
+    Marker::Distributed(a) => (a),
     Marker::TupleElement(a) => (a),
     Marker::TupleThis => (),
 });
@@ -5401,7 +5577,7 @@ follow_enum!(TypeData<'_> {
     TypeData::Fns { decls, mapper } => (decls, mapper),
     TypeData::Synth(a) => (a),
     TypeData::ReverseMapped { source, mapped, of } => (source, mapped, of),
-    TypeData::Cond { file, node, mapper, distributed_over, for_constraint } => (file, node, mapper, distributed_over, for_constraint),
+    TypeData::Cond { file, node, mapper, distributed_over, for_constraint, tail_of } => (file, node, mapper, distributed_over, for_constraint, tail_of),
     TypeData::IndexedAccess { obj, index, undefined } => (obj, index, undefined),
     TypeData::Keyof(a) => (a),
     TypeData::Substitution { base, constraint } => (base, constraint),
@@ -5467,7 +5643,7 @@ impl Follow for ConstructedBy {
     }
 }
 
-/// `Rank::content` hashes the fields in the order they're visited, so that order decides how types are sorted.
+/// `Types::compare_contents` compares the fields in the order they're visited, so that order decides how types are sorted.
 impl Follow for StoredShape<'_> {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         let StoredShape {
@@ -5754,7 +5930,7 @@ clone_in_enum!(TypeData {
     Fns { decls, mapper },
     Synth(a),
     ReverseMapped { source, mapped, of },
-    Cond { file, node, mapper, distributed_over, for_constraint },
+    Cond { file, node, mapper, distributed_over, for_constraint, tail_of },
     IndexedAccess { obj, index, undefined },
     Keyof(a),
     Substitution { base, constraint },
@@ -6236,6 +6412,7 @@ impl Visitor for Ranking<'_, '_> {
 }
 
 /// One item of a type's written-out key, for `Types::compare_contents`.
+#[derive(PartialEq)]
 enum KeyItem {
     Word(u64),
     Type(TypeId),
@@ -6274,11 +6451,11 @@ impl Visitor for KeyWriter<'_, '_> {
     fn components(&mut self, id: ComponentsId) {
         self.types.components(id).visit(self);
     }
-    /// Pairs are stored in type parameter id order, so they're re-sorted by `content_order`.
+    /// Pairs are stored in type parameter id order, so they're re-sorted by `compare_contents`.
     fn mapper(&mut self, id: MapperId) {
         let types = self.types;
         let mut pairs = types.mapping(id).to_vec();
-        pairs.shared_sort_by_as_go(|x, y| types.content_order(x.0, y.0));
+        pairs.shared_sort_by_as_go(|x, y| types.compare_contents(x.0, y.0));
         pairs.visit(self);
     }
     fn sig(&mut self, id: SigId) {
@@ -6614,7 +6791,7 @@ mod tests {
                 || types.intern(TypeData::Keyof(TypeId::NUMBER)),
             )
         }
-        let [inner_order, _] = orders_of(|types, _, is_reversed| inner(types, is_reversed));
+        let [_, inner_order] = orders_of(|types, _, is_reversed| inner(types, is_reversed));
         let [_, by_keys] = orders_of(|types, _, is_reversed| {
             let (a, b) = inner(types, is_reversed);
             both(

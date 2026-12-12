@@ -882,7 +882,7 @@ impl<'a, 't> Walk<'a, 't> {
             }
             ExprKind::Array(all)
             | ExprKind::Template { exprs: all }
-            | ExprKind::ImportCall { args: all } => self.walk_all(all, at),
+            | ExprKind::ImportCall { args: all, .. } => self.walk_all(all, at),
             ExprKind::Dot { obj: it, .. }
             | ExprKind::Unary { operand: it, .. }
             | ExprKind::Spread(it)

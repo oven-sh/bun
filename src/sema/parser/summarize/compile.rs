@@ -121,6 +121,7 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
             false => JsDoc::Ignored,
         },
         attach_comments: false,
+        is_before_typescript_7_1: false,
         compiles: true,
         reads_as_bun_run: true,
         accepts_legacy_octal: options.accepts_legacy_octal,

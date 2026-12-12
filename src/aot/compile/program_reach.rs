@@ -2124,7 +2124,7 @@ impl<'a, 's> FileScan<'a, 's> {
 
     fn is_import_call_with_options(&self, site: &ImportSite) -> bool {
         let call = site.kind.call().map(|call| self.hir[call].kind);
-        matches!(call, Some(ExprKind::ImportCall { args }) if args.len() > 1)
+        matches!(call, Some(ExprKind::ImportCall { args, .. }) if args.len() > 1)
     }
 
     /// A type that isn't known until the program runs gives the module that another import has made of the file with that type.

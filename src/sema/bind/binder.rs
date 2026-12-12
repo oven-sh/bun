@@ -123,6 +123,7 @@ impl Table {
             self.few.push((name, symbol));
             return None;
         }
+        cold_path();
         let mut many = Box::new(spare.pop().unwrap_or_default());
         for entry in self.few.drain(..) {
             many.insert(entry.0, entry.1);
@@ -164,7 +165,7 @@ impl Table {
         }
     }
 
-    /// In no particular order.
+    /// In insertion order. A name that gets another symbol keeps its place.
     fn iter(&self) -> impl Iterator<Item = (&Atom, &SymbolId)> {
         self.entries().iter().map(|entry| (&entry.0, &entry.1))
     }
@@ -345,6 +346,8 @@ pub(super) struct Binder<'f, 's> {
     type_literal_depth: u32,
     /// Same for conditional types.
     conditional_type_depth: u32,
+    /// The nodes being bound are in the type arguments of an import type.
+    is_in_import_type_arguments: bool,
     /// The function whose parameters are being visited, with no node in between that
     /// `requiresScopeChangeWorker` doesn't descend into.
     scope_change_of: FnId,
@@ -447,6 +450,7 @@ impl<'f, 's> Binder<'f, 's> {
             by_alias: false,
             type_literal_depth: 0,
             conditional_type_depth: 0,
+            is_in_import_type_arguments: false,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
@@ -463,6 +467,7 @@ impl<'f, 's> Binder<'f, 's> {
         fill(&mut b.expr_symbol, f.exprs.len(), SymbolId::NONE);
         fill(&mut b.expr_parent, f.exprs.len(), PackedParent::default());
         fill(&mut b.expr_flow, f.exprs.len(), UNREACHABLE);
+        fill(&mut b.context_sensitive, f.exprs.len().div_ceil(64), 0);
         fill(&mut b.stmt_parent, f.stmts.len(), PackedParent::default());
         fill(&mut b.stmt_scope, f.stmts.len(), ScopeId::NONE);
         fill(&mut b.stmt_flow, f.stmts.len(), UNREACHABLE);
@@ -777,7 +782,10 @@ impl<'f, 's> Binder<'f, 's> {
         let f = self.f;
         let is_private = match decl {
             Decl::Member(it) => matches!(f[it].key, PropKey::Private(_)),
-            Decl::EnumMember(it) => is_private_name_at(f, f[it].pos),
+            Decl::EnumMember(it) => {
+                cold_path();
+                is_private_name_at(f, f[it].pos)
+            }
             _ => false,
         };
         if is_private {
@@ -879,6 +887,7 @@ impl<'f, 's> Binder<'f, 's> {
                     self.tables[table.idx()].insert_absent(name, symbol, &mut self.spare_names);
                 }
                 if is_replaceable_by_method {
+                    cold_path();
                     self.b.symbols[symbol.idx()].flags |= replaceable;
                 }
                 symbol
@@ -914,12 +923,14 @@ impl<'f, 's> Binder<'f, 's> {
             }
         };
         if is_computed_name == IsComputedName::Yes {
+            cold_path();
             self.b.computed_symbols.push((table, symbol));
         }
         self.add_declaration_to_symbol(symbol, decl, includes);
         let there = &mut self.b.symbols[symbol.idx()];
         // A symbol with any declaration other than `export { a as b }` is in scope.
         if existing == Some(symbol) {
+            cold_path();
             there.flags.remove(SymFlags::EXPORT_ONLY);
         }
         if there.parent.is_none() {
@@ -1085,18 +1096,31 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// True if `m` is a `module "m" { }` or a `global { }` that is a statement of a script. The
+    /// body of a label or of an `if` isn't a statement of the file, though it has the file's scope.
+    fn is_ambient_module_of_script(&self, m: ModuleId) -> bool {
+        let name = self.f[m].name;
+        !matches!(name, ModuleName::Ident(_))
+            && !self.f.is_module_for(name)
+            && matches!(self.b.parent_of_stmt(self.f[m].stmt), Parent::File)
+    }
+
     /// `collectModuleReferences`: records the module specifier of an import or export statement if
-    /// it gets resolved. That's the case at the top level of the file and inside an ambient module
-    /// declared by a script. Module augmentations and namespaces aren't visited.
-    fn statement_specifier(&mut self, spec: Atom) {
-        let scope = self.declaration_scope();
-        if matches!(self.b.scopes[scope.idx()].kind, ScopeKind::File) {
-            self.specifier(spec);
-        } else if spec.is_some()
-            && let Some(m) = self.enclosing_ambient_module(scope)
-            && (self.f[m].flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration)
-        {
-            self.b.ambient_specifiers.push(spec);
+    /// it gets resolved. That's the case for a statement of the file itself and for a statement of
+    /// an ambient module that a script declares. `parent` is the parent of the statement. The body
+    /// of another statement, module augmentations and namespaces aren't visited.
+    fn statement_specifier(&mut self, spec: Atom, parent: Parent) {
+        match parent {
+            Parent::File => self.specifier(spec),
+            Parent::Module(m)
+                if spec.is_some()
+                    && self.is_ambient_module_of_script(m)
+                    && (self.f[m].flags.contains(Flags::AMBIENT)
+                        || self.f.kind == FileKind::Declaration) =>
+            {
+                self.b.ambient_specifiers.push(spec);
+            }
+            _ => {}
         }
     }
 
@@ -2073,8 +2097,14 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `Resolve` for the value `name`, limited to what the file declares. Runs once everything is
-    /// declared. Returns `None` for `argumentsSymbol`.
-    fn resolve(&self, mut scope: ScopeId, name: Atom) -> Option<SymbolId> {
+    /// declared. Returns `None` for `argumentsSymbol`. If the search continues outside of a namespace or an enum,
+    /// `innermost_namespace` is set to the scope of the first one.
+    fn resolve(
+        &self,
+        mut scope: ScopeId,
+        name: Atom,
+        innermost_namespace: &mut ScopeId,
+    ) -> Option<SymbolId> {
         let (b, tables) = (&self.b, &self.tables);
         // `lastLocation`: the kind of the scope the search has just left.
         let mut from = ScopeKind::Block;
@@ -2099,6 +2129,7 @@ impl<'f, 's> Binder<'f, 's> {
                     tables[b.scopes[b.fns[constructor.idx()].scope.idx()].locals.idx()].get(name)
                 && b.symbols[local.idx()].flags.intersects(SymFlags::VALUE)
             {
+                cold_path();
                 return Some(SymbolId::NONE);
             }
             // `meaning&ast.SymbolFlagsType`: a class's or interface's type parameter shares one
@@ -2153,6 +2184,7 @@ impl<'f, 's> Binder<'f, 's> {
                     _ => (SymFlags::VALUE | SymFlags::ALIAS) & SymFlags::MODULE_MEMBER,
                 })
             {
+                cold_path();
                 return Some(symbol);
             }
             // A method's or accessor's name is its child, so its locals are searched. From there
@@ -2166,6 +2198,7 @@ impl<'f, 's> Binder<'f, 's> {
                 && !(b.symbols[symbol.idx()].flags & SymFlags::VALUE)
                     .intersects(SymFlags::TYPE | SymFlags::FUNCTION_SCOPED_VARIABLE)
             {
+                cold_path();
                 self.has_signature_that_names_a_local.set(true);
                 return Some(symbol);
             }
@@ -2174,6 +2207,11 @@ impl<'f, 's> Binder<'f, 's> {
                 && b.has_arguments(self.f, f)
             {
                 return None;
+            }
+            if innermost_namespace.is_none()
+                && matches!(s.kind, ScopeKind::Module(_) | ScopeKind::Enum(_))
+            {
+                *innermost_namespace = scope;
             }
             from = s.kind;
             scope = s.parent;
@@ -2262,7 +2300,8 @@ impl<'f, 's> Binder<'f, 's> {
             return self.b.arguments_objects.binary_search(&e).is_ok();
         }
         let scope = self.scope_of_name(node);
-        let Some(symbol) = self.resolve(scope, known::arguments) else {
+        let mut innermost_namespace = ScopeId::NONE;
+        let Some(symbol) = self.resolve(scope, known::arguments, &mut innermost_namespace) else {
             return true;
         };
         self.b
@@ -2358,7 +2397,7 @@ impl<'f, 's> Binder<'f, 's> {
         // Resolves names, now that everything is declared.
         let idents = std::mem::take(&mut self.idents);
         let has_jsx = !self.f.jsx.is_empty();
-        let mut recently_resolved = [(ScopeId::NONE, Atom::NONE, None); 256];
+        let mut recently_resolved = [(ScopeId::NONE, Atom::NONE, None, ScopeId::NONE); 256];
         for &(expr, scope) in &idents {
             let ExprKind::Ident(name) = self.f[expr].kind else {
                 continue;
@@ -2372,8 +2411,11 @@ impl<'f, 's> Binder<'f, 's> {
             let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
             let recent = &mut recently_resolved[slot];
             if (recent.0, recent.1) != (scope, name) {
-                *recent = (scope, name, self.resolve(scope, name));
+                let mut innermost_namespace = ScopeId::NONE;
+                let symbol = self.resolve(scope, name, &mut innermost_namespace);
+                *recent = (scope, name, symbol, innermost_namespace);
             }
+            let innermost_namespace = recent.3;
             let Some(symbol) = recent.2 else {
                 self.b.arguments_objects.push(expr);
                 continue;
@@ -2386,6 +2428,10 @@ impl<'f, 's> Binder<'f, 's> {
                 && self.is_intrinsic_jsx_identifier(expr)
             {
                 continue;
+            }
+            if symbol.is_some() && innermost_namespace.is_some() {
+                cold_path();
+                (self.b.idents_out_of_namespaces).push((expr, innermost_namespace));
             }
             if symbol.is_none() {
                 self.b.free_idents.push((expr, scope));
@@ -2417,8 +2463,12 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.lists_assignment_patterns = true;
         self.b.unchecked_exprs.sort_numbers();
         self.b.unchecked_types.sort_numbers();
+        self.b.resolved_on_demand.sort_numbers();
         self.b.free_idents.sort_by_number(|f| f.0);
+        self.b.yields.sort_by_number(|it| it.0);
+        self.b.exits.sort_by_number(|it| it.0);
         self.b.alias_idents.sort_by_number(|a| a.0);
+        (self.b.idents_out_of_namespaces).sort_by_number(|it| it.0);
         self.b.arguments_objects.sort_numbers();
         // `checkUnmatchedJSDocParameters`: a function that refers to `arguments` is checked less
         // strictly.
@@ -2446,31 +2496,11 @@ impl<'f, 's> Binder<'f, 's> {
         self.b
             .entries
             .reserve_exact(self.tables.iter().map(|table| table.len()).sum());
-        let mut large_entry_count = 0;
         for table in &self.tables {
-            let start = self.b.entries.len();
-            let mut is_sorted = true;
-            let mut previous = SymbolId(0);
-            for &entry in table.entries() {
-                is_sorted &= previous <= entry.1;
-                previous = entry.1;
-                self.b.entries.push(entry);
-            }
-            // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
-            // on the order in which a hash map yields its entries.
-            if !is_sorted {
-                self.b.entries[start..].sort_short_by_number(|e| e.1);
-            }
-            debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
-            let len = table.len();
-            if len > BoundBuilder::SCANNED {
-                large_entry_count += len;
-            }
-            self.b.tables.push((start as u32, len as u32));
+            self.b.entries.extend_from_slice(table.entries());
+            self.b.tables.push(self.b.entries.len() as u32);
         }
-        self.b.large_tables.reserve(large_entry_count);
-        let large_entries = large_table_entries(&self.b.tables, &self.b.entries);
-        self.b.large_tables.extend(large_entries);
+        fill_name_slots(&self.b.tables, &self.b.entries, &mut self.b.name_slots);
         debug_assert_eq!(
             self.b.nested_names,
             nested_names_of(&self.b.scopes, &self.b.tables, &self.b.entries)
@@ -2495,13 +2525,16 @@ impl<'f, 's> Binder<'f, 's> {
         ) = measure_flow(&self.b.flow, &self.b.flow_edges, &self.b.flow_shared);
         // `collectExternalModuleReferences`
         let uses = self.f.specifier_uses.iter();
-        let dynamic = uses.filter(|u| u.kind.is_dynamic() && u.spec.is_some());
+        let dynamic =
+            uses.filter(|u| u.kind.is_dynamic() && !u.kind.is_source_phase() && u.spec.is_some());
         let mut dynamic: Vec<(u32, Atom)> = dynamic.map(|u| (u.pos, u.spec)).collect();
         dynamic.sort_by_number(|dynamic| dynamic.0);
         let dynamic = dynamic.iter().map(|dynamic| dynamic.1);
         self.b.specifiers.extend(dynamic);
-        let mut seen =
-            crate::util::FxHashSet::with_capacity_and_hasher(self.b.specifiers.len(), FxBuild);
+        let mut seen = crate::util::FxHashSet::with_capacity_and_hasher(
+            self.b.specifiers.len(),
+            crate::util::FxBuild,
+        );
         self.b.specifiers.retain(|s| seen.insert(*s));
         if !self.b.ambient_specifiers.is_empty() {
             self.b.ambient_specifiers.retain(|s| seen.insert(*s));
@@ -2650,11 +2683,9 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.interface_scope[interface.idx()] =
                     self.push_scope(ScopeKind::Interface(interface), SymbolId::NONE);
                 self.type_params(i.type_params, FnId::NONE);
-                for t in self.f.ids(i.extends) {
-                    self.ty(t);
-                }
+                self.heritage_types(i.extends);
                 let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-                self.tys(i.other_heritage);
+                self.heritage_types(i.other_heritage);
                 self.is_unchecked = was_unchecked;
                 self.members(i.members, MemberOwner::Interface(interface));
                 self.pop_scope();
@@ -2702,7 +2733,7 @@ impl<'f, 's> Binder<'f, 's> {
                     );
                     self.b.enum_member_owner[m.idx()] = e;
                     if self.f[m].computed_name.is_some() {
-                        self.unchecked_expr(self.f[m].computed_name, Parent::EnumInit(m));
+                        self.expr(self.f[m].computed_name, Parent::EnumInit(m));
                     }
                     if self.f[m].init.is_some() {
                         self.expr(self.f[m].init, Parent::EnumInit(m));
@@ -2712,7 +2743,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             StmtKind::Module(m) => {
                 let outside = self.returns.len();
-                self.module(m);
+                self.module(m, parent);
                 // `forEachReturnStatement` doesn't visit a namespace.
                 self.returns.truncate(outside);
             }
@@ -2871,7 +2902,16 @@ impl<'f, 's> Binder<'f, 's> {
             StmtKind::Import(import) => {
                 let i = &self.f[import];
                 self.b.import_scope[import.idx()] = self.scope;
-                self.statement_specifier(i.spec);
+                // `resolveImportsAndModuleAugmentations` skips the specifier of a source phase import.
+                if i.phase != ImportPhase::Source {
+                    self.statement_specifier(i.spec, parent);
+                } else if i.default.is_some() {
+                    let flags = SymFlags::FUNCTION_SCOPED_VARIABLE | SymFlags::TRANSIENT;
+                    let target = self.new_symbol(flags, i.default);
+                    let declarations = &mut self.b.symbols[target.idx()].decls;
+                    declarations.push(Decl::ImportDefault(import));
+                    self.b.source_phase_targets.push((import, target));
+                }
                 let (alias, excludes) = (SymFlags::ALIAS, SymFlags::ALIAS_EXCLUDES);
                 let default = i.default.is_some().then_some(Decl::ImportDefault(import));
                 let namespace = i
@@ -2886,7 +2926,7 @@ impl<'f, 's> Binder<'f, 's> {
             StmtKind::ImportEquals(import) => {
                 let i = &self.f[import];
                 if let ImportEqualsTarget::Require(spec) = i.target {
-                    self.statement_specifier(spec);
+                    self.statement_specifier(spec, parent);
                 }
                 // `checkExternalImportOrExportDeclaration` reports it (1141) and doesn't check it.
                 if i.expression.is_some() {
@@ -2901,7 +2941,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             StmtKind::ExportNamed(export) => {
                 let e = &self.f[export];
-                self.statement_specifier(e.spec);
+                self.statement_specifier(e.spec, parent);
                 self.b.export_scope[export.idx()] = self.scope;
                 for spec in e.items.iter() {
                     self.declare_symbol_and_add_to_symbol_table(
@@ -2913,7 +2953,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // `bindExportDeclaration`
             StmtKind::ExportStar { spec, alias, .. } => {
-                self.statement_specifier(spec);
+                self.statement_specifier(spec, parent);
                 let (decl, flags) = (
                     Decl::ExportStarAs(id),
                     SymFlags::ALIAS | SymFlags::EXPORT_ONLY,
@@ -2958,14 +2998,11 @@ impl<'f, 's> Binder<'f, 's> {
                 self.b.expr_scope.insert(e, self.scope);
             }
             StmtKind::ExportAsNamespace(name) => {
-                // `bindNamespaceExportDeclaration`: only at the top level of a declaration file
-                // that is a module.
+                // `bindNamespaceExportDeclaration`: only a statement of a declaration file that is
+                // a module.
                 if self.f.kind == FileKind::Declaration
                     && self.f.has_module_syntax
-                    && matches!(
-                        self.b.scopes[self.declaration_scope().idx()].kind,
-                        ScopeKind::File
-                    )
+                    && matches!(parent, Parent::File)
                 {
                     let flags = SymFlags::ALIAS | SymFlags::EXPORT_ONLY;
                     let symbol = self.bind_anonymous_declaration(Decl::UmdGlobal(id), flags, name);
@@ -2982,6 +3019,7 @@ impl<'f, 's> Binder<'f, 's> {
                 | StmtKind::TypeAlias(_)
                 | StmtKind::Fn(_)
         ) {
+            cold_path();
             self.yields.truncate(counted);
         }
         self.is_reached = outer_is_reached;
@@ -3242,19 +3280,17 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn module(&mut self, m: ModuleId) {
+    fn module(&mut self, m: ModuleId, parent: Parent) {
         let decl = &self.f[m];
         let ambient = decl.flags.contains(Flags::AMBIENT) || self.f.kind == FileKind::Declaration;
         let state = self.module_instance_state(m);
         self.b.module_instance_state[m.idx()] = state;
         let instantiated = state != ModuleInstanceState::NonInstantiated;
-        let scope = self.declaration_scope();
-        let is_at_top = matches!(self.b.scopes[scope.idx()].kind, ScopeKind::File);
         // `IsModuleAugmentationExternal`: it augments a module that is declared elsewhere.
-        let is_augmentation = if is_at_top {
-            self.f.is_module_for(decl.name)
-        } else {
-            self.enclosing_ambient_module(scope).is_some()
+        let is_augmentation = match parent {
+            Parent::File => self.f.is_module_for(decl.name),
+            Parent::Module(enclosing) => self.is_ambient_module_of_script(enclosing),
+            _ => false,
         };
         // `bindModuleDeclaration`: a module that is declared here is a value regardless of its
         // contents.
@@ -3269,14 +3305,24 @@ impl<'f, 's> Binder<'f, 's> {
         let container = self.b.container_scope(self.scope);
         let is_in_file = matches!(self.b.scopes[container.idx()].kind, ScopeKind::File);
         let is_global = is_in_file && !self.f.is_module_for(decl.name);
+        // `TryParsePattern`
+        let is_pattern = matches!(decl.name, ModuleName::String(name) if name.is_some()
+            && bun_core::strings::count_char(self.atoms.bytes(name), b'*') == 1);
         let symbol = match decl.name {
+            // `getDeclarationName`: every pattern with import attributes has a name that nothing else has.
+            // `mergePatternAmbientModules` merges those whose attributes are the same.
+            ModuleName::String(name)
+                if is_pattern && decl.attributes.is_some() && !is_augmentation =>
+            {
+                self.bind_anonymous_declaration(Decl::Module(m), flags, name)
+            }
             ModuleName::String(name)
                 if is_in_file || self.enclosing_ambient_module(container).is_some() =>
             {
                 // `collectModuleReferences`: a module augmentation must resolve its module, like an
-                // import. At the top level of a script it declares the module itself.
-                if !is_at_top {
-                    self.statement_specifier(name);
+                // import. A statement of a script declares the module itself.
+                if !matches!(parent, Parent::File) {
+                    self.statement_specifier(name, parent);
                 } else if self.f.is_module_for(decl.name) && ambient && name.is_some() {
                     self.b.module_augmentations.push(name);
                 }
@@ -3312,16 +3358,16 @@ impl<'f, 's> Binder<'f, 's> {
                 self.declare_symbol_and_add_to_symbol_table(Decl::Module(m), flags, excludes)
             }
         };
-        // `bindModuleDeclaration`, `TryParsePattern`
+        // `bindModuleDeclaration`
         if let ModuleName::String(name) = decl.name
             && !is_augmentation
-            && name.is_some()
-            && (self.atoms.bytes(name).iter())
-                .filter(|&&c| c == b'*')
-                .count()
-                == 1
+            && is_pattern
         {
             self.b.pattern_ambient_modules.push((name, symbol));
+        }
+        // Names in the attributes don't resolve to what the module declares.
+        if decl.attributes.is_some() {
+            self.ty(decl.attributes);
         }
         // `collectModuleReferences`: anywhere else it augments nothing. 2669
         if decl.name == ModuleName::Global
@@ -3777,87 +3823,6 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
-    fn is_context_sensitive_expression(&self, mut e: ExprId) -> bool {
-        let hir = self.f;
-        loop {
-            e = hir.without_counters(e);
-            match hir[e].kind {
-                ExprKind::Fn(function) => {
-                    return !matches!(hir[function].kind, FnKind::Getter | FnKind::Setter)
-                        && self.b.fns[function.idx()].is_context_sensitive == Some(true);
-                }
-                ExprKind::Yield { value, .. } => {
-                    if value.is_none() {
-                        return false;
-                    }
-                    e = value;
-                }
-                ExprKind::Object(props) => {
-                    return props.iter().any(|p| {
-                        matches!(hir[p].kind, PropKind::Init | PropKind::Method)
-                            && hir[p].value.is_some()
-                            && self.is_context_sensitive_expression(hir[p].value)
-                    });
-                }
-                ExprKind::Array(items) => {
-                    return hir
-                        .ids(items)
-                        .any(|item| self.is_context_sensitive_expression(item));
-                }
-                ExprKind::Cond { branches, .. } => {
-                    let Branches { yes, no } = hir.branches(branches);
-                    if self.is_context_sensitive_expression(yes) {
-                        return true;
-                    }
-                    e = no;
-                }
-                ExprKind::Binary {
-                    op: BinOp::Or | BinOp::Nullish,
-                    left,
-                    right,
-                } => {
-                    if self.is_context_sensitive_expression(right) {
-                        return true;
-                    }
-                    e = left;
-                }
-                _ => return false,
-            }
-        }
-    }
-
-    fn is_context_sensitive_function(
-        &self,
-        f: &Func,
-        returns: IdList<StmtId>,
-        yields: IdList<ExprId>,
-    ) -> bool {
-        let hir = self.f;
-        if f.type_params.is_empty() {
-            let lacks_a_type = f.this_param.is_some() && f.this_ty(hir).is_none()
-                || f.params.iter().any(|p| hir[p].ty.is_none());
-            if lacks_a_type || f.kind != FnKind::Arrow && f.this_param.is_none() && self.seen_this {
-                return true;
-            }
-            let returns_one = f.ret.is_none()
-                && match f.body {
-                    FnBody::None => false,
-                    FnBody::Expr(body) => self.is_context_sensitive_expression(body),
-                    FnBody::Block(_) => self.b.ids[returns.range()].iter().any(|&s| {
-                        matches!(hir[StmtId(s)].kind, StmtKind::Return(value)
-                            if value.is_some() && self.is_context_sensitive_expression(value))
-                    }),
-                };
-            if returns_one {
-                return true;
-            }
-        }
-        f.flags.contains(Flags::GENERATOR)
-            && self.b.ids[yields.range()]
-                .iter()
-                .any(|&y| self.is_context_sensitive_expression(ExprId(y)))
-    }
-
     fn func(&mut self, id: FnId, owner: FnOwner) {
         let f = &self.f[id];
         self.b.fns[id.idx()].owner = owner;
@@ -4034,7 +3999,10 @@ impl<'f, 's> Binder<'f, 's> {
                 self.conditional_default(param.default, Parent::ParamDefault(p));
             }
             let flags = SymFlags::FUNCTION_SCOPED_VARIABLE | SymFlags::PARAMETER;
-            self.pat(param.pat, PatParent::Param(p), flags);
+            // A parameter of a Flow function type needs no name: `(A) => B`.
+            if param.pat.is_some() {
+                self.pat(param.pat, PatParent::Param(p), flags);
+            }
             // `bindParameter`: "If this is a property-parameter, then also declare the property symbol into the containing class."
             if param.flags.contains(Flags::PARAMETER_PROPERTY)
                 && f.kind == FnKind::Constructor
@@ -4115,18 +4083,20 @@ impl<'f, 's> Binder<'f, 's> {
             scope,
             enclosing: saved.7,
             returns: IdList::new(rs, rl),
-            yields: IdList::new(ys, yl),
             end,
-            exit,
             contains_this: self.seen_this,
             is_in_conditional_type: self.conditional_type_depth > 0,
-            is_context_sensitive: Some(self.is_context_sensitive_function(
-                f,
-                IdList::new(rs, rl),
-                IdList::new(ys, yl),
-            )),
+            is_context_sensitive: false,
             may_infer_parameter_types,
         };
+        if yl != 0 {
+            self.b.yields.push((id, IdList::new(ys, yl)));
+        }
+        self.b.fns[id.idx()].is_context_sensitive = (self.b)
+            .is_context_sensitive_function_like_declaration(self.f, id, IdList::new(ys, yl));
+        if exit.is_some() {
+            self.b.exits.push((id, exit));
+        }
         // `ContainerFlagsPropagatesThisKeyword`. An index signature isn't a control flow container
         // at all.
         let propagates = match f.kind {
@@ -4219,8 +4189,6 @@ impl<'f, 's> Binder<'f, 's> {
         }
         self.type_params(c.type_params, FnId::NONE);
         if c.extends.is_some() {
-            // `requiresScopeChangeWorker` treats the `extends` expression as a type.
-            let scope_change_of = std::mem::replace(&mut self.scope_change_of, FnId::NONE);
             let base_expression = self.push_scope(ScopeKind::BaseExpression, SymbolId::NONE);
             self.b.expr_scope.insert(c.extends, base_expression);
             self.expr(c.extends, Parent::ClassExtends(id));
@@ -4229,16 +4197,16 @@ impl<'f, 's> Binder<'f, 's> {
                 self.unchecked_expr(other, Parent::ClassExtends(id));
             }
             self.pop_scope();
-            self.scope_change_of = scope_change_of;
         }
         for t in self.f.ids(c.extends_args) {
             self.ty(t);
         }
-        for t in self.f.ids(c.implements) {
-            self.ty(t);
+        self.heritage_types(c.implements);
+        for tag in self.f.augments_tags_of(id) {
+            self.ty(tag.class_name);
         }
         let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
-        self.tys(c.other_implements);
+        self.heritage_types(c.other_implements);
         self.is_unchecked = was_unchecked;
         self.enter_private_environment(id);
         self.members(c.members, MemberOwner::Class(id));
@@ -4662,6 +4630,20 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// Binds the types that a class implements or an interface extends. `A?.B` there is an
+    /// `ExpressionWithTypeArguments`, not a type node: `requiresScopeChangeWorker` finds its `?.`.
+    fn heritage_types(&mut self, list: IdList<TypeNodeId>) {
+        for t in self.f.ids(list) {
+            if self.scope_change_of.is_some()
+                && let TypeNodeKind::Ref { name, .. } = self.f[t].kind
+                && self.f.is_optional_chain(name)
+            {
+                self.note_scope_change(self.options.before_es2020);
+            }
+            self.ty(t);
+        }
+    }
+
     fn note_infer(&mut self, node: TypeNodeId, position: InferPosition) {
         if node.is_some()
             && let TypeNodeKind::Infer(param) = self.f[node].kind
@@ -4743,6 +4725,17 @@ impl<'f, 's> Binder<'f, 's> {
         if self.is_unchecked {
             self.b.unchecked_types.push(id);
         }
+        let node = &self.f[id];
+        if self.is_in_import_type_arguments
+            && matches!(
+                node.kind,
+                TypeNodeKind::Object(_) | TypeNodeKind::Fn(_) | TypeNodeKind::Mapped(_)
+            )
+            && !(self.b.resolved_on_demand.last())
+                .is_some_and(|it| (it.0..it.1).contains(&node.pos))
+        {
+            self.b.resolved_on_demand.push((node.pos, node.end));
+        }
         // `requiresScopeChangeWorker` doesn't descend into types.
         let scope_change_of = std::mem::replace(&mut self.scope_change_of, FnId::NONE);
         let by_alias = self.by_alias;
@@ -4781,13 +4774,16 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.tys(args)
             }
-            // The checker reports it (2499, 2500) and doesn't check the expression.
+            // The checker reports it (2499, 2500) and doesn't check the expression. It's an
+            // `ExpressionWithTypeArguments`, which `requiresScopeChangeWorker` descends into.
             TypeNodeKind::Heritage { expr, args } => {
                 let parent = self.parent_of_expression_in_type();
                 let saved = (self.true_target, self.false_target);
                 (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
                 self.b.expr_scope.insert(expr, self.scope);
+                self.scope_change_of = scope_change_of;
                 self.unchecked_expr(expr, parent);
+                self.scope_change_of = FnId::NONE;
                 (self.true_target, self.false_target) = saved;
                 self.tys(args)
             }
@@ -4811,18 +4807,20 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.tys(args)
             }
-            TypeNodeKind::Import { args, .. } => {
-                // `checkImportType` only reads `resolution-mode`.
+            TypeNodeKind::Import { spec, args, .. } => {
                 // In JavaScript, two copies of a JSDoc type share one.
                 if let Some(attributes) = self.f.attributes_of_import_type(id)
                     && matches!(self.b.parent_of_expr(attributes), Parent::None)
                 {
                     let saved = (self.true_target, self.false_target);
                     (self.true_target, self.false_target) = (FlowId::NONE, FlowId::NONE);
-                    self.unchecked_expr(attributes, Parent::File);
+                    self.expr(attributes, Parent::File);
                     (self.true_target, self.false_target) = saved;
                 }
-                self.tys(args)
+                let is_outermost = spec.is_some() && !self.is_in_import_type_arguments;
+                self.is_in_import_type_arguments |= is_outermost;
+                self.tys(args);
+                self.is_in_import_type_arguments &= !is_outermost;
             }
             TypeNodeKind::Template { types, .. } => {
                 for t in self.f.ids(types) {
@@ -5084,6 +5082,15 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    /// The last part of `expr`, after everything in `id` is bound. It isn't inlined so that it doesn't add to the stack
+    /// frame of `expr_of_kind`, which recurses.
+    #[inline(never)]
+    fn leave_expr(&mut self, id: ExprId) {
+        if self.b.is_context_sensitive_given_operands(self.f, id) {
+            self.b.context_sensitive[id.idx() / 64] |= 1 << (id.idx() % 64);
+        }
+    }
+
     #[inline]
     fn expr(&mut self, id: ExprId, parent: Parent) {
         self.expr_under(id, parent.into());
@@ -5123,6 +5130,7 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.expr_flow[id.idx()] = self.flow;
         let name = self.associated_declaration;
         if name.is_some() {
+            cold_path();
             self.b.identifiers_in_parameters.push((id, name));
         }
         self.idents.push((id, self.scope));
@@ -5166,7 +5174,7 @@ impl<'f, 's> Binder<'f, 's> {
         let outer_in_pattern = std::mem::replace(&mut self.in_assignment_pattern, false);
         let in_pattern = outer_in_pattern && !is_parenthesized(self.f, id);
         // `requiresScopeChangeWorker`: `??` and an optional chain determine the result for
-        // everything inside them, and `f<T>` counts as a type.
+        // everything inside them.
         let scope_change_of = self.scope_change_of;
         if scope_change_of.is_some() {
             cold_path();
@@ -5182,7 +5190,6 @@ impl<'f, 's> Binder<'f, 's> {
                 ExprKind::Call(c) if self.f[c].chain != Chain::No => {
                     Some(self.options.before_es2020)
                 }
-                ExprKind::Instantiation { .. } => Some(false),
                 _ => None,
             };
             if let Some(yes) = answer {
@@ -5456,7 +5463,7 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.expr(e, me);
             }
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 // `checkImportCallExpression` never checks them.
                 let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
                 self.tys(self.f.type_args_of_import_call(args));
@@ -5500,6 +5507,7 @@ impl<'f, 's> Binder<'f, 's> {
                 }
             }
         }
+        self.leave_expr(id);
         (self.true_target, self.false_target) = targets;
         self.in_assignment_pattern = outer_in_pattern;
         self.scope_change_of = scope_change_of;
@@ -5854,6 +5862,9 @@ impl<'f, 's> Binder<'f, 's> {
                 self.condition(right, me, on.0, on.1);
             }
             self.scope_change_of = scope_change_of;
+            if node != id {
+                self.leave_expr(node);
+            }
         }
         // `bindBinaryExpressionFlow`: the outcome makes no difference afterwards, unless an
         // assignment occurred along the way.

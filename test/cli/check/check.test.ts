@@ -5566,6 +5566,26 @@ export { n, area, u };
   });
 
   describe("cases not covered by TypeScript's test suite", () => {
+    test.each([
+      ["{ [K in keyof S]: Entry<S[K]> }", "{ n: ENTRY }"],
+      ["{ queries?: { [K in keyof S]: Entry<S[K]> } }", "{ queries: { n: ENTRY } }"],
+      ["{ [K in keyof S]: { [L in keyof S[K]]: Entry<S[K][L]> } }", "{ m: { n: ENTRY } }"],
+    ])("a later overload infers through %s from a function that returns a literal", async (parameter, argument) => {
+      using dir = project({
+        "a.ts": `type Args<R> = R extends { a: infer A } ? A : never;
+type Entry<Q> = { query: Q; args: () => Args<Q> };
+declare const query: { a: { id: number } };
+declare function f<T>(o: { other: T }): T;
+declare function f<S>(o: ${parameter}): S;
+f(${argument.replace("ENTRY", "{ query, args: () => ({ id: 1 }) }")});
+f(${argument.replace("ENTRY", `{ query, args: () => ({ id: "" }) }`)});`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^a\.ts\(\d+/gm)).toEqual(["a.ts(7"]);
+      expect(stdout).toContain("Type 'string' is not assignable to type 'number'.");
+      expect(exitCode).toBe(1);
+    });
+
     test("which of two mutual subtypes stays in a union doesn't depend on unrelated files", async () => {
       const source = `export function f<T extends Record<string, string>, K extends keyof T>(obj: T, k: K, b: boolean, fallback: T[K]) {
   const x = b ? obj[k] : fallback;

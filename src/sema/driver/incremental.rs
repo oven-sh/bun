@@ -7,6 +7,7 @@
 mod affected;
 mod ahead;
 mod inputs;
+mod moved;
 mod state;
 
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
@@ -14,13 +15,18 @@ use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
 use bun_paths::Path;
 use bun_sema::config::Project;
+use bun_sema::json::Json;
 use bun_sema::program::surface::{Surface, hash_of, hash_of_bytes};
 use bun_sema::program::{FileId, Files, Sym};
-use bun_sema::resolve::{Host, displayed_path, parent_directory, typescript_path};
+use bun_sema::resolve::{
+    Host, basename, displayed_path, get_relative_path_from_directory, parent_directory,
+    typescript_path,
+};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sys::{Fd, O};
 pub(crate) use inputs::Stamps;
 use inputs::{IncrementalHost, NO_STAMP, Queries, QueryKind, View};
+use moved::moved_files;
 use state::{
     Edge, File, HAS_INCLUDE_PROBLEMS, IS_CHECKED, IS_PENDING, IS_UNPARSED, NO_FILE,
     SEARCHES_PROGRAM, SHARES_ERRORS, SPECIFIES_ESM, State,
@@ -77,23 +83,58 @@ pub(crate) struct Found {
 /// Hashes of a project's configuration.
 #[derive(Copy, Clone, Hash)]
 pub(crate) struct Fingerprint {
+    /// The same in a checkout at another path.
     options: u64,
     roots: u64,
 }
 
+/// `text`, or the way to it from the project's directory if it's an absolute path.
+fn relative_to<'t>(project: &Project, text: &'t [u8]) -> Cow<'t, [u8]> {
+    match text.starts_with(b"/") && !project.config_path.is_empty() {
+        true => {
+            get_relative_path_from_directory(parent_directory(&project.config_path), text, true)
+                .into()
+        }
+        false => text.into(),
+    }
+}
+
 impl Fingerprint {
     pub(crate) fn of(project: &Project) -> Fingerprint {
-        let mut options = project.config_path.clone();
+        let mut options = hash_of_bytes(basename(&project.config_path));
         for (name, value) in &project.raw_compiler_options {
-            if !matches!(&name[..], b"pretty" | b"quiet") && !LISTING_OPTIONS.contains(&&name[..]) {
-                options.extend_from_slice(name);
-                value.stringify(&mut options);
+            if matches!(&name[..], b"pretty" | b"quiet" | b"tsBuildInfoFile")
+                || LISTING_OPTIONS.contains(&&name[..])
+            {
+                continue;
+            }
+            options = hash_of(&(options, name));
+            for item in value
+                .as_array()
+                .unwrap_or_else(|| std::slice::from_ref(value))
+            {
+                let mut text = Vec::new();
+                match item {
+                    Json::String(it) => text.extend_from_slice(&relative_to(project, it)),
+                    _ => item.stringify(&mut text),
+                }
+                options = hash_of(&(options, text));
+            }
+        }
+        // `raw_compiler_options` lacks `paths`.
+        for (pattern, substitutions) in project.options.paths.iter() {
+            options = hash_of(&(options, pattern, substitutions.len()));
+            for it in substitutions {
+                options = hash_of(&(options, it.starts_with(b"/"), relative_to(project, it)));
             }
         }
         Fingerprint {
-            // `raw_compiler_options` lacks `paths`.
-            options: hash_of(&(options, &project.options.paths)),
+            options: hash_of(&(
+                options,
+                relative_to(project, &project.options.paths_base_dir),
+            )),
             roots: hash_of(&(
+                &project.config_path,
                 &project.files,
                 &project.options.include_specs,
                 &project.options.file_specs,
@@ -153,7 +194,11 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
         let built = executable.and_then(|it| Some(bun_sys::stat(it.ok()?).ok()?.st_mtime));
         let key = hash_of(&(
             (bun_core::Global::package_json_version_with_revision, built),
-            (request.cwd, request.threads, host.is_case_sensitive()),
+            (
+                relative_to(&project, &host::from_native(request.cwd)),
+                request.threads,
+                host.is_case_sensitive(),
+            ),
             (
                 options.is_build,
                 options.is_only_checked,
@@ -385,8 +430,17 @@ impl Check<'_> {
     /// `has_other_inputs`: see `affected_files`.
     fn check_program(&self, old: &State, has_other_inputs: bool) -> Option<Report> {
         let Context { host, stamps, .. } = *self.context;
+        let config_path = &self.project.config_path[..];
+        let moved: OnceLock<Vec<File>> = OnceLock::new();
         let selected = OnceLock::new();
         let mut select = |loaded: &Files<'_>, to_check: &[FileId]| {
+            let old: &[File] = match old.files.is_empty() || old.config_path == config_path {
+                true => &old.files,
+                false => moved.get_or_init(|| {
+                    moved_files(host, loaded, &old.files, old.config_path, config_path)
+                        .unwrap_or_default()
+                }),
+            };
             let mut order = loaded.order.to_vec();
             let mut index_of = vec![NO_FILE; loaded.modules.len()];
             (order.iter().zip(0..)).for_each(|(id, index)| index_of[id.idx()] = index);
@@ -394,14 +448,14 @@ impl Check<'_> {
                 *index = order.len() as u32;
                 order.push(FileId(id));
             }
-            let by_path = index_by_path(&old.files);
+            let by_path = index_by_path(old);
             let in_old = order
                 .iter()
                 .map(|&id| by_path.get(loaded.module(id).file_name()));
             let in_old: Vec<u32> = in_old.map(|it| it.copied().unwrap_or(NO_FILE)).collect();
             let importers = loaded.first_importers();
             let mut files = map_in_parallel(host, order.len(), &|index| {
-                let (id, before) = (order[index], old.files.get(in_old[index] as usize));
+                let (id, before) = (order[index], old.get(in_old[index] as usize));
                 let mut file = describe(host, stamps, loaded, id, &index_of, before);
                 file.facts.first_importer =
                     importers[id.idx()].map_or(NO_FILE, |it| index_of[it.idx()]);
@@ -415,7 +469,7 @@ impl Check<'_> {
                 files.iter_mut().for_each(|it| it.set(flag, false));
                 (ids.iter()).for_each(|it| files[index_of[it.idx()] as usize].set(flag, true));
             }
-            let is_affected = affected_files(&old.files, &files, &in_old, has_other_inputs)
+            let is_affected = affected_files(old, &files, &in_old, has_other_inputs)
                 .unwrap_or_else(|| vec![true; files.len()]);
             let (_, is_affected, index_of) =
                 selected.get_or_init(|| (files, is_affected, index_of));
@@ -449,6 +503,7 @@ impl Check<'_> {
         });
         drop(sources);
         let state = State {
+            config_path,
             roots: self.roots,
             has_bun_types_installed: report.has_bun_types_installed,
             queries,

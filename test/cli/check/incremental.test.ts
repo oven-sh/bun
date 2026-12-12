@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isDebug, isWindows, tempDir } from "harness";
-import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { longLimit, spawn } from "../children";
 import { env, linesOf, tsc } from "./differential";
@@ -35,7 +35,11 @@ function project(files: Files) {
         }
       }
     },
-    async check(...args: string[]) {
+    check(...args: string[]) {
+      return this.checkIn(".", ...args);
+    },
+    async checkIn(directory: string, ...args: string[]) {
+      const cwd = join(String(dir), directory);
       const cmd = [bunExe(), "check", "--timing", ...args];
       await using proc = spawn({ timeout: longLimit, cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -172,6 +176,85 @@ describe.concurrent("an edit that no other file is checked for", () => {
     expect(before).toMatchObject({ codes: [], checked: 3 });
     it.edit({ "a.tsx": edit });
     expect(await it.check()).toMatchObject({ codes: ["TS2304"], checked: 1, loaded: before.loaded - 1 });
+  });
+});
+
+describe.concurrent("a checkout at another path", () => {
+  /** Checks `files` in `one`, copies that directory to `to`, and checks the copy. */
+  async function copied(files: Files, { to = "deeper/two", edit = {} as Edit, args = [] as string[] } = {}) {
+    const all = Object.entries({ "tsconfig.json": config(), "other.ts": "export {};", ...files });
+    using it = project(Object.fromEntries(all.map(([name, text]) => [join("one", name), text])));
+    await it.checkIn("one", ...args);
+    cpSync(join(it.cwd, "one"), join(it.cwd, "copy"), { recursive: true });
+    cpSync(join(it.cwd, "copy"), join(it.cwd, to), { recursive: true });
+    it.edit(edit);
+    const result = await it.checkIn(to, ...args);
+    expect(await it.checkIn(to, ...args)).toMatchObject({ output: result.output, loaded: 0 });
+    expect(result.output).toEqual((await it.checkIn(to, ...args, "--force")).output);
+    return result;
+  }
+  const uses = (from: string) => `import { x } from "${from}";\nexport const y: 1 = x;`;
+  const a = `export const x = 1;`;
+
+  test.each(["two", "deeper/one", "one/.worktrees/two"])("nothing is checked again in %s", async to => {
+    const options = { outDir: "out", rootDirs: ["."], paths: { "@/*": ["./*"], "~/*": ["${configDir}/*"] } };
+    const files = {
+      ...dependency,
+      "tsconfig.json": config(options),
+      "package.json": "{}",
+      "user.ts": uses("dep"),
+      "a.ts": a,
+      "b.ts": uses("@/a"),
+      "c.ts": uses("~/a"),
+    };
+    expect(await copied(files, { to })).toMatchObject({ codes: [], checked: 0 });
+  });
+
+  test.each(["-b", "-p"])("with references and %s", async flag => {
+    const files = {
+      "lib/tsconfig.json": config({ composite: true, outDir: "out" }),
+      "lib/a.ts": a,
+      "app/tsconfig.json": config({}, { references: [{ path: "../lib" }] }),
+      "app/user.ts": uses("../lib/a"),
+    };
+    expect(await copied(files, { args: [flag, "app"] })).toMatchObject({ codes: [], checked: 0 });
+  });
+
+  test("with a package that both find in the same place", async () => {
+    const files = { "../node_modules/dep/index.d.ts": a, "user.ts": uses("dep") };
+    expect(await copied(files)).toMatchObject({ codes: [], checked: 0 });
+  });
+
+  test("an edit checks what it affects", async () => {
+    const edit: Edit = { "deeper/two/a.ts": ["1", "2"] };
+    expect(await copied({ "a.ts": a, "user.ts": uses("./a") }, { edit })).toMatchObject({
+      codes: ["TS2322"],
+      checked: 2,
+    });
+  });
+
+  test("a message has the new path", async () => {
+    const { output, checked } = await copied({ "a.ts": a, "user.ts": `import * as ns from "./a";\nns.missing;` });
+    expect(output.stdout).toContain("/deeper/two/a");
+    expect(checked).toBe(1);
+  });
+
+  test("an import that names the old directory", async () => {
+    expect(await copied({ "a.ts": a, "user.ts": uses("../one/a") })).toMatchObject({ codes: ["TS2307"], checked: 1 });
+  });
+
+  test("a package above the new directory", async () => {
+    const files = { "../node_modules/dep/index.d.ts": a, "user.ts": uses("dep") };
+    const edit = { "deeper/node_modules/dep/index.d.ts": `export const x = 2;` };
+    expect(await copied(files, { edit })).toMatchObject({ codes: ["TS2322"], checked: 2 });
+  });
+
+  test("a package that's loaded from both directories", async () => {
+    const files = {
+      "node_modules/dep/index.d.ts": `export class C { private p; }`,
+      "user.ts": `import { C } from "dep";\nimport { C as D } from "../one/node_modules/dep";\nexport const c: C = new D();`,
+    };
+    expect(await copied(files, { to: "two" })).toMatchObject({ codes: ["TS2322"] });
   });
 });
 

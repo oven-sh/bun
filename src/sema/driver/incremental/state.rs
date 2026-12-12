@@ -134,6 +134,7 @@ impl File<'_> {
 
 #[derive(Default)]
 pub(super) struct State<'a> {
+    pub(super) config_path: &'a [u8],
     /// Hash of the root files, those of the referenced projects, and the text of the configuration file.
     pub(super) roots: u64,
     pub(super) has_bun_types_installed: bool,
@@ -159,6 +160,7 @@ impl<'a> State<'a> {
         bun_sema::util::prefault(out.0.spare_capacity_mut());
         out.0.extend_from_slice(MAGIC);
         let block = out.start_block();
+        out.list(self.config_path);
         out.value(&self.roots);
         out.number(usize::from(self.has_bun_types_installed));
         out.number(self.queries.len());
@@ -190,6 +192,7 @@ impl<'a> State<'a> {
         let (mut blocks, mut checksum) = (Reader(bytes.strip_prefix(MAGIC)?), key);
         let mut from = blocks.block(&mut checksum)?;
         let has_room = blocks.0.len() < from.0.len() / 2;
+        let config_path = from.bytes()?;
         let (roots, has_bun_types_installed) = (from.value()?, from.number()? != 0);
         let queries = from.many(|from| {
             Some(Query {
@@ -212,6 +215,7 @@ impl<'a> State<'a> {
                 .all(|it| (it.target as usize) < files.len())
         };
         files.iter().all(is_in_range).then(|| State {
+            config_path,
             roots,
             has_bun_types_installed,
             queries,

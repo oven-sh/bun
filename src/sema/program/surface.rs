@@ -233,14 +233,26 @@ impl Files<'_> {
     }
 
     pub fn resolution(&self, file: FileId) -> Resolution {
+        self.resolution_with_paths(file, &|_| None)
+    }
+
+    /// The hashes are computed from what `replace` returns for a path or a specifier, if anything.
+    pub fn resolution_with_paths(
+        &self,
+        file: FileId,
+        replace: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> Resolution {
         let module = self.module(file);
-        let text = |atom: Atom| text_of(&self.atoms, atom);
-        let path = |file: FileId| self.module(file).file_name();
+        let replaced = |path| replace(path).map_or(Cow::Borrowed(path), Cow::Owned);
+        let text = |atom: Atom| replaced(text_of(&self.atoms, atom));
+        let path = |file: FileId| replaced(self.module(file).file_name());
         let mut format = hash_of(&(
             !self.skips_type_checking(file) && crate::check::only_checked_file(self).is_some(),
             (module.is_lib, module.is_esm, module.specifies_esm),
             (module.implied_format as u8, module.default_mode as u8),
-            module.redirect_for_resolution.map(|it| &it.config_path),
+            module
+                .redirect_for_resolution
+                .map(|it| replaced(&it.config_path)),
         ));
         for it in module.untyped_imports.iter() {
             format = hash_of(&(format, text(it.0), it.1 as u8));
@@ -265,6 +277,7 @@ impl Files<'_> {
             untyped_import_alternates, jsx_imports, json_imports, unclaimed_imports,
             redirected_imports, unbuilt_imports => (text(it.0), it.1 as u8, text(it.2));
         }
+        let text = |atom: Atom| text_of(&self.atoms, atom);
         // `resolve_external_module_name_ignoring_errors`
         let rejected = (module.arbitrary_extension_imports.iter().copied())
             .zip(module.arbitrary_extension_files.iter().copied())

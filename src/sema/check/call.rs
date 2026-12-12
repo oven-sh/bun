@@ -2070,6 +2070,8 @@ impl<'p, 's> Checker<'p, 's> {
                     // otherwise be circular.
                     context.no_constraint_checks =
                         s.is_recursive_resolution && s.candidates.len() == 1;
+                    context.is_second_pass =
+                        relation == Relation::Assignable && s.candidates.len() > 1;
                     let check_mode = s.arg_check_mode | CheckMode::SKIP_GENERIC_FUNCTIONS;
                     let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
                     if context.skipped_generic_function {

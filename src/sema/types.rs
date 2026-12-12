@@ -628,6 +628,8 @@ pub enum TypeData<'s> {
         source: TypeId,
         mapped: TypeId,
         of: TypeId,
+        /// See `Checker::reverse_mapped_type_of_second_pass`.
+        is_of_second_pass: bool,
     },
     /// A deferred `check extends E ? X : Y`.
     Cond {
@@ -3329,9 +3331,9 @@ impl TypeData<'_> {
             TypeData::Substitution { base, constraint } => {
                 Window::of_type(base.0.max(constraint.0))
             }
-            TypeData::ReverseMapped { source, mapped, of } => {
-                Window::of_type(source.0.max(mapped.0).max(of.0))
-            }
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => Window::of_type(source.0.max(mapped.0).max(of.0)),
             TypeData::Keyof(operand)
             | TypeData::StringMapping { ty: operand, .. }
             | TypeData::EvolvingArray(operand) => Window::of_type(operand.0),
@@ -4377,7 +4379,9 @@ impl<'p, 's> Types<'p, 's> {
             // same type, or a copy with the same members (`instantiateReverseMappedType`). An
             // unresolved type in them makes its members unresolved, and a marker in them is still
             // encountered.
-            TypeData::ReverseMapped { source, mapped, of } => {
+            TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
                 let created_with = self.object_flags(*mapped) | self.object_flags(*of);
                 self.object_flags(*source)
                     .difference(ObjectFlags::PROPAGATING_FLAGS)
@@ -5576,7 +5580,7 @@ follow_enum!(TypeData<'_> {
     TypeData::Anon { origin, mapper } => (origin, mapper),
     TypeData::Fns { decls, mapper } => (decls, mapper),
     TypeData::Synth(a) => (a),
-    TypeData::ReverseMapped { source, mapped, of } => (source, mapped, of),
+    TypeData::ReverseMapped { source, mapped, of, is_of_second_pass } => (source, mapped, of, is_of_second_pass),
     TypeData::Cond { file, node, mapper, distributed_over, for_constraint, tail_of } => (file, node, mapper, distributed_over, for_constraint, tail_of),
     TypeData::IndexedAccess { obj, index, undefined } => (obj, index, undefined),
     TypeData::Keyof(a) => (a),
@@ -5929,7 +5933,7 @@ clone_in_enum!(TypeData {
     Anon { origin, mapper },
     Fns { decls, mapper },
     Synth(a),
-    ReverseMapped { source, mapped, of },
+    ReverseMapped { source, mapped, of, is_of_second_pass },
     Cond { file, node, mapper, distributed_over, for_constraint, tail_of },
     IndexedAccess { obj, index, undefined },
     Keyof(a),

@@ -301,6 +301,14 @@ Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` w
 
 A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, or use `--check` with another command. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
 
+### Reuse results in another checkout
+
+Copy `tsconfig.bun-check.tsbuildinfo` to the same place in another checkout, for example from a CI cache. The checkout can be at any path. The first run there loads every file. It checks the files that the differences affect, and the files that had errors.
+
+Bun checks every file if its version, a compiler option, `--threads`, the working directory within the checkout, or the file system's case sensitivity differs.
+
+Bun trusts the saved results, so a forged file can hide errors. Pass `--force` when you check code that you don't trust.
+
 ## Monorepos
 
 `bun check` checks the project that `tsc` checks in the same directory: the one with the nearest `tsconfig.json`.

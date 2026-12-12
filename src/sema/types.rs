@@ -907,16 +907,8 @@ pub struct Shape<'s> {
     /// For a type created by `getSpreadType` or `getRestType`, which create a new type on every
     /// call: the spread's left and right operands, or the destructured type and `never`.
     pub created_from: Option<(TypeId, TypeId)>,
-    /// The number of types `getSpreadType` had created for the same object literal before this
-    /// one. `mapType` iterates over a union of named unions by its origin, which isn't the order
-    /// of `CompareTypes`.
-    pub spread_rank: u32,
-    /// For the type of an object literal, of a literal with a spread or of JSX attributes that was created while
-    /// `inferTypeArguments` checked an argument: `Inference::round`. `checkObjectLiteral`, `getSpreadType` and
-    /// `createJsxAttributesTypeFromAttributesProperty` create a new type on every call, and every `inferTypeArguments`
-    /// checks the arguments again. So what is cached for the type of one inference, for its reverse mapped types and
-    /// for what is instantiated with them, is not what another inference for the same signature finds.
-    pub check_round: u8,
+    /// See `Occurrence`.
+    pub occurrence: Occurrence,
     /// The intersection whose properties this has. It has nothing else of the intersection. The
     /// signatures and index signatures are elsewhere (see `structured_members`).
     pub properties_of: Option<TypeId>,
@@ -956,25 +948,60 @@ pub struct StoredShape<'s> {
     pub contains_widening_type: bool,
     pub is_js_literal: bool,
     pub created_from: Option<(TypeId, TypeId)>,
-    occurrence: Occurrence,
+    pub occurrence: Occurrence,
     pub mapper: MapperId,
 }
 
 const _: () = assert!(size_of::<StoredShape<'static>>() == 64);
 
-/// `Shape::spread_rank` in the low 24 bits and `Shape::check_round` in the high 8. In round 0 it's the rank, so such a
-/// type hashes and sorts like one without a round.
+/// Which of the types that tsgo creates for one object literal, or for the attributes of one JSX element, a type is.
+/// `checkObjectLiteral`, `getSpreadType` and `createJsxAttributesTypeFromAttributesProperty` create a new type on
+/// every call.
+///
+/// - The rank: the number of types `getSpreadType` had created in the same check of the literal before this one.
+///   `mapType` iterates over a union of named unions by its origin, which isn't the order of `CompareTypes`.
+/// - The round: which of the `inferTypeArguments` calls of one `resolveCall` checked the argument, as
+///   `choose_overload` numbers them, and 0 for any other check. Every such call checks the arguments again. So what
+///   is cached for the type of one inference, for its reverse mapped types and for what is instantiated with them, is
+///   not what another inference for the same type parameters finds.
+///
+/// The rank is in the low bits, so a type of round 0 hashes and sorts by its rank alone.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
-struct Occurrence(u32);
+pub struct Occurrence(u32);
 
 impl Occurrence {
-    const RANK_BITS: u32 = 24;
+    const RANK_BITS: u32 = 20;
     const MAX_RANK: u32 = (1 << Self::RANK_BITS) - 1;
+    pub const MAX_ROUND: u16 = (1 << (u32::BITS - Self::RANK_BITS)) - 1;
 
-    /// Ranks from `MAX_RANK` on are one rank.
+    /// The first type of a check in `round`. Rounds from `MAX_ROUND` on are one round.
     #[inline]
-    fn new(spread_rank: u32, check_round: u8) -> Occurrence {
-        Occurrence(spread_rank.min(Self::MAX_RANK) | u32::from(check_round) << Self::RANK_BITS)
+    pub fn first_in_round(round: u16) -> Occurrence {
+        Occurrence(u32::from(round.min(Self::MAX_ROUND)) << Self::RANK_BITS)
+    }
+
+    /// In round 0. Ranks from 2^20 - 1 on are one rank.
+    #[inline]
+    pub fn of_rank(rank: u32) -> Occurrence {
+        Occurrence(rank.min(Self::MAX_RANK))
+    }
+
+    #[inline]
+    pub fn rank(self) -> u32 {
+        self.0 & Self::MAX_RANK
+    }
+
+    #[inline]
+    pub fn round(self) -> u16 {
+        (self.0 >> Self::RANK_BITS) as u16
+    }
+
+    /// The next type of the same check.
+    #[inline]
+    pub fn advance(&mut self) {
+        if self.rank() < Self::MAX_RANK {
+            self.0 += 1;
+        }
     }
 }
 
@@ -1043,18 +1070,6 @@ fn without_spare_capacity<'s, T>(items: ArenaVec<'s, T>) -> List<'s, T> {
 }
 
 impl<'s> StoredShape<'s> {
-    /// See `Shape::spread_rank`.
-    #[inline]
-    pub fn spread_rank(&self) -> u32 {
-        self.occurrence.0 & Occurrence::MAX_RANK
-    }
-
-    /// See `Shape::check_round`.
-    #[inline]
-    pub fn check_round(&self) -> u8 {
-        (self.occurrence.0 >> Occurrence::RANK_BITS) as u8
-    }
-
     #[inline]
     fn new_in(shape: Shape<'s>, arena: &'s Arena) -> StoredShape<'s> {
         let rest = RestOfShape {
@@ -1081,7 +1096,7 @@ impl<'s> StoredShape<'s> {
             contains_widening_type: shape.contains_widening_type,
             is_js_literal: shape.is_js_literal,
             created_from: shape.created_from,
-            occurrence: Occurrence::new(shape.spread_rank, shape.check_round),
+            occurrence: shape.occurrence,
             mapper: shape.mapper,
         }
     }
@@ -1142,8 +1157,7 @@ impl<'s> StoredShape<'s> {
             instantiation_target: self.instantiation_target(),
             default_of: self.default_of(),
             created_from: self.created_from,
-            spread_rank: self.spread_rank(),
-            check_round: self.check_round(),
+            occurrence: self.occurrence,
             properties_of: self.properties_of(),
             single_signature_arguments: self.single_signature_arguments(),
             has_no_instantiable_symbol: self.has_no_instantiable_symbol(),
@@ -1435,8 +1449,7 @@ impl<'s> Shape<'s> {
             instantiation_target: None,
             default_of: None,
             created_from: None,
-            spread_rank: 0,
-            check_round: 0,
+            occurrence: Occurrence(0),
             properties_of: None,
             single_signature_arguments: None,
             has_no_instantiable_symbol: false,
@@ -1465,8 +1478,7 @@ impl<'s> Shape<'s> {
             instantiation_target,
             default_of,
             created_from,
-            spread_rank,
-            check_round,
+            occurrence,
             properties_of,
             single_signature_arguments,
             has_no_instantiable_symbol,
@@ -1489,8 +1501,7 @@ impl<'s> Shape<'s> {
             && instantiation_target.is_none()
             && default_of.is_none()
             && created_from.is_none()
-            && *spread_rank == 0
-            && *check_round == 0
+            && *occurrence == Occurrence(0)
             && properties_of.is_none()
             && single_signature_arguments.is_none()
             && pattern_at.is_none()

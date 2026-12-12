@@ -265,7 +265,7 @@ impl Checker<'_, '_> {
             } else {
                 let mut shape = Shape::new_in(self.arena);
                 // tsgo creates a new type on every call, so two with the same properties stay distinct.
-                shape.spread_rank = members.len() as u32;
+                shape.occurrence = Occurrence::of_rank(members.len() as u32);
                 if let TypeData::Anon {
                     origin: Origin::ClassStatic(class),
                     ..

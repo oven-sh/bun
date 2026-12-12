@@ -86,9 +86,10 @@ const cases: Record<string, [text: string, errors: string[]]> = {
     `type M<S> = ${M};\ndeclare class C<S> {\n  constructor(x: string);\n  constructor(o: M<S>);\n  constructor(o: M<S>, extra?: number);\n  constructor(o: unknown, extra?: string);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
     ["(10,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
   ],
-  "constructors-beyond-sixty-three.ts": [
-    `type M<S> = ${M};\ndeclare class C<S> {\n${Array.from({ length: 64 }, (_, i) => `  constructor(x: string, e?: "k${i}");`).join("\n")}\n  constructor(o: M<S>);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
-    ["(71,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
+  // The 66th construct signature is chosen in the subtype pass, with a type that the 65th has not inferred from.
+  "many-constructors.ts": [
+    `type M<S> = ${M};\ndeclare class C<S> {\n${Array.from({ length: 64 }, (_, i) => `  constructor(x: string, e?: "k${i}");`).join("\n")}\n  constructor(o: M<S>);\n  constructor(o: M<S>, extra?: number);\n  constructor(o: unknown, extra?: string);\n  s: S;\n}\nconst r = new C({ x: { q: 1, r: () => 1 } });\nconst t: { a: 1 } = r.s;`,
+    ["(73,7): error TS2741: Property 'a' is missing in type '{ x: number; }' but required in type '{ a: 1; }'."],
   ],
   // A union has the type of the earlier inference first: the second one of the subtype pass, then the assignable pass.
   "constructors-in-a-union.ts": [

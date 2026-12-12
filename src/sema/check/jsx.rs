@@ -637,7 +637,7 @@ impl<'p, 's> Checker<'p, 's> {
             if pending.props.is_empty() {
                 return;
             }
-            pending.check_round = round;
+            pending.occurrence = Occurrence::first_in_round(round);
             let segment = c.synth(std::mem::replace(
                 pending,
                 Shape {

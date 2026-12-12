@@ -1731,27 +1731,29 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Empties `rechecked_exprs` and `rechecked_members`, and sets `round_of_recheck` to 0. Returns what they were
-    /// for `restore_rechecked`.
+    /// Empties `rechecked_exprs` and `rechecked_members`, and sets `round_of_recheck` to 0. Returns the contents for
+    /// `restore_rechecked`.
     pub(super) fn set_rechecked_aside(&mut self) -> Rechecked {
-        let (exprs, members, _) = self.spare_rechecked.pop().unwrap_or_default();
+        let (exprs, members) = self.spare_rechecked.pop().unwrap_or_default();
+        let round = std::mem::take(&mut self.round_of_recheck);
+        self.rounds_set_aside.push(round);
         (
             std::mem::replace(&mut self.rechecked_exprs, exprs),
             std::mem::replace(&mut self.rechecked_members, members),
-            std::mem::take(&mut self.round_of_recheck),
         )
     }
 
-    /// Discards `rechecked_exprs` and `rechecked_members` and puts back what `set_rechecked_aside` returned.
-    pub(super) fn restore_rechecked(&mut self, (exprs, members, round): Rechecked) {
-        self.round_of_recheck = round;
+    /// Discards `rechecked_exprs` and `rechecked_members`, and puts back what `set_rechecked_aside` returned and
+    /// the round it set aside.
+    pub(super) fn restore_rechecked(&mut self, (exprs, members): Rechecked) {
+        self.round_of_recheck = self.rounds_set_aside.pop().unwrap_or(0);
         let mut exprs = std::mem::replace(&mut self.rechecked_exprs, exprs);
         let mut members = std::mem::replace(&mut self.rechecked_members, members);
         // Clearing a map costs time proportional to its capacity, so large maps are dropped instead.
         if exprs.capacity() + members.capacity() <= 1024 {
             exprs.clear();
             members.clear();
-            self.spare_rechecked.push((exprs, members, 0));
+            self.spare_rechecked.push((exprs, members));
         }
     }
 

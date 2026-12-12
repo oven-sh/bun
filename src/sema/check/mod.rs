@@ -680,11 +680,10 @@ pub struct Spare<'s> {
     spare_of_probes: Option<Box<Spare<'s>>>,
 }
 
-/// `Checker::rechecked_exprs`, `Checker::rechecked_members` and `Checker::round_of_recheck`.
+/// `Checker::rechecked_exprs` and `Checker::rechecked_members`.
 type Rechecked = (
     FxHashMap<(FileId, ExprId), TypeId>,
     FxHashMap<(FileId, PropId), TypeId>,
-    u8,
 );
 
 /// What a `Program` reads from the trees of all files, before the first task.
@@ -1108,6 +1107,8 @@ impl<'s> Program<'s> {
             rechecks_at: usize::MAX,
             mode_of_recheck: CheckMode::empty(),
             round_of_recheck: 0,
+            rounds_set_aside: Vec::new(),
+            rounds_of_inferences: Vec::new(),
             signature_requests_for_inference: Vec::new(),
             type_only_node: None,
             rechecked_exprs: Default::default(),
@@ -3391,9 +3392,15 @@ pub struct Checker<'p, 's> {
     untyped_call_resolved_again: Option<(FileId, ExprId)>,
     /// `checkMode` of the non-memoized check. See `check_mode`.
     mode_of_recheck: CheckMode,
-    /// `Inference::round` of the context that the non-memoized check was started with, and 0 without one. See
-    /// `round_of_check`.
-    round_of_recheck: u8,
+    /// The round of the `inferTypeArguments` call that started the non-memoized check, and 0 for a check that
+    /// started without an inference context. See `round_of_check`.
+    round_of_recheck: u16,
+    /// `round_of_recheck` of the check around each `set_rechecked_aside`. FOR STACK: it isn't in `Rechecked`, which
+    /// every check of an argument has in its frame.
+    rounds_set_aside: Vec<u16>,
+    /// The round of each `inferTypeArguments` call in progress, as `choose_overload` numbers them. FOR STACK: the
+    /// round isn't in `Inference`, of which several functions of a deep ring have one in their frames.
+    rounds_of_inferences: Vec<u16>,
     /// The heights of `stack` where `instantiateTypeWithSingleGenericCallSignature` is requesting the signatures of a type.
     signature_requests_for_inference: Vec<usize>,
     /// The flags that the comparisons in progress have set about the reliability of the variance being computed.
@@ -6806,11 +6813,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `Shape::check_round` for a type that `checkObjectLiteral`, `getSpreadType` or
+    /// `Occurrence::round` for a type that `checkObjectLiteral`, `getSpreadType` or
     /// `createJsxAttributesTypeFromAttributesProperty` creates now. It is 0 for a result that is cached, and in a
     /// check that starts with `set_rechecked_aside` and no inference context.
     #[inline]
-    fn round_of_check(&self) -> u8 {
+    fn round_of_check(&self) -> u16 {
         if self.is_rechecking() {
             self.round_of_recheck
         } else {

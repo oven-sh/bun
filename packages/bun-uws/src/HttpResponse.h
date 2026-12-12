@@ -87,7 +87,8 @@ public:
             return;
         }
         /* Date is always written */
-        writeHeaderLine("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->date, 29));
+        struct us_loop_t *loop = us_socket_group_loop(us_socket_group((us_socket_t *) this));
+        writeHeaderLine("Date", ((LoopData *) us_loop_ext(loop))->dateHeader(loop));
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 

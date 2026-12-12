@@ -51,8 +51,6 @@
 extern const size_t Bun__lock__size;
 #endif
 
-extern void Bun__internal_ensureDateHeaderTimerIsEnabled(struct us_loop_t *loop);
-
 #define LIBUS_TIMEOUT_GRANULARITY_NS ((long long) LIBUS_TIMEOUT_GRANULARITY * 1000000000LL)
 
 #ifndef LIBUS_USE_IOCP
@@ -73,7 +71,6 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count++;
     if (loop->data.sweep_timer_count == 1) {
         us_internal_restart_sweep_timer(loop);
-        Bun__internal_ensureDateHeaderTimerIsEnabled(loop);
     }
 }
 
@@ -243,7 +240,11 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     if (us_internal_next_tick_ns(loop) < 0) {
         return;
     }
-    long long now = (long long) us_internal_monotonic_ns();
+    /* A deadline that passed since this reading is due at the next turn, whose poll does not block. */
+    long long now = loop->data.tick_ns;
+    if (!now) {
+        now = loop->data.tick_ns = (long long) us_internal_monotonic_ns();
+    }
     if (loop->data.scratch_trim_ns && now >= loop->data.scratch_trim_ns) {
         us_internal_trim_scratch(loop);
     }
@@ -714,6 +715,10 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     /* Before anything touches the JS heap again (this may run a finished collection's epilogue, i.e. destructors). */
     if (released_heap_access)
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
+
+    /* Every turn with a deadline reads the clock once. It does so before the dispatch, so that what the turn
+     * runs can use the reading (uWS::LoopData::dateHeader). */
+    loop->data.tick_ns = us_internal_next_tick_ns(loop) >= 0 ? (long long) us_internal_monotonic_ns() : 0;
 
     us_internal_loop_dispatch(loop);
     us_internal_sweep_if_due(loop);

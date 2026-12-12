@@ -716,9 +716,6 @@ static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn)
      * the same invariant H1 gets from each TCP socket being a us_poll_t. */
     ctx->driver->loop->num_polls++;
     ctx->conn_count++;
-    /* Arm the sweep-timer refcount so DateHeaderTimer runs for h3-only
-     * servers; the TCP path does this per-socket in context.cpp. */
-    us_internal_enable_sweep_timer(ctx->driver->loop);
     qs->next = ctx->conns;
     ctx->conns = qs.get();
     return (lsquic_conn_ctx_t *) qs.release();
@@ -736,7 +733,6 @@ static void us_quic_on_conn_closed(lsquic_conn_t *conn) {
     }
     ctx->driver->loop->num_polls--;
     ctx->conn_count--;
-    us_internal_disable_sweep_timer(ctx->driver->loop);
     if (ctx->conn_count == 0) {
         if (ctx->closing && ctx->driver->udps) {
             /* The graceful drain ends here. Release the UDP fd, the only thing

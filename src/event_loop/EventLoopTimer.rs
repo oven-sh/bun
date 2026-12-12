@@ -134,7 +134,6 @@ pub enum Tag {
     DevServerSweepSourceMaps,
     DevServerMemoryVisualizerTick,
     AbortSignalTimeout,
-    DateHeaderTimer,
     BunTest,
     EventLoopDelayMonitor,
     CronJob,
@@ -162,7 +161,6 @@ impl Tag {
             Tag::WTFTimer
             | Tag::DevServerSweepSourceMaps
             | Tag::DevServerMemoryVisualizerTick
-            | Tag::DateHeaderTimer
             | Tag::BunTest
             | Tag::EventLoopDelayMonitor
             | Tag::GcRepeating => true,

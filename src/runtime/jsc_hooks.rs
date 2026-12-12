@@ -772,11 +772,8 @@ fn auto_tick(vm: &VirtualMachine) {
         loop_.unref_count(pending_unref);
     }
 
-    // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
+    // ── imminent-GC ─────────────────────────────────────────────────────
     let state = try_runtime_state();
-    if let Some(state) = state {
-        state.timer.update_date_header_timer_if_necessary(loop_, vm);
-    }
     el.run_imminent_gc_timer();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
@@ -881,8 +878,6 @@ fn auto_tick_active(vm: &VirtualMachine) {
         vm.on_after_event_loop();
         return;
     };
-    state.timer.update_date_header_timer_if_necessary(loop_, vm);
-
     let uv_idle_started = state.uv_loop.before_poll(vm);
 
     {

@@ -28,6 +28,7 @@
 #include <wtf/Assertions.h>
 
 #include "PeerString.h"
+#include "bun-usockets/src/internal/internal.h"
 // clang-format off
 
 /* src/uws_sys/WebSocket.rs */
@@ -79,7 +80,6 @@ public:
     LoopData() {
         corkSlots[0].buffer = allocateCorkBuffer();
         corkSlots[1].buffer = allocateCorkBuffer();
-        updateDate();
     }
 
     /* Returns the slot index this socket is corked in, or INVALID_CORK_SLOT. */
@@ -156,17 +156,43 @@ public:
         return nullptr;
     }
 
-    void updateDate() {
-        time_t now = time(0);
-        /* Every connection that finds the server idle gets here. */
-        if (std::exchange(dateSecond, now) == now) {
+    /* The value of the `Date` header for a response that this turn of `loop` writes. Nothing keeps the text current
+     * for a loop that writes none: the first response of a turn that finds it a second old formats it again. */
+    std::string_view dateHeader(struct us_loop_t *loop) {
+        /* tick_ns is 0 in a turn that has not read the clock yet. dateDueNs is never 0. */
+        if ((uint64_t) loop->data.tick_ns - 1 >= dateDueNs - 1) [[unlikely]] {
+            refreshDate(loop);
+        }
+        return {date, 29};
+    }
+
+private:
+    [[gnu::noinline, gnu::cold]] void refreshDate(struct us_loop_t *loop) {
+        uint64_t now = (uint64_t) loop->data.tick_ns;
+        if (!now) {
+            now = us_internal_monotonic_ns();
+            loop->data.tick_ns = (long long) now;
+            if (now < dateDueNs) {
+                return;
+            }
+        }
+        struct timespec wall;
+#ifdef _WIN32
+        timespec_get(&wall, TIME_UTC);
+#else
+        clock_gettime(CLOCK_REALTIME, &wall);
+#endif
+        /* `now` is no later than `wall`, so this is no later than the start of the next second. */
+        dateDueNs = now + (uint64_t) (1000000000 - wall.tv_nsec);
+        /* Not <: the wall clock can step back. */
+        if (std::exchange(dateSecond, wall.tv_sec) == wall.tv_sec) {
             return;
         }
         struct tm tstruct = {};
 #ifdef _WIN32
-        gmtime_s(&tstruct, &now);
+        gmtime_s(&tstruct, &wall.tv_sec);
 #else
-        gmtime_r(&now, &tstruct);
+        gmtime_r(&wall.tv_sec, &tstruct);
 #endif
         static const char wday_name[][4] = {
             "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"
@@ -187,7 +213,10 @@ public:
 
     char date[32];
     time_t dateSecond = -1;
+    /* The tick_ns from which `date` is a second behind. 1 until the first format. */
+    uint64_t dateDueNs = 1;
 
+public:
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;
     /* A longer write is not copied into the cork buffer: it goes out behind it in one vectored write. */

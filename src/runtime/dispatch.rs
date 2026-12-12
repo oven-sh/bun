@@ -170,7 +170,7 @@ use bun_sql_jsc::postgres::PostgresSQLConnection;
 use bun_sql_jsc::shared::connection_timers::TimedConnection as _;
 
 use crate::test_runner::bun_test::{BunTest, clone_active_strong};
-use crate::timer::{DateHeaderTimer, EventLoopDelayMonitor, ImmediateObject};
+use crate::timer::{EventLoopDelayMonitor, ImmediateObject};
 use bun_jsc::AbortSignalTimeout;
 use bun_jsc::garbage_collection_controller::GarbageCollectionController;
 
@@ -1153,10 +1153,6 @@ pub(crate) unsafe fn fire_timer(
             in_features!([Test], (vm: &VirtualMachine = vm) -> JsResult<()> {
                 crate::timer::FakeTimers::on_tick_timer(vm.global())
             })
-        }
-        EventLoopTimerTag::DateHeaderTimer => {
-            timer_arm!(DateHeaderTimer, event_loop_timer, |c, _now, vm| (*c)
-                .run(vm))
         }
         EventLoopTimerTag::EventLoopDelayMonitor => {
             feature_timer_arm!(

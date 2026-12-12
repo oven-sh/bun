@@ -27,6 +27,7 @@ bun_opaque::opaque_handle! {
 #[repr(C)]
 pub struct InternalLoopData {
     sweep_next_tick_ns: Cell<i64>,
+    tick_ns: Cell<i64>,
     sweep_timer_count: Cell<i32>,
     sweep_tick: Cell<u32>,
     sweep_time_ms: Cell<u64>,
@@ -90,10 +91,6 @@ impl InternalLoopData {
     #[inline]
     pub(crate) fn has_quic(&self) -> bool {
         !self.quic_head.get().is_null()
-    }
-
-    pub(crate) fn should_enable_date_header_timer(&self) -> bool {
-        self.sweep_timer_count.get() > 0
     }
 
     /// How many sockets the timeout sweep visits.

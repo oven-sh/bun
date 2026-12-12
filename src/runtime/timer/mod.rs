@@ -31,9 +31,6 @@ pub(crate) use immediate_object::ImmediateObject;
 mod js_timer;
 pub(crate) use js_timer::call_catching;
 
-#[path = "DateHeaderTimer.rs"]
-mod date_header_timer_draft;
-
 #[derive(Default)]
 pub(crate) struct TimerHeap(bun_io::heap::Intrusive<EventLoopTimer>);
 
@@ -133,37 +130,6 @@ impl TimerHeap {
 }
 
 pub(crate) use crate::test_runner::timers::fake_timers::FakeTimers;
-
-pub(crate) struct DateHeaderTimer {
-    pub(crate) event_loop_timer: EventLoopTimer,
-}
-impl Default for DateHeaderTimer {
-    fn default() -> Self {
-        Self {
-            event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DateHeaderTimer),
-        }
-    }
-}
-impl DateHeaderTimer {
-    /// Refresh the cached `Date:` header and
-    /// reschedule for 1s later iff there are active connections.
-    pub(crate) fn run(&self, vm: &VirtualMachine) {
-        let loop_ = vm.uws_loop();
-        let now = Timespec::now(TimespecMockMode::ForceRealTime);
-
-        // Record when we last ran it.
-        self.event_loop_timer.next.set(now);
-
-        // updateDate() is an expensive function.
-        loop_.update_date();
-
-        if loop_.should_enable_date_header_timer() {
-            // Reschedule it automatically for 1 second later.
-            self.event_loop_timer.next.set(now.add_ms(1000));
-            timer_all().insert(&raw const self.event_loop_timer);
-        }
-    }
-}
 
 /// Samples the event loop for every enabled `monitorEventLoopDelay()` histogram of this thread, with one timer.
 pub(crate) struct EventLoopDelayMonitor {
@@ -306,7 +272,6 @@ pub(crate) struct All {
     pub(crate) fake_timers: FakeTimers,
     /// The timers whose id script has read.
     ids: JsCell<ArrayHashMap<u64, *const TimeoutObject>>,
-    pub(crate) date_header_timer: DateHeaderTimer,
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
@@ -327,7 +292,6 @@ impl All {
             event_loop_delay: EventLoopDelayMonitor::default(),
             fake_timers: FakeTimers::default(),
             ids: JsCell::default(),
-            date_header_timer: DateHeaderTimer::default(),
             wtf_timers: Guarded::init(TimerHeap::default()),
         }
     }

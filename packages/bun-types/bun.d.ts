@@ -3585,7 +3585,7 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--development`
      *
-     * @default false with `compile.aot`. Otherwise `NODE_ENV` chooses.
+     * @default false
      */
     development?: boolean;
 
@@ -3863,6 +3863,7 @@ declare module "bun" {
       factory?: string;
       fragment?: string;
       sideEffects?: boolean;
+      /** Pass `false` to use `jsx` instead of `jsxDEV` in a development build. A production build always uses `jsx`. */
       development?: boolean;
     };
 
@@ -3871,6 +3872,7 @@ declare module "bun" {
      *
      * This adds the necessary code transformations for React Fast Refresh (hot module
      * replacement for React components), but does not emit hot-module code itself.
+     * Use it with `development: true`.
      *
      * @default false
      */
@@ -4192,8 +4194,6 @@ declare module "bun" {
      *
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
-     *
-     * The build is for production unless `development` is `true`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *

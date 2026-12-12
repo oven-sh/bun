@@ -126,7 +126,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
   const withoutBunfig = "{\n  a: {\n    b: {\n      c: 1,\n    },\n  },\n}\n";
   const shipped = "production jsx named undefined no .env\n" + withoutBunfig;
   const development = "development jsxDEV named undefined no .env\n" + withoutBunfig;
-  const asPlainCompile = "development jsxDEV named undefined .env\n" + withBunfig;
+  const developmentReadsBoth = "development jsxDEV named undefined .env\n" + withBunfig;
   const readsBoth = "production jsx named undefined .env\n" + withBunfig;
   const inlines = shipped.replace("undefined", "production");
 
@@ -160,7 +160,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
     [{}, ["--compile-autoload-dotenv", "--compile-autoload-bunfig"], readsBoth],
     [{}, ["--compile-in-place"], readsBoth],
     [{}, ["--no-aot"], readsBoth],
-    [{}, ["--no-aot", "--development"], asPlainCompile],
+    [{}, ["--no-aot", "--development"], developmentReadsBoth],
   ])("%j bun compile %j", (env, flags, stdout) =>
     slot(async () => {
       const command = (executable: string) => ["compile", ...flags, "main.jsx", "--outfile", executable];
@@ -174,8 +174,8 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
     [{ NODE_ENV: "development" }, { compile: { aot: true } }, shipped],
     [{ NODE_ENV: "production" }, { compile: { aot: true }, development: true }, development],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
-    [{}, { compile: {} }, asPlainCompile],
-    [{}, { compile: {}, development: false }, readsBoth],
+    [{}, { compile: {} }, readsBoth],
+    [{}, { compile: {}, development: true }, developmentReadsBoth],
   ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
     slot(async () => {
       const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];
@@ -199,6 +199,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
   test.each([
     [[], "default"],
     [["--development"], "development"],
+    [['--define=process.env.NODE_ENV="development"'], "development"],
   ])("bun compile %j takes the %j export of a package", (flags, expected) =>
     slot(async () => {
       using dir = tempDir("aot-defaults-condition", {

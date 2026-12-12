@@ -962,7 +962,7 @@ function expectBundled(
               jsx.factory && `--jsx-factory=${jsx.factory}`,
               jsx.fragment && `--jsx-fragment=${jsx.fragment}`,
               jsx.sideEffects && `--jsx-side-effects`,
-              env?.NODE_ENV !== "production" && `--jsx-dev`,
+              development && `--jsx-dev`,
               entryNaming &&
                 entryNaming !== "[dir]/[name].[ext]" &&
                 `--entry-names=${entryNaming.replace(/\.\[ext]$/, "")}`,

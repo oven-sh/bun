@@ -579,14 +579,14 @@ describe("bundler", () => {
 
   for (const additionalOptions of additionalOptionsIters) {
     const { bytecode = false, format, minify = false } = additionalOptions;
-    const NODE_ENV = minify ? "'production'" : undefined;
+    const NODE_ENV = minify ? "'production'" : "'development'";
     itBundled("compile/ReactSSR" + (bytecode ? "+bytecode" : "") + "+" + format + (minify ? "+minify" : ""), {
       install: ["react@19.2.0-canary-b94603b9-20250513", "react-dom@19.2.0-canary-b94603b9-20250513"],
       format,
       minifySyntax: minify,
       minifyIdentifiers: minify,
       minifyWhitespace: minify,
-      define: NODE_ENV ? { "process.env.NODE_ENV": NODE_ENV } : undefined,
+      define: { "process.env.NODE_ENV": NODE_ENV },
       files: {
         "/entry.tsx": /* tsx */ `
         import React from "react";

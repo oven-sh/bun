@@ -127,7 +127,7 @@ describe("bundler", () => {
       `,
       "/foo.js": `export const foo = 1;`,
     },
-    external: ["react/jsx-dev-runtime"],
+    external: ["react/jsx-runtime"],
     onAfterBundle(api) {
       api.expectFile("/out.js").toStartWith('"use client";\n');
     },

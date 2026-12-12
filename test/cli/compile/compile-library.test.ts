@@ -1726,6 +1726,7 @@ export declare const inferred: import("./_.js").Path;
     [["--app"], () => "error: --library cannot be used with --app\n"],
     [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
     [["--development"], () => "error: --library cannot be used with --development\n"],
+    [["--env=PUBLIC_*"], () => "error: --library cannot be used with --env\n"],
     [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
     [
       ["--entry-naming=[name].mjs", "--format=cjs"],

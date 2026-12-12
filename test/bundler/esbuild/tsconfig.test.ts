@@ -628,6 +628,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDevNotReact", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/notreact/jsx-dev-runtime.ts": `
@@ -654,6 +655,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDev", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/react/jsx-dev-runtime.ts": `
@@ -698,9 +700,7 @@ describe("bundler", () => {
       `,
     },
     external: ["react"],
-    env: {
-      NODE_ENV: "development",
-    },
+    development: true,
     outfile: "/Users/user/project/out.js",
     onAfterBundle(api) {
       api.expectFile("/Users/user/project/out.js").toContain(`from "react/jsx-dev-runtime`);
@@ -805,9 +805,7 @@ describe("bundler", () => {
     },
     external: ["react"],
     outfile: "/Users/user/project/out.js",
-    env: {
-      NODE_ENV: "development",
-    },
+    development: true,
     onAfterBundle(api) {
       api.expectFile("/Users/user/project/out.js").toContain(`React.Fragment`);
       api.expectFile("/Users/user/project/out.js").toContain(`React.createElement`);

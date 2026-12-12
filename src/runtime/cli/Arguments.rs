@@ -2531,6 +2531,7 @@ fn parse_build_command_options(
             ("--app", args.flag(b"--app")),
             ("--no-bundle", args.flag(b"--no-bundle")),
             ("--development", args.flag(b"--development")),
+            ("--env", args.option(b"--env").is_some()),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));

@@ -516,7 +516,7 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
-        if config.node_env != options::ForceNodeEnv::Unspecified && env.is_production() {
+        if env.is_production() {
             flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
         }
 
@@ -1090,6 +1090,10 @@ impl JSBundleCompletionTask {
         transpiler.options.env.node_env = config.node_env;
         transpiler.env_mut().keep_for_macros()?;
         transpiler.configure_defines()?;
+        if !config.jsx.development {
+            transpiler.options.force_node_env = options::ForceNodeEnv::Unspecified;
+            transpiler.options.jsx.development = false;
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {

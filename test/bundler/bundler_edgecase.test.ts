@@ -195,7 +195,7 @@ describe("bundler", () => {
       `,
     },
     target: "browser",
-    capture: ['"development"', "false", "true"],
+    capture: ['"production"', "true", "false"],
     env: {
       // undefined will ensure this variable is not passed to the bundler
       NODE_ENV: undefined,
@@ -211,9 +211,7 @@ describe("bundler", () => {
     },
     target: "browser",
     capture: ['"development"', "false", "true"],
-    env: {
-      NODE_ENV: "development",
-    },
+    development: true,
   });
   itBundled("edgecase/NodeEnvDefaultProduction", {
     files: {
@@ -249,9 +247,7 @@ describe("bundler", () => {
     },
     target: "browser",
     capture: ['"development"', "false", "true", '"development"', "false", "true", '"development"', "false", "true"],
-    env: {
-      NODE_ENV: "development",
-    },
+    development: true,
   });
 
   itBundled("edgecase/StarExternal", {
@@ -1221,6 +1217,7 @@ describe("bundler", () => {
     },
   });
   itBundled("edgecase/TSX_LessThanAmbiguity", {
+    development: true,
     files: {
       "/entry.tsx": `
         function expectJSX(item) {

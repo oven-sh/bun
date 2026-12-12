@@ -362,9 +362,7 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        if (mode, self.options.env.node_env)
-            == (ForceNodeEnv::Development, ForceNodeEnv::Development)
-        {
+        if build_mode == Some(DotEnvFileSuffix::Development) {
             // The compiler and the type checker only take the conditions that were asked for.
             (self.options.custom_conditions).push(Box::from(&b"development"[..]));
         }
@@ -2367,7 +2365,8 @@ impl<'a> Transpiler<'a> {
             | options::Loader::Md => {
                 // borrowck — `parse` consumes `&mut self`, so capture
                 // the option fields needed for `ParseOptions` first.
-                let jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                let mut jsx = jsx_pragma_from_resolver(&resolve_result.jsx);
+                jsx.development = self.options.forced_jsx_development();
                 let dirname_fd = resolve_result.dirname_fd;
                 let emit_decorator_metadata = resolve_result.flags.emit_decorator_metadata();
                 let experimental_decorators = resolve_result.flags.experimental_decorators();

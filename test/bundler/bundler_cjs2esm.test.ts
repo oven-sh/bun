@@ -275,9 +275,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     minifySyntax: true,
-    env: {
-      NODE_ENV: "development",
-    },
+    development: true,
     run: {
       stdout: "development",
     },

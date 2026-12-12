@@ -1074,12 +1074,9 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
     if !settings.reads_dotenv_by_default() && !args.flag(b"--compile-autoload-dotenv") {
         options.compile_autoload_dotenv = false;
     }
-    options.node_env = if args.flag(b"--development") {
-        ForceNodeEnv::Development
-    } else if args.flag(b"--production") || cmd == Tag::CompileCommand || settings.aot.is_some() {
-        ForceNodeEnv::Production
-    } else {
-        ForceNodeEnv::Unspecified
+    options.node_env = match args.flag(b"--development") {
+        true => ForceNodeEnv::Development,
+        false => ForceNodeEnv::Production,
     };
     options.aot = settings.aot;
     options.trim = settings.trim;

@@ -1695,11 +1695,9 @@ pub(crate) mod js_bundler {
                 compile.trim = settings.trim;
             }
 
-            let is_aot = (this.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
             this.node_env = match config.get_boolean_loose(global_this, "development")? {
                 Some(true) => options::ForceNodeEnv::Development,
-                None if !is_aot => options::ForceNodeEnv::Unspecified,
-                _ => options::ForceNodeEnv::Production,
+                Some(false) | None => options::ForceNodeEnv::Production,
             };
 
             if let Some(compile) = this.compile.as_mut() {

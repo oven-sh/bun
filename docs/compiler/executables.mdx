@@ -470,6 +470,8 @@ Standalone executables can automatically load configuration files from the direc
 - **`tsconfig.json`** and **`package.json`** loading is **disabled** — these are typically only needed at development time, and the bundler already uses them when compiling
 - **`.env`** and **`bunfig.toml`** loading is **enabled** — these often contain runtime configuration that may vary per deployment
 
+The executable reads `.env.production` unless you built it with `--development` or set `NODE_ENV` when you run it. It doesn't set `NODE_ENV`, so keep setting that for packages it loads from disk.
+
 [`bun compile`](/compiler/compatibility#config-files) disables `.env` and `bunfig.toml` by default too.
 
 <Note>

@@ -30,9 +30,9 @@ const shimFiles = {
 
 describe("tsconfig compilerOptions.jsx", () => {
   test.each([
-    ["react-jsx", "prod jsx", "shim/jsx-runtime"],
-    ["react-jsxdev", "dev jsxDEV", "shim/jsx-dev-runtime"],
-  ] as const)('"%s" selects the matching automatic runtime', async (jsx, runStdout, importSource) => {
+    ["react-jsx", "prod jsx"],
+    ["react-jsxdev", "dev jsxDEV"],
+  ] as const)('"%s" selects the matching automatic runtime, apart from in a build', async (jsx, runStdout) => {
     using dir = tempDir("jsx-tsconfig", {
       ...shimFiles,
       "tsconfig.json": JSON.stringify({
@@ -63,8 +63,8 @@ describe("tsconfig compilerOptions.jsx", () => {
         stderr: "inherit",
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(stdout).toContain(`"${importSource}"`);
-      expect(stdout).not.toContain(importSource === "shim/jsx-runtime" ? "jsx-dev-runtime" : '"shim/jsx-runtime"');
+      expect(stdout).toContain('"shim/jsx-runtime"');
+      expect(stdout).not.toContain("jsx-dev-runtime");
       expect(exitCode).toBe(0);
     }
   });

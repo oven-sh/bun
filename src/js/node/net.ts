@@ -670,7 +670,7 @@ function startPsk(self, socket) {
   const identityHint = self[kPsk]?.identityHint;
   if (identityHint === undefined) return true;
   if (require("internal/tls").isValidPskIdentityHint(identityHint) && usePsk(socket, identityHint)) return true;
-  SocketHandlers.error(socket, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
+  SocketHandlers.error.$call(socket, socket, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
   // destroy() closes `_handle` once the error is emitted. An fd upgrade assigns that after `open`.
   if (self._handle !== socket) socket.close();
   return false;

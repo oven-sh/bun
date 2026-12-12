@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ef877e0f496bf617ae44ae2bd9c476a5d0327a734ce1a2890b08002493b946f8.
+// Written against that file with the SHA-256 5837c65d1fb9a42cfa3f2a6efc2d215a31a698aa2e40847bbb042b949fca9fd6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1066,7 +1066,8 @@ function startPsk(self: $Node.Socket, socket: SocketHandle) {
   const identityHint = self[kPsk]?.identityHint;
   if (identityHint === undefined) return true;
   if (netSymbols.partsOfTLS!.isValidPskIdentityHint(identityHint) && usePsk(socket, identityHint)) return true;
-  SocketHandlers.error(socket, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
+  const tlsHandle = socket as $Node.SocketHandle<$Node.TLSSocket>;
+  SocketHandlers.error.$call(tlsHandle, tlsHandle, $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED());
   // destroy() closes `_handle` once the error is emitted. An fd upgrade assigns that after `open`.
   if (self._handle !== socket) socket.close();
   return false;

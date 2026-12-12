@@ -4173,6 +4173,12 @@ describe.concurrent("files", () => {
       { ".npmignore": "*", "readme.md": "", "license.txt": "" },
       ["license.txt", "readme.md"],
     ],
+    [
+      "folders with those names that are ignored",
+      {},
+      { ".npmignore": "readme\nlicense", "readme/a.js": "", "license/a.js": "", "copying/a.js": "" },
+      ["copying/a.js", "dist/a.js", "index.js", "lib/index.js", "lib/web.js"],
+    ],
     ["COPYING", { files: ["dist"] }, { "COPYING": "", "copying.md": "" }, ["COPYING", "copying.md", "dist/a.js"]],
     ["no files", { main: "index.js", files: [] }, { "README.md": "" }, ["README.md", "index.js"]],
     [

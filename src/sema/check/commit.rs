@@ -1753,7 +1753,6 @@ impl<'s> Checker<'_, 's> {
     /// Ends a task that `see_commits` was called for, after its last `commit_after_file`, on its own thread.
     pub fn end_task_after_commits(&mut self) {
         self.end_evaluations();
-        self.aot_answers.outlives_task = !self.task.was_discarded() && self.task.own.is_empty();
         self.task.end(self.p)
     }
 }
@@ -1938,7 +1937,7 @@ impl<'p, 's> Checker<'p, 's> {
         spare.signature_links.clear();
         spare.widened_types.clear();
         spare.apparent_types_of_intersections.clear();
-        spare.aot_answers.end_task();
+        spare.aot_answers.clear();
         spare
     }
 

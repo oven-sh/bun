@@ -24,6 +24,15 @@ pub enum DeclaredImport<'p> {
     Unresolved,
 }
 
+/// What the build does with a module specifier in the JavaScript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bundling {
+    Bundled,
+    External,
+    /// The bundler doesn't see it: only types import it, or nothing is bundled.
+    Unseen,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
     Type,
@@ -196,15 +205,14 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `specifier` is in `file`, or in text that was printed for `file` since it was checked: as it was, if it's one of
-    /// the `rewritten_specifiers`. `owner`: the file of the project that leads to `file`. `is_external`: whether the
-    /// JavaScript gets it from a package, wherever `paths` has its types.
+    /// the `rewritten_specifiers`. `owner`: the file of the project that leads to `file`.
     pub fn resolve_declared_import(
         &self,
         (file, owner): (FileId, FileId),
         (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
         kind: SpecifierKind,
         specified_mode: ResolutionMode,
-        is_external: Option<bool>,
+        bundling: Bundling,
     ) -> DeclaredImport<'p> {
         let files = self.files();
         let mode = match kind {
@@ -213,15 +221,15 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let atom = files.atoms.lookup(specifier).unwrap_or(Atom::NONE);
         let is_local = is_relative(specifier) || specifier.starts_with(b"#");
-        let is_bundled = is_local || is_external == Some(false);
+        let is_bundled = is_local || bundling == Bundling::Bundled;
         let is_dependency = !is_local && self.names_a_dependency(owner, specifier);
         let without_file = match is_bundled && (!is_dependency || kind == SpecifierKind::SideEffect)
         {
             true => DeclaredImport::Unresolved,
             false => DeclaredImport::Package(None),
         };
-        // The bundler picks no loader for a package that it leaves out.
-        let is_left_out = is_external == Some(true) && !is_relative(specifier);
+        // No loader runs for an external package, so the attributes don't change its types.
+        let is_left_out = bundling == Bundling::External && !is_relative(specifier);
         let attributes = (attributes.iter())
             .filter(|_| !is_left_out || kind == SpecifierKind::SideEffect)
             .filter_map(|(name, value)| {
@@ -230,7 +238,7 @@ impl<'p, 's> Checker<'p, 's> {
             });
         let attributes: ImportAttributes = attributes.collect();
         let is_external = !is_local
-            && is_external == Some(true)
+            && bundling == Bundling::External
             && self.subpath_of_own_package(owner, specifier).is_none();
         let as_ambient = |module: Sym| {
             let (_, _, name) = self.ambient_blocks(module).next()?;
@@ -251,7 +259,7 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => DeclaredImport::Ambient(module, name),
             })
         };
-        // `declare module "*" with { type: "text" }` comes before the file.
+        // TypeScript prefers `declare module "*" with { type: "text" }` to the file that the specifier names.
         if !attributes.is_empty()
             && kind != SpecifierKind::SideEffect
             && let Some(module) = files.module_of_specifier_with(file, atom, mode, &attributes)
@@ -717,6 +725,14 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = self.type_of_alias_target(value);
         let names = self.declared_exports(file).into_iter().map(|it| it.0);
         (self.flags(ty) & tf::ANY == 0).then(|| names.collect())
+    }
+
+    /// True if `file`, or a file that augments it, declares a type that it exports as `name`.
+    pub fn exports_own_type(&self, file: FileId, name: &[u8]) -> bool {
+        let files = self.files();
+        let name = (files.atoms.lookup(name)).filter(|_| files.module(file).is_module());
+        let export = name.and_then(|it| files.export(files.file_symbol(file), it));
+        export.is_some_and(|it| files.flags(it).intersects(SymFlags::TYPE))
     }
 
     /// True if `export * from` can't have what `imported` exports (TS2498).

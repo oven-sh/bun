@@ -2,13 +2,14 @@
 
 use bun_core::fmt::hex_lower;
 use bun_core::strings;
-use bun_sema::atom::{Interner, known};
+use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, NamedGlobal};
+use bun_sema::check::{Bundling, Checker, DeclaredImport, NamedGlobal};
 use bun_sema::hir::{
-    ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId,
-    StmtKind,
+    CommentDirective, CommentDirectiveKind, ExprKind, File, Flags, ImportEqualsTarget, ModuleName,
+    ResolutionMode, SpecifierKind, StmtId, StmtKind, TypeNode, TypeNodeKind,
 };
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
 use bun_sema::session::Session;
@@ -36,8 +37,22 @@ pub enum Described {
     Globals(FileId),
     /// A declaration file of a package that isn't installed with this one.
     Copy(FileId),
-    /// All that `untyped:a` exports is `any`.
-    Untyped,
+    /// Exports `any`, for what comes from a module without types.
+    Untyped(UntypedExport),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntypedExport {
+    /// One of each [`Meaning`], by name.
+    Names,
+    /// `export =`, for `import a = require("a")`.
+    Whole(Meaning),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meaning {
+    ValueAndType,
+    Value,
 }
 
 /// A module specifier or a `/// <reference path>` of a declaration file.
@@ -46,21 +61,30 @@ pub struct Import {
     /// The specifier, with its quotes.
     pub start: u32,
     pub end: u32,
-    /// Of the `with { .. }` after it, unless that only has a `resolution-mode`.
+    /// The end of the `with { .. }` after it. `end` if there is none, or only a `resolution-mode`, which stays.
     pub end_of_attributes: u32,
-    /// They're in a statement of the file that isn't type-only. It needs them for JSON (TS1543), and can't have them in
-    /// CommonJS (TS2856).
-    pub loads: bool,
-    /// The statement that holds it, if the file can do without: it names nothing.
+    pub kind: ImportKind,
+    /// The statement that holds it, if the file can do without: it names nothing. Or the [`ImportKind::Type`], if
+    /// it's `any`.
     pub statement: Option<(u32, u32)>,
     /// Nothing but statements like this one makes the file a module.
     pub makes_module: bool,
-    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
-    pub is_reference: bool,
-    /// The `*` of an `export * from` that's an error, which JavaScript can have. It's written as `{}`.
-    pub invalid_star: Option<u32>,
+    /// Replaces the text from this position to the specifier.
+    pub clause: Option<(u32, Vec<u8>)>,
     pub default: ImportedDefault,
     pub target: Target,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    /// `import a from "a"` or `export { a } from "a"`, at the top of the file.
+    Value,
+    /// `import("a").A`
+    Type,
+    /// `import type`, `import a = require("a")`, `declare module "a"` and the statements in its block.
+    Other,
+    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
+    Reference,
 }
 
 /// What an [`Import`] gets for the name `default`.
@@ -86,22 +110,41 @@ pub struct Declarations {
 /// How [`write_imports`] spells one [`Import`].
 pub enum Written {
     Keep,
-    Specifier(Vec<u8>),
+    /// Another name for the same file of a package.
+    Package(Vec<u8>),
+    /// Leads to a declaration file that the build writes.
+    File(Vec<u8>),
+    /// `./a.json`, which leads to `a.d.json.ts`. TypeScript takes that for JSON.
+    JsonFile(Vec<u8>),
     /// Removes the `statement`. An [`Import`] without one stays as it is.
     Drop,
 }
 
-/// Whether the JavaScript gets what a specifier names from a package. `None`: it doesn't import that.
-pub type IsExternal<'a> = &'a (dyn Fn(&[u8]) -> Option<bool> + Sync);
+impl Written {
+    /// Whether the `with { .. }` after the specifier stays. `format`: of the importer.
+    fn keeps_attributes(&self, kind: ImportKind, format: ModuleFormat) -> bool {
+        match (self, kind, format) {
+            // TS2856
+            (_, ImportKind::Value, ModuleFormat::CommonJs) => false,
+            (Written::Keep | Written::Package(_), ..) => true,
+            // TS1543
+            (Written::JsonFile(_), ImportKind::Value, ModuleFormat::Esm) => true,
+            // The user's `declare module "*" with { type: "text" }` would win over the file.
+            _ => false,
+        }
+    }
+}
+
+pub type BundlingOf<'a> = &'a (dyn Fn(&[u8]) -> Bundling + Sync);
 
 /// `text` is the declaration file emitted for `file`, or that file's own text if it is one.
 pub fn resolve_imports(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     text: &[u8],
-    is_external: IsExternal<'_>,
+    bundling_of: BundlingOf<'_>,
 ) -> Declarations {
-    let imports = resolve_imports_in(None, checker, (file, file), text, is_external);
+    let imports = resolve_imports_in(None, checker, (file, file), text, bundling_of);
     with_globals(checker, (&[file], Some(file)), text, imports)
 }
 
@@ -110,29 +153,39 @@ pub fn describe(
     checker: &mut Checker<'_, '_>,
     owner: FileId,
     (source, described): (&[u8], Described),
-    is_external: IsExternal<'_>,
+    bundling_of: BundlingOf<'_>,
 ) -> Option<Declarations> {
     let parts = match described {
         Described::Json(module) | Described::Ambient(module) => checker.describe_module(module)?,
         Described::Globals(file) => checker.describe_globals(file),
-        Described::Untyped => {
-            let text = b"declare module \"untyped:*\";\n".to_vec();
-            return Declarations {
-                text,
+        Described::Untyped(export) => {
+            // The parameters are for `A<string>`, and the namespaces are for `import b = A`.
+            let declared = b"declare const untyped: any, untypedValue: any;\n\
+                type untyped<A = any, B = any, C = any, D = any> = any;\n\
+                declare namespace untyped {}\n\
+                declare namespace untypedValue {}\n";
+            let exported: &[u8] = match export {
+                UntypedExport::Names => b"export { untyped, untypedValue };\n",
+                UntypedExport::Whole(Meaning::ValueAndType) => b"export = untyped;\n",
+                UntypedExport::Whole(Meaning::Value) => b"export = untypedValue;\n",
+            };
+            return Some(Declarations {
+                text: [declared, exported].concat(),
+                has_export_assignment: export != UntypedExport::Names,
+                is_module: true,
                 ..Default::default()
-            }
-            .into();
+            });
         }
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
-            let imports = resolve_imports_in(None, checker, (file, owner), text, is_external);
+            let imports = resolve_imports_in(None, checker, (file, owner), text, bundling_of);
             return Some(with_globals(checker, (&[file], Some(file)), text, imports));
         }
     };
     let from: Vec<FileId> = parts.iter().map(|it| it.0).collect();
     let (mut text, mut imports) = (Vec::new(), Vec::new());
     for (file, part) in parts {
-        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, is_external);
+        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, bundling_of);
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
@@ -140,16 +193,15 @@ pub fn describe(
 }
 
 impl Import {
-    fn added(start: usize, is_reference: bool, target: Target) -> Import {
+    fn added(start: usize, kind: ImportKind, target: Target) -> Import {
         Import {
             start: start as u32,
             end: start as u32 + 2,
             end_of_attributes: start as u32 + 2,
-            loads: false,
+            kind,
             statement: None,
             makes_module: false,
-            is_reference,
-            invalid_star: None,
+            clause: None,
             default: ImportedDefault::None,
             target,
         }
@@ -162,13 +214,22 @@ impl Import {
         }
     }
 
+    /// True if what it imports is `any`.
+    pub fn lacks_types(&self) -> bool {
+        match self.target {
+            Target::Described(_, Described::Untyped(_)) => true,
+            Target::Unresolved => self.statement.is_none() || self.kind == ImportKind::Type,
+            _ => false,
+        }
+    }
+
     fn moved_by(self, offset: u32) -> Import {
         Import {
             start: self.start + offset,
             end: self.end + offset,
             end_of_attributes: self.end_of_attributes + offset,
             statement: (self.statement).map(|(start, end)| (start + offset, end + offset)),
-            invalid_star: self.invalid_star.map(|it| it + offset),
+            clause: self.clause.map(|(start, clause)| (start + offset, clause)),
             ..self
         }
     }
@@ -185,7 +246,8 @@ impl Declarations {
     /// `before`, a specifier that leads to `source`, and `after`.
     pub fn add_import(&mut self, before: &[u8], source: &[u8], after: &[u8]) -> &mut Import {
         self.add(before);
-        let added = Import::added(self.text.len(), false, Target::Source(source.to_vec()));
+        let target = Target::Source(source.to_vec());
+        let added = Import::added(self.text.len(), ImportKind::Other, target);
         self.text.extend([b"\"\"", after].concat());
         self.imports.push_mut(added)
     }
@@ -197,7 +259,7 @@ impl Declarations {
         let at = at.map_or(0, |it| it + 1);
         self.text.splice(at..at, [&before[..], after].concat());
         let moved = std::mem::take(&mut self.imports).into_iter();
-        let added = Import::added(at + before.len(), true, target);
+        let added = Import::added(at + before.len(), ImportKind::Reference, target);
         let moved = moved.map(|it| it.moved_by((before.len() + after.len()) as u32));
         self.imports = std::iter::once(added).chain(moved).collect();
     }
@@ -230,18 +292,6 @@ fn with_globals(
         is_module: parsed.has_module_syntax,
         declares_globals: has_globals(&parsed, &atoms),
     };
-    let mut has_untyped = false;
-    for it in (declarations.imports.iter_mut())
-        .filter(|it| it.target == Target::Unresolved && it.statement.is_none())
-    {
-        let specifier = &text[it.start as usize + 1..it.end as usize - 1];
-        it.target = Target::Package(Some([b"untyped:", specifier].concat()));
-        has_untyped = true;
-    }
-    if has_untyped {
-        let target = Target::Described(b"_untyped.ts".to_vec(), Described::Untyped);
-        declarations.add_reference(target);
-    }
     for global in checker.globals_named_by((&parsed, text), &atoms, from) {
         let (NamedGlobal::Import(file, _) | NamedGlobal::Reference(file)) = global;
         let path = checker.source_path(file);
@@ -268,7 +318,7 @@ fn resolve_imports_in(
     checker: &mut Checker<'_, '_>,
     (file, owner): (FileId, FileId),
     text: &[u8],
-    is_external: IsExternal<'_>,
+    bundling_of: BundlingOf<'_>,
 ) -> Vec<Import> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
@@ -292,32 +342,50 @@ fn resolve_imports_in(
         let specifier = before_rewrite.map_or(specifier, |it| &it.1[..]);
         let range = |it: StmtId| (parsed[it].start, parsed[it].loc.end);
         let holds = |it: StmtId| (range(it).0..range(it).1).contains(&start);
+        let at_top = top_level().find(|&it| holds(it));
         let statement = (parsed.imports.iter().map(|it| it.stmt))
             .find(|&it| kind == SpecifierKind::SideEffect && holds(it));
-        let makes_module = !has_other_module_syntax
-            && statement.is_some_and(|statement| top_level().any(|it| it == statement));
-        let is_external = is_external(specifier)
-            .or_else(|| checker.names_a_dependency(owner, specifier).then_some(true));
+        let makes_module = !has_other_module_syntax && statement.is_some() && statement == at_top;
+        let bundling = match bundling_of(specifier) {
+            Bundling::Unseen if checker.names_a_dependency(owner, specifier) => Bundling::External,
+            bundling => bundling,
+        };
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
-        let loading = (end_of_attributes > end)
-            .then(|| top_level().find(|&it| holds(it) && loads_a_module(&parsed, it)))
-            .flatten();
-        // The bundler picks no loader for `export .. from`.
-        if is_in_block || loading.is_some_and(|it| !matches!(parsed[it].kind, StmtKind::Import(_)))
+        let of_values = at_top.filter(|&it| imports_values(&parsed, it));
+        // The bundler ignores the attributes of `export .. from`, and a statement in a block isn't rewritten.
+        if is_in_block
+            || of_values.is_some_and(|it| !matches!(parsed[it].kind, StmtKind::Import(_)))
         {
             attributes.clear();
         }
         let named = (specifier, &attributes[..]);
         let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, is_external);
+            checker.resolve_declared_import((file, owner), named, kind, mode, bundling);
         if let DeclaredImport::Ambient(module, _) = declared
             && !attributes.is_empty()
             && checker.describe_module(module).is_none()
         {
             declared = DeclaredImport::Unresolved;
         }
-        let default = match imports_default(&parsed, holds) {
+        let augments = |it: StmtId| matches!(parsed[it].kind, StmtKind::Module(it) if parsed[it].name_pos == start);
+        let is_meant_to_fail = |it: &CommentDirective| match it.kind {
+            CommentDirectiveKind::ExpectError => true,
+            // `import("../node_modules/a")` looks for types that the user may have installed.
+            CommentDirectiveKind::Ignore => {
+                bundling != Bundling::Bundled && strings::contains(specifier, b"/node_modules/")
+            }
+        };
+        if matches!(declared, DeclaredImport::Unresolved)
+            && statement.is_none()
+            && (kind.is_source_phase()
+                || at_top.is_some_and(augments)
+                || directive_before(start, (&parsed, text)).is_some_and(is_meant_to_fail))
+        {
+            declared = DeclaredImport::Package(None);
+        }
+        let is_untyped = matches!(declared, DeclaredImport::Unresolved);
+        let default = match !is_untyped && imports_default(&parsed, holds) {
             false => ImportedDefault::None,
             true if checker.is_its_own_default(file, &declared) => ImportedDefault::WholeModule,
             true => ImportedDefault::Export,
@@ -328,32 +396,66 @@ fn resolve_imports_in(
                 declared,
                 DeclaredImport::Unresolved | DeclaredImport::Package(_)
             );
-        let star = top_level().find_map(|it| match parsed[it].kind {
-            StmtKind::ExportStar {
-                alias, star_pos, ..
-            } if alias.is_none() && holds(it) => Some(star_pos),
+        let meaning_of = |name: Atom, clashes_with: Flags| match checker
+            .exports_own_type(file, atoms.bytes(name))
+        {
+            true => Meaning::Value,
+            false => meaning_in(&parsed, name, clashes_with),
+        };
+        let required = at_top.and_then(|it| match parsed[it].kind {
+            StmtKind::ImportEquals(it) if is_untyped && kind == SpecifierKind::Require => {
+                Some(meaning_of(parsed[it].name, Flags::empty()))
+            }
             _ => None,
         });
+        let at_top = at_top.filter(|_| kind == SpecifierKind::Import);
+        let clause = at_top.and_then(|it| match parsed[it].kind {
+            // JavaScript can have `export *` of a module with `export =`, which is an error here (TS2498).
+            StmtKind::ExportStar {
+                alias, star_pos, ..
+            } if alias.is_none() && (is_untyped || checker.has_export_assignment(&declared)) => {
+                Some((star_pos, b"{} from ".to_vec()))
+            }
+            _ if is_untyped => untyped_clause((&parsed, text), &atoms, (it, start), &meaning_of),
+            _ => None,
+        });
+        let import_kind = match kind {
+            SpecifierKind::ImportType => ImportKind::Type,
+            _ if of_values.is_some() => ImportKind::Value,
+            _ => ImportKind::Other,
+        };
+        let any = (is_untyped && import_kind == ImportKind::Type)
+            .then(|| range_of_any(&parsed, start))
+            .flatten();
         let has_to_stay = makes_module && exports_implicitly;
+        let target = match target_of(checker, specifier, declared) {
+            _ if keeps_its_name => Target::Package(None),
+            Target::Unresolved if has_to_stay => Target::Source(
+                described
+                    .unwrap_or_else(|| checker.file_path(file))
+                    .to_vec(),
+            ),
+            Target::Unresolved if clause.is_some() || required.is_some() => {
+                let source: &[u8] = match required {
+                    None => b"_untyped.ts",
+                    Some(Meaning::ValueAndType) => b"_untyped-module.ts",
+                    Some(Meaning::Value) => b"_untyped-value.ts",
+                };
+                let export = required.map_or(UntypedExport::Names, UntypedExport::Whole);
+                Target::Described(source.to_vec(), Described::Untyped(export))
+            }
+            target => target,
+        };
         list.push(Import {
             start,
             end: end as u32,
             end_of_attributes: end_of_attributes as u32,
-            loads: loading.is_some(),
-            statement: statement.map(range).filter(|_| !has_to_stay),
+            kind: import_kind,
+            statement: statement.map(range).filter(|_| !has_to_stay).or(any),
             makes_module,
-            is_reference: false,
-            invalid_star: star.filter(|_| checker.has_export_assignment(&declared)),
+            clause,
             default,
-            target: match target_of(checker, specifier, declared) {
-                _ if keeps_its_name => Target::Package(None),
-                Target::Unresolved if has_to_stay => Target::Source(
-                    described
-                        .unwrap_or_else(|| checker.file_path(file))
-                        .to_vec(),
-                ),
-                target => target,
-            },
+            target,
         });
     };
     for use_of in parsed.specifier_uses.iter() {
@@ -379,14 +481,130 @@ fn resolve_imports_in(
         let target = target_of(checker, value, DeclaredImport::File(target));
         list.push(Import {
             end: pos + value.len() as u32 + 1,
-            ..Import::added(pos.saturating_sub(1) as usize, true, target)
+            ..Import::added(
+                pos.saturating_sub(1) as usize,
+                ImportKind::Reference,
+                target,
+            )
         });
     }
     list.sort_by_number(|import| import.start);
     list
 }
 
-/// The names and values, without the `resolution-mode` that the emit can have added, and `Import::end_of_attributes`.
+/// The `@ts-ignore` or `@ts-expect-error` on the line of `pos`, where the emit can move it, or on the one above.
+fn directive_before<'a>(
+    pos: u32,
+    (parsed, text): (&'a File<'_>, &[u8]),
+) -> Option<&'a CommentDirective> {
+    let last = parsed.comment_directives.iter().rfind(|it| it.end <= pos)?;
+    let lines = strings::split(&text[last.end as usize..pos as usize], b"\n").skip(1);
+    let code = lines
+        .map(<[u8]>::trim_ascii)
+        .map(|it| !it.is_empty() && !it.starts_with(b"//"));
+    (code.filter(|&it| it).count() <= 1).then_some(last)
+}
+
+/// What conditional types test. A type that doesn't resolve makes the result `any`, but all types extend `any`.
+fn tested_types<'a>(parsed: &'a File<'_>) -> impl Iterator<Item = &'a TypeNode> {
+    let operands = parsed.types.iter().filter_map(|it| match it.kind {
+        TypeNodeKind::Cond { check, extends, .. } => Some([check, extends]),
+        _ => None,
+    });
+    operands.flatten().map(|it| &parsed[it])
+}
+
+/// The import type that has the specifier at `pos`. `None`: `any` doesn't say the same.
+fn range_of_any(parsed: &File<'_>, pos: u32) -> Option<(u32, u32)> {
+    let holders = (parsed.types.iter()).filter(|it| (it.pos..it.end).contains(&pos));
+    let holders = holders.filter_map(|it| match it.kind {
+        TypeNodeKind::Import {
+            args, is_typeof, ..
+        } => Some(((it.pos, it.end), is_typeof, args)),
+        _ => None,
+    });
+    let (range, is_typeof, args) = holders.max_by_key(|it| it.0.0)?;
+    let is_tested = || tested_types(parsed).any(|it| (it.pos, it.end) == range);
+    (is_typeof || args.is_empty() && !is_tested()).then_some(range)
+}
+
+/// `export { A } from "a"; export interface A {}` only takes the value. `clashes_with`: what such a type is marked with.
+fn meaning_in(parsed: &File<'_>, name: Atom, clashes_with: Flags) -> Meaning {
+    let declares_type = |it: StmtId| {
+        let declared = match parsed[it].kind {
+            StmtKind::Interface(it) => parsed[it].name,
+            StmtKind::TypeAlias(it) => parsed[it].name,
+            _ => return false,
+        };
+        let modifiers = parsed.modifiers_to_flags(parsed.stmt_modifiers(it));
+        declared == name && modifiers.contains(clashes_with)
+    };
+    let is_named = |it: &TypeNode| match it.kind {
+        TypeNodeKind::Ref { name: it, .. } => it.iter().map(|it| parsed[it].text).eq([name]),
+        _ => false,
+    };
+    match parsed.ids(parsed.body).any(declares_type) || tested_types(parsed).any(is_named) {
+        true => Meaning::Value,
+        false => Meaning::ValueAndType,
+    }
+}
+
+/// `import a, { b } from` is `import { untyped as a, untyped as b } from`.
+fn untyped_clause(
+    (parsed, text): (&File<'_>, &[u8]),
+    atoms: &Interner<'_>,
+    (statement, specifier): (StmtId, u32),
+    meaning_of: &dyn Fn(Atom, Flags) -> Meaning,
+) -> Option<(u32, Vec<u8>)> {
+    let untyped_as = |name: Atom, clashes_with: Flags| match meaning_of(name, clashes_with) {
+        Meaning::ValueAndType => &b"untyped as "[..],
+        Meaning::Value => b"untypedValue as ",
+    };
+    let slice = |from: u32, to: u32| text.get(from as usize..to as usize);
+    match parsed[statement].kind {
+        StmtKind::Import(it) => {
+            let keyword = |is_type_only: bool| if is_type_only { &b"type "[..] } else { b"" };
+            let whole = [parsed[it].default, parsed[it].namespace].map(|it| (false, it));
+            let named =
+                (parsed[it].named.iter()).map(|it| (parsed[it].type_only, parsed[it].local));
+            let names = whole.into_iter().chain(named).filter(|it| it.1.is_some());
+            let names = names.map(|(is_type_only, name)| {
+                let untyped_as = untyped_as(name, Flags::empty());
+                [b" ", keyword(is_type_only), untyped_as, atoms.bytes(name)].concat()
+            });
+            let names = names.collect::<Vec<_>>().join(&b',');
+            let clause = [keyword(parsed[it].type_only), b"{", &names, b" } from "].concat();
+            Some((parsed[it].clause_start, clause))
+        }
+        StmtKind::ExportNamed(it) => {
+            let start = parsed[statement].start;
+            let (mut clause, mut copied) = (Vec::new(), start);
+            for it in parsed[it].items.iter().map(|it| &parsed[it]) {
+                clause.extend(slice(copied, it.local_pos)?);
+                clause.extend(untyped_as(it.exported, Flags::EXPORT));
+                copied = it.pos;
+            }
+            clause.extend(slice(copied, specifier)?);
+            Some((start, clause))
+        }
+        StmtKind::ExportStar {
+            alias,
+            star_pos,
+            alias_pos,
+            ..
+        } => {
+            let quoted = end_of_string_literal(text, alias_pos as usize);
+            let quoted = quoted.and_then(|end| slice(alias_pos, end as u32));
+            let name = quoted.unwrap_or_else(|| atoms.bytes(alias));
+            let untyped_as = untyped_as(alias, Flags::EXPORT);
+            Some((star_pos, [b"{ ", untyped_as, name, b" } from "].concat()))
+        }
+        // The block of a `declare module` can't import a file (TS2439).
+        _ => None,
+    }
+}
+
+/// The attributes after `end`, except for `resolution-mode`, and [`Import::end_of_attributes`].
 fn attributes_after<'a>(
     end: usize,
     (parsed, text): (&File<'_>, &[u8]),
@@ -416,7 +634,7 @@ fn attributes_after<'a>(
     (values, last.unwrap_or(end))
 }
 
-fn loads_a_module(parsed: &File<'_>, statement: StmtId) -> bool {
+fn imports_values(parsed: &File<'_>, statement: StmtId) -> bool {
     match parsed[statement].kind {
         StmtKind::Import(it) => !parsed[it].type_only,
         StmtKind::ExportNamed(it) => !parsed[it].type_only,
@@ -540,7 +758,7 @@ fn imports_default(parsed: &File<'_>, is_meant: impl Fn(StmtId) -> bool) -> bool
 pub fn write_imports(
     text: &[u8],
     imports: &[Import],
-    is_commonjs: bool,
+    format: ModuleFormat,
     write: &dyn Fn(&Import) -> Written,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
@@ -551,29 +769,22 @@ pub fn write_imports(
         if start < copied || start >= end || end > text.len() {
             continue;
         }
-        let end_of_attributes = end.max(import.end_of_attributes as usize);
-        match write(import) {
-            Written::Keep if is_commonjs && import.loads => {
+        let written = write(import);
+        let rest = match written.keeps_attributes(import.kind, format) {
+            true => end,
+            false => end.max(import.end_of_attributes as usize),
+        };
+        match written {
+            Written::Keep => {
                 out.extend_from_slice(&text[copied..end]);
-                copied = end_of_attributes;
+                copied = rest;
             }
-            Written::Keep => continue,
-            Written::Specifier(specifier) => {
-                if let Some(star) = import.invalid_star.map(|it| it as usize) {
-                    out.extend([&text[copied..star], b"{}"].concat());
-                    copied = star + 1;
-                }
-                out.extend_from_slice(&text[copied..start]);
-                write_quoted(&specifier, text[start], import.is_reference, &mut out);
-                // They say how to load the file, and can lead away from the types that were written for it.
-                let names_the_file = match import.target {
-                    Target::Package(_) => !specifier.starts_with(b"untyped:"),
-                    _ => import.loads && specifier.ends_with(b".json"),
-                };
-                copied = match names_the_file && !(is_commonjs && import.loads) {
-                    true => end,
-                    false => end_of_attributes,
-                };
+            Written::Package(it) | Written::File(it) | Written::JsonFile(it) => {
+                let clause = (import.clause.as_ref()).filter(|it| it.0 as usize >= copied);
+                out.extend_from_slice(&text[copied..clause.map_or(start, |it| it.0 as usize)]);
+                out.extend(clause.iter().flat_map(|it| &it.1));
+                write_quoted(&it, text[start], import.kind, &mut out);
+                copied = rest;
             }
             Written::Drop => {
                 let Some((statement_start, statement_end)) = import.statement else {
@@ -586,7 +797,11 @@ pub fn write_imports(
                 }
                 out.extend_from_slice(&text[copied..statement_start]);
                 copied = statement_end;
-                if import.makes_module && !std::mem::replace(&mut has_empty_export, true) {
+                if import.kind == ImportKind::Type {
+                    // `typeof import("a")extends b`
+                    let is_glued = text.get(copied).is_some_and(u8::is_ascii_alphabetic);
+                    out.extend_from_slice(if is_glued { b"any " } else { b"any" });
+                } else if import.makes_module && !std::mem::replace(&mut has_empty_export, true) {
                     out.extend_from_slice(b"export {};");
                 } else if out.last().is_none_or(|&byte| byte == b'\n') {
                     // The statement had a line to itself.
@@ -599,16 +814,16 @@ pub fn write_imports(
     out
 }
 
-fn write_quoted(specifier: &[u8], quote: u8, is_reference: bool, out: &mut Vec<u8>) {
-    // A reference has no escapes.
-    let quote = match is_reference && strings::contains_char(specifier, quote) {
+fn write_quoted(specifier: &[u8], quote: u8, kind: ImportKind, out: &mut Vec<u8>) {
+    let has_escapes = kind != ImportKind::Reference;
+    let quote = match !has_escapes && strings::contains_char(specifier, quote) {
         true if quote == b'"' => b'\'',
         true => b'"',
         false => quote,
     };
     out.push(quote);
     for &byte in specifier {
-        if !is_reference && (byte == quote || byte == b'\\') {
+        if has_escapes && (byte == quote || byte == b'\\') {
             out.push(b'\\');
         }
         out.push(byte);
@@ -645,19 +860,20 @@ mod tests {
         Import {
             end,
             statement,
-            ..Import::added(start as usize, false, Target::Unresolved)
+            ..Import::added(start as usize, ImportKind::Other, Target::Unresolved)
         }
     }
 
     fn written(text: &str, imports: &[Import], write: impl Fn(&Import) -> Written) -> String {
-        BStr::new(&write_imports(text.as_bytes(), imports, false, &write)).to_string()
+        let written = write_imports(text.as_bytes(), imports, ModuleFormat::Esm, &write);
+        BStr::new(&written).to_string()
     }
 
     #[test]
     fn a_specifier_keeps_its_quotes() {
         let text = "export * from \"./a\";\nimport './b';\n";
         let imports = [import(14, 19, None), import(28, 33, None)];
-        let write = |import: &Import| Written::Specifier(format!("./{}.js", import.start).into());
+        let write = |import: &Import| Written::File(format!("./{}.js", import.start).into());
         assert_eq!(
             written(text, &imports, write),
             "export * from \"./14.js\";\nimport './28.js';\n"
@@ -666,10 +882,10 @@ mod tests {
 
     #[test]
     fn a_quote_in_a_path_does_not_end_the_specifier() {
-        let write = |_: &Import| Written::Specifier(b"./it's".into());
+        let write = |_: &Import| Written::File(b"./it's".into());
         assert_eq!(written("'a'", &[import(0, 3, None)], write), r"'./it\'s'");
         let reference = Import {
-            is_reference: true,
+            kind: ImportKind::Reference,
             ..import(0, 3, None)
         };
         assert_eq!(written("'a'", &[reference], write), "\"./it's\"");
@@ -723,7 +939,7 @@ mod tests {
         let imports = [import(40, 44, Some((40, 44)))];
         assert_eq!(written(text, &imports, |_| Written::Drop), text);
         assert_eq!(
-            written(text, &imports, |_| Written::Specifier(b"./a.js".into())),
+            written(text, &imports, |_| Written::File(b"./a.js".into())),
             text
         );
     }

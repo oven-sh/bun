@@ -22,6 +22,7 @@ pub struct BuildFiles {
     pub inputs: Vec<Vec<u8>>,
     /// The names of the packages that have the entry points.
     pub packages: Vec<Vec<u8>>,
+    /// `--dts` or `--library`
     pub publishes_types: bool,
 }
 

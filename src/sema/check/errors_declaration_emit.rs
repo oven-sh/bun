@@ -45,7 +45,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, NamedGlobal};
+pub use publish::{Bundling, DeclaredImport, ExportKind, NamedGlobal};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

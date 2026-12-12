@@ -2265,6 +2265,7 @@ pub mod bv2_impl {
         /// each file is in the graph.
         fn type_check(&mut self) -> Result<(), Error> {
             use crate::aot::data_values::write_json_with_type_of;
+            use bun_sema::check::Bundling;
             let Some(type_check) = self.transpiler.options.type_check else {
                 return Ok(());
             };
@@ -2307,7 +2308,7 @@ pub mod bv2_impl {
                     loaders[index].is_javascript_like_or_json() && sources[index].path.is_file()
                 })
                 .map(|index| sources[index].path.text);
-            let values: Vec<_> = (self.graph.entry_points.iter())
+            let data_entry_points: Vec<_> = (self.graph.entry_points.iter())
                 .map(|it| it.get() as usize)
                 .filter(|&index| {
                     self.transpiler.options.is_library
@@ -2320,7 +2321,7 @@ pub mod bv2_impl {
                     let bun_ast::StmtData::SLazyExport(value) = part.stmts.first()?.data else {
                         return None;
                     };
-                    // An empty file can be `undefined`.
+                    // An empty file can have no value.
                     if let bun_ast::ExprData::EUndefined(_) = *value {
                         return None;
                     }
@@ -2349,9 +2350,11 @@ pub mod bv2_impl {
                 .map(|record| (record.original_path, record.source_index.is_valid()))
                 .collect();
             let external = &self.transpiler.options.external;
-            let is_external = |specifier: &[u8]| match is_bundled.get(specifier) {
-                Some(is_bundled) => Some(!is_bundled),
-                None => options::is_marked_external(external, specifier).then_some(true),
+            let bundling_of = |specifier: &[u8]| match is_bundled.get(specifier) {
+                Some(true) => Bundling::Bundled,
+                Some(false) => Bundling::External,
+                None if options::is_marked_external(external, specifier) => Bundling::External,
+                None => Bundling::Unseen,
             };
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
@@ -2360,11 +2363,11 @@ pub mod bv2_impl {
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
                 sources: &mut sources,
-                values: &values,
+                data_entry_points: &data_entry_points,
                 completion: self.completion,
                 outdir: &self.transpiler.options.output_dir,
                 root_dir: Some(&self.transpiler.options.root_dir),
-                is_external: &is_external,
+                bundling_of: &bundling_of,
                 declared_exports: &mut self.graph.declared_exports,
             };
             if type_check(checked, self.transpiler.log()) {

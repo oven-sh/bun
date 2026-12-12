@@ -107,7 +107,7 @@ use crate::util::{FxHashMap, List, OrderedSet};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::SpecifierSite;
-pub use errors_declaration_emit::{DeclaredImport, ExportKind, NamedGlobal};
+pub use errors_declaration_emit::{Bundling, DeclaredImport, ExportKind, NamedGlobal};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;
 use errors_type_nodes::array_element_type_node;

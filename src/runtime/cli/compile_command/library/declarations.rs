@@ -7,6 +7,7 @@ use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
 use bun_sema::check::ExportKind;
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::written_by_build;
 use bun_sema::resolve::{
     get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
@@ -14,7 +15,7 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportedDefault, Target, Written, write_imports,
+    Declarations, Described, Import, ImportKind, ImportedDefault, Target, Written, write_imports,
 };
 use bun_sema_driver::host::package_around;
 
@@ -96,12 +97,10 @@ pub(crate) fn add_declaration_files(
             _ => Reason::None,
         };
         let path = match file.origin {
-            Origin::Described(Described::Ambient(_) | Described::Untyped) => {
+            Origin::Described(Described::Ambient(_) | Described::Untyped(_)) => {
                 bun_paths::basename(&file.source).to_vec()
             }
-            Origin::Described(it)
-                if matches!(it, Described::Globals(_)) || file.source.ends_with(b"*.ts") =>
-            {
+            Origin::Described(Described::Globals(_)) => {
                 let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
                 path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
             }
@@ -128,10 +127,14 @@ pub(crate) fn add_declaration_files(
         .collect();
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
-        let is_commonjs =
-            path.ends_with(b".d.cts") || format == Some(Format::Cjs) && !path.ends_with(b".d.mts");
+        let module_format = match (get_declaration_file_extension(path), format) {
+            (b".d.mts", _) => ModuleFormat::Esm,
+            (b".d.cts", _) | (_, Some(Format::Cjs)) => ModuleFormat::CommonJs,
+            _ => ModuleFormat::Esm,
+        };
+        warn_about_missing_types(path, &file.declarations, log);
         let write = |it: &Import| written_import(it, path, &paths);
-        let mut text = write_imports(text, imports, is_commonjs, &write);
+        let mut text = write_imports(text, imports, module_format, &write);
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
         if let Some(outdir) = outdir.filter(|_| is_marked) {
@@ -143,6 +146,33 @@ pub(crate) fn add_declaration_files(
     });
     output_files.extend(added);
     kept.into_iter().collect()
+}
+
+fn warn_about_missing_types(
+    path: &[u8],
+    Declarations { text, imports, .. }: &Declarations,
+    log: &Log,
+) {
+    let untyped: BTreeSet<&[u8]> = (imports.iter().filter(|it| it.lacks_types()))
+        .map(|it| &text[it.start as usize + 1..it.end as usize - 1])
+        .collect();
+    if let Some(first) = untyped.first() {
+        let (path, first, more) = (quote(path), quote(first), and_more(untyped.len() - 1));
+        log.add_range_warning_fmt_with_note(
+            None,
+            Range::NONE,
+            format_args!("{path} has no types for {first}{more}"),
+            format_args!("Imported names are \"any\", and \"export *\" exports nothing. Install the types, or write them in a .d.ts file"),
+            Range::NONE,
+        );
+    }
+}
+
+fn and_more(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    }
 }
 
 fn source_of(bundle: &OutputFile) -> Vec<u8> {
@@ -174,15 +204,11 @@ fn place_beside_bundles(
             .as_ref()
             .map(|it| find_missing(&it.file, bundle, format));
         let missing = missing.unwrap_or_default();
-        // Nobody declared that `a-b` of a value is an export.
+        // Types inferred from data list every key, and a key like `a-b` is never a named export.
         let is_declared =
             |it: &&mut Placed| !matches!(it.file.origin, Origin::Described(Described::Json(_)));
         if let Some(first) = missing.first().filter(|_| types.iter().all(is_declared)) {
-            let (output, first) = (quote(&output), quote(first));
-            let more = match missing.len() - 1 {
-                0 => String::new(),
-                count => format!(" and {count} more"),
-            };
+            let (output, first, more) = (quote(&output), quote(first), and_more(missing.len() - 1));
             let warning =
                 format_args!("{output} does not export {first}{more}, which its types declare");
             let note = format_args!(
@@ -388,7 +414,7 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
         .collect();
     for Placed { file, .. } in placed {
         let Declarations { text, imports, .. } = &mut file.declarations;
-        for import in imports.iter_mut().filter(|it| !it.is_reference) {
+        for import in (imports.iter_mut()).filter(|it| it.kind != ImportKind::Reference) {
             let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
                 continue;
@@ -540,7 +566,7 @@ fn make_paths_unique(placed: &mut [Placed], kept: &BTreeSet<Vec<u8>>) {
 fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) -> Written {
     match &import.target {
         Target::Package(None) => return Written::Keep,
-        Target::Package(Some(name)) => return Written::Specifier(name.clone()),
+        Target::Package(Some(name)) => return Written::Package(name.clone()),
         _ => {}
     }
     let Some(path) = import.source().and_then(|source| paths.get(source)) else {
@@ -552,10 +578,11 @@ fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) 
         true => relative.as_bytes().to_vec(),
         false => [b"./", relative.as_bytes()].concat(),
     };
-    Written::Specifier(match import.is_reference {
-        true => relative,
-        false => declared_path(relative),
-    })
+    match (import.kind, get_declaration_file_extension(path)) {
+        (ImportKind::Reference, _) => Written::File(relative),
+        (_, b".d.json.ts") => Written::JsonFile(declared_path(relative)),
+        _ => Written::File(declared_path(relative)),
+    }
 }
 
 /// The file that the declaration file at `path` declares, which is what an import names.

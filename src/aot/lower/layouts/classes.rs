@@ -107,7 +107,11 @@ impl FileLowering<'_, '_, '_, '_> {
         types: PositionTypes,
     ) -> DeclaredType {
         if home != self.file || types.written.written().is_some() || !self.is_checked() {
-            return self.create_field_position(home, types);
+            let position = self.create_field_position(home, types);
+            return match home == self.file {
+                true => self.mark_never(position, types.written.written()),
+                false => position,
+            };
         }
         let position = self.create_position(types);
         match [TypeTable::UNDEFINED, TypeTable::NULL, TypeTable::NULLISH].contains(&position.ty) {

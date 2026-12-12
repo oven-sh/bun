@@ -311,7 +311,23 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(crate) fn create_member_position(&mut self, types: PositionTypes) -> DeclaredType {
-        self.build_position_of_types(types)
+        let position = self.build_position_of_types(types);
+        let ty = types.written.written().or(types.checked.ok());
+        self.mark_never(position, ty)
+    }
+
+    pub(crate) fn mark_never(
+        &mut self,
+        mut position: DeclaredType,
+        ty: Option<CheckerTypeId>,
+    ) -> DeclaredType {
+        if position.ty == TypeTable::ANYTHING
+            && self.is_checked()
+            && ty.is_some_and(|ty| self.map_type_at(ty).ty == TypeTable::NEVER)
+        {
+            position.flags |= PositionFlags::IS_NEVER;
+        }
+        position
     }
 
     pub(crate) fn add_undefined(&mut self, position: DeclaredType) -> DeclaredType {

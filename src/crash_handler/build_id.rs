@@ -79,24 +79,18 @@ pub fn set_name_of_program_file(id: &[u8; 16]) {
 /// `None` in an executable that holds no compiled program.
 pub fn build_id() -> Option<[u8; 16]> {
     let mut id = [0u8; 16];
-    id.copy_from_slice(&note()[ID_OFFSET..]);
+    for (half, bytes) in NAME_OF_PROGRAM_FILE.iter().zip(id.as_chunks_mut::<8>().0) {
+        *bytes = half.load(Ordering::Relaxed).to_ne_bytes();
+    }
     if id == [0; 16] {
-        for (half, bytes) in NAME_OF_PROGRAM_FILE.iter().zip(id.as_chunks_mut::<8>().0) {
-            *bytes = half.load(Ordering::Relaxed).to_ne_bytes();
-        }
+        id.copy_from_slice(&note()[ID_OFFSET..]);
     }
     (id != [0; 16]).then_some(id)
 }
 
-/// Writes the 16-byte build ID into `out` and returns `true`, or returns `false` when none is set.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__buildId(out: *mut [u8; 16]) -> bool {
-    let Some(id) = build_id() else {
-        return false;
-    };
-    // SAFETY: caller provides a writable 16-byte buffer.
-    unsafe { out.write(id) };
-    true
+extern "C" fn Bun__buildId(out: &mut [u8; 16]) {
+    *out = build_id().unwrap_or_default();
 }
 
 /// The build ID as a UUID: the debug ID that ties an external source map to this executable.

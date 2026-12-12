@@ -2,8 +2,10 @@ use crate::cli::script_or_command::{
     LAUNCHER_SUFFIXES, RUNNABLE_EXTENSIONS, is_runnable_file, nearest_package_json,
     read_package_json,
 };
+use bun_core::ZBox;
 use bun_paths::{Path, from_portable};
 use bun_sort::SharedSort;
+use bun_standalone_graph::program_file::is_program_file;
 use bun_sys::converted_spelling;
 
 const INDEX_FILES: [&[u8]; 4] = [b"index.ts", b"index.tsx", b"index.mts", b"index.js"];
@@ -169,14 +171,15 @@ pub(super) fn find_named_entry_point(
         return Ok(NamedEntryPoint::AsWritten);
     }
     // An earlier `bun compile serve` wrote `./serve`. It is not source, and hides no other file.
-    let is_executable = is_native_executable(&join(working_directory, written));
-    if !is_executable && find_file(working_directory, written).is_some() {
+    let path = join(working_directory, written);
+    let is_output = is_native_executable(&path) || is_program_file(&ZBox::from_bytes(&path));
+    if !is_output && find_file(working_directory, written).is_some() {
         return Ok(NamedEntryPoint::AsWritten);
     }
     if let Some(path) = find_source_file(working_directory, written) {
         return Ok(NamedEntryPoint::SourceFile(path));
     }
-    if !is_executable && is_runnable_file(written, working_directory) {
+    if !is_output && is_runnable_file(written, working_directory) {
         return Ok(NamedEntryPoint::AsWritten);
     }
     let executable_name = strip_scope(written);

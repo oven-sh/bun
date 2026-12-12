@@ -996,18 +996,11 @@ pub(crate) mod command {
             }
         }
 
+        // Whatever argv[0] is: fork() passes the flag along with the `argv0` of its caller.
+        if run_compiled::has_program_file_flag()
+            && let Some(graph) = call_removable!(Tools, Abort, run_compiled::load_program_file)
         {
-            let argv0 = bun::argv()
-                .get(0)
-                .map(bun_core::ZStr::as_bytes)
-                .unwrap_or(b"");
-            if !is_node(argv0)
-                && !is_bun_x(argv0)
-                && run_compiled::has_program_file_flag()
-                && let Some(graph) = run_compiled::load_program_file()
-            {
-                return boot_standalone(graph, uninit);
-            }
+            return boot_standalone(graph, uninit);
         }
 
         // Fast path: `bun -v` / `bun --version` / `bun --revision`, the

@@ -8,7 +8,7 @@ use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_sys::UV_E;
 
-use crate::generated_bindgen::node_util_binding::UVError;
+use crate::generated_bindgen::node_util_binding::{ForkInExecutable, UVError};
 use crate::node::types::Encoding;
 use bun_dotenv::env_loader as envloader;
 
@@ -66,10 +66,27 @@ pub(crate) fn ecanceled_error_code() -> i32 {
 pub(crate) fn module_to_fork_in_executable(
     path: &[u8],
     cwd: Option<&[u8]>,
-) -> Option<Vec<BunString>> {
-    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
-    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        return Some(Vec::new());
+    has_be_bun: bool,
+) -> Option<ForkInExecutable> {
+    use crate::cli::run_compiled::PROGRAM_FILE_FLAG;
+    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
+
+    const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
+        own_module: None,
+        needs_be_bun: true,
+    };
+    let program_file =
+        (FILE_IN_PLACE_OF_EXECUTABLE.get()).filter(|file| file.start == ProgramFileStart::ByFlag);
+    // What an executable runs as `bun` starts `bun` too, whatever environment it passes on.
+    let is_bun = bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    if program_file.is_none() {
+        // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+        if has_be_bun {
+            return None;
+        }
+        if is_bun {
+            return Some(FILE_AS_BUN);
+        }
     }
     let vm = VirtualMachine::get();
     let graph = vm.standalone_module_graph?;
@@ -103,23 +120,24 @@ pub(crate) fn module_to_fork_in_executable(
             find_by_source_path(&Path::resolve(&[directory.as_bytes(), path]).to_vec())
         });
     if let Some(module) = module {
-        let mut args = Vec::with_capacity(2);
-        if let Some(file) = bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get()
-            && !file.can_be_started
-        {
-            args.push(BunString::clone_utf8(
-                &[b"--aot-program-file=", &*file.path].concat(),
-            ));
-        }
-        args.push(BunString::clone_utf8(&[b"--bun-fork=", module].concat()));
-        return Some(args);
+        let flag =
+            program_file.map(|file| [PROGRAM_FILE_FLAG, b"=", file.path.as_bytes()].concat());
+        let words = flag.into_iter().chain([[b"--bun-fork=", module].concat()]);
+        return Some(ForkInExecutable {
+            own_module: Some(words.map(|word| BunString::clone_utf8(&word)).collect()),
+            needs_be_bun: is_bun,
+        });
+    }
+    // `process.execPath` is `bun` already.
+    if program_file.is_some() && !is_bun {
+        return None;
     }
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
     if graph.compiled_program.is_none() && is_absolute {
         return None;
     }
-    Some(Vec::new())
+    Some(FILE_AS_BUN)
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

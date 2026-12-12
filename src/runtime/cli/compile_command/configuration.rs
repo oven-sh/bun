@@ -1,5 +1,4 @@
 use core::ptr::NonNull;
-use std::io::Write as _;
 
 use super::entry_points::{
     EntryPointError, NamedEntryPoint, find_default_entry_point, find_named_entry_point,
@@ -7,18 +6,18 @@ use super::entry_points::{
 };
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
 pub(super) use crate::cli::build_command::compile_outfile;
+use crate::cli::build_command::name_of_program_file;
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
 use bun_aot::report::build_rows::write_note_row;
 use bun_bundler::aot::expand_entry_points;
 use bun_bundler::options;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::env::OperatingSystem;
 use bun_core::strings;
 use bun_core::{Global, Output, fmt as bun_fmt};
 use bun_event_loop::AnyEventLoop;
 use bun_js_parser::parser::Runtime;
-use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::context::{ContextData, MacroOptions};
 use bun_options_types::schema::api;
 use bun_resolver::fs::FileSystem;
@@ -42,6 +41,23 @@ pub(super) struct OutputLocation {
 struct ExecutableName {
     outfile: Box<[u8]>,
     was_renamed_from_index: bool,
+}
+
+/// Who chooses the name of the output file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum NamedBy {
+    User,
+    Build,
+}
+
+impl NamedBy {
+    /// `outfile`: `--outfile` as it was written.
+    pub(super) fn of(outfile: &[u8]) -> NamedBy {
+        match compile_outfile(outfile) == outfile {
+            true => NamedBy::User,
+            false => NamedBy::Build,
+        }
+    }
 }
 
 pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
@@ -196,7 +212,10 @@ fn add_target_defines(ctx: &mut ContextData) {
     }
 }
 
-pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error> {
+pub(super) fn configure(
+    ctx: Context<'_>,
+    named_by: NamedBy,
+) -> Result<Configuration, crate::Error> {
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
@@ -243,7 +262,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
         .unwrap_or_default();
 
     apply_bundler_options(ctx, this_transpiler);
-    let name = name_executable(ctx, this_transpiler, &first_entry_point);
+    let name = name_executable(ctx, this_transpiler, &first_entry_point, named_by);
     resolve_root_directory(ctx, this_transpiler);
     finish(ctx, this_transpiler)?;
 
@@ -417,6 +436,7 @@ fn name_executable(
     ctx: &ContextData,
     this_transpiler: &mut Transpiler<'static>,
     first_entry_point: &[u8],
+    named_by: NamedBy,
 ) -> ExecutableName {
     let compile_target = &ctx.bundler_options.compile_target;
     let mut outfile: &[u8] = &ctx.bundler_options.outfile;
@@ -459,7 +479,15 @@ fn name_executable(
         }
     }
 
-    if outfile == b"bun" || outfile == b"bunx" {
+    let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
+    let program_file;
+    if (output, named_by) == (CompiledOutput::ProgramFile, NamedBy::Build) {
+        program_file = name_of_program_file(outfile);
+        outfile = &program_file;
+        was_renamed_from_index = false;
+    }
+
+    if output == CompiledOutput::Executable && (outfile == b"bun" || outfile == b"bunx") {
         bun_core::pretty_errorln!(
             "<r><red>error<r><d>:<r> cannot use --compile with an output file named 'bun' because bun won't realize it's a standalone executable. Please choose a different name for --outfile"
         );
@@ -664,10 +692,9 @@ pub(super) fn request_from_context<'r>(
 }
 
 pub(super) fn output_location(
-    target: &CompileTarget,
     outfile: &[u8],
     was_renamed_from_index: bool,
-    omits_runtime: bool,
+    extension: &[u8],
 ) -> OutputLocation {
     let mut output_dir: &[u8] = b"";
     if !outfile.is_empty() {
@@ -694,13 +721,9 @@ pub(super) fn output_location(
 
     let mut outfile = compile_outfile(outfile);
 
-    let mut outfile_owned: Vec<u8>;
-    if !omits_runtime
-        && target.os == OperatingSystem::Windows
-        && !strings::has_suffix_comptime(outfile, b".exe")
-    {
-        outfile_owned = Vec::new();
-        write!(&mut outfile_owned, "{}.exe", bstr::BStr::new(outfile)).expect("unreachable");
+    let outfile_owned: Vec<u8>;
+    if !outfile.ends_with(extension) {
+        outfile_owned = [outfile, extension].concat();
         outfile = &outfile_owned;
     } else if was_renamed_from_index && outfile != b"index" {
         // A directory of that name would fail the write with EISDIR.

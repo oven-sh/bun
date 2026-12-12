@@ -19,3 +19,19 @@ test.skipIf(!isHardened)(
   },
   120_000,
 );
+
+test.skipIf(!isHardened)("a hardened build neither writes nor runs a program file", async () => {
+  using directory = tempDir("aot-hardened-program-file", { "program.ts": `console.log("answer", 1 + 1);\n` });
+  expect(await run([bunExe(), "compile", "--no-compile-runtime", "program.ts"], String(directory))).toEqual({
+    stdout: "",
+    stderr:
+      "error: --no-compile-runtime is not available in this build of Bun. Its executables only run code that was compiled into them\n",
+    exitCode: 1,
+  });
+  expect(await run([bunExe(), "--aot-program-file", "program.aot"], String(directory))).toEqual({
+    stdout: "",
+    stderr:
+      "error: --aot-program-file is not available in this build of Bun. It only runs compiled code that is part of an executable\n",
+    exitCode: 1,
+  });
+});

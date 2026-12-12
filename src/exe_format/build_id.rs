@@ -12,11 +12,6 @@ pub const SIZE: usize = 16;
 const OFFSET_IN_SECTION: usize = 16;
 const CHUNK_SIZE: usize = 4 << 20;
 
-/// The same bytes give the same name, however many threads there are.
-pub fn compute(payload: &[u8]) -> [u8; SIZE] {
-    compute_of_parts(&[payload])
-}
-
 /// The chunks of the payload that `parts` are, one behind the other. A chunk that lies in more than one part is copied.
 fn chunks_of_parts<'a>(parts: &[&'a [u8]]) -> Vec<Cow<'a, [u8]>> {
     let mut chunks = Vec::new();
@@ -46,6 +41,7 @@ fn chunks_of_parts<'a>(parts: &[&'a [u8]]) -> Vec<Cow<'a, [u8]>> {
 }
 
 /// The name of the payload that `parts` are, one behind the other. It does not tell where a part ends.
+/// The same bytes give the same name, however many threads there are.
 pub fn compute_of_parts(parts: &[&[u8]]) -> [u8; SIZE] {
     let chunks = chunks_of_parts(parts);
     let mut digests = vec![[0u8; 32]; chunks.len()];
@@ -106,6 +102,10 @@ fn write_into_gnu_build_id(template: &mut [u8], id: &[u8; SIZE]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compute(payload: &[u8]) -> [u8; SIZE] {
+        compute_of_parts(&[payload])
+    }
 
     #[test]
     fn name_follows_the_bytes_alone() {

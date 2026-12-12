@@ -2384,12 +2384,11 @@ ALWAYS_INLINE void runBodySharedByFeatures(Body&& body)
 } // namespace
 
 #if ENABLE(AOT)
-// src/crash_handler/build_id.rs: reads the executable's build ID note or the build ID of `--aot-program-file`.
-extern "C" bool Bun__buildId(uint8_t out[16]);
+extern "C" void Bun__buildId(uint8_t out[16]);
 
 static String buildIDAsUUID()
 {
-    uint8_t bytes[16] = {};
+    uint8_t bytes[16];
     Bun__buildId(bytes);
     std::array<Latin1Character, 36> text;
     size_t length = 0;

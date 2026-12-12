@@ -1,9 +1,8 @@
 import { expect } from "bun:test";
-import { existsSync, readFileSync, realpathSync, rmSync } from "fs";
+import { existsSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
-import { isHardened } from "../hardened";
 import { built, slot, spawned } from "../harness/commands";
 import "../harness/real-executables";
 import { describe, test } from "../supported";
@@ -90,6 +89,8 @@ const other = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
 const invalidExplain = (value: string) =>
   `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics`;
 const aotCrossCompile = "--aot can't cross-compile. It only builds for the platform it runs on";
+const needsRuntime = (option: string, noRuntime = "--no-compile-runtime") =>
+  `Cannot use ${option} with ${noRuntime}, which writes no executable`;
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -102,16 +103,10 @@ const rejected: [string[], string][] = [
   [["build", "--compile", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
   [["compile", "--no-aot", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
-  [["compile", "--no-compile-runtime", "--trim"], "Cannot use --trim with --no-compile-runtime"],
-  [["compile", "--no-compile-runtime", "--trim-locales=en"], "Cannot use --trim-locales with --no-compile-runtime"],
-  [
-    ["compile", "--no-compile-runtime", "--compile-executable-path=/bin/true"],
-    "Cannot use --compile-executable-path with --no-compile-runtime",
-  ],
-  [
-    ["compile", "--no-compile-runtime", "--aot-symbols"],
-    "--aot-symbols: cannot be used with --no-compile-runtime, which writes no runtime executable",
-  ],
+  [["compile", "--no-compile-runtime", "--trim"], needsRuntime("--trim")],
+  [["compile", "--no-compile-runtime", "--trim-locales=en"], needsRuntime("--trim-locales")],
+  [["compile", "--no-compile-runtime", "--compile-executable-path=bun"], needsRuntime("--compile-executable-path")],
+  [["compile", "--no-compile-runtime", "--aot-symbols"], needsRuntime("--aot-symbols")],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
   [
@@ -154,7 +149,7 @@ const publicFlags: Record<string, string[]> = {
 };
 
 const experimentalFlags: Record<string, string[]> = {
-  "": ["--aot"],
+  "": ["--aot-program-file", "--aot"],
   run: ["--aot"],
   test: [],
   build: ["--aot", "--trim", "--app"],
@@ -430,6 +425,10 @@ describe.concurrent("bun compile", () => {
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotAllowCodeFromDisk: true } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", allowCodeFromDisk: true } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", functionSource: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", runtime: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, trim: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, windows: { title: "x" } } },
   { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(other)}, outfile: "./out" } },
 ];
 for (const request of requests) {
@@ -453,6 +452,10 @@ for (const request of requests) {
         "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
         "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
         "compile.functionSource: false requires compile.aot: true\n" +
+        "compile.runtime: false requires compile.aot: true\n" +
+        ["compile.trim", "compile.executablePath", "compile.windows"]
+          .map(option => needsRuntime(option, "compile.runtime: false") + "\n")
+          .join("") +
         "compile.aot can't cross-compile. It only builds for the platform it runs on\n",
       exitCode: 0,
     });
@@ -516,175 +519,6 @@ if (process.argv[2] === "first") {
     buildLimit,
   );
 
-  test(
-    "--no-compile-runtime writes a program file that runs with --aot-program-file",
-    () =>
-      slot(async () => {
-        using dir = tempDir("compile-no-runtime", {
-          "worker.ts": `declare var self: Worker;\nself.onmessage = event => postMessage("worker:" + event.data);\n`,
-          "forked.ts": `process.send!("forked:" + process.argv.slice(2).join(","));\n`,
-          "main.ts": `import { fork } from "node:child_process";
-const worker = new Worker("./worker.ts");
-const reply = await new Promise<string>(resolve => {
-  worker.onmessage = event => resolve(event.data);
-  worker.postMessage("ok");
-});
-worker.terminate();
-const forked = await new Promise<string>((resolve, reject) => {
-  const child = fork("./forked.ts", ["child-arg"]);
-  child.on("message", message => resolve(String(message)));
-  child.on("error", reject);
-});
-const debugIds = Object.values((globalThis as any)._debugIds ?? {});
-console.log(JSON.stringify({
-  args: process.argv.slice(2),
-  execArgv: process.execArgv,
-  execPathIsBun: process.execPath === process.env.EXPECTED_BUN,
-  reply,
-  forked,
-  debugIds,
-}));
-`,
-          "not-a-program.txt": "hello world\n",
-        });
-        const folder = String(dir);
-        const publicEnv = { ...env };
-        delete (publicEnv as Record<string, string | undefined>).BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING;
-        delete (publicEnv as Record<string, string | undefined>).BUN_AOT_WRITES_PROGRAM_ALONE;
-
-        const buildCompile = await spawned(
-          [
-            bunExe(),
-            "compile",
-            "--no-compile-runtime",
-            "--sourcemap=external",
-            "--compile-exec-argv=--smol",
-            "./main.ts",
-            "./worker.ts",
-            "./forked.ts",
-            "--outfile",
-            "app.aot",
-          ],
-          folder,
-          publicEnv,
-        );
-        built(buildCompile);
-        const buildIdMatch = /^ +build id  ([0-9a-f]{32})$/m.exec(buildCompile.stdout + buildCompile.stderr);
-        expect(buildIdMatch).not.toBeNull();
-        const buildId = buildIdMatch![1];
-
-        const appPath = join(folder, "app.aot");
-        const mapJson = JSON.parse(readFileSync(appPath + ".map", "utf8"));
-        expect(mapJson.debugId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-        const bytesFromCompile = readFileSync(appPath);
-        rmSync(appPath, { force: true });
-
-        // BUN_AOT_WRITES_PROGRAM_ALONE must not prepend a shell launcher to --no-compile-runtime output.
-        const buildFlag = await spawned(
-          [
-            bunExe(),
-            "build",
-            "--compile",
-            "--aot",
-            "--no-compile-runtime",
-            "--sourcemap=external",
-            "--compile-exec-argv=--smol",
-            "./main.ts",
-            "./worker.ts",
-            "./forked.ts",
-            "--outfile",
-            "app.aot",
-          ],
-          folder,
-          { ...env, BUN_AOT_WRITES_PROGRAM_ALONE: "1" },
-        );
-        built(buildFlag);
-
-        const bytes = readFileSync(appPath);
-        expect(bytes.equals(bytesFromCompile)).toBe(true);
-        expect(bytes.subarray(0, 2).toString("latin1")).not.toBe("#!");
-        expect(hasCompiledProgram(appPath)).toBe(true);
-        expect(bytes.length * 10).toBeLessThan(readFileSync(bunExe()).length);
-
-        if (isHardened) {
-          const refused = await spawned([bunExe(), "--aot-program-file", appPath], "/", publicEnv);
-          expect(refused.exitCode).toBe(1);
-          expect(refused.stderr).toContain("this build of Bun only runs compiled code that is part of the executable itself");
-          return;
-        }
-
-        const runEnv = {
-          ...publicEnv,
-          BUN_JSC_crashIfInterpreterIsUsed: "1",
-          EXPECTED_BUN: realpathSync(bunExe()),
-        };
-        const expected = {
-          args: ["one", "--help"],
-          execArgv: ["--smol"],
-          execPathIsBun: true,
-          reply: "worker:ok",
-          forked: "forked:child-arg",
-          debugIds: [mapJson.debugId],
-        };
-        for (const args of [
-          [`--aot-program-file=${appPath}`, "one", "--help"],
-          ["--aot-program-file", appPath, "one", "--help"],
-        ]) {
-          const ran = await spawned([bunExe(), ...args], "/", runEnv);
-          expect({ stderr: ran.stderr, exitCode: ran.exitCode, signal: ran.signal }).toEqual({
-            stderr: "",
-            exitCode: 0,
-            signal: null,
-          });
-          expect(JSON.parse(ran.stdout)).toEqual(expected);
-        }
-
-        const buildIdOut = await spawned([bunExe(), "--aot-program-file", appPath], "/", {
-          ...publicEnv,
-          BUN_OPTIONS: "--aot-build-id",
-        });
-        expect({ stdout: buildIdOut.stdout.trim(), exitCode: buildIdOut.exitCode }).toEqual({
-          stdout: buildId,
-          exitCode: 0,
-        });
-
-        const withBunOptions = await spawned([bunExe(), "--aot-program-file", appPath, "two"], "/", {
-          ...runEnv,
-          BUN_OPTIONS: "--no-warnings",
-        });
-        expect(withBunOptions.exitCode).toBe(0);
-        expect(JSON.parse(withBunOptions.stdout)).toEqual({
-          args: ["two"],
-          execArgv: ["--no-warnings", "--smol"],
-          execPathIsBun: true,
-          reply: "worker:ok",
-          forked: "forked:child-arg",
-          debugIds: [mapJson.debugId],
-        });
-
-        const asBun = await spawned([bunExe(), "--aot-program-file", appPath, "-p", "1 + 1"], folder, {
-          ...publicEnv,
-          BUN_BE_BUN: "1",
-        });
-        expect({ stdout: asBun.stdout, exitCode: asBun.exitCode }).toEqual({ stdout: "2\n", exitCode: 0 });
-
-        for (const [args, expectedError] of [
-          [["--aot-program-file"], "--aot-program-file requires a path"],
-          [["--aot-program-file="], "--aot-program-file requires a path"],
-          [["--aot-program-file", join(folder, "missing.aot")], "can't be opened"],
-          [["--aot-program-file", join(folder, "not-a-program.txt")], "is not a valid compiled program"],
-          [["--smol", "--aot-program-file", appPath], "--aot-program-file must be the first argument"],
-          [["run", "--aot-program-file=" + appPath], "--aot-program-file is only valid as the first argument to bun."],
-          [["test", "--aot-program-file=" + appPath], "--aot-program-file is only valid as the first argument to bun."],
-        ] as const) {
-          const failed = await spawned([bunExe(), ...args], folder, publicEnv);
-          expect(failed.exitCode).toBe(1);
-          expect(failed.stderr).toContain(expectedError);
-        }
-      }),
-    buildLimit,
-  );
-
   test.each(Object.keys(publicFlags))("bun %s --help", async (command: string) => {
     using dir = tempDir("compile-help", program);
     const ran = await bun(String(dir), ...(command ? [command] : []), "--help");
@@ -713,7 +547,7 @@ console.log(JSON.stringify({
     if (command === "build") {
       expect(help).not.toContain("--no-script");
     }
-    const experimental = [...help.matchAll(/^ +(--[a-z]+) +\(EXPERIMENTAL\) /gm)].map(match => match[1]);
+    const experimental = [...help.matchAll(/^ +(--[a-z-]+)\S* +\(EXPERIMENTAL\) /gm)].map(match => match[1]);
     expect(experimental).toEqual(experimentalFlags[command]);
   });
 

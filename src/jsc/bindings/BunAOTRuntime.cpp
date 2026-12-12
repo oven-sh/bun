@@ -169,13 +169,12 @@ void discardBackEndOptionsOfEnvironment()
 #if OS(LINUX)
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" size_t Bun__sizeOfPayloadWithCompiledProgram();
+extern "C" size_t Bun__sizeOfProgramFile(int argc, char** argv);
 
 // Called before the first allocation of the process, which is where the allocator reserves its first arena.
-extern "C" void Bun__askForAddressSpaceToStart()
+extern "C" void Bun__askForAddressSpaceToStart(int argc, char** argv)
 {
-    if (!*Bun__getStandaloneModuleGraphELFVaddr())
-        return;
-    size_t sizeOfProgram = Bun__sizeOfPayloadWithCompiledProgram();
+    size_t sizeOfProgram = *Bun__getStandaloneModuleGraphELFVaddr() ? Bun__sizeOfPayloadWithCompiledProgram() : Bun__sizeOfProgramFile(argc, argv);
     if (!sizeOfProgram)
         return;
     // An arena has the size of the option. If that is refused and the option is larger, it has the second size.

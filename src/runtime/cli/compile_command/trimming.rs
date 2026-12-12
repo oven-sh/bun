@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use bun_core::{ZBox, ZStr};
-use bun_options_types::aot_options::{AotOptions, ExplainSet};
+use bun_options_types::aot_options::{AotOptions, CompiledOutput, ExplainSet};
 use bun_options_types::trim::{Feature, TrimRequest};
 use bun_removable_features::RuntimeRequirement;
 use bun_standalone_graph::StandaloneModuleGraph::{Flags, target_executable};
@@ -153,15 +153,10 @@ pub(super) fn decide_trimming(
 ) -> Result<Trimming, CompileFailure> {
     let options = request.options;
     let trim = &options.trim;
-    if options.omits_runtime && !options.explain.contains(ExplainSet::RUNTIME_USE) {
-        return Ok(Trimming::NotAsked {
-            without_tools: None,
-        });
-    }
     let (settings, template) = find_settings_and_template(request)?;
 
     let plan = match request.product {
-        CompileProduct::Executable { .. } if !options.omits_runtime => {
+        CompileProduct::Executable { .. } if options.output == CompiledOutput::Executable => {
             plan_trimming(used, &settings, trim, &template)?
         }
         _ => None,

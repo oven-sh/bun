@@ -432,7 +432,7 @@ const AUTO_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!("-v, --version                     Print version and exit"),
         parse_param!("--revision                        Print version with revision and exit"),
         parse_param!(
-            "--aot-program-file <STR>          Run a compiled program file built with --no-compile-runtime"
+            "--aot-program-file <STR>          (EXPERIMENTAL) Run a file that <b>bun compile --no-compile-runtime<r> wrote. Has to be the first argument"
         ),
     ],
     AUTO_OR_RUN_PARAMS,
@@ -733,7 +733,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code]"
         ),
         parse_param!(
-            "--no-compile-runtime             With --aot: write only the compiled program file without the Bun runtime. Run it with bun --aot-program-file"
+            "--no-compile-runtime             With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file"
         ),
         parse_param!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"

@@ -536,8 +536,6 @@ pub(super) struct ResolvingObjectType<'p> {
     under: MapperId,
     outer: MapperId,
     binding: MemberBinding,
-    /// `thisArgument`, as the inherited members have it.
-    this: Option<TypeId>,
     /// `baseTypes`. `None` until every base type is instantiated.
     base_types: Option<SmallVec<[TypeId; 4]>>,
     /// `ObjectFlagsMembersResolved`: a call for `t` inside this one has returned, and has set the members of `t`.
@@ -1103,11 +1101,15 @@ impl<'p, 's> Checker<'p, 's> {
                 args: arguments,
             }),
             TypeData::Tuple {
-                flags, readonly, ..
+                flags,
+                readonly,
+                this,
+                ..
             } => self.intern_key(TypeKey::Tuple {
                 elems: arguments,
                 flags,
                 readonly: *readonly,
+                this: *this,
             }),
             _ => ty,
         }
@@ -2090,7 +2092,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if !self.tuples_with_known_length.contains(&ty) {
                     self.count_instantiation_of_tuple_base_type(flags, 1);
                 }
-                self.tuple_members(ty, ty)
+                self.tuple_members(ty)
             }
             // Its properties. See `structured_members`.
             TypeData::Intersection(parts) => Some((
@@ -3233,10 +3235,7 @@ impl<'p, 's> Checker<'p, 's> {
                     target: *target,
                     args: &with_this,
                 });
-                // Same rule as for `recent_instantiations`. Deferred type arguments can still change.
-                if is_given && (ty.is_local() || this_argument.is_local() || !result.is_local()) {
-                    (self.recent_with_this).put(ty.0, this_argument.0, result.0);
-                }
+                self.keep_recent_with_this(ty, is_given, this_argument, result);
                 result
             }
             TypeData::Intersection(parts) => {
@@ -3246,22 +3245,81 @@ impl<'p, 's> Checker<'p, 's> {
                         self.type_with_this_argument_ex(part, this_argument, need_apparent_type)
                     })
                     .collect();
-                // The reference created for a tuple is a different type, so the intersection is
-                // too.
-                if with_this[..] == parts[..] && !parts.iter().any(|&part| self.is_tuple(part)) {
+                if with_this[..] == parts[..] {
                     ty
                 } else {
                     self.intersection(&with_this)
                 }
             }
-            // A tuple has no slot for the argument. The recreated reference has no alias.
-            TypeData::Tuple { .. } => self.without_alias_of_reference(ty),
+            TypeData::Tuple { .. } => self.tuple_with_this_argument(ty, this_argument),
             _ if need_apparent_type => {
                 cold_path();
                 self.apparent_type(ty)
             }
             _ => ty,
         }
+    }
+
+    /// `createNormalizedTupleType(target, elementTypes)`, where the element types come from a tuple that may have a
+    /// `this` argument: "the element types may contain an extra 'this' type argument that we want to ignore during
+    /// normalization and then just append to the normalized element types". Those are the type arguments of a tuple or
+    /// of an array, and each member of the union that a variadic element distributes over has them.
+    pub(super) fn normalized_tuple_with_this_argument(
+        &mut self,
+        elems: &[TypeId],
+        flags: &[ElemFlags],
+        readonly: bool,
+        this_argument: Option<TypeId>,
+    ) -> TypeId {
+        let normalized = self.normalized_tuple(elems, flags, readonly);
+        match this_argument {
+            Some(this_argument) => self.map_type(normalized, |c, member| {
+                c.type_with_this_argument(member, this_argument)
+            }),
+            None => normalized,
+        }
+    }
+
+    /// Same rule as for `recent_instantiations`. Deferred type arguments can still change.
+    #[inline]
+    fn keep_recent_with_this(
+        &mut self,
+        ty: TypeId,
+        is_given: bool,
+        this_argument: TypeId,
+        result: TypeId,
+    ) {
+        if is_given && (ty.is_local() || this_argument.is_local() || !result.is_local()) {
+            (self.recent_with_this).put(ty.0, this_argument.0, result.0);
+        }
+    }
+
+    /// `getTypeWithThisArgument` for the tuple `ty`: `createTypeReference(target, append(typeArguments, thisArgument))`,
+    /// which has no alias. A tuple that has a `this` argument keeps it.
+    fn tuple_with_this_argument(&mut self, ty: TypeId, this_argument: TypeId) -> TypeId {
+        let TypeData::Tuple {
+            elems,
+            flags,
+            readonly,
+            this: ThisArgument::NONE,
+        } = self.data(ty)
+        else {
+            return ty;
+        };
+        // FOR SPEED: every property access on a type variable asks for its constraint with the same `this` argument.
+        if let Some(known) = self.recent_with_this.get(ty.0, this_argument.0) {
+            return TypeId(known);
+        }
+        let is_given = elems.actual().is_some();
+        let elems = self.type_arguments(ty);
+        let result = self.intern_key(TypeKey::Tuple {
+            elems,
+            flags,
+            readonly: *readonly,
+            this: ThisArgument::of(this_argument),
+        });
+        self.keep_recent_with_this(ty, is_given, this_argument, result);
+        result
     }
 
     /// True if the declared type of the class or interface `sym` is a type reference, which has a
@@ -3325,17 +3383,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// `resolveObjectTypeMembers` for a tuple: the shape `createTupleTargetType` builds, cached
     /// per element flags, and the mapper for its type parameters and for `this`. `None` if `ty`
     /// isn't a tuple.
-    fn tuple_members(
-        &mut self,
-        ty: TypeId,
-        this_argument: TypeId,
-    ) -> Option<(Built<'p>, MapperId)> {
+    fn tuple_members(&mut self, ty: TypeId) -> Option<(Built<'p>, MapperId)> {
         let TypeData::Tuple {
-            flags, readonly, ..
+            flags,
+            readonly,
+            this: this_argument,
+            ..
         } = self.data(ty)
         else {
             return None;
         };
+        // `paddedTypeArguments`: a reference without a `this` argument is its own.
+        let this_argument = this_argument.get().unwrap_or(ty);
         let mut pairs: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
         let arguments = self.type_arguments_of_members(ty);
         for (i, &argument) in (0..).zip(arguments) {
@@ -3352,6 +3411,7 @@ impl<'p, 's> Checker<'p, 's> {
             elems: &parameters,
             flags: &flags,
             readonly: *readonly,
+            this: ThisArgument::NONE,
         });
         let mut resolved = self.shape_memo(target, |c| {
             c.build_tuple_shape(this, &parameters, &flags, *readonly)
@@ -3370,49 +3430,20 @@ impl<'p, 's> Checker<'p, 's> {
         self.type_and_members_with_this(ty, this_argument).1
     }
 
-    /// `members_with_this`, plus `getTypeWithThisArgument(ty, this_argument)`. For a tuple that's `ty`, which has no
-    /// slot for the argument.
+    /// `members_with_this`, plus `getTypeWithThisArgument(ty, this_argument)`.
     fn type_and_members_with_this(
         &mut self,
         ty: TypeId,
         this_argument: TypeId,
     ) -> (TypeId, Option<Members<'p>>) {
-        if let Some((built, mapper)) = self.tuple_members(ty, this_argument) {
-            let members = Members {
-                resolved: built.resolved,
-                mapper,
-            };
-            return (ty, Some(members));
-        }
         let ty = self.type_with_this_argument(ty, this_argument);
         (ty, self.members(ty))
-    }
-
-    /// `resolveStructuredTypeMembers(apparent)`, where `apparent` is `getApparentType(ty)`.
-    /// `getApparentType` passes the type variable `ty` as the `this` argument to a base constraint
-    /// that's a reference, and to the reference that the members of an intersection become. That intersection is the
-    /// base constraint or `ty` itself. A tuple has no slot for it. No other apparent type gets a `this` argument.
-    fn members_of_apparent_type(&mut self, ty: TypeId, apparent: TypeId) -> Option<Members<'p>> {
-        if ty != apparent && self.is_tuple(apparent) {
-            cold_path();
-            let is_passed = if self.is_deferred(ty) {
-                let constraint = self.base_constraint(ty);
-                self.is_tuple(constraint) || self.is_intersection(constraint)
-            } else {
-                self.is_intersection(ty)
-            };
-            if is_passed {
-                let this_argument = ty;
-                return self.members_with_this(apparent, this_argument);
-            }
-        }
-        self.members(apparent)
     }
 
     /// The members `resolveObjectTypeMembers` inherits from its only base type.
     fn inherit(&mut self, b: &mut Builder<'s>, base: TypeId, this: Option<TypeId>) {
         let base = self.inherited_type_with_this(base, this);
-        let inherited = self.inherit_properties(b, base, this);
+        let inherited = self.inherit_properties(b, base);
         self.inherit_signatures(b, base, inherited);
     }
 
@@ -3434,30 +3465,21 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         b: &mut Builder<'s>,
         base: TypeId,
-        this: Option<TypeId>,
     ) -> Option<(TypeId, Members<'p>)> {
-        let inherited = self.members_of_base_type(base, this)?;
+        let inherited = self.members_of_base_type(base)?;
         self.add_inherited_properties(b, inherited.1, |_| true);
         Some(inherited)
     }
 
-    fn members_of_base_type(
-        &mut self,
-        base: TypeId,
-        this: Option<TypeId>,
-    ) -> Option<(TypeId, Members<'p>)> {
+    /// The members that `getPropertiesOfType`, `getSignaturesOfType` and `getIndexInfosOfType` read for `base`, one of
+    /// `instantiatedBaseTypes`, with the type that has them.
+    fn members_of_base_type(&mut self, base: TypeId) -> Option<(TypeId, Members<'p>)> {
         if base == TypeId::ANY {
             return None;
         }
-        // `getPropertiesOfType`, `getSignaturesOfType` and `getIndexInfosOfType` work on
-        // `getReducedApparentType`. For a union that means the members common to all its
-        // constituents.
+        // They work on `getReducedApparentType`. For a union that means the members common to all its constituents.
         let base = self.reduced_apparent_type_as_object(base);
-        // A tuple has no slot for the argument.
-        let members = match this {
-            Some(this_param) => self.members_with_this(base, this_param),
-            None => self.members(base),
-        }?;
+        let members = self.members(base)?;
         // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
         if self.rejects_every_query() {
             return None;
@@ -3492,7 +3514,6 @@ impl<'p, 's> Checker<'p, 's> {
         b: &mut Builder<'s>,
         target: Sym,
         bases: &[TypeId],
-        this: Option<TypeId>,
     ) -> SmallVec<[Option<(TypeId, Members<'p>)>; 4]> {
         let mut inherited: SmallVec<[Option<(TypeId, Members<'p>)>; 4]> = SmallVec::new();
         let mut others: SmallVec<[Option<TypeId>; 4]> = SmallVec::new();
@@ -3504,7 +3525,7 @@ impl<'p, 's> Checker<'p, 's> {
                 TypeData::Tuple { .. } => true,
                 _ => false,
             };
-            let members = (is_reference.then(|| self.members_of_base_type(base, this))).flatten();
+            let members = (is_reference.then(|| self.members_of_base_type(base))).flatten();
             properties += members.map_or(0, |it| it.1.shape().props.len());
             inherited.push(members);
             others.push((!is_reference).then_some(base));
@@ -3523,7 +3544,7 @@ impl<'p, 's> Checker<'p, 's> {
         let in_place = self.members_in_place_hits;
         for (members, &base) in inherited.iter_mut().zip(&others) {
             if let Some(base) = base {
-                *members = self.members_of_base_type(base, this);
+                *members = self.members_of_base_type(base);
             }
         }
         if is_first
@@ -3788,7 +3809,6 @@ impl<'p, 's> Checker<'p, 's> {
             under: mapper,
             outer: MapperId::IDENTITY,
             binding,
-            this: Some(this),
             base_types: None,
             has_members: false,
             declared: DeclaredMembers::Unbuilt,
@@ -3802,7 +3822,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.resolving_object_types[on_stack].base_types = Some(instantiated.clone());
         for base in instantiated {
             let base = self.reduced_apparent_type_as_object(base);
-            self.members_with_this(base, this);
+            self.members(base);
         }
         self.resolving_object_types.truncate(on_stack);
         self.inheriting.pop();
@@ -3821,8 +3841,11 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.types().mapping(mapper).iter())
                     .any(|&(_, argument)| self.requests_members_when_instantiated(argument))
             }
-            TypeData::Ref { .. } | TypeData::Tuple { .. } => (self.type_arguments(ty).iter())
-                .any(|&argument| self.requests_members_when_instantiated(argument)),
+            data @ (TypeData::Ref { .. } | TypeData::Tuple { .. }) => {
+                let this_argument = data.this_argument_of_tuple();
+                let mut arguments = self.type_arguments(ty).iter().chain(&this_argument);
+                arguments.any(|&argument| self.requests_members_when_instantiated(argument))
+            }
             TypeData::Union(types) | TypeData::Intersection(types) => {
                 (types.iter()).any(|&it| self.requests_members_when_instantiated(it))
             }
@@ -4036,7 +4059,6 @@ impl<'p, 's> Checker<'p, 's> {
                     under,
                     outer: it.outer,
                     binding,
-                    this,
                     base_types: None,
                     has_members: false,
                     declared: DeclaredMembers::Unbuilt,
@@ -4063,9 +4085,9 @@ impl<'p, 's> Checker<'p, 's> {
             && resolving.is_some()
             && (instantiated.iter()).any(|&base| !matches!(self.data(base), TypeData::Ref { .. }));
         let inherited = match shares_layout {
-            true => self.inherit_by_member_layout(&mut b, sym, &instantiated, this),
+            true => self.inherit_by_member_layout(&mut b, sym, &instantiated),
             false => (instantiated.iter())
-                .map(|&base| self.inherit_properties(&mut b, base, this))
+                .map(|&base| self.inherit_properties(&mut b, base))
                 .collect(),
         };
         for (&base, inherited) in instantiated.iter().zip(inherited) {
@@ -6106,8 +6128,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The members of `constituent`, which is part of the intersection `whole`, with the type they were read from and,
-    /// if they're the common members of a union, that union. The third value is the type `members` was called with,
-    /// unless they're the members of a tuple with a different `this`.
+    /// if they're the common members of a union, that union. The third value is the type `members` was called with.
     fn members_of_constituent(
         &mut self,
         whole: TypeId,
@@ -6122,40 +6143,11 @@ impl<'p, 's> Checker<'p, 's> {
         // intersection, unless the constituent specifies its own, as the apparent type of a
         // type variable does.
         let (queried_type, members) = if self.is_deferred(constituent) {
-            (part, self.members_of_apparent_type(constituent, part))
+            (part, self.members(part))
         } else {
             self.type_and_members_with_this(part, whole)
         };
         (part, union, queried_type, members)
-    }
-
-    /// The constituents of the intersection `whole`, each with the type that's `this` in its members. A type variable
-    /// whose constraint is an intersection with a tuple is replaced by the constituents of that intersection. `this` in
-    /// their members is the type variable, which the members of the constraint itself can't express, because a tuple has
-    /// no slot for it.
-    fn constituents_with_this(
-        &mut self,
-        whole: TypeId,
-        parts: &[TypeId],
-    ) -> SmallVec<[(TypeId, TypeId); 8]> {
-        let mut constituents = SmallVec::new();
-        for &part in parts {
-            if self.is_deferred(part) {
-                let apparent = self.apparent_type(part);
-                if let TypeData::Intersection(members) = self.data(apparent)
-                    && self.has_tuple(members)
-                {
-                    constituents.extend(members.iter().map(|&member| (part, member)));
-                    continue;
-                }
-            }
-            constituents.push((whole, part));
-        }
-        constituents
-    }
-
-    fn has_tuple(&self, types: &[TypeId]) -> bool {
-        types.iter().any(|&ty| self.is_tuple(ty))
     }
 
     /// `resolveIntersectionTypeMembers`
@@ -6247,9 +6239,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> (Shape<'s>, Option<Constituents<'p>>) {
         let mut properties = IntersectionBuilder::new_in(self.arena);
         let mut waiting = may_wait.then(Constituents::new);
-        for (this_argument, constituent) in self.constituents_with_this(whole, parts) {
+        for &constituent in parts {
             let (part, union, queried_type, Some(members)) =
-                self.members_of_constituent(this_argument, constituent)
+                self.members_of_constituent(whole, constituent)
             else {
                 continue;
             };
@@ -8438,22 +8430,10 @@ impl<'p, 's> Checker<'p, 's> {
                     return ty;
                 }
                 let apparent = self.apparent_type_of_intersection_type(ty, original_type);
-                // References that could have become one type and haven't are left unchanged too. So is an intersection
-                // with a tuple, which has no slot for the `this` argument: the members are those of the constituents'
-                // apparent types either way (`members_of_constituent`).
+                // References that could have become one type and haven't are left unchanged too.
                 let is_unchanged = self.is_intersection(apparent)
-                    && (self.types().can_become_one_reference(members)
-                        || members.iter().any(|&member| self.is_tuple(member)));
-                if is_unchanged {
-                    return ty;
-                }
-                // Among the constraints that `apparent` consists of, a tuple would be one of its members.
-                return match self.data(apparent) {
-                    TypeData::Intersection(constraints) if self.has_tuple(constraints) => self
-                        .apparent_type_with_tuple_constraints(members, apparent, original_type)
-                        .unwrap_or(apparent),
-                    _ => apparent,
-                };
+                    && self.types().can_become_one_reference(members);
+                return if is_unchanged { ty } else { apparent };
             }
             TypeData::Intrinsic(Intrinsic::String)
             | TypeData::StringLit { .. }
@@ -8483,39 +8463,6 @@ impl<'p, 's> Checker<'p, 's> {
             _ => return ty,
         };
         self.plain_global_ref(wrapper)
-    }
-
-    /// The apparent type of an intersection of `members`, some of which are type variables constrained to a tuple or
-    /// to an intersection with one. `this` in the members of their constraint is the type variable, for which a tuple has
-    /// no slot, so the type variable itself is the constituent (`constituents_with_this`). `None` if there's no such type
-    /// variable, or if `apparent`, where they are replaced by their constraints, reduces to `never`: the reduction doesn't
-    /// compare the properties of a constraint like `["a"] & { 0: 1 }` in a type variable.
-    fn apparent_type_with_tuple_constraints(
-        &mut self,
-        members: &[TypeId],
-        apparent: TypeId,
-        this_argument: TypeId,
-    ) -> Option<TypeId> {
-        let mut has_tuple_constraint = false;
-        let mut has_intersection_constraint = false;
-        let mut parts = Vec::with_capacity(members.len());
-        for &member in members {
-            let part = self.type_with_this_argument_ex(member, this_argument, true);
-            let is_tuple_variable = self.is_deferred(member)
-                && match self.data(part) {
-                    TypeData::Intersection(members) => self.has_tuple(members),
-                    _ => self.is_tuple(part),
-                };
-            has_tuple_constraint |= is_tuple_variable;
-            has_intersection_constraint |= is_tuple_variable && self.is_intersection(part);
-            parts.push(if is_tuple_variable { member } else { part });
-        }
-        if !has_tuple_constraint
-            || has_intersection_constraint && self.reduced(apparent) == TypeId::NEVER
-        {
-            return None;
-        }
-        Some(self.intersection(&parts))
     }
 
     /// `resolved_base_constraint`, with `unknown` for a type that has no constraint.
@@ -9329,10 +9276,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Intersection(parts) = self.data(this) else {
             return false;
         };
-        parts.iter().any(|&part| {
-            matches!(self.data(part), TypeData::Tuple { .. })
-                || self.type_with_this_argument(part, this) != part
-        })
+        (parts.iter()).any(|&part| self.type_with_this_argument(part, this) != part)
     }
 
     /// `getReducedType(getApparentType(ty))` for an intersection `ty` whose properties
@@ -9506,7 +9450,7 @@ impl<'p, 's> Checker<'p, 's> {
                 part
             };
             let members = if self.is_deferred(constituent) {
-                self.members_of_apparent_type(constituent, part)
+                self.members(part)
             } else if is_apparent {
                 let this_argument = ty;
                 self.members_with_this(part, this_argument)
@@ -9554,8 +9498,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let part = c.apparent_type(constituent);
                         c.is_deferred(constituent)
                             || c.is_union(part)
-                            || !matches!(c.data(part), TypeData::Tuple { .. })
-                                && c.type_with_this_argument(part, whole) == part
+                            || c.type_with_this_argument(part, whole) == part
                     })
                 });
                 let known = match is_whole_shape {
@@ -9982,28 +9925,6 @@ impl<'p, 's> Checker<'p, 's> {
         self.get_property_of_type_ex(ty, name, false)
     }
 
-    /// The type to pass to `get_property_of_type_ex` for `getPropertyOfTypeEx(apparent_type, ..)`,
-    /// where `apparent_type` is `getApparentType(ty)`. `get_property_of_type_ex` takes the apparent
-    /// type once more, which matters because the apparent type of a `T & {}` is `string`, not
-    /// `String`. For a type variable's apparent type that changes nothing, but the apparent type
-    /// doesn't tell what `this` is in a tuple type. `get_property_of_type_ex` gets that from the
-    /// variable, or from the intersection whose members have become one tuple type. A reference
-    /// to a class or an interface has its `this` argument.
-    #[inline(always)]
-    pub(super) fn apparent_type_or_type_variable(
-        &self,
-        ty: TypeId,
-        apparent_type: TypeId,
-    ) -> TypeId {
-        if self.is_deferred(ty) && !matches!(self.data(apparent_type), TypeData::Ref { .. })
-            || ty != apparent_type && self.is_intersection(ty) && self.is_tuple(apparent_type)
-        {
-            ty
-        } else {
-            apparent_type
-        }
-    }
-
     /// `getPropertyOfTypeEx`
     pub(super) fn get_property_of_type_ex(
         &mut self,
@@ -10040,11 +9961,6 @@ impl<'p, 's> Checker<'p, 's> {
             }
             if kind & tf::INTERSECTION != 0 {
                 let listed = self.members_for_a_name(apparent);
-                if self.is_deferred(ty)
-                    && let Some(found) = self.property_of_only_tuple_constituent(ty, apparent, name)
-                {
-                    return Some(found);
-                }
                 if listed.is_none() {
                     return self.property_of_holder(
                         PropertyHolder::Unlisted(apparent),
@@ -10054,10 +9970,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 listed
             } else {
-                match recent {
-                    Some(_) if ty == apparent || !self.is_tuple(apparent) => recent,
-                    _ => self.members_of_apparent_type(ty, apparent),
-                }
+                recent.or_else(|| self.members(apparent))
             }
         };
         let found = self.property_of_members(apparent, members?, name, skips);
@@ -10101,7 +10014,7 @@ impl<'p, 's> Checker<'p, 's> {
         if entry.has_members {
             return None;
         }
-        let (under, outer, this) = (entry.under, entry.outer, entry.this);
+        let (under, outer) = (entry.under, entry.outer);
         if let Some(&prop) = entry.found.iter().find(|prop| prop.name == name) {
             return Some((prop, outer));
         }
@@ -10117,7 +10030,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let bases = self.resolving_object_types[at].base_types.clone()?;
                 let mut inherited = None;
                 for base in bases {
-                    if let Some((prop, mapper)) = self.property_of_base_type(base, this, name)
+                    if let Some((prop, mapper)) = self.property_of_base_type(base, name)
                         && !self.is_static_private_name(prop)
                     {
                         let mut composed = Composed::new(mapper);
@@ -10172,21 +10085,12 @@ impl<'p, 's> Checker<'p, 's> {
     fn property_of_base_type(
         &mut self,
         base: TypeId,
-        this: Option<TypeId>,
         name: Atom,
     ) -> Option<(&'p Prop<'p>, MapperId)> {
         if base == TypeId::ANY {
             return None;
         }
         let base = self.reduced_apparent_type_as_object(base);
-        let Some(this) = this else {
-            return self.get_property_of_type_ex(base, name, true);
-        };
-        // A tuple has no slot for the argument.
-        if let Some((built, mapper)) = self.tuple_members(base, this) {
-            return built.resolved.prop(name).map(|prop| (prop, mapper));
-        }
-        let base = self.type_with_this_argument(base, this);
         self.get_property_of_type_ex(base, name, true)
     }
 
@@ -10211,36 +10115,11 @@ impl<'p, 's> Checker<'p, 's> {
         self.property_in_type(apparent, &members, name)
     }
 
-    /// Returns the property `name` of the tuple in the intersection `apparent`, if no other constituent has that property.
-    /// `createUnionOrIntersectionProperty` returns such a property as it is. `apparent` is the apparent type of the type
-    /// variable `ty`, so `this` is `ty` in each constituent. A tuple has no slot for that, and in the intersection's own
-    /// members its `this` is the intersection.
-    fn property_of_only_tuple_constituent(
-        &mut self,
-        ty: TypeId,
-        apparent: TypeId,
-        name: Atom,
-    ) -> Option<(&'p Prop<'p>, MapperId)> {
-        let TypeData::Intersection(parts) = self.data(apparent) else {
-            return None;
-        };
-        let tuple = *parts.iter().find(|&&part| self.is_tuple(part))?;
-        let this_argument = ty;
-        let members = self.members_with_this(tuple, this_argument)?;
-        let prop = members.resolved.prop(name)?;
-        for &part in parts.iter() {
-            if part != tuple && self.get_property_of_type(part, name).is_some() {
-                return None;
-            }
-        }
-        Some((prop, members.mapper))
-    }
-
     /// The part of `getPropertyOfTypeEx(ty, ..)` that doesn't depend on the name.
     #[inline(always)]
     pub(super) fn property_holder(&mut self, ty: TypeId) -> PropertyHolder<'p> {
         let apparent = self.reduced_apparent_type(ty);
-        self.holder_of_apparent_type(ty, apparent)
+        self.holder_of_apparent_type(apparent)
     }
 
     /// `property_holder` for a member of a union. `is_listed` means every name that the union's members have will be
@@ -10303,7 +10182,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => PropertyHolder::Unlisted(apparent),
             };
         }
-        self.holder_of_apparent_type(ty, apparent)
+        self.holder_of_apparent_type(apparent)
     }
 
     pub(super) fn property_holder_for_every_name(
@@ -10314,16 +10193,16 @@ impl<'p, 's> Checker<'p, 's> {
         let depends_on_name = self.is_deferred(ty)
             || self.is_intersection(apparent)
             || matches!(self.data(apparent), TypeData::Ref { .. });
-        (!depends_on_name).then(|| self.holder_of_apparent_type(ty, apparent))
+        (!depends_on_name).then(|| self.holder_of_apparent_type(apparent))
     }
 
     /// `apparent` is `getReducedApparentType(ty)`.
     #[inline(always)]
-    fn holder_of_apparent_type(&mut self, ty: TypeId, apparent: TypeId) -> PropertyHolder<'p> {
+    fn holder_of_apparent_type(&mut self, apparent: TypeId) -> PropertyHolder<'p> {
         if self.is_union(apparent) {
             return PropertyHolder::Union(apparent);
         }
-        match self.members_of_apparent_type(ty, apparent) {
+        match self.members(apparent) {
             Some(members) => PropertyHolder::Members(apparent, members),
             None => PropertyHolder::Nothing,
         }

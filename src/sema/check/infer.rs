@@ -708,6 +708,16 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Ref { target: symbol, .. } => {
                 self.infer_from_type_arguments_of(n, symbol, sources, targets)
             }
+            TypeData::Tuple { this, .. } => {
+                self.infer_from_type_arguments(n, sources, targets, &[]);
+                // `getTypeArguments` ends with the `this` argument, and `inferFromTypeArguments` stops at the end of the
+                // shorter list.
+                if let Some(source_this) = this.get()
+                    && let Some(target_this) = self.data(target).this_argument_of_tuple()
+                {
+                    self.infer_types(n, source_this, target_this);
+                }
+            }
             _ => self.infer_from_type_arguments(n, sources, targets, &[]),
         }
     }
@@ -997,10 +1007,19 @@ impl<'p, 's> Checker<'p, 's> {
             return self.type_list_depth(&arguments, max_depth - 1) + 1;
         }
         match self.data(ty) {
-            TypeData::Ref { .. } | TypeData::Tuple { .. } => match self.type_arguments(ty) {
-                [] => 0,
-                arguments => self.type_list_depth(arguments, max_depth - 1) + 1,
-            },
+            data @ (TypeData::Ref { .. } | TypeData::Tuple { .. }) => {
+                // `getTypeArguments(t)`
+                let this_argument = data.this_argument_of_tuple();
+                match (self.type_arguments(ty), this_argument) {
+                    ([], None) => 0,
+                    (arguments, this_argument) => {
+                        let of_this =
+                            this_argument.map(|this| self.type_depth(this, max_depth - 1));
+                        let depth = self.type_list_depth(arguments, max_depth - 1);
+                        depth.max(of_this.unwrap_or(0)) + 1
+                    }
+                }
+            }
             TypeData::Union(_) => self.type_list_depth(self.parts(ty), max_depth),
             TypeData::Intersection(parts) => self.type_list_depth(parts, max_depth),
             _ => 0,
@@ -2409,14 +2428,18 @@ impl<'p, 's> Checker<'p, 's> {
                 matches!(p.source, PropSource::Copy(ty, ..) | PropSource::Type(ty)
                     if self.is_non_inferrable(ty))
             }),
-            TypeData::Tuple {
+            data @ (TypeData::Tuple {
                 elems: TypeArguments::Given(list),
                 ..
             }
             | TypeData::Ref {
                 args: TypeArguments::Given(list),
                 ..
-            } => list.iter().any(|&m| self.is_non_inferrable(m)),
+            }) => {
+                let this_argument = data.this_argument_of_tuple();
+                let mut arguments = list.iter().chain(&this_argument);
+                arguments.any(|&m| self.is_non_inferrable(m))
+            }
             TypeData::Union(list) | TypeData::Intersection(list) => {
                 list.iter().any(|&m| self.is_non_inferrable(m))
             }
@@ -3435,8 +3458,16 @@ impl<'p, 's> Checker<'p, 's> {
             | SymFlags::TYPE_LITERAL
             | SymFlags::OBJECT_LITERAL;
         let (mapper, could_contain) = match self.data(ty) {
-            TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args {
-                TypeArguments::Given(actual) => (MapperId::IDENTITY, some(actual)),
+            data @ (TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. }) => match args
+            {
+                // `getTypeArguments(t)` ends with the `this` argument of a tuple.
+                TypeArguments::Given(actual) => {
+                    let this_argument = data.this_argument_of_tuple();
+                    let could_contain = some(actual)
+                        || this_argument
+                            .is_some_and(|this| self.could_contain_type_variables(this));
+                    (MapperId::IDENTITY, could_contain)
+                }
                 TypeArguments::Deferred(deferred) => (deferred.mapper, true),
             },
             TypeData::Anon { origin, mapper } => {
@@ -3578,8 +3609,12 @@ impl<'p, 's> Checker<'p, 's> {
             TypeData::Union(types) | TypeData::Intersection(types) => {
                 left.extend_from_slice(types);
             }
-            TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args {
-                TypeArguments::Given(actual) => left.extend_from_slice(actual),
+            data @ (TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. }) => match args
+            {
+                TypeArguments::Given(actual) => {
+                    left.extend_from_slice(actual);
+                    left.extend(data.this_argument_of_tuple());
+                }
                 TypeArguments::Deferred(deferred) => left.extend(values(deferred.mapper)),
             },
             TypeData::Template { types, .. } => left.extend_from_slice(types),

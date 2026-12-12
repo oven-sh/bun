@@ -446,11 +446,15 @@ impl<'p, 's> Checker<'p, 's> {
             // Only `links.instantiations`, whose key includes the alias, caches the result, so
             // `createNormalizedTupleType` reports a tuple that's too large once per alias.
             TypeData::Tuple {
-                flags, readonly, ..
+                flags,
+                readonly,
+                this,
+                ..
             } if self.stored_alias(ty).is_none() => {
                 let elems = self.type_arguments(ty);
                 let elems = self.instantiate_all(elems, mapper);
-                self.normalized_tuple(&elems, flags, *readonly)
+                let this_argument = this.get().map(|this| self.instantiate(this, mapper));
+                self.normalized_tuple_with_this_argument(&elems, flags, *readonly, this_argument)
             }
             _ => {
                 let result = self.instantiate(ty, mapper);

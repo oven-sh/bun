@@ -1742,11 +1742,15 @@ impl<'p, 's> Checker<'p, 's> {
                 args: arguments,
             },
             TypeData::Tuple {
-                flags, readonly, ..
+                flags,
+                readonly,
+                this,
+                ..
             } => TypeData::Tuple {
                 elems: arguments,
                 flags: flags.clone_in(self.arena),
                 readonly: *readonly,
+                this: *this,
             },
             _ => return ty,
         };
@@ -1798,14 +1802,18 @@ impl<'p, 's> Checker<'p, 's> {
                 })
             }
             TypeData::Tuple {
-                flags, readonly, ..
+                flags,
+                readonly,
+                this,
+                ..
             } => {
                 let resolved_type_arguments = self.type_arguments(ty);
                 let elems = self.instantiate_all(resolved_type_arguments, mapper);
-                if elems[..] == *resolved_type_arguments {
+                let this_argument = this.get().map(|this| self.instantiate(this, mapper));
+                if elems[..] == *resolved_type_arguments && this_argument == this.get() {
                     return ty;
                 }
-                self.normalized_tuple(&elems, flags, *readonly)
+                self.normalized_tuple_with_this_argument(&elems, flags, *readonly, this_argument)
             }
             TypeData::Anon {
                 origin,

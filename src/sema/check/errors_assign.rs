@@ -2083,7 +2083,7 @@ impl Checker<'_, '_> {
     pub(super) fn takes_this_argument(&mut self, ty: TypeId) -> bool {
         match self.data(ty) {
             TypeData::Ref { target, .. } => self.has_this_type(*target),
-            TypeData::Tuple { .. } => true,
+            TypeData::Tuple { this, .. } => this.get().is_none(),
             TypeData::Intersection(parts) => {
                 parts.iter().any(|&part| self.takes_this_argument(part))
             }

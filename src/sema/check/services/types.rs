@@ -118,9 +118,19 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         }
     }
 
-    pub fn type_arguments(&mut self, ty: TypeId) -> &'p [TypeId] {
+    /// `getTypeArguments`
+    pub fn type_arguments(&mut self, ty: TypeId) -> &'c [TypeId] {
         match self.c.data(ty) {
-            TypeData::Ref { .. } | TypeData::Tuple { .. } => self.c.type_arguments(ty),
+            TypeData::Ref { .. } => self.c.type_arguments(ty),
+            TypeData::Tuple { this, .. } => match this.get() {
+                Some(this) => {
+                    let mut arguments: SmallVec<[TypeId; 8]> =
+                        SmallVec::from_slice(self.c.type_arguments(ty));
+                    arguments.push(this);
+                    self.list(&arguments)
+                }
+                None => self.c.type_arguments(ty),
+            },
             _ => &[],
         }
     }

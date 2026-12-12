@@ -485,6 +485,34 @@ pub enum TypeArguments<'s> {
 
 const _: () = assert!(size_of::<TypeArguments<'static>>() == 16);
 
+/// The `this` type argument of a tuple: `getTypeWithThisArgument` appends it to the type arguments of the reference,
+/// after the element types. `this` in the members of a tuple that has none is the tuple itself. An `Option<TypeId>`
+/// would make every `TypeData` eight bytes larger.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct ThisArgument(TypeId);
+
+impl ThisArgument {
+    pub const NONE: ThisArgument = ThisArgument(TypeId(u32::MAX));
+
+    #[inline]
+    pub fn of(ty: TypeId) -> ThisArgument {
+        debug_assert!(ty != Self::NONE.0);
+        ThisArgument(ty)
+    }
+
+    #[inline]
+    pub fn get(self) -> Option<TypeId> {
+        (self != Self::NONE).then_some(self.0)
+    }
+}
+
+impl From<Option<TypeId>> for ThisArgument {
+    #[inline]
+    fn from(this: Option<TypeId>) -> ThisArgument {
+        this.map_or(Self::NONE, Self::of)
+    }
+}
+
 /// `TypeReference.node` and `mapper`: the type reference to a generic class or interface, the array
 /// type node or the tuple type node at `node`, in the declaration of a type alias, and the mapper
 /// for the type parameters enclosing the node. The resolved type arguments are in
@@ -624,6 +652,7 @@ pub enum TypeData<'s> {
         elems: TypeArguments<'s>,
         flags: List<'s, ElemFlags>,
         readonly: bool,
+        this: ThisArgument,
     },
     Anon {
         origin: Origin,
@@ -692,6 +721,8 @@ pub enum TypeData<'s> {
         ty: TypeId,
     },
 }
+
+const _: () = assert!(size_of::<TypeData<'static>>() == 40);
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -1868,6 +1899,7 @@ pub enum TypeKey<'a> {
         elems: &'a [TypeId],
         flags: &'a [ElemFlags],
         readonly: bool,
+        this: ThisArgument,
     },
     Fns {
         decls: &'a [(FileId, FnId)],
@@ -1923,17 +1955,20 @@ impl Hash for TypeKey<'_> {
                 elems,
                 flags,
                 readonly,
+                this,
             } => {
                 let empty = TypeData::Tuple {
                     elems: TypeArguments::default(),
                     flags: List::empty(),
                     readonly,
+                    this,
                 };
                 discriminant(&empty).hash(state);
                 given.hash(state);
                 elems.hash(state);
                 flags.hash(state);
                 readonly.hash(state);
+                this.hash(state);
             }
             TypeKey::Fns { decls, mapper } => {
                 discriminant(FNS).hash(state);
@@ -1967,13 +2002,20 @@ impl TypeKey<'_> {
                     elems,
                     flags,
                     readonly,
+                    this,
                 },
                 TypeData::Tuple {
                     elems: TypeArguments::Given(list),
                     flags: data_flags,
                     readonly: data_readonly,
+                    this: data_this,
                 },
-            ) => readonly == *data_readonly && *elems == **list && *flags == **data_flags,
+            ) => {
+                readonly == *data_readonly
+                    && this == *data_this
+                    && *elems == **list
+                    && *flags == **data_flags
+            }
             (
                 TypeKey::Fns { decls, mapper },
                 TypeData::Fns {
@@ -1999,10 +2041,12 @@ impl TypeKey<'_> {
                 elems,
                 flags,
                 readonly,
+                this,
             } => TypeData::Tuple {
                 elems: TypeArguments::given_in(elems, arena),
                 flags: List::copy_from_slice_in(flags, arena),
                 readonly,
+                this,
             },
             TypeKey::Fns { decls, mapper } => TypeData::Fns {
                 decls: ShortList::copy_from_slice_in(decls, arena),
@@ -2016,7 +2060,12 @@ impl TypeKey<'_> {
         match self {
             TypeKey::Data(data) => data.is_bound(own),
             TypeKey::Union(types) | TypeKey::Intersection(types) => types.is_bound(own),
-            TypeKey::Tuple { elems, flags, .. } => elems.is_bound(own) || flags.is_bound(own),
+            TypeKey::Tuple {
+                elems,
+                flags,
+                readonly: _,
+                this,
+            } => elems.is_bound(own) || flags.is_bound(own) || this.is_bound(own),
             TypeKey::Ref { target, args } => target.is_bound(own) || args.is_bound(own),
             TypeKey::Fns { decls, mapper } => decls.is_bound(own) || mapper.is_bound(own),
         }
@@ -2029,8 +2078,16 @@ impl TypeKey<'_> {
             TypeKey::Data(data) => data.mentions_own(),
             TypeKey::Union(types)
             | TypeKey::Intersection(types)
-            | TypeKey::Ref { args: types, .. }
-            | TypeKey::Tuple { elems: types, .. } => types.iter().any(MaybeLocal::is_local),
+            | TypeKey::Ref { args: types, .. } => types.iter().any(MaybeLocal::is_local),
+            TypeKey::Tuple {
+                elems,
+                flags: _,
+                readonly: _,
+                this,
+            } => {
+                this.get().is_some_and(|this| this.is_local())
+                    || elems.iter().any(MaybeLocal::is_local)
+            }
             TypeKey::Fns { mapper, .. } => mapper.is_local(),
         }
     }
@@ -3295,6 +3352,13 @@ fn survey(pairs: &[(TypeId, TypeId)]) -> Survey {
     }
 }
 
+/// The window of a tuple: that of the youngest of its type arguments.
+#[inline]
+fn window_of_tuple(elems: &[TypeId], this: ThisArgument) -> Window {
+    let this = this.get().map_or(0, |this| this.0);
+    Window::of_type(elems.iter().fold(this, |youngest, it| youngest.max(it.0)))
+}
+
 /// Returns the window of the youngest of `types`.
 #[inline]
 fn window_of_youngest(types: &[TypeId]) -> Option<Window> {
@@ -3363,6 +3427,15 @@ impl Windowed for TypeData<'_> {
 }
 
 impl TypeData<'_> {
+    /// The last of `getTypeArguments(t)` for a tuple that has a `this` argument. `TypeArguments` has the others.
+    #[inline]
+    pub fn this_argument_of_tuple(&self) -> Option<TypeId> {
+        match self {
+            TypeData::Tuple { this, .. } => this.get(),
+            _ => None,
+        }
+    }
+
     /// `hash` returns `fx_hash(self)`.
     #[inline]
     fn window_by(&self, hash: impl Fn() -> u64) -> Window {
@@ -3387,8 +3460,10 @@ impl TypeData<'_> {
             TypeData::Union(members) | TypeData::Intersection(members) => list(members),
             TypeData::Tuple {
                 elems: TypeArguments::Given(elems),
-                ..
-            } => list(elems),
+                flags: _,
+                readonly: _,
+                this,
+            } => window_of_tuple(elems, *this),
             TypeData::IndexedAccess { obj, index, .. } => Window::of_type(obj.0.max(index.0)),
             TypeData::Substitution { base, constraint } => {
                 Window::of_type(base.0.max(constraint.0))
@@ -3432,7 +3507,12 @@ impl Windowed for (TypeKey<'_>, Option<&ProvenanceKey<'_>>) {
             TypeKey::Data(data) => data.window(),
             TypeKey::Union(members) | TypeKey::Intersection(members) => list(members),
             TypeKey::Ref { target, args } => window_of_reference(target, args),
-            TypeKey::Tuple { elems, .. } => list(elems),
+            TypeKey::Tuple {
+                elems,
+                flags: _,
+                readonly: _,
+                this,
+            } => window_of_tuple(elems, this),
             TypeKey::Fns { decls, mapper } => window_of_functions(decls, mapper),
         }
     }
@@ -4322,14 +4402,19 @@ impl<'p, 's> Types<'p, 's> {
                     }
                 })
             }
-            TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args {
-                TypeArguments::Given(actual) => all(actual),
-                // `couldContainTypeVariables`: `t.AsTypeReference().node != nil`. `createDeferredTypeReference` doesn't
-                // set any propagating flags.
-                TypeArguments::Deferred(deferred) => {
-                    (self.mapper_flags(deferred.mapper)).difference(ObjectFlags::PROPAGATING_FLAGS)
+            TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => {
+                let of_arguments = match args {
+                    TypeArguments::Given(actual) => all(actual),
+                    // `couldContainTypeVariables`: `t.AsTypeReference().node != nil`. `createDeferredTypeReference`
+                    // doesn't set any propagating flags.
+                    TypeArguments::Deferred(deferred) => (self.mapper_flags(deferred.mapper))
+                        .difference(ObjectFlags::PROPAGATING_FLAGS),
+                };
+                match data.this_argument_of_tuple() {
+                    Some(this) => of_arguments | self.object_flags(this),
+                    None => of_arguments,
                 }
-            },
+            }
             TypeData::Anon {
                 origin: Origin::ObjectLiteral(.., object_flags, _),
                 mapper,
@@ -5417,6 +5502,15 @@ follow_id! {
     TypeId: ty;
 }
 
+impl Follow for ThisArgument {
+    #[inline]
+    fn visit<V: Visitor>(&self, visitor: &mut V) {
+        if let Some(this) = self.get() {
+            visitor.ty(this);
+        }
+    }
+}
+
 macro_rules! follow_place {
     ($($name:ty: $place:ident;)*) => {$(
         impl Follow for $name {
@@ -5657,7 +5751,7 @@ follow_enum!(TypeData<'_> {
     TypeData::Union(a) => (a),
     TypeData::Intersection(a) => (a),
     TypeData::Ref { target, args } => (target, args),
-    TypeData::Tuple { elems, flags, readonly } => (elems, flags, readonly),
+    TypeData::Tuple { elems, flags, readonly, this } => (elems, flags, readonly, this),
     TypeData::Anon { origin, mapper } => (origin, mapper),
     TypeData::Fns { decls, mapper } => (decls, mapper),
     TypeData::Synth(a) => (a),
@@ -5857,6 +5951,7 @@ clone_in_is_copy!(
     u64,
     Atom,
     TypeId,
+    ThisArgument,
     SigId,
     MapperId,
     FileId,
@@ -6010,7 +6105,7 @@ clone_in_enum!(TypeData {
     Union(a),
     Intersection(a),
     Ref { target, args },
-    Tuple { elems, flags, readonly },
+    Tuple { elems, flags, readonly, this },
     Anon { origin, mapper },
     Fns { decls, mapper },
     Synth(a),
@@ -6721,6 +6816,7 @@ mod tests {
                         elems: types,
                         flags: &flags,
                         readonly: false,
+                        this: ThisArgument::NONE,
                     },
                     is_mentioned,
                 );
@@ -6736,6 +6832,13 @@ mod tests {
             let decls = &[(FileId(0), FnId(0))];
             let mapper = MapperId(number);
             check(TypeKey::Fns { decls, mapper }, is_mentioned);
+            let tuple = TypeKey::Tuple {
+                elems: &ids(3),
+                flags: &[ElemFlags::REQUIRED; 3],
+                readonly: false,
+                this: ThisArgument::of(TypeId(number)),
+            };
+            check(tuple, is_mentioned);
             let origin = OriginKey::Keyof(TypeId(number));
             check_provenance(ProvenanceKey { origin, ..plain }, is_mentioned);
             for key in [

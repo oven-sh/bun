@@ -2413,8 +2413,11 @@ impl<'p, 's> Checker<'p, 's> {
                     error_reported = error_reported || self.report_widening_errors_in_type(m);
                 }
             }
-            TypeData::Tuple { .. } | TypeData::Ref { .. } if self.is_array_or_tuple(ty) => {
-                for &argument in self.type_arguments(ty) {
+            data @ (TypeData::Tuple { .. } | TypeData::Ref { .. })
+                if self.is_array_or_tuple(ty) =>
+            {
+                let this_argument = data.this_argument_of_tuple();
+                for &argument in self.type_arguments(ty).iter().chain(&this_argument) {
                     error_reported =
                         error_reported || self.report_widening_errors_in_type(argument);
                 }
@@ -2731,19 +2734,34 @@ impl<'p, 's> Checker<'p, 's> {
                 elems: TypeArguments::Given(elems),
                 flags,
                 readonly,
-            } => match self.get_widened_types(elems) {
-                Some(widened) => self.tuple(&widened, flags, *readonly),
-                // `createTypeReference` doesn't return the clone of `createArrayLiteralType` or
-                // `getTypeFromArrayBindingPattern`.
-                None if self.types().is_array_literal(ty) || self.types().is_array_pattern(ty) => {
-                    self.intern_key(TypeKey::Tuple {
-                        elems,
-                        flags,
-                        readonly: *readonly,
-                    })
+                this,
+            } => {
+                // `getTypeArguments(t)` ends with the `this` argument.
+                let widened_this = this.get().map(|this| self.get_widened_type(this));
+                match self.get_widened_types(elems) {
+                    Some(widened) => {
+                        let tuple = self.tuple(&widened, flags, *readonly);
+                        match widened_this {
+                            Some(this) => self.type_with_this_argument(tuple, this),
+                            None => tuple,
+                        }
+                    }
+                    // `createTypeReference` doesn't return the clone of `createArrayLiteralType` or
+                    // `getTypeFromArrayBindingPattern`.
+                    None if widened_this != this.get()
+                        || self.types().is_array_literal(ty)
+                        || self.types().is_array_pattern(ty) =>
+                    {
+                        self.intern_key(TypeKey::Tuple {
+                            elems,
+                            flags,
+                            readonly: *readonly,
+                            this: widened_this.into(),
+                        })
+                    }
+                    None => ty,
                 }
-                None => ty,
-            },
+            }
             TypeData::Ref {
                 target,
                 args: TypeArguments::Given(args),

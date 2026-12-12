@@ -8856,6 +8856,7 @@ impl<'p, 's> Checker<'p, 's> {
                 elems,
                 flags,
                 readonly,
+                this: ThisArgument::NONE,
             };
             return self.intern_key_as(key, first_request);
         }
@@ -8911,6 +8912,7 @@ impl<'p, 's> Checker<'p, 's> {
             elems: &types,
             flags: &infos,
             readonly,
+            this: ThisArgument::NONE,
         };
         self.intern_key_as(key, first_request)
     }

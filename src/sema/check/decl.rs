@@ -3528,6 +3528,7 @@ impl<'p, 's> Checker<'p, 's> {
                     flags: self
                         .list_of(elems.iter().map(|e| tuple_element_info(file, hir, &hir[e]))),
                     readonly,
+                    this: ThisArgument::NONE,
                 }),
                 (None, _) => None,
             };

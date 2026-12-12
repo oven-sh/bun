@@ -4934,6 +4934,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     fn has_generic_arguments_worker(&self, t: TypeId) -> bool {
         // `isNonDeferredTypeReference`
+        let data = self.data(t);
         let (TypeData::Ref {
             args: TypeArguments::Given(args),
             ..
@@ -4941,11 +4942,12 @@ impl<'p, 's> Checker<'p, 's> {
         | TypeData::Tuple {
             elems: TypeArguments::Given(args),
             ..
-        }) = self.data(t)
+        }) = data
         else {
             return false;
         };
-        args.iter().any(|&arg| {
+        let this_argument = data.this_argument_of_tuple();
+        args.iter().chain(&this_argument).any(|&arg| {
             matches!(
                 self.data(arg),
                 TypeData::TypeParam(..) | TypeData::ThisParam(_)
@@ -4988,7 +4990,8 @@ impl<'p, 's> Checker<'p, 's> {
             } => self.write_tuple_target(&mut key.hasher, flags, *readonly),
             _ => return,
         }
-        for &arg in self.type_arguments(reference) {
+        let this_argument = self.data(reference).this_argument_of_tuple();
+        for &arg in self.type_arguments(reference).iter().chain(&this_argument) {
             let is_this = matches!(self.data(arg), TypeData::ThisParam(_));
             if is_this || matches!(self.data(arg), TypeData::TypeParam(..)) {
                 // The constraint of a `this` type is the class or interface it belongs to.
@@ -7486,15 +7489,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The diagnostic prints this type, and `apparent_type` leaves some intersections
                 // unchanged. One that it has replaced is already the apparent type. For example,
                 // the apparent type of `string & String` is `String`.
-                if REPORT && apparent == source {
-                    // If it's still an intersection, `printed_source` makes it again.
-                    let printed = self.apparent_type_of_intersection(source);
-                    if !self.is_intersection(printed) || printed != self.printed_source(source) {
-                        source = printed;
-                    }
+                source = if REPORT && apparent == source {
+                    self.apparent_type_of_intersection(source)
                 } else {
-                    source = apparent;
-                }
+                    apparent
+                };
                 sd = self.data(source);
             }
         } else if self.is_generic_mapped_type(source) {
@@ -8394,8 +8393,7 @@ impl<'p, 's> Checker<'p, 's> {
                     lacks_brought_members = true;
                     break;
                 }
-                let printed = self.printed_source(source);
-                self.report_unmatched_property(r, printed, target, &sm, &unmatched);
+                self.report_unmatched_property(r, source, target, &sm, &unmatched);
             }
             return Ternary::FALSE;
         }
@@ -8409,11 +8407,6 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
         }
-        let printed = if REPORT {
-            self.printed_source(source)
-        } else {
-            source
-        };
         // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
         // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
         let distinguishes_widened = !r.relation.is_lenient();
@@ -8439,7 +8432,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let related = self.property_related_to::<REPORT>(
                 r,
-                (printed, target),
+                (source, target),
                 sp,
                 |c| c.type_of_prop_as_read(sp, source_mapper),
                 tp,
@@ -8985,8 +8978,7 @@ impl<'p, 's> Checker<'p, 's> {
                     should_elaborate = false;
                 }
                 if REPORT && should_elaborate {
-                    let printed = self.printed_source(source);
-                    self.report_error(r, 2658, &[Arg::Type(printed), Arg::Sig(t)]);
+                    self.report_error(r, 2658, &[Arg::Type(source), Arg::Sig(t)]);
                 }
                 return Ternary::FALSE;
             }
@@ -9936,8 +9928,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if REPORT {
-            let printed = self.printed_source(source);
-            self.report_error(r, 2329, &[Arg::Type(key), Arg::Type(printed)]);
+            self.report_error(r, 2329, &[Arg::Type(key), Arg::Type(source)]);
         }
         Ternary::FALSE
     }
@@ -9990,17 +9981,6 @@ impl<'p, 's> Checker<'p, 's> {
             })
             .collect();
         self.intersection(&apparent_parts)
-    }
-
-    /// The type that a diagnostic prints for the source of a structural comparison. The comparison
-    /// goes on with the intersection that `apparent_type` has left unchanged, so that `this` in its
-    /// members is that intersection, with its aliases. A tuple has no slot for `this`.
-    fn printed_source(&mut self, source: TypeId) -> TypeId {
-        if self.is_intersection(source) && self.apparent_type(source) == source {
-            self.apparent_type_of_intersection(source)
-        } else {
-            source
-        }
     }
 
     /// `apparent_type_of_intersection(ty).is_never()`. FOR SPEED: an intersection whose members are

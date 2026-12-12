@@ -750,8 +750,7 @@ impl<'p, 's> Checker<'p, 's> {
                 missing: None,
             });
         }
-        let holder = self.apparent_type_or_type_variable(current, t);
-        let holder = self.property_holder_of_member(holder, self.union_members.is_listing);
+        let holder = self.property_holder_of_member(t, self.union_members.is_listing);
         let is_holder_final = self.non_cacheable_mark() == before;
         let missing = match self.property_of_holder(holder, walk.name, walk.skips_augment) {
             Some((prop, mapper)) => {

@@ -16,7 +16,8 @@ use crate::table::{
 };
 use crate::types::{
     ArrayClone, ElemFlags, List, MapperId, OriginKey, Provenance, ProvenanceKey, Sharing,
-    ShortList, TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types, UnionOrigin,
+    ShortList, ThisArgument, TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types,
+    UnionOrigin,
 };
 use crate::util::{ShardedMap, WindowedMap, shard_among, spread_in_window};
 use bun_sema_standalone as _;
@@ -376,11 +377,27 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
                     elems: TypeArguments::given_in(&members, arena),
                     flags: List::copy_from_slice_in(&flags, arena),
                     readonly: true,
+                    this: ThisArgument::NONE,
                 },
                 TypeKey::Tuple {
                     elems: &members,
                     flags: &flags,
                     readonly: true,
+                    this: ThisArgument::NONE,
+                },
+            ),
+            (
+                TypeData::Tuple {
+                    elems: TypeArguments::given_in(&members, arena),
+                    flags: List::copy_from_slice_in(&flags, arena),
+                    readonly: true,
+                    this: ThisArgument::of(TypeId::STRING),
+                },
+                TypeKey::Tuple {
+                    elems: &members,
+                    flags: &flags,
+                    readonly: true,
+                    this: ThisArgument::of(TypeId::STRING),
                 },
             ),
             (
@@ -412,6 +429,19 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
                 _ => unreachable!(),
             }
         }
+        // The `this` argument of a tuple is part of its key.
+        let tuple = |this| {
+            types.intern_key(TypeKey::Tuple {
+                elems: &members,
+                flags: &flags,
+                readonly: true,
+                this,
+            })
+        };
+        assert_ne!(
+            tuple(ThisArgument::NONE),
+            tuple(ThisArgument::of(TypeId::STRING))
+        );
     }
     let members = [TypeId::STRING, TypeId::NUMBER];
     let list = || List::copy_from_slice_in(&members, arena);

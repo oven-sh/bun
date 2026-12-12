@@ -1687,9 +1687,10 @@ impl<'p, 's> Checker<'p, 's> {
                     return false;
                 }
                 seen.push(ty);
-                let arguments = self.type_arguments(ty);
+                let this_argument = self.data(ty).this_argument_of_tuple();
+                let mut arguments = self.type_arguments(ty).iter().chain(&this_argument);
                 // Two unions are compared by `compareTypesIdentical`, but not inside another type.
-                let found = arguments.iter().any(|&argument| {
+                let found = arguments.any(|&argument| {
                     let members = self.parts(argument).to_vec();
                     (members.iter())
                         .any(|&member| self.iso_has_type_of_literal_in(file, of, member, seen))
@@ -1796,16 +1797,18 @@ impl<'p, 's> Checker<'p, 's> {
                 self.iso_is_object_equivalent(tx, elements, stripped, reports)
             }
             Pseudo::Tuple(elements) => {
-                let TypeData::Tuple { flags, .. } = self.data(stripped) else {
+                let TypeData::Tuple { flags, this, .. } = self.data(stripped) else {
                     return false;
                 };
-                let elems = self.type_arguments(stripped);
+                // `getTypeArguments(t)`
+                let this_argument = this.get();
+                let elems = self.type_arguments(stripped).iter().chain(&this_argument);
                 if flags.iter().any(|f| !f.contains(ElemFlags::REQUIRED))
-                    || elements.len() != elems.len()
+                    || elements.len() != elems.clone().count()
                 {
                     return false;
                 }
-                for (element, &ty) in elements.iter().zip(elems.iter()) {
+                for (element, &ty) in elements.iter().zip(elems) {
                     if !self.iso_is_equivalent(tx, element, ty, for_parts) {
                         return false;
                     }

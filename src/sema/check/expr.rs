@@ -1672,7 +1672,7 @@ impl<'p, 's> Checker<'p, 's> {
             cold_path();
             receiver
         } else {
-            self.apparent_type_or_type_variable(receiver, access.apparent)
+            access.apparent
         };
         let found = if is_private && !self.is_private_name_in_reach(file, e, left, name)
             || self.is_apparently_unknown(receiver)

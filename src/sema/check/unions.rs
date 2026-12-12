@@ -3199,20 +3199,27 @@ impl<'p, 's> Checker<'p, 's> {
                     elems: x,
                     flags: f,
                     readonly: r,
+                    this: s,
                 },
                 TypeData::Tuple {
                     elems: y,
                     flags: g,
                     readonly: q,
+                    this: t,
                 },
             ) => {
                 let bits = |e: &ElemFlags| e.with_label(LabeledDeclaration::NONE).bits();
                 let label = |e: &ElemFlags| e.label().is_some().then(|| atoms.bytes(e.label()));
+                // `compareTypeLists(resolvedTypeArguments, ..)`: the shorter list comes first, and a `this` argument
+                // is the last one.
+                let (s, t) = (s.get(), t.get());
                 r.cmp(q)
                     .then_with(|| f.len().cmp(&g.len()))
                     .then_with(|| f.iter().map(bits).cmp(g.iter().map(bits)))
                     .then_with(|| f.iter().map(label).cmp(g.iter().map(label)))
+                    .then_with(|| s.is_some().cmp(&t.is_some()))
                     .then_with(|| arguments(x, y))
+                    .then_with(|| s.zip(t).map_or(Equal, |(s, t)| types(s, t)))
             }
             // A union with an `origin` comes first, and origins compare as the types they are: a
             // `keyof`, a union, an intersection.

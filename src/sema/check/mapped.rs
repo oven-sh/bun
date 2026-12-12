@@ -1024,7 +1024,6 @@ impl<'p, 's> Checker<'p, 's> {
             });
         }
         let apparent = self.reduced_apparent_type(obj);
-        let holder = self.apparent_type_or_type_variable(obj, apparent);
         if let TypeData::Union(keys) = self.data(index)
             && !self.is_boolean(index)
         {
@@ -1037,7 +1036,7 @@ impl<'p, 's> Checker<'p, 's> {
                 _ => None,
             };
             if let Some((file, e)) = read_at
-                && let Some(declared) = self.types_of_properties_under_keys.get(&(holder, index))
+                && let Some(declared) = self.types_of_properties_under_keys.get(&(apparent, index))
             {
                 let declared = std::sync::Arc::clone(declared);
                 let types: SmallVec<[TypeId; 8]> = declared
@@ -1051,7 +1050,7 @@ impl<'p, 's> Checker<'p, 's> {
             let mut was_missing_prop = false;
             for &key in keys.iter() {
                 match self.property_type_for_index(
-                    (apparent, holder),
+                    apparent,
                     (key, index),
                     access_node,
                     access_flags,
@@ -1071,7 +1070,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return None;
             }
             if read_at.is_some() && self.cycles == cycles_before {
-                self.keep_types_of_properties_under_keys(holder, index, &keys[..]);
+                self.keep_types_of_properties_under_keys(apparent, index, &keys[..]);
             }
             return Some(if access_flags.contains(AccessFlags::WRITING) {
                 self.intersection_with_alias(&types, alias)
@@ -1079,12 +1078,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.union_with_alias(&types, alias)
             });
         }
-        self.property_type_for_index(
-            (apparent, holder),
-            (index, index),
-            access_node,
-            access_flags,
-        )
+        self.property_type_for_index(apparent, (index, index), access_node, access_flags)
     }
 
     fn keep_types_of_properties_under_keys(
@@ -1286,12 +1280,11 @@ impl<'p, 's> Checker<'p, 's> {
         held.unwrap_or(TypeId::ANY)
     }
 
-    /// `getPropertyTypeForIndexType`. `object` is a reduced apparent type, and `holder` is what
-    /// `apparent_type_or_type_variable` returns for it. The index pair is `indexType`, which isn't a union, and
-    /// `fullIndexType`.
+    /// `getPropertyTypeForIndexType`. `object` is a reduced apparent type. The index pair is `indexType`, which isn't a
+    /// union, and `fullIndexType`.
     fn property_type_for_index(
         &mut self,
-        (object, holder): (TypeId, TypeId),
+        object: TypeId,
         (index, full_index): (TypeId, TypeId),
         access_node: AccessNode,
         access_flags: AccessFlags,
@@ -1317,7 +1310,7 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 return Some(length);
             }
-            if let Some((prop, mapper)) = self.get_property_of_type(holder, name) {
+            if let Some((prop, mapper)) = self.get_property_of_type(object, name) {
                 if !access_flags.contains(AccessFlags::WRITING) {
                     let prop_type = self.type_of_prop(prop, mapper);
                     return Some(match access_node {

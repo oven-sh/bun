@@ -1478,9 +1478,13 @@ describe.concurrent("stdio in a terminal", () => {
         const other = Bun.spawn(["cmd.exe", "/d", "/c", "set /p line="], { stdio: ["inherit", "inherit", "inherit"] });
         await typeIntoLineRead(0, "?");
         forwardData(process.stdin);
-        await settleEventLoop();
-        process.stdin.pause();
-        while (!isOnRow(0, "^^")) await Bun.sleep(1);
+        // Nothing shows that the read has begun, and until then pause() has none to end.
+        while (!isOnRow(0, "^^")) {
+          process.stdin.resume();
+          await settleEventLoop();
+          process.stdin.pause();
+          await settleEventLoop();
+        }
         writeKeyEvents([[1, 0x0d, 0x0d]]);
         await other.exited;
         process.stdin.resume();
@@ -1538,9 +1542,9 @@ describe.concurrent("stdio in a terminal", () => {
     });
 
     it.skipIf(!isWindows).each([
-      ["a line read", ``],
-      ["a raw read", `process.stdin.setRawMode(true);`],
-    ])("reads from the console that the process moves to during %s", async (_, setupScript) => {
+      ["a line read", ``, `typeIntoLineRead(0, "?")`],
+      ["a raw read", `process.stdin.setRawMode(true);`, `settleEventLoop()`],
+    ])("reads from the console that the process moves to during %s", async (_, setupScript, readHasBegun) => {
       await using other = await spawnChild(`send("ready");`);
       expect(await other.receive()).toBe("ready");
       await using child = await spawnChild(`
@@ -1551,7 +1555,7 @@ describe.concurrent("stdio in a terminal", () => {
         ${setupScript}
         // The console host can exit with its last client, which fails the read.
         process.stdin.on("error", () => {}).resume();
-        await settleEventLoop();
+        await ${readHasBegun};
         FreeConsole();
         AttachConsole(${other.proc.pid});
         const line = Bun.file("CONIN$").stream().getReader().read();

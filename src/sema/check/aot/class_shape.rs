@@ -5,14 +5,15 @@ use super::answers::{
 use super::class_stores::{
     BindingStore, BindingStoreKind, DefinedName, StoreForm, StoreIndex, ThisOwner, WrittenStores,
     find_prototype_object_held_by, find_stored_function, is_prototype_property,
+    prototype_object_symbol,
 };
 use super::queries::Queries;
 use crate::atom::{Atom, known};
 use crate::bind::decorator_metadata::is_legacy_decorated_member;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind, ModifierKind,
-    PatKind, PropKey, TypeNodeId, has_body,
+    self, ClassId, ExprId, ExprKind, ExprTag, Flags, FnId, FnKind, MemberId, MemberKey, MemberKind,
+    ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
 use crate::types::TypeId;
@@ -105,7 +106,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     fn find_fields_stored_by_methods(
         &mut self,
-        file: FileId,
+        FunctionRef { file, function }: FunctionRef,
         candidates: &StoreCandidates,
         own_names: &FxHashSet<Atom>,
     ) -> Vec<StoreCandidate> {
@@ -119,10 +120,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             if method.place != StorePlace::Prototype {
                 continue;
             }
-            let Some(function) = find_stored_function(hir, bound, method.value) else {
+            let Some(method) = find_stored_function(hir, bound, method.value) else {
                 continue;
             };
-            for store in index.this_stores_of(ThisOwner::Function(function)) {
+            for store in index.this_stores_of(ThisOwner::Function(method)) {
                 if known_names.contains(&store.name) {
                     continue;
                 }
@@ -141,10 +142,43 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 });
             }
         }
-        match names.len() <= own_names.len() {
-            true => stores,
-            false => Vec::new(),
+        if names.len() > own_names.len() {
+            return Vec::new();
         }
+        let constructor = bound.declared_symbol(Decl::Fn(function)).some();
+        let names_on_prototype = match stores.iter().any(|store| is_under_computed_key(hir, store)) {
+            true => self.symbols_stored_on_prototype(file, constructor),
+            false => FxHashSet::default(),
+        };
+        stores.retain(|store| !names_on_prototype.contains(&store.name));
+        stores
+    }
+
+    fn symbols_stored_on_prototype(
+        &mut self,
+        file: FileId,
+        constructor: Option<SymbolId>,
+    ) -> FxHashSet<Atom> {
+        let mut names = FxHashSet::default();
+        let Some(constructor) = constructor else {
+            return names;
+        };
+        let (hir, bound) = (self.c.hir(file), self.c.bound(file));
+        let expressions = self.c.exprs_by_kind(file);
+        for &assign in expressions.of(ExprTag::Assign) {
+            let ExprKind::Assign { target, .. } = hir[assign].kind else {
+                continue;
+            };
+            let Some((object, MemberKey::Computed(key))) = hir.member_key(target) else {
+                continue;
+            };
+            let object = hir.skip_type_assertions(object);
+            let object = find_prototype_object_held_by(hir, bound, object).unwrap_or(object);
+            if prototype_object_symbol(hir, bound, object) == Some(constructor) {
+                names.extend(self.symbol_member_name(file, key));
+            }
+        }
+        names
     }
 
     pub(super) fn compute_constructor_function_shape(
@@ -220,7 +254,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 birth: u32::MAX,
             }));
         }
-        let stores_by_methods = self.find_fields_stored_by_methods(file, &candidates, &own_names);
+        let constructor = FunctionRef { file, function };
+        let stores_by_methods =
+            self.find_fields_stored_by_methods(constructor, &candidates, &own_names);
         candidates.stores.extend(stores_by_methods);
         let stores_like_constructor = candidates
             .stores
@@ -767,6 +803,13 @@ fn move_stores_of_setters(hir: &hir::File<'_>, class: ClassId, stores: &mut Vec<
         let place = place.unwrap_or(stores.len());
         stores.splice(place..place, of_setter);
     }
+}
+
+fn is_under_computed_key(hir: &hir::File<'_>, candidate: &StoreCandidate) -> bool {
+    let ExprKind::Assign { target, .. } = hir[candidate.store].kind else {
+        return false;
+    };
+    matches!(hir.member_key(target), Some((_, MemberKey::Computed(_))))
 }
 
 fn binding_candidate(store: &BindingStore) -> StoreCandidate {

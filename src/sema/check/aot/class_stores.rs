@@ -1761,7 +1761,7 @@ pub(super) fn bound_symbol(hir: &hir::File<'_>, bound: &Bound<'_>, e: ExprId) ->
     }
 }
 
-fn prototype_object_symbol(
+pub(super) fn prototype_object_symbol(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     object: ExprId,

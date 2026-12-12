@@ -151,7 +151,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:tls`](https://nodejs.org/api/tls.html)
 
-🟡 Missing `pskCallback`, OCSP stapling (`requestOCSP`) and the server `'newSession'`/`'resumeSession'` events. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information.
+🟡 Missing OCSP stapling (`requestOCSP`) and the server `'newSession'`/`'resumeSession'` events. Bun uses BoringSSL, so `tlsSocket.renegotiate()` always fails and `getSharedSigalgs()` returns no information. `pskCallback` works up to TLS 1.2. To use it, set `maxVersion: "TLSv1.2"` and select the PSK suites with `ciphers`, for example `ciphers: "PSK"`. TLS 1.3 never asks for the key, so without `maxVersion` a server that has a certificate, its own or one selected by SNI, also accepts clients that have no key. A PSK handshake carries no certificate, so pass the client `checkServerIdentity: (host, cert) => (cert.raw ? tls.checkServerIdentity(host, cert) : undefined)`. A PSK does not satisfy `requestCert`. Server sockets that are passed the same `secureContext` resume each other's sessions without calling `pskCallback`. A key holds up to 512 bytes. An identity or a `pskIdentityHint` holds up to 256 bytes.
 
 ### [`node:util`](https://nodejs.org/api/util.html)
 

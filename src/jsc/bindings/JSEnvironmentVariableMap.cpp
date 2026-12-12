@@ -1211,4 +1211,3 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
 #endif
 }
 }
-
